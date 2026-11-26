@@ -44,3 +44,10 @@
 - [ ] **[R01]** Implement Tier 1 safe **declarative Rule Spec DSL** (default for Agent indicators, zero arbitrary code execution) + Tier 2 opt-in `AGENT_CUSTOM_CODE_ENABLED=false` **OS-enforced container sandbox** (`--network=none --read-only --cap-drop=ALL`, no host secret/data mounts, fail-closed on unsupported hosts)
 - [ ] Integrate Frontend Agent/Copilot bridge (inspired by `CopilotKit` / `OpenBB` widget context sharing) with shared `CommandService` Undo/Redo
 - [ ] Write & pass Phase 6 tests (shared revision sync, zoom/layout coordinate fidelity, replay non-leakage, OS sandbox filesystem/network denial & fail-closed behavior, zero live-order capability)
+
+
+## Phase 7 — Orchestration Primitives: Loop, Graph & Local UI Automation (Module 8)
+- [ ] Build reusable `backend/app/orchestration/loop_runner.py` (bounded `max_iterations`, wall-clock timeout, checkpoint/rollback, idempotency — ready for Case 1)
+- [ ] Build reusable `backend/app/orchestration/graph_runner.py` (async StateGraph with parallel fan-out/fan-in, conditional edges, human-in-the-loop gate, SQLite execution trace — ready for Case 3)
+- [ ] Build local-only Playwright harness `automation/playwright_runner.py` (strict `127.0.0.1`/`localhost` allowlist blocking all external domains, `open_layout`, `capture_pane_png`, `export_eod_bundle` — ready for Case 6 & E2E UI regression)
+- [ ] Scaffold `backend/app/orchestration/workflows/` pluggable registry + unit/integration tests verifying loop bounds, graph parallel fan-out, and Playwright external-URL rejection

@@ -304,26 +304,67 @@ Cung cấp bộ MCP tools có schema JSON chặt chẽ (chạy qua stdio/local S
 
 ---
 
+### Module 8: Orchestration Primitives (`Loop`, `Graph`, `UI Automation`) (`backend/app/orchestration/` + `automation/`)
+
+Trang bị sẵn **3 tầng hạ tầng tái sử dụng (pluggable primitives)** trong codebase để khi bạn đưa bài toán cụ thể (như **Case 1** — Indicator Refine Loop, **Case 3** — Multi-Asset SMT Graph, **Case 6** — Automated EOD Chart Journal), chỉ cần lắp ghép workflow mới mà không phải viết lại cơ chế điều phối hay bảo mật.
+
+#### 8.1. Bounded Loop Runner (`backend/app/orchestration/loop_runner.py`) — sẵn sàng cho Case 1
+- Interface chuẩn cho mọi vòng lặp tự kiểm chứng (`Generate → Validate → Preview → Evaluate → Refine`):
+  - Cấu hình trần an toàn bắt buộc: `max_iterations` (mặc định `3–5`), `wall_clock_timeout_sec`, `stop_predicate(state)`, và `idempotency_key` chống vẽ trùng qua `CommandService`.
+  - Hỗ trợ **checkpoint & rollback**: nếu vòng lặp thất bại hoặc quá giới hạn, tự động khôi phục revision trước đó (không để lại object rác trên chart).
+  - Chạy tách biệt khỏi vòng lặp SignalR/Telegram (**R02**).
+
+#### 8.2. Stateful Workflow Graph Engine (`backend/app/orchestration/graph_runner.py`) — sẵn sàng cho Case 3
+- Bộ chạy đồ thị trạng thái nhẹ (DAG / StateGraph thuần Python `asyncio`, không buộc phụ thuộc nặng, tương thích dễ dàng nếu sau này muốn gắn LangGraph):
+  - Hỗ trợ **Fan-out song song** (ví dụ đọc đồng thời 4 mã `MES`, `MNQ`, `MYM`, `MGC`), **Fan-in tổng hợp** (node đối chiếu chéo), **Conditional Edges** (rẽ nhánh theo kết quả kiểm tra), và **Human-in-the-Loop Gate** (dừng chờ duyệt trước khi áp dụng).
+  - Lưu **execution trace** (node nào chạy, thời gian, input/output tóm tắt) vào SQLite để dễ debug mọi workflow sau này.
+  - Mọi node tương tác chart/alert đều đi qua cùng `ChartContextService`, `CommandService` và `alert_outbox` (**F07**).
+
+#### 8.3. Local UI Automation Harness (`automation/` — Playwright) — sẵn sàng cho Case 6 & E2E Regression
+- Bộ điều khiển trình duyệt headless cục bộ dùng **Playwright**, thiết kế **khóa cứng chỉ chạy trên origin local (`http://127.0.0.1:*` / `http://localhost:*`)**:
+  - **Cấm tuyệt đối** điều hướng ra domain bên ngoài (như `topstepx.com`) để tuân thủ 100% quy định Prop Firm (kiểm tra URL allowlist ngay trong wrapper).
+  - Cung cấp các helper tái sử dụng: `open_layout(layout_name)`, `wait_for_chart_ready(pane_id)`, `capture_pane_png(pane_id)`, `export_eod_bundle(symbols)` (chụp ảnh từng mã + ghép với log `alert_outbox` để sẵn sàng gửi Telegram cho Case 6).
+  - Dùng chung cho bộ test hồi quy E2E giao diện (layout 1–8 khung, 5 công tắc Sync, tọa độ vẽ sau zoom/F5/Undo).
+
+#### 8.4. Cấu trúc bổ sung trong `topstep-chart-app/`
+```text
+topstep-chart-app/
+├── backend/app/orchestration/
+│   ├── loop_runner.py           # Bounded Loop Runner (max_iterations, timeout, rollback)
+│   ├── graph_runner.py          # Async StateGraph (fan-out/fan-in, conditional edges, trace)
+│   └── workflows/               # Thư mục cắm các workflow cụ thể sau này (Case 1, Case 3, Case 6)
+└── automation/
+    ├── playwright_runner.py     # Headless local-only (127.0.0.1) browser harness
+    └── snapshots/               # Ảnh chụp EOD journal & visual regression (gitignored)
+```
+
+---
+
 ## Lộ trình Triển khai theo Giai đoạn (Phased Delivery)
 
-- **Phase 1 — Backend FastAPI + Parquet Cache + Security & Contract Integrity (F01, F02, F04, F05)**:
+- **Phase 1 — Backend FastAPI + Parquet Cache + Security & Contract Integrity (F01, F02, F04, F05, R03, R04, R05)**:
   - Khởi tạo `backend/` bằng `uv`, thay thế `server.mjs`.
   - Áp dụng **Caller Auth boundary** (session cookie `HttpOnly`/`SameSite=Strict`, CSRF token cho mutations, Host/Origin validation, bind loopback/Tailscale interface — **F01**).
   - Loại bỏ wrong-symbol fallback; định danh storage theo `(provider, live_mode, contract_id, timeframe)` (**F02**).
+  - Thêm timeout cho upstream REST + non-blocking startup (**R03**), kiểm tra tính hợp lệ OHLCV (**R04**), chuẩn phiên CME Globex `session_calendar.py` (**R05**).
   - Triển khai **Parquet Store** có paginated backfill, coverage metadata, tách provisional/closed bars (**F04**), và `asyncio.Lock` per-dataset + unique temp files (**F05**).
   - Key Rotation Tracker + Log Redaction + `pytest` unit tests.
-- **Phase 2 — Single SignalR Real-Time Hub + Reconnect Reconciliation + Durable Telegram Outbox (F03, F07)**:
+- **Phase 2 — Single SignalR Real-Time Hub + Reconnect Reconciliation + Durable Telegram Outbox (F03, F07, R06)**:
   - Kết nối `wss://rtc.topstepx.com/hubs/market` với máy trạng thái `DISCONNECTED -> RECOVERING -> LIVE`, per-contract closed-bar watermarks, bounded event buffer, overlapping REST backfill & state rebuild trước khi bật lại scanner (**F03**).
+  - WebSocket `/ws/market` có per-client bounded queue, open-bar coalescing và send timeout (**R06**).
   - SQLite transactional **Alert Outbox** có `expires_at` TTL, `contract_id` + `strategy_version` trong unique key, bounded retry và trạng thái `PENDING / DELIVERED / EXPIRED / FAILED` (**F07**).
 - **Phase 3 — Frontend React+TS+Vite + Layout Setup (1–8 Panes) & Sync in Layout (F06)**:
   - Dựng giao diện TradingView-style, Layout Picker `1–8 panes` (`4 Future`), 5 công tắc `SYNC IN LAYOUT` (`Symbol`, `Interval`, `Crosshair`, `Time`, `Date range`), lưu layout vào SQLite.
   - Áp dụng `AbortController` + `(pane_id, contract_id, timeframe, mode, generation)` ownership guard chặn stale responses (**F06**).
 - **Phase 4 — Interactive Drawing Primitives**:
   - Toolbar vẽ trái: Trendline, Ray, HLine, **FVG Box (kèm 50% CE)**, **Order Block**, **Long/Short Position Tool**, Measure, Magnet + lưu/khôi phục SQLite qua Unified `CommandService` (có `revision` & Undo/Redo).
-- **Phase 5 — Bar Replay + Python Backtest (`ICT FVG + Sweep`) + Self-Hosted 24/7 Kit (F08)**:
+- **Phase 5 — Bar Replay + Python Backtest (`ICT FVG + Sweep`) + Self-Hosted 24/7 Kit (F08, R02)**:
+  - Tách backtest sang worker process riêng có giới hạn tài nguyên & hủy job (**R02**).
   - Bar Replay (`Play/Pause/Step/Speed` + rewind từ checkpoint + đặt lệnh giả lập & P&L theo `tickValue`), Python Backtest Runner có quy tắc causality (không look-ahead, zone `detected_at`, deterministic conservative both-hit SL/TP policy — **F08**), vẽ `markers` + `trade_lines` + `zones` + `indicators`, `Dockerfile` / `docker-compose.yml` và hướng dẫn chạy 24/7 tại nhà + Tailscale.
-- **Phase 6 — Chart Agent Workspace & MCP Integration (Module 7)**:
-  - Triển khai `ChartContextService`, Unified `CommandService` (revision + idempotency + undo/redo), MCP Server (`get_chart_context`, `get_bars`, CRUD objects, `capture_chart`, `validate_indicator`, `run_indicator_preview`, `apply_indicator`), Isolated Python Indicator Worker, và tích hợp panel Agent/Copilot trên Frontend.
+- **Phase 6 — Chart Agent Workspace & MCP Integration (Module 7, R01)**:
+  - Triển khai `ChartContextService`, Unified `CommandService` (revision + idempotency + undo/redo), MCP Server (12 tools), 2-tier Indicator Execution (Tier 1 Declarative Rule Spec DSL + Tier 2 opt-in fail-closed OS container sandbox — **R01**), và tích hợp panel Agent/Copilot trên Frontend.
+- **Phase 7 — Orchestration Primitives: Loop, Graph & Local UI Automation (Module 8)**:
+  - Trang bị `loop_runner.py` (sẵn sàng cho Case 1), `graph_runner.py` (sẵn sàng cho Case 3), và `automation/playwright_runner.py` khóa cứng local `127.0.0.1` (sẵn sàng cho Case 6 & E2E regression), kèm thư mục `workflows/` trống chuẩn interface để cắm ngay các workflow cụ thể khi bạn mô tả.
 
 ---
 
