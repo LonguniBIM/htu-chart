@@ -1589,6 +1589,9 @@ def _run_subprocess_with_watchdog(
     stdin_text: str | None = None,
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
+    active_pid_path: Path | None = None,
+    raw_log_path: Path | None = None,
+    stderr_log_path: Path | None = None,
 ) -> tuple[int, list[str], list[str], str | None]:
     """Run a review subprocess with activity-based idle timeout and hard ceiling."""
     try:
@@ -1612,6 +1615,10 @@ def _run_subprocess_with_watchdog(
     activity_lock = threading.Lock()
     started_at = time.monotonic()
     last_activity = started_at
+    raw_fh: Any = None
+    stderr_fh: Any = None
+    termination_reason: str | None = None
+    terminated = False
 
     def _touch_activity() -> None:
         nonlocal last_activity
@@ -1632,12 +1639,18 @@ def _run_subprocess_with_watchdog(
             except OSError:
                 pass
 
-    def _pump_stream(stream: Any, bucket: list[str]) -> None:
+    def _pump_stream(stream: Any, bucket: list[str], log_fh: Any = None) -> None:
         if stream is None:
             return
         try:
             for line in iter(stream.readline, ""):
                 bucket.append(line)
+                if log_fh is not None:
+                    try:
+                        log_fh.write(line)
+                        log_fh.flush()
+                    except (OSError, ValueError):
+                        pass
                 _touch_activity()
         except OSError:
             pass
@@ -1647,16 +1660,40 @@ def _run_subprocess_with_watchdog(
             except OSError:
                 pass
 
-    writer_thread = threading.Thread(target=_write_stdin, daemon=True) if stdin_text is not None else None
-    stdout_thread = threading.Thread(target=_pump_stream, args=(proc.stdout, stdout_lines), daemon=True)
-    stderr_thread = threading.Thread(target=_pump_stream, args=(proc.stderr, stderr_lines), daemon=True)
-    if writer_thread is not None:
-        writer_thread.start()
-    stdout_thread.start()
-    stderr_thread.start()
-
-    termination_reason: str | None = None
     try:
+        if active_pid_path is not None:
+            _, child_ct = get_process_identity(proc.pid)
+            task_runner._atomic_write_json(
+                active_pid_path,
+                {
+                    "pid": proc.pid,
+                    "process_create_time": child_ct,
+                    "pass_name": pass_name,
+                },
+            )
+        if raw_log_path is not None:
+            raw_log_path.parent.mkdir(parents=True, exist_ok=True)
+            raw_fh = raw_log_path.open("w", encoding="utf-8")
+        if stderr_log_path is not None:
+            stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
+            stderr_fh = stderr_log_path.open("w", encoding="utf-8")
+
+        writer_thread = (
+            threading.Thread(target=_write_stdin, daemon=True)
+            if stdin_text is not None
+            else None
+        )
+        stdout_thread = threading.Thread(
+            target=_pump_stream, args=(proc.stdout, stdout_lines, raw_fh), daemon=True
+        )
+        stderr_thread = threading.Thread(
+            target=_pump_stream, args=(proc.stderr, stderr_lines, stderr_fh), daemon=True
+        )
+        if writer_thread is not None:
+            writer_thread.start()
+        stdout_thread.start()
+        stderr_thread.start()
+
         while proc.poll() is None or stdout_thread.is_alive() or stderr_thread.is_alive():
             now = time.monotonic()
             with activity_lock:
@@ -1670,6 +1707,7 @@ def _run_subprocess_with_watchdog(
                 )
                 terminate_process_tree(proc, job_handle=job_handle)
                 job_handle = None
+                terminated = True
                 break
             if timeout_sec > 0 and total_elapsed >= timeout_sec:
                 termination_reason = (
@@ -1678,6 +1716,7 @@ def _run_subprocess_with_watchdog(
                 )
                 terminate_process_tree(proc, job_handle=job_handle)
                 job_handle = None
+                terminated = True
                 break
             time.sleep(0.05)
 
@@ -1685,11 +1724,36 @@ def _run_subprocess_with_watchdog(
             writer_thread.join(timeout=2.0)
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
-    finally:
-        close_job_handle(job_handle)
 
-    if termination_reason:
-        stderr_lines.append(termination_reason)
+        if termination_reason:
+            stderr_lines.append(termination_reason)
+            if stderr_fh is not None:
+                try:
+                    stderr_fh.write(termination_reason)
+                    stderr_fh.flush()
+                except (OSError, ValueError):
+                    pass
+    finally:
+        for log_fh in (raw_fh, stderr_fh):
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
+        if not terminated and proc.poll() is None:
+            terminate_process_tree(proc, job_handle=job_handle)
+            job_handle = None
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        close_job_handle(job_handle)
+        if active_pid_path is not None and proc.poll() is not None:
+            try:
+                active_pid_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return proc.returncode if proc.returncode is not None else 1, stdout_lines, stderr_lines, termination_reason
 
@@ -1752,10 +1816,15 @@ def _run_codex_pass(
         idle_timeout_sec=idle_timeout_sec,
         stdin_text=prompt_text,
         env=env,
+        active_pid_path=out_dir / f".active-pass-{pass_name}.pid.json",
+        raw_log_path=raw_jsonl,
+        stderr_log_path=stderr_log,
     )
 
-    raw_jsonl.write_text("".join(stdout_lines), encoding="utf-8")
-    stderr_log.write_text("".join(stderr_lines), encoding="utf-8")
+    if not raw_jsonl.is_file():
+        raw_jsonl.write_text("".join(stdout_lines), encoding="utf-8")
+    if not stderr_log.is_file():
+        stderr_log.write_text("".join(stderr_lines), encoding="utf-8")
     _record_pass_exec_meta(out_dir, pass_name, rc, termination_reason)
 
     if termination_reason is not None or rc != 0 or not pass_json.is_file():
@@ -1826,10 +1895,15 @@ def _run_agy_pass(
         idle_timeout_sec=idle_timeout_sec,
         stdin_text=None,
         cwd=repo_root,
+        active_pid_path=out_dir / f".active-pass-{pass_name}.pid.json",
+        raw_log_path=raw_jsonl,
+        stderr_log_path=stderr_log,
     )
 
-    raw_jsonl.write_text("".join(stdout_lines), encoding="utf-8")
-    stderr_log.write_text("".join(stderr_lines), encoding="utf-8")
+    if not raw_jsonl.is_file():
+        raw_jsonl.write_text("".join(stdout_lines), encoding="utf-8")
+    if not stderr_log.is_file():
+        stderr_log.write_text("".join(stderr_lines), encoding="utf-8")
     _record_pass_exec_meta(out_dir, pass_name, rc, termination_reason)
 
     if termination_reason is not None or rc != 0:
@@ -3107,6 +3181,10 @@ def _record_g4_outcome(
                 report["review_gate_status"] = "BLOCKED"
                 if err_msg not in report.setdefault("errors", []):
                     report["errors"].append(err_msg)
+                if ledger_path is not None and not ledger_path.is_file():
+                    missing_err = f"Missing required ledger.json at {ledger_path}"
+                    if missing_err not in report["errors"]:
+                        report["errors"].append(missing_err)
                 if write_outputs_cb is not None:
                     write_outputs_cb()
                 if ledger_corr is not None and ledger_path is not None:
@@ -3150,6 +3228,7 @@ def _record_g4_outcome(
                 if b_err not in report.setdefault("errors", []):
                     report["errors"].append(b_err)
 
+        ledger_missing = ledger_path is not None and not ledger_path.is_file()
         ledger: dict[str, Any] | None = None
         res_meta: Any = None
         if ledger_path is not None and ledger_path.is_file():
@@ -3172,12 +3251,21 @@ def _record_g4_outcome(
                 and inflight_ent.get("candidate_sha") != candidate_sha
             ):
                 stale_reservation = True
-            if ledger is not None:
+            if ledger_missing:
+                was_reclaimed = True
+                stale_reservation = True
+            elif ledger is not None:
                 if res_meta is None:
                     was_reclaimed = True
                     stale_reservation = True
                 elif not _is_matching_ledger_reservation(ledger, res_meta, candidate_sha):
                     stale_reservation = True
+        elif ledger_missing:
+            effective_gate_status = "BLOCKED"
+            report["review_gate_status"] = "BLOCKED"
+            missing_err = f"Missing required ledger.json at {ledger_path}"
+            if missing_err not in report.setdefault("errors", []):
+                report["errors"].append(missing_err)
 
         if stale_reservation:
             if ledger is not None:
@@ -3353,9 +3441,11 @@ def _record_g4_outcome(
                 with task_runner._ledger_lock(ledger_path):
                     return _update_locked()
             return _update_locked()
-    if ledger_path is not None and ledger_path.is_file():
-        with task_runner._ledger_lock(ledger_path):
-            return _update_locked()
+    if ledger_path is not None:
+        if ledger_path.is_file():
+            with task_runner._ledger_lock(ledger_path):
+                return _update_locked()
+        return _update_locked()
     return None
 
 

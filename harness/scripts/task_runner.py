@@ -2825,6 +2825,45 @@ def _consolidate_partial_passes_for_reclaim(
     return valid_passes, findings_list, test_issues, unverified, sha_mismatch_err
 
 
+def _materialize_tracker_legacy_counts(tracker: dict[str, Any]) -> None:
+    """Snapshot unmaterialized legacy round and packet counts before native mutations."""
+    imp_rounds = _extract_legacy_rounds_by_source(tracker)
+    if imp_rounds:
+        tracker["imported_legacy_rounds"] = imp_rounds
+    imp_packets = _extract_legacy_nested_by_source(
+        tracker,
+        imported_key="imported_legacy_packets",
+        counts_key="packet_rounds",
+        keyed_fn=_native_tracker_packet_round_dirs,
+    )
+    if imp_packets:
+        tracker["imported_legacy_packets"] = imp_packets
+
+
+def _cleanup_active_reviewer_children(out_dir: Path | None) -> bool:
+    """Verify/terminate active reviewer subprocesses recorded in `.active-pass-*.pid.json`."""
+    if out_dir is None or not out_dir.is_dir():
+        return True
+    for pid_file in sorted(out_dir.glob(".active-pass-*.pid.json")):
+        pid_data = _read_optional_json_dict(pid_file)
+        if not isinstance(pid_data, dict):
+            return False
+        raw_c_pid = pid_data.get("pid")
+        child_pid = int(raw_c_pid) if is_strict_int(raw_c_pid) and raw_c_pid > 0 else None
+        if child_pid is None:
+            return False
+        raw_c_ct = pid_data.get("process_create_time")
+        child_ct = int(raw_c_ct) if is_strict_int(raw_c_ct) else None
+        c_alive, c_actual_ct = get_process_identity(child_pid)
+        c_dead_or_reused = (not c_alive) or (
+            child_ct is not None and c_actual_ct is not None and c_actual_ct != child_ct
+        )
+        if not c_dead_or_reused and not terminate_matching_process_tree(child_pid, child_ct):
+            return False
+        pid_file.unlink(missing_ok=True)
+    return True
+
+
 def _recompute_tracker_rounds(tracker: dict[str, Any]) -> None:
     imp_rounds = _extract_legacy_rounds_by_source(tracker)
     tracker["completed_rounds"] = len(_native_tracker_round_dirs(tracker)) + sum(
@@ -3081,6 +3120,9 @@ def reclaim_stale_g4_reservations(
                     continue
                 reclaim_reason = "hard_timeout"
 
+            if not _cleanup_active_reviewer_children(out_dir):
+                continue
+
             r_sha_raw = _pick("candidate_sha")
             r_sha = str(r_sha_raw).strip() if isinstance(r_sha_raw, str) and r_sha_raw.strip() else None
             pkt_epoch_raw = _pick("packet_epoch")
@@ -3125,6 +3167,7 @@ def reclaim_stale_g4_reservations(
                 gate_status = str(consol_obj.get("review_gate_status") or "BLOCKED")
                 eff_sha = str(consol_obj.get("revision_sha") or r_sha or "").strip() or r_sha
                 if owner_t is not None and owner_t_path is not None:
+                    _materialize_tracker_legacy_counts(owner_t)
                     if res_id:
                         att_ent: dict[str, Any] = {
                             "candidate_sha": eff_sha,
@@ -3254,6 +3297,7 @@ def reclaim_stale_g4_reservations(
 
                 refund_t = (popped_t is not None) and not t_already_reclaimed
                 if owner_t is not None and owner_t_path is not None:
+                    _materialize_tracker_legacy_counts(owner_t)
                     if res_id and not t_already_reclaimed:
                         att_ent = {
                             "candidate_sha": r_sha,
@@ -3355,6 +3399,7 @@ def reclaim_stale_g4_reservations(
                     mutated_ledger = True
 
             if owner_t is not None and owner_t_path is not None:
+                _materialize_tracker_legacy_counts(owner_t)
                 if res_id:
                     att_ent = {
                         "candidate_sha": r_sha,

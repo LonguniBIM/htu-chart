@@ -8180,6 +8180,300 @@ def test_corrupt_tracker_without_ledger_and_active_reservation_id_returns_stale_
     assert (out_no_res / "consolidated-review.json").is_file()
 
 
+def test_watchdog_tracks_active_pid_and_cleans_up_on_exit(tmp_path: Path) -> None:
+    """_run_subprocess_with_watchdog writes active_pid_path while running and unlinks on exit."""
+    active_pid_path = tmp_path / ".active-pass-pass1.pid.json"
+    observed_path = tmp_path / "observed_pid.json"
+    script = tmp_path / "check_active_pid.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json, os, pathlib, time",
+                f"pid_file = pathlib.Path({str(active_pid_path)!r})",
+                f"obs_file = pathlib.Path({str(observed_path)!r})",
+                "deadline = time.monotonic() + 5.0",
+                "while not pid_file.is_file() and time.monotonic() < deadline:",
+                "    time.sleep(0.02)",
+                "if pid_file.is_file():",
+                "    data = json.loads(pid_file.read_text(encoding='utf-8'))",
+                "    data['self_pid'] = os.getpid()",
+                "    obs_file.write_text(json.dumps(data), encoding='utf-8')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc, _stdout, _stderr, term_reason = codex_room_review._run_subprocess_with_watchdog(
+        [sys.executable, "-u", str(script)],
+        pass_name="pass1",
+        timeout_sec=10.0,
+        idle_timeout_sec=10.0,
+        active_pid_path=active_pid_path,
+    )
+    assert rc == 0
+    assert term_reason is None
+    assert observed_path.is_file()
+    obs = json.loads(observed_path.read_text(encoding="utf-8"))
+    assert obs["pid"] == obs["self_pid"]
+    assert obs["pass_name"] == "pass1"
+    assert not active_pid_path.exists()
+
+    # Timeout case also cleans up active_pid_path and flushes termination_reason to stderr_log_path.
+    hang_script = tmp_path / "hang_pass.py"
+    hang_script.write_text("import time; time.sleep(30.0)\n", encoding="utf-8")
+    timeout_pid_path = tmp_path / ".active-pass-pass2.pid.json"
+    timeout_raw = tmp_path / "pass2.raw.jsonl"
+    timeout_stderr = tmp_path / "pass2.stderr.log"
+    _rc_to, _out_to, err_to, term_to = codex_room_review._run_subprocess_with_watchdog(
+        [sys.executable, "-u", str(hang_script)],
+        pass_name="pass2",
+        timeout_sec=0.2,
+        idle_timeout_sec=0.2,
+        active_pid_path=timeout_pid_path,
+        raw_log_path=timeout_raw,
+        stderr_log_path=timeout_stderr,
+    )
+    assert term_to is not None
+    assert not timeout_pid_path.exists()
+    assert timeout_raw.is_file()
+    assert term_to in timeout_stderr.read_text(encoding="utf-8")
+    assert term_to in "".join(err_to)
+
+
+def test_watchdog_streams_raw_jsonl_while_running_and_reclaim_bills(
+    tmp_path: Path,
+) -> None:
+    """P1-001: _run_subprocess_with_watchdog streams raw_log_path/stderr_log_path live before exit."""
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import schema_utils, task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p1001_stream", qualified_routes=[])
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-STREAM-01", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    att_dir = repo_dir / "harness" / "runs" / "T-STREAM-01" / "attempts" / f"att1-{sha1[:12]}"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    raw_log = att_dir / "pass1.raw.jsonl"
+    stderr_log = att_dir / "pass1.stderr.log"
+    active_pid_path = att_dir / ".active-pass-pass1.pid.json"
+    emitted_flag = tmp_path / "stream_emitted.flag"
+
+    script = tmp_path / "streaming_reviewer.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json, pathlib, sys, time",
+                "print(json.dumps({'type': 'turn.completed', 'usage': "
+                "{'input_tokens': 1000000, 'cached_input_tokens': 0, 'output_tokens': 0}}), flush=True)",
+                "print('live stderr line', file=sys.stderr, flush=True)",
+                f"pathlib.Path({str(emitted_flag)!r}).write_text('1', encoding='utf-8')",
+                "time.sleep(30.0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result_box: list[tuple[int, list[str], list[str], str | None]] = []
+
+    def _run_wd() -> None:
+        result_box.append(
+            codex_room_review._run_subprocess_with_watchdog(
+                [sys.executable, "-u", str(script)],
+                pass_name="pass1",
+                timeout_sec=30.0,
+                idle_timeout_sec=30.0,
+                active_pid_path=active_pid_path,
+                raw_log_path=raw_log,
+                stderr_log_path=stderr_log,
+            )
+        )
+
+    th = threading.Thread(target=_run_wd)
+    th.start()
+    try:
+        deadline = time.monotonic() + 10.0
+        while not (
+            emitted_flag.is_file()
+            and active_pid_path.is_file()
+            and raw_log.is_file()
+            and "turn.completed" in raw_log.read_text(encoding="utf-8")
+            and stderr_log.is_file()
+            and "live stderr line" in stderr_log.read_text(encoding="utf-8")
+        ) and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        # Assert streamed logs are already flushed to disk WHILE the subprocess is still alive.
+        assert active_pid_path.is_file()
+        pid_meta = json.loads(active_pid_path.read_text(encoding="utf-8"))
+        alive, _ = schema_utils.get_process_identity(pid_meta["pid"])
+        assert alive is True
+        assert "turn.completed" in raw_log.read_text(encoding="utf-8")
+        assert "live stderr line" in stderr_log.read_text(encoding="utf-8")
+    finally:
+        if active_pid_path.is_file():
+            pid_meta = json.loads(active_pid_path.read_text(encoding="utf-8"))
+            schema_utils.terminate_matching_process_tree(
+                pid_meta["pid"], pid_meta["process_create_time"]
+            )
+        th.join(timeout=10.0)
+
+    assert not active_pid_path.exists()
+    assert len(result_box) == 1
+
+    # Reclaim with dead wrapper PID bills the streamed usage into ledger.json.
+    dead_proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    dead_proc.wait(timeout=10)
+    now_dt = datetime.now(timezone.utc)
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+    res_id = f"{dead_proc.pid}-stream-reclaim"
+    (att_dir / ".dispatch-started.json").write_text(
+        json.dumps({"reservation_id": res_id, "candidate_sha": sha1}), encoding="utf-8"
+    )
+    (att_dir / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_proc.pid,
+                "process_create_time": 111222,
+                "reservation_id": res_id,
+                "candidate_sha": sha1,
+                "hard_deadline_utc": future_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    trk_path = task_runner.default_g4_tracker_path("T-STREAM-01", repo_root=repo_dir)
+    trk = task_runner.load_g4_tracker(trk_path, task_id="T-STREAM-01")
+    trk["in_flight"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": task_runner._norm_attempt_dir(att_dir),
+        "pid": dead_proc.pid,
+        "process_create_time": 111222,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(trk_path, trk)
+
+    led = task_runner.load_ledger(ledger_path)
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": sha1,
+            "out_dir": task_runner._norm_attempt_dir(att_dir),
+            "packet_version": 1,
+            "task_id": "T-STREAM-01",
+            "base_sha": "0" * 40,
+            "pid": dead_proc.pid,
+            "process_create_time": 111222,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led)
+
+    task_runner.reclaim_stale_g4_reservations(
+        tracker_path=trk_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att_dir.parent],
+        repo_root=repo_dir,
+        now_utc=now_dt,
+    )
+    led_after = task_runner.load_ledger(ledger_path)
+    assert led_after["spent_api_equiv_usd"] == pytest.approx(2.50, abs=1e-6)
+
+
+def test_record_g4_outcome_valid_tracker_missing_ledger_returns_stale_without_outputs(
+    tmp_path: Path,
+) -> None:
+    """P1-003: Valid tracker + non-None missing ledger_path fails closed as STALE_RESERVATION."""
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p1003", qualified_routes=[])
+    trk_path = task_runner.default_g4_tracker_path("T-P1003", repo_root=repo_dir)
+    out_dir = repo_dir / "harness" / "runs" / "T-P1003" / "attempts" / f"att1-{sha1[:12]}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res_id = "res-p1003-missing-ledger"
+
+    trk = task_runner.load_g4_tracker(trk_path, task_id="T-P1003")
+    trk["completed_rounds"] = 1
+    trk["packet_rounds"] = {"v1": 1}
+    trk["in_flight"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": task_runner._norm_attempt_dir(out_dir),
+        "packet_epoch": "v1",
+    }
+    task_runner.save_g4_tracker(trk_path, trk)
+
+    missing_ledger = repo_dir / "harness" / "runs" / "T-P1003" / "ledger.json"
+    assert not missing_ledger.exists()
+
+    states_ok = {
+        "pass1": codex_room_review.PassState(pass_name="pass1", lens="correctness_and_tests"),
+        "pass2": codex_room_review.PassState(pass_name="pass2", lens="security_and_invariants"),
+    }
+    report = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    assert report["review_gate_status"] == "PASSED"
+
+    res = codex_room_review._record_g4_outcome(
+        trk_path,
+        missing_ledger,
+        res_id,
+        task_id="T-P1003",
+        git_top=repo_dir,
+        out_dir=out_dir,
+        candidate_sha=sha1,
+        report=report,
+        states=states_ok,
+        reused_passes=[],
+        active_backend="codex",
+        active_model="gpt-6.1-sol",
+        primary_model="gpt-6.1-sol",
+        route_models_by_tag={},
+        write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_dir, report),
+    )
+    assert res == "STALE_RESERVATION"
+    assert not (out_dir / "consolidated-review.json").exists()
+    assert not (out_dir / "consolidated-review.md").exists()
+    trk_after = task_runner.load_g4_tracker(trk_path)
+    assert trk_after["completed_rounds"] == 1
+    assert trk_after["packet_rounds"] == {"v1": 1}
+
+    # With reservation_id=None and non-None missing ledger_path, must still fail closed as BLOCKED.
+    out_dir_no_res = repo_dir / "harness" / "runs" / "T-P1003" / "attempts" / f"att2-{sha1[:12]}"
+    out_dir_no_res.mkdir(parents=True, exist_ok=True)
+    report_no_res = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    codex_room_review._record_g4_outcome(
+        trk_path,
+        missing_ledger,
+        None,
+        task_id="T-P1003",
+        git_top=repo_dir,
+        out_dir=out_dir_no_res,
+        candidate_sha=sha1,
+        report=report_no_res,
+        states=states_ok,
+        reused_passes=[],
+        active_backend="codex",
+        active_model="gpt-6.1-sol",
+        primary_model="gpt-6.1-sol",
+        route_models_by_tag={},
+        write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_dir_no_res, report_no_res),
+    )
+    assert report_no_res["review_gate_status"] == "BLOCKED"
+    assert any("ledger" in err.lower() for err in report_no_res["errors"])
+
+
+
 
 
 

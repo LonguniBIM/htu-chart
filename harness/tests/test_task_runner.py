@@ -2844,6 +2844,283 @@ def test_record_replan_refuses_orphan_live_or_legacy_attempt_lock_with_empty_map
     assert led_dry["packet_version"] == 2
 
 
+def test_reclaim_dead_wrapper_terminates_live_active_child_and_refuses_unkillable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-002/P2-001: dead wrapper PID kills live .active-pass-*.pid.json child or refuses reclaim."""
+    from datetime import datetime, timedelta, timezone
+
+    base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    dead_proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    dead_proc.wait(timeout=10)
+    dead_pid = int(dead_proc.pid)
+
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-orphan-child"
+    (att1 / ".dispatch-started.json").write_text(
+        json.dumps({"reservation_id": res_id, "candidate_sha": base_sha}),
+        encoding="utf-8",
+    )
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "reservation_id": res_id,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    active_pid_file = att1 / ".active-pass-pass1.pid.json"
+    active_pid_file.write_text(
+        json.dumps({"pid": 42420, "process_create_time": 777888, "pass_name": "pass1"}),
+        encoding="utf-8",
+    )
+
+    led["state"] = "REVIEW_FROZEN_G4"
+    led["candidate_sha"] = base_sha
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["in_flight"][res_id] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    state = {"child_alive": True, "allow_kill": False, "term_calls": []}
+
+    def _fake_identity(pid: int) -> tuple[bool, int | None]:
+        if pid == dead_pid:
+            return False, None
+        if pid == 42420:
+            return (True, 777888) if state["child_alive"] else (False, None)
+        return False, None
+
+    def _fake_terminate(pid: int, ct: int | None) -> bool:
+        state["term_calls"].append((pid, ct))
+        if state["allow_kill"] and pid == 42420 and ct == 777888:
+            state["child_alive"] = False
+            return True
+        return False
+
+    monkeypatch.setattr(task_runner, "get_process_identity", _fake_identity)
+    monkeypatch.setattr(task_runner, "terminate_matching_process_tree", _fake_terminate)
+
+    # Subcase 1: child refuses to die -> fail closed, preserve in_flight and active pid file.
+    res_fail = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert res_fail["reclaimed"] == []
+    assert state["term_calls"] == [(42420, 777888)]
+    assert active_pid_file.is_file()
+    assert res_id in task_runner.load_g4_tracker(t_path)["in_flight"]
+    assert res_id in task_runner.load_ledger(ledger_path)["active_g4_reservations"]
+
+    # Subcase 2: child terminates cleanly -> unlink active pid file and reclaim Stage C.
+    state["allow_kill"] = True
+    state["term_calls"].clear()
+    res_ok = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert state["term_calls"] == [(42420, 777888)]
+    assert not active_pid_file.exists()
+    assert len(res_ok["reclaimed"]) == 1
+    assert task_runner.load_g4_tracker(t_path)["in_flight"] == {}
+    assert task_runner.load_ledger(ledger_path)["active_g4_reservations"] == {}
+
+    # Subcase 3: corrupt .active-pass-*.pid.json fails closed without reclaiming.
+    att2 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att2-{base_sha[:12]}"
+    att2.mkdir(parents=True, exist_ok=True)
+    res_id_2 = f"{dead_pid}-corrupt-active-pid"
+    (att2 / ".dispatch-started.json").write_text(
+        json.dumps({"reservation_id": res_id_2, "candidate_sha": base_sha}),
+        encoding="utf-8",
+    )
+    (att2 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "reservation_id": res_id_2,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    corrupt_pid_file = att2 / ".active-pass-pass1.pid.json"
+    corrupt_pid_file.write_text("{corrupt", encoding="utf-8")
+    led2 = task_runner.load_ledger(ledger_path)
+    led2["state"] = "REVIEW_FROZEN_G4"
+    led2["active_g4_reservations"] = {
+        res_id_2: {
+            "candidate_sha": base_sha,
+            "out_dir": task_runner._norm_attempt_dir(att2),
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led2)
+    t_data2 = task_runner.load_g4_tracker(t_path)
+    t_data2["in_flight"][res_id_2] = {
+        "candidate_sha": base_sha,
+        "out_dir": task_runner._norm_attempt_dir(att2),
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_path, t_data2)
+    res_corrupt = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att2.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert res_corrupt["reclaimed"] == []
+    assert corrupt_pid_file.is_file()
+    assert res_id_2 in task_runner.load_g4_tracker(t_path)["in_flight"]
+    assert res_id_2 in task_runner.load_ledger(ledger_path)["active_g4_reservations"]
+
+
+def test_reclaim_stage_b_consolidated_preserves_unmaterialized_legacy_rounds(
+    tmp_path: Path,
+) -> None:
+    """P2-002: Stage B CONSOLIDATED reclaim snapshots legacy rounds before inserting attempt."""
+    from datetime import datetime, timedelta, timezone
+
+    base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    dead_proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    dead_proc.wait(timeout=10)
+    dead_pid = int(dead_proc.pid)
+
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-stage-b-legacy"
+
+    (att1 / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": base_sha,
+                "review_gate_status": "PASSED",
+                "passes_completed": 2,
+                "blocking_open_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    led["state"] = "REVIEW_FROZEN_G4"
+    led["candidate_sha"] = base_sha
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["completed_rounds"] = 2
+    t_data["packet_rounds"] = {"v1": 2}
+    t_data["in_flight"][res_id] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att1,
+        "packet_epoch": "v1",
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    res = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert len(res["reclaimed"]) == 1
+    assert res["reclaimed"][0]["stage"] == "CONSOLIDATED"
+    t_after = task_runner.load_g4_tracker(t_path)
+    assert t_after["completed_rounds"] == 3
+    assert t_after["packet_rounds"]["v1"] == 3
+
+
+
 
 
 
