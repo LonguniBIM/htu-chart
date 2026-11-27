@@ -2984,6 +2984,25 @@ def _has_prior_blocking_review(
     return False
 
 
+def _is_matching_ledger_reservation(
+    ledger: dict[str, Any], res_meta: Any, candidate_sha: str
+) -> bool:
+    """Return True if ``res_meta`` matches the ledger's active epoch, SHA, and G4 state."""
+    if not isinstance(res_meta, dict):
+        return False
+    raw_l_pv = ledger.get("packet_version", 1)
+    raw_r_pv = res_meta.get("packet_version", -1)
+    if not is_strict_int(raw_l_pv) or not is_strict_int(raw_r_pv):
+        return False
+    return (
+        res_meta.get("candidate_sha") == candidate_sha
+        and int(raw_l_pv) == int(raw_r_pv)
+        and str(ledger.get("task_id", "")) == str(res_meta.get("task_id", ""))
+        and str(ledger.get("base_sha", "")) == str(res_meta.get("base_sha", ""))
+        and ledger.get("state") in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
+    )
+
+
 def _record_g4_outcome(
     tracker_path: Path | None,
     ledger_path: Path | None,
@@ -3034,34 +3053,72 @@ def _record_g4_outcome(
                 tracker = task_runner.load_g4_tracker(tracker_path)
             except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
                 err_msg = f"Corrupt g4-tracker.json at {tracker_path}: {exc}"
+                ledger_corr: dict[str, Any] | None = None
+                if ledger_path is not None and ledger_path.is_file():
+                    ledger_corr = task_runner.load_ledger(ledger_path, repo_root=git_top)
+                    _apply_bill_entries_in_memory(ledger_corr, bill_entries)
+                    res_meta_corr: Any = None
+                    was_reclaimed_corr = False
+                    stale_corr = False
+                    if reservation_id is not None:
+                        res_meta_corr = ledger_corr.setdefault(
+                            "active_g4_reservations", {}
+                        ).pop(reservation_id, None)
+                        if res_meta_corr is None:
+                            was_reclaimed_corr = True
+                            stale_corr = True
+                        elif not _is_matching_ledger_reservation(
+                            ledger_corr, res_meta_corr, candidate_sha
+                        ):
+                            stale_corr = True
+                    if stale_corr:
+                        spent = float(ledger_corr.get("spent_api_equiv_usd", 0.0))
+                        limit = float(ledger_corr.get("budget_limit_usd", 0.0))
+                        reserved = task_runner._active_reserved_usd(ledger_corr)
+                        committed = round(spent + reserved, 8)
+                        if ledger_corr.get("state") == "PAUSED_BUDGET" or (
+                            limit > 0 and committed > round(limit, 8)
+                        ):
+                            ledger_corr["state"] = "PAUSED_BUDGET"
+                        task_runner._append_event(
+                            ledger_corr,
+                            "G4_STALE_RESERVATION_IGNORED",
+                            {
+                                "candidate_sha": candidate_sha,
+                                "reservation_id": reservation_id,
+                                "reclaimed": was_reclaimed_corr,
+                                "tracker_corrupt": True,
+                                "tracker_error": err_msg,
+                                "ledger_packet_version": ledger_corr.get("packet_version"),
+                                "ledger_state": ledger_corr.get("state"),
+                                "reservation": res_meta_corr,
+                            },
+                        )
+                        task_runner.save_ledger(ledger_path, ledger_corr)
+                        return "STALE_RESERVATION"
+
                 report["review_gate_status"] = "BLOCKED"
                 if err_msg not in report.setdefault("errors", []):
                     report["errors"].append(err_msg)
                 if write_outputs_cb is not None:
                     write_outputs_cb()
-                if ledger_path is not None and ledger_path.is_file():
-                    ledger = task_runner.load_ledger(ledger_path, repo_root=git_top)
-                    _apply_bill_entries_in_memory(ledger, bill_entries)
-                    if reservation_id is not None:
-                        ledger.setdefault("active_g4_reservations", {}).pop(
-                            reservation_id, None
-                        )
-                    spent = float(ledger.get("spent_api_equiv_usd", 0.0))
-                    limit = float(ledger.get("budget_limit_usd", 0.0))
-                    reserved = task_runner._active_reserved_usd(ledger)
+                if ledger_corr is not None and ledger_path is not None:
+                    spent = float(ledger_corr.get("spent_api_equiv_usd", 0.0))
+                    limit = float(ledger_corr.get("budget_limit_usd", 0.0))
+                    reserved = task_runner._active_reserved_usd(ledger_corr)
                     committed = round(spent + reserved, 8)
-                    ledger["state"] = (
+                    ledger_corr["state"] = (
                         "PAUSED_BUDGET"
                         if (limit > 0 and committed > round(limit, 8))
                         else "BLOCKED"
                     )
-                    ledger["last_g4_candidate_sha"] = candidate_sha
-                    ledger["last_g4_status"] = "BLOCKED"
+                    ledger_corr["last_g4_candidate_sha"] = candidate_sha
+                    ledger_corr["last_g4_status"] = "BLOCKED"
                     task_runner._append_event(
-                        ledger, "G4_TRACKER_CORRUPT_BLOCKED", {"error": err_msg}
+                        ledger_corr, "G4_TRACKER_CORRUPT_BLOCKED", {"error": err_msg}
                     )
-                    task_runner.save_ledger(ledger_path, ledger)
-                    return str(ledger["state"])
+                    task_runner.save_ledger(ledger_path, ledger_corr)
+                    return str(ledger_corr["state"])
                 return None
 
             prior_union = task_runner.collect_g4_attempt_union(
@@ -3112,27 +3169,11 @@ def _record_g4_outcome(
                 if res_meta is None:
                     was_reclaimed = True
                     stale_reservation = True
-                else:
-                    meta_ok = (
-                        isinstance(res_meta, dict)
-                        and res_meta.get("candidate_sha") == candidate_sha
-                        and int(ledger.get("packet_version", 1))
-                        == int(res_meta.get("packet_version", -1))
-                        and str(ledger.get("task_id", "")) == str(res_meta.get("task_id", ""))
-                        and str(ledger.get("base_sha", "")) == str(res_meta.get("base_sha", ""))
-                        and ledger.get("state")
-                        in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
-                    )
-                    if not meta_ok:
-                        stale_reservation = True
+                elif not _is_matching_ledger_reservation(ledger, res_meta, candidate_sha):
+                    stale_reservation = True
 
         if stale_reservation:
             if ledger is not None:
-                if not was_reclaimed and effective_gate_status in {
-                    "PASSED",
-                    "CHANGES_REQUESTED",
-                }:
-                    ledger["g4_rounds_total"] = int(ledger.get("g4_rounds_total", 0)) + 1
                 spent = float(ledger.get("spent_api_equiv_usd", 0.0))
                 limit = float(ledger.get("budget_limit_usd", 0.0))
                 reserved = task_runner._active_reserved_usd(ledger)
@@ -3159,6 +3200,29 @@ def _record_g4_outcome(
                 task_runner.save_g4_tracker(tracker_path, tracker)
             return "STALE_RESERVATION"
 
+        prior_changes_requested = (
+            "CHANGES_REQUESTED" in prior_sha_statuses
+            or _has_prior_blocking_review(
+                attempt_roots, candidate_sha, resume_dir=resume_dir
+            )
+            or (
+                ledger is not None
+                and ledger.get("last_g4_candidate_sha") == candidate_sha
+                and ledger.get("last_g4_status") == "CHANGES_REQUESTED"
+            )
+        )
+        blocked_by_prior_cr = False
+        if effective_gate_status == "PASSED" and prior_changes_requested:
+            blocked_by_prior_cr = True
+            effective_gate_status = "BLOCKED"
+            report["review_gate_status"] = "BLOCKED"
+            prior_err = (
+                f"Prior blocking review or CHANGES_REQUESTED exists for candidate "
+                f"{candidate_sha[:12]}; refusing PASSED."
+            )
+            if prior_err not in report.setdefault("errors", []):
+                report["errors"].append(prior_err)
+
         if write_outputs_cb is not None and not write_outputs_cb():
             effective_gate_status = "BLOCKED"
             report["review_gate_status"] = "BLOCKED"
@@ -3173,16 +3237,6 @@ def _record_g4_outcome(
             committed = round(spent + reserved, 8)
             budget_exceeded = ledger.get("state") == "PAUSED_BUDGET" or (
                 limit > 0 and committed > round(limit, 8)
-            )
-            prior_changes_requested = (
-                "CHANGES_REQUESTED" in prior_sha_statuses
-                or _has_prior_blocking_review(
-                    attempt_roots, candidate_sha, resume_dir=resume_dir
-                )
-                or (
-                    ledger.get("last_g4_candidate_sha") == candidate_sha
-                    and ledger.get("last_g4_status") == "CHANGES_REQUESTED"
-                )
             )
             if effective_gate_status in {"PASSED", "CHANGES_REQUESTED"}:
                 ledger["g4_rounds_in_packet"] = (
@@ -3206,21 +3260,20 @@ def _record_g4_outcome(
                     },
                 )
             elif effective_gate_status == "PASSED":
-                if prior_changes_requested:
-                    ledger["candidate_sha"] = None
-                    ledger["state"] = "BLOCKED"
-                    ledger["last_g4_status"] = "BLOCKED"
-                    task_runner._append_event(
-                        ledger,
-                        "G4_BLOCKED_PRIOR_CHANGES_REQUESTED",
-                        {"candidate_sha": candidate_sha},
-                    )
-                else:
-                    ledger["candidate_sha"] = candidate_sha
-                    ledger["state"] = "READY_FOR_ACCEPTANCE"
-                    task_runner._append_event(
-                        ledger, "G4_PASSED", {"candidate_sha": candidate_sha}
-                    )
+                ledger["candidate_sha"] = candidate_sha
+                ledger["state"] = "READY_FOR_ACCEPTANCE"
+                task_runner._append_event(
+                    ledger, "G4_PASSED", {"candidate_sha": candidate_sha}
+                )
+            elif blocked_by_prior_cr:
+                ledger["candidate_sha"] = None
+                ledger["state"] = "BLOCKED"
+                ledger["last_g4_status"] = "BLOCKED"
+                task_runner._append_event(
+                    ledger,
+                    "G4_BLOCKED_PRIOR_CHANGES_REQUESTED",
+                    {"candidate_sha": candidate_sha},
+                )
             elif effective_gate_status == "CHANGES_REQUESTED":
                 ledger["candidate_sha"] = None
                 ledger["consecutive_failed_candidates"] = (

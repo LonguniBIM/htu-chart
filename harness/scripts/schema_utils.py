@@ -566,13 +566,11 @@ def terminate_matching_process_tree(pid: int, expected_create_time: int | None) 
         else:
             try:
                 os.killpg(int(pid), signal.SIGKILL)
-            except ProcessLookupError:
-                return True
             except OSError:
                 try:
                     os.kill(int(pid), signal.SIGKILL)
                 except ProcessLookupError:
-                    return True
+                    pass
     except (OSError, subprocess.TimeoutExpired):
         pass
 

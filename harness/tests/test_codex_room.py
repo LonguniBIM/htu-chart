@@ -4229,7 +4229,7 @@ def test_g4_stale_reservation_ignored_after_replan_barrier(
     assert led_after["state"] == "ACTIVE_PEER_G1"
     assert led_after["candidate_sha"] is None
     assert led_after["g4_rounds_in_packet"] == 0
-    assert led_after["g4_rounds_total"] == 1
+    assert led_after["g4_rounds_total"] == 0
     assert led_after["spent_api_equiv_usd"] == pytest.approx(0.074, abs=1e-6)
     assert any(ev.get("kind") == "G4_STALE_RESERVATION_IGNORED" for ev in led_after["events"])
 
@@ -7626,6 +7626,336 @@ def test_sr02_hard_deadline_kills_live_child_and_early_provenance_persists(
     assert prov1["lens"] == "correctness_and_tests"
     assert prov1["backend"] == "codex"
     assert prov1["model"] == "gpt-6.1-sol"
+
+
+def test_p1_001_reclaimed_archived_pass_blocker_blocks_ledgerless_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archived pass1.codex-failed.json blocker persists through reclaim & blocks ledgerless APPROVE."""
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p1001_arch", qualified_routes=[])
+    _install_counting_codex_stub(tmp_path, monkeypatch, sha1, emit_usage=False)
+    dead_pid = _spawn_exited_pid()
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    att1 = repo_dir / "harness" / "runs" / "T-P1001-NOLOG" / "attempts" / f"att1-{sha1[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-p1001-1"
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 555666777,
+                "reservation_id": res_id,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": sha1,
+                "task_id": "T-P1001-NOLOG",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att1 / ".dispatch-started.json").write_text(
+        json.dumps(
+            {
+                "reservation_id": res_id,
+                "dispatched_at_utc": past_iso,
+                "candidate_sha": sha1,
+                "base_sha": "0" * 40,
+            }
+        ),
+        encoding="utf-8",
+    )
+    blocker = _sample_finding("P1-ARCH-01", "high", "Archived pass blocker bug")
+    archived_p1 = _sample_pass(
+        sha1,
+        "correctness_and_tests",
+        verdict="CHANGES_REQUESTED",
+        findings=[blocker],
+    )
+    (att1 / "pass1.codex-failed.json").write_text(json.dumps(archived_p1), encoding="utf-8")
+
+    trk_path = task_runner.default_g4_tracker_path("T-P1001-NOLOG", repo_root=repo_dir)
+    trk = task_runner.load_g4_tracker(trk_path, task_id="T-P1001-NOLOG")
+    trk["in_flight"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 555666777,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    trk["sha_invocations"][sha1] = 1
+    task_runner.save_g4_tracker(trk_path, trk)
+
+    # Re-run WITHOUT a ledger using clean APPROVE stubs -> must fail closed, never PASSED.
+    att2 = repo_dir / "harness" / "runs" / "T-P1001-NOLOG" / "attempts" / f"att2-{sha1[:12]}"
+    rc2 = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-P1001-NOLOG",
+            "--out-dir",
+            str(att2),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc2 == 2
+    rep1 = json.loads((att1 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep1["review_gate_status"] == "BLOCKED_INFRA"
+    assert rep1["blocking_open_count"] >= 1
+    assert any(f.get("id") == "P1-ARCH-01" for f in rep1["consolidated_findings"])
+
+    rep2 = json.loads((att2 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep2["review_gate_status"] == "BLOCKED"
+
+    # Also verify _record_g4_outcome directly in ledgerless mode when APPROVE passes complete.
+    att3 = repo_dir / "harness" / "runs" / "T-P1001-NOLOG" / "attempts" / f"att3-{sha1[:12]}"
+    att3.mkdir(parents=True, exist_ok=True)
+    trk3 = task_runner.load_g4_tracker(trk_path)
+    trk3["in_flight"]["res-direct-nolog"] = {
+        "candidate_sha": sha1,
+        "out_dir": task_runner._norm_attempt_dir(att3),
+    }
+    task_runner.save_g4_tracker(trk_path, trk3)
+    direct_report = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    assert direct_report["review_gate_status"] == "PASSED"
+    states_ok = {
+        "pass1": codex_room_review.PassState(pass_name="pass1", lens="correctness_and_tests"),
+        "pass2": codex_room_review.PassState(pass_name="pass2", lens="security_and_invariants"),
+    }
+    codex_room_review._record_g4_outcome(
+        trk_path,
+        None,
+        "res-direct-nolog",
+        task_id="T-P1001-NOLOG",
+        git_top=repo_dir,
+        out_dir=att3,
+        candidate_sha=sha1,
+        report=direct_report,
+        states=states_ok,
+        reused_passes=[],
+        active_backend="codex",
+        active_model="gpt-6.1-sol",
+        primary_model="gpt-6.1-sol",
+        route_models_by_tag={},
+        write_outputs_cb=lambda: codex_room_review._write_once_outputs(att3, direct_report),
+    )
+    assert direct_report["review_gate_status"] == "BLOCKED"
+    rep3 = json.loads((att3 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep3["review_gate_status"] == "BLOCKED"
+    trk_after = task_runner.load_g4_tracker(trk_path)
+    assert trk_after["attempts"]["res-direct-nolog"]["status"] == "BLOCKED"
+
+
+def test_p1_005_corrupt_tracker_with_mismatched_reservation_preserves_active_peer_g1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Corrupt g4-tracker.json + stale/epoch-mismatched reservation preserves ACTIVE_PEER_G1."""
+    import threading
+    import time
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p1005", qualified_routes=[])
+    entered_flag = tmp_path / "p1005_entered.flag"
+    release_flag = tmp_path / "p1005_release.flag"
+    fake_codex = tmp_path / "fake_codex_p1005.py"
+    prefix = _write_fake_codex_script(
+        fake_codex,
+        (
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "out_path = pathlib.Path(args[args.index('-o') + 1])\n"
+            "_ = sys.stdin.read()\n"
+            f"entered = pathlib.Path({str(entered_flag)!r})\n"
+            f"release = pathlib.Path({str(release_flag)!r})\n"
+            "entered.write_text('1', encoding='utf-8')\n"
+            "deadline = time.monotonic() + 15.0\n"
+            "while not release.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "lens = 'security_and_invariants' if out_path.name == 'pass2.json' "
+            "else 'correctness_and_tests'\n"
+            f"payload = {{'revision_sha': {sha1!r}, 'lens': lens, 'verdict': 'APPROVE', "
+            "'summary': 'ok', 'findings': [], 'test_quality_issues': [], 'unverified_areas': []}\n"
+            "out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': "
+            "{'input_tokens': 10000, 'cached_input_tokens': 2000, 'output_tokens': 1500}}), "
+            "flush=True)\n"
+        ),
+    )
+    monkeypatch.setattr(
+        codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_codex_command", lambda: prefix)
+
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-P1005", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    trk_path = repo_dir / "harness" / "runs" / "T-P1005" / "g4-tracker.json"
+    out_dir = tmp_path / "p1005_out"
+    rc_box: list[int] = []
+
+    def _run_g4() -> None:
+        rc_box.append(
+            codex_room_review.main(
+                [
+                    "--commit",
+                    sha1,
+                    "--task-id",
+                    "T-P1005",
+                    "--ledger",
+                    str(ledger_path),
+                    "--out-dir",
+                    str(out_dir),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--backend",
+                    "codex",
+                ]
+            )
+        )
+
+    th = threading.Thread(target=_run_g4)
+    th.start()
+    deadline = time.monotonic() + 15.0
+    while not entered_flag.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert entered_flag.is_file()
+
+    # Advance ledger to packet_version=2 / ACTIVE_PEER_G1 and corrupt g4-tracker.json.
+    with task_runner._ledger_lock(ledger_path):
+        cur = task_runner.load_ledger(ledger_path)
+        cur["packet_version"] = 2
+        cur["candidate_sha"] = None
+        cur["g4_rounds_in_packet"] = 0
+        cur["state"] = "ACTIVE_PEER_G1"
+        task_runner.save_ledger(ledger_path, cur)
+    trk_path.write_text("{corrupt", encoding="utf-8")
+
+    release_flag.write_text("go\n", encoding="utf-8")
+    th.join(timeout=20.0)
+
+    assert rc_box == [2]
+    assert not (out_dir / "consolidated-review.json").exists()
+    led_after = task_runner.load_ledger(ledger_path)
+    assert led_after["state"] == "ACTIVE_PEER_G1"
+    assert led_after["active_g4_reservations"] == {}
+    assert led_after["g4_rounds_total"] == 0
+    assert led_after["spent_api_equiv_usd"] == pytest.approx(0.077, abs=1e-6)
+    ev_kinds = [ev.get("kind") for ev in led_after["events"]]
+    assert "G4_STALE_RESERVATION_IGNORED" in ev_kinds
+    assert "G4_TRACKER_CORRUPT_BLOCKED" not in ev_kinds
+
+    # Re-reconciling raw logs is idempotent (no double billing).
+    assert task_runner._reconcile_raw_logs_for_reclaim(out_dir, led_after, repo_root=repo_dir) is False
+    assert led_after["spent_api_equiv_usd"] == pytest.approx(0.077, abs=1e-6)
+
+
+def test_p1_006_epoch_mismatch_stale_finalizer_adds_zero_rounds_and_zero_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Epoch-mismatched stale finalizer writes 0 consolidated-review.json and adds 0 rounds."""
+    import threading
+    import time
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p1006", qualified_routes=[])
+    entered_flag = tmp_path / "p1006_entered.flag"
+    release_flag = tmp_path / "p1006_release.flag"
+    fake_codex = tmp_path / "fake_codex_p1006.py"
+    prefix = _write_fake_codex_script(
+        fake_codex,
+        (
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "out_path = pathlib.Path(args[args.index('-o') + 1])\n"
+            "_ = sys.stdin.read()\n"
+            f"entered = pathlib.Path({str(entered_flag)!r})\n"
+            f"release = pathlib.Path({str(release_flag)!r})\n"
+            "entered.write_text('1', encoding='utf-8')\n"
+            "deadline = time.monotonic() + 15.0\n"
+            "while not release.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "lens = 'security_and_invariants' if out_path.name == 'pass2.json' "
+            "else 'correctness_and_tests'\n"
+            f"payload = {{'revision_sha': {sha1!r}, 'lens': lens, 'verdict': 'APPROVE', "
+            "'summary': 'ok', 'findings': [], 'test_quality_issues': [], 'unverified_areas': []}\n"
+            "out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': "
+            "{'input_tokens': 10000, 'cached_input_tokens': 1000, 'output_tokens': 1000}}), "
+            "flush=True)\n"
+        ),
+    )
+    monkeypatch.setattr(
+        codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_codex_command", lambda: prefix)
+
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-P1006", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    out_dir = tmp_path / "p1006_out"
+    rc_box: list[int] = []
+
+    def _run_g4() -> None:
+        rc_box.append(
+            codex_room_review.main(
+                [
+                    "--commit",
+                    sha1,
+                    "--task-id",
+                    "T-P1006",
+                    "--ledger",
+                    str(ledger_path),
+                    "--out-dir",
+                    str(out_dir),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--backend",
+                    "codex",
+                ]
+            )
+        )
+
+    th = threading.Thread(target=_run_g4)
+    th.start()
+    deadline = time.monotonic() + 15.0
+    while not entered_flag.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert entered_flag.is_file()
+
+    # Keep reservation in active_g4_reservations but bump packet_version so epoch mismatches.
+    with task_runner._ledger_lock(ledger_path):
+        cur = task_runner.load_ledger(ledger_path)
+        cur["packet_version"] = 2
+        cur["g4_rounds_in_packet"] = 0
+        task_runner.save_ledger(ledger_path, cur)
+
+    release_flag.write_text("go\n", encoding="utf-8")
+    th.join(timeout=20.0)
+
+    assert rc_box == [2]
+    assert not (out_dir / "consolidated-review.json").exists()
+    led_after = task_runner.load_ledger(ledger_path)
+    assert led_after["g4_rounds_total"] == 0
+    assert led_after["g4_rounds_in_packet"] == 0
+    assert any(ev.get("kind") == "G4_STALE_RESERVATION_IGNORED" for ev in led_after["events"])
+
 
 
 

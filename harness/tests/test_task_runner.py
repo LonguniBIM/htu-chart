@@ -2099,6 +2099,342 @@ def test_stale_g4_record_replan_reclaims_dead_pid_while_keeping_live_and_legacy_
     assert "active in flight" in msg_leg
 
 
+def test_terminate_matching_process_tree_posix_killpg_esrch_falls_back_to_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX os.killpg(ProcessLookupError) falls back to os.kill and verifies exit."""
+    from harness.scripts import schema_utils
+
+    killed_state = {"alive": True, "killpg_calls": 0, "kill_calls": 0}
+
+    def _fake_identity(pid: int) -> tuple[bool, int | None]:
+        assert pid == 4242
+        return (True, 999111) if killed_state["alive"] else (False, None)
+
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        killed_state["killpg_calls"] += 1
+        raise ProcessLookupError("no such process group")
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        killed_state["kill_calls"] += 1
+        killed_state["alive"] = False
+
+    monkeypatch.setattr(schema_utils.os, "name", "posix")
+    monkeypatch.setattr(schema_utils.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(schema_utils.os, "killpg", _fake_killpg, raising=False)
+    monkeypatch.setattr(schema_utils.os, "kill", _fake_kill, raising=False)
+    monkeypatch.setattr(schema_utils, "get_process_identity", _fake_identity)
+
+    assert schema_utils.terminate_matching_process_tree(4242, 999111) is True
+    assert killed_state["killpg_calls"] == 1
+    assert killed_state["kill_calls"] == 1
+
+    # Fail closed if target stays alive even after os.killpg/os.kill raise ProcessLookupError.
+    clock = {"t": 0.0}
+
+    def _stay_alive(pid: int) -> tuple[bool, int | None]:
+        return True, 999111
+
+    def _kill_raises(pid: int, sig: int) -> None:
+        raise ProcessLookupError("race or unkillable")
+
+    def _fast_monotonic() -> float:
+        clock["t"] += 1.0
+        return clock["t"]
+
+    monkeypatch.setattr(schema_utils, "get_process_identity", _stay_alive)
+    monkeypatch.setattr(schema_utils.os, "kill", _kill_raises, raising=False)
+    monkeypatch.setattr(schema_utils.time, "monotonic", _fast_monotonic)
+    monkeypatch.setattr(schema_utils.time, "sleep", lambda _s: None)
+
+    assert schema_utils.terminate_matching_process_tree(4242, 999111) is False
+
+
+def test_reclaim_stale_g4_reservations_never_reclaims_missing_pid_even_when_expired(
+    tmp_path: Path,
+) -> None:
+    """Missing/invalid pid is never reclaimed even when hard_deadline_utc is expired."""
+    from datetime import datetime, timedelta, timezone
+
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    pkt2 = tmp_path / "packet_missing_pid_v2.md"
+    pkt2.write_text(
+        pkt1.read_text(encoding="utf-8").replace(
+            "- **Packet Version**: `1`", "- **Packet Version**: `2`"
+        ),
+        encoding="utf-8",
+    )
+    r2 = tmp_path / "readiness_missing_pid_v2.json"
+    assert (
+        brief_gate.main(
+            ["--packet", str(pkt2), "--repo-root", str(tmp_path), "--out", str(r2)]
+        )
+        == 0
+    )
+
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(hours=2)).isoformat()
+    expired_iso = (now_dt - timedelta(minutes=10)).isoformat()
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = "missing-pid-expired"
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "reservation_id": res_id,
+                "hard_deadline_utc": expired_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    led["state"] = "NEEDS_REPLAN"
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": expired_iso,
+        }
+    }
+    led["g4_invocations_by_sha"] = {base_sha: 1}
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["in_flight"][res_id] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att1,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": expired_iso,
+    }
+    t_data["sha_invocations"][base_sha] = 1
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    reclaim_res = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert reclaim_res["reclaimed"] == []
+    assert not (att1 / ".reclaimed.json").exists()
+    assert res_id in task_runner.load_g4_tracker(t_path)["in_flight"]
+    assert task_runner.load_g4_tracker(t_path)["sha_invocations"][base_sha] == 1
+    assert res_id in task_runner.load_ledger(ledger_path)["active_g4_reservations"]
+
+    _, rc_replan, msg_replan = task_runner.record_replan(
+        ledger_path, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_replan == 2
+    assert "active in flight" in msg_replan
+
+
+def test_reclaim_stage_a_crash_consistency_on_save_ledger_and_save_tracker_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Faults during Stage A save_ledger/save_g4_tracker leave no marker and retry refunds once."""
+    from datetime import datetime, timedelta, timezone
+
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    pkt2 = tmp_path / "packet_fault_v2.md"
+    pkt2.write_text(
+        pkt1.read_text(encoding="utf-8").replace(
+            "- **Packet Version**: `1`", "- **Packet Version**: `2`"
+        ),
+        encoding="utf-8",
+    )
+    r2 = tmp_path / "readiness_fault_v2.json"
+    assert (
+        brief_gate.main(
+            ["--packet", str(pkt2), "--repo-root", str(tmp_path), "--out", str(r2)]
+        )
+        == 0
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    proc.wait(timeout=10)
+    dead_pid = int(proc.pid)
+
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-fault-stage-a"
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "reservation_id": res_id,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    led["state"] = "NEEDS_REPLAN"
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    led["g4_invocations_by_sha"] = {base_sha: 1}
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["in_flight"][res_id] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    t_data["sha_invocations"][base_sha] = 1
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    # Fault 1: save_ledger raises OSError -> nothing persisted, no .reclaimed.json written.
+    orig_save_ledger = task_runner.save_ledger
+    orig_save_tracker = task_runner.save_g4_tracker
+
+    def _fail_ledger(_p: Path, _d: dict[str, object]) -> None:
+        raise OSError("simulated ledger disk failure")
+
+    monkeypatch.setattr(task_runner, "save_ledger", _fail_ledger)
+    with pytest.raises(OSError, match="simulated ledger disk failure"):
+        task_runner.reclaim_stale_g4_reservations(
+            tracker_path=t_path,
+            ledger_path=ledger_path,
+            attempt_roots=[att1.parent],
+            repo_root=tmp_path,
+            now_utc=now_dt,
+        )
+    assert not (att1 / ".reclaimed.json").exists()
+    assert res_id in task_runner.load_ledger(ledger_path)["active_g4_reservations"]
+    assert res_id in task_runner.load_g4_tracker(t_path)["in_flight"]
+
+    # Fault 2: save_ledger succeeds, save_g4_tracker raises OSError -> no .reclaimed.json written.
+    monkeypatch.setattr(task_runner, "save_ledger", orig_save_ledger)
+
+    def _fail_tracker(_p: Path, _d: dict[str, object]) -> None:
+        raise OSError("simulated tracker disk failure")
+
+    monkeypatch.setattr(task_runner, "save_g4_tracker", _fail_tracker)
+    with pytest.raises(OSError, match="simulated tracker disk failure"):
+        task_runner.reclaim_stale_g4_reservations(
+            tracker_path=t_path,
+            ledger_path=ledger_path,
+            attempt_roots=[att1.parent],
+            repo_root=tmp_path,
+            now_utc=now_dt,
+        )
+    assert not (att1 / ".reclaimed.json").exists()
+    led_mid = task_runner.load_ledger(ledger_path)
+    assert led_mid["active_g4_reservations"] == {}
+    assert led_mid["g4_invocations_by_sha"][base_sha] == 0
+    assert res_id in task_runner.load_g4_tracker(t_path)["in_flight"]
+    assert task_runner.load_g4_tracker(t_path)["sha_invocations"][base_sha] == 1
+
+    # Retry succeeds and finishes tracker refund + writes .reclaimed.json without double ledger refund.
+    monkeypatch.setattr(task_runner, "save_g4_tracker", orig_save_tracker)
+    led_after, rc_replan, msg_replan = task_runner.record_replan(
+        ledger_path, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_replan == 0, msg_replan
+    assert (att1 / ".reclaimed.json").is_file()
+    assert led_after["active_g4_reservations"] == {}
+    assert led_after["g4_invocations_by_sha"][base_sha] == 0
+    trk_after = task_runner.load_g4_tracker(t_path)
+    assert trk_after["in_flight"] == {}
+    assert trk_after["sha_invocations"][base_sha] == 0
+    reclaim_evs = [ev for ev in led_after["events"] if ev.get("kind") == "G4_RESERVATION_RECLAIMED"]
+    assert len(reclaim_evs) == 1
+
+
+def test_reconcile_raw_logs_codex_uses_gpt_rate_even_with_agy_provenance(
+    tmp_path: Path,
+) -> None:
+    """Codex raw logs bill at gpt-6.1-sol ($2.50/1M) even if pass1.provenance.json is AGY."""
+    base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=50.0)
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=50.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+
+    (att1 / "pass1.provenance.json").write_text(
+        json.dumps({"backend": "agy", "model": "claude-opus-5-5-medium"}),
+        encoding="utf-8",
+    )
+    (att1 / "pass1.codex-failed.raw.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (att1 / "pass1.raw.jsonl").write_text(
+        json.dumps(
+            {
+                "conversation_id": "conv-agy-1",
+                "model": "claude-opus-5-5-medium",
+                "usage": {"input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert task_runner._reconcile_raw_logs_for_reclaim(att1, led, repo_root=tmp_path) is True
+    # Codex log: 1M * $2.50 = $2.50; AGY log: 1M * $5.00 = $5.00 => total $7.50 (NOT $10.00).
+    assert led["spent_api_equiv_usd"] == pytest.approx(7.50, abs=1e-6)
+    # Second reclaim pass is idempotent.
+    assert task_runner._reconcile_raw_logs_for_reclaim(att1, led, repo_root=tmp_path) is False
+    assert led["spent_api_equiv_usd"] == pytest.approx(7.50, abs=1e-6)
+
+
+
 
 
 

@@ -2588,10 +2588,25 @@ def _reconcile_raw_logs_for_reclaim(
             if isinstance(prov, dict) and isinstance(prov.get("model"), str)
             else None
         )
+        prov_backend = (
+            str(prov.get("backend")).strip().lower()
+            if isinstance(prov, dict) and isinstance(prov.get("backend"), str)
+            else None
+        )
+        codex_prov_model = (
+            prov_model
+            if prov_model
+            and (
+                prov_backend == "codex"
+                or prov_model == "gpt-6.1-sol"
+                or prov_model.lower().startswith("gpt-")
+            )
+            else None
+        )
         for raw_path in sorted(attempt_dir.glob(f"{pass_name}*.raw.jsonl")):
             codex_deltas = extract_codex_usage_deltas(raw_path)
             if codex_deltas:
-                priced = _first_priceable_model_name([prov_model, "gpt-6.1-sol"])
+                priced = _first_priceable_model_name([codex_prov_model, "gpt-6.1-sol"])
                 if priced is None:
                     continue
                 apply_usage_to_ledger_dict(
@@ -2666,49 +2681,60 @@ def _consolidate_partial_passes_for_reclaim(
     severity_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
     blocking_sevs = {"critical", "high", "medium"}
     valid_passes: dict[str, dict[str, Any]] = {}
+    merge_sources: list[tuple[str, dict[str, Any]]] = []
     sha_mismatch_err: str | None = None
 
     for pass_name, expected_lens in pass_lenses.items():
-        p_path = attempt_dir / f"{pass_name}.json"
-        if not p_path.is_file():
-            continue
-        try:
-            obj = json.loads(p_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            corrupt_path = attempt_dir / f"{pass_name}.corrupt.json"
-            p_path.replace(corrupt_path)
-            continue
-        if not isinstance(obj, dict):
-            corrupt_path = attempt_dir / f"{pass_name}.corrupt.json"
-            p_path.replace(corrupt_path)
-            continue
+        candidate_files: list[tuple[Path, bool]] = []
+        primary_path = attempt_dir / f"{pass_name}.json"
+        if primary_path.is_file():
+            candidate_files.append((primary_path, True))
+        for arc_path in sorted(attempt_dir.glob(f"{pass_name}.*.json")):
+            if arc_path.name.endswith((".provenance.json", ".corrupt.json")):
+                continue
+            if arc_path.is_file():
+                candidate_files.append((arc_path, False))
 
-        rev_sha = str(obj.get("revision_sha", "")).strip()
-        if expected_sha and rev_sha and rev_sha != expected_sha:
-            sha_mismatch_err = (
-                f"{pass_name}.json revision_sha mismatch ({rev_sha!r} != {expected_sha!r})"
+        for p_path, is_primary in candidate_files:
+            corrupt_name = (
+                f"{pass_name}.corrupt.json" if is_primary else f"{p_path.stem}.corrupt.json"
             )
-            continue
+            try:
+                obj = json.loads(p_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                p_path.replace(attempt_dir / corrupt_name)
+                continue
+            if not isinstance(obj, dict):
+                p_path.replace(attempt_dir / corrupt_name)
+                continue
 
-        invalid_payload = False
-        if expected_sha and rev_sha != expected_sha:
-            invalid_payload = True
-        if obj.get("lens") != expected_lens:
-            invalid_payload = True
-        if schema is not None and validate_instance_against_schema(obj, schema):
-            invalid_payload = True
-        if invalid_payload:
-            corrupt_path = attempt_dir / f"{pass_name}.corrupt.json"
-            p_path.replace(corrupt_path)
-            continue
-        valid_passes[pass_name] = obj
+            rev_sha = str(obj.get("revision_sha", "")).strip()
+            if expected_sha and rev_sha and rev_sha != expected_sha:
+                sha_mismatch_err = (
+                    f"{p_path.name} revision_sha mismatch ({rev_sha!r} != {expected_sha!r})"
+                )
+                continue
+
+            invalid_payload = False
+            if expected_sha and rev_sha != expected_sha:
+                invalid_payload = True
+            if obj.get("lens") != expected_lens:
+                invalid_payload = True
+            if schema is not None and validate_instance_against_schema(obj, schema):
+                invalid_payload = True
+            if invalid_payload:
+                p_path.replace(attempt_dir / corrupt_name)
+                continue
+            if is_primary:
+                valid_passes[pass_name] = obj
+            merge_sources.append((pass_name, obj))
 
     merged_by_key: dict[tuple[str, int, str, str], dict[str, Any]] = {}
     test_issues: list[str] = []
     unverified: list[str] = []
     seen_tqi: set[str] = set()
     seen_unv: set[str] = set()
-    for pass_label, payload in valid_passes.items():
+    for pass_label, payload in merge_sources:
         for tqi in payload.get("test_quality_issues") or []:
             clean = str(tqi).strip()
             if clean and clean not in seen_tqi:
@@ -2844,6 +2870,7 @@ def reclaim_stale_g4_reservations(
     stage_c_dirs_by_sha: dict[str, list[Path]] = {}
     mutated_trackers: set[Path] = set()
     mutated_ledger = False
+    pending_reclaimed_markers: list[tuple[Path, dict[str, Any]]] = []
 
     with ExitStack() as stack:
         for lp in lock_paths:
@@ -3011,28 +3038,22 @@ def reclaim_stale_g4_reservations(
                 if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and float(raw_sec) > 0:
                     deadline_dt = reserved_dt + timedelta(seconds=float(raw_sec))
 
-            # Legacy/synthetic fixture guard: never reclaim when both pid and hard_deadline_utc are absent.
-            if pid is None and deadline_dt is None:
+            # Fail closed when pid is missing/invalid, even if hard_deadline_utc expired.
+            if pid is None:
                 continue
 
-            reclaim_reason: str | None = None
-            if pid is not None:
-                alive, actual_ct = get_process_identity(pid)
-                pid_dead = (not alive) or (
-                    expected_ct is not None
-                    and actual_ct is not None
-                    and actual_ct != expected_ct
-                )
-                if pid_dead:
-                    reclaim_reason = "dead_pid"
-                else:
-                    if deadline_dt is None or now_dt <= deadline_dt:
-                        continue
-                    if not terminate_matching_process_tree(pid, expected_ct):
-                        continue
-                    reclaim_reason = "hard_timeout"
+            alive, actual_ct = get_process_identity(pid)
+            pid_dead = (not alive) or (
+                expected_ct is not None
+                and actual_ct is not None
+                and actual_ct != expected_ct
+            )
+            if pid_dead:
+                reclaim_reason = "dead_pid"
             else:
                 if deadline_dt is None or now_dt <= deadline_dt:
+                    continue
+                if not terminate_matching_process_tree(pid, expected_ct):
                     continue
                 reclaim_reason = "hard_timeout"
 
@@ -3174,9 +3195,7 @@ def reclaim_stale_g4_reservations(
             )
             if not has_dispatch_artifacts:
                 # Stage A — Pre-dispatch
-                already_reclaimed = (
-                    out_dir is not None and (out_dir / ".reclaimed.json").is_file()
-                ) or (
+                t_already_reclaimed = (
                     owner_t is not None
                     and res_id is not None
                     and (owner_t.get("attempts") or {}).get(res_id, {}).get("status")
@@ -3193,19 +3212,25 @@ def reclaim_stale_g4_reservations(
                     if popped_l is not None:
                         mutated_ledger = True
 
-                if out_dir is not None and out_dir.exists() and not (out_dir / ".reclaimed.json").is_file():
-                    _atomic_write_json(
-                        out_dir / ".reclaimed.json",
-                        {
-                            "stage": "PRE_DISPATCH",
-                            "reclaimed_at_utc": now_iso,
-                            "reservation_id": res_id,
-                        },
+                if (
+                    out_dir is not None
+                    and out_dir.exists()
+                    and not (out_dir / ".reclaimed.json").is_file()
+                ):
+                    pending_reclaimed_markers.append(
+                        (
+                            out_dir / ".reclaimed.json",
+                            {
+                                "stage": "PRE_DISPATCH",
+                                "reclaimed_at_utc": now_iso,
+                                "reservation_id": res_id,
+                            },
+                        )
                     )
 
-                refunded = (popped_t is not None or popped_l is not None) and not already_reclaimed
+                refund_t = (popped_t is not None) and not t_already_reclaimed
                 if owner_t is not None and owner_t_path is not None:
-                    if res_id:
+                    if res_id and not t_already_reclaimed:
                         att_ent = {
                             "candidate_sha": r_sha,
                             "status": "RECLAIMED_PRE_DISPATCH",
@@ -3221,27 +3246,26 @@ def reclaim_stale_g4_reservations(
                         if isinstance(prev_comp, dict) and prev_comp.get("status") == "IN_PROGRESS":
                             owner_t["completed_attempts"].pop(norm_r_out, None)
                             mutated_trackers.add(owner_t_path)
-                    if refunded and r_sha:
+                    if refund_t and r_sha:
                         sha_map = owner_t.setdefault("sha_invocations", {})
                         sha_map[r_sha] = max(0, int(sha_map.get(r_sha, 0)) - 1)
                         mutated_trackers.add(owner_t_path)
 
-                if ledger is not None:
-                    if refunded and r_sha:
+                if ledger is not None and popped_l is not None:
+                    if r_sha:
                         l_sha_map = ledger.setdefault("g4_invocations_by_sha", {})
                         l_sha_map[r_sha] = max(0, int(l_sha_map.get(r_sha, 0)) - 1)
-                    if (popped_l is not None or popped_t is not None) and not already_reclaimed:
-                        _append_event(
-                            ledger,
-                            "G4_RESERVATION_RECLAIMED",
-                            {
-                                "stage": "PRE_DISPATCH",
-                                "reason": reclaim_reason,
-                                "pid": pid,
-                                "reservation_id": res_id,
-                                "candidate_sha": r_sha,
-                            },
-                        )
+                    _append_event(
+                        ledger,
+                        "G4_RESERVATION_RECLAIMED",
+                        {
+                            "stage": "PRE_DISPATCH",
+                            "reason": reclaim_reason,
+                            "pid": pid,
+                            "reservation_id": res_id,
+                            "candidate_sha": r_sha,
+                        },
+                    )
                     mutated_ledger = True
 
                 reclaimed_events.append(
@@ -3383,6 +3407,9 @@ def reclaim_stale_g4_reservations(
             save_ledger(ledger_path, ledger)
         for t_p in sorted(mutated_trackers, key=lambda p: p.as_posix()):
             save_g4_tracker(t_p, trackers_by_path[t_p])
+        for marker_path, marker_payload in pending_reclaimed_markers:
+            if not marker_path.is_file():
+                _atomic_write_json(marker_path, marker_payload)
 
     return {
         "reclaimed": reclaimed_events,
