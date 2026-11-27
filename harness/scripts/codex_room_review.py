@@ -436,56 +436,17 @@ def _extract_agy_result_errors(raw_jsonl_text: str) -> list[dict[str, Any]]:
 
 def _scan_raw_usage_anomalies(raw_text: str, *, reject_positive: bool) -> bool:
     """Detect malformed token values (and optionally >0 counts) across JSONL usage dicts."""
-    usage_keys = (
-        "input_tokens",
-        "cache_read_tokens",
-        "cached_input_tokens",
-        "output_tokens",
-        "total_tokens",
-    )
-    for line in raw_text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            ev = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(ev, dict):
-            continue
-        res = ev.get("result") if isinstance(ev.get("result"), dict) else None
-        usage = (
-            res.get("usage")
-            if (res and isinstance(res.get("usage"), dict))
-            else ev.get("usage")
-        )
-        if not isinstance(usage, dict):
-            continue
-        for key in usage_keys:
-            if key not in usage:
-                continue
-            val = usage[key]
-            if reject_positive:
-                if not is_strict_int(val) or val != 0:
-                    return True
-            elif val is not None and (not is_strict_int(val) or val < 0):
-                return True
-    return False
+    return task_runner.scan_raw_usage_anomalies(raw_text, reject_positive=reject_positive)
 
 
 def _agy_raw_has_nonzero_or_bad_usage(raw_text: str) -> bool:
     """Return True if raw AGY JSONL records any >0 token count or malformed token value."""
-    return _scan_raw_usage_anomalies(raw_text, reject_positive=True)
+    return task_runner.scan_raw_usage_anomalies(raw_text, reject_positive=True)
 
 
 def _raw_log_has_malformed_usage(raw_path: Path) -> bool:
     """Return True if raw JSONL contains non-None non-int or negative token values."""
-    if not raw_path.is_file():
-        return False
-    return _scan_raw_usage_anomalies(
-        raw_path.read_text(encoding="utf-8", errors="replace"),
-        reject_positive=False,
-    )
+    return task_runner.raw_log_has_malformed_usage(raw_path)
 
 
 def classify_agy_failure(
@@ -1619,6 +1580,8 @@ def _run_subprocess_with_watchdog(
     stderr_fh: Any = None
     termination_reason: str | None = None
     terminated = False
+    raw_write_error: list[str] = []
+    stderr_write_error: list[str] = []
 
     def _touch_activity() -> None:
         nonlocal last_activity
@@ -1639,7 +1602,13 @@ def _run_subprocess_with_watchdog(
             except OSError:
                 pass
 
-    def _pump_stream(stream: Any, bucket: list[str], log_fh: Any = None) -> None:
+    def _pump_stream(
+        stream: Any,
+        bucket: list[str],
+        log_fh: Any = None,
+        *,
+        is_raw_log: bool = False,
+    ) -> None:
         if stream is None:
             return
         try:
@@ -1649,8 +1618,15 @@ def _run_subprocess_with_watchdog(
                     try:
                         log_fh.write(line)
                         log_fh.flush()
-                    except (OSError, ValueError):
-                        pass
+                    except (OSError, ValueError) as exc:
+                        if is_raw_log:
+                            with activity_lock:
+                                if not raw_write_error:
+                                    raw_write_error.append(str(exc))
+                            break
+                        with activity_lock:
+                            if not stderr_write_error:
+                                stderr_write_error.append(str(exc))
                 _touch_activity()
         except OSError:
             pass
@@ -1684,10 +1660,16 @@ def _run_subprocess_with_watchdog(
             else None
         )
         stdout_thread = threading.Thread(
-            target=_pump_stream, args=(proc.stdout, stdout_lines, raw_fh), daemon=True
+            target=_pump_stream,
+            args=(proc.stdout, stdout_lines, raw_fh),
+            kwargs={"is_raw_log": True},
+            daemon=True,
         )
         stderr_thread = threading.Thread(
-            target=_pump_stream, args=(proc.stderr, stderr_lines, stderr_fh), daemon=True
+            target=_pump_stream,
+            args=(proc.stderr, stderr_lines, stderr_fh),
+            kwargs={"is_raw_log": False},
+            daemon=True,
         )
         if writer_thread is not None:
             writer_thread.start()
@@ -1698,8 +1680,18 @@ def _run_subprocess_with_watchdog(
             now = time.monotonic()
             with activity_lock:
                 idle_elapsed = now - last_activity
+                raw_err_msg = raw_write_error[0] if raw_write_error else None
             total_elapsed = now - started_at
 
+            if raw_err_msg is not None:
+                termination_reason = (
+                    f"[codex_room_review] pass={pass_name} terminated: "
+                    f"raw_log_write_failed: {raw_err_msg}\n"
+                )
+                terminate_process_tree(proc, job_handle=job_handle)
+                job_handle = None
+                terminated = True
+                break
             if idle_timeout_sec > 0 and idle_elapsed >= idle_timeout_sec:
                 termination_reason = (
                     f"[codex_room_review] pass={pass_name} terminated: "
@@ -1724,6 +1716,14 @@ def _run_subprocess_with_watchdog(
             writer_thread.join(timeout=2.0)
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
+
+        if termination_reason is None:
+            with activity_lock:
+                if raw_write_error:
+                    termination_reason = (
+                        f"[codex_room_review] pass={pass_name} terminated: "
+                        f"raw_log_write_failed: {raw_write_error[0]}\n"
+                    )
 
         if termination_reason:
             stderr_lines.append(termination_reason)
@@ -2411,6 +2411,9 @@ def _preflight_g4_caps(
             tracker.get("in_flight")
             or any_extra_in_flight
             or "IN_PROGRESS" in prior_sha_statuses
+            or task_runner.has_unresolved_orphan_attempt_locks(
+                run_attempt_roots, allow_bare_historical_other_sha=candidate_sha
+            )
         ):
             print(
                 "[codex_room_review] BLOCKED: Active G4 review already in flight "

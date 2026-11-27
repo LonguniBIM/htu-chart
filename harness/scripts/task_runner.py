@@ -2476,6 +2476,55 @@ def _safe_nonneg_int(val: Any) -> int:
     return int(val) if is_strict_int(val) and val > 0 else 0
 
 
+def scan_raw_usage_anomalies(raw_text: str, *, reject_positive: bool) -> bool:
+    """Detect malformed token values (and optionally >0 counts) across JSONL usage dicts."""
+    usage_keys = (
+        "input_tokens",
+        "cache_read_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "total_tokens",
+    )
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        res = ev.get("result") if isinstance(ev.get("result"), dict) else None
+        usage = (
+            res.get("usage")
+            if (res and isinstance(res.get("usage"), dict))
+            else ev.get("usage")
+        )
+        if not isinstance(usage, dict):
+            continue
+        for key in usage_keys:
+            if key not in usage:
+                continue
+            val = usage[key]
+            if reject_positive:
+                if not is_strict_int(val) or val != 0:
+                    return True
+            elif val is not None and (not is_strict_int(val) or val < 0):
+                return True
+    return False
+
+
+def raw_log_has_malformed_usage(raw_path: Path) -> bool:
+    """Return True if raw JSONL contains non-None non-int or negative token values."""
+    if not raw_path.is_file():
+        return False
+    return scan_raw_usage_anomalies(
+        raw_path.read_text(encoding="utf-8", errors="replace"),
+        reject_positive=False,
+    )
+
+
 def extract_codex_usage_deltas(raw_path: Path) -> list[tuple[int, int, int]]:
     """Extract per-turn (uncached_in, cache_read, output_tokens) deltas from Codex JSONL."""
     if not raw_path.is_file():
@@ -2582,9 +2631,18 @@ def _reconcile_raw_logs_for_reclaim(
     ledger: dict[str, Any] | None,
     *,
     repo_root: Path | None = None,
+    malformed_errors_out: list[str] | None = None,
 ) -> bool:
     """Idempotently bill unbilled ``pass{1,2}*.raw.jsonl`` files into ``ledger``."""
-    if ledger is None or not attempt_dir.is_dir():
+    if not attempt_dir.is_dir():
+        return False
+    if malformed_errors_out is not None:
+        for raw_path in sorted(attempt_dir.glob("pass*.raw.jsonl")):
+            if raw_log_has_malformed_usage(raw_path):
+                malformed_errors_out.append(
+                    f"Unbillable malformed token usage in {raw_path.name}."
+                )
+    if ledger is None:
         return False
     norm_out = _norm_attempt_dir(attempt_dir)
     policy_fallbacks = _read_policy_section_dict(
@@ -3242,6 +3300,14 @@ def reclaim_stale_g4_reservations(
                     )
                     mutated_ledger = True
 
+                if (
+                    gate_status == "BLOCKED_INFRA"
+                    and consol_obj.get("interrupted_reclaimed") is True
+                    and eff_sha
+                    and out_dir is not None
+                ):
+                    stage_c_dirs_by_sha.setdefault(eff_sha, []).append(out_dir)
+
                 reclaimed_events.append(
                     {
                         "reservation_id": res_id,
@@ -3350,7 +3416,13 @@ def reclaim_stale_g4_reservations(
 
             # Stage C — Dispatched, unconsolidated
             assert out_dir is not None
-            if _reconcile_raw_logs_for_reclaim(out_dir, ledger, repo_root=root_dir):
+            malformed_errors: list[str] = []
+            if _reconcile_raw_logs_for_reclaim(
+                out_dir,
+                ledger,
+                repo_root=root_dir,
+                malformed_errors_out=malformed_errors,
+            ):
                 mutated_ledger = True
             (
                 valid_passes,
@@ -3359,12 +3431,13 @@ def reclaim_stale_g4_reservations(
                 unverified,
                 sha_mismatch_err,
             ) = _consolidate_partial_passes_for_reclaim(out_dir, r_sha, repo_root=root_dir)
-            stage_c_gate = "BLOCKED" if sha_mismatch_err else "BLOCKED_INFRA"
-            stage_c_errors = (
-                [sha_mismatch_err]
-                if sha_mismatch_err
-                else [f"Interrupted G4 attempt reclaimed ({reclaim_reason})."]
-            )
+            stage_c_gate = "BLOCKED" if (sha_mismatch_err or malformed_errors) else "BLOCKED_INFRA"
+            stage_c_errors: list[str] = []
+            if sha_mismatch_err:
+                stage_c_errors.append(sha_mismatch_err)
+            stage_c_errors.extend(malformed_errors)
+            if not stage_c_errors:
+                stage_c_errors = [f"Interrupted G4 attempt reclaimed ({reclaim_reason})."]
             blocking_open = sum(
                 1 for f in findings_list if f.get("blocking") and f.get("status") == "OPEN"
             )
@@ -3488,6 +3561,81 @@ def reclaim_stale_g4_reservations(
     }
 
 
+def _is_bare_historical_other_sha_lock(
+    attempt_dir: Path,
+    lock_path: Path,
+    candidate_sha: str,
+) -> bool:
+    """Return True only for pre-H4 bare historical locks on a different valid SHA."""
+    try:
+        parsed = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    lock_sha = parsed.get("candidate_sha")
+    if not is_hex_sha40(lock_sha) or lock_sha == candidate_sha:
+        return False
+    active_lock_keys = (
+        "pid",
+        "reservation_id",
+        "reserved_at_utc",
+        "hard_deadline_utc",
+        "hard_deadline_sec",
+        "process_create_time",
+    )
+    if any(key in parsed for key in active_lock_keys):
+        return False
+    if (attempt_dir / ".dispatch-started.json").exists():
+        return False
+    if any(attempt_dir.glob(".active-pass-*.pid.json")):
+        return False
+    if any(attempt_dir.glob("pass*.json")):
+        return False
+    if any(attempt_dir.glob("pass*.raw.jsonl")):
+        return False
+    if any(attempt_dir.glob("pass*.stderr.log")):
+        return False
+    return True
+
+
+def has_unresolved_orphan_attempt_locks(
+    attempt_roots: list[Path],
+    *,
+    allow_bare_historical_other_sha: str | None = None,
+) -> bool:
+    """Return True if any attempt dir has an unresolved non-dry-run .review-attempt.lock."""
+    seen_att_roots: set[Path] = set()
+    for raw_att_root in attempt_roots:
+        resolved_att_root = raw_att_root.resolve()
+        if resolved_att_root in seen_att_roots or not resolved_att_root.is_dir():
+            continue
+        seen_att_roots.add(resolved_att_root)
+        for child in sorted(resolved_att_root.iterdir()):
+            if not child.is_dir():
+                continue
+            lock_path = child / ".review-attempt.lock"
+            if not lock_path.is_file():
+                continue
+            if (child / "consolidated-review.json").is_file():
+                continue
+            reclaimed_data = _read_optional_json_dict(child / ".reclaimed.json")
+            if isinstance(reclaimed_data, dict) and reclaimed_data.get("stage") == "PRE_DISPATCH":
+                continue
+            lock_data = _read_optional_json_dict(lock_path)
+            if isinstance(lock_data, dict) and lock_data.get("dry_run") is True:
+                continue
+            if (
+                allow_bare_historical_other_sha is not None
+                and _is_bare_historical_other_sha_lock(
+                    child, lock_path, allow_bare_historical_other_sha
+                )
+            ):
+                continue
+            return True
+    return False
+
+
 def record_replan(
     ledger_path: Path,
     readiness_path: Path,
@@ -3582,30 +3730,12 @@ def record_replan(
                 "Refusing replan while G4 review reservation is active in flight.",
             )
 
-        seen_att_roots: set[Path] = set()
-        for raw_att_root in attempt_roots:
-            resolved_att_root = raw_att_root.resolve()
-            if resolved_att_root in seen_att_roots or not resolved_att_root.is_dir():
-                continue
-            seen_att_roots.add(resolved_att_root)
-            for child in sorted(resolved_att_root.iterdir()):
-                if not child.is_dir():
-                    continue
-                if not (child / ".review-attempt.lock").is_file():
-                    continue
-                if (child / "consolidated-review.json").is_file():
-                    continue
-                reclaimed_data = _read_optional_json_dict(child / ".reclaimed.json")
-                if isinstance(reclaimed_data, dict) and reclaimed_data.get("stage") == "PRE_DISPATCH":
-                    continue
-                lock_data = _read_optional_json_dict(child / ".review-attempt.lock")
-                if isinstance(lock_data, dict) and lock_data.get("dry_run") is True:
-                    continue
-                return (
-                    ledger,
-                    2,
-                    "Refusing replan while G4 review reservation or orphan attempt lock is active in flight.",
-                )
+        if has_unresolved_orphan_attempt_locks(attempt_roots):
+            return (
+                ledger,
+                2,
+                "Refusing replan while G4 review reservation or orphan attempt lock is active in flight.",
+            )
         if (max_total_candidates is not None or max_g4_rounds is not None) and (
             not human_approved
         ):

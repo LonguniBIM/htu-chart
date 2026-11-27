@@ -3120,6 +3120,195 @@ def test_reclaim_stage_b_consolidated_preserves_unmaterialized_legacy_rounds(
     assert t_after["packet_rounds"]["v1"] == 3
 
 
+def test_h4b_reclaim_p2_002_malformed_raw_usage_blocks_reclaim_and_prevents_auto_resume(
+    tmp_path: Path,
+) -> None:
+    """P2-002: Stage C reclaim marks BLOCKED and omits stage_c_dirs_by_sha on malformed raw usage."""
+    base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    dead_proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    dead_proc.wait(timeout=10)
+    dead_pid = int(dead_proc.pid)
+
+    now_dt = datetime.now(UTC)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-malformed-usage"
+
+    (att1 / ".dispatch-started.json").write_text(
+        json.dumps({"reservation_id": res_id, "candidate_sha": base_sha}), encoding="utf-8"
+    )
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "reservation_id": res_id,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att1 / "pass1.raw.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": -5, "cached_input_tokens": 0, "output_tokens": "bad"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    led["state"] = "REVIEW_FROZEN_G4"
+    led["candidate_sha"] = base_sha
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["in_flight"][res_id] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    res = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert res["stage_c_dirs_by_sha"] == {}
+    assert len(res["reclaimed"]) == 1
+    assert res["reclaimed"][0]["gate_status"] == "BLOCKED"
+
+    consol = json.loads((att1 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert consol["review_gate_status"] == "BLOCKED"
+    assert any("malformed" in err.lower() for err in consol["errors"])
+
+    led_after = task_runner.load_ledger(ledger_path)
+    assert led_after["state"] == "BLOCKED"
+    assert led_after["last_g4_status"] == "BLOCKED"
+
+
+def test_h4b_reclaim_p1_002_stage_b_crash_recovery_preserves_interrupted_reclaimed_auto_link(
+    tmp_path: Path,
+) -> None:
+    """P1-002: Stage B CONSOLIDATED preserves stage_c_dirs_by_sha when interrupted_reclaimed is True."""
+    base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    dead_proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    dead_proc.wait(timeout=10)
+    dead_pid = int(dead_proc.pid)
+
+    now_dt = datetime.now(UTC)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-stage-b-crash"
+
+    (att1 / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": base_sha,
+                "review_gate_status": "BLOCKED_INFRA",
+                "interrupted_reclaimed": True,
+                "passes_completed": 1,
+                "blocking_open_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    led["state"] = "REVIEW_FROZEN_G4"
+    led["candidate_sha"] = base_sha
+    led["g4_invocations_by_sha"] = {base_sha: 1}
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["sha_invocations"] = {base_sha: 1}
+    t_data["in_flight"][res_id] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    res = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert len(res["reclaimed"]) == 1
+    assert res["reclaimed"][0]["stage"] == "CONSOLIDATED"
+    assert res["stage_c_dirs_by_sha"] == {base_sha: [att1]}
+
+    led_after = task_runner.load_ledger(ledger_path)
+    assert led_after["state"] == "BLOCKED_INFRA"
+    assert led_after["last_g4_status"] == "BLOCKED_INFRA"
+    assert led_after["g4_invocations_by_sha"][base_sha] == 1
+    assert led_after["g4_rounds_total"] == 0
+
+
+
 
 
 

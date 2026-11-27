@@ -8473,6 +8473,261 @@ def test_record_g4_outcome_valid_tracker_missing_ledger_returns_stale_without_ou
     assert any("ledger" in err.lower() for err in report_no_res["errors"])
 
 
+def test_h4b_reclaim_p1_001_preflight_blocks_orphan_lock_across_shas_and_ledger_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1-001: _preflight_g4_caps blocks on any unresolved orphan .review-attempt.lock across SHAs."""
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_h4b_p1001", qualified_routes=[])
+    (repo_dir / "change2.txt").write_text("v2\n", encoding="utf-8")
+    sha2 = _commit_repo_change(repo_dir, "second commit")
+
+    monkeypatch.setattr(
+        codex_room_review,
+        "verify_role",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("reviewer must not run")),
+    )
+    monkeypatch.setattr(
+        codex_room_review,
+        "materialize_frozen_tree",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("materialize must not run")),
+    )
+
+    future_iso = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    # Case A: ledger_path is None with orphan live lock for a DIFFERENT SHA (sha1) while reviewing sha2.
+    orphan_a = repo_dir / "harness" / "runs" / "T-H4B-NOLOG" / "attempts" / f"orphan-{sha1[:12]}"
+    orphan_a.mkdir(parents=True, exist_ok=True)
+    (orphan_a / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": sha1,
+                "task_id": "T-H4B-NOLOG",
+                "dry_run": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_a = repo_dir / "harness" / "runs" / "T-H4B-NOLOG" / "attempts" / f"att2-{sha2[:12]}"
+    rc_a = codex_room_review.main(
+        [
+            "--commit",
+            sha2,
+            "--task-id",
+            "T-H4B-NOLOG",
+            "--out-dir",
+            str(out_a),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    err_a = capsys.readouterr().err
+    assert rc_a == 2
+    assert "Active G4 review already in flight" in err_a
+    assert not out_a.exists()
+
+    # Case B: ledger_path is not None with corrupt orphan lock in sibling child run across SHAs.
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-H4B-LED", state="REVIEW_FROZEN_G4", candidate_sha=sha2
+    )
+    orphan_b = repo_dir / "harness" / "runs" / "T-H4B-LED" / "attempts" / "orphan-corrupt"
+    orphan_b.mkdir(parents=True, exist_ok=True)
+    (orphan_b / ".review-attempt.lock").write_text("corrupt lock\n", encoding="utf-8")
+    out_b = repo_dir / "harness" / "runs" / "T-H4B-LED" / "attempts" / f"att2-{sha2[:12]}"
+    rc_b = codex_room_review.main(
+        [
+            "--commit",
+            sha2,
+            "--task-id",
+            "T-H4B-LED",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_b),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    err_b = capsys.readouterr().err
+    assert rc_b == 2
+    assert "Active G4 review already in flight" in err_b
+    assert not out_b.exists()
+
+    # Case C: missing-SHA .review-attempt.lock (not exempted) and bare other-SHA lock with dispatch artifact -> rc == 2.
+    (orphan_b / ".review-attempt.lock").write_text(
+        json.dumps({"task_id": "T-H4B-LED"}), encoding="utf-8"
+    )
+    out_c = repo_dir / "harness" / "runs" / "T-H4B-LED" / "attempts" / f"att3-{sha2[:12]}"
+    rc_c = codex_room_review.main(
+        [
+            "--commit",
+            sha2,
+            "--task-id",
+            "T-H4B-LED",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_c),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    err_c = capsys.readouterr().err
+    assert rc_c == 2
+    assert "Active G4 review already in flight" in err_c
+    assert not out_c.exists()
+
+    (orphan_b / ".review-attempt.lock").write_text(
+        json.dumps({"candidate_sha": sha1, "task_id": "T-H4B-LED"}), encoding="utf-8"
+    )
+    (orphan_b / ".dispatch-started.json").write_text(
+        json.dumps({"candidate_sha": sha1}), encoding="utf-8"
+    )
+    out_d = repo_dir / "harness" / "runs" / "T-H4B-LED" / "attempts" / f"att4-{sha2[:12]}"
+    rc_d = codex_room_review.main(
+        [
+            "--commit",
+            sha2,
+            "--task-id",
+            "T-H4B-LED",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_d),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    err_d = capsys.readouterr().err
+    assert rc_d == 2
+    assert "Active G4 review already in flight" in err_d
+    assert not out_d.exists()
+
+    # Verify dry_run=True lock does NOT falsely block when resolved.
+    (orphan_b / ".review-attempt.lock").write_text(
+        json.dumps({"dry_run": True, "candidate_sha": sha1}), encoding="utf-8"
+    )
+    assert task_runner.has_unresolved_orphan_attempt_locks([orphan_b.parent]) is False
+
+
+def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-001: raw_log write/flush failure immediately terminates subprocess and fails closed."""
+    import time
+
+    script = tmp_path / "emit_and_sleep.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json, sys, time",
+                "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10}}), flush=True)",
+                "time.sleep(30.0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    raw_log = tmp_path / "pass1.raw.jsonl"
+    stderr_log = tmp_path / "pass1.stderr.log"
+    active_pid_path = tmp_path / ".active-pass-pass1.pid.json"
+
+    class _FailingWriter:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def write(self, _data: str) -> int:
+            raise OSError("disk full")
+
+        def flush(self) -> None:
+            raise OSError("disk full")
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    orig_path_open = Path.open
+
+    def _patched_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        fh = orig_path_open(self, *args, **kwargs)
+        if self.resolve() == raw_log.resolve() and args and "w" in str(args[0]):
+            return _FailingWriter(fh)
+        return fh
+
+    monkeypatch.setattr(Path, "open", _patched_open)
+
+    t0 = time.monotonic()
+    _rc, _stdout, stderr_lines, term_reason = codex_room_review._run_subprocess_with_watchdog(
+        [sys.executable, "-u", str(script)],
+        pass_name="pass1",
+        timeout_sec=1.5,
+        idle_timeout_sec=1.5,
+        active_pid_path=active_pid_path,
+        raw_log_path=raw_log,
+        stderr_log_path=stderr_log,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.2
+    assert term_reason is not None
+    assert "raw_log_write_failed: disk full" in term_reason
+    assert any("raw_log_write_failed: disk full" in line for line in stderr_lines)
+    assert not active_pid_path.exists()
+
+    # Fast-exit stub that writes pass1.json and exits 0 must still fail closed (return None) in _run_codex_pass.
+    fast_out = tmp_path / "fast_codex_out"
+    fast_out.mkdir(parents=True, exist_ok=True)
+    raw_log = fast_out / "pass1.raw.jsonl"
+    fast_script = tmp_path / "fast_codex_stub.py"
+    fast_script.write_text(
+        "\n".join(
+            [
+                "import json, pathlib, sys",
+                "args = sys.argv[1:]",
+                "out_path = pathlib.Path(args[args.index('-o') + 1])",
+                "_ = sys.stdin.read()",
+                "payload = {'revision_sha': '0'*40, 'lens': 'correctness_and_tests', "
+                "'verdict': 'APPROVE', 'summary': 'ok', 'findings': [], "
+                "'test_quality_issues': [], 'unverified_areas': []}",
+                "out_path.write_text(json.dumps(payload), encoding='utf-8')",
+                "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10}}), flush=True)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res = _run_codex_pass(
+        [sys.executable, "-u", str(fast_script)],
+        "pass1",
+        tmp_path,
+        tmp_path,
+        SCHEMA_PATH,
+        "review prompt",
+        fast_out,
+        "pass1",
+        None,
+        5.0,
+    )
+    assert res is None
+    _rc_meta, term_meta = codex_room_review._pop_pass_exec_meta(fast_out, "pass1")
+    assert term_meta is not None
+    assert "raw_log_write_failed: disk full" in term_meta
+
+
+
 
 
 
