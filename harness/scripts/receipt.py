@@ -193,17 +193,168 @@ def _validate_red_proof(
     return True, f"RED on {red_sha[:12]} (exit={red_exit}: {reason}) -> GREEN on {candidate_sha[:12]} (exit=0)"
 
 
-def _index_dispositions(dispositions: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+def _validate_dispositions(
+    dispositions: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Validate dispositions payload structure and enforce unique non-empty string IDs."""
+    if dispositions is None:
+        return [], None
     if not isinstance(dispositions, dict):
-        return {}
-    indexed: dict[str, dict[str, Any]] = {}
-    for item in dispositions.get("dispositions", []):
+        return [], "Dispositions payload must be a JSON object."
+    raw_disps = dispositions.get("dispositions", [])
+    if not isinstance(raw_disps, list):
+        return [], "Dispositions 'dispositions' field must be a list."
+    seen_ids: set[str] = set()
+    validated: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_disps):
         if not isinstance(item, dict):
+            return [], f"Malformed non-dict disposition at index {idx}."
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return [], f"Disposition at index {idx} must have a non-empty string 'id'."
+        fid = raw_id.strip()
+        if fid in seen_ids:
+            return [], f"Duplicate disposition id {fid!r}."
+        seen_ids.add(fid)
+        validated.append(item)
+    return validated, None
+
+
+def _finding_ids(finding: dict[str, Any]) -> list[str]:
+    raw_id = str(finding.get("id", "")).strip()
+    raw_src = finding.get("source_ids")
+    src_ids = [str(s).strip() for s in raw_src] if isinstance(raw_src, list) else []
+    return [cid for cid in (raw_id, *src_ids) if cid]
+
+
+def _finding_identity_key(finding: dict[str, Any]) -> tuple[str, str, str]:
+    raw_file = str(finding.get("file", "")).replace("\\", "/").strip()
+    if raw_file.startswith("./"):
+        raw_file = raw_file[2:]
+    raw_cat = str(finding.get("category", "")).strip().lower()
+    raw_title = re.sub(r"\s+", " ", str(finding.get("title", "")).strip().lower())
+    return (raw_file, raw_cat, raw_title)
+
+
+def _is_blocking_finding(finding: dict[str, Any]) -> bool:
+    sev = str(finding.get("severity", "")).lower()
+    return (sev in BLOCKING_SEVERITIES) or (finding.get("blocking") is True)
+
+
+def _is_valid_prior_review(
+    review_obj: Any,
+    expected_sha: str,
+    excluded_prefixes: tuple[str, ...],
+) -> bool:
+    if not isinstance(review_obj, dict) or review_obj.get("revision_sha") != expected_sha:
+        return False
+    rev_model = review_obj.get("review_model")
+    if isinstance(rev_model, str) and rev_model.strip() and is_excluded_model(rev_model, excluded_prefixes):
+        return False
+    passes = review_obj.get("passes_completed")
+    if not is_strict_int(passes) or passes < 2:
+        return False
+    independent = review_obj.get("independent_contexts")
+    if not is_strict_bool(independent) or independent is not True:
+        return False
+    gate_status = review_obj.get("review_gate_status")
+    if gate_status is not None and gate_status not in {"PASSED", "CHANGES_REQUESTED"}:
+        return False
+    return isinstance(review_obj.get("consolidated_findings"), list)
+
+
+def _discover_prior_reviews(attempt_roots: list[Path] | None) -> dict[str, list[dict[str, Any]]]:
+    discovered: dict[str, list[dict[str, Any]]] = {}
+    if not attempt_roots:
+        return discovered
+    seen_roots: set[Path] = set()
+    for raw_dir in attempt_roots:
+        resolved_dir = raw_dir.resolve()
+        if resolved_dir in seen_roots or not resolved_dir.is_dir():
             continue
-        fid = str(item.get("id", "")).strip()
-        if fid:
-            indexed[fid] = item
-    return indexed
+        seen_roots.add(resolved_dir)
+        for child in sorted(resolved_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            rev_path = child / "consolidated-review.json"
+            if not rev_path.is_file():
+                continue
+            try:
+                loaded = json.loads(rev_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            rev_sha = loaded.get("revision_sha")
+            if is_hex_sha40(rev_sha):
+                discovered.setdefault(rev_sha, []).append(loaded)
+    return discovered
+
+
+def _validate_refuted_disposition(
+    fid_label: Any,
+    disp_item: dict[str, Any],
+    candidate_sha: str,
+    repo_root: Path,
+) -> tuple[dict[str, Any] | None, str | None]:
+    rationale = str(disp_item.get("rationale", "")).strip()
+    evidence_ref = str(disp_item.get("evidence_ref", "")).strip()
+    if not rationale or not evidence_ref:
+        return None, f"{fid_label}: REFUTED_WITH_EVIDENCE requires rationale and evidence_ref"
+    ref_ok, ref_err = _verify_evidence_ref(evidence_ref, candidate_sha, repo_root)
+    if not ref_ok:
+        return None, f"{fid_label}: {ref_err}"
+    return {"id": fid_label, "status": "REFUTED_WITH_EVIDENCE", "evidence_ref": evidence_ref}, None
+
+
+def _has_refuted_current_blocking(review_summary: dict[str, Any] | None) -> bool:
+    if not isinstance(review_summary, dict):
+        return False
+    resolved_list = review_summary.get("resolved_blocking")
+    if not isinstance(resolved_list, list):
+        return False
+    return any(
+        isinstance(item, dict) and item.get("status") == "REFUTED_WITH_EVIDENCE"
+        for item in resolved_list
+    )
+
+
+def _resolve_attempt_roots(
+    *,
+    task_id: str,
+    active_root: Path,
+    ledger_data: dict[str, Any] | None = None,
+    expected_root_task_id: str | None = None,
+) -> tuple[str, list[Path], list[str]]:
+    blockers: list[str] = []
+    tracker_id = expected_root_task_id or task_id
+    if isinstance(ledger_data, dict):
+        bind_err = task_runner.validate_ledger_task_binding(
+            ledger_data,
+            task_id=task_id,
+            expected_root_task_id=expected_root_task_id,
+        )
+        if bind_err:
+            blockers.append(bind_err)
+        if isinstance(ledger_data.get("root_task_id"), str) and ledger_data["root_task_id"]:
+            tracker_id = str(ledger_data["root_task_id"])
+
+    try:
+        task_runner._validate_safe_task_id(tracker_id, "root_task_id")
+    except ValueError as exc:
+        blockers.append(f"Invalid root_task_id for tracker binding: {exc}")
+        tracker_id = task_id
+
+    attempt_roots = [active_root / "harness" / "runs" / task_id / "attempts"]
+    if tracker_id != task_id:
+        attempt_roots.append(active_root / "harness" / "runs" / tracker_id / "attempts")
+    for sib_dir in task_runner.discover_child_runs_for_root(
+        tracker_id, repo_root=active_root, exclude_ids={tracker_id, task_id}
+    ):
+        sib_attempts = sib_dir / "attempts"
+        if sib_attempts not in attempt_roots:
+            attempt_roots.append(sib_attempts)
+    return tracker_id, attempt_roots, blockers
 
 
 def _verify_evidence_ref(evidence_ref: str, candidate_sha: str, repo_root: Path) -> tuple[bool, str]:
@@ -265,6 +416,8 @@ def _evaluate_review_gate(
     dispositions: dict[str, Any] | None,
     repo_root: Path = REPO_ROOT,
     excluded_prefixes: tuple[str, ...] = (),
+    prior_reviews: list[dict[str, Any]] | None = None,
+    attempt_roots: list[Path] | None = None,
 ) -> tuple[str, list[str], dict[str, Any]]:
     if not isinstance(review_data, dict):
         return "BLOCKED", ["Missing consolidated Codex Room review JSON."], {"passes_completed": 0}
@@ -304,7 +457,15 @@ def _evaluate_review_gate(
     if not isinstance(raw_findings, list):
         return "BLOCKED", ["Review consolidated_findings must be a list."], {"passes_completed": passes, "revision_sha": rev_sha}
 
-    disp_map = _index_dispositions(dispositions)
+    disp_items, disp_err = _validate_dispositions(dispositions)
+    if disp_err:
+        return "BLOCKED", [disp_err], {"passes_completed": passes, "revision_sha": rev_sha}
+
+    disp_map = {str(item["id"]).strip(): item for item in disp_items}
+    consumed_disp_ids: set[str] = set()
+    active_blocking_ids: set[str] = set()
+    active_blocking_keys: set[tuple[str, str, str]] = set()
+    advisory_ids: set[str] = set()
     unresolved: list[str] = []
     resolved: list[dict[str, Any]] = []
     effective_blocking_count = 0
@@ -326,16 +487,24 @@ def _evaluate_review_gate(
                 [f"Finding {finding.get('id')!r} has non-boolean blocking flag {blocking_flag!r}."],
                 {"passes_completed": passes, "revision_sha": rev_sha},
             )
+        candidate_ids = _finding_ids(finding)
         effective_blocking = (sev.lower() in BLOCKING_SEVERITIES) or (blocking_flag is True)
         if not effective_blocking:
+            advisory_ids.update(candidate_ids)
             continue
         effective_blocking_count += 1
+        active_blocking_ids.update(candidate_ids)
+        fkey = _finding_identity_key(finding)
+        if any(fkey):
+            active_blocking_keys.add(fkey)
 
-        candidate_ids = [str(finding.get("id", "")), *[str(s) for s in finding.get("source_ids", [])]]
-        matched_disp = next((disp_map[cid] for cid in candidate_ids if cid in disp_map), None)
-        if not matched_disp:
+        matched_pair = next(((cid, disp_map[cid]) for cid in candidate_ids if cid in disp_map), None)
+        if not matched_pair:
             unresolved.append(f"{finding.get('id')}: {finding.get('title')} (OPEN)")
             continue
+
+        matched_cid, matched_disp = matched_pair
+        consumed_disp_ids.add(matched_cid)
 
         if "candidate_sha" in matched_disp and matched_disp.get("candidate_sha") != candidate_sha:
             unresolved.append(
@@ -344,29 +513,112 @@ def _evaluate_review_gate(
             )
             continue
 
-        d_status = str(matched_disp.get("status", "")).upper()
-        rationale = str(matched_disp.get("rationale", "")).strip()
-        evidence_ref = str(matched_disp.get("evidence_ref", "")).strip()
-
+        d_status = str(matched_disp.get("status", "")).strip().upper()
         if d_status == "REFUTED_WITH_EVIDENCE":
-            if not rationale or not evidence_ref:
-                unresolved.append(f"{finding.get('id')}: REFUTED_WITH_EVIDENCE requires rationale and evidence_ref")
+            resolved_entry, ref_err = _validate_refuted_disposition(
+                finding.get("id"), matched_disp, candidate_sha, repo_root
+            )
+            if ref_err or resolved_entry is None:
+                unresolved.append(ref_err or f"{finding.get('id')}: invalid REFUTED_WITH_EVIDENCE")
                 continue
-            ref_ok, ref_err = _verify_evidence_ref(evidence_ref, candidate_sha, repo_root)
-            if not ref_ok:
-                unresolved.append(f"{finding.get('id')}: {ref_err}")
-                continue
-            resolved.append({"id": finding.get("id"), "status": d_status, "evidence_ref": evidence_ref})
+            resolved.append(resolved_entry)
         elif d_status == "FIXED":
-            verified_sha = str(matched_disp.get("verified_on_sha", "")).strip()
-            if verified_sha and verified_sha != rev_sha and verified_sha == candidate_sha:
-                resolved.append({"id": finding.get("id"), "status": d_status, "verified_on_sha": verified_sha})
-            else:
-                unresolved.append(
-                    f"{finding.get('id')}: marked FIXED without re-review on newer SHA (test-required.md §7)"
-                )
+            unresolved.append(
+                f"{finding.get('id')}: marked FIXED while still present in review of candidate "
+                f"{candidate_sha[:12]} (test-required.md §7)"
+            )
         else:
             unresolved.append(f"{finding.get('id')}: invalid disposition {d_status!r}")
+
+    explicit_by_sha: dict[str, list[dict[str, Any]]] = {}
+    for pr in prior_reviews or []:
+        if isinstance(pr, dict) and is_hex_sha40(pr.get("revision_sha")):
+            explicit_by_sha.setdefault(pr["revision_sha"], []).append(pr)
+    discovered_by_sha: dict[str, list[dict[str, Any]]] | None = None
+
+    for item in disp_items:
+        fid = str(item["id"]).strip()
+        if fid in consumed_disp_ids:
+            continue
+
+        if "candidate_sha" in item and item.get("candidate_sha") != candidate_sha:
+            unresolved.append(
+                f"{fid}: disposition candidate_sha mismatch "
+                f"({item.get('candidate_sha')!r} != {candidate_sha!r})"
+            )
+            continue
+
+        d_status = str(item.get("status", "")).strip().upper()
+        if d_status == "FIXED":
+            raised_on_sha = item.get("raised_on_sha")
+            verified_on_sha = item.get("verified_on_sha")
+            if not is_hex_sha40(raised_on_sha) or raised_on_sha == candidate_sha:
+                unresolved.append(
+                    f"{fid}: FIXED requires valid 40-hex raised_on_sha != candidate_sha "
+                    f"(got {raised_on_sha!r})"
+                )
+                continue
+            if not is_hex_sha40(verified_on_sha) or verified_on_sha != candidate_sha:
+                unresolved.append(
+                    f"{fid}: FIXED requires verified_on_sha == candidate_sha "
+                    f"({verified_on_sha!r} != {candidate_sha!r})"
+                )
+                continue
+
+            if raised_on_sha in explicit_by_sha:
+                sha_reviews = explicit_by_sha[raised_on_sha]
+            else:
+                if discovered_by_sha is None:
+                    discovered_by_sha = _discover_prior_reviews(attempt_roots)
+                sha_reviews = discovered_by_sha.get(raised_on_sha, [])
+
+            matched_prior_findings: list[dict[str, Any]] = []
+            for pr in sha_reviews:
+                if not _is_valid_prior_review(pr, raised_on_sha, excluded_prefixes):
+                    continue
+                for pf in pr.get("consolidated_findings", []):
+                    if isinstance(pf, dict) and fid in _finding_ids(pf) and _is_blocking_finding(pf):
+                        matched_prior_findings.append(pf)
+
+            if not matched_prior_findings:
+                unresolved.append(
+                    f"{fid}: FIXED could not be verified against a valid 2-pass independent prior review "
+                    f"containing blocking finding {fid!r} on {raised_on_sha[:12]}"
+                )
+                continue
+
+            still_present_id = fid in active_blocking_ids
+            still_present_identity = any(
+                any(pf_key := _finding_identity_key(pf)) and pf_key in active_blocking_keys
+                for pf in matched_prior_findings
+            )
+            if still_present_id or still_present_identity:
+                unresolved.append(
+                    f"{fid}: marked FIXED while matching blocking finding is still present in review "
+                    f"of candidate {candidate_sha[:12]} (test-required.md §7)"
+                )
+                continue
+
+            resolved.append(
+                {
+                    "id": fid,
+                    "status": "FIXED",
+                    "raised_on_sha": raised_on_sha,
+                    "verified_on_sha": verified_on_sha,
+                }
+            )
+        elif d_status == "REFUTED_WITH_EVIDENCE":
+            if fid in active_blocking_ids:
+                _, ref_err = _validate_refuted_disposition(fid, item, candidate_sha, repo_root)
+                if ref_err:
+                    unresolved.append(ref_err)
+            elif fid not in advisory_ids:
+                unresolved.append(
+                    f"{fid}: stale REFUTED_WITH_EVIDENCE disposition does not match any finding "
+                    f"in review of candidate {candidate_sha[:12]}"
+                )
+        else:
+            unresolved.append(f"{fid}: invalid disposition {d_status!r}")
 
     if gate_status == "CHANGES_REQUESTED" and effective_blocking_count == 0:
         return (
@@ -482,16 +734,15 @@ def _evaluate_ledger_and_attempts(
     *,
     task_id: str,
     candidate_sha: str,
-    dispositions: dict[str, Any] | None,
     active_root: Path,
     ledger_data: dict[str, Any] | None,
     tracker_data: dict[str, Any] | None,
     require_ledger: bool,
+    has_refuted_current_blocking: bool = False,
     expected_root_task_id: str | None = None,
     packet_candidate: Path | None = None,
 ) -> list[str]:
     """Enforce G4/candidate ceilings and ledger state/SHA invariants for G5."""
-    blockers: list[str] = []
     breakers = task_runner.load_circuit_breakers(repo_root=active_root)
     max_g4_root = int(breakers.get("max_g4_rounds_per_root_task", 6))
     max_g4_pkt = int(breakers.get("max_g4_rounds_per_packet_version", 3))
@@ -499,17 +750,13 @@ def _evaluate_ledger_and_attempts(
     max_cand_pkt = int(breakers.get("max_candidates_per_packet_version", 3))
     max_total_cand = int(breakers.get("max_total_candidates_per_root_task", 6))
 
-    tracker_id = expected_root_task_id or task_id
+    tracker_id, attempt_roots, blockers = _resolve_attempt_roots(
+        task_id=task_id,
+        active_root=active_root,
+        ledger_data=ledger_data,
+        expected_root_task_id=expected_root_task_id,
+    )
     if isinstance(ledger_data, dict):
-        bind_err = task_runner.validate_ledger_task_binding(
-            ledger_data,
-            task_id=task_id,
-            expected_root_task_id=expected_root_task_id,
-        )
-        if bind_err:
-            blockers.append(bind_err)
-        if isinstance(ledger_data.get("root_task_id"), str) and ledger_data["root_task_id"]:
-            tracker_id = str(ledger_data["root_task_id"])
         cb = ledger_data.get("circuit_breakers")
         if isinstance(cb, dict):
             max_g4_root = int(cb.get("max_g4_rounds_per_root_task", max_g4_root))
@@ -518,15 +765,6 @@ def _evaluate_ledger_and_attempts(
             max_cand_pkt = int(cb.get("max_candidates_per_packet_version", max_cand_pkt))
             max_total_cand = int(cb.get("max_total_candidates_per_root_task", max_total_cand))
 
-    try:
-        task_runner._validate_safe_task_id(tracker_id, "root_task_id")
-    except ValueError as exc:
-        blockers.append(f"Invalid root_task_id for tracker binding: {exc}")
-        tracker_id = task_id
-
-    attempt_roots = [active_root / "harness" / "runs" / task_id / "attempts"]
-    if tracker_id != task_id:
-        attempt_roots.append(active_root / "harness" / "runs" / tracker_id / "attempts")
     effective_tracker = tracker_data
     if effective_tracker is None:
         t_path = task_runner.default_g4_tracker_path(tracker_id, repo_root=active_root)
@@ -549,9 +787,6 @@ def _evaluate_ledger_and_attempts(
     for sib_dir in task_runner.discover_child_runs_for_root(
         tracker_id, repo_root=active_root, exclude_ids={tracker_id, task_id}
     ):
-        sib_attempts = sib_dir / "attempts"
-        if sib_attempts not in attempt_roots:
-            attempt_roots.append(sib_attempts)
         sib_t_path = sib_dir / "g4-tracker.json"
         if sib_t_path.is_file():
             try:
@@ -650,13 +885,12 @@ def _evaluate_ledger_and_attempts(
             f"budget_limit_usd (${budget_limit:.4f})."
         )
 
-    has_dispositions = isinstance(dispositions, dict) and bool(dispositions.get("dispositions"))
     ready_or_verified = (
         state in {"READY_FOR_ACCEPTANCE", "VERIFIED"}
         and ledger_data.get("candidate_sha") == candidate_sha
     )
     resolved_via_disp = (
-        has_dispositions
+        has_refuted_current_blocking
         and state in {"ACTIVE_PEER_G1", "NEEDS_REPLAN"}
         and ledger_data.get("last_g4_candidate_sha") == candidate_sha
     )
@@ -680,9 +914,10 @@ def evaluate_receipt(
     is_bugfix: bool = False,
     red_proof: dict[str, Any] | None = None,
     dispositions: dict[str, Any] | None = None,
+    prior_reviews: list[dict[str, Any]] | None = None,
     debate_data: dict[str, Any] | None = None,
     behavior_summary: str = "",
-    artifact_hashes: dict[str, str | None] | None = None,
+    artifact_hashes: dict[str, Any] | None = None,
     repo_root: Path | None = None,
     require_frozen: bool = False,
     ledger_data: dict[str, Any] | None = None,
@@ -730,12 +965,22 @@ def evaluate_receipt(
     _, excluded_prefixes, policy_err = load_model_policy(active_root, require_exists=False)
     if policy_err:
         blockers.append(f"Model policy error: {policy_err}")
+    eff_packet = packet_candidate or (active_root / "harness" / "runs" / task_id / "packet.md")
+    discovery_root_id = expected_root_task_id or task_runner.extract_root_task_id(task_packet=eff_packet)
+    _, attempt_roots, _ = _resolve_attempt_roots(
+        task_id=task_id,
+        active_root=active_root,
+        ledger_data=ledger_data,
+        expected_root_task_id=discovery_root_id,
+    )
     review_gate, review_reasons, review_summary = _evaluate_review_gate(
         review_data,
         candidate_sha,
         dispositions,
         repo_root=active_root,
         excluded_prefixes=excluded_prefixes,
+        prior_reviews=prior_reviews,
+        attempt_roots=attempt_roots,
     )
     if review_gate == "FAILED":
         failures.extend(review_reasons)
@@ -746,11 +991,11 @@ def evaluate_receipt(
     ledger_blockers = _evaluate_ledger_and_attempts(
         task_id=task_id,
         candidate_sha=candidate_sha,
-        dispositions=dispositions,
         active_root=active_root,
         ledger_data=ledger_data,
         tracker_data=tracker_data,
         require_ledger=require_ledger,
+        has_refuted_current_blocking=_has_refuted_current_blocking(review_summary),
         expected_root_task_id=expected_root_task_id,
         packet_candidate=packet_candidate,
     )
@@ -885,6 +1130,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--candidate-sha", required=True)
     parser.add_argument("--verifier-json", type=Path, required=True)
     parser.add_argument("--review-json", type=Path, default=None)
+    parser.add_argument(
+        "--prior-review-json",
+        action="append",
+        type=Path,
+        default=None,
+        help="Optional prior consolidated-review.json path(s) for verifying historical FIXED dispositions.",
+    )
     parser.add_argument("--bugfix", action="store_true")
     parser.add_argument("--red-proof-json", type=Path, default=None)
     parser.add_argument("--dispositions-json", type=Path, default=None)
@@ -995,7 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not ledger_load_err:
                     ledger_load_err = f"Invalid g4-tracker.json at {tracker_path}: {exc}"
 
-        artifact_hashes: dict[str, str | None] = {
+        artifact_hashes: dict[str, Any] = {
             "verifier_json_sha256": _sha256_file(args.verifier_json),
             "review_json_sha256": _sha256_file(args.review_json),
             "red_proof_json_sha256": _sha256_file(args.red_proof_json),
@@ -1003,6 +1255,16 @@ def main(argv: list[str] | None = None) -> int:
             "debate_json_sha256": _sha256_file(args.debate_json),
             "task_manifest_json_sha256": _sha256_file(args.task_manifest),
         }
+        prior_reviews_list: list[dict[str, Any]] | None = None
+        if args.prior_review_json:
+            artifact_hashes["prior_review_json_sha256"] = [
+                _sha256_file(p) for p in args.prior_review_json
+            ]
+            prior_reviews_list = []
+            for prior_path in args.prior_review_json:
+                loaded_prior = _load_optional_json(prior_path)
+                if isinstance(loaded_prior, dict):
+                    prior_reviews_list.append(loaded_prior)
         if ledger_path is not None and ledger_path.is_file():
             artifact_hashes["ledger_json_sha256"] = _sha256_file(ledger_path)
 
@@ -1016,6 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
             is_bugfix=args.bugfix,
             red_proof=_load_optional_json(args.red_proof_json),
             dispositions=dispositions_obj,
+            prior_reviews=prior_reviews_list,
             debate_data=_load_optional_json(args.debate_json),
             behavior_summary=args.behavior,
             artifact_hashes=artifact_hashes,
@@ -1060,8 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
                         return None, 2
                     ledger_mutated = True
                 elif (
-                    isinstance(dispositions_obj, dict)
-                    and dispositions_obj.get("dispositions")
+                    _has_refuted_current_blocking(receipt.get("review_summary"))
                     and cur_ledger["state"] in {"ACTIVE_PEER_G1", "NEEDS_REPLAN"}
                     and cur_ledger.get("last_g4_candidate_sha") == args.candidate_sha
                 ):

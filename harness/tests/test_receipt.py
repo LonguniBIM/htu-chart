@@ -2627,6 +2627,547 @@ def test_g5_receipt_refuses_publish_when_ledger_save_raises_and_retries_cleanly(
     assert json.loads(led_path.read_text(encoding="utf-8"))["state"] == "VERIFIED"
 
 
+def test_fixed_disposition_resolves_historical_finding_via_autodiscovery_and_cli(
+    tmp_path: Path,
+) -> None:
+    """H3: FIXED resolves a finding raised in a valid 2-pass review on sha1 and absent on sha2."""
+    import hashlib
+
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    base_sha = "0" * 40
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+
+    prior_finding = {
+        "id": "P1-01",
+        "severity": "high",
+        "blocking": True,
+        "category": "correctness",
+        "file": "backend/app/api.py",
+        "title": "Missing bounds check",
+        "source_ids": ["P1-01"],
+    }
+    prior_review = _review(sha1, findings=[prior_finding])
+    current_review = _review(sha2, findings=[])
+    dispositions = {
+        "dispositions": [
+            {
+                "id": "P1-01",
+                "status": "FIXED",
+                "raised_on_sha": sha1,
+                "verified_on_sha": sha2,
+            }
+        ]
+    }
+
+    # 1. Auto-discovered from <repo_root>/harness/runs/<task_id>/attempts/*/consolidated-review.json
+    repo_auto = tmp_path / "repo_auto"
+    att_dir = repo_auto / "harness" / "runs" / "H3-AUTO" / "attempts" / f"att1-{sha1[:12]}"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    (att_dir / "consolidated-review.json").write_text(json.dumps(prior_review), encoding="utf-8")
+
+    res_auto = evaluate_receipt(
+        task_id="H3-AUTO",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=current_review,
+        dispositions=dispositions,
+        repo_root=repo_auto,
+    )
+    assert res_auto["conclusion"] == "VERIFIED"
+    assert res_auto["review_summary"]["resolved_blocking"] == [
+        {
+            "id": "P1-01",
+            "status": "FIXED",
+            "raised_on_sha": sha1,
+            "verified_on_sha": sha2,
+        }
+    ]
+
+    # 2. Auto-discovered via bound root/sibling attempt dir when ledger_data / expected_root_task_id is set
+    repo_root_bound = tmp_path / "repo_root_bound"
+    root_att = repo_root_bound / "harness" / "runs" / "H3-ROOT" / "attempts" / f"att1-{sha1[:12]}"
+    root_att.mkdir(parents=True, exist_ok=True)
+    (root_att / "consolidated-review.json").write_text(json.dumps(prior_review), encoding="utf-8")
+    led_path = repo_root_bound / "harness" / "runs" / "H3-ROOT" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        led_path, root_task_id="H3-ROOT", task_id="H3-CHILD", base_sha=base_sha, budget_usd=6.0
+    )
+    led["state"] = "READY_FOR_ACCEPTANCE"
+    led["candidate_sha"] = sha2
+    led["g4_rounds_total"] = 2
+    led["g4_invocations_by_sha"][sha2] = 1
+    task_runner.save_ledger(led_path, led)
+
+    res_bound = evaluate_receipt(
+        task_id="H3-CHILD",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=current_review,
+        dispositions=dispositions,
+        repo_root=repo_root_bound,
+        ledger_data=led,
+        expected_root_task_id="H3-ROOT",
+    )
+    assert res_bound["conclusion"] == "VERIFIED"
+    assert len(res_bound["review_summary"]["resolved_blocking"]) == 1
+
+    # 3. CLI --prior-review-json hashes deterministically and resolves FIXED
+    v_path = tmp_path / "v_cli.json"
+    r_path = tmp_path / "r_cli.json"
+    pr_path = tmp_path / "prior_cli.json"
+    d_path = tmp_path / "disp_cli.json"
+    v_path.write_text(json.dumps(_verifier(sha2, phase=3)), encoding="utf-8")
+    r_path.write_text(json.dumps(current_review), encoding="utf-8")
+    pr_path.write_text(json.dumps(prior_review), encoding="utf-8")
+    d_path.write_text(json.dumps(dispositions), encoding="utf-8")
+    expected_prior_hash = hashlib.sha256(pr_path.read_bytes()).hexdigest()
+
+    out_cli = tmp_path / "out_cli_fixed"
+    rc_cli = receipt_mod.main(
+        [
+            "--task-id",
+            "H3-CLI",
+            "--phase",
+            "3",
+            "--base-sha",
+            base_sha,
+            "--candidate-sha",
+            sha2,
+            "--verifier-json",
+            str(v_path),
+            "--review-json",
+            str(r_path),
+            "--dispositions-json",
+            str(d_path),
+            "--prior-review-json",
+            str(pr_path),
+            "--repo-root",
+            str(tmp_path / "empty_repo"),
+            "--out-dir",
+            str(out_cli),
+        ]
+    )
+    assert rc_cli == 0
+    rec_cli = json.loads((out_cli / "receipt.json").read_text(encoding="utf-8"))
+    assert rec_cli["conclusion"] == "VERIFIED"
+    assert rec_cli["artifact_hashes"]["prior_review_json_sha256"] == [expected_prior_hash]
+    assert rec_cli["review_summary"]["resolved_blocking"] == [
+        {
+            "id": "P1-01",
+            "status": "FIXED",
+            "raised_on_sha": sha1,
+            "verified_on_sha": sha2,
+        }
+    ]
+
+
+def test_fixed_disposition_resolves_via_explicit_prior_reviews_param() -> None:
+    """H3: evaluate_receipt accepts prior_reviews=[...] and resolves historical FIXED."""
+    base_sha = "0" * 40
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+    prior_finding = {
+        "id": "P1-01",
+        "severity": "medium",
+        "blocking": True,
+        "category": "persistence",
+        "file": "harness/scripts/receipt.py",
+        "title": "Unreachable FIXED branch",
+    }
+    res = evaluate_receipt(
+        task_id="H3-PARAM",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=_review(sha2, findings=[]),
+        dispositions={
+            "dispositions": [
+                {
+                    "id": "P1-01",
+                    "status": "FIXED",
+                    "raised_on_sha": sha1,
+                    "verified_on_sha": sha2,
+                }
+            ]
+        },
+        prior_reviews=[_review(sha1, findings=[prior_finding])],
+    )
+    assert res["conclusion"] == "VERIFIED"
+    assert res["review_summary"]["resolved_blocking"] == [
+        {
+            "id": "P1-01",
+            "status": "FIXED",
+            "raised_on_sha": sha1,
+            "verified_on_sha": sha2,
+        }
+    ]
+
+
+def test_fixed_disposition_rejects_finding_still_present_or_renamed_on_candidate(
+    tmp_path: Path,
+) -> None:
+    """H3 negative controls: still-present or renamed defect on candidate_sha must FAIL."""
+    base_sha = "0" * 40
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+
+    prior_finding = {
+        "id": "P1-01",
+        "severity": "high",
+        "blocking": True,
+        "category": "Correctness",
+        "file": "backend/app/api.py",
+        "title": "Missing   bounds check",
+    }
+    repo = tmp_path / "repo_rename"
+    att = repo / "harness" / "runs" / "H3-NEG" / "attempts" / f"att1-{sha1[:12]}"
+    att.mkdir(parents=True, exist_ok=True)
+    (att / "consolidated-review.json").write_text(
+        json.dumps(_review(sha1, findings=[prior_finding])),
+        encoding="utf-8",
+    )
+
+    disp_fixed = {
+        "dispositions": [
+            {
+                "id": "P1-01",
+                "status": "FIXED",
+                "raised_on_sha": sha1,
+                "verified_on_sha": sha2,
+            }
+        ]
+    }
+
+    # 1. Finding still present in sha2's consolidated_findings marked FIXED -> FAILED
+    still_present = evaluate_receipt(
+        task_id="H3-NEG",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=_review(sha2, findings=[prior_finding]),
+        dispositions=disp_fixed,
+        repo_root=repo,
+    )
+    assert still_present["conclusion"] == "FAILED"
+    assert any("P1-01" in msg and "FIXED" in msg for msg in still_present["failures"])
+
+    # 2. Defect renamed to P1-02 on sha2 with normalized identical (file, category, title) -> FAILED
+    renamed_finding = {
+        "id": "P1-02",
+        "severity": "high",
+        "blocking": True,
+        "category": "correctness",
+        "file": "backend\\app\\api.py",
+        "title": "missing bounds check",
+    }
+    renamed_res = evaluate_receipt(
+        task_id="H3-NEG",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=_review(sha2, findings=[renamed_finding]),
+        dispositions=disp_fixed,
+        repo_root=repo,
+    )
+    assert renamed_res["conclusion"] == "FAILED"
+    assert any("P1-01" in msg for msg in renamed_res["failures"])
+
+
+def test_fixed_disposition_rejects_invalid_shas_prior_reviews_and_unknown_ids(
+    tmp_path: Path,
+) -> None:
+    """H3 negative controls: invalid SHAs, missing/1-pass prior review, or unknown IDs fail closed."""
+    base_sha = "0" * 40
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+    sha3 = "c" * 40
+
+    prior_finding = {
+        "id": "P1-01",
+        "severity": "high",
+        "blocking": True,
+        "category": "correctness",
+        "file": "mod.py",
+        "title": "Real issue",
+    }
+
+    bad_cases = [
+        (
+            "raised_eq_cand",
+            {"id": "P1-01", "status": "FIXED", "raised_on_sha": sha2, "verified_on_sha": sha2},
+            [_review(sha2, findings=[prior_finding])],
+        ),
+        (
+            "missing_raised_sha",
+            {"id": "P1-01", "status": "FIXED", "verified_on_sha": sha2},
+            None,
+        ),
+        (
+            "non_hex_raised_sha",
+            {"id": "P1-01", "status": "FIXED", "raised_on_sha": "Z" * 40, "verified_on_sha": sha2},
+            None,
+        ),
+        (
+            "verified_neq_cand",
+            {"id": "P1-01", "status": "FIXED", "raised_on_sha": sha1, "verified_on_sha": sha3},
+            [_review(sha1, findings=[prior_finding])],
+        ),
+        (
+            "missing_prior_review",
+            {"id": "P1-01", "status": "FIXED", "raised_on_sha": sha1, "verified_on_sha": sha2},
+            None,
+        ),
+        (
+            "single_pass_prior_review",
+            {"id": "P1-01", "status": "FIXED", "raised_on_sha": sha1, "verified_on_sha": sha2},
+            [_review(sha1, passes=1, findings=[prior_finding])],
+        ),
+        (
+            "unknown_finding_id",
+            {"id": "P1-999", "status": "FIXED", "raised_on_sha": sha1, "verified_on_sha": sha2},
+            [_review(sha1, findings=[prior_finding])],
+        ),
+    ]
+
+    for label, disp_item, prior_list in bad_cases:
+        repo = tmp_path / f"repo_{label}"
+        if prior_list is not None:
+            for idx, pr in enumerate(prior_list):
+                att = repo / "harness" / "runs" / f"H3-{label}" / "attempts" / f"att{idx}"
+                att.mkdir(parents=True, exist_ok=True)
+                (att / "consolidated-review.json").write_text(json.dumps(pr), encoding="utf-8")
+
+        res = evaluate_receipt(
+            task_id=f"H3-{label}",
+            phase=3,
+            base_sha=base_sha,
+            candidate_sha=sha2,
+            verifier_data=_verifier(sha2, phase=3),
+            review_data=_review(sha2, findings=[]),
+            dispositions={"dispositions": [disp_item]},
+            repo_root=repo,
+        )
+        assert res["conclusion"] == "FAILED", f"{label} unexpectedly returned {res['conclusion']}"
+
+
+def test_fixed_disposition_ledger_guard_blocks_active_peer_g1_on_passed_review(
+    tmp_path: Path,
+) -> None:
+    """H3 ledger guard: historical FIXED cannot bypass READY_FOR_ACCEPTANCE when sha2 PASSED."""
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    base_sha = "0" * 40
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+    prior_finding = {
+        "id": "P1-01",
+        "severity": "high",
+        "blocking": True,
+        "category": "correctness",
+        "file": "mod.py",
+        "title": "Old issue",
+    }
+
+    repo = tmp_path / "repo_ledger_guard"
+    att = repo / "harness" / "runs" / "H3-GUARD" / "attempts" / f"att1-{sha1[:12]}"
+    att.mkdir(parents=True, exist_ok=True)
+    (att / "consolidated-review.json").write_text(
+        json.dumps(_review(sha1, findings=[prior_finding])),
+        encoding="utf-8",
+    )
+    led_path = repo / "harness" / "runs" / "H3-GUARD" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        led_path, root_task_id="H3-GUARD", base_sha=base_sha, budget_usd=6.0
+    )
+    led["state"] = "ACTIVE_PEER_G1"
+    led["last_g4_candidate_sha"] = sha2
+    led["g4_rounds_total"] = 1
+    led["g4_invocations_by_sha"][sha2] = 1
+    task_runner.save_ledger(led_path, led)
+
+    v_path = tmp_path / "v_guard.json"
+    r_path = tmp_path / "r_guard.json"
+    d_path = tmp_path / "d_guard.json"
+    v_path.write_text(json.dumps(_verifier(sha2, phase=3)), encoding="utf-8")
+    r_path.write_text(json.dumps(_review(sha2, findings=[])), encoding="utf-8")
+    d_path.write_text(
+        json.dumps(
+            {
+                "dispositions": [
+                    {
+                        "id": "P1-01",
+                        "status": "FIXED",
+                        "raised_on_sha": sha1,
+                        "verified_on_sha": sha2,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_guard"
+    rc = receipt_mod.main(
+        [
+            "--task-id",
+            "H3-GUARD",
+            "--phase",
+            "3",
+            "--base-sha",
+            base_sha,
+            "--candidate-sha",
+            sha2,
+            "--verifier-json",
+            str(v_path),
+            "--review-json",
+            str(r_path),
+            "--dispositions-json",
+            str(d_path),
+            "--ledger",
+            str(led_path),
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 2
+    rec = json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))
+    assert rec["conclusion"] == "BLOCKED"
+    assert json.loads(led_path.read_text(encoding="utf-8"))["state"] == "ACTIVE_PEER_G1"
+
+
+def test_fixed_disposition_rejects_malformed_stale_and_unknown_dispositions(
+    tmp_path: Path,
+) -> None:
+    """H3 negative controls: malformed structure, stale REFUTED, unknown status, and candidate_sha mismatch fail closed."""
+    base_sha = "0" * 40
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+    sha3 = "c" * 40
+
+    # 1. Malformed dispositions payloads
+    for idx, bad_disp in enumerate(
+        (
+            {"dispositions": "not-a-list"},
+            {"dispositions": ["not-a-dict"]},
+            {"dispositions": [{"id": "", "status": "FIXED"}]},
+            {
+                "dispositions": [
+                    {"id": "P1-01", "status": "FIXED", "raised_on_sha": sha1, "verified_on_sha": sha2},
+                    {"id": "P1-01", "status": "FIXED", "raised_on_sha": sha1, "verified_on_sha": sha2},
+                ]
+            },
+        )
+    ):
+        res_bad = evaluate_receipt(
+            task_id=f"H3-MAL-{idx}",
+            phase=3,
+            base_sha=base_sha,
+            candidate_sha=sha2,
+            verifier_data=_verifier(sha2, phase=3),
+            review_data=_review(sha2, findings=[]),
+            dispositions=bad_disp,
+            repo_root=tmp_path,
+        )
+        assert res_bad["conclusion"] != "VERIFIED"
+
+    # 2. Stale REFUTED_WITH_EVIDENCE (not in blocking or advisory) -> FAILED
+    stale_refuted = evaluate_receipt(
+        task_id="H3-STALE-REF",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=_review(sha2, findings=[]),
+        dispositions={
+            "dispositions": [
+                {
+                    "id": "P1-GONE",
+                    "status": "REFUTED_WITH_EVIDENCE",
+                    "rationale": "Not in sha2 review",
+                    "evidence_ref": "mod.py:1",
+                }
+            ]
+        },
+        repo_root=tmp_path,
+    )
+    assert stale_refuted["conclusion"] == "FAILED"
+
+    # 3. Unknown disposition status on unmatched item -> FAILED
+    unknown_status = evaluate_receipt(
+        task_id="H3-UNK-STATUS",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=_review(sha2, findings=[]),
+        dispositions={"dispositions": [{"id": "P1-01", "status": "WONTFIX"}]},
+        repo_root=tmp_path,
+    )
+    assert unknown_status["conclusion"] == "FAILED"
+
+    # 4. Unmatched FIXED with candidate_sha mismatch -> FAILED
+    cand_mismatch = evaluate_receipt(
+        task_id="H3-CAND-MISMATCH",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=_review(sha2, findings=[]),
+        dispositions={
+            "dispositions": [
+                {
+                    "id": "P1-01",
+                    "status": "FIXED",
+                    "candidate_sha": sha3,
+                    "raised_on_sha": sha1,
+                    "verified_on_sha": sha2,
+                }
+            ]
+        },
+        repo_root=tmp_path,
+    )
+    assert cand_mismatch["conclusion"] == "FAILED"
+
+    # 5. Advisory finding in sha2 with REFUTED_WITH_EVIDENCE does not falsely fail as stale
+    adv_finding = {"id": "ADV-01", "severity": "low", "blocking": False, "title": "Style nit"}
+    adv_review = _review(sha2, findings=[adv_finding])
+    adv_review["review_gate_status"] = "PASSED"
+    adv_res = evaluate_receipt(
+        task_id="H3-ADV-OK",
+        phase=3,
+        base_sha=base_sha,
+        candidate_sha=sha2,
+        verifier_data=_verifier(sha2, phase=3),
+        review_data=adv_review,
+        dispositions={
+            "dispositions": [
+                {
+                    "id": "ADV-01",
+                    "status": "REFUTED_WITH_EVIDENCE",
+                    "rationale": "Intentional style",
+                }
+            ]
+        },
+        repo_root=tmp_path,
+    )
+    assert adv_res["conclusion"] == "VERIFIED"
+
+
+
+
 
 
 
