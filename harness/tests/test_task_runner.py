@@ -1958,6 +1958,148 @@ def test_g4_retry_count_matches_ledger_override_across_wrapper_and_reviewer(
     assert led_wrap_after["spent_api_equiv_usd"] == pytest.approx(5.0)
 
 
+def test_stale_g4_record_replan_reclaims_dead_pid_while_keeping_live_and_legacy_blocked(
+    tmp_path: Path,
+) -> None:
+    """record_replan reclaims dead-PID pre-dispatch reservations while keeping live/legacy blocked."""
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    pkt2_text = pkt1.read_text(encoding="utf-8").replace(
+        "- **Packet Version**: `1`", "- **Packet Version**: `2`"
+    )
+    pkt2 = tmp_path / "packet_reclaim_v2.md"
+    pkt2.write_text(pkt2_text, encoding="utf-8")
+    r2 = tmp_path / "readiness_reclaim_v2.json"
+    assert (
+        brief_gate.main(
+            ["--packet", str(pkt2), "--repo-root", str(tmp_path), "--out", str(r2)]
+        )
+        == 0
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    proc.wait(timeout=10)
+    dead_pid = int(proc.pid)
+
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    dead_res_id = f"{dead_pid}-dead-replan"
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 111222333,
+                "reservation_id": dead_res_id,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Dead-PID pre-dispatch reservation -> reclaimed cleanly and replan succeeds.
+    led["state"] = "NEEDS_REPLAN"
+    led["active_g4_reservations"] = {
+        dead_res_id: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 111222333,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    led["g4_invocations_by_sha"] = {base_sha: 1}
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["in_flight"][dead_res_id] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 111222333,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    t_data["sha_invocations"][base_sha] = 1
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    led_after, rc_dead, msg_dead = task_runner.record_replan(
+        ledger_path, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_dead == 0, msg_dead
+    assert led_after["packet_version"] == 2
+    assert led_after["active_g4_reservations"] == {}
+    assert led_after["g4_invocations_by_sha"][base_sha] == 0
+    assert (att1 / ".reclaimed.json").is_file()
+    assert task_runner.load_g4_tracker(t_path)["in_flight"] == {}
+    assert any(ev.get("kind") == "G4_RESERVATION_RECLAIMED" for ev in led_after["events"])
+
+    # 2. Live os.getpid() within hard_deadline_utc -> still blocked.
+    pkt3 = tmp_path / "packet_reclaim_v3.md"
+    pkt3.write_text(
+        pkt1.read_text(encoding="utf-8").replace(
+            "- **Packet Version**: `1`", "- **Packet Version**: `3`"
+        ),
+        encoding="utf-8",
+    )
+    r3 = tmp_path / "readiness_reclaim_v3.json"
+    assert (
+        brief_gate.main(
+            ["--packet", str(pkt3), "--repo-root", str(tmp_path), "--out", str(r3)]
+        )
+        == 0
+    )
+    led_live = task_runner.load_ledger(ledger_path)
+    led_live["active_g4_reservations"] = {
+        "res-live-pid": {
+            "candidate_sha": base_sha,
+            "pid": os.getpid(),
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led_live)
+    _, rc_live, msg_live = task_runner.record_replan(
+        ledger_path, r3, packet_path=pkt3, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_live == 2
+    assert "active in flight" in msg_live
+
+    # 3. Legacy synthetic reservation (no pid, no hard_deadline_utc) -> still blocked.
+    led_leg = task_runner.load_ledger(ledger_path)
+    led_leg["active_g4_reservations"] = {"res-legacy": {"candidate_sha": base_sha}}
+    task_runner.save_ledger(ledger_path, led_leg)
+    _, rc_leg, msg_leg = task_runner.record_replan(
+        ledger_path, r3, packet_path=pkt3, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_leg == 2
+    assert "active in flight" in msg_leg
+
+
+
 
 
 

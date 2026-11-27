@@ -6997,6 +6997,639 @@ def test_g4_new_candidate_sha_passes_after_prior_sha_changes_requested(
     ]
 
 
+def _spawn_exited_pid() -> int:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    proc.wait(timeout=10)
+    assert not _is_pid_alive(proc.pid)
+    return int(proc.pid)
+
+
+def test_stale_g4_dead_pid_pre_dispatch_reclaims_refunds_and_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dead-PID pre-dispatch reservation is reclaimed, refunded, and allows G4 PASSED."""
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_h4_pre", qualified_routes=[])
+    calls_dir = _install_counting_codex_stub(tmp_path, monkeypatch, sha1, emit_usage=True)
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-H4-PRE", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    dead_pid = _spawn_exited_pid()
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    att1 = repo_dir / "harness" / "runs" / "T-H4-PRE" / "attempts" / f"att1-{sha1[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-1-{sha1[:8]}"
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456789,
+                "reservation_id": res_id,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": sha1,
+                "task_id": "T-H4-PRE",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    led = task_runner.load_ledger(ledger_path)
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": sha1,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-H4-PRE",
+            "base_sha": "0" * 40,
+            "pid": dead_pid,
+            "process_create_time": 123456789,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    led["g4_invocations_by_sha"] = {sha1: 1}
+    task_runner.save_ledger(ledger_path, led)
+
+    trk_path = task_runner.default_g4_tracker_path("T-H4-PRE", repo_root=repo_dir)
+    trk = task_runner.load_g4_tracker(trk_path, task_id="T-H4-PRE")
+    trk["in_flight"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 123456789,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    trk["sha_invocations"][sha1] = 1
+    task_runner.save_g4_tracker(trk_path, trk)
+
+    att2 = repo_dir / "harness" / "runs" / "T-H4-PRE" / "attempts" / f"att2-{sha1[:12]}"
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-H4-PRE",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(att2),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc == 0
+    assert _count_calls(calls_dir) == 2
+    reclaimed_meta = json.loads((att1 / ".reclaimed.json").read_text(encoding="utf-8"))
+    assert reclaimed_meta["stage"] == "PRE_DISPATCH"
+
+    led_after = task_runner.load_ledger(ledger_path)
+    trk_after = task_runner.load_g4_tracker(trk_path)
+    assert led_after["state"] == "READY_FOR_ACCEPTANCE"
+    assert led_after["active_g4_reservations"] == {}
+    assert led_after["g4_invocations_by_sha"][sha1] == 1
+    assert trk_after["in_flight"] == {}
+    assert trk_after["sha_invocations"][sha1] == 1
+    assert any(
+        ev.get("kind") == "G4_RESERVATION_RECLAIMED"
+        and ev.get("detail", {}).get("stage") == "PRE_DISPATCH"
+        for ev in led_after["events"]
+    )
+    union = task_runner.collect_g4_attempt_union([att1.parent], trk_after, candidate_sha=sha1)
+    assert union["total_rounds"] == 1
+    assert union["sha_count"] == 1
+    lock_written = json.loads((att2 / ".review-attempt.lock").read_text(encoding="utf-8"))
+    assert lock_written["pid"] == os.getpid()
+    assert isinstance(lock_written["process_create_time"], int)
+    assert isinstance(lock_written["reservation_id"], str) and lock_written["reservation_id"]
+    assert isinstance(lock_written["hard_deadline_utc"], str)
+    disp_written = json.loads((att2 / ".dispatch-started.json").read_text(encoding="utf-8"))
+    assert disp_written["candidate_sha"] == sha1
+    assert disp_written["reservation_id"] == lock_written["reservation_id"]
+
+
+def test_sr01_partial_pass_blocker_preserved_billed_and_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SR-01: Killed attempt with pass1 blocker & corrupt pass2 surfaces blocker, bills once, caps at 2."""
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_sr01", qualified_routes=[])
+    calls_dir = _install_counting_codex_stub(tmp_path, monkeypatch, sha1, emit_usage=False)
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-SR01", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    dead_pid = _spawn_exited_pid()
+    now_dt = datetime.now(timezone.utc)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    att1 = repo_dir / "harness" / "runs" / "T-SR01" / "attempts" / f"att1-{sha1[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+    res_id = f"{dead_pid}-1-{sha1[:8]}"
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 987654321,
+                "reservation_id": res_id,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": sha1,
+                "task_id": "T-SR01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att1 / ".dispatch-started.json").write_text(
+        json.dumps(
+            {
+                "reservation_id": res_id,
+                "dispatched_at_utc": past_iso,
+                "candidate_sha": sha1,
+                "base_sha": "0" * 40,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Intentionally omit pass1.provenance.json and consolidated-review.json; corrupt pass2.json.
+    blocker = _sample_finding("P1-SR01", "high", "Critical data loss bug")
+    p1_payload = _sample_pass(
+        sha1,
+        "correctness_and_tests",
+        verdict="CHANGES_REQUESTED",
+        findings=[blocker],
+    )
+    (att1 / "pass1.json").write_text(json.dumps(p1_payload), encoding="utf-8")
+    (att1 / "pass2.json").write_text("{truncated_json", encoding="utf-8")
+    (att1 / "pass1.raw.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "turn.completed",
+                "usage": {
+                    "input_tokens": 1000000,
+                    "cached_input_tokens": 0,
+                    "output_tokens": 0,
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    led = task_runner.load_ledger(ledger_path)
+    led["active_g4_reservations"] = {
+        res_id: {
+            "candidate_sha": sha1,
+            "out_dir": norm_att1,
+            "packet_version": 1,
+            "task_id": "T-SR01",
+            "base_sha": "0" * 40,
+            "pid": dead_pid,
+            "process_create_time": 987654321,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    led["g4_invocations_by_sha"] = {sha1: 1}
+    task_runner.save_ledger(ledger_path, led)
+
+    trk_path = task_runner.default_g4_tracker_path("T-SR01", repo_root=repo_dir)
+    trk = task_runner.load_g4_tracker(trk_path, task_id="T-SR01")
+    trk["in_flight"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": norm_att1,
+        "pid": dead_pid,
+        "process_create_time": 987654321,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    trk["sha_invocations"][sha1] = 1
+    task_runner.save_g4_tracker(trk_path, trk)
+
+    # Replacement Attempt 2 runs with clean APPROVE stubs, must surface Attempt 1's blocker.
+    att2 = repo_dir / "harness" / "runs" / "T-SR01" / "attempts" / f"att2-{sha1[:12]}"
+    rc2 = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-SR01",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(att2),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc2 == 1
+    assert _count_calls(calls_dir) == 2
+
+    # Truncated pass2.json moved aside; valid pass1.json kept; synthesized consolidated-review.json exists.
+    assert (att1 / "pass2.corrupt.json").is_file()
+    assert not (att1 / "pass2.json").is_file()
+    assert (att1 / "pass1.json").is_file()
+    rep1 = json.loads((att1 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep1["review_gate_status"] == "BLOCKED_INFRA"
+    assert rep1["interrupted_reclaimed"] is True
+    assert rep1["passes_completed"] == 1
+    assert any(f.get("id") == "P1-SR01" for f in rep1["consolidated_findings"])
+
+    rep2 = json.loads((att2 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep2["review_gate_status"] == "CHANGES_REQUESTED"
+    assert rep2["blocking_open_count"] >= 1
+    assert any(f.get("id") == "P1-SR01" for f in rep2["consolidated_findings"])
+
+    led_after = task_runner.load_ledger(ledger_path)
+    trk_after = task_runner.load_g4_tracker(trk_path)
+    assert led_after["spent_api_equiv_usd"] == pytest.approx(2.5, abs=1e-6)
+    assert led_after["g4_invocations_by_sha"][sha1] == 2
+    assert trk_after["sha_invocations"][sha1] == 2
+
+    # Attempt 3 fails closed (max_g4_invocations_per_candidate_sha == 2) & does not double-bill.
+    att3 = repo_dir / "harness" / "runs" / "T-SR01" / "attempts" / f"att3-{sha1[:12]}"
+    rc3 = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-SR01",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(att3),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc3 == 2
+    assert _count_calls(calls_dir) == 2
+    assert task_runner.load_ledger(ledger_path)["spent_api_equiv_usd"] == pytest.approx(
+        2.5, abs=1e-6
+    )
+
+
+def test_sr02_whole_attempt_deadline_and_stale_finalizer_fencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SR-02: Live PID within hard_deadline_utc is not reclaimed; reclaimed wrapper writes 0 files/rounds."""
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import task_runner
+
+    # 1. Live os.getpid() past single-pass 900s yet within hard_deadline_utc must NOT be reclaimed.
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_sr02_live", qualified_routes=[])
+    calls_live = _install_counting_codex_stub(tmp_path, monkeypatch, sha1, emit_usage=True)
+    ledger_live = _setup_ledger_for_g4_test(
+        repo_dir, "T-SR02-LIVE", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    now_dt = datetime.now(timezone.utc)
+    past_1200s = (now_dt - timedelta(seconds=1200)).isoformat()
+    future_deadline = (now_dt + timedelta(seconds=3600)).isoformat()
+    live_pid = os.getpid()
+    live_res_id = f"{live_pid}-live-1"
+    att_live1 = repo_dir / "harness" / "runs" / "T-SR02-LIVE" / "attempts" / f"att1-{sha1[:12]}"
+    att_live1.mkdir(parents=True, exist_ok=True)
+    norm_live1 = task_runner._norm_attempt_dir(att_live1)
+
+    led_l = task_runner.load_ledger(ledger_live)
+    led_l["active_g4_reservations"] = {
+        live_res_id: {
+            "candidate_sha": sha1,
+            "out_dir": norm_live1,
+            "packet_version": 1,
+            "task_id": "T-SR02-LIVE",
+            "base_sha": "0" * 40,
+            "pid": live_pid,
+            "reserved_at_utc": past_1200s,
+            "hard_deadline_utc": future_deadline,
+        }
+    }
+    task_runner.save_ledger(ledger_live, led_l)
+    trk_live_path = task_runner.default_g4_tracker_path("T-SR02-LIVE", repo_root=repo_dir)
+    trk_l = task_runner.load_g4_tracker(trk_live_path, task_id="T-SR02-LIVE")
+    trk_l["in_flight"][live_res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": norm_live1,
+        "pid": live_pid,
+        "reserved_at_utc": past_1200s,
+        "hard_deadline_utc": future_deadline,
+    }
+    task_runner.save_g4_tracker(trk_live_path, trk_l)
+
+    att_live2 = repo_dir / "harness" / "runs" / "T-SR02-LIVE" / "attempts" / f"att2-{sha1[:12]}"
+    rc_live = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-SR02-LIVE",
+            "--ledger",
+            str(ledger_live),
+            "--out-dir",
+            str(att_live2),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    assert rc_live == 2
+    assert _count_calls(calls_live) == 0
+    assert live_res_id in task_runner.load_g4_tracker(trk_live_path)["in_flight"]
+
+    # 2. Reclaimed stale wrapper resuming in _finalize_and_exit / _record_g4_outcome writes 0 outputs/rounds.
+    repo_fence, sha_f = _init_policy_repo(tmp_path / "repo_sr02_fence", qualified_routes=[])
+    entered_flag = tmp_path / "sr02_entered.flag"
+    release_flag = tmp_path / "sr02_release.flag"
+    codex_script = tmp_path / "fake_codex_sr02_fence.py"
+    codex_prefix = _write_fake_codex_script(
+        codex_script,
+        (
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "out_path = pathlib.Path(args[args.index('-o') + 1])\n"
+            "sys.stdin.read()\n"
+            f"entered = pathlib.Path({str(entered_flag)!r})\n"
+            f"release = pathlib.Path({str(release_flag)!r})\n"
+            "entered.write_text('1', encoding='utf-8')\n"
+            "deadline = time.monotonic() + 15.0\n"
+            "while not release.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "lens = 'security_and_invariants' if out_path.name == 'pass2.json' "
+            "else 'correctness_and_tests'\n"
+            f"payload = {{'revision_sha': {sha_f!r}, 'lens': lens, 'verdict': 'APPROVE', "
+            "'summary': 'ok', 'findings': [], 'test_quality_issues': [], 'unverified_areas': []}\n"
+            "out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': "
+            "{'input_tokens': 1000000, 'cached_input_tokens': 0, 'output_tokens': 0}}), "
+            "flush=True)\n"
+        ),
+    )
+    monkeypatch.setattr(
+        codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_codex_command", lambda: codex_prefix)
+
+    ledger_fence = _setup_ledger_for_g4_test(
+        repo_fence, "T-SR02-FENCE", state="REVIEW_FROZEN_G4", candidate_sha=sha_f
+    )
+    trk_fence_path = task_runner.default_g4_tracker_path("T-SR02-FENCE", repo_root=repo_fence)
+    out_fence = tmp_path / "sr02_fence_out"
+    rc_box: list[int] = []
+
+    def _run_stale() -> None:
+        rc_box.append(
+            codex_room_review.main(
+                [
+                    "--commit",
+                    sha_f,
+                    "--task-id",
+                    "T-SR02-FENCE",
+                    "--ledger",
+                    str(ledger_fence),
+                    "--out-dir",
+                    str(out_fence),
+                    "--repo-root",
+                    str(repo_fence),
+                    "--backend",
+                    "codex",
+                ]
+            )
+        )
+
+    th = threading.Thread(target=_run_stale)
+    th.start()
+    deadline = time.monotonic() + 15.0
+    while not entered_flag.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert entered_flag.is_file()
+
+    # Simulate external reclaim clearing both tracker in_flight and ledger active_g4_reservations.
+    with task_runner._ledger_lock(trk_fence_path):
+        with task_runner._ledger_lock(ledger_fence):
+            cur_t = task_runner.load_g4_tracker(trk_fence_path)
+            cur_t["in_flight"].clear()
+            task_runner.save_g4_tracker(trk_fence_path, cur_t)
+            cur_l = task_runner.load_ledger(ledger_fence)
+            cur_l["active_g4_reservations"].clear()
+            cur_l["state"] = "BLOCKED_INFRA"
+            task_runner.save_ledger(ledger_fence, cur_l)
+
+    release_flag.write_text("go\n", encoding="utf-8")
+    th.join(timeout=20.0)
+
+    assert rc_box == [2]
+    assert not (out_fence / "consolidated-review.json").exists()
+    assert not (out_fence / "consolidated-review.md").exists()
+    led_f_after = task_runner.load_ledger(ledger_fence)
+    trk_f_after = task_runner.load_g4_tracker(trk_fence_path)
+    assert led_f_after["g4_rounds_total"] == 0
+    assert led_f_after["g4_rounds_in_packet"] == 0
+    assert trk_f_after["completed_rounds"] == 0
+    assert trk_f_after["completed_attempts"] == {}
+    assert trk_f_after["attempts"] == {}
+    assert led_f_after["spent_api_equiv_usd"] == pytest.approx(5.0, abs=1e-6)
+    assert any(ev.get("kind") == "G4_STALE_RESERVATION_IGNORED" for ev in led_f_after["events"])
+
+
+def test_sr02_hard_deadline_kills_live_child_and_early_provenance_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expired hard_deadline_utc terminates matching child tree; Pass 1 provenance writes early."""
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import schema_utils, task_runner
+
+    # 1. Expired hard_deadline_utc kills live child process matching (pid, create_time) and reclaims.
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_sr02_kill", qualified_routes=[])
+    calls_dir = _install_counting_codex_stub(tmp_path, monkeypatch, sha1, emit_usage=False)
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-SR02-KILL", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        alive, child_ct = schema_utils.get_process_identity(child.pid)
+        assert alive is True
+        assert isinstance(child_ct, int)
+        # Refuse killing when expected_create_time is None.
+        assert schema_utils.terminate_matching_process_tree(child.pid, None) is False
+
+        now_dt = datetime.now(timezone.utc)
+        past_reserved = (now_dt - timedelta(seconds=300)).isoformat()
+        expired_deadline = (now_dt - timedelta(seconds=10)).isoformat()
+        att1 = repo_dir / "harness" / "runs" / "T-SR02-KILL" / "attempts" / f"att1-{sha1[:12]}"
+        att1.mkdir(parents=True, exist_ok=True)
+        norm_att1 = task_runner._norm_attempt_dir(att1)
+        res_id = f"{child.pid}-expired-1"
+        (att1 / ".review-attempt.lock").write_text(
+            json.dumps(
+                {
+                    "reservation_id": res_id,
+                    "pid": child.pid,
+                    "process_create_time": child_ct,
+                    "hard_deadline_utc": expired_deadline,
+                    "candidate_sha": sha1,
+                    "task_id": "T-SR02-KILL",
+                    "dry_run": False,
+                    "created_at_utc": past_reserved,
+                }
+            ),
+            encoding="utf-8",
+        )
+        led = task_runner.load_ledger(ledger_path)
+        led["active_g4_reservations"] = {
+            res_id: {
+                "candidate_sha": sha1,
+                "out_dir": norm_att1,
+                "packet_version": 1,
+                "task_id": "T-SR02-KILL",
+                "base_sha": "0" * 40,
+                "pid": child.pid,
+                "process_create_time": child_ct,
+                "reserved_at_utc": past_reserved,
+                "hard_deadline_utc": expired_deadline,
+            }
+        }
+        led["g4_invocations_by_sha"] = {sha1: 1}
+        task_runner.save_ledger(ledger_path, led)
+        trk_path = task_runner.default_g4_tracker_path("T-SR02-KILL", repo_root=repo_dir)
+        trk = task_runner.load_g4_tracker(trk_path, task_id="T-SR02-KILL")
+        trk["in_flight"][res_id] = {
+            "candidate_sha": sha1,
+            "out_dir": norm_att1,
+            "pid": child.pid,
+            "process_create_time": child_ct,
+            "reserved_at_utc": past_reserved,
+            "hard_deadline_utc": expired_deadline,
+        }
+        trk["sha_invocations"][sha1] = 1
+        task_runner.save_g4_tracker(trk_path, trk)
+
+        att2 = repo_dir / "harness" / "runs" / "T-SR02-KILL" / "attempts" / f"att2-{sha1[:12]}"
+        rc = codex_room_review.main(
+            [
+                "--commit",
+                sha1,
+                "--task-id",
+                "T-SR02-KILL",
+                "--ledger",
+                str(ledger_path),
+                "--out-dir",
+                str(att2),
+                "--repo-root",
+                str(repo_dir),
+                "--backend",
+                "codex",
+            ]
+        )
+        assert rc == 0
+        assert _count_calls(calls_dir) == 2
+        alive_after, _ = schema_utils.get_process_identity(child.pid)
+        assert alive_after is False
+        led_after = task_runner.load_ledger(ledger_path)
+        assert any(
+            ev.get("kind") == "G4_RESERVATION_RECLAIMED"
+            and ev.get("detail", {}).get("reason") == "hard_timeout"
+            for ev in led_after["events"]
+        )
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+    # 2. Pass 1 provenance is written immediately when Pass 1 completes even if Pass 2 aborts.
+    repo_p, sha_p = _init_policy_repo(tmp_path / "repo_early_prov", qualified_routes=[])
+    ledger_p = _setup_ledger_for_g4_test(
+        repo_p, "T-EARLY-PROV", state="REVIEW_FROZEN_G4", candidate_sha=sha_p
+    )
+    codex_ep = tmp_path / "fake_codex_early_prov.py"
+    prefix_ep = _write_fake_codex_script(
+        codex_ep,
+        (
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "out_path = pathlib.Path(args[args.index('-o') + 1])\n"
+            "prompt = sys.stdin.read()\n"
+            "if out_path.name == 'pass2.json':\n"
+            "    time.sleep(0.3)\n"
+            "    sys.exit(99)\n"
+            f"payload = {{'revision_sha': {sha_p!r}, 'lens': 'correctness_and_tests', "
+            "'verdict': 'APPROVE', 'summary': 'ok', 'findings': [], "
+            "'test_quality_issues': [], 'unverified_areas': []}\n"
+            "out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+        ),
+    )
+    monkeypatch.setattr(
+        codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_codex_command", lambda: prefix_ep)
+    out_ep = repo_p / "harness" / "runs" / "T-EARLY-PROV" / "attempts" / f"ep-{sha_p[:12]}"
+    # Simulate exception during Pass 2 collection so _record_and_classify is bypassed.
+    orig_exec_two = codex_room_review._execute_two_passes
+
+    def _abort_on_p2(runner: Any, p1_kw: dict[str, Any], p2_kw: dict[str, Any], *, sequential: bool) -> Any:
+        assert runner(**p1_kw) is not None
+        assert (out_ep / "pass1.provenance.json").is_file()
+        raise RuntimeError("simulated mid-flight kill during pass2")
+
+    monkeypatch.setattr(codex_room_review, "_execute_two_passes", _abort_on_p2)
+    with pytest.raises(RuntimeError, match="simulated mid-flight kill"):
+        codex_room_review.main(
+            [
+                "--commit",
+                sha_p,
+                "--task-id",
+                "T-EARLY-PROV",
+                "--ledger",
+                str(ledger_p),
+                "--out-dir",
+                str(out_ep),
+                "--repo-root",
+                str(repo_p),
+                "--backend",
+                "codex",
+            ]
+        )
+    monkeypatch.setattr(codex_room_review, "_execute_two_passes", orig_exec_two)
+    prov1 = json.loads((out_ep / "pass1.provenance.json").read_text(encoding="utf-8"))
+    assert prov1["candidate_sha"] == sha_p
+    assert prov1["lens"] == "correctness_and_tests"
+    assert prov1["backend"] == "codex"
+    assert prov1["model"] == "gpt-6.1-sol"
+
+
+
+
 
 
 

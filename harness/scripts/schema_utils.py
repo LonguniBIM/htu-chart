@@ -249,6 +249,16 @@ def _configure_kernel32() -> Any:
     k32.SetInformationJobObject.restype = wintypes.BOOL
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     k32.AssignProcessToJobObject.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -449,3 +459,131 @@ def terminate_process_tree(proc: subprocess.Popen[str], job_handle: int | None =
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
         pass
+
+
+def get_process_identity(pid: int) -> tuple[bool, int | None]:
+    """Return ``(is_alive, start_identity_int)`` for ``pid`` without racing PID reuse."""
+    if not is_strict_int(pid) or pid <= 0:
+        return False, None
+
+    if os.name == "nt":
+        from ctypes import wintypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        k32 = _configure_kernel32()
+        handle = k32.OpenProcess(process_query_limited_information, False, int(pid))
+        if not handle:
+            if ctypes.get_last_error() == error_access_denied:
+                return True, None
+            return False, None
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False, None
+            if int(exit_code.value) != still_active:
+                return False, None
+            creation_time = wintypes.FILETIME()
+            exit_time = wintypes.FILETIME()
+            kernel_time = wintypes.FILETIME()
+            user_time = wintypes.FILETIME()
+            if not k32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation_time),
+                ctypes.byref(exit_time),
+                ctypes.byref(kernel_time),
+                ctypes.byref(user_time),
+            ):
+                return True, None
+            ct_100ns = (int(creation_time.dwHighDateTime) << 32) | int(
+                creation_time.dwLowDateTime
+            )
+            return True, ct_100ns
+        finally:
+            k32.CloseHandle(handle)
+
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False, None
+    except PermissionError:
+        return True, None
+    except OSError:
+        return False, None
+
+    proc_stat = Path(f"/proc/{int(pid)}/stat")
+    if proc_stat.is_file():
+        try:
+            raw_stat = proc_stat.read_text(encoding="utf-8", errors="replace")
+            rparen = raw_stat.rfind(")")
+            if rparen != -1:
+                fields = raw_stat[rparen + 1 :].split()
+                if len(fields) >= 20:
+                    return True, int(fields[19])
+        except (OSError, ValueError):
+            pass
+
+    try:
+        ps_proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        lstart = ps_proc.stdout.strip()
+        if ps_proc.returncode == 0 and lstart:
+            digest = hashlib.sha256(lstart.encode("utf-8")).digest()[:8]
+            return True, int.from_bytes(digest, "big")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return True, None
+
+
+def terminate_matching_process_tree(pid: int, expected_create_time: int | None) -> bool:
+    """Terminate ``pid`` tree only if creation identity matches; confirm death within 3s."""
+    alive, actual_ct = get_process_identity(pid)
+    if not alive:
+        return True
+    if (
+        expected_create_time is not None
+        and actual_ct is not None
+        and actual_ct != expected_create_time
+    ):
+        return True
+    if expected_create_time is None or actual_ct is None:
+        return False
+
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+        else:
+            try:
+                os.killpg(int(pid), signal.SIGKILL)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    deadline = time.monotonic() + 3.0
+    while True:
+        still_alive, cur_ct = get_process_identity(pid)
+        if not still_alive:
+            return True
+        if cur_ct is not None and cur_ct != expected_create_time:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+

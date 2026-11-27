@@ -19,8 +19,8 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
-from datetime import UTC, datetime
+from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +32,13 @@ try:
         _validate_rel_path,
     )
     from harness.scripts.schema_utils import (
+        get_process_identity,
         is_hex_sha40,
         is_strict_int,
         resolve_git_toplevel,
         run_managed_cmd,
+        terminate_matching_process_tree,
+        validate_instance_against_schema,
     )
 except ImportError:
     from brief_gate import (
@@ -45,10 +48,13 @@ except ImportError:
         _validate_rel_path,
     )
     from schema_utils import (
+        get_process_identity,
         is_hex_sha40,
         is_strict_int,
         resolve_git_toplevel,
         run_managed_cmd,
+        terminate_matching_process_tree,
+        validate_instance_against_schema,
     )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -217,9 +223,16 @@ def collect_g4_attempt_union(
                 continue
             lock_data = _read_optional_json_dict(child / ".review-attempt.lock")
             rev_data = _read_optional_json_dict(child / "consolidated-review.json")
+            reclaimed_data = _read_optional_json_dict(child / ".reclaimed.json")
             if lock_data is None and rev_data is None:
                 continue
             if rev_data is None and lock_data is not None and lock_data.get("dry_run") is True:
+                continue
+            if (
+                rev_data is None
+                and isinstance(reclaimed_data, dict)
+                and reclaimed_data.get("stage") == "PRE_DISPATCH"
+            ):
                 continue
 
             norm_dir = _norm_attempt_dir(child)
@@ -271,7 +284,11 @@ def collect_g4_attempt_union(
                     round_dirs.add(norm_dir)
                     if not entry.get("seeded_from_fs"):
                         native_tracker_round_dirs.add(norm_dir)
-                if candidate_sha and entry.get("candidate_sha") == candidate_sha:
+                if (
+                    candidate_sha
+                    and entry.get("candidate_sha") == candidate_sha
+                    and st != "RECLAIMED_PRE_DISPATCH"
+                ):
                     sha_dirs.add(norm_dir)
                     if st:
                         sha_statuses[norm_dir] = st
@@ -287,7 +304,11 @@ def collect_g4_attempt_union(
                 if st in completed_statuses:
                     round_dirs.add(norm_dir)
                     native_tracker_round_dirs.add(norm_dir)
-                if candidate_sha and entry.get("candidate_sha") == candidate_sha:
+                if (
+                    candidate_sha
+                    and entry.get("candidate_sha") == candidate_sha
+                    and st != "RECLAIMED_PRE_DISPATCH"
+                ):
                     sha_dirs.add(norm_dir)
                     if norm_dir not in sha_statuses and st:
                         sha_statuses[norm_dir] = st
@@ -919,10 +940,18 @@ def _tracker_source_id(tracker: dict[str, Any]) -> str:
 def _keyed_tracker_sha_dirs(tracker: dict[str, Any], candidate_sha: str) -> set[str]:
     keyed: set[str] = set()
     for raw_out, ent in (tracker.get("completed_attempts") or {}).items():
-        if isinstance(ent, dict) and ent.get("candidate_sha") == candidate_sha:
+        if (
+            isinstance(ent, dict)
+            and ent.get("candidate_sha") == candidate_sha
+            and str(ent.get("status") or "") != "RECLAIMED_PRE_DISPATCH"
+        ):
             keyed.add(_norm_attempt_dir(raw_out))
     for res_id, ent in (tracker.get("attempts") or {}).items():
-        if isinstance(ent, dict) and ent.get("candidate_sha") == candidate_sha:
+        if (
+            isinstance(ent, dict)
+            and ent.get("candidate_sha") == candidate_sha
+            and str(ent.get("status") or "") != "RECLAIMED_PRE_DISPATCH"
+        ):
             raw_out = ent.get("out_dir")
             keyed.add(_norm_attempt_dir(raw_out) if raw_out else f"attempt:{res_id}")
     for res_id, ent in (tracker.get("in_flight") or {}).items():
@@ -2403,6 +2432,966 @@ def record_gate_outcome(
     raise ValueError(f"Unsupported gate/outcome combination: gate={gate!r}, outcome={outcome!r}")
 
 
+def _peek_ledger_root_task_id(ledger_path: Path) -> str | None:
+    raw = _read_optional_json_dict(ledger_path)
+    if isinstance(raw, dict):
+        rt = raw.get("root_task_id")
+        if isinstance(rt, str) and rt.strip():
+            return rt.strip()
+    return None
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    return int(val) if is_strict_int(val) and val > 0 else 0
+
+
+def extract_codex_usage_deltas(raw_path: Path) -> list[tuple[int, int, int]]:
+    """Extract per-turn (uncached_in, cache_read, output_tokens) deltas from Codex JSONL."""
+    if not raw_path.is_file():
+        return []
+    deltas: list[tuple[int, int, int]] = []
+    for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict) or ev.get("type") != "turn.completed":
+            continue
+        usage = ev.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        raw_in = _safe_nonneg_int(usage.get("input_tokens"))
+        cache_in = max(
+            _safe_nonneg_int(usage.get("cached_input_tokens")),
+            _safe_nonneg_int(usage.get("cache_read_tokens")),
+        )
+        uncached_in = max(0, raw_in - cache_in)
+        out_tok = _safe_nonneg_int(usage.get("output_tokens"))
+        if uncached_in or cache_in or out_tok:
+            deltas.append((uncached_in, cache_in, out_tok))
+    return deltas
+
+
+def extract_agy_cumulative_usage(
+    raw_path: Path,
+) -> tuple[str | None, str | None, int, int, int]:
+    """Extract (conversation_id, model, input_tokens, cache_read, output_tokens) from AGY."""
+    if not raw_path.is_file():
+        return None, None, 0, 0, 0
+    conv_id: str | None = None
+    model_name: str | None = None
+    max_in = 0
+    max_cache = 0
+    max_out = 0
+    for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if isinstance(ev.get("conversation_id"), str) and ev["conversation_id"].strip():
+            conv_id = ev["conversation_id"].strip()
+        if isinstance(ev.get("model"), str) and ev["model"].strip():
+            model_name = ev["model"].strip()
+        res = ev.get("result") if isinstance(ev.get("result"), dict) else None
+        if res:
+            if isinstance(res.get("conversation_id"), str) and res["conversation_id"].strip():
+                conv_id = res["conversation_id"].strip()
+            if isinstance(res.get("model"), str) and res["model"].strip():
+                model_name = res["model"].strip()
+        usage = (
+            res.get("usage")
+            if (res and isinstance(res.get("usage"), dict))
+            else ev.get("usage")
+        )
+        if not isinstance(usage, dict):
+            continue
+        max_in = max(max_in, _safe_nonneg_int(usage.get("input_tokens")))
+        max_cache = max(
+            max_cache,
+            _safe_nonneg_int(usage.get("cache_read_tokens")),
+            _safe_nonneg_int(usage.get("cached_input_tokens")),
+        )
+        max_out = max(max_out, _safe_nonneg_int(usage.get("output_tokens")))
+    return conv_id, model_name, max_in, max_cache, max_out
+
+
+def _extract_raw_log_tag(raw_path: Path, pass_name: str) -> str:
+    prefix = f"{pass_name}."
+    suffix = ".raw.jsonl"
+    name = raw_path.name
+    if name.startswith(prefix) and name.endswith(suffix) and len(name) > len(prefix) + len(suffix):
+        return name[len(prefix) : -len(suffix)]
+    return ""
+
+
+def _first_priceable_model_name(candidates: list[str | None]) -> str | None:
+    seen: set[str] = set()
+    for cand in candidates:
+        if not isinstance(cand, str) or not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            _resolve_pricing(cand)
+            return cand
+        except ValueError:
+            continue
+    return None
+
+
+def _reconcile_raw_logs_for_reclaim(
+    attempt_dir: Path,
+    ledger: dict[str, Any] | None,
+    *,
+    repo_root: Path | None = None,
+) -> bool:
+    """Idempotently bill unbilled ``pass{1,2}*.raw.jsonl`` files into ``ledger``."""
+    if ledger is None or not attempt_dir.is_dir():
+        return False
+    norm_out = _norm_attempt_dir(attempt_dir)
+    policy_fallbacks = _read_policy_section_dict(
+        lambda d: (d.get("roles") or {}).get("independent_reviewer_fallbacks")
+        if isinstance(d.get("roles"), dict)
+        else None,
+        repo_root=repo_root,
+    )
+    qualified_routes = (
+        [str(r) for r in (policy_fallbacks.get("qualified_routes") or []) if isinstance(r, str)]
+        if isinstance(policy_fallbacks, dict)
+        else []
+    )
+    fallback_default = qualified_routes[0] if qualified_routes else "claude-opus-5-5-medium"
+    usage_before = json.dumps(ledger.get("usage_by_conversation", {}), sort_keys=True)
+    for pass_name in ("pass1", "pass2"):
+        prov = _read_optional_json_dict(attempt_dir / f"{pass_name}.provenance.json")
+        prov_model = (
+            str(prov.get("model"))
+            if isinstance(prov, dict) and isinstance(prov.get("model"), str)
+            else None
+        )
+        for raw_path in sorted(attempt_dir.glob(f"{pass_name}*.raw.jsonl")):
+            codex_deltas = extract_codex_usage_deltas(raw_path)
+            if codex_deltas:
+                priced = _first_priceable_model_name([prov_model, "gpt-6.1-sol"])
+                if priced is None:
+                    continue
+                apply_usage_to_ledger_dict(
+                    ledger,
+                    model=priced,
+                    input_tokens=sum(d[0] for d in codex_deltas),
+                    output_tokens=sum(d[2] for d in codex_deltas),
+                    thinking_tokens=0,
+                    cache_read_tokens=sum(d[1] for d in codex_deltas),
+                    conversation_id=f"codex_raw:{norm_out}:{raw_path.name}",
+                    counter_mode="cumulative",
+                )
+                continue
+            conv_id, ev_model, a_in, a_cache, a_out = extract_agy_cumulative_usage(raw_path)
+            if not (a_in or a_cache or a_out):
+                continue
+            tag = _extract_raw_log_tag(raw_path, pass_name)
+            tag_model: str | None = None
+            if tag.startswith("agy-"):
+                for prefix in DEFAULT_PRICING_PER_1M:
+                    if prefix in tag:
+                        tag_model = prefix + "medium"
+                        break
+            priced_agy = _first_priceable_model_name(
+                [ev_model, prov_model, tag_model, fallback_default]
+            )
+            if priced_agy is None:
+                continue
+            apply_usage_to_ledger_dict(
+                ledger,
+                model=priced_agy,
+                input_tokens=a_in,
+                output_tokens=a_out,
+                thinking_tokens=0,
+                cache_read_tokens=a_cache,
+                conversation_id=conv_id or f"agy_raw:{norm_out}:{raw_path.name}",
+                counter_mode="cumulative",
+            )
+    usage_after = json.dumps(ledger.get("usage_by_conversation", {}), sort_keys=True)
+    return usage_after != usage_before
+
+
+def _load_review_schema(repo_root: Path | None = None) -> dict[str, Any] | None:
+    for root_cand in (repo_root, REPO_ROOT):
+        if root_cand is None:
+            continue
+        schema_file = (
+            root_cand / "harness" / "codex-room" / "schemas" / "review-output.schema.json"
+        )
+        if schema_file.is_file():
+            try:
+                loaded = json.loads(schema_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return loaded
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+    return None
+
+
+def _consolidate_partial_passes_for_reclaim(
+    attempt_dir: Path,
+    expected_sha: str | None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[str], list[str], str | None]:
+    """Inspect pass1/pass2 JSONs in an interrupted attempt, quarantine corrupt files, merge findings."""
+    schema = _load_review_schema(repo_root)
+    pass_lenses = {
+        "pass1": "correctness_and_tests",
+        "pass2": "security_and_invariants",
+    }
+    severity_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+    blocking_sevs = {"critical", "high", "medium"}
+    valid_passes: dict[str, dict[str, Any]] = {}
+    sha_mismatch_err: str | None = None
+
+    for pass_name, expected_lens in pass_lenses.items():
+        p_path = attempt_dir / f"{pass_name}.json"
+        if not p_path.is_file():
+            continue
+        try:
+            obj = json.loads(p_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            corrupt_path = attempt_dir / f"{pass_name}.corrupt.json"
+            p_path.replace(corrupt_path)
+            continue
+        if not isinstance(obj, dict):
+            corrupt_path = attempt_dir / f"{pass_name}.corrupt.json"
+            p_path.replace(corrupt_path)
+            continue
+
+        rev_sha = str(obj.get("revision_sha", "")).strip()
+        if expected_sha and rev_sha and rev_sha != expected_sha:
+            sha_mismatch_err = (
+                f"{pass_name}.json revision_sha mismatch ({rev_sha!r} != {expected_sha!r})"
+            )
+            continue
+
+        invalid_payload = False
+        if expected_sha and rev_sha != expected_sha:
+            invalid_payload = True
+        if obj.get("lens") != expected_lens:
+            invalid_payload = True
+        if schema is not None and validate_instance_against_schema(obj, schema):
+            invalid_payload = True
+        if invalid_payload:
+            corrupt_path = attempt_dir / f"{pass_name}.corrupt.json"
+            p_path.replace(corrupt_path)
+            continue
+        valid_passes[pass_name] = obj
+
+    merged_by_key: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+    test_issues: list[str] = []
+    unverified: list[str] = []
+    seen_tqi: set[str] = set()
+    seen_unv: set[str] = set()
+    for pass_label, payload in valid_passes.items():
+        for tqi in payload.get("test_quality_issues") or []:
+            clean = str(tqi).strip()
+            if clean and clean not in seen_tqi:
+                seen_tqi.add(clean)
+                test_issues.append(clean)
+        for unv in payload.get("unverified_areas") or []:
+            clean = str(unv).strip()
+            if clean and clean not in seen_unv:
+                seen_unv.add(clean)
+                unverified.append(clean)
+        raw_findings = payload.get("findings")
+        if not isinstance(raw_findings, list):
+            continue
+        for raw_f in raw_findings:
+            if not isinstance(raw_f, dict):
+                continue
+            sev = str(raw_f.get("severity", "")).lower()
+            if sev not in severity_rank:
+                continue
+            line_raw = raw_f.get("line_start", 0)
+            line_start = int(line_raw) if is_strict_int(line_raw) else 0
+            line_end = int(raw_f.get("line_end")) if is_strict_int(raw_f.get("line_end")) else 0
+            norm_title = re.sub(r"\s+", " ", str(raw_f.get("title", "")).strip().lower())
+            key = (
+                str(raw_f.get("file", "")).replace("\\", "/").strip(),
+                line_start,
+                str(raw_f.get("category", "")).strip().lower(),
+                norm_title,
+            )
+            is_blocking = sev in blocking_sevs
+            if key not in merged_by_key:
+                merged_by_key[key] = {
+                    "id": raw_f.get("id", ""),
+                    "severity": sev,
+                    "blocking": is_blocking,
+                    "status": "OPEN",
+                    "detected_by": [pass_label],
+                    "source_ids": [raw_f.get("id", "")],
+                    "category": raw_f.get("category", ""),
+                    "file": str(raw_f.get("file", "")).replace("\\", "/"),
+                    "line_start": line_start,
+                    "line_end": line_end,
+                    "title": raw_f.get("title", ""),
+                    "behavior_affected": raw_f.get("behavior_affected", ""),
+                    "trigger_condition": raw_f.get("trigger_condition", ""),
+                    "evidence": raw_f.get("evidence", ""),
+                    "verification_method": raw_f.get("verification_method", ""),
+                    "plan_ref": raw_f.get("plan_ref", ""),
+                }
+            else:
+                existing = merged_by_key[key]
+                if pass_label not in existing["detected_by"]:
+                    existing["detected_by"].append(pass_label)
+                fid = raw_f.get("id", "")
+                if fid and fid not in existing["source_ids"]:
+                    existing["source_ids"].append(fid)
+                if severity_rank.get(sev, 0) > severity_rank.get(existing["severity"], 0):
+                    existing["severity"] = sev
+                    existing["blocking"] = sev in blocking_sevs
+                existing["line_end"] = max(existing["line_end"], line_end)
+                ev = str(raw_f.get("evidence", "")).strip()
+                if ev and ev not in existing["evidence"]:
+                    existing["evidence"] = f"{existing['evidence']}\n[{pass_label}] {ev}".strip()
+
+    findings_list = sorted(
+        merged_by_key.values(),
+        key=lambda f: (-severity_rank.get(f["severity"], 0), f["file"], f["line_start"]),
+    )
+    return valid_passes, findings_list, test_issues, unverified, sha_mismatch_err
+
+
+def _recompute_tracker_rounds(tracker: dict[str, Any]) -> None:
+    imp_rounds = _extract_legacy_rounds_by_source(tracker)
+    tracker["completed_rounds"] = len(_native_tracker_round_dirs(tracker)) + sum(
+        imp_rounds.values()
+    )
+    imp_packets = _extract_legacy_nested_by_source(
+        tracker,
+        imported_key="imported_legacy_packets",
+        counts_key="packet_rounds",
+        keyed_fn=_native_tracker_packet_round_dirs,
+    )
+    all_epochs: set[str] = set()
+    for ep_k in (tracker.get("packet_rounds") or {}):
+        all_epochs.add(str(ep_k))
+    for sec in ("completed_attempts", "attempts"):
+        for ent in (tracker.get(sec) or {}).values():
+            if isinstance(ent, dict) and isinstance(ent.get("packet_epoch"), str):
+                all_epochs.add(ent["packet_epoch"])
+    for sub in imp_packets.values():
+        all_epochs.update(sub.keys())
+    tracker["packet_rounds"] = {
+        ep: len(_native_tracker_packet_round_dirs(tracker, ep))
+        + sum(sub.get(ep, 0) for sub in imp_packets.values())
+        for ep in sorted(all_epochs)
+    }
+
+
+def reclaim_stale_g4_reservations(
+    *,
+    tracker_path: Path | None,
+    ledger_path: Path | None,
+    attempt_roots: list[Path],
+    extra_tracker_paths: list[Path] | None = None,
+    repo_root: Path | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Lifecycle-aware reclaim of dead-PID or deadline-expired G4 reservations (H4/SR-01/SR-02)."""
+    now_dt = now_utc or _now_utc()
+    now_iso = now_dt.isoformat()
+    root_dir = (repo_root or REPO_ROOT).resolve()
+
+    lock_paths: list[Path] = []
+    seen_lock_paths: set[Path] = set()
+    if tracker_path is not None:
+        rt = tracker_path.resolve()
+        lock_paths.append(rt)
+        seen_lock_paths.add(rt)
+    extra_resolved: list[Path] = []
+    for ep in sorted((extra_tracker_paths or []), key=lambda p: p.resolve().as_posix()):
+        rep = ep.resolve()
+        if rep not in seen_lock_paths and rep.is_file():
+            lock_paths.append(rep)
+            seen_lock_paths.add(rep)
+            extra_resolved.append(rep)
+    if ledger_path is not None and ledger_path.is_file():
+        rl = ledger_path.resolve()
+        if rl not in seen_lock_paths:
+            lock_paths.append(rl)
+            seen_lock_paths.add(rl)
+
+    reclaimed_events: list[dict[str, Any]] = []
+    stage_c_dirs_by_sha: dict[str, list[Path]] = {}
+    mutated_trackers: set[Path] = set()
+    mutated_ledger = False
+
+    with ExitStack() as stack:
+        for lp in lock_paths:
+            stack.enter_context(_ledger_lock(lp))
+
+        trackers_by_path: dict[Path, dict[str, Any]] = {}
+        if tracker_path is not None and tracker_path.is_file():
+            trackers_by_path[tracker_path.resolve()] = load_g4_tracker(tracker_path)
+        for rep in extra_resolved:
+            trackers_by_path[rep] = load_g4_tracker(rep)
+
+        ledger: dict[str, Any] | None = None
+        if ledger_path is not None and ledger_path.is_file():
+            ledger = load_ledger(ledger_path, repo_root=root_dir)
+
+        candidates: dict[str, dict[str, Any]] = {}
+        out_to_cand_key: dict[str, str] = {}
+
+        def _register_entry(
+            cand_key: str,
+            *,
+            res_id: str | None,
+            owner_tracker: Path | None,
+            in_flight_meta: dict[str, Any] | None = None,
+            ledger_meta: dict[str, Any] | None = None,
+            lock_meta: dict[str, Any] | None = None,
+            out_dir: Path | None = None,
+        ) -> None:
+            ent = candidates.setdefault(
+                cand_key,
+                {
+                    "res_id": res_id,
+                    "owner_tracker": owner_tracker,
+                    "in_flight_meta": None,
+                    "ledger_meta": None,
+                    "lock_meta": None,
+                    "out_dir": None,
+                },
+            )
+            if res_id and not ent["res_id"]:
+                ent["res_id"] = res_id
+            if owner_tracker is not None and ent["owner_tracker"] is None:
+                ent["owner_tracker"] = owner_tracker
+            if in_flight_meta is not None:
+                ent["in_flight_meta"] = in_flight_meta
+            if ledger_meta is not None:
+                ent["ledger_meta"] = ledger_meta
+            if lock_meta is not None:
+                ent["lock_meta"] = lock_meta
+            if out_dir is not None and ent["out_dir"] is None:
+                ent["out_dir"] = out_dir
+            if ent["out_dir"] is not None:
+                out_to_cand_key[_norm_attempt_dir(ent["out_dir"])] = cand_key
+
+        for t_p, t_d in trackers_by_path.items():
+            for res_id, meta in (t_d.get("in_flight") or {}).items():
+                if not isinstance(meta, dict):
+                    continue
+                raw_out = meta.get("out_dir")
+                out_p = Path(str(raw_out)) if raw_out else None
+                _register_entry(
+                    res_id,
+                    res_id=res_id,
+                    owner_tracker=t_p,
+                    in_flight_meta=meta,
+                    out_dir=out_p,
+                )
+
+        if ledger is not None:
+            for res_id, meta in (ledger.get("active_g4_reservations") or {}).items():
+                if not isinstance(meta, dict):
+                    continue
+                raw_out = meta.get("out_dir")
+                out_p = Path(str(raw_out)) if raw_out else None
+                _register_entry(
+                    res_id,
+                    res_id=res_id,
+                    owner_tracker=tracker_path.resolve() if tracker_path is not None else None,
+                    ledger_meta=meta,
+                    out_dir=out_p,
+                )
+
+        seen_roots: set[Path] = set()
+        for raw_root in attempt_roots:
+            resolved_root = raw_root.resolve()
+            if resolved_root in seen_roots or not resolved_root.is_dir():
+                continue
+            seen_roots.add(resolved_root)
+            for child in sorted(resolved_root.iterdir()):
+                if not child.is_dir():
+                    continue
+                if (child / "consolidated-review.json").is_file():
+                    continue
+                if (child / ".reclaimed.json").is_file():
+                    continue
+                lock_file = child / ".review-attempt.lock"
+                if not lock_file.is_file():
+                    continue
+                lock_data = _read_optional_json_dict(lock_file)
+                if isinstance(lock_data, dict) and lock_data.get("dry_run") is True:
+                    continue
+                norm_child = _norm_attempt_dir(child)
+                lock_res_id = (
+                    str(lock_data.get("reservation_id"))
+                    if isinstance(lock_data, dict)
+                    and isinstance(lock_data.get("reservation_id"), str)
+                    and lock_data.get("reservation_id")
+                    else None
+                )
+                matched_key: str | None = None
+                if lock_res_id and lock_res_id in candidates:
+                    matched_key = lock_res_id
+                elif norm_child in out_to_cand_key:
+                    matched_key = out_to_cand_key[norm_child]
+                if matched_key is not None:
+                    _register_entry(
+                        matched_key,
+                        res_id=lock_res_id,
+                        owner_tracker=None,
+                        lock_meta=lock_data if isinstance(lock_data, dict) else None,
+                        out_dir=child,
+                    )
+                else:
+                    _register_entry(
+                        f"orphan:{norm_child}",
+                        res_id=lock_res_id,
+                        owner_tracker=(
+                            tracker_path.resolve() if tracker_path is not None else None
+                        ),
+                        lock_meta=lock_data if isinstance(lock_data, dict) else None,
+                        out_dir=child,
+                    )
+
+        for cand in candidates.values():
+            res_id = cand["res_id"]
+            out_dir: Path | None = cand["out_dir"]
+            meta_sources = [
+                m
+                for m in (cand["in_flight_meta"], cand["ledger_meta"], cand["lock_meta"])
+                if isinstance(m, dict)
+            ]
+            if (
+                cand["lock_meta"] is None
+                and out_dir is not None
+                and (out_dir / ".review-attempt.lock").is_file()
+            ):
+                lk = _read_optional_json_dict(out_dir / ".review-attempt.lock")
+                if isinstance(lk, dict):
+                    meta_sources.append(lk)
+
+            def _pick(key: str) -> Any:
+                for src in meta_sources:
+                    if key in src and src[key] is not None:
+                        return src[key]
+                return None
+
+            raw_pid = _pick("pid")
+            pid = int(raw_pid) if is_strict_int(raw_pid) and raw_pid > 0 else None
+            raw_ct = _pick("process_create_time")
+            expected_ct = int(raw_ct) if is_strict_int(raw_ct) else None
+            reserved_dt = _parse_iso_utc(_pick("reserved_at_utc") or _pick("created_at_utc"))
+            deadline_dt = _parse_iso_utc(_pick("hard_deadline_utc"))
+            if deadline_dt is None and reserved_dt is not None:
+                raw_sec = _pick("hard_deadline_sec")
+                if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and float(raw_sec) > 0:
+                    deadline_dt = reserved_dt + timedelta(seconds=float(raw_sec))
+
+            # Legacy/synthetic fixture guard: never reclaim when both pid and hard_deadline_utc are absent.
+            if pid is None and deadline_dt is None:
+                continue
+
+            reclaim_reason: str | None = None
+            if pid is not None:
+                alive, actual_ct = get_process_identity(pid)
+                pid_dead = (not alive) or (
+                    expected_ct is not None
+                    and actual_ct is not None
+                    and actual_ct != expected_ct
+                )
+                if pid_dead:
+                    reclaim_reason = "dead_pid"
+                else:
+                    if deadline_dt is None or now_dt <= deadline_dt:
+                        continue
+                    if not terminate_matching_process_tree(pid, expected_ct):
+                        continue
+                    reclaim_reason = "hard_timeout"
+            else:
+                if deadline_dt is None or now_dt <= deadline_dt:
+                    continue
+                reclaim_reason = "hard_timeout"
+
+            r_sha_raw = _pick("candidate_sha")
+            r_sha = str(r_sha_raw).strip() if isinstance(r_sha_raw, str) and r_sha_raw.strip() else None
+            pkt_epoch_raw = _pick("packet_epoch")
+            pkt_epoch = str(pkt_epoch_raw) if isinstance(pkt_epoch_raw, str) and pkt_epoch_raw else None
+            norm_r_out = _norm_attempt_dir(out_dir) if out_dir is not None else None
+
+            owner_t_path: Path | None = cand["owner_tracker"]
+            owner_t = trackers_by_path.get(owner_t_path) if owner_t_path is not None else None
+            if owner_t is None and tracker_path is not None and tracker_path.resolve() in trackers_by_path:
+                owner_t_path = tracker_path.resolve()
+                owner_t = trackers_by_path[owner_t_path]
+
+            # Classify Stage B / Stage A / Stage C idempotently.
+            consol_obj: dict[str, Any] | None = None
+            if out_dir is not None and (out_dir / "consolidated-review.json").is_file():
+                try:
+                    loaded_consol = json.loads(
+                        (out_dir / "consolidated-review.json").read_text(encoding="utf-8")
+                    )
+                    if isinstance(loaded_consol, dict) and "review_gate_status" in loaded_consol:
+                        consol_obj = loaded_consol
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    consol_obj = None
+
+            if consol_obj is not None:
+                # Stage B — Consolidated
+                if out_dir is not None and _reconcile_raw_logs_for_reclaim(
+                    out_dir, ledger, repo_root=root_dir
+                ):
+                    mutated_ledger = True
+                popped_t = None
+                if owner_t is not None and res_id:
+                    popped_t = (owner_t.get("in_flight") or {}).pop(res_id, None)
+                    if popped_t is not None and owner_t_path is not None:
+                        mutated_trackers.add(owner_t_path)
+                popped_l = None
+                if ledger is not None and res_id:
+                    popped_l = (ledger.get("active_g4_reservations") or {}).pop(res_id, None)
+                    if popped_l is not None:
+                        mutated_ledger = True
+
+                gate_status = str(consol_obj.get("review_gate_status") or "BLOCKED")
+                eff_sha = str(consol_obj.get("revision_sha") or r_sha or "").strip() or r_sha
+                if owner_t is not None and owner_t_path is not None:
+                    if res_id:
+                        att_ent: dict[str, Any] = {
+                            "candidate_sha": eff_sha,
+                            "status": gate_status,
+                            "out_dir": norm_r_out,
+                            "completed_at_utc": now_iso,
+                        }
+                        if pkt_epoch is not None:
+                            att_ent["packet_epoch"] = pkt_epoch
+                        owner_t.setdefault("attempts", {})[res_id] = att_ent
+                    if norm_r_out:
+                        comp_ent: dict[str, Any] = {
+                            "candidate_sha": eff_sha,
+                            "status": gate_status,
+                            "completed_at_utc": now_iso,
+                        }
+                        if pkt_epoch is not None:
+                            comp_ent["packet_epoch"] = pkt_epoch
+                        owner_t.setdefault("completed_attempts", {})[norm_r_out] = comp_ent
+                    _recompute_tracker_rounds(owner_t)
+                    mutated_trackers.add(owner_t_path)
+
+                if ledger is not None:
+                    if isinstance(popped_l, dict):
+                        if gate_status in {"PASSED", "CHANGES_REQUESTED"}:
+                            ledger["g4_rounds_total"] = int(ledger.get("g4_rounds_total", 0)) + 1
+                        epoch_match = (
+                            popped_l.get("candidate_sha") == eff_sha
+                            and int(ledger.get("packet_version", 1))
+                            == int(popped_l.get("packet_version", -1))
+                            and str(ledger.get("task_id", "")) == str(popped_l.get("task_id", ""))
+                            and str(ledger.get("base_sha", "")) == str(popped_l.get("base_sha", ""))
+                            and ledger.get("state") in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
+                        )
+                        if epoch_match:
+                            if gate_status in {"PASSED", "CHANGES_REQUESTED"}:
+                                ledger["g4_rounds_in_packet"] = (
+                                    int(ledger.get("g4_rounds_in_packet", 0)) + 1
+                                )
+                            ledger["last_g4_candidate_sha"] = eff_sha
+                            ledger["last_g4_status"] = gate_status
+                            ledger["transient_retries_in_stage"] = 0
+                            spent = float(ledger.get("spent_api_equiv_usd", 0.0))
+                            limit = float(ledger.get("budget_limit_usd", 0.0))
+                            reserved = _active_reserved_usd(ledger)
+                            committed = round(spent + reserved, 8)
+                            if ledger.get("state") == "PAUSED_BUDGET" or (
+                                limit > 0 and committed > round(limit, 8)
+                            ):
+                                ledger["state"] = "PAUSED_BUDGET"
+                            elif gate_status == "PASSED":
+                                ledger["candidate_sha"] = eff_sha
+                                ledger["state"] = "READY_FOR_ACCEPTANCE"
+                            elif gate_status == "CHANGES_REQUESTED":
+                                ledger["candidate_sha"] = None
+                                ledger["consecutive_failed_candidates"] = (
+                                    int(ledger.get("consecutive_failed_candidates", 0)) + 1
+                                )
+                                _apply_candidate_failure_breakers(ledger)
+                            else:
+                                ledger["state"] = gate_status
+                    _append_event(
+                        ledger,
+                        "G4_RESERVATION_RECLAIMED",
+                        {
+                            "stage": "CONSOLIDATED",
+                            "reason": reclaim_reason,
+                            "pid": pid,
+                            "reservation_id": res_id,
+                            "candidate_sha": eff_sha,
+                        },
+                    )
+                    mutated_ledger = True
+
+                reclaimed_events.append(
+                    {
+                        "reservation_id": res_id,
+                        "stage": "CONSOLIDATED",
+                        "reason": reclaim_reason,
+                        "candidate_sha": eff_sha,
+                        "out_dir": str(out_dir) if out_dir is not None else None,
+                        "gate_status": gate_status,
+                    }
+                )
+                continue
+
+            has_dispatch_artifacts = out_dir is not None and out_dir.exists() and (
+                (out_dir / ".dispatch-started.json").is_file()
+                or any(out_dir.glob("pass*.json"))
+                or any(out_dir.glob("pass*.raw.jsonl"))
+                or any(out_dir.glob("pass*.stderr.log"))
+            )
+            if not has_dispatch_artifacts:
+                # Stage A — Pre-dispatch
+                already_reclaimed = (
+                    out_dir is not None and (out_dir / ".reclaimed.json").is_file()
+                ) or (
+                    owner_t is not None
+                    and res_id is not None
+                    and (owner_t.get("attempts") or {}).get(res_id, {}).get("status")
+                    == "RECLAIMED_PRE_DISPATCH"
+                )
+                popped_t = None
+                if owner_t is not None and res_id:
+                    popped_t = (owner_t.get("in_flight") or {}).pop(res_id, None)
+                    if popped_t is not None and owner_t_path is not None:
+                        mutated_trackers.add(owner_t_path)
+                popped_l = None
+                if ledger is not None and res_id:
+                    popped_l = (ledger.get("active_g4_reservations") or {}).pop(res_id, None)
+                    if popped_l is not None:
+                        mutated_ledger = True
+
+                if out_dir is not None and out_dir.exists() and not (out_dir / ".reclaimed.json").is_file():
+                    _atomic_write_json(
+                        out_dir / ".reclaimed.json",
+                        {
+                            "stage": "PRE_DISPATCH",
+                            "reclaimed_at_utc": now_iso,
+                            "reservation_id": res_id,
+                        },
+                    )
+
+                refunded = (popped_t is not None or popped_l is not None) and not already_reclaimed
+                if owner_t is not None and owner_t_path is not None:
+                    if res_id:
+                        att_ent = {
+                            "candidate_sha": r_sha,
+                            "status": "RECLAIMED_PRE_DISPATCH",
+                            "out_dir": norm_r_out,
+                            "completed_at_utc": now_iso,
+                        }
+                        if pkt_epoch is not None:
+                            att_ent["packet_epoch"] = pkt_epoch
+                        owner_t.setdefault("attempts", {})[res_id] = att_ent
+                        mutated_trackers.add(owner_t_path)
+                    if norm_r_out:
+                        prev_comp = (owner_t.get("completed_attempts") or {}).get(norm_r_out)
+                        if isinstance(prev_comp, dict) and prev_comp.get("status") == "IN_PROGRESS":
+                            owner_t["completed_attempts"].pop(norm_r_out, None)
+                            mutated_trackers.add(owner_t_path)
+                    if refunded and r_sha:
+                        sha_map = owner_t.setdefault("sha_invocations", {})
+                        sha_map[r_sha] = max(0, int(sha_map.get(r_sha, 0)) - 1)
+                        mutated_trackers.add(owner_t_path)
+
+                if ledger is not None:
+                    if refunded and r_sha:
+                        l_sha_map = ledger.setdefault("g4_invocations_by_sha", {})
+                        l_sha_map[r_sha] = max(0, int(l_sha_map.get(r_sha, 0)) - 1)
+                    if (popped_l is not None or popped_t is not None) and not already_reclaimed:
+                        _append_event(
+                            ledger,
+                            "G4_RESERVATION_RECLAIMED",
+                            {
+                                "stage": "PRE_DISPATCH",
+                                "reason": reclaim_reason,
+                                "pid": pid,
+                                "reservation_id": res_id,
+                                "candidate_sha": r_sha,
+                            },
+                        )
+                    mutated_ledger = True
+
+                reclaimed_events.append(
+                    {
+                        "reservation_id": res_id,
+                        "stage": "PRE_DISPATCH",
+                        "reason": reclaim_reason,
+                        "candidate_sha": r_sha,
+                        "out_dir": str(out_dir) if out_dir is not None else None,
+                        "gate_status": "RECLAIMED_PRE_DISPATCH",
+                    }
+                )
+                continue
+
+            # Stage C — Dispatched, unconsolidated
+            assert out_dir is not None
+            if _reconcile_raw_logs_for_reclaim(out_dir, ledger, repo_root=root_dir):
+                mutated_ledger = True
+            (
+                valid_passes,
+                findings_list,
+                test_issues,
+                unverified,
+                sha_mismatch_err,
+            ) = _consolidate_partial_passes_for_reclaim(out_dir, r_sha, repo_root=root_dir)
+            stage_c_gate = "BLOCKED" if sha_mismatch_err else "BLOCKED_INFRA"
+            stage_c_errors = (
+                [sha_mismatch_err]
+                if sha_mismatch_err
+                else [f"Interrupted G4 attempt reclaimed ({reclaim_reason})."]
+            )
+            blocking_open = sum(
+                1 for f in findings_list if f.get("blocking") and f.get("status") == "OPEN"
+            )
+            advisory_cnt = sum(1 for f in findings_list if not f.get("blocking"))
+            synthesized = {
+                "revision_sha": r_sha or "",
+                "generated_at_utc": now_iso,
+                "passes_completed": len(valid_passes),
+                "independent_contexts": len(valid_passes) == 2,
+                "pass1_verdict": valid_passes["pass1"].get("verdict") if "pass1" in valid_passes else None,
+                "pass2_verdict": valid_passes["pass2"].get("verdict") if "pass2" in valid_passes else None,
+                "review_gate_status": stage_c_gate,
+                "interrupted_reclaimed": True,
+                "blocking_open_count": blocking_open,
+                "advisory_count": advisory_cnt,
+                "consolidated_findings": findings_list,
+                "test_quality_issues": test_issues,
+                "unverified_areas": unverified,
+                "errors": stage_c_errors,
+            }
+            _atomic_write_json(out_dir / "consolidated-review.json", synthesized)
+
+            popped_t = None
+            if owner_t is not None and res_id:
+                popped_t = (owner_t.get("in_flight") or {}).pop(res_id, None)
+                if popped_t is not None and owner_t_path is not None:
+                    mutated_trackers.add(owner_t_path)
+            popped_l = None
+            if ledger is not None and res_id:
+                popped_l = (ledger.get("active_g4_reservations") or {}).pop(res_id, None)
+                if popped_l is not None:
+                    mutated_ledger = True
+
+            if owner_t is not None and owner_t_path is not None:
+                if res_id:
+                    att_ent = {
+                        "candidate_sha": r_sha,
+                        "status": stage_c_gate,
+                        "out_dir": norm_r_out,
+                        "completed_at_utc": now_iso,
+                    }
+                    if pkt_epoch is not None:
+                        att_ent["packet_epoch"] = pkt_epoch
+                    owner_t.setdefault("attempts", {})[res_id] = att_ent
+                if norm_r_out:
+                    comp_ent = {
+                        "candidate_sha": r_sha,
+                        "status": stage_c_gate,
+                        "completed_at_utc": now_iso,
+                    }
+                    if pkt_epoch is not None:
+                        comp_ent["packet_epoch"] = pkt_epoch
+                    owner_t.setdefault("completed_attempts", {})[norm_r_out] = comp_ent
+                _recompute_tracker_rounds(owner_t)
+                mutated_trackers.add(owner_t_path)
+
+            event_stage = (
+                "PARTIAL_PASS_INTERRUPTED" if valid_passes else "DISPATCHED_INTERRUPTED"
+            )
+            if ledger is not None:
+                spent = float(ledger.get("spent_api_equiv_usd", 0.0))
+                limit = float(ledger.get("budget_limit_usd", 0.0))
+                reserved = _active_reserved_usd(ledger)
+                committed = round(spent + reserved, 8)
+                over_budget = ledger.get("state") == "PAUSED_BUDGET" or (
+                    limit > 0 and committed > round(limit, 8)
+                )
+                ledger["last_g4_candidate_sha"] = r_sha
+                ledger["last_g4_status"] = stage_c_gate
+                if over_budget:
+                    ledger["state"] = "PAUSED_BUDGET"
+                elif stage_c_gate == "BLOCKED":
+                    ledger["state"] = "BLOCKED"
+                elif (
+                    ledger.get("state") == "REVIEW_FROZEN_G4"
+                    and (ledger.get("candidate_sha") == r_sha or popped_l is not None)
+                ):
+                    ledger["state"] = "BLOCKED_INFRA"
+                _append_event(
+                    ledger,
+                    "G4_RESERVATION_RECLAIMED",
+                    {
+                        "stage": event_stage,
+                        "reason": reclaim_reason,
+                        "pid": pid,
+                        "reservation_id": res_id,
+                        "candidate_sha": r_sha,
+                        "passes_completed": len(valid_passes),
+                    },
+                )
+                mutated_ledger = True
+
+            if stage_c_gate == "BLOCKED_INFRA" and r_sha:
+                stage_c_dirs_by_sha.setdefault(r_sha, []).append(out_dir)
+
+            reclaimed_events.append(
+                {
+                    "reservation_id": res_id,
+                    "stage": event_stage,
+                    "reason": reclaim_reason,
+                    "candidate_sha": r_sha,
+                    "out_dir": str(out_dir),
+                    "gate_status": stage_c_gate,
+                }
+            )
+
+        if mutated_ledger and ledger is not None and ledger_path is not None:
+            save_ledger(ledger_path, ledger)
+        for t_p in sorted(mutated_trackers, key=lambda p: p.as_posix()):
+            save_g4_tracker(t_p, trackers_by_path[t_p])
+
+    return {
+        "reclaimed": reclaimed_events,
+        "stage_c_dirs_by_sha": stage_c_dirs_by_sha,
+        "mutated_tracker": bool(mutated_trackers),
+        "mutated_ledger": mutated_ledger,
+    }
+
+
 def record_replan(
     ledger_path: Path,
     readiness_path: Path,
@@ -2415,29 +3404,79 @@ def record_replan(
     policy_path: Path | None = None,
 ) -> tuple[dict[str, Any], int, str]:
     """Advance ledger to a bumped ``packet_version`` after validated ``readiness.json``."""
-    with _ledger_lock(ledger_path):
+    active_root = (repo_root or REPO_ROOT).resolve()
+    peek_root_id = _peek_ledger_root_task_id(ledger_path)
+    tracker_candidates: list[Path] = []
+    seen_tc: set[Path] = set()
+    for cand_raw in (
+        [ledger_path.resolve().parent / "g4-tracker.json"]
+        + (
+            [default_g4_tracker_path(peek_root_id, repo_root=active_root)]
+            if peek_root_id
+            else []
+        )
+    ):
+        cand_res = cand_raw.resolve()
+        if cand_res not in seen_tc:
+            tracker_candidates.append(cand_res)
+            seen_tc.add(cand_res)
+    if peek_root_id:
+        for sib_dir in discover_child_runs_for_root(
+            peek_root_id, repo_root=active_root, exclude_ids={peek_root_id}
+        ):
+            sib_t = (sib_dir / "g4-tracker.json").resolve()
+            if sib_t not in seen_tc:
+                tracker_candidates.append(sib_t)
+                seen_tc.add(sib_t)
+
+    primary_tracker = tracker_candidates[0] if tracker_candidates else None
+    extra_trackers = tracker_candidates[1:]
+    attempt_roots: list[Path] = [ledger_path.resolve().parent / "attempts"]
+    if peek_root_id:
+        attempt_roots.append(active_root / "harness" / "runs" / peek_root_id / "attempts")
+        for sib_dir in discover_child_runs_for_root(
+            peek_root_id, repo_root=active_root, exclude_ids={peek_root_id}
+        ):
+            attempt_roots.append(sib_dir / "attempts")
+
+    with ExitStack() as stack:
+        for t_cand in tracker_candidates:
+            if t_cand.is_file():
+                stack.enter_context(_ledger_lock(t_cand))
+        stack.enter_context(_ledger_lock(ledger_path))
+
         ledger = load_ledger(ledger_path)
         current_state = ledger["state"]
         if current_state == "VERIFIED":
             return ledger, 2, "Refusing replan: ledger is already VERIFIED."
-        active_root = (repo_root or REPO_ROOT).resolve()
+
+        for cand_t in tracker_candidates:
+            if cand_t.is_file():
+                try:
+                    load_g4_tracker(cand_t)
+                except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+                    return (
+                        ledger,
+                        2,
+                        f"Refusing replan: corrupt g4-tracker.json at {cand_t}: {exc}",
+                    )
+
+        reclaim_res = reclaim_stale_g4_reservations(
+            tracker_path=primary_tracker if (primary_tracker and primary_tracker.is_file()) else None,
+            ledger_path=ledger_path,
+            attempt_roots=attempt_roots,
+            extra_tracker_paths=extra_trackers,
+            repo_root=active_root,
+        )
+        if reclaim_res["mutated_ledger"]:
+            ledger = load_ledger(ledger_path)
+            current_state = ledger["state"]
+
         in_flight_g4 = bool(ledger.get("active_g4_reservations"))
         if not in_flight_g4:
-            tracker_candidates = [ledger_path.resolve().parent / "g4-tracker.json"]
-            if repo_root is not None:
-                tracker_candidates.append(
-                    default_g4_tracker_path(str(ledger["root_task_id"]), repo_root=active_root)
-                )
             for cand_t in tracker_candidates:
                 if cand_t.is_file():
-                    try:
-                        t_data = load_g4_tracker(cand_t)
-                    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
-                        return (
-                            ledger,
-                            2,
-                            f"Refusing replan: corrupt g4-tracker.json at {cand_t}: {exc}",
-                        )
+                    t_data = load_g4_tracker(cand_t)
                     if t_data.get("in_flight"):
                         in_flight_g4 = True
                         break
