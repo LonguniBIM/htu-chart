@@ -2434,6 +2434,417 @@ def test_reconcile_raw_logs_codex_uses_gpt_rate_even_with_agy_provenance(
     assert led["spent_api_equiv_usd"] == pytest.approx(7.50, abs=1e-6)
 
 
+def test_lock_order_consistency_missing_canonical_and_existing_child_tracker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """record_replan and reclaim acquire all sorted trackers (incl. missing root) before ledger."""
+    from contextlib import contextmanager
+
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(
+        tmp_path, root_task_id="ROOT", packet_version=1, budget_usd=6.0
+    )
+    pkt2_text = pkt1.read_text(encoding="utf-8").replace(
+        "- **Packet Version**: `1`", "- **Packet Version**: `2`"
+    )
+    pkt2 = tmp_path / "packet_lock_v2.md"
+    pkt2.write_text(pkt2_text, encoding="utf-8")
+    r2 = tmp_path / "readiness_lock_v2.json"
+    assert (
+        brief_gate.main(
+            ["--packet", str(pkt2), "--repo-root", str(tmp_path), "--out", str(r2)]
+        )
+        == 0
+    )
+
+    child_a_dir = tmp_path / "harness" / "runs" / "CHILD-A"
+    child_a_dir.mkdir(parents=True, exist_ok=True)
+    child_a_ledger = child_a_dir / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        child_a_ledger,
+        root_task_id="ROOT",
+        task_id="CHILD-A",
+        base_sha=base_sha,
+        budget_usd=6.0,
+    )
+    led["state"] = "NEEDS_REPLAN"
+    task_runner.save_ledger(child_a_ledger, led)
+    (child_a_dir / "readiness.json").write_text(
+        json.dumps({"root_task_id": "ROOT", "task_id": "CHILD-A", "status": "VALID"}),
+        encoding="utf-8",
+    )
+    child_a_tracker = task_runner.default_g4_tracker_path("CHILD-A", repo_root=tmp_path)
+    task_runner.save_g4_tracker(
+        child_a_tracker, task_runner.load_g4_tracker(child_a_tracker, task_id="CHILD-A")
+    )
+
+    zz_dir = tmp_path / "harness" / "runs" / "ZZ-CHILD-B"
+    zz_dir.mkdir(parents=True, exist_ok=True)
+    (zz_dir / "packet.md").write_text(
+        "# Packet\n\n- **Root Task ID**: `ROOT`\n- **Packet Version**: `1`\n",
+        encoding="utf-8",
+    )
+    zz_tracker = task_runner.default_g4_tracker_path("ZZ-CHILD-B", repo_root=tmp_path)
+    task_runner.save_g4_tracker(
+        zz_tracker, task_runner.load_g4_tracker(zz_tracker, task_id="ZZ-CHILD-B")
+    )
+
+    # Canonical root tracker intentionally does NOT exist yet on disk.
+    root_tracker = task_runner.default_g4_tracker_path("ROOT", repo_root=tmp_path)
+    assert not root_tracker.exists()
+
+    acquired: list[Path] = []
+    orig_lock = task_runner._ledger_lock
+
+    @contextmanager
+    def _recording_lock(path: Path):
+        acquired.append(Path(path).resolve())
+        with orig_lock(path):
+            yield
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _recording_lock)
+
+    led_after, rc_rep, msg_rep = task_runner.record_replan(
+        child_a_ledger, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_rep == 0, msg_rep
+    assert led_after["packet_version"] == 2
+
+    expected_trackers_sorted = sorted(
+        [
+            child_a_tracker.resolve(),
+            root_tracker.resolve(),
+            zz_tracker.resolve(),
+        ],
+        key=lambda p: p.as_posix(),
+    )
+    ledger_res = child_a_ledger.resolve()
+    assert ledger_res in acquired
+    ledger_idx = acquired.index(ledger_res)
+    for t_res in expected_trackers_sorted:
+        assert t_res in acquired, f"Missing lock for {t_res}"
+        assert acquired.index(t_res) < ledger_idx
+    pre_ledger_locks = acquired[:ledger_idx]
+    assert pre_ledger_locks == sorted(pre_ledger_locks, key=lambda p: p.as_posix())
+    assert all(p == ledger_res for p in acquired[ledger_idx:])
+
+    acquired.clear()
+    task_runner.reclaim_stale_g4_reservations(
+        tracker_path=root_tracker,
+        ledger_path=child_a_ledger,
+        attempt_roots=[child_a_dir / "attempts"],
+        extra_tracker_paths=[zz_tracker, child_a_tracker],
+        repo_root=tmp_path,
+    )
+    assert ledger_res in acquired
+    ledger_idx_2 = acquired.index(ledger_res)
+    assert acquired[:ledger_idx_2] == expected_trackers_sorted
+    assert acquired[ledger_idx_2:] == [ledger_res]
+
+
+def test_get_process_identity_posix_zombie_stat_returns_dead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX /proc/<pid>/stat with Z/X/x state (even with parens in comm) returns (False, None)."""
+    from harness.scripts import schema_utils
+
+    fake_proc = tmp_path / "proc"
+    stat_file = fake_proc / "12345" / "stat"
+    stat_file.parent.mkdir(parents=True, exist_ok=True)
+    real_path_cls = Path
+
+    class _FakeProcPath:
+        def __new__(cls, *args: object, **kwargs: object) -> Path:
+            raw = str(args[0]) if args else ""
+            if raw == "/proc/12345/stat":
+                return stat_file
+            if raw.startswith("/proc"):
+                return fake_proc / raw[len("/proc") :].lstrip("/")
+            return real_path_cls(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(schema_utils.os, "name", "posix")
+    monkeypatch.setattr(schema_utils.os, "kill", lambda _pid, _sig: None)
+    monkeypatch.setattr(schema_utils, "Path", _FakeProcPath)
+
+    def _stat_line(state: str) -> str:
+        return (
+            f"12345 (my (weird) proc) {state} 1 12345 12345 0 -1 4194304 "
+            "0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0 18446744073709551615 "
+            "0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0"
+        )
+
+    for dead_state in ("Z", "X", "x"):
+        stat_file.write_text(_stat_line(dead_state), encoding="utf-8")
+        assert schema_utils.get_process_identity(12345) == (False, None)
+
+    stat_file.write_text(_stat_line("S"), encoding="utf-8")
+    assert schema_utils.get_process_identity(12345) == (True, 987654)
+
+
+def test_terminate_matching_process_tree_posix_pid_reuse_skips_kill_and_unknown_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX killpg fallback re-checks identity before os.kill; reused PID skips kill, None fails closed."""
+    from harness.scripts import schema_utils
+
+    # Case A: PID reused between killpg(ESRCH) and os.kill fallback -> skip os.kill and return True.
+    state_a = {"checks": 0, "kill_calls": 0}
+
+    def _reused_identity(pid: int) -> tuple[bool, int | None]:
+        assert pid == 4242
+        state_a["checks"] += 1
+        if state_a["checks"] <= 2:
+            return True, 999111
+        return True, 888222
+
+    def _fake_killpg(_pgid: int, _sig: int) -> None:
+        raise ProcessLookupError("no such process group")
+
+    def _fake_kill(_pid: int, _sig: int) -> None:
+        state_a["kill_calls"] += 1
+
+    monkeypatch.setattr(schema_utils.os, "name", "posix")
+    monkeypatch.setattr(schema_utils.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(schema_utils.os, "killpg", _fake_killpg, raising=False)
+    monkeypatch.setattr(schema_utils.os, "kill", _fake_kill, raising=False)
+    monkeypatch.setattr(schema_utils, "get_process_identity", _reused_identity)
+
+    assert schema_utils.terminate_matching_process_tree(4242, 999111) is True
+    assert state_a["kill_calls"] == 0
+
+    # Case B: fallback identity returns (True, None) -> skip os.kill and fail closed (False).
+    state_b = {"checks": 0, "kill_calls": 0}
+
+    def _unknown_on_fallback(pid: int) -> tuple[bool, int | None]:
+        assert pid == 4242
+        state_b["checks"] += 1
+        if state_b["checks"] <= 2:
+            return True, 999111
+        return True, None
+
+    def _fake_kill_b(_pid: int, _sig: int) -> None:
+        state_b["kill_calls"] += 1
+
+    monkeypatch.setattr(schema_utils, "get_process_identity", _unknown_on_fallback)
+    monkeypatch.setattr(schema_utils.os, "kill", _fake_kill_b, raising=False)
+
+    assert schema_utils.terminate_matching_process_tree(4242, 999111) is False
+    assert state_b["kill_calls"] == 0
+
+
+def test_terminate_matching_process_tree_posix_kills_separate_session_descendants_and_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX termination discovers separate-session descendants before killing parent and waits for all."""
+    from harness.scripts import schema_utils
+
+    fake_proc = tmp_path / "proc"
+    real_path_cls = Path
+
+    class _FakeProcTreePath:
+        def __new__(cls, *args: object, **kwargs: object) -> Path:
+            raw = str(args[0]) if args else ""
+            if raw == "/proc":
+                return fake_proc
+            if raw.startswith("/proc/"):
+                return fake_proc / raw[len("/proc/") :]
+            return real_path_cls(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _write_proc_stat(pid: int, ppid: int, starttime: int) -> None:
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "stat").write_text(
+            f"{pid} (worker) S {ppid} {pid} {pid} 0 -1 4194304 "
+            f"0 0 0 0 0 0 0 0 20 0 1 0 {starttime} 0 0 18446744073709551615 "
+            "0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0",
+            encoding="utf-8",
+        )
+
+    def _setup_tree() -> dict[str, object]:
+        for child in list(fake_proc.iterdir()) if fake_proc.exists() else []:
+            shutil.rmtree(child)
+        _write_proc_stat(1000, 1, 111)
+        _write_proc_stat(2000, 1000, 222)
+        _write_proc_stat(3000, 2000, 333)
+        return {
+            "alive": {1000: True, 2000: True, 3000: True},
+            "ct": {1000: 111, 2000: 222, 3000: 333},
+            "killed": [],
+            "stubborn": set(),
+        }
+
+    state = _setup_tree()
+
+    def _fake_identity(pid: int) -> tuple[bool, int | None]:
+        alive_map = state["alive"]  # type: ignore[assignment]
+        ct_map = state["ct"]  # type: ignore[assignment]
+        if alive_map.get(pid):
+            return True, ct_map[pid]
+        return False, None
+
+    def _mark_killed(pid: int) -> None:
+        killed_list = state["killed"]  # type: ignore[assignment]
+        killed_list.append(pid)
+        stubborn = state["stubborn"]  # type: ignore[assignment]
+        alive_map = state["alive"]  # type: ignore[assignment]
+        if pid not in stubborn:
+            alive_map[pid] = False
+        # Simulate reparenting of child 2000 to PID 1 when parent 1000 dies.
+        if pid == 1000 and (fake_proc / "1000").exists():
+            shutil.rmtree(fake_proc / "1000")
+            if alive_map.get(2000):
+                _write_proc_stat(2000, 1, 222)
+
+    def _fake_killpg(pgid: int, _sig: int) -> None:
+        # 2000 and 3000 are in separate sessions, so killpg(1000) only hits 1000.
+        if pgid == 1000:
+            _mark_killed(1000)
+            return
+        raise ProcessLookupError("not a group leader")
+
+    def _fake_kill(pid: int, _sig: int) -> None:
+        _mark_killed(pid)
+
+    monkeypatch.setattr(schema_utils.os, "name", "posix")
+    monkeypatch.setattr(schema_utils.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(schema_utils, "Path", _FakeProcTreePath)
+    monkeypatch.setattr(schema_utils, "get_process_identity", _fake_identity)
+    monkeypatch.setattr(schema_utils.os, "killpg", _fake_killpg, raising=False)
+    monkeypatch.setattr(schema_utils.os, "kill", _fake_kill, raising=False)
+
+    assert schema_utils.terminate_matching_process_tree(1000, 111) is True
+    assert set(state["killed"]) == {1000, 2000, 3000}  # type: ignore[arg-type]
+
+    # Subcase 2: verified grandchild 3000 refuses to die -> return False.
+    state = _setup_tree()
+    state["stubborn"] = {3000}
+    clock = {"t": 0.0}
+
+    def _fast_monotonic() -> float:
+        clock["t"] += 1.0
+        return clock["t"]
+
+    monkeypatch.setattr(schema_utils.time, "monotonic", _fast_monotonic)
+    monkeypatch.setattr(schema_utils.time, "sleep", lambda _s: None)
+    assert schema_utils.terminate_matching_process_tree(1000, 111) is False
+    assert 3000 in state["killed"]  # type: ignore[operator]
+
+    # Subcase 3: ps fallback when /proc is unavailable.
+    shutil.rmtree(fake_proc)
+    state = {
+        "alive": {1000: True, 2000: True, 3000: True},
+        "ct": {1000: 111, 2000: 222, 3000: 333},
+        "killed": [],
+        "stubborn": set(),
+    }
+
+    def _fake_ps_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["ps", "-eo"]:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=" 1000 1\n 2000 1000\n 3000 2000\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(schema_utils.subprocess, "run", _fake_ps_run)
+    assert schema_utils.terminate_matching_process_tree(1000, 111) is True
+    assert set(state["killed"]) == {1000, 2000, 3000}  # type: ignore[arg-type]
+
+
+def test_record_replan_refuses_orphan_live_or_legacy_attempt_lock_with_empty_maps(
+    tmp_path: Path,
+) -> None:
+    """record_replan fails closed (rc==2) on live or legacy orphan .review-attempt.lock even with empty maps."""
+    import os
+
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    pkt2 = tmp_path / "packet_orphan_v2.md"
+    pkt2.write_text(
+        pkt1.read_text(encoding="utf-8").replace(
+            "- **Packet Version**: `1`", "- **Packet Version**: `2`"
+        ),
+        encoding="utf-8",
+    )
+    r2 = tmp_path / "readiness_orphan_v2.json"
+    assert (
+        brief_gate.main(
+            ["--packet", str(pkt2), "--repo-root", str(tmp_path), "--out", str(r2)]
+        )
+        == 0
+    )
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    led["state"] = "NEEDS_REPLAN"
+    led["active_g4_reservations"] = {}
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["in_flight"] = {}
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    now_dt = datetime.now(UTC)
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+    att_live = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / "orphan-live"
+    att_live.mkdir(parents=True, exist_ok=True)
+    (att_live / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    led_live, rc_live, msg_live = task_runner.record_replan(
+        ledger_path, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_live == 2
+    assert "active in flight" in msg_live
+    assert led_live["packet_version"] == 1
+
+    # Replace with legacy orphan lock (no pid/deadline) -> still refused.
+    (att_live / ".review-attempt.lock").write_text(
+        json.dumps({"candidate_sha": base_sha, "task_id": "T-RUN-01"}),
+        encoding="utf-8",
+    )
+    led_legacy, rc_legacy, msg_legacy = task_runner.record_replan(
+        ledger_path, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_legacy == 2
+    assert "active in flight" in msg_legacy
+    assert led_legacy["packet_version"] == 1
+
+    # Replace with corrupt non-JSON orphan lock -> still refused.
+    (att_live / ".review-attempt.lock").write_text("existing lock\n", encoding="utf-8")
+    led_corrupt, rc_corrupt, msg_corrupt = task_runner.record_replan(
+        ledger_path, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_corrupt == 2
+    assert "active in flight" in msg_corrupt
+    assert led_corrupt["packet_version"] == 1
+
+    # dry_run=True lock does not block replan.
+    (att_live / ".review-attempt.lock").write_text(
+        json.dumps({"dry_run": True, "candidate_sha": base_sha}),
+        encoding="utf-8",
+    )
+    led_dry, rc_dry, msg_dry = task_runner.record_replan(
+        ledger_path, r2, packet_path=pkt2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_dry == 0, msg_dry
+    assert led_dry["packet_version"] == 2
+
+
+
 
 
 

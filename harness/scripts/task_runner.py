@@ -639,6 +639,25 @@ def extract_packet_epoch(task_packet: Path | None = None) -> str | None:
     return f"sha:{sha16}"
 
 
+def collect_sorted_g4_lock_paths(
+    tracker_paths: list[Path],
+    ledger_path: Path | None = None,
+    *,
+    require_existing_ledger: bool = True,
+) -> list[Path]:
+    """Return deduplicated G4 lock paths in global DAG order: sorted trackers then ledger."""
+    unique_trackers: dict[Path, Path] = {}
+    for tp in tracker_paths:
+        res = tp.resolve()
+        unique_trackers[res] = res
+    ordered = sorted(unique_trackers.values(), key=lambda p: p.as_posix())
+    if ledger_path is not None and (not require_existing_ledger or ledger_path.is_file()):
+        rl = ledger_path.resolve()
+        if rl not in unique_trackers:
+            ordered.append(rl)
+    return ordered
+
+
 def discover_child_runs_for_root(
     root_task_id: str,
     *,
@@ -2841,30 +2860,35 @@ def reclaim_stale_g4_reservations(
     extra_tracker_paths: list[Path] | None = None,
     repo_root: Path | None = None,
     now_utc: datetime | None = None,
+    _already_locked: bool = False,
 ) -> dict[str, Any]:
     """Lifecycle-aware reclaim of dead-PID or deadline-expired G4 reservations (H4/SR-01/SR-02)."""
     now_dt = now_utc or _now_utc()
     now_iso = now_dt.isoformat()
     root_dir = (repo_root or REPO_ROOT).resolve()
 
-    lock_paths: list[Path] = []
-    seen_lock_paths: set[Path] = set()
+    tracker_lock_candidates: list[Path] = []
+    seen_trackers: set[Path] = set()
     if tracker_path is not None:
         rt = tracker_path.resolve()
-        lock_paths.append(rt)
-        seen_lock_paths.add(rt)
+        tracker_lock_candidates.append(rt)
+        seen_trackers.add(rt)
     extra_resolved: list[Path] = []
     for ep in sorted((extra_tracker_paths or []), key=lambda p: p.resolve().as_posix()):
         rep = ep.resolve()
-        if rep not in seen_lock_paths and rep.is_file():
-            lock_paths.append(rep)
-            seen_lock_paths.add(rep)
+        if rep not in seen_trackers and rep.is_file():
+            tracker_lock_candidates.append(rep)
+            seen_trackers.add(rep)
             extra_resolved.append(rep)
-    if ledger_path is not None and ledger_path.is_file():
-        rl = ledger_path.resolve()
-        if rl not in seen_lock_paths:
-            lock_paths.append(rl)
-            seen_lock_paths.add(rl)
+    lock_paths = (
+        []
+        if _already_locked
+        else collect_sorted_g4_lock_paths(
+            tracker_lock_candidates,
+            ledger_path,
+            require_existing_ledger=True,
+        )
+    )
 
     reclaimed_events: list[dict[str, Any]] = []
     stage_c_dirs_by_sha: dict[str, list[Path]] = {}
@@ -3433,31 +3457,26 @@ def record_replan(
     """Advance ledger to a bumped ``packet_version`` after validated ``readiness.json``."""
     active_root = (repo_root or REPO_ROOT).resolve()
     peek_root_id = _peek_ledger_root_task_id(ledger_path)
-    tracker_candidates: list[Path] = []
-    seen_tc: set[Path] = set()
-    for cand_raw in (
-        [ledger_path.resolve().parent / "g4-tracker.json"]
-        + (
-            [default_g4_tracker_path(peek_root_id, repo_root=active_root)]
-            if peek_root_id
-            else []
-        )
-    ):
-        cand_res = cand_raw.resolve()
-        if cand_res not in seen_tc:
-            tracker_candidates.append(cand_res)
-            seen_tc.add(cand_res)
+    canonical_tracker = (
+        default_g4_tracker_path(peek_root_id, repo_root=active_root).resolve()
+        if peek_root_id
+        else (ledger_path.resolve().parent / "g4-tracker.json").resolve()
+    )
+    tracker_candidates_set: set[Path] = {canonical_tracker}
+    local_tracker = (ledger_path.resolve().parent / "g4-tracker.json").resolve()
+    if local_tracker.is_file():
+        tracker_candidates_set.add(local_tracker)
     if peek_root_id:
         for sib_dir in discover_child_runs_for_root(
             peek_root_id, repo_root=active_root, exclude_ids={peek_root_id}
         ):
             sib_t = (sib_dir / "g4-tracker.json").resolve()
-            if sib_t not in seen_tc:
-                tracker_candidates.append(sib_t)
-                seen_tc.add(sib_t)
+            if sib_t.is_file():
+                tracker_candidates_set.add(sib_t)
 
-    primary_tracker = tracker_candidates[0] if tracker_candidates else None
-    extra_trackers = tracker_candidates[1:]
+    tracker_candidates = sorted(tracker_candidates_set, key=lambda p: p.as_posix())
+    primary_tracker = canonical_tracker
+    extra_trackers = [p for p in tracker_candidates if p != primary_tracker]
     attempt_roots: list[Path] = [ledger_path.resolve().parent / "attempts"]
     if peek_root_id:
         attempt_roots.append(active_root / "harness" / "runs" / peek_root_id / "attempts")
@@ -3466,11 +3485,14 @@ def record_replan(
         ):
             attempt_roots.append(sib_dir / "attempts")
 
+    lock_paths = collect_sorted_g4_lock_paths(
+        tracker_candidates,
+        ledger_path,
+        require_existing_ledger=False,
+    )
     with ExitStack() as stack:
-        for t_cand in tracker_candidates:
-            if t_cand.is_file():
-                stack.enter_context(_ledger_lock(t_cand))
-        stack.enter_context(_ledger_lock(ledger_path))
+        for lp in lock_paths:
+            stack.enter_context(_ledger_lock(lp))
 
         ledger = load_ledger(ledger_path)
         current_state = ledger["state"]
@@ -3489,11 +3511,12 @@ def record_replan(
                     )
 
         reclaim_res = reclaim_stale_g4_reservations(
-            tracker_path=primary_tracker if (primary_tracker and primary_tracker.is_file()) else None,
+            tracker_path=primary_tracker,
             ledger_path=ledger_path,
             attempt_roots=attempt_roots,
             extra_tracker_paths=extra_trackers,
             repo_root=active_root,
+            _already_locked=True,
         )
         if reclaim_res["mutated_ledger"]:
             ledger = load_ledger(ledger_path)
@@ -3513,6 +3536,31 @@ def record_replan(
                 2,
                 "Refusing replan while G4 review reservation is active in flight.",
             )
+
+        seen_att_roots: set[Path] = set()
+        for raw_att_root in attempt_roots:
+            resolved_att_root = raw_att_root.resolve()
+            if resolved_att_root in seen_att_roots or not resolved_att_root.is_dir():
+                continue
+            seen_att_roots.add(resolved_att_root)
+            for child in sorted(resolved_att_root.iterdir()):
+                if not child.is_dir():
+                    continue
+                if not (child / ".review-attempt.lock").is_file():
+                    continue
+                if (child / "consolidated-review.json").is_file():
+                    continue
+                reclaimed_data = _read_optional_json_dict(child / ".reclaimed.json")
+                if isinstance(reclaimed_data, dict) and reclaimed_data.get("stage") == "PRE_DISPATCH":
+                    continue
+                lock_data = _read_optional_json_dict(child / ".review-attempt.lock")
+                if isinstance(lock_data, dict) and lock_data.get("dry_run") is True:
+                    continue
+                return (
+                    ledger,
+                    2,
+                    "Refusing replan while G4 review reservation or orphan attempt lock is active in flight.",
+                )
         if (max_total_candidates is not None or max_g4_rounds is not None) and (
             not human_approved
         ):

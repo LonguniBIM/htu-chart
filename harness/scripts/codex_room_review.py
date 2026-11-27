@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2233,6 +2234,29 @@ def _preflight_g4_caps(
         deadline_sec = float(args.timeout) * attempts_per_pass * (1 + 2 * n_routes) + margin
         return deadline_sec, (now_dt + timedelta(seconds=deadline_sec)).isoformat()
 
+    discovered_extra_tracker_paths: list[Path] = []
+    if tracker_id != args.task_id:
+        child_t_path = task_runner.default_g4_tracker_path(
+            args.task_id, repo_root=git_top
+        ).resolve()
+        if child_t_path.is_file() and child_t_path != tracker_path.resolve():
+            discovered_extra_tracker_paths.append(child_t_path)
+
+    run_attempt_roots = list(attempt_roots)
+    for sib_dir in task_runner.discover_child_runs_for_root(
+        tracker_id, repo_root=git_top, exclude_ids={tracker_id, args.task_id}
+    ):
+        sib_attempts = sib_dir / "attempts"
+        if sib_attempts not in run_attempt_roots:
+            run_attempt_roots.append(sib_attempts)
+        sib_t_path = (sib_dir / "g4-tracker.json").resolve()
+        if (
+            sib_t_path.is_file()
+            and sib_t_path != tracker_path.resolve()
+            and sib_t_path not in discovered_extra_tracker_paths
+        ):
+            discovered_extra_tracker_paths.append(sib_t_path)
+
     def _check_and_reserve_locked() -> tuple[int | None, Path | None, str | None]:
         try:
             tracker = task_runner.load_g4_tracker(tracker_path, task_id=tracker_id)
@@ -2246,42 +2270,18 @@ def _preflight_g4_caps(
 
         extra_tracker_paths: list[Path] = []
         extra_trackers: list[dict[str, Any]] = []
-        if tracker_id != args.task_id:
-            child_t_path = task_runner.default_g4_tracker_path(
-                args.task_id, repo_root=git_top
-            )
-            if child_t_path.is_file():
+        for et_p in discovered_extra_tracker_paths:
+            if et_p.is_file():
                 try:
                     extra_trackers.append(
-                        task_runner.load_g4_tracker(child_t_path, task_id=args.task_id)
+                        task_runner.load_g4_tracker(et_p, task_id=et_p.parent.name)
                     )
-                    extra_tracker_paths.append(child_t_path)
+                    extra_tracker_paths.append(et_p)
                 except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+                    label = "child" if et_p.parent.name == args.task_id else "sibling"
                     print(
-                        f"[codex_room_review] BLOCKED: Invalid child g4-tracker.json "
-                        f"at {child_t_path}: {exc}",
-                        file=sys.stderr,
-                    )
-                    return 2, None, None
-
-        run_attempt_roots = list(attempt_roots)
-        for sib_dir in task_runner.discover_child_runs_for_root(
-            tracker_id, repo_root=git_top, exclude_ids={tracker_id, args.task_id}
-        ):
-            sib_attempts = sib_dir / "attempts"
-            if sib_attempts not in run_attempt_roots:
-                run_attempt_roots.append(sib_attempts)
-            sib_t_path = sib_dir / "g4-tracker.json"
-            if sib_t_path.is_file():
-                try:
-                    extra_trackers.append(
-                        task_runner.load_g4_tracker(sib_t_path, task_id=sib_dir.name)
-                    )
-                    extra_tracker_paths.append(sib_t_path)
-                except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
-                    print(
-                        f"[codex_room_review] BLOCKED: Invalid sibling g4-tracker.json "
-                        f"at {sib_t_path}: {exc}",
+                        f"[codex_room_review] BLOCKED: Invalid {label} g4-tracker.json "
+                        f"at {et_p}: {exc}",
                         file=sys.stderr,
                     )
                     return 2, None, None
@@ -2298,12 +2298,13 @@ def _preflight_g4_caps(
                 return 2, None, None
 
         reclaim_res = task_runner.reclaim_stale_g4_reservations(
-            tracker_path=tracker_path if tracker_path.is_file() else None,
+            tracker_path=tracker_path,
             ledger_path=ledger_path if (ledger_path is not None and ledger_path.is_file()) else None,
             attempt_roots=run_attempt_roots,
             extra_tracker_paths=extra_tracker_paths,
             repo_root=git_top,
             now_utc=now_dt,
+            _already_locked=True,
         )
         if reclaim_res["mutated_tracker"]:
             if tracker_path.is_file():
@@ -2710,10 +2711,14 @@ def _preflight_g4_caps(
             )
         return None, tracker_path, reservation_id
 
-    with task_runner._ledger_lock(tracker_path):
-        if ledger_path is not None:
-            with task_runner._ledger_lock(ledger_path):
-                return _check_and_reserve_locked()
+    lock_paths = task_runner.collect_sorted_g4_lock_paths(
+        [tracker_path, *discovered_extra_tracker_paths],
+        ledger_path,
+        require_existing_ledger=False,
+    )
+    with ExitStack() as stack:
+        for lp in lock_paths:
+            stack.enter_context(task_runner._ledger_lock(lp))
         return _check_and_reserve_locked()
 
 
@@ -3096,6 +3101,8 @@ def _record_g4_outcome(
                         )
                         task_runner.save_ledger(ledger_path, ledger_corr)
                         return "STALE_RESERVATION"
+                elif reservation_id is not None:
+                    return "STALE_RESERVATION"
 
                 report["review_gate_status"] = "BLOCKED"
                 if err_msg not in report.setdefault("errors", []):

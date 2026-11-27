@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -519,6 +520,8 @@ def get_process_identity(pid: int) -> tuple[bool, int | None]:
             rparen = raw_stat.rfind(")")
             if rparen != -1:
                 fields = raw_stat[rparen + 1 :].split()
+                if fields and fields[0] in {"Z", "X", "x"}:
+                    return False, None
                 if len(fields) >= 20:
                     return True, int(fields[19])
         except (OSError, ValueError):
@@ -541,6 +544,148 @@ def get_process_identity(pid: int) -> tuple[bool, int | None]:
     return True, None
 
 
+def _read_posix_children_by_ppid() -> tuple[dict[int, list[int]], bool]:
+    """Return ``(ppid_to_children, used_proc)`` from ``/proc`` or ``ps -eo pid=,ppid=``."""
+    children: dict[int, set[int]] = {}
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        try:
+            entries = list(proc_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            cpid = int(entry.name)
+            try:
+                raw_stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                rparen = raw_stat.rfind(")")
+                if rparen != -1:
+                    fields = raw_stat[rparen + 1 :].split()
+                    if fields and fields[0] not in {"Z", "X", "x"} and len(fields) >= 2:
+                        ppid = int(fields[1])
+                        if ppid > 0 and cpid != ppid:
+                            children.setdefault(ppid, set()).add(cpid)
+            except (OSError, ValueError):
+                pass
+            task_dir = entry / "task"
+            if task_dir.is_dir():
+                try:
+                    task_entries = list(task_dir.iterdir())
+                except OSError:
+                    task_entries = []
+                for tid_dir in task_entries:
+                    children_file = tid_dir / "children"
+                    if children_file.is_file():
+                        try:
+                            for tok in children_file.read_text(
+                                encoding="utf-8", errors="replace"
+                            ).split():
+                                gc_pid = int(tok)
+                                if gc_pid > 0 and gc_pid != cpid:
+                                    children.setdefault(cpid, set()).add(gc_pid)
+                        except (OSError, ValueError):
+                            pass
+        return {k: sorted(v) for k, v in children.items()}, True
+
+    try:
+        ps_proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if ps_proc.returncode == 0 and ps_proc.stdout.strip():
+            for line in ps_proc.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        cpid = int(parts[0])
+                        ppid = int(parts[1])
+                    except ValueError:
+                        continue
+                    if cpid > 0 and ppid > 0 and cpid != ppid:
+                        children.setdefault(ppid, set()).add(cpid)
+            return {k: sorted(v) for k, v in children.items()}, False
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return {}, False
+
+
+def _pgrep_children(parent_pid: int) -> list[int]:
+    try:
+        pg_proc = subprocess.run(
+            ["pgrep", "-P", str(int(parent_pid))],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if pg_proc.returncode == 0 and pg_proc.stdout.strip():
+            out: list[int] = []
+            for tok in pg_proc.stdout.split():
+                try:
+                    cpid = int(tok)
+                except ValueError:
+                    continue
+                if cpid > 0 and cpid != parent_pid:
+                    out.append(cpid)
+            return sorted(set(out))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
+def _discover_posix_descendants(root_pid: int) -> tuple[list[tuple[int, int]], bool]:
+    """Recursively discover verified ``(pid, create_time)`` descendants before killing root."""
+    children_map, used_proc = _read_posix_children_by_ppid()
+    use_pgrep = (not used_proc) and (not children_map)
+    seen: set[int] = {int(root_pid)}
+    queue: deque[int] = deque([int(root_pid)])
+    descendants: list[tuple[int, int]] = []
+
+    while queue:
+        cur = queue.popleft()
+        direct_children = _pgrep_children(cur) if use_pgrep else children_map.get(cur, [])
+        for cpid in direct_children:
+            if cpid <= 0 or cpid in seen:
+                continue
+            seen.add(cpid)
+            c_alive, c_ct = get_process_identity(cpid)
+            if not c_alive:
+                continue
+            if c_ct is None:
+                return [], False
+            descendants.append((cpid, c_ct))
+            queue.append(cpid)
+    return descendants, True
+
+
+def _kill_verified_posix_pid(target_pid: int, expected_ct: int | None) -> bool:
+    """Kill POSIX ``target_pid`` (group then fallback PID) only while identity still matches."""
+    if expected_ct is None:
+        return False
+    try:
+        os.killpg(int(target_pid), signal.SIGKILL)
+        return True
+    except OSError:
+        alive2, actual_ct2 = get_process_identity(target_pid)
+        if not alive2:
+            return True
+        if actual_ct2 is None:
+            return False
+        if actual_ct2 != expected_ct:
+            return True
+        try:
+            os.kill(int(target_pid), signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return True
+        return True
+
+
 def terminate_matching_process_tree(pid: int, expected_create_time: int | None) -> bool:
     """Terminate ``pid`` tree only if creation identity matches; confirm death within 3s."""
     alive, actual_ct = get_process_identity(pid)
@@ -555,6 +700,7 @@ def terminate_matching_process_tree(pid: int, expected_create_time: int | None) 
     if expected_create_time is None or actual_ct is None:
         return False
 
+    targets: list[tuple[int, int]] = [(int(pid), int(expected_create_time))]
     try:
         if os.name == "nt":
             subprocess.run(
@@ -564,22 +710,41 @@ def terminate_matching_process_tree(pid: int, expected_create_time: int | None) 
                 timeout=10,
             )
         else:
-            try:
-                os.killpg(int(pid), signal.SIGKILL)
-            except OSError:
-                try:
-                    os.kill(int(pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            descendants, desc_ok = _discover_posix_descendants(int(pid))
+            if not desc_ok:
+                return False
+            targets.extend(descendants)
+
+            alive_now, cur_ct = get_process_identity(pid)
+            if alive_now:
+                if cur_ct is None:
+                    return False
+                if cur_ct == expected_create_time:
+                    if not _kill_verified_posix_pid(int(pid), int(expected_create_time)):
+                        return False
+
+            for desc_pid, desc_ct in descendants:
+                d_alive, d_cur_ct = get_process_identity(desc_pid)
+                if not d_alive:
+                    continue
+                if d_cur_ct is None:
+                    return False
+                if d_cur_ct != desc_ct:
+                    continue
+                if not _kill_verified_posix_pid(desc_pid, desc_ct):
+                    return False
     except (OSError, subprocess.TimeoutExpired):
         pass
 
     deadline = time.monotonic() + 3.0
     while True:
-        still_alive, cur_ct = get_process_identity(pid)
-        if not still_alive:
-            return True
-        if cur_ct is not None and cur_ct != expected_create_time:
+        all_dead = True
+        for target_pid, target_ct in targets:
+            still_alive, cur_ct = get_process_identity(target_pid)
+            if still_alive and (cur_ct is None or cur_ct == target_ct):
+                all_dead = False
+                break
+        if all_dead:
             return True
         if time.monotonic() >= deadline:
             return False

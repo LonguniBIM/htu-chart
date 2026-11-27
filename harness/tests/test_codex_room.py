@@ -7957,6 +7957,229 @@ def test_p1_006_epoch_mismatch_stale_finalizer_adds_zero_rounds_and_zero_outputs
     assert any(ev.get("kind") == "G4_STALE_RESERVATION_IGNORED" for ev in led_after["events"])
 
 
+def test_preflight_g4_caps_lock_order_matches_record_replan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_preflight_g4_caps locks all sorted trackers (incl. missing root) before ledger."""
+    from contextlib import contextmanager
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_lock_order", qualified_routes=[])
+
+    # Create CHILD-A ledger bound to ROOT, plus existing CHILD-A and ZZ-CHILD-B trackers,
+    # while ROOT/g4-tracker.json does NOT exist yet on disk.
+    child_a_dir = repo_dir / "harness" / "runs" / "CHILD-A"
+    child_a_dir.mkdir(parents=True, exist_ok=True)
+    child_a_pkt = child_a_dir / "packet.md"
+    child_a_pkt.write_text(
+        "# Packet\n\n- **Root Task ID**: `ROOT`\n- **Packet Version**: `1`\n",
+        encoding="utf-8",
+    )
+    ledger_path = child_a_dir / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="ROOT",
+        task_id="CHILD-A",
+        base_sha="0" * 40,
+        budget_usd=6.0,
+    )
+    led["state"] = "REVIEW_FROZEN_G4"
+    led["candidate_sha"] = sha1
+    task_runner.save_ledger(ledger_path, led)
+
+    child_a_tracker = task_runner.default_g4_tracker_path("CHILD-A", repo_root=repo_dir)
+    task_runner.save_g4_tracker(
+        child_a_tracker, task_runner.load_g4_tracker(child_a_tracker, task_id="CHILD-A")
+    )
+
+    zz_dir = repo_dir / "harness" / "runs" / "ZZ-CHILD-B"
+    zz_dir.mkdir(parents=True, exist_ok=True)
+    (zz_dir / "packet.md").write_text(
+        "# Packet\n\n- **Root Task ID**: `ROOT`\n- **Packet Version**: `1`\n",
+        encoding="utf-8",
+    )
+    zz_tracker = task_runner.default_g4_tracker_path("ZZ-CHILD-B", repo_root=repo_dir)
+    task_runner.save_g4_tracker(
+        zz_tracker, task_runner.load_g4_tracker(zz_tracker, task_id="ZZ-CHILD-B")
+    )
+
+    root_tracker = task_runner.default_g4_tracker_path("ROOT", repo_root=repo_dir)
+    assert not root_tracker.exists()
+
+    acquired: list[Path] = []
+    first_acquired: list[Path] = []
+    active_counts: dict[Path, int] = {}
+    new_lock_after_ledger: list[Path] = []
+    orig_lock = task_runner._ledger_lock
+
+    @contextmanager
+    def _recording_lock(path: Path):
+        res = Path(path).resolve()
+        acquired.append(res)
+        if res not in first_acquired:
+            if ledger_path.resolve() in first_acquired:
+                new_lock_after_ledger.append(res)
+            first_acquired.append(res)
+        active_counts[res] = active_counts.get(res, 0) + 1
+        try:
+            with orig_lock(path):
+                yield
+        finally:
+            active_counts[res] -= 1
+            if active_counts[res] == 0:
+                del active_counts[res]
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _recording_lock)
+
+    out_dir = child_a_dir / "attempts" / f"r1-{sha1[:12]}"
+    args = _build_parser().parse_args(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "CHILD-A",
+            "--task-packet",
+            str(child_a_pkt),
+            "--ledger",
+            str(ledger_path),
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    rc, trk_out, res_id = codex_room_review._preflight_g4_caps(
+        args, out_dir, repo_dir, sha1, ledger_path
+    )
+    assert rc is None
+    assert trk_out == root_tracker
+    assert res_id is not None
+
+    expected_trackers_sorted = sorted(
+        [
+            child_a_tracker.resolve(),
+            root_tracker.resolve(),
+            zz_tracker.resolve(),
+        ],
+        key=lambda p: p.as_posix(),
+    )
+    ledger_res = ledger_path.resolve()
+    assert ledger_res in first_acquired
+    assert new_lock_after_ledger == []
+    ledger_idx = first_acquired.index(ledger_res)
+    for t_res in expected_trackers_sorted:
+        assert t_res in first_acquired, f"Missing lock for {t_res}"
+        assert first_acquired.index(t_res) < ledger_idx
+    pre_ledger_locks = first_acquired[:ledger_idx]
+    assert pre_ledger_locks == sorted(pre_ledger_locks, key=lambda p: p.as_posix())
+
+
+def test_corrupt_tracker_without_ledger_and_active_reservation_id_returns_stale_without_writing(
+    tmp_path: Path,
+) -> None:
+    """Corrupt tracker with non-None reservation_id and no ledger fails closed as STALE_RESERVATION."""
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p2002", qualified_routes=[])
+    trk_path = task_runner.default_g4_tracker_path("T-P2002", repo_root=repo_dir)
+    trk_path.parent.mkdir(parents=True, exist_ok=True)
+    trk_path.write_text("{corrupt", encoding="utf-8")
+
+    states_ok = {
+        "pass1": codex_room_review.PassState(pass_name="pass1", lens="correctness_and_tests"),
+        "pass2": codex_room_review.PassState(pass_name="pass2", lens="security_and_invariants"),
+    }
+
+    # Case 1: ledger_path=None with non-None reservation_id -> STALE_RESERVATION, 0 outputs.
+    out_none = tmp_path / "p2002_out_none"
+    out_none.mkdir(parents=True, exist_ok=True)
+    report_none = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    res_none = codex_room_review._record_g4_outcome(
+        trk_path,
+        None,
+        "res-p2002-1",
+        task_id="T-P2002",
+        git_top=repo_dir,
+        out_dir=out_none,
+        candidate_sha=sha1,
+        report=report_none,
+        states=states_ok,
+        reused_passes=[],
+        active_backend="codex",
+        active_model="gpt-6.1-sol",
+        primary_model="gpt-6.1-sol",
+        route_models_by_tag={},
+        write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_none, report_none),
+    )
+    assert res_none == "STALE_RESERVATION"
+    assert not (out_none / "consolidated-review.json").exists()
+    assert not (out_none / "consolidated-review.md").exists()
+
+    # Case 2: missing ledger_path file with non-None reservation_id -> STALE_RESERVATION, 0 outputs.
+    out_missing = tmp_path / "p2002_out_missing"
+    out_missing.mkdir(parents=True, exist_ok=True)
+    report_missing = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    res_missing = codex_room_review._record_g4_outcome(
+        trk_path,
+        tmp_path / "does_not_exist_ledger.json",
+        "res-p2002-2",
+        task_id="T-P2002",
+        git_top=repo_dir,
+        out_dir=out_missing,
+        candidate_sha=sha1,
+        report=report_missing,
+        states=states_ok,
+        reused_passes=[],
+        active_backend="codex",
+        active_model="gpt-6.1-sol",
+        primary_model="gpt-6.1-sol",
+        route_models_by_tag={},
+        write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_missing, report_missing),
+    )
+    assert res_missing == "STALE_RESERVATION"
+    assert not (out_missing / "consolidated-review.json").exists()
+    assert not (out_missing / "consolidated-review.md").exists()
+
+    # Case 3: reservation_id=None with ledger_path=None preserves corrupt-tracker BLOCKED output.
+    out_no_res = tmp_path / "p2002_out_no_res"
+    out_no_res.mkdir(parents=True, exist_ok=True)
+    report_no_res = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    res_no_res = codex_room_review._record_g4_outcome(
+        trk_path,
+        None,
+        None,
+        task_id="T-P2002",
+        git_top=repo_dir,
+        out_dir=out_no_res,
+        candidate_sha=sha1,
+        report=report_no_res,
+        states=states_ok,
+        reused_passes=[],
+        active_backend="codex",
+        active_model="gpt-6.1-sol",
+        primary_model="gpt-6.1-sol",
+        route_models_by_tag={},
+        write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_no_res, report_no_res),
+    )
+    assert res_no_res is None
+    assert report_no_res["review_gate_status"] == "BLOCKED"
+    assert (out_no_res / "consolidated-review.json").is_file()
+
+
 
 
 
