@@ -6536,6 +6536,129 @@ def test_g5_receipt_blocks_escalate_to_human_ledger(tmp_path: Path) -> None:
     assert any("human_cap_increases_used" in b for b in rec_over["blockers"])
 
 
+def test_h1_receipt_accepts_verified_unsupported_and_fails_closed_on_spoofed_or_empty_evidence() -> None:
+    """H1: UNSUPPORTED non-blocking findings pass only with verified=False; spoofed or empty evidence fails closed."""
+    base = "1" * 40
+    cand = "2" * 40
+
+    # 1. Valid UNSUPPORTED finding (downgraded by consolidator with reproduction_result.verified == False)
+    valid_unsupported = {
+        "id": "P1-U1",
+        "severity": "high",
+        "blocking": False,
+        "status": "UNSUPPORTED",
+        "title": "Unverified claim",
+        "evidence": "backend/app/main.py:10",
+        "reproduction_result": {
+            "verified": False,
+            "kind": None,
+            "command": None,
+            "exit_code": None,
+            "reason": "missing reproduction",
+            "output_sha256": None,
+        },
+    }
+    res_ok = evaluate_receipt(
+        task_id="H1-REC-1",
+        phase=1,
+        base_sha=base,
+        candidate_sha=cand,
+        verifier_data=_verifier(cand),
+        review_data={
+            "revision_sha": cand,
+            "passes_completed": 2,
+            "independent_contexts": True,
+            "review_gate_status": "PASSED",
+            "consolidated_findings": [valid_unsupported],
+        },
+    )
+    assert res_ok["conclusion"] == "VERIFIED"
+    assert res_ok["review_summary"]["unsupported_findings"] == 1
+    assert res_ok["review_summary"]["unresolved_blocking"] == []
+
+    # 2. Spoofed UNSUPPORTED variants must fail closed (FAILED).
+    spoofed_cases = [
+        {
+            "id": "P1-S1",
+            "severity": "high",
+            "blocking": False,
+            "status": "UNSUPPORTED",
+            "title": "Missing repro result",
+            "evidence": "backend/app/main.py:10",
+        },
+        {
+            "id": "P1-S2",
+            "severity": "high",
+            "blocking": False,
+            "status": "UNSUPPORTED",
+            "title": "Forged verified=True",
+            "evidence": "backend/app/main.py:10",
+            "reproduction_result": {"verified": True, "reason": "actually failed"},
+        },
+        {
+            "id": "P1-S3",
+            "severity": "high",
+            "blocking": True,
+            "status": "UNSUPPORTED",
+            "title": "Contradictory blocking=True",
+            "evidence": "backend/app/main.py:10",
+            "reproduction_result": {"verified": False, "reason": "missing"},
+        },
+        {
+            "id": "P1-S4",
+            "severity": "medium",
+            "blocking": False,
+            "status": "UNSUPPORTED",
+            "title": "String boolean verified",
+            "evidence": "backend/app/main.py:10",
+            "reproduction_result": {"verified": "false"},
+        },
+    ]
+    for idx, spoofed in enumerate(spoofed_cases):
+        res_spoof = evaluate_receipt(
+            task_id=f"H1-SPOOF-{idx}",
+            phase=1,
+            base_sha=base,
+            candidate_sha=cand,
+            verifier_data=_verifier(cand),
+            review_data={
+                "revision_sha": cand,
+                "passes_completed": 2,
+                "independent_contexts": True,
+                "review_gate_status": "PASSED",
+                "consolidated_findings": [spoofed],
+            },
+        )
+        assert res_spoof["conclusion"] == "FAILED", f"Spoofed case {spoofed['id']} was not rejected!"
+        assert res_spoof["review_summary"]["unresolved_blocking"]
+
+    # 3. Empty or whitespace-only 'evidence' in consolidated_findings -> BLOCKED.
+    for bad_ev in ("", "   \t\n ", None):
+        res_ev = evaluate_receipt(
+            task_id="H1-EMPTY-EV",
+            phase=1,
+            base_sha=base,
+            candidate_sha=cand,
+            verifier_data=_verifier(cand),
+            review_data=_review(
+                cand,
+                findings=[
+                    {
+                        "id": "P1-E1",
+                        "severity": "low",
+                        "blocking": False,
+                        "status": "OPEN",
+                        "title": "Empty evidence",
+                        "evidence": bad_ev,
+                    }
+                ],
+            ),
+        )
+        assert res_ev["conclusion"] == "BLOCKED"
+        assert any("evidence" in b.lower() for b in res_ev["blockers"])
+
+
+
 
 
 

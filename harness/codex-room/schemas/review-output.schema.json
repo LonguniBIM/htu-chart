@@ -52,6 +52,7 @@
           "trigger_condition",
           "evidence",
           "verification_method",
+          "reproduction",
           "plan_ref"
         ],
         "properties": {
@@ -94,6 +95,34 @@
           },
           "verification_method": {
             "type": "string"
+          },
+          "reproduction": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "command",
+              "expected_failure_pattern"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "pytest",
+                  "vitest",
+                  "static_assert"
+                ]
+              },
+              "command": {
+                "type": "string"
+              },
+              "expected_failure_pattern": {
+                "type": "string"
+              }
+            }
           },
           "plan_ref": {
             "type": "string"

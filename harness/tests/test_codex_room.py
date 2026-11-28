@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -124,7 +125,14 @@ def _sample_pass(sha: str, lens: str, verdict: str = "APPROVE", findings: list[d
     }
 
 
-def _sample_finding(fid: str, sev: str, title: str, file: str = "backend/app/security.py", line: int = 42) -> dict:
+def _sample_finding(
+    fid: str,
+    sev: str,
+    title: str,
+    file: str = "backend/app/security.py",
+    line: int = 42,
+    reproduction: dict[str, Any] | None = None,
+) -> dict:
     return {
         "id": fid,
         "severity": sev,
@@ -137,6 +145,7 @@ def _sample_finding(fid: str, sev: str, title: str, file: str = "backend/app/sec
         "trigger_condition": "Missing CSRF header",
         "evidence": f"{file}:{line} skips CSRF",
         "verification_method": "Send POST without X-CSRF-Token",
+        "reproduction": reproduction,
         "plan_ref": "F01",
     }
 
@@ -156,26 +165,50 @@ def test_consolidate_blocks_on_stale_or_missing_pass() -> None:
     assert res_missing["review_gate_status"] == "BLOCKED"
 
 
-def test_consolidate_dedups_matching_findings_and_blocks_single_pass_finding() -> None:
+def test_consolidate_dedups_matching_findings_and_blocks_single_pass_finding(tmp_path: Path) -> None:
     sha = "c" * 40
+    frozen = tmp_path / "frozen_nc6"
+    (frozen / "tests").mkdir(parents=True)
+    (frozen / "tests" / "test_repro_nc6.py").write_text(
+        "def test_csrf() -> None:\n"
+        "    assert False, 'csrf missing'\n\n"
+        "def test_apikey_leak() -> None:\n"
+        "    assert False, 'apiKey leaked'\n",
+        encoding="utf-8",
+    )
+    repro_csrf = {
+        "kind": "pytest",
+        "command": "pytest tests/test_repro_nc6.py -k test_csrf -q",
+        "expected_failure_pattern": "csrf missing",
+    }
+    repro_key = {
+        "kind": "pytest",
+        "command": "pytest tests/test_repro_nc6.py -k test_apikey_leak -q",
+        "expected_failure_pattern": "apiKey leaked",
+    }
     f1 = _sample_finding("P1-01", "medium", "Missing CSRF header validation")
-    f2_dup = _sample_finding("P2-01", "high", "  missing csrf header validation ")
-    f2_only = _sample_finding("P2-02", "critical", "Unredacted apiKey in exception", line=88)
+    f2_dup = _sample_finding("P2-01", "high", "  missing csrf header validation ", reproduction=repro_csrf)
+    f2_only = _sample_finding("P2-02", "critical", "Unredacted apiKey in exception", line=88, reproduction=repro_key)
 
     res = consolidate_reviews(
         _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f1]),
         _sample_pass(sha, "security_and_invariants", "CHANGES_REQUESTED", [f2_dup, f2_only]),
         expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
     )
     assert res["review_gate_status"] == "CHANGES_REQUESTED"
     assert res["blocking_open_count"] == 2
+    assert res["unsupported_count"] == 0
     assert len(res["consolidated_findings"]) == 2
     deduped = next(item for item in res["consolidated_findings"] if item["line_start"] == 42)
     assert deduped["severity"] == "high"
     assert deduped["detected_by"] == ["pass1", "pass2"]
+    assert deduped["reproduction_result"]["verified"] is True
     single = next(item for item in res["consolidated_findings"] if item["line_start"] == 88)
     assert single["detected_by"] == ["pass2"]
     assert single["status"] == "OPEN"
+    assert single["reproduction_result"]["verified"] is True
 
 
 def test_consolidate_passes_only_when_both_passes_clear_blocking_findings() -> None:
@@ -554,7 +587,8 @@ def test_codex_partial_blocking_finding_preserved_across_agy_fallback(
             "'findings': [{'id': 'C-1', 'severity': 'high', 'category': 'bug', 'file': 'backend/app/main.py', "
             "'line_start': 10, 'line_end': 12, 'title': 'Blocking bug from Codex pass1', "
             "'behavior_affected': 'b', 'trigger_condition': 't', 'evidence': 'e', "
-            "'verification_method': 'v', 'plan_ref': 'F03'}], "
+            "'verification_method': 'v', 'reproduction': {'kind': 'static_assert', "
+            "'command': 'grep:README.md:mini repo', 'expected_failure_pattern': 'mini repo'}, 'plan_ref': 'F03'}], "
             "'test_quality_issues': ['codex tqi'], 'unverified_areas': []}\n"
             "    out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
             "    print(json.dumps({'type': 'turn.completed'}), flush=True)\n"
@@ -2443,7 +2477,16 @@ def test_g4_updates_ledger_usage_rounds_and_breakers_on_changes_requested(
 ) -> None:
     """CHANGES_REQUESTED increments g4_rounds_total/in_packet, spend, and failure counters."""
     repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_usage", qualified_routes=[])
-    finding = _sample_finding("P1-10", "high", "Missing lock around shared buffer")
+    finding = _sample_finding(
+        "P1-10",
+        "high",
+        "Missing lock around shared buffer",
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:README.md:mini repo",
+            "expected_failure_pattern": "mini repo",
+        },
+    )
     _install_counting_codex_stub(
         tmp_path,
         monkeypatch,
@@ -2998,7 +3041,16 @@ def test_g4_blocks_inflight_resume_and_non_infra_resume(
     from harness.scripts import task_runner
 
     repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_res_guard", qualified_routes=[])
-    finding = _sample_finding("P1-99", "high", "Blocking finding")
+    finding = _sample_finding(
+        "P1-99",
+        "high",
+        "Blocking finding",
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:README.md:mini repo",
+            "expected_failure_pattern": "mini repo",
+        },
+    )
     calls_dir = _install_counting_codex_stub(
         tmp_path,
         monkeypatch,
@@ -4089,7 +4141,16 @@ def test_g4_resume_preserves_blocking_findings_when_provenance_changes(
 ) -> None:
     """Provenance-mismatched --resume-from preserves prior CHANGES_REQUESTED findings."""
     repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_res_preserve", qualified_routes=[])
-    finding = _sample_finding("P1-77", "high", "Critical unhandled exception")
+    finding = _sample_finding(
+        "P1-77",
+        "high",
+        "Critical unhandled exception",
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:README.md:mini repo",
+            "expected_failure_pattern": "mini repo",
+        },
+    )
     findings_json = json.dumps([finding])
 
     p2_fail_flag = tmp_path / "p2_fail_once.flag"
@@ -6315,6 +6376,11 @@ def test_g4_codex_pass1_to_agy_fallback_archives_logs_and_preserves_findings(
                         "trigger_condition": "old",
                         "evidence": "old",
                         "verification_method": "old",
+                        "reproduction": {
+                            "kind": "static_assert",
+                            "command": "grep:README.md:mini repo",
+                            "expected_failure_pattern": "mini repo",
+                        },
                         "plan_ref": "R03",
                     }
                 ],
@@ -6344,7 +6410,9 @@ def test_g4_codex_pass1_to_agy_fallback_archives_logs_and_preserves_findings(
             "'category': 'bug', 'file': 'app.py', 'line_start': 3, 'line_end': 4, "
             "'title': 'Codex new finding', 'behavior_affected': 'b', "
             "'trigger_condition': 't', 'evidence': 'e', 'verification_method': 'v', "
-            "'plan_ref': 'R03'}], 'test_quality_issues': [], 'unverified_areas': []}\n"
+            "'reproduction': {'kind': 'static_assert', 'command': 'grep:README.md:mini repo', "
+            "'expected_failure_pattern': 'mini repo'}, 'plan_ref': 'R03'}], "
+            "'test_quality_issues': [], 'unverified_areas': []}\n"
             "out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
             "print(json.dumps({'type': 'turn.completed', 'usage': "
             "{'input_tokens': 1000000, 'cached_input_tokens': 0, "
@@ -6910,7 +6978,18 @@ def test_g4_new_candidate_sha_passes_after_prior_sha_changes_requested(
                 csha,
                 lens,
                 verdict="CHANGES_REQUESTED",
-                findings=[_sample_finding("P1-1", "medium", "Fix candidate sha1")],
+                findings=[
+                    _sample_finding(
+                        "P1-1",
+                        "medium",
+                        "Fix candidate sha1",
+                        reproduction={
+                            "kind": "static_assert",
+                            "command": "grep:README.md:mini repo",
+                            "expected_failure_pattern": "mini repo",
+                        },
+                    )
+                ],
             )
         return _sample_pass(csha, lens)
 
@@ -7215,7 +7294,16 @@ def test_sr01_partial_pass_blocker_preserved_billed_and_capped(
         encoding="utf-8",
     )
     # Intentionally omit pass1.provenance.json and consolidated-review.json; corrupt pass2.json.
-    blocker = _sample_finding("P1-SR01", "high", "Critical data loss bug")
+    blocker = _sample_finding(
+        "P1-SR01",
+        "high",
+        "Critical data loss bug",
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:README.md:mini repo",
+            "expected_failure_pattern": "mini repo",
+        },
+    )
     p1_payload = _sample_pass(
         sha1,
         "correctness_and_tests",
@@ -7716,7 +7804,16 @@ def test_p1_001_reclaimed_archived_pass_blocker_blocks_ledgerless_rerun(
         ),
         encoding="utf-8",
     )
-    blocker = _sample_finding("P1-ARCH-01", "high", "Archived pass blocker bug")
+    blocker = _sample_finding(
+        "P1-ARCH-01",
+        "high",
+        "Archived pass blocker bug",
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:README.md:mini repo",
+            "expected_failure_pattern": "mini repo",
+        },
+    )
     archived_p1 = _sample_pass(
         sha1,
         "correctness_and_tests",
@@ -9159,6 +9256,446 @@ def test_h4b_reclaim_p1_002_preflight_auto_links_crashed_orphan_stage_c(
             assert led_after["state"] == "READY_FOR_ACCEPTANCE"
             assert led_after["g4_invocations_by_sha"][sha1] == 2
             assert led_after["g4_rounds_total"] == 1
+
+
+def test_schema_utils_min_length_validation() -> None:
+    """H1: validate_instance_against_schema enforces minLength on strings and rejects invalid schema minLength."""
+    from harness.scripts.schema_utils import validate_instance_against_schema
+
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["evidence"],
+        "properties": {"evidence": {"type": "string", "minLength": 1}},
+    }
+    assert validate_instance_against_schema({"evidence": "x"}, schema) == []
+    empty_errs = validate_instance_against_schema({"evidence": ""}, schema)
+    assert any("minLength" in e for e in empty_errs)
+
+    bad_schema = {"type": "string", "minLength": True}
+    bad_errs = validate_instance_against_schema("abc", bad_schema)
+    assert any("minLength" in e for e in bad_errs)
+
+
+def test_h1_missing_reproduction_downgrades_blocking_finding_to_unsupported() -> None:
+    """H1: Blocking severity without reproduction becomes UNSUPPORTED non-blocking and passes receipt."""
+    from harness.scripts.receipt import evaluate_receipt
+
+    sha = "a" * 40
+    base = "b" * 40
+    f_high = _sample_finding("P1-NO-REPRO", "high", "Unverified race condition", reproduction=None)
+    report = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_high]),
+        _sample_pass(sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=sha,
+    )
+    assert report["review_gate_status"] == "PASSED"
+    assert report["blocking_open_count"] == 0
+    assert report["unsupported_count"] == 1
+    assert report["advisory_count"] == 1
+    finding = report["consolidated_findings"][0]
+    assert finding["status"] == "UNSUPPORTED"
+    assert finding["blocking"] is False
+    assert finding["reproduction_result"]["verified"] is False
+    md = codex_room_review.render_consolidated_markdown(report)
+    assert "UNSUPPORTED" in md
+    assert "Unsupported (Non-Blocking) Findings" in md
+
+    rec = evaluate_receipt(
+        task_id="H1-UNSUPPORTED-REC",
+        phase=0,
+        base_sha=base,
+        candidate_sha=sha,
+        verifier_data={
+            "status": "VERIFIED",
+            "phase": 0,
+            "git_sha": sha,
+            "worktree_dirty": False,
+            "steps": [
+                {"name": "arch_check", "command": ["python", "arch_check.py"], "status": "PASSED", "exit_code": 0},
+                {"name": "harness_ruff", "command": ["ruff", "check", "harness"], "status": "PASSED", "exit_code": 0},
+                {"name": "harness_pytest", "command": ["pytest", "harness/tests"], "status": "PASSED", "exit_code": 0},
+            ],
+        },
+        review_data=report,
+    )
+    assert rec["conclusion"] == "VERIFIED"
+
+
+def test_h1_passing_pytest_reproduction_downgrades_to_unsupported(tmp_path: Path) -> None:
+    """H1: Blocking finding whose pytest reproduction exits 0 in frozen tree becomes UNSUPPORTED."""
+    sha = "d" * 40
+    frozen = tmp_path / "frozen_pass"
+    (frozen / "tests").mkdir(parents=True)
+    (frozen / "tests" / "test_ok.py").write_text("def test_ok() -> None:\n    assert 1 + 1 == 2\n", encoding="utf-8")
+
+    f_high = _sample_finding(
+        "P1-PASS",
+        "high",
+        "Claimed assertion failure",
+        reproduction={
+            "kind": "pytest",
+            "command": "pytest tests/test_ok.py -q",
+            "expected_failure_pattern": "AssertionError",
+        },
+    )
+    report = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_high]),
+        _sample_pass(sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
+    )
+    assert report["review_gate_status"] == "PASSED"
+    assert report["blocking_open_count"] == 0
+    assert report["unsupported_count"] == 1
+    item = report["consolidated_findings"][0]
+    assert item["status"] == "UNSUPPORTED"
+    assert item["blocking"] is False
+    assert item["reproduction_result"]["verified"] is False
+    assert item["reproduction_result"]["exit_code"] == 0
+
+
+def test_h1_failing_pytest_reproduction_stays_open_blocks_receipt_and_consolidate_only(
+    tmp_path: Path,
+) -> None:
+    """H1: Real failing pytest reproduction stays OPEN/blocking and fails receipt; mismatch downgrades."""
+    from harness.scripts.receipt import evaluate_receipt
+
+    repo_dir, sha = _init_mini_git_repo(tmp_path / "repo_h1_fail")
+    (repo_dir / "tests").mkdir()
+    (repo_dir / "tests" / "test_bug.py").write_text(
+        "def test_bug_repro() -> None:\n"
+        "    assert 1 == 2, 'csrf_bypass_detected'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "add repro test"], check=True, capture_output=True)
+    cand_sha = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    f_real = _sample_finding(
+        "P1-REAL",
+        "high",
+        "Real CSRF bypass",
+        reproduction={
+            "kind": "pytest",
+            "command": "pytest tests/test_bug.py -q",
+            "expected_failure_pattern": "csrf_bypass_detected",
+        },
+    )
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(cand_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_real])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(cand_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "consolidate_out"
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_dir),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc == 1
+    report = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert report["blocking_open_count"] == 1
+    assert report["unsupported_count"] == 0
+    item = report["consolidated_findings"][0]
+    assert item["status"] == "OPEN"
+    assert item["blocking"] is True
+    assert item["reproduction_result"]["verified"] is True
+    assert item["reproduction_result"]["exit_code"] == 1
+    assert item["reproduction_result"]["output_sha256"]
+
+    rec = evaluate_receipt(
+        task_id="H1-REAL-BLOCK",
+        phase=0,
+        base_sha=sha,
+        candidate_sha=cand_sha,
+        verifier_data={
+            "status": "VERIFIED",
+            "phase": 0,
+            "git_sha": cand_sha,
+            "worktree_dirty": False,
+            "steps": [
+                {"name": "arch_check", "command": ["python", "arch_check.py"], "status": "PASSED", "exit_code": 0},
+                {"name": "harness_ruff", "command": ["ruff", "check", "harness"], "status": "PASSED", "exit_code": 0},
+                {"name": "harness_pytest", "command": ["pytest", "harness/tests"], "status": "PASSED", "exit_code": 0},
+            ],
+        },
+        review_data=report,
+    )
+    assert rec["conclusion"] == "FAILED"
+
+    # Pattern mismatch downgrades even when pytest fails.
+    f_mismatch = _sample_finding(
+        "P1-MISMATCH",
+        "high",
+        "Mismatched pattern",
+        reproduction={
+            "kind": "pytest",
+            "command": "pytest tests/test_bug.py -q",
+            "expected_failure_pattern": "DIFFERENT_TOKEN_NEVER_PRINTED",
+        },
+    )
+    res_mis = consolidate_reviews(
+        _sample_pass(cand_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_mismatch]),
+        _sample_pass(cand_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=cand_sha,
+        frozen_tree=repo_dir,
+        verify_reproduction=True,
+    )
+    assert res_mis["review_gate_status"] == "PASSED"
+    assert res_mis["unsupported_count"] == 1
+    assert res_mis["consolidated_findings"][0]["status"] == "UNSUPPORTED"
+
+
+def test_h1_pytest_import_error_exit5_and_shell_injection_downgrade_to_unsupported(
+    tmp_path: Path,
+) -> None:
+    """H1: ImportError, pytest exit 5, and shell/response-file injection are rejected safely as UNSUPPORTED."""
+    sha = "e" * 40
+    frozen = tmp_path / "frozen_bad_repro"
+    (frozen / "tests").mkdir(parents=True)
+    (frozen / "tests" / "test_import_err.py").write_text(
+        "import nonexistent_pkg_xyz_123\n\ndef test_never() -> None:\n    assert False\n",
+        encoding="utf-8",
+    )
+    (frozen / "tests" / "test_ok.py").write_text(
+        "def test_ok() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    sentinel = tmp_path / "pwned.txt"
+    findings = [
+        _sample_finding(
+            "P1-IMP",
+            "high",
+            "Import error non-repro",
+            line=1,
+            reproduction={
+                "kind": "pytest",
+                "command": "pytest tests/test_import_err.py -q",
+                "expected_failure_pattern": "",
+            },
+        ),
+        _sample_finding(
+            "P1-EX5",
+            "high",
+            "Exit 5 zero collected",
+            line=2,
+            reproduction={
+                "kind": "pytest",
+                "command": "pytest tests/test_ok.py -k nonexistent_selector -q",
+                "expected_failure_pattern": "",
+            },
+        ),
+        _sample_finding(
+            "P1-INJ",
+            "critical",
+            "Shell injection attempt",
+            line=3,
+            reproduction={
+                "kind": "pytest",
+                "command": f"pytest tests/test_ok.py; python -c \"open({str(sentinel)!r}, 'w').write('x')\"",
+                "expected_failure_pattern": "",
+            },
+        ),
+        _sample_finding(
+            "P1-AT",
+            "medium",
+            "Response file attempt",
+            line=4,
+            reproduction={
+                "kind": "pytest",
+                "command": "pytest @evil.rsp",
+                "expected_failure_pattern": "",
+            },
+        ),
+    ]
+    report = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", findings),
+        _sample_pass(sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
+    )
+    assert report["review_gate_status"] == "PASSED"
+    assert report["blocking_open_count"] == 0
+    assert report["unsupported_count"] == 4
+    assert all(f["status"] == "UNSUPPORTED" and f["blocking"] is False for f in report["consolidated_findings"])
+    assert not sentinel.exists()
+
+
+def test_h1_static_assert_grep_and_arch_check_positive_and_negative(tmp_path: Path) -> None:
+    """H1: static_assert grep and arch_check verify real violations and reject misses/traversal/clean trees."""
+    sha = "f" * 40
+    frozen = tmp_path / "frozen_static"
+    (frozen / "backend" / "app").mkdir(parents=True)
+    (frozen / "backend" / "app" / "orders.py").write_text(
+        "def submit():\n    url = '/api/Order/place'\n    return url\n",
+        encoding="utf-8",
+    )
+    (frozen / "harness" / "scripts").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "harness" / "scripts" / "arch_check.py",
+        frozen / "harness" / "scripts" / "arch_check.py",
+    )
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET_OUTSIDE\n", encoding="utf-8")
+
+    # Positive grep + positive arch_check -> OPEN/blocking
+    f_grep_ok = _sample_finding(
+        "P2-GREP-OK",
+        "critical",
+        "Forbidden order endpoint",
+        line=2,
+        reproduction={
+            "kind": "static_assert",
+            "command": r"grep:backend/app/orders.py:/api/Order/place",
+            "expected_failure_pattern": "/api/Order/place",
+        },
+    )
+    f_arch_ok = _sample_finding(
+        "P2-ARCH-OK",
+        "high",
+        "SEC-001 violation in frozen tree",
+        line=3,
+        reproduction={
+            "kind": "static_assert",
+            "command": "arch_check",
+            "expected_failure_pattern": "SEC-001",
+        },
+    )
+    # Negative controls: miss, path traversal, disallowed static_assert cmd -> UNSUPPORTED
+    f_grep_miss = _sample_finding(
+        "P2-GREP-MISS",
+        "high",
+        "Non-matching grep",
+        line=4,
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:backend/app/orders.py:NOT_IN_FILE",
+            "expected_failure_pattern": "",
+        },
+    )
+    f_grep_trav = _sample_finding(
+        "P2-GREP-TRAV",
+        "high",
+        "Path traversal grep",
+        line=5,
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:../outside.txt:SECRET_OUTSIDE",
+            "expected_failure_pattern": "SECRET_OUTSIDE",
+        },
+    )
+    f_bad_cmd = _sample_finding(
+        "P2-BAD-CMD",
+        "medium",
+        "Arbitrary shell command in static_assert",
+        line=6,
+        reproduction={
+            "kind": "static_assert",
+            "command": "cat backend/app/orders.py",
+            "expected_failure_pattern": "",
+        },
+    )
+    res = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(
+            sha,
+            "security_and_invariants",
+            "CHANGES_REQUESTED",
+            [f_grep_ok, f_arch_ok, f_grep_miss, f_grep_trav, f_bad_cmd],
+        ),
+        expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
+    )
+    assert res["review_gate_status"] == "CHANGES_REQUESTED"
+    assert res["blocking_open_count"] == 2
+    assert res["unsupported_count"] == 3
+    by_id = {f["id"]: f for f in res["consolidated_findings"]}
+    assert by_id["P2-GREP-OK"]["status"] == "OPEN" and by_id["P2-GREP-OK"]["blocking"] is True
+    assert by_id["P2-ARCH-OK"]["status"] == "OPEN" and by_id["P2-ARCH-OK"]["blocking"] is True
+    assert by_id["P2-GREP-MISS"]["status"] == "UNSUPPORTED"
+    assert by_id["P2-GREP-TRAV"]["status"] == "UNSUPPORTED"
+    assert by_id["P2-BAD-CMD"]["status"] == "UNSUPPORTED"
+
+    # Negative arch_check on a clean frozen tree -> UNSUPPORTED (exit 0)
+    clean_frozen = tmp_path / "frozen_clean"
+    (clean_frozen / "harness" / "scripts").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "harness" / "scripts" / "arch_check.py",
+        clean_frozen / "harness" / "scripts" / "arch_check.py",
+    )
+    res_clean = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(sha, "security_and_invariants", "CHANGES_REQUESTED", [f_arch_ok]),
+        expected_sha=sha,
+        frozen_tree=clean_frozen,
+        verify_reproduction=True,
+    )
+    assert res_clean["review_gate_status"] == "PASSED"
+    assert res_clean["blocking_open_count"] == 0
+    assert res_clean["unsupported_count"] == 1
+    assert res_clean["consolidated_findings"][0]["reproduction_result"]["exit_code"] == 0
+
+
+def test_h1_empty_whitespace_evidence_and_malformed_reproduction_block_nc4() -> None:
+    """H1 / NC-4: Empty/whitespace evidence and malformed reproduction objects must BLOCK consolidation."""
+    sha = "a" * 40
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    for bad_ev in ("", "   \t\n "):
+        f_bad_ev = _sample_finding("P1-EV", "low", "Empty evidence")
+        f_bad_ev["evidence"] = bad_ev
+        res_ev = consolidate_reviews(
+            _sample_pass(sha, "correctness_and_tests", "APPROVE", [f_bad_ev]),
+            _sample_pass(sha, "security_and_invariants", "APPROVE", []),
+            expected_sha=sha,
+        )
+        assert res_ev["review_gate_status"] == "BLOCKED"
+        assert any("evidence" in e.lower() for e in res_ev["errors"])
+        assert codex_room_review._validate_pass_payload(
+            _sample_pass(sha, "correctness_and_tests", "APPROVE", [f_bad_ev]),
+            schema,
+            expected_sha=sha,
+            expected_lens="correctness_and_tests",
+        )
+
+    malformed_repros = [
+        {"kind": "pytest", "command": "pytest -q", "expected_failure_pattern": "", "extra": 1},
+        {"kind": "bash", "command": "echo hi", "expected_failure_pattern": ""},
+        {"kind": "pytest", "command": "", "expected_failure_pattern": ""},
+        {"kind": "static_assert", "command": "   ", "expected_failure_pattern": ""},
+    ]
+    for idx, bad_repro in enumerate(malformed_repros):
+        f_bad_r = _sample_finding(f"P1-BR-{idx}", "high", "Bad repro", reproduction=bad_repro)
+        res_r = consolidate_reviews(
+            _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_bad_r]),
+            _sample_pass(sha, "security_and_invariants", "APPROVE", []),
+            expected_sha=sha,
+        )
+        assert res_r["review_gate_status"] == "BLOCKED"
+        assert res_r["errors"]
+
 
 
 

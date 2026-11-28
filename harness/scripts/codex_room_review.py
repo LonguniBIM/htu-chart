@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from harness.scripts import task_runner
+    from harness.scripts import red_proof_verifier, task_runner
     from harness.scripts.codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
         is_excluded_model,
@@ -50,6 +50,7 @@ try:
         compute_tree_sha256,
         get_process_identity,
         is_hex_sha40,
+        is_reparse_or_symlink,
         is_strict_int,
         materialize_frozen_tree,
         resolve_git_toplevel,
@@ -59,6 +60,7 @@ try:
         validate_instance_against_schema,
     )
 except ImportError:
+    import red_proof_verifier
     import task_runner
     from codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
@@ -72,6 +74,7 @@ except ImportError:
         compute_tree_sha256,
         get_process_identity,
         is_hex_sha40,
+        is_reparse_or_symlink,
         is_strict_int,
         materialize_frozen_tree,
         resolve_git_toplevel,
@@ -192,7 +195,9 @@ def validate_strict_json_schema(schema: Any, path: str = "$") -> list[str]:
     if not isinstance(schema, dict):
         return [f"{path}: schema must be an object"]
     schema_type = schema.get("type")
-    if schema_type == "object":
+    is_obj = schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type)
+    is_arr = schema_type == "array" or (isinstance(schema_type, list) and "array" in schema_type)
+    if is_obj:
         if schema.get("additionalProperties") is not False:
             errors.append(f"{path}: additionalProperties must be false")
         props = schema.get("properties", {})
@@ -205,7 +210,7 @@ def validate_strict_json_schema(schema: Any, path: str = "$") -> list[str]:
                 errors.append(f"{path}: missing required keys {missing_req}")
             for k, sub in props.items():
                 errors.extend(validate_strict_json_schema(sub, f"{path}.properties.{k}"))
-    elif schema_type == "array":
+    if is_arr:
         if "items" not in schema:
             errors.append(f"{path}: array schema missing items")
         else:
@@ -1015,6 +1020,33 @@ def evaluate_codex_window_exhaustion(
     return False, None, sanitized
 
 
+def _validate_finding_semantics(
+    findings: Any,
+    *,
+    pass_label: str | None = None,
+) -> list[str]:
+    """Enforce non-empty evidence and reproduction.command strings beyond strict JSON Schema."""
+    if not isinstance(findings, list):
+        return []
+    prefix = f"{pass_label} " if pass_label else ""
+    errs: list[str] = []
+    for idx, raw_finding in enumerate(findings):
+        if not isinstance(raw_finding, dict):
+            continue
+        fid = raw_finding.get("id", f"index[{idx}]")
+        raw_ev = raw_finding.get("evidence")
+        if not isinstance(raw_ev, str) or not raw_ev.strip():
+            errs.append(f"{prefix}finding {fid!r} has empty or whitespace-only 'evidence'.")
+        repro = raw_finding.get("reproduction")
+        if isinstance(repro, dict):
+            raw_cmd = repro.get("command")
+            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                errs.append(
+                    f"{prefix}finding {fid!r} has empty or whitespace-only 'reproduction.command'."
+                )
+    return errs
+
+
 def _validate_pass_payload(
     payload: Any,
     schema: dict[str, Any],
@@ -1025,6 +1057,7 @@ def _validate_pass_payload(
     if not isinstance(payload, dict):
         return ["pass output is missing or not a JSON object"]
     errs = validate_instance_against_schema(payload, schema)
+    errs.extend(_validate_finding_semantics(payload.get("findings")))
     rev_sha = payload.get("revision_sha")
     if rev_sha != expected_sha:
         errs.append(f"revision_sha mismatch ({rev_sha!r} != {expected_sha!r})")
@@ -1289,10 +1322,480 @@ def _finding_dedup_key(f: dict[str, Any]) -> tuple[str, int, str, str]:
     )
 
 
+def _repro_result(
+    *,
+    verified: bool,
+    kind: str | None,
+    command: str | None,
+    exit_code: int | None,
+    reason: str,
+    output_sha256: str | None,
+) -> dict[str, Any]:
+    return {
+        "verified": verified,
+        "kind": kind,
+        "command": command,
+        "exit_code": exit_code,
+        "reason": reason,
+        "output_sha256": output_sha256,
+    }
+
+
+def _verify_test_reproduction(
+    kind: str,
+    cmd_text: str,
+    expected_pat: str,
+    *,
+    frozen_tree: Path,
+    repo_root: Path | None,
+    timeout_sec: float,
+) -> dict[str, Any]:
+    spec, parse_err = red_proof_verifier.parse_test_command(cmd_text)
+    if spec is None or spec["runner"] != kind:
+        reason = parse_err or (
+            f"reproduction runner {spec['runner']!r} does not match kind {kind!r}"
+            if spec is not None
+            else "invalid test command"
+        )
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=None,
+            reason=reason,
+            output_sha256=None,
+        )
+
+    eff_repo_root = repo_root or REPO_ROOT
+    attached_links: list[Path] = []
+    try:
+        try:
+            cmd, tree_cwd, env, prep_err = red_proof_verifier._prepare_runner_invocation(
+                repo_root=eff_repo_root,
+                git_top=frozen_tree,
+                tree=frozen_tree,
+                spec=spec,
+                attached_links=attached_links,
+                report_path=None,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            return _repro_result(
+                verified=False,
+                kind=kind,
+                command=cmd_text,
+                exit_code=None,
+                reason=f"runner preparation error: {exc}",
+                output_sha256=None,
+            )
+        if prep_err or cmd is None or tree_cwd is None or env is None:
+            return _repro_result(
+                verified=False,
+                kind=kind,
+                command=cmd_text,
+                exit_code=None,
+                reason=prep_err or "failed to prepare runner invocation",
+                output_sha256=None,
+            )
+        rc, stdout, stderr, timed_out, spawn_err = red_proof_verifier._run_managed_test(
+            cmd, cwd=tree_cwd, env=env, timeout_sec=timeout_sec
+        )
+    finally:
+        for link_path in attached_links:
+            cleanup_readonly_tree(link_path)
+
+    combined = (stdout + "\n" + stderr).strip()
+    output_sha256 = hashlib.sha256(combined.encode("utf-8", errors="replace")).hexdigest()
+    clean_output = red_proof_verifier.ANSI_ESCAPE_RE.sub("", combined)
+    lowered = clean_output.lower()
+
+    if spawn_err:
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=rc,
+            reason=f"spawn error: {spawn_err}",
+            output_sha256=output_sha256,
+        )
+    if timed_out:
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=rc,
+            reason=f"reproduction timed out after {timeout_sec:.1f}s",
+            output_sha256=output_sha256,
+        )
+    if rc == 0:
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=0,
+            reason="reproduction command passed (exit 0); expected failure",
+            output_sha256=output_sha256,
+        )
+    if kind == "pytest" and rc in {2, 3, 4, 5}:
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=rc,
+            reason=f"pytest exited with non-test-failure code {rc}",
+            output_sha256=output_sha256,
+        )
+    for marker in red_proof_verifier.ENV_OR_IMPORT_ERROR_MARKERS:
+        if marker in lowered:
+            return _repro_result(
+                verified=False,
+                kind=kind,
+                command=cmd_text,
+                exit_code=rc,
+                reason=f"reproduction hit environment/import/collection error ({marker!r})",
+                output_sha256=output_sha256,
+            )
+    if kind == "pytest" and not red_proof_verifier.PYTEST_FAILED_RE.search(clean_output):
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=rc,
+            reason="pytest output did not report an observed test failure count",
+            output_sha256=output_sha256,
+        )
+    if kind == "vitest":
+        if red_proof_verifier.VITEST_NO_TESTS_RE.search(lowered):
+            return _repro_result(
+                verified=False,
+                kind=kind,
+                command=cmd_text,
+                exit_code=rc,
+                reason="vitest reported no executed tests",
+                output_sha256=output_sha256,
+            )
+        if not red_proof_verifier.VITEST_TESTS_FAILED_RE.search(lowered):
+            return _repro_result(
+                verified=False,
+                kind=kind,
+                command=cmd_text,
+                exit_code=rc,
+                reason="vitest output did not report an observed failing test count",
+                output_sha256=output_sha256,
+            )
+    if expected_pat and expected_pat.lower() not in lowered:
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=rc,
+            reason=f"expected_failure_pattern {expected_pat!r} not found in output",
+            output_sha256=output_sha256,
+        )
+    return _repro_result(
+        verified=True,
+        kind=kind,
+        command=cmd_text,
+        exit_code=rc,
+        reason="failing reproduction verified in frozen tree",
+        output_sha256=output_sha256,
+    )
+
+
+def _verify_static_assert_reproduction(
+    cmd_text: str,
+    expected_pat: str,
+    *,
+    frozen_tree: Path,
+    timeout_sec: float,
+) -> dict[str, Any]:
+    if cmd_text == "arch_check":
+        arch_script = frozen_tree / "harness" / "scripts" / "arch_check.py"
+        if is_reparse_or_symlink(arch_script) or not arch_script.is_file():
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason="arch_check.py not found in frozen tree",
+                output_sha256=None,
+            )
+        env = red_proof_verifier._build_isolated_env(
+            frozen_tree, frozen_tree, {"cwd_rel": ".", "env": {}}
+        )
+        rc, stdout, stderr, timed_out, spawn_err = red_proof_verifier._run_managed_test(
+            [sys.executable, str(arch_script), "--root", str(frozen_tree), "--json"],
+            cwd=frozen_tree,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+        combined = (stdout + "\n" + stderr).strip()
+        output_sha256 = hashlib.sha256(combined.encode("utf-8", errors="replace")).hexdigest()
+        clean_output = red_proof_verifier.ANSI_ESCAPE_RE.sub("", combined)
+        lowered = clean_output.lower()
+        if spawn_err:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=rc,
+                reason=f"arch_check spawn error: {spawn_err}",
+                output_sha256=output_sha256,
+            )
+        if timed_out:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=rc,
+                reason=f"arch_check timed out after {timeout_sec:.1f}s",
+                output_sha256=output_sha256,
+            )
+        if rc == 0:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=0,
+                reason="arch_check passed (exit 0); violation not reproduced",
+                output_sha256=output_sha256,
+            )
+        if expected_pat and expected_pat.lower() not in lowered:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=rc,
+                reason=f"expected_failure_pattern {expected_pat!r} not found in arch_check output",
+                output_sha256=output_sha256,
+            )
+        return _repro_result(
+            verified=True,
+            kind="static_assert",
+            command=cmd_text,
+            exit_code=rc,
+            reason="arch_check violation verified in frozen tree",
+            output_sha256=output_sha256,
+        )
+
+    if cmd_text.startswith("grep:"):
+        rest = cmd_text[len("grep:") :]
+        if ":" not in rest:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason="malformed grep static_assert (expected 'grep:<rel_path>:<regex>')",
+                output_sha256=None,
+            )
+        rel_raw, pattern = rest.split(":", 1)
+        rel_posix = rel_raw.strip()
+        if not rel_posix or not pattern:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason="grep static_assert requires non-empty path and regex pattern",
+                output_sha256=None,
+            )
+        if (
+            "\x00" in rel_posix
+            or "\x00" in pattern
+            or rel_posix.startswith(("/", "\\"))
+            or red_proof_verifier.DRIVE_PREFIX_RE.match(rel_posix)
+        ):
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason=f"unsafe path in grep static_assert: {rel_posix!r}",
+                output_sha256=None,
+            )
+        segments = re.split(r"[/\\]", rel_posix)
+        if any(not seg or seg in {".", "..", ".git"} or ":" in seg for seg in segments):
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason=f"unsafe path segment in grep static_assert: {rel_posix!r}",
+                output_sha256=None,
+            )
+        frozen_resolved = frozen_tree.resolve()
+        target = frozen_tree
+        for seg in segments:
+            target = target / seg
+            if is_reparse_or_symlink(target):
+                return _repro_result(
+                    verified=False,
+                    kind="static_assert",
+                    command=cmd_text,
+                    exit_code=None,
+                    reason=f"refused symlink/reparse target in grep static_assert: {rel_posix!r}",
+                    output_sha256=None,
+                )
+        if not target.resolve(strict=False).is_relative_to(frozen_resolved):
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason=f"path escapes frozen tree in grep static_assert: {rel_posix!r}",
+                output_sha256=None,
+            )
+        if not target.is_file():
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason=f"target file not found in frozen tree: {rel_posix!r}",
+                output_sha256=None,
+            )
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason=f"invalid regex in grep static_assert: {exc}",
+                output_sha256=None,
+            )
+        try:
+            text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason=f"failed reading target file {rel_posix!r}: {exc}",
+                output_sha256=None,
+            )
+        matched_lines = [
+            f"{lineno}:{line}"
+            for lineno, line in enumerate(text.splitlines(), 1)
+            if compiled.search(line)
+        ]
+        if not matched_lines:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=0,
+                reason=f"grep pattern did not match in {rel_posix!r}",
+                output_sha256=None,
+            )
+        match_blob = "\n".join(matched_lines)
+        output_sha256 = hashlib.sha256(match_blob.encode("utf-8", errors="replace")).hexdigest()
+        if expected_pat and not any(expected_pat.lower() in ml.lower() for ml in matched_lines):
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=0,
+                reason=f"expected_failure_pattern {expected_pat!r} not found in grep matches",
+                output_sha256=output_sha256,
+            )
+        return _repro_result(
+            verified=True,
+            kind="static_assert",
+            command=cmd_text,
+            exit_code=1,
+            reason=f"grep matched {len(matched_lines)} line(s) in {rel_posix}",
+            output_sha256=output_sha256,
+        )
+
+    return _repro_result(
+        verified=False,
+        kind="static_assert",
+        command=cmd_text,
+        exit_code=None,
+        reason=f"disallowed static_assert command {cmd_text!r}",
+        output_sha256=None,
+    )
+
+
+def _verify_finding_reproduction(
+    repro: dict[str, Any] | None,
+    *,
+    frozen_tree: Path | None,
+    repo_root: Path | None,
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Execute a finding's bounded reproduction inside ``frozen_tree``."""
+    if repro is None or not isinstance(repro, dict):
+        return _repro_result(
+            verified=False,
+            kind=None,
+            command=None,
+            exit_code=None,
+            reason="missing reproduction",
+            output_sha256=None,
+        )
+    raw_kind = repro.get("kind")
+    kind = raw_kind if isinstance(raw_kind, str) else None
+    raw_cmd = repro.get("command")
+    cmd_text = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+    raw_pat = repro.get("expected_failure_pattern")
+    expected_pat = raw_pat.strip() if isinstance(raw_pat, str) else ""
+
+    if not cmd_text:
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=None,
+            exit_code=None,
+            reason="empty reproduction command",
+            output_sha256=None,
+        )
+    if frozen_tree is None or not frozen_tree.is_dir():
+        return _repro_result(
+            verified=False,
+            kind=kind,
+            command=cmd_text,
+            exit_code=None,
+            reason="no frozen tree available for reproduction execution",
+            output_sha256=None,
+        )
+    if kind in {"pytest", "vitest"}:
+        return _verify_test_reproduction(
+            kind,
+            cmd_text,
+            expected_pat,
+            frozen_tree=frozen_tree,
+            repo_root=repo_root,
+            timeout_sec=timeout_sec,
+        )
+    if kind == "static_assert":
+        return _verify_static_assert_reproduction(
+            cmd_text,
+            expected_pat,
+            frozen_tree=frozen_tree,
+            timeout_sec=timeout_sec,
+        )
+    return _repro_result(
+        verified=False,
+        kind=kind,
+        command=cmd_text,
+        exit_code=None,
+        reason=f"unsupported reproduction kind {kind!r}",
+        output_sha256=None,
+    )
+
+
 def consolidate_reviews(
     pass1_data: dict[str, Any] | None,
     pass2_data: dict[str, Any] | None,
     expected_sha: str,
+    *,
+    frozen_tree: Path | None = None,
+    repo_root: Path | None = None,
+    verify_reproduction: bool = True,
 ) -> dict[str, Any]:
     """Consolidate two independent review passes on ``expected_sha``."""
     errors: list[str] = []
@@ -1310,6 +1813,7 @@ def consolidate_reviews(
             "independent_contexts": False,
             "review_gate_status": "BLOCKED",
             "blocking_open_count": 0,
+            "unsupported_count": 0,
             "advisory_count": 0,
             "consolidated_findings": [],
             "test_quality_issues": [],
@@ -1320,8 +1824,12 @@ def consolidate_reviews(
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     p1_schema_errors = validate_instance_against_schema(pass1_data, schema, path="$.pass1")
     p2_schema_errors = validate_instance_against_schema(pass2_data, schema, path="$.pass2")
+    p1_semantic_errors = _validate_finding_semantics(pass1_data.get("findings"), pass_label="pass1")
+    p2_semantic_errors = _validate_finding_semantics(pass2_data.get("findings"), pass_label="pass2")
     errors.extend(p1_schema_errors)
     errors.extend(p2_schema_errors)
+    errors.extend(p1_semantic_errors)
+    errors.extend(p2_semantic_errors)
 
     p1_sha = pass1_data.get("revision_sha")
     p2_sha = pass2_data.get("revision_sha")
@@ -1354,7 +1862,7 @@ def consolidate_reviews(
         and not p2_schema_errors
     )
 
-    if p1_schema_errors or p2_schema_errors:
+    if p1_schema_errors or p2_schema_errors or p1_semantic_errors or p2_semantic_errors:
         return {
             "revision_sha": expected_sha,
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -1364,6 +1872,7 @@ def consolidate_reviews(
             "pass2_verdict": pass2_data.get("verdict"),
             "review_gate_status": "BLOCKED",
             "blocking_open_count": 0,
+            "unsupported_count": 0,
             "advisory_count": 0,
             "consolidated_findings": [],
             "test_quality_issues": [],
@@ -1404,6 +1913,7 @@ def consolidate_reviews(
                     "trigger_condition": raw_finding.get("trigger_condition", ""),
                     "evidence": raw_finding.get("evidence", ""),
                     "verification_method": raw_finding.get("verification_method", ""),
+                    "reproduction": raw_finding.get("reproduction"),
                     "plan_ref": raw_finding.get("plan_ref", ""),
                 }
             else:
@@ -1420,13 +1930,31 @@ def consolidate_reviews(
                 ev = str(raw_finding.get("evidence", "")).strip()
                 if ev and ev not in existing["evidence"]:
                     existing["evidence"] = f"{existing['evidence']}\n[{pass_label}] {ev}".strip()
+                if existing.get("reproduction") is None and raw_finding.get("reproduction") is not None:
+                    existing["reproduction"] = raw_finding.get("reproduction")
 
     findings_list = sorted(
         merged_by_key.values(),
         key=lambda f: (-SEVERITY_RANK.get(f["severity"], 0), f["file"], f["line_start"]),
     )
 
+    for f in findings_list:
+        if f["severity"] in BLOCKING_SEVERITIES and verify_reproduction:
+            repro_res = _verify_finding_reproduction(
+                f.get("reproduction"),
+                frozen_tree=frozen_tree,
+                repo_root=repo_root,
+            )
+            f["reproduction_result"] = repro_res
+            if repro_res["verified"] is True:
+                f["blocking"] = True
+                f["status"] = "OPEN"
+            else:
+                f["blocking"] = False
+                f["status"] = "UNSUPPORTED"
+
     blocking_open_count = sum(1 for f in findings_list if f["blocking"] and f["status"] == "OPEN")
+    unsupported_count = sum(1 for f in findings_list if f["status"] == "UNSUPPORTED")
     advisory_count = sum(1 for f in findings_list if not f["blocking"])
 
     for label, payload in (("Pass 1", pass1_data), ("Pass 2", pass2_data)):
@@ -1465,6 +1993,7 @@ def consolidate_reviews(
         "pass2_verdict": pass2_data.get("verdict"),
         "review_gate_status": gate_status,
         "blocking_open_count": blocking_open_count,
+        "unsupported_count": unsupported_count,
         "advisory_count": advisory_count,
         "consolidated_findings": findings_list,
         "test_quality_issues": test_issues,
@@ -1504,6 +2033,7 @@ def render_consolidated_markdown(report: dict[str, Any]) -> str:
             f"(independent contexts: `{report['independent_contexts']}`)"
         ),
         f"- **Blocking Open Findings**: `{report['blocking_open_count']}`",
+        f"- **Unsupported (Non-Blocking) Findings**: `{report.get('unsupported_count', 0)}`",
         f"- **Advisory Findings**: `{report['advisory_count']}`",
     ]
     if report.get("pass1_backend") or report.get("pass2_backend"):
@@ -1539,6 +2069,15 @@ def render_consolidated_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {f['id']} | `{f['severity']}` | {f['blocking']} | {loc} | {det} | {f['title']} | `{f['status']}` |"
             )
+        unsupported_items = [
+            f for f in report["consolidated_findings"] if f.get("status") == "UNSUPPORTED"
+        ]
+        if unsupported_items:
+            lines.extend(["", "### Unsupported Findings (Non-Blocking Advisory)", ""])
+            for uf in unsupported_items:
+                repro_res = uf.get("reproduction_result") or {}
+                reason = repro_res.get("reason") or "unverified reproduction"
+                lines.append(f"- `{uf['id']}` (`{uf['severity']}`): {reason}")
         lines.append("")
 
     if report["test_quality_issues"]:
@@ -2038,6 +2577,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar=("PASS1_JSON", "PASS2_JSON"),
         type=Path,
         default=None,
+    )
+    parser.add_argument(
+        "--frozen-tree",
+        type=Path,
+        default=None,
+        help="Optional frozen snapshot directory for reproduction verification in --consolidate-only.",
     )
     parser.add_argument("--fail-on-blocking", action="store_true")
     return parser
@@ -3997,7 +4542,6 @@ def _execute_after_preflight(
         p1_path, p2_path = args.consolidate_only
         p1_data = json.loads(p1_path.read_text(encoding="utf-8")) if p1_path.is_file() else None
         p2_data = json.loads(p2_path.read_text(encoding="utf-8")) if p2_path.is_file() else None
-        report = consolidate_reviews(p1_data, p2_data, expected_sha=candidate_sha)
         tmp_dir = tempfile.mkdtemp(prefix="crr-consolidate-")
         try:
             frozen_meta = materialize_frozen_tree(
@@ -4006,8 +4550,29 @@ def _execute_after_preflight(
                 Path(tmp_dir) / "topstep-chart-app",
                 base_sha=info["base_sha"],
             )
+            eff_frozen_tree = (
+                args.frozen_tree.resolve()
+                if args.frozen_tree is not None
+                else Path(frozen_meta["dest_dir"])
+            )
+            report = consolidate_reviews(
+                p1_data,
+                p2_data,
+                expected_sha=candidate_sha,
+                frozen_tree=eff_frozen_tree,
+                repo_root=git_top,
+                verify_reproduction=True,
+            )
             report["frozen_tree_sha256"] = frozen_meta["frozen_tree_sha256"]
         except (ValueError, RuntimeError, TimeoutError) as exc:
+            report = consolidate_reviews(
+                p1_data,
+                p2_data,
+                expected_sha=candidate_sha,
+                frozen_tree=args.frozen_tree.resolve() if args.frozen_tree is not None else None,
+                repo_root=git_top,
+                verify_reproduction=True,
+            )
             report["errors"].append(f"Unable to compute frozen_tree_sha256: {exc}")
             report["review_gate_status"] = "BLOCKED"
         finally:
@@ -4257,6 +4822,9 @@ def _execute_after_preflight(
             states["pass1"].payload,
             states["pass2"].payload,
             expected_sha=candidate_sha,
+            frozen_tree=frozen_src_dir,
+            repo_root=git_top,
+            verify_reproduction=True,
         )
         if forced_gate_status:
             report["review_gate_status"] = forced_gate_status

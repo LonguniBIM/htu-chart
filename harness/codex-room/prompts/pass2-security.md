@@ -30,5 +30,8 @@ Review **strictly read-only** against immutable git commit:
    - `F02`/`F04`/`F05`/`R04`: `(provider, live_mode, contract_id, timeframe)` isolation, OHLCV validation, per-dataset locking + Windows-safe atomic replacement.
    - `F03`/`F07`/`R03`/`R06`: Non-blocking startup, REST timeouts, reconnect reconciliation, durable TTL alert outbox, WS bounded queue.
    - `R01`/`R02`: Backtest `ProcessPoolExecutor` isolation and fail-closed OS/container sandbox for arbitrary Python.
-4. Set `"revision_sha": "{{CANDIDATE_SHA}}"` and `"lens": "security_and_invariants"`.
-5. Output ONLY JSON conforming to the output schema.
+4. Evidence & Reproduction Contract (mandatory for blocking findings):
+   - Every finding MUST provide a non-empty `evidence` string (`>= 1` non-whitespace character) citing exact `file:line` or command observation from `{{FROZEN_SRC_DIR}}`.
+   - Every `critical`, `high`, or `medium` finding MUST include a non-null `reproduction` object (`{"kind": "pytest" | "vitest" | "static_assert", "command": "...", "expected_failure_pattern": "..."}`) that fails on `{{FROZEN_SRC_DIR}}` (`static_assert` accepts `"arch_check"` or `"grep:<rel_path>:<regex>"`). Blocking findings without a verified failing reproduction are downgraded to `UNSUPPORTED` (non-blocking) during consolidation. Set `"reproduction": null` when no failing reproduction exists (e.g. `low`/`info` findings).
+5. Set `"revision_sha": "{{CANDIDATE_SHA}}"` and `"lens": "security_and_invariants"`.
+6. Output ONLY JSON conforming to the output schema.

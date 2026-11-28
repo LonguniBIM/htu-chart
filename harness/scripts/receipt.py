@@ -253,6 +253,16 @@ def _finding_identity_key(finding: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def _is_blocking_finding(finding: dict[str, Any]) -> bool:
+    status = str(finding.get("status", "")).strip().upper()
+    if status == "UNSUPPORTED":
+        repro_res = finding.get("reproduction_result")
+        if (
+            finding.get("blocking") is False
+            and isinstance(repro_res, dict)
+            and repro_res.get("verified") is False
+        ):
+            return False
+        return True
     sev = str(finding.get("severity", "")).lower()
     return (sev in BLOCKING_SEVERITIES) or (finding.get("blocking") is True)
 
@@ -503,8 +513,16 @@ def _evaluate_review_gate(
                 [f"Finding {finding.get('id')!r} has non-boolean blocking flag {blocking_flag!r}."],
                 {"passes_completed": passes, "revision_sha": rev_sha},
             )
+        if "evidence" in finding and (
+            not isinstance(finding["evidence"], str) or not finding["evidence"].strip()
+        ):
+            return (
+                "BLOCKED",
+                [f"Review finding {finding.get('id')!r} has empty/invalid 'evidence' string."],
+                {"passes_completed": passes, "revision_sha": rev_sha},
+            )
         candidate_ids = _finding_ids(finding)
-        effective_blocking = (sev.lower() in BLOCKING_SEVERITIES) or (blocking_flag is True)
+        effective_blocking = _is_blocking_finding(finding)
         if not effective_blocking:
             advisory_ids.update(candidate_ids)
             continue
@@ -652,6 +670,11 @@ def _evaluate_review_gate(
         "fallback_used": bool(review_data.get("fallback_used", False)),
         "fallback_reason": review_data.get("fallback_reason"),
         "total_findings": len(raw_findings),
+        "unsupported_findings": sum(
+            1
+            for f in raw_findings
+            if isinstance(f, dict) and str(f.get("status", "")).strip().upper() == "UNSUPPORTED"
+        ),
         "resolved_blocking": resolved,
         "unresolved_blocking": unresolved,
     }

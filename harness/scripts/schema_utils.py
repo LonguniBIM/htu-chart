@@ -84,6 +84,13 @@ def validate_instance_against_schema(
         if not any((isinstance(instance, bool) is isinstance(opt, bool)) and instance == opt for opt in allowed):
             errors.append(f"{path}: value {instance!r} is not in enum {allowed!r}")
 
+    if isinstance(instance, str) and "minLength" in schema:
+        min_len = schema["minLength"]
+        if not is_strict_int(min_len) or min_len < 0:
+            errors.append(f"{path}: invalid schema minLength {min_len!r}")
+        elif len(instance) < min_len:
+            errors.append(f"{path}: string length {len(instance)} is less than minLength {min_len}")
+
     if isinstance(instance, dict):
         props = schema.get("properties", {})
         required = schema.get("required", [])

@@ -26,5 +26,8 @@ Review **strictly read-only** against immutable git commit:
 2. Check correctness, state transitions, race conditions, CME Globex session/timestamp contracts (`R05`), stale-response guards (`F06`), and backtest/replay causality (`F08`).
 3. Audit every new or modified test against `.references/test-required.md` §§1–5:
    - Flag tests that mock the logic under test, mirror production formulas, assert only truthiness/not-null, swallow exceptions, or weaken gates.
-4. Set `"revision_sha": "{{CANDIDATE_SHA}}"` and `"lens": "correctness_and_tests"`.
-5. Output ONLY JSON conforming to the output schema.
+4. Evidence & Reproduction Contract (mandatory for blocking findings):
+   - Every finding MUST provide a non-empty `evidence` string (`>= 1` non-whitespace character) citing exact `file:line` or command observation from `{{FROZEN_SRC_DIR}}`.
+   - Every `critical`, `high`, or `medium` finding MUST include a non-null `reproduction` object (`{"kind": "pytest" | "vitest" | "static_assert", "command": "...", "expected_failure_pattern": "..."}`) that fails on `{{FROZEN_SRC_DIR}}` (`static_assert` accepts `"arch_check"` or `"grep:<rel_path>:<regex>"`). Blocking findings without a verified failing reproduction are downgraded to `UNSUPPORTED` (non-blocking) during consolidation. Set `"reproduction": null` when no failing reproduction exists (e.g. `low`/`info` findings).
+5. Set `"revision_sha": "{{CANDIDATE_SHA}}"` and `"lens": "correctness_and_tests"`.
+6. Output ONLY JSON conforming to the output schema.
