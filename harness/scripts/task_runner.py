@@ -3083,8 +3083,6 @@ def reclaim_stale_g4_reservations(
             for child in sorted(resolved_root.iterdir()):
                 if not child.is_dir():
                     continue
-                if (child / "consolidated-review.json").is_file():
-                    continue
                 if (child / ".reclaimed.json").is_file():
                     continue
                 lock_file = child / ".review-attempt.lock"
@@ -3106,6 +3104,38 @@ def reclaim_stale_g4_reservations(
                     matched_key = lock_res_id
                 elif norm_child in out_to_cand_key:
                     matched_key = out_to_cand_key[norm_child]
+                if (child / "consolidated-review.json").is_file():
+                    consol_meta = _read_optional_json_dict(child / "consolidated-review.json")
+                    is_interrupted_infra = (
+                        isinstance(consol_meta, dict)
+                        and consol_meta.get("interrupted_reclaimed") is True
+                        and consol_meta.get("review_gate_status") == "BLOCKED_INFRA"
+                    )
+                    if not is_interrupted_infra or matched_key is not None:
+                        continue
+                    consol_sha = str(consol_meta.get("revision_sha") or "").strip()
+                    lock_sha = (
+                        str(lock_data.get("candidate_sha") or "").strip()
+                        if isinstance(lock_data, dict)
+                        else ""
+                    )
+                    eff_consol_sha = consol_sha or lock_sha
+                    tracker_settled = any(
+                        isinstance((t_d.get("completed_attempts") or {}).get(norm_child), dict)
+                        and str(
+                            (t_d.get("completed_attempts") or {})[norm_child].get("status") or ""
+                        )
+                        not in {"", "IN_PROGRESS"}
+                        for t_d in trackers_by_path.values()
+                    )
+                    ledger_still_frozen = (
+                        ledger is not None
+                        and not ledger.get("active_g4_reservations")
+                        and ledger.get("state") == "REVIEW_FROZEN_G4"
+                        and (not eff_consol_sha or ledger.get("candidate_sha") == eff_consol_sha)
+                    )
+                    if tracker_settled and not ledger_still_frozen:
+                        continue
                 if matched_key is not None:
                     _register_entry(
                         matched_key,
@@ -3293,6 +3323,27 @@ def reclaim_stale_g4_reservations(
                                 _apply_candidate_failure_breakers(ledger)
                             else:
                                 ledger["state"] = gate_status
+                    elif (
+                        consol_obj.get("interrupted_reclaimed") is True
+                        and not ledger.get("active_g4_reservations")
+                        and ledger.get("state")
+                        in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
+                        and (not eff_sha or ledger.get("candidate_sha") == eff_sha)
+                    ):
+                        ledger["last_g4_candidate_sha"] = eff_sha
+                        ledger["last_g4_status"] = gate_status
+                        spent = float(ledger.get("spent_api_equiv_usd", 0.0))
+                        limit = float(ledger.get("budget_limit_usd", 0.0))
+                        reserved = _active_reserved_usd(ledger)
+                        committed = round(spent + reserved, 8)
+                        if ledger.get("state") == "PAUSED_BUDGET" or (
+                            limit > 0 and committed > round(limit, 8)
+                        ):
+                            ledger["state"] = "PAUSED_BUDGET"
+                        elif stage_b_malformed or gate_status == "BLOCKED":
+                            ledger["state"] = "BLOCKED"
+                        else:
+                            ledger["state"] = gate_status
                     reclaim_event_detail: dict[str, Any] = {
                         "stage": "CONSOLIDATED",
                         "reason": reclaim_reason,

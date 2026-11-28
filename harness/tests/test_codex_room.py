@@ -8922,6 +8922,246 @@ def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
     assert "raw_log_write_failed" in agy_cls.reason
 
 
+def test_h4b_reclaim_p1_001_raw_log_error_after_watchdog_timeout_beats_quota_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-001: raw_log write/flush failure during watchdog timeout termination still beats quota fallback."""
+    import threading
+
+    script = tmp_path / "quota_then_hang.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json, sys, time",
+                "if sys.argv[1:2] == ['app-server']:",
+                "    sys.exit(0)",
+                "_ = sys.stdin.read() if not sys.stdin.isatty() else ''",
+                "sys.stderr.write('429 Too Many Requests: usage_limit_reached\\n')",
+                "sys.stderr.flush()",
+                "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10}}), flush=True)",
+                "time.sleep(30.0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _SyncBlockingFailingWriter:
+        def __init__(self, inner: Any, allow_raise: threading.Event) -> None:
+            self._inner = inner
+            self._allow_raise = allow_raise
+
+        def write(self, data: str) -> int:
+            self._allow_raise.wait(timeout=5.0)
+            raise OSError("disk full")
+
+        def flush(self) -> None:
+            self._allow_raise.wait(timeout=5.0)
+            raise OSError("disk full")
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    orig_path_open = Path.open
+    orig_terminate = codex_room_review.terminate_process_tree
+    gate_by_raw_path: dict[Path, threading.Event] = {}
+
+    def _patched_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        fh = orig_path_open(self, *args, **kwargs)
+        mode = str(args[0]) if args else str(kwargs.get("mode", "r"))
+        resolved = self.resolve()
+        if resolved in gate_by_raw_path and "w" in mode:
+            return _SyncBlockingFailingWriter(fh, gate_by_raw_path[resolved])
+        return fh
+
+    def _patched_terminate(proc: Any, *, job_handle: Any = None) -> None:
+        orig_terminate(proc, job_handle=job_handle)
+        for ev in gate_by_raw_path.values():
+            ev.set()
+
+    monkeypatch.setattr(Path, "open", _patched_open)
+    monkeypatch.setattr(codex_room_review, "terminate_process_tree", _patched_terminate)
+
+    # Direct watchdog test: idle_timeout triggers first, raw_log write raises during terminate/join.
+    raw_log = tmp_path / "direct.raw.jsonl"
+    stderr_log = tmp_path / "direct.stderr.log"
+    gate_by_raw_path[raw_log.resolve()] = threading.Event()
+    _rc, _stdout, stderr_lines, term_reason = codex_room_review._run_subprocess_with_watchdog(
+        [sys.executable, "-u", str(script)],
+        pass_name="pass1",
+        timeout_sec=5.0,
+        idle_timeout_sec=0.25,
+        raw_log_path=raw_log,
+        stderr_log_path=stderr_log,
+    )
+    assert term_reason is not None
+    assert "raw_log_write_failed: disk full" in term_reason
+    assert any("raw_log_write_failed: disk full" in line for line in stderr_lines)
+    assert "raw_log_write_failed: disk full" in stderr_log.read_text(encoding="utf-8")
+
+    # End-to-end backend="auto" with qualified AGY fallback route must block (rc == 2), not fall back.
+    repo_dir, sha_auto = _init_policy_repo(
+        tmp_path / "repo_raw_after_timeout",
+        qualified_routes=["gemini-4-carbon-high"],
+    )
+    agy_called = tmp_path / "agy_called_after_timeout.flag"
+    agy_script = tmp_path / "agy_pass_if_called.py"
+    agy_prefix = _write_fake_codex_script(
+        agy_script,
+        (
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(agy_called)!r}).write_text('called', encoding='utf-8')\n"
+            "print(json.dumps({'event': 'result', 'result': {'status': 'ERROR'}}), flush=True)\n"
+            "sys.exit(1)\n"
+        ),
+    )
+    monkeypatch.setattr(
+        codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
+    )
+    monkeypatch.setattr(
+        codex_room_review, "resolve_codex_command", lambda: [sys.executable, "-u", str(script)]
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: agy_prefix)
+
+    out_auto = tmp_path / "out_raw_after_timeout"
+    gate_by_raw_path[(out_auto / "pass1.raw.jsonl").resolve()] = threading.Event()
+    gate_by_raw_path[(out_auto / "pass2.raw.jsonl").resolve()] = threading.Event()
+    rc_auto = codex_room_review.main(
+        [
+            "--commit",
+            sha_auto,
+            "--task-id",
+            "T-RAW-TIMEOUT-PRIO",
+            "--out-dir",
+            str(out_auto),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "auto",
+            "--idle-timeout",
+            "0.25",
+            "--timeout",
+            "5",
+        ]
+    )
+    assert rc_auto == 2
+    assert not agy_called.exists()
+    consol = json.loads((out_auto / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert consol["review_gate_status"] == "BLOCKED"
+    assert any("raw_log_write_failed" in e for e in consol["errors"])
+    assert "raw_log_write_failed: disk full" in (out_auto / "pass1.stderr.log").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_h4b_reclaim_p1_002_preflight_auto_links_crashed_orphan_stage_c(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-002: preflight auto-links crashed orphan Stage C attempt in both ledger and ledgerless modes."""
+    from datetime import datetime, timedelta, timezone
+    from harness.scripts import task_runner
+
+    for mode in ("ledger", "ledgerless"):
+        repo_dir, sha1 = _init_policy_repo(tmp_path / f"repo_orphan_c_{mode}", qualified_routes=[])
+        calls_dir = _install_counting_codex_stub(tmp_path / f"calls_{mode}", monkeypatch, sha1)
+        task_id = f"T-ORPHAN-C-{mode.upper()}"
+        dead_pid = _spawn_exited_pid()
+        now_dt = datetime.now(timezone.utc)
+        past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+        future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+        att1 = repo_dir / "harness" / "runs" / task_id / "attempts" / f"att1-{sha1[:12]}"
+        att1.mkdir(parents=True, exist_ok=True)
+        (att1 / ".review-attempt.lock").write_text(
+            json.dumps(
+                {
+                    "pid": dead_pid,
+                    "process_create_time": 987654321,
+                    "hard_deadline_utc": future_iso,
+                    "candidate_sha": sha1,
+                    "task_id": task_id,
+                    "dry_run": False,
+                    "created_at_utc": past_iso,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (att1 / ".dispatch-started.json").write_text(
+            json.dumps(
+                {
+                    "dispatched_at_utc": past_iso,
+                    "candidate_sha": sha1,
+                    "base_sha": "0" * 40,
+                }
+            ),
+            encoding="utf-8",
+        )
+        p1_payload = _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE", findings=[])
+        (att1 / "pass1.json").write_text(json.dumps(p1_payload), encoding="utf-8")
+        (att1 / "consolidated-review.json").write_text(
+            json.dumps(
+                {
+                    "revision_sha": sha1,
+                    "generated_at_utc": now_dt.isoformat(),
+                    "passes_completed": 1,
+                    "independent_contexts": False,
+                    "pass1_verdict": "APPROVE",
+                    "pass2_verdict": None,
+                    "review_gate_status": "BLOCKED_INFRA",
+                    "interrupted_reclaimed": True,
+                    "blocking_open_count": 0,
+                    "advisory_count": 0,
+                    "consolidated_findings": [],
+                    "test_quality_issues": [],
+                    "unverified_areas": [],
+                    "errors": ["Interrupted G4 attempt reclaimed (dead_pid)."],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        ledger_path: Path | None = None
+        if mode == "ledger":
+            ledger_path = _setup_ledger_for_g4_test(
+                repo_dir,
+                task_id,
+                state="REVIEW_FROZEN_G4",
+                candidate_sha=sha1,
+                g4_invocations_by_sha={sha1: 1},
+            )
+
+        att2 = repo_dir / "harness" / "runs" / task_id / "attempts" / f"att2-{sha1[:12]}"
+        cli_args = [
+            "--commit",
+            sha1,
+            "--task-id",
+            task_id,
+            "--out-dir",
+            str(att2),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+        if ledger_path is not None:
+            cli_args.extend(["--ledger", str(ledger_path)])
+        rc = codex_room_review.main(cli_args)
+        assert rc == 0
+        assert _count_calls(calls_dir) == 2
+        rep2 = json.loads((att2 / "consolidated-review.json").read_text(encoding="utf-8"))
+        assert rep2["review_gate_status"] == "PASSED"
+        assert rep2["passes_completed"] == 2
+        if ledger_path is not None:
+            led_after = task_runner.load_ledger(ledger_path)
+            assert led_after["state"] == "READY_FOR_ACCEPTANCE"
+            assert led_after["g4_invocations_by_sha"][sha1] == 2
+            assert led_after["g4_rounds_total"] == 1
+
+
+
 
 
 

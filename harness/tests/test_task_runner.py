@@ -3390,6 +3390,162 @@ def test_h4b_reclaim_p1_002_stage_b_crash_recovery_preserves_interrupted_reclaim
     assert led_after["g4_rounds_total"] == 0
 
 
+def test_h4b_reclaim_p1_002_orphan_stage_c_crash_before_ledger_and_tracker_save(
+    tmp_path: Path,
+) -> None:
+    """P1-002: Orphan Stage C crash before ledger/tracker save recovers via Stage B without double-counting."""
+    base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    dead_proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    dead_proc.wait(timeout=10)
+    dead_pid = int(dead_proc.pid)
+
+    now_dt = datetime.now(UTC)
+    past_iso = (now_dt - timedelta(seconds=60)).isoformat()
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    # Case 1: Ledger + Tracker mode where Stage C wrote consolidated-review.json on an orphan
+    # (empty active_g4_reservations & empty in_flight) and crashed before save_ledger / save_g4_tracker.
+    ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=6.0
+    )
+    att1 = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att1-{base_sha[:12]}"
+    att1.mkdir(parents=True, exist_ok=True)
+    norm_att1 = task_runner._norm_attempt_dir(att1)
+
+    (att1 / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-RUN-01",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att1 / ".dispatch-started.json").write_text(
+        json.dumps({"dispatched_at_utc": past_iso, "candidate_sha": base_sha}),
+        encoding="utf-8",
+    )
+    (att1 / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": base_sha,
+                "review_gate_status": "BLOCKED_INFRA",
+                "interrupted_reclaimed": True,
+                "passes_completed": 0,
+                "blocking_open_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    led["state"] = "REVIEW_FROZEN_G4"
+    led["candidate_sha"] = base_sha
+    led["g4_invocations_by_sha"] = {base_sha: 1}
+    led["active_g4_reservations"] = {}
+    task_runner.save_ledger(ledger_path, led)
+
+    t_path = task_runner.default_g4_tracker_path("T-RUN-01", repo_root=tmp_path)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_data["sha_invocations"] = {base_sha: 1}
+    t_data["in_flight"] = {}
+    t_data["completed_attempts"] = {}
+    task_runner.save_g4_tracker(t_path, t_data)
+
+    res = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert len(res["reclaimed"]) == 1
+    assert res["reclaimed"][0]["stage"] == "CONSOLIDATED"
+    assert res["stage_c_dirs_by_sha"] == {base_sha: [att1]}
+
+    led_after = task_runner.load_ledger(ledger_path)
+    assert led_after["state"] == "BLOCKED_INFRA"
+    assert led_after["last_g4_status"] == "BLOCKED_INFRA"
+    assert led_after["last_g4_candidate_sha"] == base_sha
+    assert led_after["g4_invocations_by_sha"][base_sha] == 1
+    assert led_after["g4_rounds_total"] == 0
+
+    trk_after = task_runner.load_g4_tracker(t_path)
+    assert trk_after["completed_attempts"][norm_att1]["status"] == "BLOCKED_INFRA"
+    assert trk_after["completed_rounds"] == 0
+    assert trk_after["sha_invocations"][base_sha] == 1
+
+    # Second call now sees settled tracker + ledger and skips idempotently.
+    res_settled = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att1.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert res_settled["reclaimed"] == []
+    assert res_settled["stage_c_dirs_by_sha"] == {}
+    assert res_settled["mutated_tracker"] is False
+    assert res_settled["mutated_ledger"] is False
+
+    # Case 2: Ledgerless mode where tracker crashed before saving completed_attempts.
+    t_less_path = task_runner.default_g4_tracker_path("T-LESS-ORPHAN", repo_root=tmp_path)
+    t_less = task_runner.load_g4_tracker(t_less_path, task_id="T-LESS-ORPHAN")
+    t_less["sha_invocations"] = {base_sha: 1}
+    task_runner.save_g4_tracker(t_less_path, t_less)
+    att_less = tmp_path / "harness" / "runs" / "T-LESS-ORPHAN" / "attempts" / f"att1-{base_sha[:12]}"
+    att_less.mkdir(parents=True, exist_ok=True)
+    (att_less / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": base_sha,
+                "task_id": "T-LESS-ORPHAN",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att_less / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": base_sha,
+                "review_gate_status": "BLOCKED_INFRA",
+                "interrupted_reclaimed": True,
+                "passes_completed": 0,
+                "blocking_open_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_less = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_less_path,
+        ledger_path=None,
+        attempt_roots=[att_less.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert len(res_less["reclaimed"]) == 1
+    assert res_less["stage_c_dirs_by_sha"] == {base_sha: [att_less]}
+    assert (
+        task_runner.load_g4_tracker(t_less_path)["completed_attempts"][
+            task_runner._norm_attempt_dir(att_less)
+        ]["status"]
+        == "BLOCKED_INFRA"
+    )
+
+
+
 
 
 

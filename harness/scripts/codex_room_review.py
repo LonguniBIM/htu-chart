@@ -1732,13 +1732,12 @@ def _run_subprocess_with_watchdog(
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
 
-        if termination_reason is None:
-            with activity_lock:
-                if raw_write_error:
-                    termination_reason = (
-                        f"[codex_room_review] pass={pass_name} terminated: "
-                        f"raw_log_write_failed: {raw_write_error[0]}\n"
-                    )
+        with activity_lock:
+            if raw_write_error:
+                termination_reason = (
+                    f"[codex_room_review] pass={pass_name} terminated: "
+                    f"raw_log_write_failed: {raw_write_error[0]}\n"
+                )
 
         if termination_reason:
             stderr_lines.append(termination_reason)
