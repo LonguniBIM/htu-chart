@@ -16,7 +16,8 @@ import shlex
 import stat
 import subprocess
 import sys
-from contextlib import ExitStack
+from collections.abc import Sequence
+from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1289,6 +1290,91 @@ def _derive_task_run_dirs(
     return ordered, harness_dir_raw, runs_root_raw, runs_root, active_root, root_task_id
 
 
+def _fsync_dir_if_supported(dir_path: Path) -> None:
+    """Best-effort directory fsync on POSIX platforms; no-op where unsupported."""
+    o_rdonly = getattr(os, "O_RDONLY", None)
+    if o_rdonly is None:
+        return
+    try:
+        fd = os.open(dir_path, o_rdonly)
+    except (OSError, AttributeError):
+        return
+    try:
+        with suppress(OSError):
+            os.fsync(fd)
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _has_unresolved_direct_attempt_lock(lock_dir: Path) -> bool:
+    """Return True if ``lock_dir`` directly contains an unresolved ``.review-attempt.lock``."""
+    if is_reparse_or_symlink(lock_dir) or not lock_dir.is_dir():
+        return False
+    lock_path = lock_dir / ".review-attempt.lock"
+    if is_reparse_or_symlink(lock_path):
+        return True
+    if not lock_path.is_file():
+        return False
+    if (lock_dir / "consolidated-review.json").is_file():
+        return False
+    reclaimed_path = lock_dir / ".reclaimed.json"
+    if reclaimed_path.is_file():
+        try:
+            reclaimed_data = json.loads(reclaimed_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return True
+        if isinstance(reclaimed_data, dict) and reclaimed_data.get("stage") == "PRE_DISPATCH":
+            return False
+    try:
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return True
+    if isinstance(lock_data, dict) and lock_data.get("dry_run") is True:
+        return False
+    return True
+
+
+def _validate_safe_runs_subpath(
+    raw_path: str | Path,
+    *,
+    active_root: Path,
+    harness_dir_raw: Path,
+    runs_root_raw: Path,
+    runs_root: Path,
+) -> tuple[Path | None, str | None]:
+    """Validate that a recovered artifact path stays inside ``harness/runs`` without symlinks/junctions."""
+    for label, root_p in (
+        ("repo_root", active_root),
+        ("harness", harness_dir_raw),
+        ("harness/runs", runs_root_raw),
+    ):
+        if is_reparse_or_symlink(root_p):
+            return None, f"Refused recovered path because {label} is a symlink/junction: {root_p}"
+
+    cand = Path(raw_path)
+    if not cand.is_absolute():
+        cand = active_root / cand
+    cand_abs = Path(os.path.abspath(cand))
+    if not cand_abs.is_relative_to(runs_root_raw):
+        return None, f"Refused recovered path outside harness/runs: {cand_abs}"
+
+    rel = cand_abs.relative_to(runs_root_raw)
+    cur = runs_root_raw
+    for part in rel.parts:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return None, f"Refused symlink/junction segment in recovered path: {cur}"
+
+    try:
+        resolved = cand_abs.resolve(strict=False)
+    except OSError as exc:
+        return None, f"Refused unresolvable recovered path {cand_abs}: {exc}"
+    if not resolved.is_relative_to(runs_root):
+        return None, f"Refused recovered path resolving outside {runs_root}: {resolved}"
+    return resolved, None
+
+
 def _check_cleanup_guards(
     *,
     active_root: Path,
@@ -1296,6 +1382,9 @@ def _check_cleanup_guards(
     root_task_id: str | None,
     ledger_path: Path | None,
     tracker_path: Path | None,
+    out_dir: Path | None = None,
+    verifier_path: Path | None = None,
+    review_path: Path | None = None,
     expected_candidate_sha: str | None = None,
 ) -> str | None:
     ledger_candidates: list[Path] = []
@@ -1334,11 +1423,31 @@ def _check_cleanup_guards(
             _add_tracker(run_dir / "g4-tracker.json")
 
     attempt_roots: list[Path] = []
+    seen_attempt_roots: set[Path] = set()
+
+    def _add_attempt_root(p: Path | None) -> None:
+        if p is None or is_reparse_or_symlink(p) or not p.is_dir():
+            return
+        res = p.resolve()
+        if res not in seen_attempt_roots:
+            seen_attempt_roots.add(res)
+            attempt_roots.append(res)
+
+    direct_lock_dirs: list[Path] = []
+    seen_lock_dirs: set[Path] = set()
+
+    def _add_lock_dir(p: Path | None) -> None:
+        if p is None or is_reparse_or_symlink(p) or not p.is_dir():
+            return
+        res = p.resolve()
+        if res not in seen_lock_dirs:
+            seen_lock_dirs.add(res)
+            direct_lock_dirs.append(res)
+
     for run_dir in run_dirs:
         if not is_reparse_or_symlink(run_dir):
-            att_root = run_dir / "attempts"
-            if not is_reparse_or_symlink(att_root) and att_root.is_dir():
-                attempt_roots.append(att_root)
+            _add_lock_dir(run_dir)
+            _add_attempt_root(run_dir / "attempts")
 
     if root_task_id:
         for sib_dir in task_runner.discover_child_runs_for_root(
@@ -1346,9 +1455,18 @@ def _check_cleanup_guards(
         ):
             if not is_reparse_or_symlink(sib_dir):
                 _add_tracker(sib_dir / "g4-tracker.json")
-                sib_att = sib_dir / "attempts"
-                if not is_reparse_or_symlink(sib_att) and sib_att.is_dir():
-                    attempt_roots.append(sib_att)
+                _add_lock_dir(sib_dir)
+                _add_attempt_root(sib_dir / "attempts")
+
+    _add_lock_dir(out_dir)
+    if review_path is not None:
+        _add_lock_dir(review_path.parent)
+        if review_path.parent.parent.name == "attempts":
+            _add_attempt_root(review_path.parent.parent)
+    if verifier_path is not None:
+        _add_lock_dir(verifier_path.parent)
+        if verifier_path.parent.parent.name == "attempts":
+            _add_attempt_root(verifier_path.parent.parent)
 
     ordered_trackers = sorted(
         {p.resolve() for p in tracker_candidates},
@@ -1407,6 +1525,9 @@ def _check_cleanup_guards(
 
         if task_runner.has_unresolved_orphan_attempt_locks(attempt_roots):
             return "Unresolved .review-attempt.lock found under attempts/."
+        for lock_dir in direct_lock_dirs:
+            if _has_unresolved_direct_attempt_lock(lock_dir):
+                return f"Unresolved .review-attempt.lock found in {lock_dir}."
 
     return None
 
@@ -1472,6 +1593,7 @@ def _validate_frozen_cleanup_target(
     harness_dir_raw: Path,
     runs_root_raw: Path,
     runs_root: Path,
+    protected_paths: Sequence[Path] = (),
 ) -> tuple[bool, str]:
     cand_abs = Path(os.path.abspath(candidate))
     if cand_abs.parent.name != "frozen" or cand_abs.name not in _FROZEN_TREE_NAMES:
@@ -1508,7 +1630,80 @@ def _validate_frozen_cleanup_target(
         return False, f"Refused target resolving outside {runs_root}: {resolved_cand}"
     if resolved_cand.parent.name != "frozen" or resolved_cand.name not in _FROZEN_TREE_NAMES:
         return False, f"Refused resolved target outside frozen tree names: {resolved_cand}"
+
+    for prot in protected_paths:
+        prot_abs = Path(os.path.abspath(prot))
+        if cand_abs == prot_abs or cand_abs in prot_abs.parents:
+            return (
+                False,
+                f"Refused target containing protected receipt/artifact path: {prot_abs}",
+            )
+        try:
+            prot_res = prot_abs.resolve(strict=False)
+        except OSError as exc:
+            return (
+                False,
+                f"Refused target due to unresolvable protected path {prot_abs}: {exc}",
+            )
+        if (
+            resolved_cand == prot_res
+            or resolved_cand in prot_res.parents
+            or cand_abs == prot_res
+            or cand_abs in prot_res.parents
+            or resolved_cand == prot_abs
+            or resolved_cand in prot_abs.parents
+        ):
+            return (
+                False,
+                f"Refused target containing protected receipt/artifact path: {prot_abs}",
+            )
+
     return True, ""
+
+
+def _collect_protected_cleanup_paths(
+    *,
+    out_dir: Path,
+    run_dirs: list[Path],
+    receipt_data: dict[str, Any],
+    ledger_path: Path | None,
+    eff_ledger_path: Path | None,
+    tracker_path: Path | None,
+    verifier_path: Path | None,
+    review_path: Path | None,
+    extra_protected_paths: Sequence[Path] | None = None,
+) -> list[Path]:
+    protected: list[Path] = [
+        out_dir,
+        out_dir / "receipt.json",
+        out_dir / "receipt.md",
+        out_dir / "frozen-cleanup.json",
+    ]
+    for path_item in (
+        ledger_path,
+        eff_ledger_path,
+        tracker_path,
+        verifier_path,
+        review_path,
+        *(extra_protected_paths or ()),
+    ):
+        if path_item is not None:
+            protected.append(path_item)
+    for key in ("ledger_path", "tracker_path", "verifier_path", "review_path"):
+        val = receipt_data.get(key)
+        if isinstance(val, str) and val.strip():
+            protected.append(Path(val.strip()))
+    for run_dir in run_dirs:
+        for artifact_name in (
+            "ledger.json",
+            "g4-tracker.json",
+            "packet.md",
+            "readiness.json",
+            "verifier.json",
+            "consolidated-review.json",
+        ):
+            protected.append(run_dir / artifact_name)
+    return protected
 
 
 def cleanup_verified_frozen_trees(
@@ -1520,6 +1715,7 @@ def cleanup_verified_frozen_trees(
     review_path: Path | None = None,
     ledger_path: Path | None = None,
     tracker_path: Path | None = None,
+    extra_protected_paths: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Remove disposable frozen working trees for a ``VERIFIED`` task while preserving audit artifacts."""
     cleaned_at = datetime.now(timezone.utc).isoformat()
@@ -1536,6 +1732,7 @@ def cleanup_verified_frozen_trees(
             "targets": [],
         }
 
+    eff_ledger_path: Path | None = ledger_path
     try:
         pub_ok, pub_reason, expected_candidate_sha = _verify_published_receipt_files(
             out_dir=out_dir,
@@ -1543,7 +1740,7 @@ def cleanup_verified_frozen_trees(
             receipt_data=receipt_data,
         )
         if not pub_ok:
-            report = {
+            report: dict[str, Any] = {
                 "schema_version": 1,
                 "cleaned_at_utc": cleaned_at,
                 "task_id": task_id,
@@ -1554,13 +1751,14 @@ def cleanup_verified_frozen_trees(
                 "error_count": 0,
                 "targets": [],
             }
+            if eff_ledger_path is not None:
+                report["ledger_path"] = str(eff_ledger_path)
             if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
                 _write_frozen_cleanup_report(out_dir, report)
             return report
 
         active_root_raw = Path(os.path.abspath(repo_root))
         active_root = repo_root.resolve()
-        eff_ledger_path = ledger_path
         if eff_ledger_path is None:
             eff_ledger_path = task_runner.find_ledger_path_for_task(
                 task_id,
@@ -1582,6 +1780,9 @@ def cleanup_verified_frozen_trees(
             root_task_id=root_task_id,
             ledger_path=eff_ledger_path,
             tracker_path=tracker_path,
+            out_dir=out_dir,
+            verifier_path=verifier_path,
+            review_path=review_path,
             expected_candidate_sha=expected_candidate_sha,
         )
         if skip_reason is not None:
@@ -1596,6 +1797,8 @@ def cleanup_verified_frozen_trees(
                 "error_count": 0,
                 "targets": [],
             }
+            if eff_ledger_path is not None:
+                report["ledger_path"] = str(eff_ledger_path)
             _write_frozen_cleanup_report(out_dir, report)
             return report
 
@@ -1606,6 +1809,17 @@ def cleanup_verified_frozen_trees(
             out_dir=out_dir,
             verifier_path=verifier_path,
             review_path=review_path,
+        )
+        protected_paths = _collect_protected_cleanup_paths(
+            out_dir=out_dir,
+            run_dirs=run_dirs,
+            receipt_data=receipt_data,
+            ledger_path=ledger_path,
+            eff_ledger_path=eff_ledger_path,
+            tracker_path=tracker_path,
+            verifier_path=verifier_path,
+            review_path=review_path,
+            extra_protected_paths=extra_protected_paths,
         )
     except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
@@ -1625,6 +1839,8 @@ def cleanup_verified_frozen_trees(
             "error_count": 1,
             "targets": [],
         }
+        if eff_ledger_path is not None:
+            report["ledger_path"] = str(eff_ledger_path)
         if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
             _write_frozen_cleanup_report(out_dir, report)
         return report
@@ -1638,6 +1854,7 @@ def cleanup_verified_frozen_trees(
             harness_dir_raw=harness_dir_raw,
             runs_root_raw=runs_root_raw,
             runs_root=runs_root,
+            protected_paths=protected_paths,
         )
         if not ok:
             print(f"[receipt] WARNING: {refuse_reason}", file=sys.stderr)
@@ -1685,6 +1902,8 @@ def cleanup_verified_frozen_trees(
         "error_count": error_count,
         "targets": target_results,
     }
+    if eff_ledger_path is not None:
+        report["ledger_path"] = str(eff_ledger_path)
     _write_frozen_cleanup_report(out_dir, report)
     return report
 
@@ -1743,17 +1962,87 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         return 2
     task_id = task_id.strip()
 
-    active_root = (
-        args.repo_root.resolve()
+    active_root_raw = (
+        Path(os.path.abspath(args.repo_root))
         if args.repo_root is not None
         else _infer_repo_root_from_receipt(receipt_path)
     )
+    active_root = active_root_raw.resolve()
+    harness_dir_raw = Path(os.path.abspath(active_root_raw / "harness"))
+    runs_root_raw = Path(os.path.abspath(harness_dir_raw / "runs"))
+    runs_root = runs_root_raw.resolve(strict=False)
     out_dir = receipt_path.parent
-    ledger_path = (
-        args.ledger.resolve()
-        if args.ledger is not None
-        else task_runner.find_ledger_path_for_task(task_id, repo_root=active_root)
-    )
+
+    sibling_cleanup_data: dict[str, Any] | None = None
+    sibling_cleanup_path = out_dir / "frozen-cleanup.json"
+    if sibling_cleanup_path.is_file() and not is_reparse_or_symlink(sibling_cleanup_path):
+        try:
+            loaded_fc = json.loads(sibling_cleanup_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_fc, dict):
+                sibling_cleanup_data = loaded_fc
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            sibling_cleanup_data = None
+
+    ledger_path: Path | None = None
+    if args.ledger is not None:
+        ledger_path = args.ledger.resolve()
+    else:
+        for raw_led_hint in (
+            receipt_data.get("ledger_path"),
+            sibling_cleanup_data.get("ledger_path") if sibling_cleanup_data else None,
+        ):
+            if not isinstance(raw_led_hint, str) or not raw_led_hint.strip():
+                continue
+            cand_led, led_err = _validate_safe_runs_subpath(
+                raw_led_hint.strip(),
+                active_root=active_root_raw,
+                harness_dir_raw=harness_dir_raw,
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+            )
+            if led_err:
+                print(f"[receipt] {led_err}", file=sys.stderr)
+                return 2
+            if cand_led is not None and cand_led.is_file():
+                ledger_path = cand_led
+                break
+        if ledger_path is None:
+            ledger_path = task_runner.find_ledger_path_for_task(task_id, repo_root=active_root)
+
+    verifier_path = args.verifier_json
+    if verifier_path is None:
+        raw_ver_hint = receipt_data.get("verifier_path")
+        if isinstance(raw_ver_hint, str) and raw_ver_hint.strip():
+            cand_ver, ver_err = _validate_safe_runs_subpath(
+                raw_ver_hint.strip(),
+                active_root=active_root_raw,
+                harness_dir_raw=harness_dir_raw,
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+            )
+            if ver_err and "symlink/junction" in ver_err:
+                print(f"[receipt] {ver_err}", file=sys.stderr)
+                return 2
+            if cand_ver is not None and cand_ver.is_file():
+                verifier_path = cand_ver
+
+    review_path = args.review_json
+    if review_path is None:
+        raw_rev_hint = receipt_data.get("review_path")
+        if isinstance(raw_rev_hint, str) and raw_rev_hint.strip():
+            cand_rev, rev_err = _validate_safe_runs_subpath(
+                raw_rev_hint.strip(),
+                active_root=active_root_raw,
+                harness_dir_raw=harness_dir_raw,
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+            )
+            if rev_err and "symlink/junction" in rev_err:
+                print(f"[receipt] {rev_err}", file=sys.stderr)
+                return 2
+            if cand_rev is not None and cand_rev.is_file():
+                review_path = cand_rev
+
     tracker_id = task_id
     if ledger_path is not None and ledger_path.is_file():
         raw_led = task_runner._read_optional_json_dict(ledger_path)
@@ -1761,23 +2050,38 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
             tracker_id = str(raw_led["root_task_id"])
 
     tracker_path: Path | None = None
-    try:
-        task_runner._validate_safe_task_id(tracker_id, "root_task_id")
-        cand_tracker = task_runner.default_g4_tracker_path(
-            tracker_id, repo_root=active_root
+    raw_trk_hint = receipt_data.get("tracker_path")
+    if isinstance(raw_trk_hint, str) and raw_trk_hint.strip():
+        cand_trk, trk_err = _validate_safe_runs_subpath(
+            raw_trk_hint.strip(),
+            active_root=active_root_raw,
+            harness_dir_raw=harness_dir_raw,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
         )
-        if cand_tracker.is_file():
-            tracker_path = cand_tracker
-    except ValueError:
-        tracker_path = None
+        if trk_err and "symlink/junction" in trk_err:
+            print(f"[receipt] {trk_err}", file=sys.stderr)
+            return 2
+        if cand_trk is not None and cand_trk.is_file():
+            tracker_path = cand_trk
+    if tracker_path is None:
+        try:
+            task_runner._validate_safe_task_id(tracker_id, "root_task_id")
+            cand_tracker = task_runner.default_g4_tracker_path(
+                tracker_id, repo_root=active_root
+            )
+            if cand_tracker.is_file():
+                tracker_path = cand_tracker
+        except ValueError:
+            tracker_path = None
 
     result = cleanup_verified_frozen_trees(
         repo_root=active_root,
         task_id=task_id,
         out_dir=out_dir,
         receipt_data=receipt_data,
-        verifier_path=args.verifier_json,
-        review_path=args.review_json,
+        verifier_path=verifier_path,
+        review_path=review_path,
         ledger_path=ledger_path,
         tracker_path=tracker_path,
     )
@@ -1994,6 +2298,15 @@ def main(argv: list[str] | None = None) -> int:
             receipt["blockers"].append(ledger_load_err)
             receipt["conclusion"] = "BLOCKED"
 
+        if ledger_path is not None:
+            receipt["ledger_path"] = str(ledger_path)
+        if tracker_path is not None:
+            receipt["tracker_path"] = str(tracker_path)
+        if args.verifier_json is not None:
+            receipt["verifier_path"] = str(args.verifier_json.resolve())
+        if args.review_json is not None:
+            receipt["review_path"] = str(args.review_json.resolve())
+
         if receipt_json_path.exists() or receipt_md_path.exists():
             print(
                 f"[receipt] Write-once refusal: {receipt_json_path} or "
@@ -2051,9 +2364,14 @@ def main(argv: list[str] | None = None) -> int:
             with receipt_json_path.open("x", encoding="utf-8") as fh:
                 created_receipts.append(receipt_json_path)
                 fh.write(json.dumps(receipt, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             with receipt_md_path.open("x", encoding="utf-8") as fh:
                 created_receipts.append(receipt_md_path)
                 fh.write(render_receipt_markdown(receipt))
+                fh.flush()
+                os.fsync(fh.fileno())
+            _fsync_dir_if_supported(out_dir)
         except OSError as exc:
             for created_p in created_receipts:
                 try:
@@ -2091,6 +2409,19 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[receipt] conclusion={receipt['conclusion']} out={out_dir}")
 
     if receipt["conclusion"] == "VERIFIED":
+        extra_protected = [
+            p
+            for p in (
+                packet_candidate,
+                args.task_packet,
+                args.red_proof_json,
+                args.dispositions_json,
+                args.debate_json,
+                args.task_manifest,
+                *(args.prior_review_json or ()),
+            )
+            if p is not None
+        ]
         try:
             cleanup_verified_frozen_trees(
                 repo_root=active_root,
@@ -2101,6 +2432,7 @@ def main(argv: list[str] | None = None) -> int:
                 review_path=args.review_json,
                 ledger_path=ledger_path,
                 tracker_path=tracker_path,
+                extra_protected_paths=extra_protected,
             )
         except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
             print(

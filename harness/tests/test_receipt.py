@@ -4054,15 +4054,417 @@ def test_cleanup_records_error_report_when_discovery_or_guard_lock_raises(
     assert "TimeoutError" in to_cleanup["reason"]
 
 
+def test_cleanup_refuses_target_containing_out_dir_or_protected_artifacts(
+    tmp_path: Path,
+) -> None:
+    """P2-001: Cleanup must REFUSE any frozen target containing out_dir, receipt.*, or evidence files."""
+    from harness.scripts import receipt as receipt_mod
+
+    # Sub-case A: --out-dir inside <run>/frozen/topstep-chart-app/evidence
+    fx = _setup_frozen_cleanup_fixture(tmp_path / "out_inside", task_id="H8-PROT-OUT")
+    out_dir = Path(fx["run_src"]) / "evidence"
+    rc = receipt_mod.main(
+        [
+            "--task-id",
+            "H8-PROT-OUT",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx["base"]),
+            "--candidate-sha",
+            str(fx["cand"]),
+            "--verifier-json",
+            str(fx["v_path"]),
+            "--review-json",
+            str(fx["r_path"]),
+            "--ledger",
+            str(fx["led_path"]),
+            "--repo-root",
+            str(fx["repo"]),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))["conclusion"] == "VERIFIED"
+    assert (out_dir / "receipt.md").is_file()
+    cleanup_report = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert cleanup_report["status"] == "REFUSED"
+    assert cleanup_report["refused_count"] == 1
+    assert cleanup_report["deleted_count"] == 2
+    refused_targets = [t for t in cleanup_report["targets"] if t["status"] == "REFUSED"]
+    assert len(refused_targets) == 1
+    assert Path(refused_targets[0]["path"]) == Path(fx["run_src"])
+    assert "Refused target containing protected receipt/artifact path" in refused_targets[0]["error"]
+    assert Path(fx["run_src"]).is_dir()
+    assert not Path(fx["att_src"]).exists()
+    assert not Path(fx["run_guard"]).exists()
+
+    # Sub-case B: verifier_path inside <run>/frozen/_site_guard/evidence/verifier.json
+    fx_art = _setup_frozen_cleanup_fixture(tmp_path / "art_inside", task_id="H8-PROT-ART")
+    nested_v = Path(fx_art["run_guard"]) / "evidence" / "verifier.json"
+    nested_v.parent.mkdir(parents=True, exist_ok=True)
+    nested_v.write_text(Path(fx_art["v_path"]).read_text(encoding="utf-8"), encoding="utf-8")
+    out_art = Path(fx_art["att_dir"])
+    rc_art = receipt_mod.main(
+        [
+            "--task-id",
+            "H8-PROT-ART",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx_art["base"]),
+            "--candidate-sha",
+            str(fx_art["cand"]),
+            "--verifier-json",
+            str(nested_v),
+            "--review-json",
+            str(fx_art["r_path"]),
+            "--ledger",
+            str(fx_art["led_path"]),
+            "--repo-root",
+            str(fx_art["repo"]),
+            "--out-dir",
+            str(out_art),
+        ]
+    )
+    assert rc_art == 0
+    art_report = json.loads((out_art / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert art_report["status"] == "REFUSED"
+    assert art_report["refused_count"] == 1
+    assert art_report["deleted_count"] == 2
+    assert nested_v.is_file()
+    assert Path(fx_art["run_guard"]).is_dir()
 
 
+def test_receipt_main_flushes_and_fsyncs_before_cleanup_and_rolls_back_on_fsync_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-001 & P2-002: receipt.json and receipt.md must flush+fsync before cleanup, and fsync OSError rolls back."""
+    import os
+
+    from harness.scripts import receipt as receipt_mod
+
+    # Sub-case A: Spy on os.fsync ordering relative to cleanup_readonly_tree
+    fx_ok = _setup_frozen_cleanup_fixture(tmp_path / "fsync_ok", task_id="H8-FSYNC-OK")
+    out_ok = Path(fx_ok["att_dir"])
+    events: list[tuple[str, int]] = []
+    orig_fsync = os.fsync
+    orig_cleanup = receipt_mod.cleanup_readonly_tree
+
+    def _spy_fsync(fd: int) -> None:
+        if (
+            (out_ok / "receipt.json").exists()
+            and not (out_ok / "receipt.md").exists()
+            and not (out_ok / "frozen-cleanup.json").exists()
+        ):
+            size = (out_ok / "receipt.json").stat().st_size
+            assert size > 0
+            events.append(("fsync_receipt_json", size))
+        elif (
+            (out_ok / "receipt.md").exists()
+            and not (out_ok / "frozen-cleanup.json").exists()
+        ):
+            size = (out_ok / "receipt.md").stat().st_size
+            assert size > 0
+            events.append(("fsync_receipt_md", size))
+        orig_fsync(fd)
+
+    def _spy_cleanup(target: Path) -> None:
+        events.append(("cleanup", 1))
+        orig_cleanup(target)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    monkeypatch.setattr(receipt_mod, "cleanup_readonly_tree", _spy_cleanup)
+    rc_ok = receipt_mod.main(
+        [
+            "--task-id",
+            "H8-FSYNC-OK",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx_ok["base"]),
+            "--candidate-sha",
+            str(fx_ok["cand"]),
+            "--verifier-json",
+            str(fx_ok["v_path"]),
+            "--review-json",
+            str(fx_ok["r_path"]),
+            "--ledger",
+            str(fx_ok["led_path"]),
+            "--repo-root",
+            str(fx_ok["repo"]),
+            "--out-dir",
+            str(out_ok),
+        ]
+    )
+    monkeypatch.undo()
+
+    assert rc_ok == 0
+    names = [name for name, _ in events]
+    assert "fsync_receipt_json" in names
+    assert "fsync_receipt_md" in names
+    assert "cleanup" in names
+    assert names.index("fsync_receipt_json") < names.index("fsync_receipt_md")
+    assert names.index("fsync_receipt_md") < names.index("cleanup")
+    assert not Path(fx_ok["att_src"]).exists()
+
+    # Sub-case A2: Verify _fsync_dir_if_supported POSIX branch calls fsync + close cleanly
+    dir_calls: list[str] = []
+    monkeypatch.setattr(os, "O_RDONLY", 0, raising=False)
+    monkeypatch.setattr(os, "open", lambda _p, _f: 77)
+    monkeypatch.setattr(os, "fsync", lambda fd: dir_calls.append(f"fsync:{fd}"))
+    monkeypatch.setattr(os, "close", lambda fd: dir_calls.append(f"close:{fd}"))
+    receipt_mod._fsync_dir_if_supported(out_ok)
+    monkeypatch.undo()
+    assert dir_calls == ["fsync:77", "close:77"]
+
+    # Sub-case B: os.fsync raising OSError during receipt.md publication rolls back everything
+    fx_err = _setup_frozen_cleanup_fixture(tmp_path / "fsync_err", task_id="H8-FSYNC-ERR")
+    out_err = Path(fx_err["att_dir"])
+    orig_ledger_bytes = Path(fx_err["led_path"]).read_bytes()
+
+    def _fail_md_fsync(fd: int) -> None:
+        if (out_err / "receipt.md").exists():
+            raise OSError("simulated fsync EIO on receipt.md")
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _fail_md_fsync)
+    rc_err = receipt_mod.main(
+        [
+            "--task-id",
+            "H8-FSYNC-ERR",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx_err["base"]),
+            "--candidate-sha",
+            str(fx_err["cand"]),
+            "--verifier-json",
+            str(fx_err["v_path"]),
+            "--review-json",
+            str(fx_err["r_path"]),
+            "--ledger",
+            str(fx_err["led_path"]),
+            "--repo-root",
+            str(fx_err["repo"]),
+            "--out-dir",
+            str(out_err),
+        ]
+    )
+    monkeypatch.undo()
+
+    assert rc_err == 2
+    assert not (out_err / "receipt.json").exists()
+    assert not (out_err / "receipt.md").exists()
+    assert not (out_err / "frozen-cleanup.json").exists()
+    assert Path(fx_err["led_path"]).read_bytes() == orig_ledger_bytes
+    assert Path(fx_err["att_src"]).is_dir()
+    assert Path(fx_err["run_src"]).is_dir()
+    assert Path(fx_err["run_guard"]).is_dir()
 
 
+def test_cleanup_skips_direct_orphan_review_attempt_lock_in_run_or_custom_dir(
+    tmp_path: Path,
+) -> None:
+    """P1-002: Direct .review-attempt.lock in run_dir or custom review_path.parent must skip cleanup."""
+    from harness.scripts import receipt as receipt_mod
+
+    # Sub-case A: unresolved .review-attempt.lock directly in run_dir (without consolidated-review.json)
+    fx_run = _setup_frozen_cleanup_fixture(tmp_path / "direct_run", task_id="H8-DIRLOCK-RUN")
+    out_run = _publish_verified_frozen_fixture(fx_run, task_id="H8-DIRLOCK-RUN")
+    run_lock = Path(fx_run["run_dir"]) / ".review-attempt.lock"
+    run_lock.write_text(json.dumps({"pid": 424242}), encoding="utf-8")
+
+    rep_run = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_run["repo"]),
+        task_id="H8-DIRLOCK-RUN",
+        out_dir=out_run,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-DIRLOCK-RUN", "candidate_sha": str(fx_run["cand"])},
+        verifier_path=Path(fx_run["v_path"]),
+        review_path=Path(fx_run["r_path"]),
+        ledger_path=Path(fx_run["led_path"]),
+        tracker_path=Path(fx_run["trk_path"]),
+    )
+    assert rep_run["status"] == "SKIPPED"
+    assert ".review-attempt.lock" in rep_run["reason"]
+    assert Path(fx_run["att_src"]).is_dir()
+    assert Path(fx_run["run_src"]).is_dir()
+    assert Path(fx_run["run_guard"]).is_dir()
+
+    # Sub-case B: unresolved .review-attempt.lock directly in custom review_path.parent
+    fx_cust = _setup_frozen_cleanup_fixture(tmp_path / "direct_custom", task_id="H8-DIRLOCK-CUST")
+    out_cust = _publish_verified_frozen_fixture(fx_cust, task_id="H8-DIRLOCK-CUST")
+    custom_rev_dir = Path(fx_cust["run_dir"]) / "custom_review_out"
+    custom_rev_dir.mkdir(parents=True, exist_ok=True)
+    custom_rev = custom_rev_dir / "review.json"
+    custom_rev.write_text(Path(fx_cust["r_path"]).read_text(encoding="utf-8"), encoding="utf-8")
+    (custom_rev_dir / ".review-attempt.lock").write_text("{corrupt-json", encoding="utf-8")
+
+    rep_cust = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_cust["repo"]),
+        task_id="H8-DIRLOCK-CUST",
+        out_dir=out_cust,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-DIRLOCK-CUST", "candidate_sha": str(fx_cust["cand"])},
+        verifier_path=Path(fx_cust["v_path"]),
+        review_path=custom_rev,
+        ledger_path=Path(fx_cust["led_path"]),
+        tracker_path=Path(fx_cust["trk_path"]),
+    )
+    assert rep_cust["status"] == "SKIPPED"
+    assert ".review-attempt.lock" in rep_cust["reason"]
+    assert Path(fx_cust["att_src"]).is_dir()
+    assert Path(fx_cust["run_src"]).is_dir()
+    assert Path(fx_cust["run_guard"]).is_dir()
+
+    # Sub-case C: dry_run=True lock in run_dir does not block cleanup
+    run_lock.write_text(json.dumps({"pid": 424242, "dry_run": True}), encoding="utf-8")
+    rep_dry = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_run["repo"]),
+        task_id="H8-DIRLOCK-RUN",
+        out_dir=out_run,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-DIRLOCK-RUN", "candidate_sha": str(fx_run["cand"])},
+        verifier_path=Path(fx_run["v_path"]),
+        review_path=Path(fx_run["r_path"]),
+        ledger_path=Path(fx_run["led_path"]),
+        tracker_path=Path(fx_run["trk_path"]),
+    )
+    assert rep_dry["status"] == "CLEANED"
+    assert not Path(fx_run["att_src"]).exists()
 
 
+def test_cleanup_frozen_only_recovers_custom_ledger_path_without_ledger_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-003: --cleanup-frozen-only --receipt-json <path> recovers custom a-ledger.json without --ledger."""
+    import shutil
+
+    from harness.scripts import receipt as receipt_mod
+
+    fx = _setup_frozen_cleanup_fixture(tmp_path / "custom_led", task_id="H8-CUST-LED")
+    custom_ledger = (Path(fx["run_dir"]) / "a-ledger.json").resolve()
+    shutil.move(str(fx["led_path"]), str(custom_ledger))
+    assert not Path(fx["led_path"]).exists()
+    out_dir = Path(fx["att_dir"])
+
+    def _boom(_path: Path) -> None:
+        raise OSError("simulated file lock during initial cleanup")
+
+    monkeypatch.setattr(receipt_mod, "cleanup_readonly_tree", _boom)
+    rc = receipt_mod.main(
+        [
+            "--task-id",
+            "H8-CUST-LED",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx["base"]),
+            "--candidate-sha",
+            str(fx["cand"]),
+            "--verifier-json",
+            str(fx["v_path"]),
+            "--review-json",
+            str(fx["r_path"]),
+            "--ledger",
+            str(custom_ledger),
+            "--repo-root",
+            str(fx["repo"]),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    monkeypatch.undo()
+
+    assert rc == 0
+    rec_data = json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))
+    assert rec_data["conclusion"] == "VERIFIED"
+    assert rec_data["ledger_path"] == str(custom_ledger)
+    err_report = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert err_report["status"] == "ERROR"
+    assert err_report["ledger_path"] == str(custom_ledger)
+    assert Path(fx["att_src"]).is_dir()
+
+    retry_rc = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+        ]
+    )
+    assert retry_rc == 0
+    cleaned = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert cleaned["status"] == "CLEANED"
+    assert cleaned["deleted_count"] == 3
+    assert cleaned["ledger_path"] == str(custom_ledger)
+    assert not Path(fx["att_src"]).exists()
+    assert not Path(fx["run_src"]).exists()
+    assert not Path(fx["run_guard"]).exists()
+
+    # Security guard: tampered ledger_path escaping harness/runs must be refused
+    fx_esc = _setup_frozen_cleanup_fixture(tmp_path / "esc_led", task_id="H8-ESC-LED")
+    out_esc = _publish_verified_frozen_fixture(fx_esc, task_id="H8-ESC-LED")
+    outside_led = tmp_path / "outside-ledger.json"
+    shutil.copy2(str(fx_esc["led_path"]), str(outside_led))
+    tampered = json.loads((out_esc / "receipt.json").read_text(encoding="utf-8"))
+    tampered["ledger_path"] = str(outside_led)
+    (out_esc / "receipt.json").write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+
+    esc_rc = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_esc / "receipt.json"),
+        ]
+    )
+    assert esc_rc == 2
+    assert Path(fx_esc["att_src"]).is_dir()
+    assert Path(fx_esc["run_src"]).is_dir()
 
 
+def test_cleanup_skips_when_concurrent_g4_reservation_appears_inside_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrency: active_g4_reservations appearing inside lock before guard read must SKIP cleanup."""
+    from contextlib import contextmanager
 
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
 
+    fx = _setup_frozen_cleanup_fixture(tmp_path / "concurrent", task_id="H8-CONC")
+    out_dir = _publish_verified_frozen_fixture(fx, task_id="H8-CONC")
+    led_path = Path(fx["led_path"]).resolve()
+    orig_lock = task_runner._ledger_lock
+    injected = {"done": False}
 
+    @contextmanager
+    def _inject_reservation_on_lock(path: Path):
+        with orig_lock(path):
+            if path.resolve() == led_path and not injected["done"]:
+                injected["done"] = True
+                led = json.loads(led_path.read_text(encoding="utf-8"))
+                led["active_g4_reservations"] = {
+                    "res-concurrent": {"candidate_sha": str(fx["cand"])}
+                }
+                led_path.write_text(json.dumps(led, indent=2) + "\n", encoding="utf-8")
+            yield
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _inject_reservation_on_lock)
+    report = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx["repo"]),
+        task_id="H8-CONC",
+        out_dir=out_dir,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-CONC", "candidate_sha": str(fx["cand"])},
+        verifier_path=Path(fx["v_path"]),
+        review_path=Path(fx["r_path"]),
+        ledger_path=led_path,
+        tracker_path=Path(fx["trk_path"]),
+    )
+    monkeypatch.undo()
+
+    assert injected["done"] is True
+    assert report["status"] == "SKIPPED"
+    assert "active_g4_reservations" in report["reason"]
+    assert Path(fx["att_src"]).is_dir()
+    assert Path(fx["run_src"]).is_dir()
+    assert Path(fx["run_guard"]).is_dir()
 
