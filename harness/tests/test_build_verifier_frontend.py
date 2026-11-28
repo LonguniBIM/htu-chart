@@ -18,7 +18,7 @@ from harness.scripts.build_verifier import run_verifier
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _setup_repo_with_frontend(root: Path, scripts: dict[str, object] | None = None) -> None:
+def _setup_repo_with_frontend(root: Path, scripts: object | None = None) -> None:
     app_dir = root / "topstep-chart-app"
     scripts_dir = app_dir / "harness" / "scripts"
     tests_dir = app_dir / "harness" / "tests"
@@ -38,7 +38,7 @@ def _setup_repo_with_frontend(root: Path, scripts: dict[str, object] | None = No
     (backend_dir / "pyproject.toml").write_text('[project]\nname = "mini"\nversion = "0.1.0"\n', encoding="utf-8")
     (backend_tests / "test_ok.py").write_text("def test_backend_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
     (app_dir / ".gitignore").write_text("frontend/node_modules/\n", encoding="utf-8")
-    effective_scripts: dict[str, object] = (
+    effective_scripts: object = (
         {
             "typecheck": "echo typecheck",
             "build": "echo build",
@@ -280,11 +280,14 @@ def _find_step(report: dict, name: str) -> dict:
 
 
 def test_h7_frontend_missing_test_script_blocks_verifier(tmp_path: Path, monkeypatch) -> None:
-    """H7: Missing or empty scripts.test in frontend/package.json must BLOCK frontend_test and return exit code 2."""
+    """H7: Missing, empty, or non-string/non-dict scripts.test in frontend/package.json must BLOCK frontend_test."""
     for idx, scripts in enumerate(
         (
             {"typecheck": "echo ok", "build": "echo ok"},
             {"typecheck": "echo ok", "build": "echo ok", "test": "   "},
+            ["test"],
+            {"typecheck": "echo ok", "build": "echo ok", "test": 123},
+            {"typecheck": "echo ok", "build": "echo ok", "test": True},
         )
     ):
         case_dir = tmp_path / f"case_{idx}"
@@ -402,6 +405,54 @@ def test_h7_frontend_zero_passed_tests_with_nonzero_total_fails_verifier(tmp_pat
                     "success": True,
                     "numTotalTests": 2,
                     "numPassedTests": True,
+                    "numFailedTests": 0,
+                    "numFailedTestSuites": 0,
+                }
+            },
+        ),
+        (
+            "success_int_one",
+            {
+                "report_payload": {
+                    "success": 1,
+                    "numTotalTests": 2,
+                    "numPassedTests": 2,
+                    "numFailedTests": 0,
+                    "numFailedTestSuites": 0,
+                }
+            },
+        ),
+        (
+            "bool_for_failed_suites",
+            {
+                "report_payload": {
+                    "success": True,
+                    "numTotalTests": 2,
+                    "numPassedTests": 2,
+                    "numFailedTests": 0,
+                    "numFailedTestSuites": False,
+                }
+            },
+        ),
+        (
+            "bool_for_failed_tests",
+            {
+                "report_payload": {
+                    "success": True,
+                    "numTotalTests": 2,
+                    "numPassedTests": 2,
+                    "numFailedTests": False,
+                    "numFailedTestSuites": 0,
+                }
+            },
+        ),
+        (
+            "bool_for_total_tests",
+            {
+                "report_payload": {
+                    "success": True,
+                    "numTotalTests": True,
+                    "numPassedTests": 2,
                     "numFailedTests": 0,
                     "numFailedTestSuites": 0,
                 }
@@ -652,6 +703,42 @@ def test_h7_frontend_nonzero_vitest_exit_fails_not_blocked(tmp_path: Path, monke
     step = _find_step(report, "frontend_test")
     assert step["status"] == "FAILED"
     assert step["exit_code"] == 2
+    out_args = [arg for arg in step["command"] if isinstance(arg, str) and arg.startswith("--outputFile=")]
+    assert len(out_args) == 1
+    report_path = Path(out_args[0].split("=", 1)[1])
+    assert not report_path.parent.exists()
+
+
+def test_h7_frontend_subprocess_exit_124_without_timeout_stays_failed(tmp_path: Path, monkeypatch) -> None:
+    """P1-001: Subprocess exiting 124 without timing out must stay FAILED (exit_code=124), not BLOCKED."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = tmp_path / "pnpm_fail_exit124.py"
+    pnpm_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "args = sys.argv[1:]",
+                "idx = args.index('--dir')",
+                "script_name = args[idx + 2]",
+                "if script_name == 'test':",
+                "    print('vitest exited 124 without timeout', file=sys.stderr)",
+                "    sys.exit(124)",
+                "print(f'{script_name}:ok')",
+                "sys.exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "FAILED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "FAILED"
+    assert step["exit_code"] == 124
+    assert build_verifier.main(["--root", str(app_dir), "--phase", "3"]) == 1
     out_args = [arg for arg in step["command"] if isinstance(arg, str) and arg.startswith("--outputFile=")]
     assert len(out_args) == 1
     report_path = Path(out_args[0].split("=", 1)[1])

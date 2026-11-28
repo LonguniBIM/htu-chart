@@ -159,9 +159,6 @@ def _run_frontend_test_step(
                 "stderr_sha256": _sha256_text(err_msg),
                 "summary": f"SPAWN_ERROR ({type(exc).__name__}): {err_msg}",
             }
-        if step.get("status") == "FAILED" and step.get("exit_code") == 124:
-            step["status"] = "BLOCKED"
-            step["exit_code"] = 2
         if step["status"] == "PASSED" and step["exit_code"] == 0:
             ok, reason, metrics = _validate_vitest_report(report_path)
             if ok and metrics is not None:
