@@ -25,6 +25,10 @@ from typing import Any
 try:
     from harness.scripts import task_runner
     from harness.scripts.codex_room_sync import is_excluded_model, load_model_policy
+    from harness.scripts.red_proof_verifier import (
+        ENV_OR_IMPORT_ERROR_MARKERS,
+        verify_red_proof_in_frozen_trees,
+    )
     from harness.scripts.schema_utils import (
         cleanup_readonly_tree,
         is_hex_sha40,
@@ -37,6 +41,10 @@ try:
 except ImportError:
     import task_runner
     from codex_room_sync import is_excluded_model, load_model_policy
+    from red_proof_verifier import (
+        ENV_OR_IMPORT_ERROR_MARKERS,
+        verify_red_proof_in_frozen_trees,
+    )
     from schema_utils import (
         cleanup_readonly_tree,
         is_hex_sha40,
@@ -48,17 +56,6 @@ except ImportError:
     )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-ENV_OR_IMPORT_ERROR_MARKERS = (
-    "modulenotfounderror",
-    "importerror",
-    "syntaxerror",
-    "collection error",
-    "no tests ran",
-    "collected 0 items",
-    "fixture not found",
-    "missing dependency",
-)
 
 VALID_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info"})
 BLOCKING_SEVERITIES = frozenset({"critical", "high", "medium"})
@@ -939,6 +936,7 @@ def evaluate_receipt(
     artifact_hashes: dict[str, Any] | None = None,
     repo_root: Path | None = None,
     require_frozen: bool = False,
+    verify_red_proof: bool | None = None,
     ledger_data: dict[str, Any] | None = None,
     tracker_data: dict[str, Any] | None = None,
     require_ledger: bool = False,
@@ -949,6 +947,10 @@ def evaluate_receipt(
     active_root = repo_root or REPO_ROOT
     blockers: list[str] = []
     failures: list[str] = []
+    effective_verify_red_proof = (
+        bool(require_frozen) if verify_red_proof is None else bool(verify_red_proof)
+    )
+    red_proof_verification: dict[str, Any] | None = None
 
     if not is_hex_sha40(base_sha):
         blockers.append(f"Invalid base_sha: expected 40-char lowercase hex, got {base_sha!r}.")
@@ -976,6 +978,25 @@ def evaluate_receipt(
             failures.append(red_msg)
         elif red_gate == "BLOCKED":
             blockers.append(red_msg)
+        elif effective_verify_red_proof:
+            v_status, v_msg, v_detail = verify_red_proof_in_frozen_trees(
+                repo_root=active_root,
+                base_sha=base_sha,
+                candidate_sha=candidate_sha,
+                red_proof=red_proof or {},
+            )
+            red_proof_verification = v_detail
+            if v_status == "FAILED":
+                red_gate = "FAILED"
+                red_msg = v_msg
+                failures.append(v_msg)
+            elif v_status == "BLOCKED":
+                red_gate = "BLOCKED"
+                red_msg = v_msg
+                blockers.append(v_msg)
+            else:
+                red_gate = "PASSED"
+                red_msg = f"{red_msg} | {v_msg}"
     else:
         red_gate = "NOT_APPLICABLE"
         red_msg = "Không áp dụng (non-bugfix task)."
@@ -1037,7 +1058,7 @@ def evaluate_receipt(
         if isinstance(s, dict)
     ]
 
-    return {
+    receipt_payload: dict[str, Any] = {
         "schema_version": 1,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "task_id": task_id,
@@ -1060,6 +1081,9 @@ def evaluate_receipt(
         "blockers": blockers,
         "conclusion": conclusion,
     }
+    if red_proof_verification is not None:
+        receipt_payload["red_proof_verification"] = red_proof_verification
+    return receipt_payload
 
 
 def render_receipt_markdown(receipt: dict[str, Any]) -> str:
@@ -3245,6 +3269,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Require a valid ledger.json and fail closed (BLOCKED) if missing.",
     )
     parser.add_argument("--require-frozen", action="store_true", help="Require frozen_commit_archive verification evidence.")
+    parser.add_argument(
+        "--verify-red-proof",
+        action="store_true",
+        help="Re-execute bugfix RED->GREEN test commands in isolated frozen git-archive trees.",
+    )
     parser.add_argument("--attempt-id", type=str, default=None, help="Optional attempt identifier for default write-once path.")
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--behavior", type=str, default="")
@@ -3437,6 +3466,7 @@ def main(argv: list[str] | None = None) -> int:
             artifact_hashes=artifact_hashes,
             repo_root=active_root,
             require_frozen=args.require_frozen,
+            verify_red_proof=bool(args.verify_red_proof or args.require_frozen),
             ledger_data=ledger_data,
             tracker_data=tracker_data,
             require_ledger=bool(args.require_ledger or explicit_missing),

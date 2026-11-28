@@ -6212,6 +6212,206 @@ def test_h8c_retry_refused_repo_junction_does_not_poison_foreign_out_dir(
     assert not other2["run_guard"].exists()
 
 
+def _setup_bugfix_git_repo(
+    repo: Path,
+    *,
+    buggy_impl: str = "def add(a: int, b: int) -> int:\n    return a - b\n",
+    fixed_impl: str = "def add(a: int, b: int) -> int:\n    return a + b\n",
+) -> tuple[str, str]:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+
+    (repo / "calc.py").write_text(buggy_impl, encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base buggy"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    (repo / "calc.py").write_text(fixed_impl, encoding="utf-8")
+    tests_dir = repo / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    (tests_dir / "test_bug.py").write_text(
+        "from calc import add\n\ndef test_add_regression() -> None:\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "cand fix"], cwd=repo, check=True, capture_output=True)
+    cand_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    return base_sha, cand_sha
+
+
+def test_receipt_require_frozen_bugfix_reexecutes_red_to_green_end_to_end(tmp_path: Path) -> None:
+    """H6-RED-PROOF-REEXEC: evaluate_receipt(..., is_bugfix=True, require_frozen=True) verifies in frozen trees."""
+    repo = tmp_path / "repo_ok"
+    base_sha, cand_sha = _setup_bugfix_git_repo(repo)
+    tree_hash = "c" * 64
+    v_data = _verifier(cand_sha, frozen=True)
+    v_data["frozen_tree_sha256"] = tree_hash
+    r_data = _review(cand_sha)
+    r_data["frozen_tree_sha256"] = tree_hash
+
+    cmd = f'"{sys.executable}" -m pytest tests/test_bug.py -q'
+    res = evaluate_receipt(
+        task_id="H6-POS",
+        phase=1,
+        base_sha=base_sha,
+        candidate_sha=cand_sha,
+        verifier_data=v_data,
+        review_data=r_data,
+        is_bugfix=True,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: assert -1 == 5",
+            "green_sha": cand_sha,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+        repo_root=repo,
+        require_frozen=True,
+    )
+    assert res["conclusion"] == "VERIFIED", res
+    assert res["gates"]["red_to_green"] == "PASSED"
+    assert res["red_proof_verification"]["executed"] is True
+    assert res["red_proof_verification"]["overlaid_test_files"] == ["tests/test_bug.py"]
+
+
+def test_receipt_require_frozen_bugfix_fails_on_forged_red_and_blocks_missing_commands(
+    tmp_path: Path,
+) -> None:
+    """H6-RED-PROOF-REEXEC: require_frozen=True fails on forged RED and blocks missing test commands."""
+    repo_forged = tmp_path / "repo_forged"
+    base_f, cand_f = _setup_bugfix_git_repo(
+        repo_forged,
+        buggy_impl="def add(a: int, b: int) -> int:\n    return a + b\n",
+        fixed_impl="def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    tree_hash = "d" * 64
+    v_f = _verifier(cand_f, frozen=True)
+    v_f["frozen_tree_sha256"] = tree_hash
+    r_f = _review(cand_f)
+    r_f["frozen_tree_sha256"] = tree_hash
+    cmd = f'"{sys.executable}" -m pytest tests/test_bug.py -q'
+
+    res_forged = evaluate_receipt(
+        task_id="H6-FORGED-RED",
+        phase=1,
+        base_sha=base_f,
+        candidate_sha=cand_f,
+        verifier_data=v_f,
+        review_data=r_f,
+        is_bugfix=True,
+        red_proof={
+            "red_sha": base_f,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: claimed failure",
+            "green_sha": cand_f,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+        repo_root=repo_forged,
+        require_frozen=True,
+    )
+    assert res_forged["conclusion"] == "FAILED"
+    assert res_forged["gates"]["red_to_green"] == "FAILED"
+    assert res_forged["red_proof_verification"]["executed"] is True
+
+    # Missing red_test_command / green_test_command with require_frozen=True must BLOCK
+    res_missing_cmds = evaluate_receipt(
+        task_id="H6-NO-CMDS",
+        phase=1,
+        base_sha=base_f,
+        candidate_sha=cand_f,
+        verifier_data=v_f,
+        review_data=r_f,
+        is_bugfix=True,
+        red_proof={
+            "red_sha": base_f,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: claimed failure",
+            "green_sha": cand_f,
+            "green_exit_code": 0,
+        },
+        repo_root=repo_forged,
+        require_frozen=True,
+    )
+    assert res_missing_cmds["conclusion"] == "BLOCKED"
+    assert res_missing_cmds["gates"]["red_to_green"] == "BLOCKED"
+    assert res_missing_cmds["red_proof_verification"]["executed"] is False
+
+
+def test_receipt_cli_verify_red_proof_flag_runs_reexecution(tmp_path: Path) -> None:
+    """H6-RED-PROOF-REEXEC: --verify-red-proof triggers frozen RED->GREEN re-execution even without --require-frozen."""
+    repo = tmp_path / "repo_cli"
+    base_sha, cand_sha = _setup_bugfix_git_repo(repo)
+
+    v_path = tmp_path / "verifier.json"
+    r_path = tmp_path / "review.json"
+    red_path = tmp_path / "red.json"
+    out_dir = tmp_path / "out_cli"
+
+    v_path.write_text(json.dumps(_verifier(cand_sha)), encoding="utf-8")
+    r_path.write_text(json.dumps(_review(cand_sha)), encoding="utf-8")
+    cmd = f'"{sys.executable}" -m pytest tests/test_bug.py -q'
+    red_path.write_text(
+        json.dumps(
+            {
+                "red_sha": base_sha,
+                "red_exit_code": 1,
+                "red_failure_reason": "AssertionError: assert -1 == 5",
+                "green_sha": cand_sha,
+                "green_exit_code": 0,
+                "red_test_command": cmd,
+                "green_test_command": cmd,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "harness" / "scripts" / "receipt.py"),
+            "--task-id",
+            "H6-CLI",
+            "--phase",
+            "1",
+            "--base-sha",
+            base_sha,
+            "--candidate-sha",
+            cand_sha,
+            "--verifier-json",
+            str(v_path),
+            "--review-json",
+            str(r_path),
+            "--bugfix",
+            "--red-proof-json",
+            str(red_path),
+            "--verify-red-proof",
+            "--repo-root",
+            str(repo),
+            "--out-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    receipt_json = json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))
+    assert receipt_json["conclusion"] == "VERIFIED"
+    assert receipt_json["red_proof_verification"]["executed"] is True
+    assert receipt_json["red_proof_verification"]["overlaid_test_files"] == ["tests/test_bug.py"]
+
+
+
 
 
 
