@@ -6035,5 +6035,183 @@ def test_h8c_retry_concurrent_writer_during_cleanup_protects_frozen_target(
     assert str(Path(os.path.abspath(disp2))) in saved2
 
 
+def test_h8c_retry_refused_repo_junction_does_not_poison_foreign_out_dir(
+    tmp_path: Path,
+) -> None:
+    """H8C P1-H8C-004: Refused junctioned repo_root must not write frozen-cleanup.json into foreign task out_dir."""
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    def _add_verified_task(repo: Path, tid: str, *, cand_digit: str) -> dict[str, Path]:
+        base = str(int(cand_digit) - 1) * 40
+        cand = cand_digit * 40
+        run_dir = repo / "harness" / "runs" / tid
+        att_dir = run_dir / "attempts" / f"a1-{cand[:12]}"
+        att_src = att_dir / "frozen" / "topstep-chart-app"
+        run_src = run_dir / "frozen" / "topstep-chart-app"
+        run_guard = run_dir / "frozen" / "_site_guard"
+        for d in (att_src, run_src, run_guard):
+            d.mkdir(parents=True, exist_ok=True)
+        (att_src / "README.md").write_text(f"{tid} att\n", encoding="utf-8")
+        (run_src / "README.md").write_text(f"{tid} run\n", encoding="utf-8")
+        (run_guard / "sitecustomize.py").write_text("# guard\n", encoding="utf-8")
+        v_path = run_dir / "verifier.json"
+        v_path.write_text(json.dumps(_verifier(cand, status="VERIFIED", phase=1)), encoding="utf-8")
+        r_path = att_dir / "consolidated-review.json"
+        r_path.write_text(json.dumps(_review(cand)), encoding="utf-8")
+        (run_dir / "packet.md").write_text(f"- **Root Task ID**: `{tid}`\n", encoding="utf-8")
+        led_path = run_dir / "ledger.json"
+        led = task_runner.init_or_load_ledger(
+            led_path, root_task_id=tid, base_sha=base, budget_usd=6.0
+        )
+        led["state"] = "VERIFIED"
+        led["candidate_sha"] = cand
+        task_runner._append_event(led, "G5_VERIFIED", {"candidate_sha": cand})
+        task_runner.save_ledger(led_path, led)
+        trk_path = run_dir / "g4-tracker.json"
+        trk = task_runner.load_g4_tracker(trk_path, task_id=tid)
+        trk["completed_attempts"][att_dir.name] = {
+            "attempt_dir": str(att_dir),
+            "candidate_sha": cand,
+            "status": "PASSED",
+        }
+        task_runner.save_g4_tracker(trk_path, trk)
+        out_dir = _publish_verified_frozen_fixture(
+            {
+                "base": base,
+                "cand": cand,
+                "att_dir": att_dir,
+                "led_path": led_path,
+            },
+            task_id=tid,
+        )
+        return {
+            "run_dir": run_dir,
+            "att_dir": out_dir,
+            "att_src": att_src,
+            "run_src": run_src,
+            "run_guard": run_guard,
+            "v_path": v_path,
+            "r_path": r_path,
+            "led_path": led_path,
+            "trk_path": trk_path,
+        }
+
+    # Case 1: Direct cleanup_verified_frozen_trees with junctioned repo_root and foreign out_dir in TASK-OTHER
+    fx_old = _setup_frozen_cleanup_fixture(tmp_path / "api_case", task_id="TASK-OLD")
+    repo = Path(fx_old["repo"])
+    out_old = _publish_verified_frozen_fixture(fx_old, task_id="TASK-OLD")
+    rec_old = json.loads((out_old / "receipt.json").read_text(encoding="utf-8"))
+    disp_old = Path(fx_old["run_src"]) / "evidence" / "dispositions.json"
+    disp_old.parent.mkdir(parents=True, exist_ok=True)
+    disp_old.write_text(json.dumps({"dispositions": []}), encoding="utf-8")
+
+    other = _add_verified_task(repo, "TASK-OTHER", cand_digit="3")
+    other_fc_path = other["att_dir"] / "frozen-cleanup.json"
+    clean_other_report = {
+        "schema_version": 1,
+        "cleaned_at_utc": "2026-11-28T00:00:00+00:00",
+        "task_id": "TASK-OTHER",
+        "status": "SKIPPED",
+        "reason": "prior_clean_state",
+        "deleted_count": 0,
+        "refused_count": 0,
+        "error_count": 0,
+        "targets": [],
+        "extra_protected_paths": [],
+    }
+    clean_other_text = json.dumps(clean_other_report, indent=2) + "\n"
+    other_fc_path.write_text(clean_other_text, encoding="utf-8")
+
+    repo_link = tmp_path / "repo_junction_api"
+    _create_dir_link(repo_link, repo)
+
+    rep_poison = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=repo_link,
+        task_id="TASK-OLD",
+        out_dir=other["att_dir"],
+        receipt_data=rec_old,
+        verifier_path=Path(fx_old["v_path"]),
+        review_path=Path(fx_old["r_path"]),
+        ledger_path=Path(fx_old["led_path"]),
+        tracker_path=Path(fx_old["trk_path"]),
+        extra_protected_paths=[disp_old],
+    )
+    assert rep_poison["status"] == "REFUSED"
+    assert other_fc_path.read_text(encoding="utf-8") == clean_other_text
+    assert "TASK-OLD" not in other_fc_path.read_text(encoding="utf-8")
+
+    # Subsequent cleanup retry for TASK-OTHER on real repo_root must still succeed (CLEANED / exit 0)
+    rc_other = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(other["att_dir"] / "receipt.json"),
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc_other == 0
+    fc_other = json.loads(other_fc_path.read_text(encoding="utf-8"))
+    assert fc_other["status"] == "CLEANED"
+    assert fc_other["deleted_count"] == 3
+    assert not other["att_src"].exists()
+    assert not other["run_src"].exists()
+    assert not other["run_guard"].exists()
+
+    # Case 2: CLI --cleanup-frozen-only for TASK-OLD with junctioned --repo-root and receipt inside TASK-OTHER2
+    fx_cli = _setup_frozen_cleanup_fixture(tmp_path / "cli_case", task_id="TASK-OLD")
+    repo_cli = Path(fx_cli["repo"])
+    out_cli_old = _publish_verified_frozen_fixture(fx_cli, task_id="TASK-OLD")
+    disp_cli_old = Path(fx_cli["run_src"]) / "evidence" / "dispositions.json"
+    disp_cli_old.parent.mkdir(parents=True, exist_ok=True)
+    disp_cli_old.write_text(json.dumps({"dispositions": []}), encoding="utf-8")
+
+    other2 = _add_verified_task(repo_cli, "TASK-OTHER2", cand_digit="5")
+    foreign_nested = other2["run_dir"] / "nested_foreign"
+    foreign_nested.mkdir(parents=True, exist_ok=True)
+    nested_receipt = foreign_nested / "receipt.json"
+    nested_receipt.write_text((out_cli_old / "receipt.json").read_text(encoding="utf-8"), encoding="utf-8")
+    nested_fc_path = foreign_nested / "frozen-cleanup.json"
+    other2_fc_path = other2["att_dir"] / "frozen-cleanup.json"
+    other2_fc_path.write_text(clean_other_text.replace("TASK-OTHER", "TASK-OTHER2"), encoding="utf-8")
+
+    repo_cli_link = tmp_path / "repo_junction_cli"
+    _create_dir_link(repo_cli_link, repo_cli)
+
+    rc_cli_poison = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(nested_receipt),
+            "--dispositions-json",
+            str(disp_cli_old),
+            "--repo-root",
+            str(repo_cli_link),
+        ]
+    )
+    assert rc_cli_poison == 2
+    assert not nested_fc_path.exists()
+    assert "TASK-OLD" not in other2_fc_path.read_text(encoding="utf-8")
+
+    rc_other2 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(other2["att_dir"] / "receipt.json"),
+            "--repo-root",
+            str(repo_cli),
+        ]
+    )
+    assert rc_other2 == 0
+    fc_other2 = json.loads(other2_fc_path.read_text(encoding="utf-8"))
+    assert fc_other2["status"] == "CLEANED"
+    assert fc_other2["deleted_count"] == 3
+    assert not other2["att_src"].exists()
+    assert not other2["run_src"].exists()
+    assert not other2["run_guard"].exists()
+
+
+
 
 

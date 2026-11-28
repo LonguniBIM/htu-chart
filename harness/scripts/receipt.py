@@ -1382,10 +1382,102 @@ def _check_segment_symlinks(base: Path, target: Path) -> Path | None:
     return None
 
 
+def _can_write_early_cleanup_report(
+    out_dir_logical: Path,
+    *,
+    bad_roots: tuple[Path, ...],
+    runs_root_raw: Path,
+    runs_root: Path,
+    task_id: str | None,
+) -> bool:
+    """Return True only when ``out_dir_logical`` is non-symlink and safely owned by ``task_id``."""
+    if any(out_dir_logical.is_relative_to(bad_root) for bad_root in bad_roots):
+        return False
+    if is_reparse_or_symlink(out_dir_logical) or is_reparse_or_symlink(out_dir_logical.parent):
+        return False
+
+    safe_tid: str | None = None
+    allowed_ids: set[str] = set()
+    if isinstance(task_id, str):
+        try:
+            safe_tid = task_runner._validate_safe_task_id(task_id, "task_id")
+            allowed_ids.add(safe_tid)
+        except ValueError:
+            safe_tid = None
+    if safe_tid is None:
+        return False
+
+    def _add_owned_packet_root_id(runs_dir: Path) -> None:
+        if (
+            is_reparse_or_symlink(runs_dir)
+            or is_reparse_or_symlink(runs_dir.parent)
+            or is_reparse_or_symlink(runs_dir.parent.parent)
+        ):
+            return
+        task_run_dir = runs_dir / safe_tid
+        pkt = task_run_dir / "packet.md"
+        if (
+            not is_reparse_or_symlink(task_run_dir)
+            and not is_reparse_or_symlink(pkt)
+            and pkt.is_file()
+        ):
+            extracted = task_runner.extract_root_task_id(task_packet=pkt)
+            if extracted:
+                with suppress(ValueError):
+                    allowed_ids.add(
+                        task_runner._validate_safe_task_id(extracted, "packet_root_task_id")
+                    )
+
+    try:
+        out_dir_res = out_dir_logical.resolve(strict=False)
+    except OSError:
+        return False
+
+    trusted_runs_dirs = (runs_root_raw, runs_root)
+    for path_cand in (out_dir_logical, out_dir_res):
+        for anc in (path_cand, *path_cand.parents):
+            if anc.name == "harness" and anc.parent != anc:
+                if (
+                    is_reparse_or_symlink(anc.parent)
+                    or _check_segment_symlinks(anc.parent, path_cand) is not None
+                    or path_cand == anc
+                ):
+                    return False
+            if (
+                anc.name == "runs"
+                and anc.parent.name == "harness"
+                and anc.parent.parent != anc.parent
+            ):
+                if (
+                    is_reparse_or_symlink(anc.parent.parent)
+                    or _check_segment_symlinks(anc.parent.parent, path_cand) is not None
+                ):
+                    return False
+                rel = path_cand.relative_to(anc)
+                if not rel.parts:
+                    return False
+                for r_dir in trusted_runs_dirs:
+                    _add_owned_packet_root_id(r_dir)
+                if rel.parts[0] not in allowed_ids:
+                    return False
+
+        for r_cand in trusted_runs_dirs:
+            if path_cand.is_relative_to(r_cand):
+                rel_r = path_cand.relative_to(r_cand)
+                if not rel_r.parts:
+                    return False
+                _add_owned_packet_root_id(r_cand)
+                if rel_r.parts[0] not in allowed_ids:
+                    return False
+
+    return True
+
+
 def _check_containment_roots_and_out_dir(
     *,
     repo_root: Path,
     out_dir: Path,
+    task_id: str | None = None,
 ) -> tuple[Path, Path, Path, Path, Path, Path, bool, Path | None, str | None]:
     """Check repo_root, harness, harness/runs, and out_dir for symlinks/junctions before any traversal."""
     active_root_raw, logical_repo, root_err = _normalize_logical_repo_root(repo_root)
@@ -1397,21 +1489,13 @@ def _check_containment_roots_and_out_dir(
     )
 
     if root_err is not None:
-        out_under_bad = (
-            out_dir_logical.is_relative_to(active_root_raw)
-            or out_dir_logical.is_relative_to(logical_repo)
+        can_write = _can_write_early_cleanup_report(
+            out_dir_logical,
+            bad_roots=(active_root_raw, logical_repo),
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
+            task_id=task_id,
         )
-        can_write = (
-            not out_under_bad
-            and not is_reparse_or_symlink(out_dir_logical)
-            and not is_reparse_or_symlink(out_dir_logical.parent)
-        )
-        if can_write:
-            for anc in out_dir_logical.parents:
-                if anc.name == "harness" and anc.parent != anc:
-                    if _check_segment_symlinks(anc.parent, out_dir_logical) is not None:
-                        can_write = False
-                    break
         return (
             active_root_raw,
             logical_repo,
@@ -1429,7 +1513,13 @@ def _check_containment_roots_and_out_dir(
         ("harness/runs", runs_root_raw),
     ):
         if is_reparse_or_symlink(root_p):
-            out_under_bad = out_dir_logical.is_relative_to(root_p)
+            can_write = _can_write_early_cleanup_report(
+                out_dir_logical,
+                bad_roots=(root_p,),
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+                task_id=task_id,
+            )
             return (
                 active_root_raw,
                 logical_repo,
@@ -1437,7 +1527,7 @@ def _check_containment_roots_and_out_dir(
                 runs_root_raw,
                 runs_root,
                 out_dir_logical,
-                not out_under_bad and not is_reparse_or_symlink(out_dir_logical),
+                can_write,
                 root_p,
                 f"Refused because {label} is a symlink/junction: {root_p}",
             )
@@ -1483,6 +1573,13 @@ def _check_containment_roots_and_out_dir(
             f"Refused symlink/junction out_dir: {out_dir_logical}",
         )
 
+    can_write = _can_write_early_cleanup_report(
+        out_dir_logical,
+        bad_roots=(),
+        runs_root_raw=runs_root_raw,
+        runs_root=runs_root,
+        task_id=task_id,
+    )
     return (
         active_root_raw,
         logical_repo,
@@ -1490,7 +1587,7 @@ def _check_containment_roots_and_out_dir(
         runs_root_raw,
         runs_root,
         out_dir_logical,
-        True,
+        can_write,
         None,
         None,
     )
@@ -2248,7 +2345,9 @@ def cleanup_verified_frozen_trees(
         can_write_report,
         bad_root_path,
         root_junc_err,
-    ) = _check_containment_roots_and_out_dir(repo_root=repo_root, out_dir=out_dir)
+    ) = _check_containment_roots_and_out_dir(
+        repo_root=repo_root, out_dir=out_dir, task_id=task_id
+    )
 
     rec_extra_raw, rec_extra_err = _extract_receipt_extra_protected_list(
         receipt_data, source_name="receipt_data"
@@ -2803,7 +2902,7 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         bad_root_path,
         root_junc_err,
     ) = _check_containment_roots_and_out_dir(
-        repo_root=active_root_raw, out_dir=receipt_abs.parent
+        repo_root=active_root_raw, out_dir=receipt_abs.parent, task_id=task_id
     )
     rec_extra_list, rec_extra_err = _extract_receipt_extra_protected_list(
         receipt_data, source_name="receipt.json"
@@ -2878,6 +2977,7 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
             runs_root_raw=runs_root_raw,
             runs_root=runs_root,
             out_dir=out_dir,
+            can_write_report=can_write_report,
             rec_extra_list=rec_extra_list,
             rec_extra_err=rec_extra_err,
             cli_extra_paths=cli_extra_paths,
@@ -2895,6 +2995,7 @@ def _run_cleanup_frozen_only_locked(
     runs_root_raw: Path,
     runs_root: Path,
     out_dir: Path,
+    can_write_report: bool,
     rec_extra_list: list[str],
     rec_extra_err: str | None,
     cli_extra_paths: list[Path],
@@ -2951,7 +3052,7 @@ def _run_cleanup_frozen_only_locked(
                     "targets": [{"path": str(out_dir), "status": "REFUSED", "error": led_err}],
                     "extra_protected_paths": cli_fallback_extra,
                 }
-                if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
+                if can_write_report and out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
                     _write_frozen_cleanup_report(out_dir, refused_report)
                 print(f"[receipt] {led_err}", file=sys.stderr)
                 print(
@@ -3073,7 +3174,7 @@ def _run_cleanup_frozen_only_locked(
             "targets": [{"path": str(out_dir), "status": "REFUSED", "error": extra_err}],
             "extra_protected_paths": cli_fallback_extra,
         }
-        if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
+        if can_write_report and out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
             _write_frozen_cleanup_report(out_dir, refused_report)
         print(f"[receipt] {extra_err}", file=sys.stderr)
         print(
