@@ -4923,6 +4923,113 @@ def test_h5_tracker_union_g4_cap_and_pre_reservation_budget_pause_require_split(
     assert led_res_ok["human_cap_increases_used"] == 1
 
 
+def test_h5_pure_split_after_rejected_reservation_does_not_burn_cap_increase(
+    tmp_path: Path,
+) -> None:
+    """Pure split after BUDGET_RESERVATION_REJECTED succeeds without incrementing human_cap_increases_used."""
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    ledger_path = tmp_path / "harness" / "runs" / "ROOT-SPLIT" / "ledger.json"
+    task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="ROOT-SPLIT", base_sha=base_sha, budget_usd=6.0
+    )
+
+    # 1. Trigger reserve_budget exceeding $6.00 limit -> PAUSED_BUDGET (BUDGET_RESERVATION_REJECTED).
+    ok_res1, led_res1, rc_res1 = task_runner.reserve_budget(ledger_path, "res-over-1", 10.0)
+    assert not ok_res1 and rc_res1 == 2 and led_res1["state"] == "PAUSED_BUDGET"
+    assert any(ev.get("kind") == "BUDGET_RESERVATION_REJECTED" for ev in led_res1["events"])
+    assert led_res1["spent_api_equiv_usd"] <= 6.0
+
+    # 2. Unchanged task_id replan is still refused without consuming cap increase.
+    pkt_same, r_same = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-SPLIT",
+        task_id="ROOT-SPLIT",
+        packet_version=2,
+        budget_usd=6.0,
+    )
+    led_same, rc_same, msg_same = task_runner.record_replan(
+        ledger_path, r_same, packet_path=pkt_same, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_same == 2 and "splits the packet" in msg_same
+    assert led_same["human_cap_increases_used"] == 0
+
+    # 3. Pure split replan (same $6.00 budget, no cap overrides) -> succeeds with cap_increased=False.
+    pkt_a, r_a = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-SPLIT",
+        task_id="ROOT-SPLIT-A",
+        packet_version=2,
+        budget_usd=6.0,
+    )
+    led_a, rc_a, msg_a = task_runner.record_replan(
+        ledger_path, r_a, packet_path=pkt_a, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_a == 0, msg_a
+    assert led_a["human_cap_increases_used"] == 0
+    assert led_a["state"] == "ACTIVE_PEER_G1"
+    assert led_a["split_replan_history"][-1]["cap_increased"] is False
+
+    # 4. Genuine 1st cap increase (budget $6.00 -> $8.00) -> succeeds, human_cap_increases_used == 1.
+    pkt_cap1, r_cap1 = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-SPLIT",
+        task_id="ROOT-SPLIT-A",
+        packet_version=3,
+        budget_usd=8.0,
+    )
+    led_cap1, rc_cap1, msg_cap1 = task_runner.record_replan(
+        ledger_path, r_cap1, packet_path=pkt_cap1, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_cap1 == 0, msg_cap1
+    assert led_cap1["human_cap_increases_used"] == 1
+    assert led_cap1["budget_limit_usd"] == pytest.approx(8.0)
+    assert led_cap1["state"] == "ACTIVE_PEER_G1"
+
+    # 5. Another rejected reservation over $8.00 + pure split (same $8.00 budget) -> still succeeds.
+    ok_res2, led_res2, rc_res2 = task_runner.reserve_budget(ledger_path, "res-over-2", 12.0)
+    assert not ok_res2 and rc_res2 == 2 and led_res2["state"] == "PAUSED_BUDGET"
+    assert any(
+        ev.get("kind") == "BUDGET_RESERVATION_REJECTED"
+        and ev.get("detail", {}).get("reservation_id") == "res-over-2"
+        for ev in led_res2["events"]
+    )
+
+    pkt_b, r_b = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-SPLIT",
+        task_id="ROOT-SPLIT-B",
+        packet_version=4,
+        budget_usd=8.0,
+    )
+    led_b, rc_b, msg_b = task_runner.record_replan(
+        ledger_path, r_b, packet_path=pkt_b, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_b == 0, msg_b
+    assert led_b["human_cap_increases_used"] == 1
+    assert led_b["state"] == "ACTIVE_PEER_G1"
+    assert led_b["split_replan_history"][-1]["cap_increased"] is False
+
+    # 6. Genuine 2nd cap increase ($8.00 -> $10.00 on ROOT-SPLIT-C) -> ESCALATE_TO_HUMAN.
+    pkt_c, r_c = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-SPLIT",
+        task_id="ROOT-SPLIT-C",
+        packet_version=5,
+        budget_usd=10.0,
+    )
+    led_c, rc_c, msg_c = task_runner.record_replan(
+        ledger_path, r_c, packet_path=pkt_c, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_c == 2 and "ESCALATE_TO_HUMAN" in msg_c
+    assert led_c["state"] == "ESCALATE_TO_HUMAN"
+    assert led_c["human_cap_increases_used"] == 1
+
+
 def test_h5_wall_clock_extension_ceiling_headroom_split_cycle_and_task_id_mismatch(
     tmp_path: Path,
 ) -> None:

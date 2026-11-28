@@ -4244,7 +4244,9 @@ def record_replan(
             or paused_on_cap_event
             or explicit_cap_increase
         )
-        is_cap_increase = human_approved and (requires_split or budget_increase)
+        is_cap_increase = human_approved and (
+            explicit_cap_increase or budget_increase or wall_cap_reached
+        )
 
         if is_cap_increase and int(ledger.get("human_cap_increases_used", 0)) >= 1:
             ledger["state"] = "ESCALATE_TO_HUMAN"
