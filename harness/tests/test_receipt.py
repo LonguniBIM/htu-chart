@@ -6893,6 +6893,11 @@ def test_h2_receipt_accepts_valid_round2_deferred_backlog_and_round1_without_h2_
                 "deferred_reason": "outside_round2_fix_diff",
                 "title": "Pre-existing bug in untouched module",
                 "evidence": "backend/app/untouched.py:12",
+                "reproduction": {
+                    "kind": "pytest",
+                    "command": "pytest tests/test_untouched.py -q",
+                    "expected_failure_pattern": "AssertionError",
+                },
             }
         ],
     }
@@ -6973,6 +6978,11 @@ def test_h2_receipt_fails_closed_on_spoofed_or_invalid_deferred_backlog() -> Non
             "title": "Out of diff issue",
             "evidence": "backend/app/untouched.py:10",
             "plan_ref": "F02",
+            "reproduction": {
+                "kind": "pytest",
+                "command": "pytest tests/test_untouched.py -q",
+                "expected_failure_pattern": "AssertionError",
+            },
         }
         item.update(overrides)
         return item
@@ -7096,6 +7106,150 @@ def test_h2_receipt_fails_closed_on_spoofed_or_invalid_deferred_backlog() -> Non
             ledger_data=_base_r2_ledger(),
         )
         assert res_bad["conclusion"] == "BLOCKED", f"Variant {idx} was not BLOCKED: {res_bad}"
+
+
+def test_h2_round2_receipt_blocks_missing_repro_empty_events_and_csrf_secret_leak() -> None:
+    """H2 round 2: enforce non-null reproduction, positive ledger G4 SHA proof, and CSRF+secret rejection."""
+    base = "1" * 40
+    r1_sha = "2" * 40
+    r2_sha = "3" * 40
+    other_sha = "4" * 40
+
+    def _valid_deferred(**overrides: object) -> dict:
+        item: dict = {
+            "id": "P1-DEF-H2",
+            "severity": "high",
+            "blocking": False,
+            "status": "DEFERRED_BACKLOG",
+            "title": "Untouched bug",
+            "evidence": "backend/app/untouched.py:15",
+            "plan_ref": "F02",
+            "reproduction": {
+                "kind": "pytest",
+                "command": "pytest tests/test_untouched.py -q",
+                "expected_failure_pattern": "AssertionError",
+            },
+        }
+        item.update(overrides)
+        return item
+
+    def _r2_review(findings: list[dict], sf_base: str = r1_sha) -> dict:
+        return {
+            "revision_sha": r2_sha,
+            "passes_completed": 2,
+            "independent_contexts": True,
+            "review_gate_status": "PASSED",
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": sf_base,
+            "consolidated_findings": findings,
+        }
+
+    def _ledger(events: list[dict], *, pv: int = 1, g4_pkt: int = 2) -> dict:
+        return {
+            "schema_version": 2,
+            "root_task_id": "H2-NEG",
+            "task_id": "H2-NEG",
+            "packet_version": pv,
+            "base_sha": base,
+            "candidate_sha": r2_sha,
+            "state": "READY_FOR_ACCEPTANCE",
+            "g4_rounds_total": g4_pkt,
+            "g4_rounds_in_packet": g4_pkt,
+            "g4_invocations_by_sha": {r2_sha: 1},
+            "total_candidates": 2,
+            "candidates_in_packet": 2,
+            "spent_api_equiv_usd": 0.1,
+            "budget_limit_usd": 6.0,
+            "active_g4_reservations": {},
+            "events": events,
+        }
+
+    valid_events = [
+        {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}},
+        {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+    ]
+
+    # 1. DEFERRED_BACKLOG missing 'reproduction' key or 'reproduction': None -> BLOCKED
+    no_repro_key = _valid_deferred()
+    no_repro_key.pop("reproduction")
+    for bad_finding in (no_repro_key, _valid_deferred(reproduction=None)):
+        res = evaluate_receipt(
+            task_id="H2-NEG",
+            phase=1,
+            base_sha=base,
+            candidate_sha=r2_sha,
+            verifier_data=_verifier(r2_sha),
+            review_data=_r2_review([bad_finding]),
+            ledger_data=_ledger(valid_events),
+        )
+        assert res["conclusion"] == "BLOCKED"
+        assert any("reproduction" in b.lower() for b in res["blockers"])
+
+    # 2. g4_rounds_in_packet=2 without positive prior G4 SHA proof in current packet_version -> BLOCKED
+    bad_ledgers = [
+        _ledger([]),
+        _ledger([{"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": "bad-sha"}}]),
+        _ledger([{"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}}]),
+        _ledger(valid_events, pv=2),  # packet_version=2 missing REPLAN_APPLIED for pv=2
+        _ledger(
+            [
+                {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": other_sha}},
+                {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+            ]
+        ),  # scope_freeze_base_sha=r1_sha not in valid prior G4 SHAs for packet
+    ]
+    for idx, bad_led in enumerate(bad_ledgers):
+        res_led = evaluate_receipt(
+            task_id="H2-NEG",
+            phase=1,
+            base_sha=base,
+            candidate_sha=r2_sha,
+            verifier_data=_verifier(r2_sha),
+            review_data=_r2_review([_valid_deferred()]),
+            ledger_data=bad_led,
+        )
+        assert res_led["conclusion"] == "BLOCKED", f"Bad ledger {idx} was not BLOCKED: {res_led}"
+
+    # 3. Critical CSRF + access token leak marked DEFERRED_BACKLOG -> BLOCKED (not VERIFIED)
+    csrf_secret_finding = _valid_deferred(
+        id="P2-CSRF-TOK",
+        severity="critical",
+        category="security",
+        plan_ref="F01",
+        title="CSRF errors expose access tokens in browser responses",
+    )
+    res_csrf = evaluate_receipt(
+        task_id="H2-NEG",
+        phase=1,
+        base_sha=base,
+        candidate_sha=r2_sha,
+        verifier_data=_verifier(r2_sha),
+        review_data=_r2_review([csrf_secret_finding]),
+        ledger_data=_ledger(valid_events),
+    )
+    assert res_csrf["conclusion"] == "BLOCKED"
+    assert res_csrf["conclusion"] != "VERIFIED"
+
+    # 4. Positive control: G4_BLOCKED / G4_INVOCATION_RESERVED in current packet_version=2 after REPLAN_APPLIED -> VERIFIED
+    for ev_kind in ("G4_BLOCKED", "G4_INVOCATION_RESERVED"):
+        res_ok = evaluate_receipt(
+            task_id="H2-NEG",
+            phase=1,
+            base_sha=base,
+            candidate_sha=r2_sha,
+            verifier_data=_verifier(r2_sha),
+            review_data=_r2_review([_valid_deferred()]),
+            ledger_data=_ledger(
+                [
+                    {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": other_sha}},
+                    {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
+                    {"kind": ev_kind, "detail": {"candidate_sha": r1_sha}},
+                    {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+                ],
+                pv=2,
+            ),
+        )
+        assert res_ok["conclusion"] == "VERIFIED"
 
 
 

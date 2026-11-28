@@ -199,7 +199,7 @@ PRIOR_G4_ROUND_EVENTS = frozenset(
         "G4_RESERVATION_RECLAIMED",
     }
 )
-NEARBY_LINE_TOLERANCE = 5
+NEARBY_LINE_TOLERANCE = 3
 SEC001_PROP_FIRM_RE = re.compile(
     r"(?:\bsec-?001\b|/api/order\b|/api/position\b|/hubs/user\b|"
     r"\b(?:place|modify|cancel)_?order\b|\bclose_?position\b|"
@@ -213,13 +213,18 @@ SEC002_CODE_RE = re.compile(
 )
 SEC002_SECRET_NOUN_RE = re.compile(
     r"(?:\bsecrets?\b|\bcredentials?\b|\bapi[-_\s]?keys?\b|\bbot[-_\s]?tokens?\b|"
-    r"\bauth[-_\s]?tokens?\b|\baccess[-_\s]?tokens?\b|\bbearer\s+tokens?\b|"
+    r"\bauth[-_\s]?tokens?\b|\baccess[-_\s]?tokens?\b|\bbearer[-_\s]?tokens?\b|"
+    r"\brefresh[-_\s]?tokens?\b|\bsession[-_\s]?tokens?\b|\bjwts?\b|"
     r"\bpasswords?\b|\btokens?\b)",
+    re.IGNORECASE,
+)
+SEC002_CSRF_TOKEN_RE = re.compile(
+    r"\b(?:x[-_])?(?:anti[-_])?csrf[-_\s]?tokens?\b",
     re.IGNORECASE,
 )
 SEC002_EXPOSURE_CONTEXT_RE = re.compile(
     r"(?:\bbrowser\b|\bfrontend\b|\bclient\b|\blocalstorage\b|\bsessionstorage\b|"
-    r"\bhtml\b|\bbundle\b|\blogs?\b|\bunredacted\b|/api/status\b|"
+    r"\bhtml\b|\bbundle\b|\blogs?\b|\bunredacted\b|\bresponses?\b|/api/status\b|"
     r"\bexpos(?:e|ed|ing|ure)\b|\bleak(?:s|ed|ing)?\b|\bplaintext\b)",
     re.IGNORECASE,
 )
@@ -1378,37 +1383,49 @@ def _is_critical_prop_firm_or_secret_finding(finding: dict[str, Any]) -> bool:
         return True
     if SEC002_CODE_RE.search(combined):
         return True
-    if SEC002_SECRET_NOUN_RE.search(combined) and SEC002_EXPOSURE_CONTEXT_RE.search(combined):
-        # Avoid false-positive match on pure CSRF validation findings unless secret/credential/key is mentioned.
-        if "csrf" in combined.lower() and not re.search(
-            r"\b(?:secret|credential|api[-_\s]?key|bot[-_\s]?token|password)\b",
-            combined,
-            re.IGNORECASE,
-        ):
-            return False
+    # Strip pure anti-CSRF token names ("CSRF token", "X-CSRF-Token") before matching
+    # secret/auth token nouns so genuine token leaks remain flagged even when CSRF is mentioned.
+    non_csrf_combined = SEC002_CSRF_TOKEN_RE.sub(" ", combined)
+    if SEC002_SECRET_NOUN_RE.search(non_csrf_combined) and SEC002_EXPOSURE_CONTEXT_RE.search(combined):
         return True
     return False
 
 
-def _extract_packet_prior_g4_shas(ledger_data: dict[str, Any] | None) -> tuple[list[str], bool]:
-    """Return (chronological 40-hex G4 candidate SHAs since last REPLAN_APPLIED, saw_replan)."""
+def _extract_packet_prior_g4_shas(
+    ledger_data: dict[str, Any] | None,
+    *,
+    extra_event_kinds: Sequence[str] | frozenset[str] = (),
+) -> tuple[list[str], bool]:
+    """Return (chronological 40-hex G4 candidate SHAs for current packet_version, saw_replan)."""
     if not isinstance(ledger_data, dict):
         return [], False
     events = ledger_data.get("events")
     if not isinstance(events, list):
         return [], False
+    raw_pv = ledger_data.get("packet_version", 1)
+    if not is_strict_int(raw_pv) or raw_pv < 1:
+        return [], False
+
     start_idx = 0
     saw_replan = False
+    matched_pv_replan = False
     for idx, ev in enumerate(events):
         if isinstance(ev, dict) and str(ev.get("kind", "")) == "REPLAN_APPLIED":
             start_idx = idx + 1
             saw_replan = True
+            ev_detail = ev.get("detail")
+            if isinstance(ev_detail, dict) and ev_detail.get("packet_version") == raw_pv:
+                matched_pv_replan = True
+    if raw_pv > 1 and not matched_pv_replan:
+        return [], True
+
+    allowed_kinds = PRIOR_G4_ROUND_EVENTS | frozenset(extra_event_kinds)
     shas: list[str] = []
     for ev in events[start_idx:]:
         if not isinstance(ev, dict):
             continue
         kind = str(ev.get("kind", ""))
-        if kind not in PRIOR_G4_ROUND_EVENTS:
+        if kind not in allowed_kinds:
             continue
         detail = ev.get("detail")
         if kind == "G4_RESERVATION_RECLAIMED":
@@ -1601,19 +1618,6 @@ def _collect_prior_findings(prior_reviews: Sequence[dict[str, Any]]) -> list[dic
     return collected
 
 
-def _finding_normalized_ids(finding: dict[str, Any]) -> set[str]:
-    ids: set[str] = set()
-    raw_id = finding.get("id")
-    if isinstance(raw_id, str) and raw_id.strip():
-        ids.add(raw_id.strip().lower())
-    raw_src = finding.get("source_ids")
-    if isinstance(raw_src, list):
-        for sid in raw_src:
-            if isinstance(sid, str) and sid.strip():
-                ids.add(sid.strip().lower())
-    return ids
-
-
 def _matches_prior_finding(
     finding: dict[str, Any],
     prior_findings: Sequence[dict[str, Any]],
@@ -1624,7 +1628,7 @@ def _matches_prior_finding(
         return False
     cur_cat = str(finding.get("category", "")).strip().lower()
     cur_title = _normalize_title(str(finding.get("title", "")))
-    cur_ids = _finding_normalized_ids(finding)
+    cur_rule = str(finding.get("rule_id") or finding.get("plan_ref") or "").strip().lower()
     cur_start = finding.get("line_start") if is_strict_int(finding.get("line_start")) else 0
     cur_end = finding.get("line_end") if is_strict_int(finding.get("line_end")) else cur_start
     if cur_end < cur_start:
@@ -1638,15 +1642,17 @@ def _matches_prior_finding(
         pf_title = _normalize_title(str(pf.get("title", "")))
         if cur_title and pf_title and cur_title == pf_title and cur_cat == pf_cat:
             return True
-        pf_ids = _finding_normalized_ids(pf)
-        if cur_ids and pf_ids and (cur_ids & pf_ids):
-            return True
+        pf_rule = str(pf.get("rule_id") or pf.get("plan_ref") or "").strip().lower()
         pf_start = pf.get("line_start") if is_strict_int(pf.get("line_start")) else 0
         pf_end = pf.get("line_end") if is_strict_int(pf.get("line_end")) else pf_start
         if pf_end < pf_start:
             pf_end = pf_start
         if cur_start > 0 and pf_start > 0:
-            if cur_start <= pf_end + NEARBY_LINE_TOLERANCE and pf_start <= cur_end + NEARBY_LINE_TOLERANCE:
+            nearby = (
+                cur_start <= pf_end + NEARBY_LINE_TOLERANCE
+                and pf_start <= cur_end + NEARBY_LINE_TOLERANCE
+            )
+            if nearby and ((cur_cat and cur_cat == pf_cat) or (cur_rule and cur_rule == pf_rule)):
                 return True
     return False
 
@@ -1686,21 +1692,172 @@ def _resolve_backlog_out_path(
     return None
 
 
-def _validate_backlog_target_safe(target: Path, frozen_tree: Path | None) -> str | None:
+_BACKLOG_LOCKS_GUARD = threading.Lock()
+_BACKLOG_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_backlog_thread_lock(resolved_path: Path) -> threading.Lock:
+    key = str(resolved_path)
+    with _BACKLOG_LOCKS_GUARD:
+        lock = _BACKLOG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _BACKLOG_LOCKS[key] = lock
+        return lock
+
+
+def _acquire_backlog_file_lock(fh: Any, timeout_sec: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_sec
+    if os.name == "nt":
+        import msvcrt
+
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out acquiring Windows backlog file lock.") from exc
+                time.sleep(0.01)
+    else:
+        import fcntl
+
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out acquiring POSIX backlog file lock.") from exc
+                time.sleep(0.01)
+
+
+def _release_backlog_file_lock(fh: Any) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _check_no_reparse_until(target_abs: Path, stop_abs: Path) -> str | None:
+    cur = target_abs
+    while True:
+        if is_reparse_or_symlink(cur):
+            return f"Refused symlink/reparse backlog output path: {cur}"
+        if cur == stop_abs:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _derive_backlog_confinement_root(
+    *,
+    root_run_dir: Path | None = None,
+    out_dir: Path | None = None,
+) -> Path | None:
+    if root_run_dir is not None:
+        return root_run_dir
+    if out_dir is not None:
+        if out_dir.parent.name == "attempts":
+            return out_dir.parent.parent
+        if out_dir.parent.name == "runs":
+            return out_dir
+        if out_dir.parent != out_dir and out_dir.parent != Path(out_dir.anchor):
+            return out_dir.parent
+        return out_dir
+    return None
+
+
+def _validate_backlog_target_safe(
+    target: Path,
+    frozen_tree: Path | None,
+    *,
+    root_run_dir: Path | None = None,
+    out_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> str | None:
     if is_reparse_or_symlink(target) or is_reparse_or_symlink(target.parent):
         return f"Refused symlink/reparse backlog output path: {target}"
-    if frozen_tree is not None:
+    try:
         target_abs = Path(os.path.abspath(target))
+        target_res = target_abs.resolve(strict=False)
+    except OSError as exc:
+        return f"Failed validating backlog output path {target}: {exc}"
+
+    if frozen_tree is not None:
         frozen_abs = Path(os.path.abspath(frozen_tree))
         if target_abs == frozen_abs or target_abs.is_relative_to(frozen_abs):
             return f"Refused backlog output path inside frozen_tree: {target}"
         try:
-            target_res = target_abs.resolve(strict=False)
             frozen_res = frozen_abs.resolve(strict=False)
             if target_res == frozen_res or target_res.is_relative_to(frozen_res):
                 return f"Refused backlog output path resolving inside frozen_tree: {target}"
         except OSError as exc:
             return f"Failed validating backlog output path {target}: {exc}"
+
+    seen_roots: set[str] = set()
+    for raw_repo in (repo_root, REPO_ROOT):
+        if raw_repo is None:
+            continue
+        r_abs = Path(os.path.abspath(raw_repo))
+        try:
+            r_res = r_abs.resolve(strict=False)
+        except OSError as exc:
+            return f"Failed validating repo root {raw_repo}: {exc}"
+        r_key = str(r_res)
+        if r_key in seen_roots:
+            continue
+        seen_roots.add(r_key)
+
+        runs_abs = r_abs / "harness" / "runs"
+        runs_res = (r_res / "harness" / "runs").resolve(strict=False)
+        if target_abs == r_abs or target_abs.is_relative_to(r_abs):
+            err = _check_no_reparse_until(target_abs, r_abs)
+            if err:
+                return err
+            if not (target_abs.is_relative_to(runs_abs) and target_abs != runs_abs and target_abs.parent != runs_abs):
+                return f"Refused backlog output path inside repository outside harness/runs/<task>: {target}"
+        if target_res == r_res or target_res.is_relative_to(r_res):
+            if not (target_res.is_relative_to(runs_res) and target_res != runs_res and target_res.parent != runs_res):
+                return f"Refused backlog output path resolving inside repository outside harness/runs/<task>: {target}"
+
+        upstream_abs = r_abs.parent / "lightweight-charts"
+        upstream_res = (r_res.parent / "lightweight-charts").resolve(strict=False)
+        if (
+            target_abs == upstream_abs
+            or target_abs.is_relative_to(upstream_abs)
+            or target_res == upstream_res
+            or target_res.is_relative_to(upstream_res)
+        ):
+            return f"Refused backlog output path inside upstream lightweight-charts fork: {target}"
+
+    confinement_root = _derive_backlog_confinement_root(
+        root_run_dir=root_run_dir,
+        out_dir=out_dir,
+    )
+    if confinement_root is not None:
+        conf_abs = Path(os.path.abspath(confinement_root))
+        try:
+            conf_res = conf_abs.resolve(strict=False)
+        except OSError as exc:
+            return f"Failed validating backlog confinement root {confinement_root}: {exc}"
+        if not (target_abs.is_relative_to(conf_abs) and target_abs != conf_abs):
+            return f"Refused backlog output path outside allowed root run directory {confinement_root}: {target}"
+        if not (target_res.is_relative_to(conf_res) and target_res != conf_res):
+            return f"Refused backlog output path resolving outside allowed root run directory {confinement_root}: {target}"
+        err = _check_no_reparse_until(target_abs, conf_abs)
+        if err:
+            return err
+
     return None
 
 
@@ -1723,68 +1880,109 @@ def _persist_backlog_findings(
     revision_sha: str,
     deferred_at_utc: str,
     frozen_tree: Path | None = None,
+    root_run_dir: Path | None = None,
+    out_dir: Path | None = None,
+    repo_root: Path | None = None,
 ) -> str | None:
-    """Atomically append and deduplicate deferred findings in ``backlog-findings.json``."""
-    safe_err = _validate_backlog_target_safe(target, frozen_tree)
+    """Atomically append and deduplicate deferred findings in ``backlog-findings.json`` under lock."""
+    safe_err = _validate_backlog_target_safe(
+        target,
+        frozen_tree,
+        root_run_dir=root_run_dir,
+        out_dir=out_dir,
+        repo_root=repo_root,
+    )
     if safe_err:
         return safe_err
 
-    dedup_map: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-    if target.exists():
-        if not target.is_file():
-            return f"Backlog path exists and is not a regular file: {target}"
+    resolved_target = Path(os.path.abspath(target)).resolve(strict=False)
+    lock_path = resolved_target.parent / f"{resolved_target.name}.lock"
+    if is_reparse_or_symlink(lock_path):
+        return f"Refused symlink/reparse backlog lock path: {lock_path}"
+
+    tlock = _get_backlog_thread_lock(resolved_target)
+    with tlock:
+        resolved_target.parent.mkdir(parents=True, exist_ok=True)
+        if is_reparse_or_symlink(resolved_target) or is_reparse_or_symlink(lock_path):
+            return f"Refused symlink/reparse backlog path or lock file: {resolved_target}"
+
+        lock_fh = lock_path.open("a+b")
         try:
-            existing_raw = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return f"Corrupt existing backlog-findings.json at {target}: {exc}"
-        if not isinstance(existing_raw, dict) or not isinstance(existing_raw.get("findings"), list):
-            return f"Invalid backlog-findings.json structure at {target}: expected object with 'findings' list."
-        for item in existing_raw["findings"]:
-            if not isinstance(item, dict):
-                return f"Invalid non-dict entry in backlog-findings.json at {target}."
-            dedup_map[_backlog_entry_dedup_key(item)] = item
-
-    for finding in deferred_findings:
-        entry = dict(finding)
-        entry["scope_freeze_base_sha"] = scope_freeze_base_sha
-        entry["revision_sha"] = revision_sha
-        entry["deferred_at_utc"] = deferred_at_utc
-        key = _backlog_entry_dedup_key(entry)
-        if key not in dedup_map:
-            dedup_map[key] = entry
-
-    payload = {
-        "schema_version": 1,
-        "updated_at_utc": deferred_at_utc,
-        "deferred_at_utc": deferred_at_utc,
-        "revision_sha": revision_sha,
-        "scope_freeze_base_sha": scope_freeze_base_sha,
-        "findings": list(dedup_map.values()),
-    }
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(target.parent),
-            prefix=".backlog-findings-",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(json.dumps(payload, indent=2) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-        tmp_path = None
-    except OSError as exc:
-        if tmp_path is not None:
+            lock_fh.seek(0, os.SEEK_END)
+            if lock_fh.tell() == 0:
+                lock_fh.write(b"\0")
+                lock_fh.flush()
+            _acquire_backlog_file_lock(lock_fh)
             try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return f"Failed writing backlog-findings.json at {target}: {exc}"
+                dedup_map: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+                if resolved_target.exists():
+                    if not resolved_target.is_file():
+                        return f"Backlog path exists and is not a regular file: {target}"
+                    try:
+                        existing_raw = json.loads(resolved_target.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        return f"Corrupt existing backlog-findings.json at {target}: {exc}"
+                    if not isinstance(existing_raw, dict) or not isinstance(
+                        existing_raw.get("findings"), list
+                    ):
+                        return (
+                            f"Invalid backlog-findings.json structure at {target}: "
+                            "expected object with 'findings' list."
+                        )
+                    for item in existing_raw["findings"]:
+                        if not isinstance(item, dict):
+                            return f"Invalid non-dict entry in backlog-findings.json at {target}."
+                        dedup_map[_backlog_entry_dedup_key(item)] = item
+
+                for finding in deferred_findings:
+                    entry = dict(finding)
+                    entry["scope_freeze_base_sha"] = scope_freeze_base_sha
+                    entry["revision_sha"] = revision_sha
+                    entry["deferred_at_utc"] = deferred_at_utc
+                    key = _backlog_entry_dedup_key(entry)
+                    if key not in dedup_map:
+                        dedup_map[key] = entry
+
+                payload = {
+                    "schema_version": 1,
+                    "updated_at_utc": deferred_at_utc,
+                    "deferred_at_utc": deferred_at_utc,
+                    "revision_sha": revision_sha,
+                    "scope_freeze_base_sha": scope_freeze_base_sha,
+                    "findings": list(dedup_map.values()),
+                }
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        dir=str(resolved_target.parent),
+                        prefix=".backlog-findings-",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as fh:
+                        tmp_path = Path(fh.name)
+                        fh.write(json.dumps(payload, indent=2) + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_path, resolved_target)
+                    tmp_path = None
+                except OSError as exc:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    return f"Failed writing backlog-findings.json at {target}: {exc}"
+            finally:
+                try:
+                    _release_backlog_file_lock(lock_fh)
+                except OSError:
+                    pass
+        except (OSError, TimeoutError) as exc:
+            return f"Failed locking backlog-findings.json at {target}: {exc}"
+        finally:
+            lock_fh.close()
     return None
 
 
@@ -2612,14 +2810,37 @@ def consolidate_reviews(
     backlog_path_str: str | None = None
     generated_at_utc = datetime.now(timezone.utc).isoformat()
 
+    if backlog_out is not None:
+        explicit_target = _resolve_backlog_out_path(
+            backlog_out=backlog_out,
+            root_run_dir=root_run_dir,
+            out_dir=out_dir,
+        )
+        if explicit_target is not None:
+            safe_err = _validate_backlog_target_safe(
+                explicit_target,
+                frozen_tree,
+                root_run_dir=root_run_dir,
+                out_dir=out_dir,
+                repo_root=repo_root,
+            )
+            if safe_err:
+                errors.append(safe_err)
+
     if candidate_prev_sha is not None:
         backlog_target = _resolve_backlog_out_path(
             backlog_out=backlog_out,
             root_run_dir=root_run_dir,
             out_dir=out_dir,
         )
-        if backlog_target is not None:
-            safe_err = _validate_backlog_target_safe(backlog_target, frozen_tree)
+        if backlog_target is not None and backlog_out is None:
+            safe_err = _validate_backlog_target_safe(
+                backlog_target,
+                frozen_tree,
+                root_run_dir=root_run_dir,
+                out_dir=out_dir,
+                repo_root=repo_root,
+            )
             if safe_err:
                 errors.append(safe_err)
         diff_intervals, norm_prev, diff_err = _compute_scope_freeze_diff_intervals(
@@ -2672,6 +2893,9 @@ def consolidate_reviews(
                     revision_sha=expected_sha,
                     deferred_at_utc=generated_at_utc,
                     frozen_tree=frozen_tree,
+                    root_run_dir=root_run_dir,
+                    out_dir=out_dir,
+                    repo_root=repo_root,
                 )
                 if b_err:
                     errors.append(b_err)
@@ -3490,7 +3714,13 @@ def _resolve_scope_freeze_context(
     elif out_dir.parent.name == "attempts":
         root_run_dir = out_dir.parent.parent
     else:
-        root_run_dir = out_dir
+        runs_root = (git_top / "harness" / "runs").resolve(strict=False)
+        out_res = out_dir.resolve(strict=False)
+        if out_res.is_relative_to(runs_root) and out_res != runs_root:
+            rel_parts = out_res.relative_to(runs_root).parts
+            root_run_dir = git_top / "harness" / "runs" / rel_parts[0]
+        else:
+            root_run_dir = None
 
     raw_roots: list[Path] = [git_top / "harness" / "runs" / args.task_id / "attempts"]
     if eff_ledger_path is not None:
@@ -5135,7 +5365,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[codex_room_review] BLOCKED: {sf_pre_err}", file=sys.stderr)
                 return 2
         if args.backlog_out is not None:
-            b_safe_err = _validate_backlog_target_safe(args.backlog_out, None)
+            pre_out_dir = (
+                args.out_dir.resolve()
+                if args.out_dir is not None
+                else (git_top / "harness" / "runs" / args.task_id / "attempts" / "preflight")
+            )
+            pre_ledger_path = _resolve_g4_ledger_path(args, git_top)
+            pre_root_run_dir = (
+                pre_ledger_path.parent
+                if pre_ledger_path is not None and pre_ledger_path.is_file()
+                else (pre_out_dir.parent.parent if pre_out_dir.parent.name == "attempts" else None)
+            )
+            b_safe_err = _validate_backlog_target_safe(
+                args.backlog_out,
+                None,
+                root_run_dir=pre_root_run_dir,
+                out_dir=pre_out_dir,
+                repo_root=git_top,
+            )
             if b_safe_err:
                 print(f"[codex_room_review] BLOCKED: {b_safe_err}", file=sys.stderr)
                 return 2
@@ -5847,6 +6094,9 @@ def _execute_after_preflight(
                         revision_sha=candidate_sha,
                         deferred_at_utc=str(report.get("generated_at_utc") or datetime.now(timezone.utc).isoformat()),
                         frozen_tree=frozen_src_dir,
+                        root_run_dir=sf_root_dir,
+                        out_dir=out_dir,
+                        repo_root=git_top,
                     )
                     if b_err:
                         report["review_gate_status"] = "BLOCKED"

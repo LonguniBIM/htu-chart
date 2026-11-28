@@ -10709,6 +10709,250 @@ def test_h2_consolidate_only_cli_with_scope_freeze_flags_and_fail_closed(tmp_pat
         assert rep_err["review_gate_status"] == "BLOCKED"
 
 
+def test_h2_round2_csrf_secret_leak_not_suppressed_and_pure_csrf_allowed(tmp_path: Path) -> None:
+    """P2-H2-001: Critical CSRF findings exposing secret/auth tokens must return True and stay OPEN."""
+    probe = {
+        "id": "P2-CSRF-AT",
+        "severity": "critical",
+        "category": "security",
+        "plan_ref": "F01",
+        "title": "CSRF errors expose access tokens in browser responses",
+    }
+    assert codex_room_review._is_critical_prop_firm_or_secret_finding(probe) is True
+
+    for noun in ("bearer token", "refresh token", "session token", "jwt", "api key", "credential", "password"):
+        assert (
+            codex_room_review._is_critical_prop_firm_or_secret_finding(
+                {
+                    "id": "P2-CSRF-N",
+                    "severity": "critical",
+                    "category": "security",
+                    "plan_ref": "F01",
+                    "title": f"CSRF error handler leaks {noun} in response logs",
+                }
+            )
+            is True
+        )
+
+    pure_csrf = _sample_finding(
+        "P2-CSRF-ONLY",
+        "critical",
+        "Missing CSRF token validation on frontend POST form",
+        file="backend/app/routes.py",
+        line=15,
+    )
+    assert codex_room_review._is_critical_prop_firm_or_secret_finding(pure_csrf) is False
+
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_csrf")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/auth.py", "auth = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/other.py", "other = 2\n", "r2")
+
+    f_csrf_leak = _sample_finding(
+        "P2-CSRF-LEAK",
+        "critical",
+        "CSRF errors expose access tokens in browser responses",
+        file="backend/app/auth.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_csrf_leak["line_end"] = 1
+    report = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(r2_sha, "security_and_invariants", "CHANGES_REQUESTED", [f_csrf_leak]),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+    )
+    assert report["blocking_open_count"] == 1
+    assert report["deferred_backlog_count"] == 0
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert report["consolidated_findings"][0]["status"] == "OPEN"
+
+
+def test_h2_round2_reused_reviewer_id_at_different_line_is_not_prior_match(tmp_path: Path) -> None:
+    """P1-H2-004: Reused transient reviewer ID (e.g. P1-1) on unrelated line/title defers in Round 2."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_reused_id")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(
+        repo_dir,
+        "backend/app/module.py",
+        "\n".join(f"v_{i} = {i}" for i in range(1, 220)) + "\n",
+        "r1",
+    )
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "fixed = 1\n", "r2")
+
+    r1_finding = _sample_finding(
+        "P1-1",
+        "high",
+        "Missing rate limit at top of module",
+        file="backend/app/module.py",
+        line=10,
+        reproduction=_h2_failing_repro(),
+    )
+    r1_finding["category"] = "reliability"
+    r1_finding["plan_ref"] = "R01"
+
+    r2_finding = _sample_finding(
+        "P1-1",
+        "high",
+        "Unbounded cache growth in helper",
+        file="backend/app/module.py",
+        line=200,
+        reproduction=_h2_failing_repro(),
+    )
+    r2_finding["category"] = "performance"
+    r2_finding["plan_ref"] = "R03"
+
+    prior_review = {
+        "revision_sha": r1_sha,
+        "consolidated_findings": [{**r1_finding, "status": "OPEN", "blocking": True}],
+    }
+    att_dir = tmp_path / "runs" / "T-REUSE-ID" / "attempts" / "att-2"
+    att_dir.mkdir(parents=True)
+    report = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [r2_finding]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+        prior_reviews=[prior_review],
+        out_dir=att_dir,
+    )
+    assert report["review_gate_status"] == "PASSED"
+    assert report["blocking_open_count"] == 0
+    assert report["deferred_backlog_count"] == 1
+    assert report["consolidated_findings"][0]["status"] == "DEFERRED_BACKLOG"
+
+
+def test_h2_backlog_out_confined_from_repo_and_outside_root_run_dir(tmp_path: Path) -> None:
+    """P2-H2-004: --backlog-out into repo source dirs or outside root_run_dir must fail closed BLOCKED (exit 2)."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_confine")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2")
+
+    f_ood = _sample_finding(
+        "P1-CONF",
+        "high",
+        "Out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    escape_targets = [
+        ("rel_repo_backend", Path("backend/app/new-backlog.json"), tmp_path / "out_rel"),
+        ("abs_repo_backend", repo_dir / "backend" / "app" / "new-backlog.json", tmp_path / "out_abs"),
+        (
+            "outside_attempts_root",
+            tmp_path / "outside-backlog.json",
+            tmp_path / "runs" / "T-CONF" / "attempts" / "att-2",
+        ),
+    ]
+    for label, bad_target, out_dir in escape_targets:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rc = codex_room_review.main(
+            [
+                "--commit",
+                r2_sha,
+                "--repo-root",
+                str(repo_dir),
+                "--out-dir",
+                str(out_dir),
+                "--consolidate-only",
+                str(p1_path),
+                str(p2_path),
+                "--scope-freeze-base-sha",
+                r1_sha,
+                "--backlog-out",
+                str(bad_target),
+            ]
+        )
+        assert rc == 2, f"Expected exit 2 for {label}"
+        rep = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
+        assert rep["review_gate_status"] == "BLOCKED"
+        assert not (repo_dir / "backend" / "app" / "new-backlog.json").exists()
+        assert not (tmp_path / "outside-backlog.json").exists()
+
+
+def test_h2_persist_backlog_findings_concurrent_threads_no_lost_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-H2-003: Concurrent _persist_backlog_findings calls preserve all distinct deferred findings."""
+    import threading
+    import time
+
+    target = tmp_path / "runs" / "T-CONC" / "backlog-findings.json"
+    orig_read_text = Path.read_text
+
+    def _delayed_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        content = orig_read_text(self, *args, **kwargs)
+        if self.name == "backlog-findings.json":
+            time.sleep(0.04)
+        return content
+
+    monkeypatch.setattr(Path, "read_text", _delayed_read_text)
+
+    f1 = _sample_finding("P1-C1", "high", "First deferred issue", file="backend/app/a.py", line=10)
+    f2 = _sample_finding("P1-C2", "high", "Second deferred issue", file="backend/app/b.py", line=20)
+    barrier = threading.Barrier(2)
+    results: list[str | None] = []
+    res_lock = threading.Lock()
+
+    def _worker(finding: dict[str, Any]) -> None:
+        barrier.wait(timeout=5.0)
+        err = codex_room_review._persist_backlog_findings(
+            target,
+            [finding],
+            scope_freeze_base_sha="1" * 40,
+            revision_sha="2" * 40,
+            deferred_at_utc="2026-11-28T00:00:00+00:00",
+        )
+        with res_lock:
+            results.append(err)
+
+    t1 = threading.Thread(target=_worker, args=(f1,))
+    t2 = threading.Thread(target=_worker, args=(f2,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+
+    assert results == [None, None]
+    doc = json.loads(orig_read_text(target, encoding="utf-8"))
+    titles = {item["title"] for item in doc["findings"]}
+    assert titles == {"First deferred issue", "Second deferred issue"}
+
+
 
 
 

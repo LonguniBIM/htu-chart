@@ -71,6 +71,7 @@ VALID_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info"})
 BLOCKING_SEVERITIES = frozenset({"critical", "high", "medium"})
 EVIDENCE_REF_RE = re.compile(r"^(?P<path>[^\s:]+):(?P<start>\d+)(?:-(?P<end>\d+))?$")
 HEX_SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+EXTRA_RECEIPT_PRIOR_G4_EVENTS = frozenset({"G4_BLOCKED", "G4_INVOCATION_RESERVED"})
 
 
 def _sha256_file(path: Path | None) -> str | None:
@@ -276,6 +277,7 @@ def _is_blocking_finding(finding: dict[str, Any]) -> bool:
     if status == "DEFERRED_BACKLOG":
         if (
             finding.get("blocking") is False
+            and isinstance(finding.get("reproduction"), dict)
             and not _is_critical_prop_firm_or_secret_finding(finding)
         ):
             return False
@@ -597,6 +599,26 @@ def _evaluate_review_gate(
                 )
         f_status = str(finding.get("status", "")).strip().upper()
         if f_status == "DEFERRED_BACKLOG":
+            if "reproduction" not in finding or finding["reproduction"] is None:
+                return (
+                    "BLOCKED",
+                    [
+                        f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without required "
+                        f"non-null 'reproduction' dict."
+                    ],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            if "reproduction_result" in finding and finding["reproduction_result"] is not None:
+                repro_res = finding["reproduction_result"]
+                if not isinstance(repro_res, dict) or repro_res.get("verified") is not True:
+                    return (
+                        "BLOCKED",
+                        [
+                            f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without "
+                            f"verified reproduction_result."
+                        ],
+                        {"passes_completed": passes, "revision_sha": rev_sha},
+                    )
             if (
                 not is_strict_bool(review_data.get("scope_freeze_applied"))
                 or review_data.get("scope_freeze_applied") is not True
@@ -652,22 +674,32 @@ def _evaluate_review_gate(
                         ],
                         {"passes_completed": passes, "revision_sha": rev_sha},
                     )
-                pkt_shas, saw_replan = _extract_packet_prior_g4_shas(ledger_data)
-                if saw_replan and not pkt_shas:
+                pkt_shas, saw_replan = _extract_packet_prior_g4_shas(
+                    ledger_data,
+                    extra_event_kinds=EXTRA_RECEIPT_PRIOR_G4_EVENTS,
+                )
+                norm_cand = candidate_sha.strip().lower()
+                valid_prior_shas = {s for s in pkt_shas if s != norm_cand}
+                if not valid_prior_shas:
+                    msg = (
+                        f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without any "
+                        f"prior G4 round candidate SHA since last REPLAN_APPLIED."
+                        if saw_replan
+                        else f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without a distinct "
+                        f"prior 40-hex G4 candidate SHA in the current packet_version."
+                    )
                     return (
                         "BLOCKED",
-                        [
-                            f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without any "
-                            f"G4 round events since last REPLAN_APPLIED."
-                        ],
+                        [msg],
                         {"passes_completed": passes, "revision_sha": rev_sha},
                     )
-                if pkt_shas and not any(s != candidate_sha.strip().lower() for s in pkt_shas):
+                if sf_base.strip().lower() not in valid_prior_shas:
                     return (
                         "BLOCKED",
                         [
-                            f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without a distinct "
-                            f"prior G4 candidate SHA in the current packet_version."
+                            f"Finding {finding.get('id')!r} has scope_freeze_base_sha "
+                            f"({sf_base!r}) not matching any prior G4 candidate SHA in the "
+                            f"current packet_version."
                         ],
                         {"passes_completed": passes, "revision_sha": rev_sha},
                     )
