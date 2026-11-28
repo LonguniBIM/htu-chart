@@ -1200,18 +1200,19 @@ def _verify_published_receipt_files(
 
     expected_sha = receipt_data.get("candidate_sha")
     disk_sha = disk_receipt.get("candidate_sha")
-    if expected_sha is not None and disk_sha != expected_sha:
+    if not is_hex_sha40(disk_sha):
+        return (
+            False,
+            f"Published receipt.json missing valid 40-hex candidate_sha ({disk_sha!r}).",
+            None,
+        )
+    if expected_sha is not None and (not is_hex_sha40(expected_sha) or disk_sha != expected_sha):
         return (
             False,
             f"Published receipt.json candidate_sha ({disk_sha!r}) does not match {expected_sha!r}.",
             None,
         )
-
-    effective_sha: str | None = None
-    if isinstance(expected_sha, str) and expected_sha.strip():
-        effective_sha = expected_sha.strip()
-    elif isinstance(disk_sha, str) and disk_sha.strip():
-        effective_sha = disk_sha.strip()
+    effective_sha: str = disk_sha
 
     receipt_md_path = out_dir / "receipt.md"
     if is_reparse_or_symlink(receipt_md_path):
@@ -1233,20 +1234,179 @@ def _verify_published_receipt_files(
     return True, "", effective_sha
 
 
-def _derive_task_run_dirs(
+def _normalize_logical_repo_root(repo_root: Path) -> tuple[Path, Path, str | None]:
+    """Validate ``repo_root`` is not a symlink/junction and normalize only ancestors above it."""
+    active_root_raw = Path(os.path.abspath(repo_root))
+    if is_reparse_or_symlink(active_root_raw):
+        return (
+            active_root_raw,
+            active_root_raw,
+            f"Refused symlink/junction repo_root: {active_root_raw}",
+        )
+    if active_root_raw.parent == active_root_raw:
+        logical_repo = active_root_raw
+    else:
+        repo_parent_resolved = active_root_raw.parent.resolve(strict=False)
+        logical_repo = repo_parent_resolved / active_root_raw.name
+    if is_reparse_or_symlink(logical_repo):
+        return (
+            active_root_raw,
+            logical_repo,
+            f"Refused symlink/junction repo_root: {logical_repo}",
+        )
+    return active_root_raw, logical_repo, None
+
+
+def _rebase_to_logical_repo(
+    path: Path,
+    *,
+    active_root_raw: Path,
+    logical_repo: Path,
+) -> Path:
+    """Rebase ``path`` onto ``logical_repo`` if its repo-root prefix matches, without resolving inside repo."""
+    p_abs = Path(os.path.abspath(path))
+    if p_abs.is_relative_to(active_root_raw):
+        return logical_repo / p_abs.relative_to(active_root_raw)
+    if p_abs.is_relative_to(logical_repo):
+        return p_abs
+    if len(p_abs.parts) >= len(logical_repo.parts):
+        prefix = Path(*p_abs.parts[: len(logical_repo.parts)])
+        if not is_reparse_or_symlink(prefix):
+            prefix_norm = (
+                prefix
+                if prefix.parent == prefix
+                else prefix.parent.resolve(strict=False) / prefix.name
+            )
+            if prefix_norm == logical_repo:
+                return logical_repo / Path(*p_abs.parts[len(logical_repo.parts) :])
+    return p_abs
+
+
+def _check_segment_symlinks(base: Path, target: Path) -> Path | None:
+    """Return the first symlink/junction segment from ``base`` down to ``target`` (inclusive)."""
+    if not target.is_relative_to(base):
+        return None
+    cur = base
+    for part in target.relative_to(base).parts:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return cur
+    return None
+
+
+def _check_containment_roots_and_out_dir(
     *,
     repo_root: Path,
+    out_dir: Path,
+) -> tuple[Path, Path, Path, Path, Path, Path, bool, Path | None, str | None]:
+    """Check repo_root, harness, harness/runs, and out_dir for symlinks/junctions before any traversal."""
+    active_root_raw, logical_repo, root_err = _normalize_logical_repo_root(repo_root)
+    harness_dir_raw = logical_repo / "harness"
+    runs_root_raw = harness_dir_raw / "runs"
+    runs_root = runs_root_raw.resolve(strict=False)
+    out_dir_logical = _rebase_to_logical_repo(
+        out_dir, active_root_raw=active_root_raw, logical_repo=logical_repo
+    )
+
+    if root_err is not None:
+        return (
+            active_root_raw,
+            logical_repo,
+            harness_dir_raw,
+            runs_root_raw,
+            runs_root,
+            out_dir_logical,
+            False,
+            active_root_raw,
+            root_err,
+        )
+
+    for label, root_p in (
+        ("harness", harness_dir_raw),
+        ("harness/runs", runs_root_raw),
+    ):
+        if is_reparse_or_symlink(root_p):
+            out_under_bad = out_dir_logical.is_relative_to(root_p)
+            return (
+                active_root_raw,
+                logical_repo,
+                harness_dir_raw,
+                runs_root_raw,
+                runs_root,
+                out_dir_logical,
+                not out_under_bad and not is_reparse_or_symlink(out_dir_logical),
+                root_p,
+                f"Refused because {label} is a symlink/junction: {root_p}",
+            )
+
+    if out_dir_logical.is_relative_to(runs_root_raw):
+        bad_seg = _check_segment_symlinks(runs_root_raw, out_dir_logical)
+        if bad_seg is not None:
+            return (
+                active_root_raw,
+                logical_repo,
+                harness_dir_raw,
+                runs_root_raw,
+                runs_root,
+                out_dir_logical,
+                False,
+                bad_seg,
+                f"Refused symlink/junction segment in out_dir: {bad_seg}",
+            )
+    elif out_dir_logical.is_relative_to(logical_repo):
+        bad_seg = _check_segment_symlinks(logical_repo, out_dir_logical)
+        if bad_seg is not None:
+            return (
+                active_root_raw,
+                logical_repo,
+                harness_dir_raw,
+                runs_root_raw,
+                runs_root,
+                out_dir_logical,
+                False,
+                bad_seg,
+                f"Refused symlink/junction segment in out_dir: {bad_seg}",
+            )
+    elif is_reparse_or_symlink(out_dir_logical):
+        return (
+            active_root_raw,
+            logical_repo,
+            harness_dir_raw,
+            runs_root_raw,
+            runs_root,
+            out_dir_logical,
+            False,
+            out_dir_logical,
+            f"Refused symlink/junction out_dir: {out_dir_logical}",
+        )
+
+    return (
+        active_root_raw,
+        logical_repo,
+        harness_dir_raw,
+        runs_root_raw,
+        runs_root,
+        out_dir_logical,
+        True,
+        None,
+        None,
+    )
+
+
+def _derive_task_run_dirs(
+    *,
+    active_root_raw: Path,
+    logical_repo: Path,
+    runs_root_raw: Path,
+    runs_root: Path,
     task_id: str,
     out_dir: Path,
     verifier_path: Path | None,
     review_path: Path | None,
     ledger_path: Path | None,
-) -> tuple[list[Path], Path, Path, Path, Path, str | None]:
-    active_root = repo_root.resolve()
-    harness_dir_raw = Path(os.path.abspath(active_root / "harness"))
-    runs_root_raw = Path(os.path.abspath(harness_dir_raw / "runs"))
-    runs_root = runs_root_raw.resolve(strict=False)
-
+    tracker_path: Path | None = None,
+) -> tuple[list[Path], str | None, str | None, str | None, str | None]:
+    """Derive strictly owned run directories and reject foreign task hints or packet/ledger conflicts."""
     ordered: list[Path] = []
     seen_abs: set[str] = set()
 
@@ -1258,36 +1418,146 @@ def _derive_task_run_dirs(
 
     try:
         safe_tid = task_runner._validate_safe_task_id(task_id, "task_id")
-        _add_run_dir(runs_root_raw / safe_tid)
-    except ValueError:
-        safe_tid = ""
+    except ValueError as exc:
+        return ordered, None, None, f"Invalid task_id {task_id!r}: {exc}", "SKIPPED"
+    _add_run_dir(runs_root_raw / safe_tid)
 
-    root_task_id: str | None = None
-    if ledger_path is not None and ledger_path.is_file() and not is_reparse_or_symlink(ledger_path):
-        raw_led = task_runner._read_optional_json_dict(ledger_path)
-        if isinstance(raw_led, dict) and isinstance(raw_led.get("root_task_id"), str):
-            root_task_id = raw_led["root_task_id"].strip() or None
-    if not root_task_id and safe_tid:
-        pkt = runs_root_raw / safe_tid / "packet.md"
-        if not is_reparse_or_symlink(runs_root_raw / safe_tid):
-            root_task_id = task_runner.extract_root_task_id(task_packet=pkt)
-    if root_task_id:
-        try:
-            safe_root = task_runner._validate_safe_task_id(root_task_id, "root_task_id")
-            _add_run_dir(runs_root_raw / safe_root)
-        except ValueError:
-            root_task_id = None
+    packet_root_task_id: str | None = None
+    task_run_dir = runs_root_raw / safe_tid
+    pkt = task_run_dir / "packet.md"
+    if not is_reparse_or_symlink(task_run_dir) and not is_reparse_or_symlink(pkt) and pkt.is_file():
+        extracted_pkt_root = task_runner.extract_root_task_id(task_packet=pkt)
+        if extracted_pkt_root:
+            try:
+                packet_root_task_id = task_runner._validate_safe_task_id(
+                    extracted_pkt_root, "packet_root_task_id"
+                )
+            except ValueError as exc:
+                return (
+                    ordered,
+                    None,
+                    None,
+                    f"Invalid Root Task ID in {pkt}: {exc}",
+                    "SKIPPED",
+                )
 
-    for path_hint in (out_dir, ledger_path, verifier_path, review_path):
+    ledger_root_task_id: str | None = None
+    if ledger_path is not None:
+        led_logical = _rebase_to_logical_repo(
+            ledger_path, active_root_raw=active_root_raw, logical_repo=logical_repo
+        )
+        bad_led_seg = _check_segment_symlinks(runs_root_raw, led_logical)
+        if bad_led_seg is not None or is_reparse_or_symlink(led_logical):
+            bad_p = bad_led_seg or led_logical
+            return ordered, None, None, f"Refused symlink/junction ledger path: {bad_p}", "REFUSED"
+        if led_logical.is_file():
+            raw_led = task_runner._read_optional_json_dict(led_logical)
+            if isinstance(raw_led, dict):
+                raw_rt = raw_led.get("root_task_id")
+                if isinstance(raw_rt, str) and raw_rt.strip():
+                    try:
+                        ledger_root_task_id = task_runner._validate_safe_task_id(
+                            raw_rt.strip(), "root_task_id"
+                        )
+                    except ValueError as exc:
+                        return (
+                            ordered,
+                            None,
+                            None,
+                            f"Invalid root_task_id in ledger {led_logical}: {exc}",
+                            "SKIPPED",
+                        )
+                if packet_root_task_id and ledger_root_task_id and packet_root_task_id != ledger_root_task_id:
+                    return (
+                        ordered,
+                        None,
+                        None,
+                        (
+                            f"Ledger root_task_id ({ledger_root_task_id!r}) conflicts with "
+                            f"packet.md Root Task ID ({packet_root_task_id!r})."
+                        ),
+                        "SKIPPED",
+                    )
+                bind_err = task_runner.validate_ledger_task_binding(
+                    raw_led,
+                    task_id=task_id,
+                    expected_root_task_id=packet_root_task_id,
+                )
+                if bind_err:
+                    return (
+                        ordered,
+                        None,
+                        None,
+                        f"Ledger binding mismatch at {led_logical}: {bind_err}",
+                        "SKIPPED",
+                    )
+
+    expected_root_task_id = packet_root_task_id or ledger_root_task_id
+    if expected_root_task_id and expected_root_task_id != safe_tid:
+        _add_run_dir(runs_root_raw / expected_root_task_id)
+
+    allowed_task_ids = {
+        tid for tid in (safe_tid, packet_root_task_id, ledger_root_task_id) if tid
+    }
+    for hint_name, path_hint in (
+        ("out_dir", out_dir),
+        ("ledger_path", ledger_path),
+        ("verifier_path", verifier_path),
+        ("review_path", review_path),
+        ("tracker_path", tracker_path),
+    ):
         if path_hint is None:
             continue
-        hint_abs = Path(os.path.abspath(path_hint))
-        if hint_abs.is_relative_to(runs_root_raw):
-            rel = hint_abs.relative_to(runs_root_raw)
-            if rel.parts:
-                _add_run_dir(runs_root_raw / rel.parts[0])
+        hint_logical = _rebase_to_logical_repo(
+            path_hint, active_root_raw=active_root_raw, logical_repo=logical_repo
+        )
+        if hint_logical.is_relative_to(runs_root_raw):
+            bad_seg = _check_segment_symlinks(runs_root_raw, hint_logical)
+            if bad_seg is not None:
+                return (
+                    ordered,
+                    expected_root_task_id,
+                    packet_root_task_id,
+                    f"Refused symlink/junction segment in {hint_name}: {bad_seg}",
+                    "REFUSED",
+                )
+            rel = hint_logical.relative_to(runs_root_raw)
+            if rel.parts and rel.parts[0] not in allowed_task_ids:
+                return (
+                    ordered,
+                    expected_root_task_id,
+                    packet_root_task_id,
+                    (
+                        f"Refused {hint_name} targeting foreign task directory "
+                        f"'{rel.parts[0]}' (expected {sorted(allowed_task_ids)}): {hint_logical}"
+                    ),
+                    "REFUSED",
+                )
+        try:
+            hint_res = hint_logical.resolve(strict=False)
+        except OSError as exc:
+            return (
+                ordered,
+                expected_root_task_id,
+                packet_root_task_id,
+                f"Refused unresolvable {hint_name} {hint_logical}: {exc}",
+                "REFUSED",
+            )
+        if hint_res.is_relative_to(runs_root):
+            rel_res = hint_res.relative_to(runs_root)
+            if rel_res.parts and rel_res.parts[0] not in allowed_task_ids:
+                return (
+                    ordered,
+                    expected_root_task_id,
+                    packet_root_task_id,
+                    (
+                        f"Refused {hint_name} resolving into foreign task directory "
+                        f"'{rel_res.parts[0]}' (expected {sorted(allowed_task_ids)}): {hint_res}"
+                    ),
+                    "REFUSED",
+                )
 
-    return ordered, harness_dir_raw, runs_root_raw, runs_root, active_root, root_task_id
+    return ordered, expected_root_task_id, packet_root_task_id, None, None
 
 
 def _fsync_dir_if_supported(dir_path: Path) -> None:
@@ -1377,9 +1647,11 @@ def _validate_safe_runs_subpath(
 
 def _check_cleanup_guards(
     *,
+    task_id: str,
     active_root: Path,
     run_dirs: list[Path],
     root_task_id: str | None,
+    expected_root_task_id: str | None = None,
     ledger_path: Path | None,
     tracker_path: Path | None,
     out_dir: Path | None = None,
@@ -1487,6 +1759,13 @@ def _check_cleanup_guards(
                 led = task_runner.load_ledger(lp, repo_root=active_root)
             except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
                 return f"Invalid ledger at {lp}: {exc}"
+            binding_err = task_runner.validate_ledger_task_binding(
+                led,
+                task_id=task_id,
+                expected_root_task_id=expected_root_task_id,
+            )
+            if binding_err:
+                return f"Ledger binding mismatch at {lp}: {binding_err}"
             if led.get("state") != "VERIFIED":
                 return f"Ledger state at {lp} is {led.get('state')!r}, expected 'VERIFIED'."
             if led.get("active_g4_reservations"):
@@ -1706,6 +1985,86 @@ def _collect_protected_cleanup_paths(
     return protected
 
 
+def _validate_extra_protected_paths(
+    raw_items: Sequence[str | Path],
+    *,
+    active_root_raw: Path,
+    logical_repo: Path,
+    harness_dir_raw: Path,
+    runs_root_raw: Path,
+    runs_root: Path,
+    allowed_task_ids: set[str] | None = None,
+) -> tuple[list[Path], str | None]:
+    """Validate and deduplicate extra protected paths without traversing junctions."""
+    validated: list[Path] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        raw_str = str(item).strip()
+        if not raw_str:
+            return [], "Refused empty entry in extra_protected_paths."
+        p_logical = _rebase_to_logical_repo(
+            Path(raw_str), active_root_raw=active_root_raw, logical_repo=logical_repo
+        )
+        try:
+            p_res = p_logical.resolve(strict=False)
+        except OSError as exc:
+            return [], f"Refused unresolvable extra_protected_path {p_logical}: {exc}"
+        if p_logical.is_relative_to(runs_root_raw) or p_res.is_relative_to(runs_root):
+            safe_p, err = _validate_safe_runs_subpath(
+                p_logical,
+                active_root=logical_repo,
+                harness_dir_raw=harness_dir_raw,
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+            )
+            if err or safe_p is None:
+                return [], err or f"Refused invalid extra_protected_path {p_logical}."
+            if allowed_task_ids is not None:
+                rel = (
+                    p_logical.relative_to(runs_root_raw)
+                    if p_logical.is_relative_to(runs_root_raw)
+                    else safe_p.relative_to(runs_root)
+                )
+                if rel.parts and rel.parts[0] not in allowed_task_ids:
+                    return (
+                        [],
+                        f"Refused extra_protected_path targeting foreign task '{rel.parts[0]}': {p_logical}",
+                    )
+            key = str(safe_p)
+            if key not in seen:
+                seen.add(key)
+                validated.append(safe_p)
+        else:
+            if is_reparse_or_symlink(p_logical):
+                return [], f"Refused symlink/junction extra_protected_path: {p_logical}"
+            key = str(p_logical)
+            if key not in seen:
+                seen.add(key)
+                validated.append(p_logical)
+    return sorted(validated, key=lambda p: p.as_posix()), None
+
+
+def _extract_receipt_extra_protected_list(
+    payload: dict[str, Any] | None,
+    *,
+    source_name: str,
+) -> tuple[list[str], str | None]:
+    """Extract raw ``extra_protected_paths`` strings from a JSON dict with strict type checking."""
+    if not isinstance(payload, dict) or "extra_protected_paths" not in payload:
+        return [], None
+    raw_val = payload.get("extra_protected_paths")
+    if raw_val is None:
+        return [], None
+    if not isinstance(raw_val, list):
+        return [], f"Invalid 'extra_protected_paths' in {source_name}: expected list."
+    out: list[str] = []
+    for entry in raw_val:
+        if not isinstance(entry, str) or not entry.strip():
+            return [], f"Invalid entry in {source_name}['extra_protected_paths']: {entry!r}"
+        out.append(entry.strip())
+    return out, None
+
+
 def cleanup_verified_frozen_trees(
     repo_root: Path,
     task_id: str,
@@ -1732,15 +2091,72 @@ def cleanup_verified_frozen_trees(
             "targets": [],
         }
 
+    (
+        active_root_raw,
+        logical_repo,
+        harness_dir_raw,
+        runs_root_raw,
+        runs_root,
+        out_dir_logical,
+        can_write_report,
+        bad_root_path,
+        root_junc_err,
+    ) = _check_containment_roots_and_out_dir(repo_root=repo_root, out_dir=out_dir)
+
     eff_ledger_path: Path | None = ledger_path
+    if root_junc_err is not None:
+        report: dict[str, Any] = {
+            "schema_version": 1,
+            "cleaned_at_utc": cleaned_at,
+            "task_id": task_id,
+            "status": "REFUSED",
+            "reason": root_junc_err,
+            "deleted_count": 0,
+            "refused_count": 1,
+            "error_count": 0,
+            "targets": [
+                {
+                    "path": str(bad_root_path or active_root_raw),
+                    "status": "REFUSED",
+                    "error": root_junc_err,
+                }
+            ],
+        }
+        if eff_ledger_path is not None:
+            report["ledger_path"] = str(eff_ledger_path)
+        if can_write_report and out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
+            _write_frozen_cleanup_report(out_dir_logical, report)
+        return report
+
+    rec_extra_raw, rec_extra_err = _extract_receipt_extra_protected_list(
+        receipt_data, source_name="receipt_data"
+    )
+    if rec_extra_err is not None:
+        report = {
+            "schema_version": 1,
+            "cleaned_at_utc": cleaned_at,
+            "task_id": task_id,
+            "status": "REFUSED",
+            "reason": rec_extra_err,
+            "deleted_count": 0,
+            "refused_count": 1,
+            "error_count": 0,
+            "targets": [{"path": str(out_dir_logical), "status": "REFUSED", "error": rec_extra_err}],
+        }
+        if can_write_report and out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
+            _write_frozen_cleanup_report(out_dir_logical, report)
+        return report
+
+    raw_extra_combined: list[str | Path] = [*(extra_protected_paths or ()), *rec_extra_raw]
+
     try:
         pub_ok, pub_reason, expected_candidate_sha = _verify_published_receipt_files(
-            out_dir=out_dir,
+            out_dir=out_dir_logical,
             task_id=task_id,
             receipt_data=receipt_data,
         )
         if not pub_ok:
-            report: dict[str, Any] = {
+            report = {
                 "schema_version": 1,
                 "cleaned_at_utc": cleaned_at,
                 "task_id": task_id,
@@ -1753,36 +2169,133 @@ def cleanup_verified_frozen_trees(
             }
             if eff_ledger_path is not None:
                 report["ledger_path"] = str(eff_ledger_path)
-            if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
-                _write_frozen_cleanup_report(out_dir, report)
+            if out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
+                _write_frozen_cleanup_report(out_dir_logical, report)
             return report
 
-        active_root_raw = Path(os.path.abspath(repo_root))
-        active_root = repo_root.resolve()
         if eff_ledger_path is None:
             eff_ledger_path = task_runner.find_ledger_path_for_task(
                 task_id,
-                repo_root=active_root,
+                repo_root=logical_repo,
             )
 
-        run_dirs, harness_dir_raw, runs_root_raw, runs_root, _, root_task_id = _derive_task_run_dirs(
-            repo_root=active_root,
+        run_dirs, root_task_id, packet_root_task_id, ownership_err, ownership_kind = _derive_task_run_dirs(
+            active_root_raw=active_root_raw,
+            logical_repo=logical_repo,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
             task_id=task_id,
-            out_dir=out_dir,
+            out_dir=out_dir_logical,
             verifier_path=verifier_path,
             review_path=review_path,
             ledger_path=eff_ledger_path,
+            tracker_path=tracker_path,
+        )
+        if ownership_err is not None:
+            err_status = ownership_kind or "REFUSED"
+            report = {
+                "schema_version": 1,
+                "cleaned_at_utc": cleaned_at,
+                "task_id": task_id,
+                "status": err_status,
+                "reason": ownership_err,
+                "deleted_count": 0,
+                "refused_count": 1 if err_status == "REFUSED" else 0,
+                "error_count": 0,
+                "targets": (
+                    [{"path": str(out_dir_logical), "status": "REFUSED", "error": ownership_err}]
+                    if err_status == "REFUSED"
+                    else []
+                ),
+            }
+            if eff_ledger_path is not None:
+                report["ledger_path"] = str(eff_ledger_path)
+            allowed_report_ids = {
+                tid for tid in (task_id, root_task_id, packet_root_task_id) if tid
+            }
+            out_in_foreign = (
+                out_dir_logical.is_relative_to(runs_root_raw)
+                and bool(out_dir_logical.relative_to(runs_root_raw).parts)
+                and out_dir_logical.relative_to(runs_root_raw).parts[0] not in allowed_report_ids
+            )
+            if (
+                not out_in_foreign
+                and out_dir_logical.is_dir()
+                and not is_reparse_or_symlink(out_dir_logical)
+            ):
+                _write_frozen_cleanup_report(out_dir_logical, report)
+            return report
+
+        allowed_task_ids = {
+            tid for tid in (task_id, root_task_id, packet_root_task_id) if tid
+        }
+        validated_extra_protected, extra_err = _validate_extra_protected_paths(
+            raw_extra_combined,
+            active_root_raw=active_root_raw,
+            logical_repo=logical_repo,
+            harness_dir_raw=harness_dir_raw,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
+            allowed_task_ids=allowed_task_ids,
+        )
+        if extra_err is not None:
+            report = {
+                "schema_version": 1,
+                "cleaned_at_utc": cleaned_at,
+                "task_id": task_id,
+                "status": "REFUSED",
+                "reason": extra_err,
+                "deleted_count": 0,
+                "refused_count": 1,
+                "error_count": 0,
+                "targets": [{"path": str(out_dir_logical), "status": "REFUSED", "error": extra_err}],
+            }
+            if eff_ledger_path is not None:
+                report["ledger_path"] = str(eff_ledger_path)
+            _write_frozen_cleanup_report(out_dir_logical, report)
+            return report
+        extra_protected_strs = [str(p) for p in validated_extra_protected]
+
+        eff_ledger_logical = (
+            _rebase_to_logical_repo(
+                eff_ledger_path, active_root_raw=active_root_raw, logical_repo=logical_repo
+            )
+            if eff_ledger_path is not None
+            else None
+        )
+        tracker_logical = (
+            _rebase_to_logical_repo(
+                tracker_path, active_root_raw=active_root_raw, logical_repo=logical_repo
+            )
+            if tracker_path is not None
+            else None
+        )
+        verifier_logical = (
+            _rebase_to_logical_repo(
+                verifier_path, active_root_raw=active_root_raw, logical_repo=logical_repo
+            )
+            if verifier_path is not None
+            else None
+        )
+        review_logical = (
+            _rebase_to_logical_repo(
+                review_path, active_root_raw=active_root_raw, logical_repo=logical_repo
+            )
+            if review_path is not None
+            else None
         )
 
         skip_reason = _check_cleanup_guards(
-            active_root=active_root,
+            task_id=task_id,
+            active_root=logical_repo,
             run_dirs=run_dirs,
             root_task_id=root_task_id,
-            ledger_path=eff_ledger_path,
-            tracker_path=tracker_path,
-            out_dir=out_dir,
-            verifier_path=verifier_path,
-            review_path=review_path,
+            expected_root_task_id=packet_root_task_id or root_task_id,
+            ledger_path=eff_ledger_logical,
+            tracker_path=tracker_logical,
+            out_dir=out_dir_logical,
+            verifier_path=verifier_logical,
+            review_path=review_logical,
             expected_candidate_sha=expected_candidate_sha,
         )
         if skip_reason is not None:
@@ -1796,30 +2309,31 @@ def cleanup_verified_frozen_trees(
                 "refused_count": 0,
                 "error_count": 0,
                 "targets": [],
+                "extra_protected_paths": extra_protected_strs,
             }
-            if eff_ledger_path is not None:
-                report["ledger_path"] = str(eff_ledger_path)
-            _write_frozen_cleanup_report(out_dir, report)
+            if eff_ledger_logical is not None:
+                report["ledger_path"] = str(eff_ledger_logical)
+            _write_frozen_cleanup_report(out_dir_logical, report)
             return report
 
         targets = _discover_frozen_tree_targets(
             run_dirs=run_dirs,
             runs_root_raw=runs_root_raw,
             runs_root=runs_root,
-            out_dir=out_dir,
-            verifier_path=verifier_path,
-            review_path=review_path,
+            out_dir=out_dir_logical,
+            verifier_path=verifier_logical,
+            review_path=review_logical,
         )
         protected_paths = _collect_protected_cleanup_paths(
-            out_dir=out_dir,
+            out_dir=out_dir_logical,
             run_dirs=run_dirs,
             receipt_data=receipt_data,
             ledger_path=ledger_path,
-            eff_ledger_path=eff_ledger_path,
-            tracker_path=tracker_path,
-            verifier_path=verifier_path,
-            review_path=review_path,
-            extra_protected_paths=extra_protected_paths,
+            eff_ledger_path=eff_ledger_logical,
+            tracker_path=tracker_logical,
+            verifier_path=verifier_logical,
+            review_path=review_logical,
+            extra_protected_paths=validated_extra_protected,
         )
     except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
@@ -1838,11 +2352,12 @@ def cleanup_verified_frozen_trees(
             "refused_count": 0,
             "error_count": 1,
             "targets": [],
+            "extra_protected_paths": sorted({str(Path(os.path.abspath(p))) for p in raw_extra_combined}),
         }
         if eff_ledger_path is not None:
             report["ledger_path"] = str(eff_ledger_path)
-        if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
-            _write_frozen_cleanup_report(out_dir, report)
+        if out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
+            _write_frozen_cleanup_report(out_dir_logical, report)
         return report
 
     target_results: list[dict[str, Any]] = []
@@ -1850,7 +2365,7 @@ def cleanup_verified_frozen_trees(
         ok, refuse_reason = _validate_frozen_cleanup_target(
             target,
             active_root_raw=active_root_raw,
-            active_root=active_root,
+            active_root=logical_repo,
             harness_dir_raw=harness_dir_raw,
             runs_root_raw=runs_root_raw,
             runs_root=runs_root,
@@ -1886,7 +2401,7 @@ def cleanup_verified_frozen_trees(
         overall_status = "ERROR"
     elif refused_count > 0 or any(
         is_reparse_or_symlink(p)
-        for p in (active_root_raw, active_root, harness_dir_raw, runs_root_raw)
+        for p in (active_root_raw, logical_repo, harness_dir_raw, runs_root_raw)
     ):
         overall_status = "REFUSED"
     else:
@@ -1901,22 +2416,39 @@ def cleanup_verified_frozen_trees(
         "refused_count": refused_count,
         "error_count": error_count,
         "targets": target_results,
+        "extra_protected_paths": extra_protected_strs,
     }
-    if eff_ledger_path is not None:
-        report["ledger_path"] = str(eff_ledger_path)
-    _write_frozen_cleanup_report(out_dir, report)
+    if eff_ledger_logical is not None:
+        report["ledger_path"] = str(eff_ledger_logical)
+    _write_frozen_cleanup_report(out_dir_logical, report)
     return report
 
 
-def _infer_repo_root_from_receipt(receipt_path: Path) -> Path:
-    resolved = receipt_path.resolve()
-    for anc in resolved.parents:
+def _infer_repo_root_from_receipt(
+    receipt_path: Path,
+    receipt_data: dict[str, Any] | None = None,
+) -> Path:
+    """Infer logical ``repo_root`` from ``receipt_path`` or ``receipt_data`` without resolving junctions."""
+    receipt_abs = Path(os.path.abspath(receipt_path))
+    for anc in receipt_abs.parents:
         if anc.name == "runs" and anc.parent.name == "harness":
             return anc.parent.parent
-    for anc in resolved.parents:
+    for anc in receipt_abs.parents:
         if (anc / "harness" / "runs").is_dir():
             return anc
-    return REPO_ROOT.resolve()
+    if isinstance(receipt_data, dict):
+        for key in ("ledger_path", "tracker_path", "verifier_path", "review_path"):
+            raw_hint = receipt_data.get(key)
+            if not isinstance(raw_hint, str) or not raw_hint.strip():
+                continue
+            hint_abs = Path(os.path.abspath(raw_hint.strip()))
+            for anc in hint_abs.parents:
+                if anc.name == "runs" and anc.parent.name == "harness":
+                    return anc.parent.parent
+            for anc in hint_abs.parents:
+                if (anc / "harness" / "runs").is_dir():
+                    return anc
+    return REPO_ROOT
 
 
 def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
@@ -1927,25 +2459,28 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if is_reparse_or_symlink(args.receipt_json):
+    receipt_abs = Path(os.path.abspath(args.receipt_json))
+    if is_reparse_or_symlink(receipt_abs):
         print(
-            f"[receipt] Refusing symlink/junction receipt.json: {args.receipt_json}",
+            f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={receipt_abs.parent}",
+        )
+        print(
+            f"[receipt] Refusing symlink/junction receipt.json: {receipt_abs}",
             file=sys.stderr,
         )
         return 2
-    receipt_path = args.receipt_json.resolve()
-    if not receipt_path.is_file():
-        print(f"[receipt] Receipt file not found: {receipt_path}", file=sys.stderr)
+    if not receipt_abs.is_file():
+        print(f"[receipt] Receipt file not found: {receipt_abs}", file=sys.stderr)
         return 2
 
     try:
-        receipt_data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt_data = json.loads(receipt_abs.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        print(f"[receipt] Invalid receipt JSON at {receipt_path}: {exc}", file=sys.stderr)
+        print(f"[receipt] Invalid receipt JSON at {receipt_abs}: {exc}", file=sys.stderr)
         return 2
 
     if not isinstance(receipt_data, dict):
-        print(f"[receipt] Receipt payload must be a JSON object: {receipt_path}", file=sys.stderr)
+        print(f"[receipt] Receipt payload must be a JSON object: {receipt_abs}", file=sys.stderr)
         return 2
 
     conclusion = receipt_data.get("conclusion")
@@ -1958,20 +2493,53 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
 
     task_id = receipt_data.get("task_id")
     if not isinstance(task_id, str) or not task_id.strip():
-        print(f"[receipt] Receipt missing valid 'task_id': {receipt_path}", file=sys.stderr)
+        print(f"[receipt] Receipt missing valid 'task_id': {receipt_abs}", file=sys.stderr)
         return 2
     task_id = task_id.strip()
 
     active_root_raw = (
         Path(os.path.abspath(args.repo_root))
         if args.repo_root is not None
-        else _infer_repo_root_from_receipt(receipt_path)
+        else _infer_repo_root_from_receipt(receipt_abs, receipt_data)
     )
-    active_root = active_root_raw.resolve()
-    harness_dir_raw = Path(os.path.abspath(active_root_raw / "harness"))
-    runs_root_raw = Path(os.path.abspath(harness_dir_raw / "runs"))
-    runs_root = runs_root_raw.resolve(strict=False)
-    out_dir = receipt_path.parent
+    (
+        active_root_raw,
+        logical_repo,
+        harness_dir_raw,
+        runs_root_raw,
+        runs_root,
+        out_dir,
+        can_write_report,
+        bad_root_path,
+        root_junc_err,
+    ) = _check_containment_roots_and_out_dir(
+        repo_root=active_root_raw, out_dir=receipt_abs.parent
+    )
+    if root_junc_err is not None:
+        refused_report = {
+            "schema_version": 1,
+            "cleaned_at_utc": datetime.now(timezone.utc).isoformat(),
+            "task_id": task_id,
+            "status": "REFUSED",
+            "reason": root_junc_err,
+            "deleted_count": 0,
+            "refused_count": 1,
+            "error_count": 0,
+            "targets": [
+                {
+                    "path": str(bad_root_path or active_root_raw),
+                    "status": "REFUSED",
+                    "error": root_junc_err,
+                }
+            ],
+        }
+        if can_write_report and out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
+            _write_frozen_cleanup_report(out_dir, refused_report)
+        print(f"[receipt] {root_junc_err}", file=sys.stderr)
+        print(
+            f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+        )
+        return 2
 
     sibling_cleanup_data: dict[str, Any] | None = None
     sibling_cleanup_path = out_dir / "frozen-cleanup.json"
@@ -1985,7 +2553,7 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
 
     ledger_path: Path | None = None
     if args.ledger is not None:
-        ledger_path = args.ledger.resolve()
+        ledger_path = Path(os.path.abspath(args.ledger))
     else:
         for raw_led_hint in (
             receipt_data.get("ledger_path"),
@@ -1995,56 +2563,82 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
                 continue
             cand_led, led_err = _validate_safe_runs_subpath(
                 raw_led_hint.strip(),
-                active_root=active_root_raw,
+                active_root=logical_repo,
                 harness_dir_raw=harness_dir_raw,
                 runs_root_raw=runs_root_raw,
                 runs_root=runs_root,
             )
             if led_err:
+                refused_report = {
+                    "schema_version": 1,
+                    "cleaned_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "task_id": task_id,
+                    "status": "REFUSED",
+                    "reason": led_err,
+                    "deleted_count": 0,
+                    "refused_count": 1,
+                    "error_count": 0,
+                    "targets": [{"path": str(out_dir), "status": "REFUSED", "error": led_err}],
+                }
+                if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
+                    _write_frozen_cleanup_report(out_dir, refused_report)
                 print(f"[receipt] {led_err}", file=sys.stderr)
+                print(
+                    f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+                )
                 return 2
             if cand_led is not None and cand_led.is_file():
                 ledger_path = cand_led
                 break
         if ledger_path is None:
-            ledger_path = task_runner.find_ledger_path_for_task(task_id, repo_root=active_root)
+            ledger_path = task_runner.find_ledger_path_for_task(task_id, repo_root=logical_repo)
 
-    verifier_path = args.verifier_json
+    verifier_path = (
+        Path(os.path.abspath(args.verifier_json)) if args.verifier_json is not None else None
+    )
     if verifier_path is None:
         raw_ver_hint = receipt_data.get("verifier_path")
         if isinstance(raw_ver_hint, str) and raw_ver_hint.strip():
             cand_ver, ver_err = _validate_safe_runs_subpath(
                 raw_ver_hint.strip(),
-                active_root=active_root_raw,
+                active_root=logical_repo,
                 harness_dir_raw=harness_dir_raw,
                 runs_root_raw=runs_root_raw,
                 runs_root=runs_root,
             )
             if ver_err and "symlink/junction" in ver_err:
                 print(f"[receipt] {ver_err}", file=sys.stderr)
+                print(
+                    f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+                )
                 return 2
             if cand_ver is not None and cand_ver.is_file():
                 verifier_path = cand_ver
 
-    review_path = args.review_json
+    review_path = (
+        Path(os.path.abspath(args.review_json)) if args.review_json is not None else None
+    )
     if review_path is None:
         raw_rev_hint = receipt_data.get("review_path")
         if isinstance(raw_rev_hint, str) and raw_rev_hint.strip():
             cand_rev, rev_err = _validate_safe_runs_subpath(
                 raw_rev_hint.strip(),
-                active_root=active_root_raw,
+                active_root=logical_repo,
                 harness_dir_raw=harness_dir_raw,
                 runs_root_raw=runs_root_raw,
                 runs_root=runs_root,
             )
             if rev_err and "symlink/junction" in rev_err:
                 print(f"[receipt] {rev_err}", file=sys.stderr)
+                print(
+                    f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+                )
                 return 2
             if cand_rev is not None and cand_rev.is_file():
                 review_path = cand_rev
 
     tracker_id = task_id
-    if ledger_path is not None and ledger_path.is_file():
+    if ledger_path is not None and ledger_path.is_file() and not is_reparse_or_symlink(ledger_path):
         raw_led = task_runner._read_optional_json_dict(ledger_path)
         if isinstance(raw_led, dict) and raw_led.get("root_task_id"):
             tracker_id = str(raw_led["root_task_id"])
@@ -2054,13 +2648,16 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
     if isinstance(raw_trk_hint, str) and raw_trk_hint.strip():
         cand_trk, trk_err = _validate_safe_runs_subpath(
             raw_trk_hint.strip(),
-            active_root=active_root_raw,
+            active_root=logical_repo,
             harness_dir_raw=harness_dir_raw,
             runs_root_raw=runs_root_raw,
             runs_root=runs_root,
         )
         if trk_err and "symlink/junction" in trk_err:
             print(f"[receipt] {trk_err}", file=sys.stderr)
+            print(
+                f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+            )
             return 2
         if cand_trk is not None and cand_trk.is_file():
             tracker_path = cand_trk
@@ -2068,15 +2665,69 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         try:
             task_runner._validate_safe_task_id(tracker_id, "root_task_id")
             cand_tracker = task_runner.default_g4_tracker_path(
-                tracker_id, repo_root=active_root
+                tracker_id, repo_root=logical_repo
             )
             if cand_tracker.is_file():
                 tracker_path = cand_tracker
         except ValueError:
             tracker_path = None
 
+    rec_extra_list, rec_extra_err = _extract_receipt_extra_protected_list(
+        receipt_data, source_name="receipt.json"
+    )
+    sib_extra_list, sib_extra_err = _extract_receipt_extra_protected_list(
+        sibling_cleanup_data, source_name="frozen-cleanup.json"
+    )
+    if rec_extra_err is not None or sib_extra_err is not None:
+        bad_msg = rec_extra_err or sib_extra_err or "Invalid extra_protected_paths."
+        print(f"[receipt] {bad_msg}", file=sys.stderr)
+        print(
+            f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+        )
+        return 2
+
+    cli_extra_paths = [
+        Path(os.path.abspath(p))
+        for p in (
+            args.task_packet,
+            args.red_proof_json,
+            args.dispositions_json,
+            args.debate_json,
+            args.task_manifest,
+            *(args.prior_review_json or ()),
+        )
+        if p is not None
+    ]
+    validated_extra, extra_err = _validate_extra_protected_paths(
+        [*rec_extra_list, *sib_extra_list, *cli_extra_paths],
+        active_root_raw=active_root_raw,
+        logical_repo=logical_repo,
+        harness_dir_raw=harness_dir_raw,
+        runs_root_raw=runs_root_raw,
+        runs_root=runs_root,
+    )
+    if extra_err is not None:
+        refused_report = {
+            "schema_version": 1,
+            "cleaned_at_utc": datetime.now(timezone.utc).isoformat(),
+            "task_id": task_id,
+            "status": "REFUSED",
+            "reason": extra_err,
+            "deleted_count": 0,
+            "refused_count": 1,
+            "error_count": 0,
+            "targets": [{"path": str(out_dir), "status": "REFUSED", "error": extra_err}],
+        }
+        if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
+            _write_frozen_cleanup_report(out_dir, refused_report)
+        print(f"[receipt] {extra_err}", file=sys.stderr)
+        print(
+            f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+        )
+        return 2
+
     result = cleanup_verified_frozen_trees(
-        repo_root=active_root,
+        repo_root=active_root_raw,
         task_id=task_id,
         out_dir=out_dir,
         receipt_data=receipt_data,
@@ -2084,17 +2735,20 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         review_path=review_path,
         ledger_path=ledger_path,
         tracker_path=tracker_path,
+        extra_protected_paths=validated_extra,
     )
     print(
         f"[receipt] cleanup_frozen status={result['status']} "
         f"deleted={result['deleted_count']} refused={result['refused_count']} "
         f"errors={result['error_count']} out={out_dir}"
     )
-    if result["status"] == "SKIPPED":
+    if result["status"] in {"SKIPPED", "REFUSED"}:
         return 2
     if result["status"] == "ERROR":
         return 1
-    return 0
+    if result["status"] == "CLEANED":
+        return 0
+    return 2
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2179,13 +2833,38 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[receipt] BLOCKED — {manifest_err}", file=sys.stderr)
             return 2
 
+    active_root_raw = (
+        Path(os.path.abspath(args.repo_root))
+        if args.repo_root is not None
+        else REPO_ROOT
+    )
+    _, logical_repo_for_out, root_junc_err_for_out = _normalize_logical_repo_root(active_root_raw)
     if args.out_dir is not None:
-        out_dir = args.out_dir.resolve()
+        out_abs = Path(os.path.abspath(args.out_dir))
+        if root_junc_err_for_out is None:
+            rebased_out = _rebase_to_logical_repo(
+                out_abs, active_root_raw=active_root_raw, logical_repo=logical_repo_for_out
+            )
+            if rebased_out.is_relative_to(logical_repo_for_out):
+                out_dir = rebased_out
+            elif out_abs.parent == out_abs or is_reparse_or_symlink(out_abs):
+                out_dir = out_abs
+            else:
+                out_dir = out_abs.parent.resolve(strict=False) / out_abs.name
+        else:
+            out_dir = out_abs
     else:
         attempt_stamp = args.attempt_id or f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')}-{os.getpid()}"
-        out_dir = (
-            REPO_ROOT / "harness" / "runs" / args.task_id / "attempts" / f"{attempt_stamp}-{args.candidate_sha[:12]}"
-        ).resolve()
+        out_dir = Path(
+            os.path.abspath(
+                REPO_ROOT
+                / "harness"
+                / "runs"
+                / args.task_id
+                / "attempts"
+                / f"{attempt_stamp}-{args.candidate_sha[:12]}"
+            )
+        )
 
     receipt_json_path = out_dir / "receipt.json"
     receipt_md_path = out_dir / "receipt.md"
@@ -2195,10 +2874,24 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    active_root = (args.repo_root or REPO_ROOT).resolve()
+    active_root = active_root_raw.resolve()
     packet_candidate = args.task_packet or (
         active_root / "harness" / "runs" / args.task_id / "packet.md"
     )
+    raw_extra_protected = [
+        p
+        for p in (
+            packet_candidate,
+            args.task_packet,
+            args.red_proof_json,
+            args.dispositions_json,
+            args.debate_json,
+            args.task_manifest,
+            *(args.prior_review_json or ()),
+        )
+        if p is not None
+    ]
+    extra_protected_strs = sorted({str(Path(os.path.abspath(p))) for p in raw_extra_protected})
     expected_root_id = task_runner.extract_root_task_id(
         task_packet=packet_candidate,
         task_manifest=args.task_manifest,
@@ -2306,6 +2999,7 @@ def main(argv: list[str] | None = None) -> int:
             receipt["verifier_path"] = str(args.verifier_json.resolve())
         if args.review_json is not None:
             receipt["review_path"] = str(args.review_json.resolve())
+        receipt["extra_protected_paths"] = extra_protected_strs
 
         if receipt_json_path.exists() or receipt_md_path.exists():
             print(
@@ -2409,22 +3103,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[receipt] conclusion={receipt['conclusion']} out={out_dir}")
 
     if receipt["conclusion"] == "VERIFIED":
-        extra_protected = [
-            p
-            for p in (
-                packet_candidate,
-                args.task_packet,
-                args.red_proof_json,
-                args.dispositions_json,
-                args.debate_json,
-                args.task_manifest,
-                *(args.prior_review_json or ()),
-            )
-            if p is not None
-        ]
         try:
             cleanup_verified_frozen_trees(
-                repo_root=active_root,
+                repo_root=active_root_raw,
                 task_id=args.task_id,
                 out_dir=out_dir,
                 receipt_data=receipt,
@@ -2432,7 +3113,7 @@ def main(argv: list[str] | None = None) -> int:
                 review_path=args.review_json,
                 ledger_path=ledger_path,
                 tracker_path=tracker_path,
-                extra_protected_paths=extra_protected,
+                extra_protected_paths=[Path(p) for p in extra_protected_strs],
             )
         except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
             print(

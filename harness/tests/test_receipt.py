@@ -4468,3 +4468,464 @@ def test_cleanup_skips_when_concurrent_g4_reservation_appears_inside_lock(
     assert Path(fx["run_src"]).is_dir()
     assert Path(fx["run_guard"]).is_dir()
 
+
+def test_h8b_cleanup_cli_refuses_junctioned_harness_runs_attempt_and_repo_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """H8B P1-001/P2-001: --cleanup-frozen-only refuses junctioned harness, runs, attempt_dir, and repo_root."""
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    def _build_external_published_task(
+        *,
+        runs_dir: Path,
+        task_id: str,
+        out_dir_override: Path | None = None,
+    ) -> dict[str, Path]:
+        cand = "2" * 40
+        base = "1" * 40
+        ext_run = runs_dir / task_id
+        ext_att = ext_run / "attempts" / f"a1-{cand[:12]}"
+        ext_run_src = ext_run / "frozen" / "topstep-chart-app"
+        ext_att_src = ext_att / "frozen" / "topstep-chart-app"
+        ext_run_src.mkdir(parents=True, exist_ok=True)
+        ext_att_src.mkdir(parents=True, exist_ok=True)
+
+        run_sentinel = ext_run_src / "sentinel.txt"
+        att_sentinel = ext_att_src / "sentinel.txt"
+        run_sentinel.write_text("KEEP_RUN\n", encoding="utf-8")
+        att_sentinel.write_text("KEEP_ATT\n", encoding="utf-8")
+
+        v_path = ext_run / "verifier.json"
+        r_path = ext_att / "consolidated-review.json"
+        v_path.write_text(json.dumps(_verifier(cand, status="VERIFIED", phase=1)), encoding="utf-8")
+        r_path.write_text(json.dumps(_review(cand)), encoding="utf-8")
+
+        led_path = ext_run / "ledger.json"
+        led = task_runner.init_or_load_ledger(
+            led_path, root_task_id=task_id, base_sha=base, budget_usd=6.0
+        )
+        led["state"] = "VERIFIED"
+        led["candidate_sha"] = cand
+        task_runner._append_event(led, "G5_VERIFIED", {"candidate_sha": cand})
+        task_runner.save_ledger(led_path, led)
+
+        trk_path = ext_run / "g4-tracker.json"
+        trk = task_runner.load_g4_tracker(trk_path, task_id=task_id)
+        task_runner.save_g4_tracker(trk_path, trk)
+
+        out_dir = out_dir_override or ext_att
+        out_dir.mkdir(parents=True, exist_ok=True)
+        receipt_payload = {
+            "schema_version": 1,
+            "task_id": task_id,
+            "phase": 1,
+            "base_sha": base,
+            "candidate_sha": cand,
+            "generated_at_utc": "2026-11-28T00:00:00+00:00",
+            "is_bugfix": False,
+            "behavior_summary": "H8B junction containment test.",
+            "gates": {"red_to_green": "NOT_APPLICABLE", "verifier": "PASSED", "review": "PASSED"},
+            "red_to_green_detail": "",
+            "commands_summary": ["pytest -q"],
+            "review_summary": {"review_backend": "codex", "passes_completed": 2, "unresolved_blocking": []},
+            "debate_summary": {},
+            "artifact_hashes": {},
+            "failures": [],
+            "blockers": [],
+            "conclusion": "VERIFIED",
+        }
+        (out_dir / "receipt.json").write_text(json.dumps(receipt_payload), encoding="utf-8")
+        (out_dir / "receipt.md").write_text(
+            receipt_mod.render_receipt_markdown(receipt_payload), encoding="utf-8"
+        )
+        return {
+            "receipt_json": out_dir / "receipt.json",
+            "run_sentinel": run_sentinel,
+            "att_sentinel": att_sentinel,
+        }
+
+    # Case 1: junctioned harness -> outside_store
+    c1 = tmp_path / "case_harness"
+    repo1 = c1 / "repo"
+    repo1.mkdir(parents=True)
+    ext1 = c1 / "outside_store"
+    info1 = _build_external_published_task(runs_dir=ext1 / "runs", task_id="H8B-J-HARN")
+    _create_dir_link(repo1 / "harness", ext1)
+    log_receipt1 = (
+        repo1 / "harness" / "runs" / "H8B-J-HARN" / "attempts" / f"a1-{'2' * 12}" / "receipt.json"
+    )
+    capsys.readouterr()
+    rc1 = receipt_mod.main(["--cleanup-frozen-only", "--receipt-json", str(log_receipt1)])
+    out1 = capsys.readouterr().out
+    assert rc1 == 2
+    assert "status=REFUSED" in out1
+    assert info1["run_sentinel"].read_text(encoding="utf-8") == "KEEP_RUN\n"
+    assert info1["att_sentinel"].read_text(encoding="utf-8") == "KEEP_ATT\n"
+
+    # Case 2: junctioned harness/runs -> outside_store
+    c2 = tmp_path / "case_runs_direct"
+    repo2 = c2 / "repo"
+    (repo2 / "harness").mkdir(parents=True)
+    ext2 = c2 / "outside_store"
+    info2 = _build_external_published_task(runs_dir=ext2, task_id="H8B-J-RUNS1")
+    _create_dir_link(repo2 / "harness" / "runs", ext2)
+    log_receipt2 = (
+        repo2 / "harness" / "runs" / "H8B-J-RUNS1" / "attempts" / f"a1-{'2' * 12}" / "receipt.json"
+    )
+    capsys.readouterr()
+    rc2 = receipt_mod.main(["--cleanup-frozen-only", "--receipt-json", str(log_receipt2)])
+    out2 = capsys.readouterr().out
+    assert rc2 == 2
+    assert "status=REFUSED" in out2
+    assert info2["run_sentinel"].read_text(encoding="utf-8") == "KEEP_RUN\n"
+    assert info2["att_sentinel"].read_text(encoding="utf-8") == "KEEP_ATT\n"
+
+    # Case 3: junctioned harness/runs -> outside_store/harness/runs (tricks .resolve() inference!)
+    c3 = tmp_path / "case_runs_nested"
+    repo3 = c3 / "repo"
+    (repo3 / "harness").mkdir(parents=True)
+    ext3 = c3 / "outside_store"
+    ext3_runs = ext3 / "harness" / "runs"
+    info3 = _build_external_published_task(runs_dir=ext3_runs, task_id="H8B-J-RUNS2")
+    _create_dir_link(repo3 / "harness" / "runs", ext3_runs)
+    log_receipt3 = (
+        repo3 / "harness" / "runs" / "H8B-J-RUNS2" / "attempts" / f"a1-{'2' * 12}" / "receipt.json"
+    )
+    capsys.readouterr()
+    rc3 = receipt_mod.main(["--cleanup-frozen-only", "--receipt-json", str(log_receipt3)])
+    out3 = capsys.readouterr().out
+    assert rc3 == 2
+    assert "status=REFUSED" in out3
+    assert info3["run_sentinel"].read_text(encoding="utf-8") == "KEEP_RUN\n"
+    assert info3["att_sentinel"].read_text(encoding="utf-8") == "KEEP_ATT\n"
+
+    # Case 4: junctioned attempt_dir -> outside_attempt
+    c4 = tmp_path / "case_attempt"
+    repo4 = c4 / "repo"
+    task4 = "H8B-J-ATT"
+    cand4 = "2" * 40
+    base4 = "1" * 40
+    run4 = repo4 / "harness" / "runs" / task4
+    att_parent4 = run4 / "attempts"
+    att_parent4.mkdir(parents=True)
+    ext4 = c4 / "outside_attempt"
+    ext4_src = ext4 / "frozen" / "topstep-chart-app"
+    ext4_src.mkdir(parents=True)
+    ext4_sentinel = ext4_src / "sentinel.txt"
+    ext4_sentinel.write_text("KEEP_EXT_ATT\n", encoding="utf-8")
+    (run4 / "verifier.json").write_text(
+        json.dumps(_verifier(cand4, status="VERIFIED", phase=1)), encoding="utf-8"
+    )
+    (ext4 / "consolidated-review.json").write_text(json.dumps(_review(cand4)), encoding="utf-8")
+    led4_path = run4 / "ledger.json"
+    led4 = task_runner.init_or_load_ledger(led4_path, root_task_id=task4, base_sha=base4, budget_usd=6.0)
+    led4["state"] = "VERIFIED"
+    led4["candidate_sha"] = cand4
+    task_runner._append_event(led4, "G5_VERIFIED", {"candidate_sha": cand4})
+    task_runner.save_ledger(led4_path, led4)
+    trk4_path = run4 / "g4-tracker.json"
+    task_runner.save_g4_tracker(trk4_path, task_runner.load_g4_tracker(trk4_path, task_id=task4))
+    rec4 = {
+        "schema_version": 1,
+        "task_id": task4,
+        "phase": 1,
+        "base_sha": base4,
+        "candidate_sha": cand4,
+        "generated_at_utc": "2026-11-28T00:00:00+00:00",
+        "is_bugfix": False,
+        "behavior_summary": "H8B junctioned attempt test.",
+        "gates": {"red_to_green": "NOT_APPLICABLE", "verifier": "PASSED", "review": "PASSED"},
+        "red_to_green_detail": "",
+        "commands_summary": ["pytest -q"],
+        "review_summary": {"review_backend": "codex", "passes_completed": 2, "unresolved_blocking": []},
+        "debate_summary": {},
+        "artifact_hashes": {},
+        "failures": [],
+        "blockers": [],
+        "conclusion": "VERIFIED",
+    }
+    (ext4 / "receipt.json").write_text(json.dumps(rec4), encoding="utf-8")
+    (ext4 / "receipt.md").write_text(receipt_mod.render_receipt_markdown(rec4), encoding="utf-8")
+    _create_dir_link(att_parent4 / f"a1-{cand4[:12]}", ext4)
+    log_receipt4 = att_parent4 / f"a1-{cand4[:12]}" / "receipt.json"
+    capsys.readouterr()
+    rc4 = receipt_mod.main(["--cleanup-frozen-only", "--receipt-json", str(log_receipt4)])
+    out4 = capsys.readouterr().out
+    assert rc4 == 2
+    assert "status=REFUSED" in out4
+    assert ext4_sentinel.read_text(encoding="utf-8") == "KEEP_EXT_ATT\n"
+
+    # Case 5: --repo-root itself is a junction pointing to real_repo
+    c5 = tmp_path / "case_repo_root"
+    real_repo5 = c5 / "real_repo"
+    info5 = _build_external_published_task(
+        runs_dir=real_repo5 / "harness" / "runs", task_id="H8B-J-REPO"
+    )
+    repo_link5 = c5 / "repo_junction"
+    _create_dir_link(repo_link5, real_repo5)
+    log_receipt5 = (
+        repo_link5 / "harness" / "runs" / "H8B-J-REPO" / "attempts" / f"a1-{'2' * 12}" / "receipt.json"
+    )
+    capsys.readouterr()
+    rc5 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(log_receipt5),
+            "--repo-root",
+            str(repo_link5),
+        ]
+    )
+    out5 = capsys.readouterr().out
+    assert rc5 == 2
+    assert "status=REFUSED" in out5
+    assert info5["run_sentinel"].read_text(encoding="utf-8") == "KEEP_RUN\n"
+    assert info5["att_sentinel"].read_text(encoding="utf-8") == "KEEP_ATT\n"
+
+
+def test_h8b_cleanup_cli_returns_nonzero_2_on_refused_target(tmp_path: Path) -> None:
+    """H8B P2-001: --cleanup-frozen-only returns exit code 2 when any frozen target is REFUSED."""
+    from harness.scripts import receipt as receipt_mod
+
+    fx = _setup_frozen_cleanup_fixture(tmp_path, task_id="H8B-RET2")
+    out_dir = Path(fx["run_src"]) / "evidence"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fx["att_dir"] = out_dir
+    _publish_verified_frozen_fixture(fx, task_id="H8B-RET2")
+
+    rc = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+            "--repo-root",
+            str(fx["repo"]),
+        ]
+    )
+    assert rc == 2
+    report = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert report["status"] == "REFUSED"
+    assert report["refused_count"] >= 1
+    assert Path(fx["run_src"]).is_dir()
+    assert (out_dir / "receipt.json").is_file()
+
+
+def test_h8b_cleanup_cross_task_ledger_and_foreign_hint_isolated_plus_blank_sha(
+    tmp_path: Path,
+) -> None:
+    """H8B P1-002: Reject cross-task ledgers, foreign TASK-ACTIVE hints, and blank/invalid candidate_sha."""
+    import shutil
+
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    fx_old = _setup_frozen_cleanup_fixture(tmp_path / "shared", task_id="TASK-OLD")
+    repo = Path(fx_old["repo"])
+    out_old = _publish_verified_frozen_fixture(fx_old, task_id="TASK-OLD")
+
+    # Active sibling task in-flight with custom a-ledger.json and active G4 reservation
+    act_cand = "9" * 40
+    act_base = "8" * 40
+    act_run = repo / "harness" / "runs" / "TASK-ACTIVE"
+    act_att = act_run / "attempts" / f"a1-{act_cand[:12]}"
+    act_run_src = act_run / "frozen" / "topstep-chart-app"
+    act_att_src = act_att / "frozen" / "topstep-chart-app"
+    act_run_src.mkdir(parents=True, exist_ok=True)
+    act_att_src.mkdir(parents=True, exist_ok=True)
+    (act_run_src / "active.txt").write_text("KEEP_ACTIVE_RUN\n", encoding="utf-8")
+    (act_att_src / "active.txt").write_text("KEEP_ACTIVE_ATT\n", encoding="utf-8")
+    act_v = act_run / "verifier.json"
+    act_v.write_text(json.dumps(_verifier(act_cand, status="VERIFIED", phase=1)), encoding="utf-8")
+
+    act_led_path = act_run / "a-ledger.json"
+    act_led = task_runner.init_or_load_ledger(
+        act_led_path, root_task_id="TASK-ACTIVE", base_sha=act_base, budget_usd=6.0
+    )
+    act_led["state"] = "REVIEW_FROZEN_G4"
+    act_led["candidate_sha"] = act_cand
+    act_led["active_g4_reservations"] = {"res-act": {"candidate_sha": act_cand}}
+    task_runner.save_ledger(act_led_path, act_led)
+
+    # Also create a VERIFIED unrelated task with custom a-ledger.json to verify cross-task VERIFIED ledger rejection
+    other_run = repo / "harness" / "runs" / "TASK-OTHER"
+    other_src = other_run / "frozen" / "topstep-chart-app"
+    other_src.mkdir(parents=True, exist_ok=True)
+    (other_src / "other.txt").write_text("KEEP_OTHER\n", encoding="utf-8")
+    other_led_path = other_run / "a-ledger.json"
+    other_led = task_runner.init_or_load_ledger(
+        other_led_path, root_task_id="TASK-OTHER", base_sha=act_base, budget_usd=6.0
+    )
+    other_led["state"] = "VERIFIED"
+    other_led["candidate_sha"] = str(fx_old["cand"])
+    task_runner._append_event(other_led, "G5_VERIFIED", {"candidate_sha": str(fx_old["cand"])})
+    task_runner.save_ledger(other_led_path, other_led)
+
+    # 1. Mismatched --ledger (both in-flight TASK-ACTIVE and VERIFIED TASK-OTHER)
+    for bad_led in (act_led_path, other_led_path):
+        rc_led = receipt_mod.main(
+            [
+                "--cleanup-frozen-only",
+                "--receipt-json",
+                str(out_old / "receipt.json"),
+                "--ledger",
+                str(bad_led),
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        assert rc_led == 2
+        rep_led = json.loads((out_old / "frozen-cleanup.json").read_text(encoding="utf-8"))
+        assert rep_led["status"] in {"SKIPPED", "REFUSED"}
+        assert (act_run_src / "active.txt").is_file()
+        assert (act_att_src / "active.txt").is_file()
+        assert (other_src / "other.txt").is_file()
+
+    # 2. Foreign verifier_path hint pointing into TASK-ACTIVE (and TASK-OTHER)
+    orig_rec_bytes = (out_old / "receipt.json").read_bytes()
+    rec_with_foreign_v = json.loads(orig_rec_bytes.decode("utf-8"))
+    rec_with_foreign_v["verifier_path"] = str(act_v)
+    (out_old / "receipt.json").write_text(json.dumps(rec_with_foreign_v), encoding="utf-8")
+    rc_fv = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_old / "receipt.json"),
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc_fv == 2
+    rep_fv = json.loads((out_old / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert rep_fv["status"] in {"SKIPPED", "REFUSED"}
+    assert (act_run_src / "active.txt").is_file()
+    assert (act_att_src / "active.txt").is_file()
+
+    # 3. Foreign out_dir inside TASK-ACTIVE for task_id=TASK-OLD
+    foreign_out = act_att / "foreign_receipt_out"
+    foreign_out.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(str(out_old / "receipt.md"), str(foreign_out / "receipt.md"))
+    rec_valid = json.loads(orig_rec_bytes.decode("utf-8"))
+    (foreign_out / "receipt.json").write_text(json.dumps(rec_valid), encoding="utf-8")
+    rep_fout = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=repo,
+        task_id="TASK-OLD",
+        out_dir=foreign_out,
+        receipt_data=rec_valid,
+        ledger_path=Path(fx_old["led_path"]),
+        tracker_path=Path(fx_old["trk_path"]),
+    )
+    assert rep_fout["status"] in {"SKIPPED", "REFUSED"}
+    assert (act_run_src / "active.txt").is_file()
+    assert (act_att_src / "active.txt").is_file()
+
+    # 4. Blank or invalid candidate_sha on receipt.json -> SKIPPED
+    for bad_sha in ("", "   ", "not-a-sha"):
+        bad_rec = dict(rec_valid)
+        bad_rec["candidate_sha"] = bad_sha
+        (out_old / "receipt.json").write_text(json.dumps(bad_rec), encoding="utf-8")
+        rc_sha = receipt_mod.main(
+            [
+                "--cleanup-frozen-only",
+                "--receipt-json",
+                str(out_old / "receipt.json"),
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        assert rc_sha == 2
+        rep_sha = json.loads((out_old / "frozen-cleanup.json").read_text(encoding="utf-8"))
+        assert rep_sha["status"] == "SKIPPED"
+        assert Path(fx_old["att_src"]).is_dir()
+        assert Path(fx_old["run_src"]).is_dir()
+
+
+def test_h8b_cleanup_retry_preserves_extra_protected_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8B P1-003: Persist extra_protected_paths and honor them on flagless --cleanup-frozen-only retry."""
+    from harness.scripts import receipt as receipt_mod
+
+    fx = _setup_frozen_cleanup_fixture(tmp_path, task_id="H8B-PROT-RETRY")
+    out_dir = Path(fx["att_dir"])
+
+    disp_inside = Path(fx["run_src"]) / "evidence" / "dispositions.json"
+    disp_inside.parent.mkdir(parents=True, exist_ok=True)
+    disp_inside.write_text(json.dumps({"dispositions": []}), encoding="utf-8")
+
+    manifest_inside = Path(fx["run_src"]) / "evidence" / "task-manifest.json"
+    manifest_inside.write_text(
+        json.dumps(
+            {
+                "task_id": "H8B-PROT-RETRY",
+                "is_bugfix": False,
+                "base_sha": str(fx["base"]),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    orig_cleanup = receipt_mod.cleanup_readonly_tree
+
+    def _fail_on_att(path: Path) -> None:
+        if path.resolve() == Path(fx["att_src"]).resolve():
+            raise OSError("simulated transient lock on attempt frozen tree")
+        orig_cleanup(path)
+
+    monkeypatch.setattr(receipt_mod, "cleanup_readonly_tree", _fail_on_att)
+    rc = receipt_mod.main(
+        [
+            "--task-id",
+            "H8B-PROT-RETRY",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx["base"]),
+            "--candidate-sha",
+            str(fx["cand"]),
+            "--verifier-json",
+            str(fx["v_path"]),
+            "--review-json",
+            str(fx["r_path"]),
+            "--dispositions-json",
+            str(disp_inside),
+            "--task-manifest",
+            str(manifest_inside),
+            "--ledger",
+            str(fx["led_path"]),
+            "--repo-root",
+            str(fx["repo"]),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    monkeypatch.undo()
+
+    assert rc == 0
+    rec_json = json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))
+    fc_init = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert "extra_protected_paths" in rec_json
+    assert "extra_protected_paths" in fc_init
+    assert str(disp_inside.resolve()) in [str(Path(p).resolve()) for p in rec_json["extra_protected_paths"]]
+    assert str(manifest_inside.resolve()) in [str(Path(p).resolve()) for p in rec_json["extra_protected_paths"]]
+    assert disp_inside.is_file()
+    assert manifest_inside.is_file()
+    assert Path(fx["att_src"]).is_dir()
+
+    # Flagless retry must still protect disp_inside & manifest_inside and return rc == 2 (REFUSED)
+    retry_rc = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+        ]
+    )
+    assert retry_rc == 2
+    fc_retry = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert fc_retry["status"] == "REFUSED"
+    assert fc_retry["refused_count"] == 1
+    assert disp_inside.is_file()
+    assert manifest_inside.is_file()
+    assert Path(fx["run_src"]).is_dir()
+    assert not Path(fx["att_src"]).exists()
+
