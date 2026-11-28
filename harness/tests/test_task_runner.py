@@ -4214,6 +4214,362 @@ def test_h4b_reclaim_p2_002_raw_log_write_failed_blocks_stage_c_and_stage_b(
     )
 
 
+def _make_split_packet_and_readiness(
+    root: Path,
+    template_pkt: Path,
+    *,
+    root_task_id: str,
+    task_id: str,
+    packet_version: int,
+    budget_usd: float = 6.0,
+) -> tuple[Path, Path]:
+    pkt_text = (
+        template_pkt.read_text(encoding="utf-8")
+        .replace("- **Root Task ID**: `T-RUN-01`", f"- **Root Task ID**: `{root_task_id}`")
+        .replace("- **Task ID**: `T-RUN-01`", f"- **Task ID**: `{task_id}`")
+        .replace("- **Packet Version**: `1`", f"- **Packet Version**: `{packet_version}`")
+        .replace("- **Budget USD**: `6.00`", f"- **Budget USD**: `{budget_usd:.2f}`")
+    )
+    pkt_path = root / f"packet_{task_id}_v{packet_version}.md"
+    pkt_path.write_text(pkt_text, encoding="utf-8")
+    r_path = root / f"readiness_{task_id}_v{packet_version}.json"
+    rc = brief_gate.main(
+        ["--packet", str(pkt_path), "--repo-root", str(root), "--out", str(r_path)]
+    )
+    assert rc == 0
+    return pkt_path, r_path
+
+
+def test_h5_reached_cap_forces_split_replan_and_escalates_on_second_cap_increase(
+    tmp_path: Path,
+) -> None:
+    """H5: Reached cap requires split replan, allows max 1 human cap increase, 2nd -> ESCALATE_TO_HUMAN."""
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    ledger_path = tmp_path / "harness" / "runs" / "ROOT" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="ROOT", base_sha=base_sha, budget_usd=6.0
+    )
+    assert led["human_cap_increases_used"] == 0
+    assert led["split_replan_history"] == []
+
+    led["total_candidates"] = 6
+    led["state"] = "PAUSED_BUDGET"
+    task_runner.save_ledger(ledger_path, led)
+
+    # 1. Reached cap + unchanged task_id ('ROOT') -> refused (rc == 2), caps & state untouched.
+    pkt_unchanged, r_unchanged = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT", task_id="ROOT", packet_version=2, budget_usd=6.0
+    )
+    led_unch, rc_unch, msg_unch = task_runner.record_replan(
+        ledger_path,
+        r_unchanged,
+        packet_path=pkt_unchanged,
+        human_approved=True,
+        max_total_candidates=7,
+        repo_root=tmp_path,
+    )
+    assert rc_unch == 2
+    assert "splits the packet" in msg_unch
+    assert led_unch["state"] == "PAUSED_BUDGET"
+    assert led_unch["human_cap_increases_used"] == 0
+    assert led_unch["circuit_breakers"]["max_total_candidates_per_root_task"] == 6
+    assert led_unch["split_replan_history"] == []
+
+    # 2. Invalid split_children on split packet ROOT-PART-A -> refused (rc == 2), no mutation.
+    pkt_part_a, r_part_a = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT",
+        task_id="ROOT-PART-A",
+        packet_version=2,
+        budget_usd=6.0,
+    )
+    bad_children_cases = [
+        [],
+        ["ROOT", "ROOT-PART-A"],
+        ["ROOT-PART-B"],
+        ["ROOT-PART-A", "ROOT-PART-A"],
+        ["../escape", "ROOT-PART-A"],
+    ]
+    for bad_children in bad_children_cases:
+        led_bad, rc_bad, _ = task_runner.record_replan(
+            ledger_path,
+            r_part_a,
+            packet_path=pkt_part_a,
+            human_approved=True,
+            max_total_candidates=7,
+            split_children=bad_children,
+            repo_root=tmp_path,
+        )
+        assert rc_bad == 2
+        assert led_bad["state"] == "PAUSED_BUDGET"
+        assert led_bad["human_cap_increases_used"] == 0
+        assert led_bad["circuit_breakers"]["max_total_candidates_per_root_task"] == 6
+
+    # Invalid split_children even when not requires_split -> still rejected (rc == 2).
+    clean_ledger_path = tmp_path / "harness" / "runs" / "ROOT-CLEAN" / "ledger.json"
+    clean_led = task_runner.init_or_load_ledger(
+        clean_ledger_path, root_task_id="ROOT-CLEAN", base_sha=base_sha, budget_usd=6.0
+    )
+    clean_led["state"] = "NEEDS_REPLAN"
+    task_runner.save_ledger(clean_ledger_path, clean_led)
+    pkt_clean_v2, r_clean_v2 = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-CLEAN",
+        task_id="ROOT-CLEAN-A",
+        packet_version=2,
+        budget_usd=6.0,
+    )
+    _, rc_bad_clean, _ = task_runner.record_replan(
+        clean_ledger_path,
+        r_clean_v2,
+        packet_path=pkt_clean_v2,
+        human_approved=True,
+        split_children=["ROOT-CLEAN", "ROOT-CLEAN-A"],
+        repo_root=tmp_path,
+    )
+    assert rc_bad_clean == 2
+    assert task_runner.load_ledger(clean_ledger_path)["state"] == "NEEDS_REPLAN"
+
+    # 3. Valid structured split replan via CLI (1st cap increase) -> succeeds (rc == 0).
+    rc_split_cli = task_runner.main(
+        [
+            "record-replan",
+            "--ledger",
+            str(ledger_path),
+            "--readiness",
+            str(r_part_a),
+            "--packet",
+            str(pkt_part_a),
+            "--human-approved",
+            "--max-total-candidates",
+            "7",
+            "--split-children",
+            "ROOT-PART-A,ROOT-PART-B",
+            "--split-reason",
+            "Isolate H5 failure mode",
+            "--repo-root",
+            str(tmp_path),
+        ]
+    )
+    assert rc_split_cli == 0
+    after_split = task_runner.load_ledger(ledger_path)
+    assert after_split["state"] == "ACTIVE_PEER_G1"
+    assert after_split["task_id"] == "ROOT-PART-A"
+    assert after_split["human_cap_increases_used"] == 1
+    assert after_split["circuit_breakers"]["max_total_candidates_per_root_task"] == 7
+    assert len(after_split["split_replan_history"]) == 1
+    hist = after_split["split_replan_history"][0]
+    assert hist["from_task_id"] == "ROOT"
+    assert hist["to_task_id"] == "ROOT-PART-A"
+    assert hist["split_children"] == ["ROOT-PART-A", "ROOT-PART-B"]
+    assert hist["split_reason"] == "Isolate H5 failure mode"
+    assert hist["cap_increased"] is True
+
+    # 4a. Second human-approved cap increase (--max-g4-rounds 8) -> ESCALATE_TO_HUMAN (rc == 2).
+    pkt_part_c, r_part_c = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT",
+        task_id="ROOT-PART-C",
+        packet_version=3,
+        budget_usd=6.0,
+    )
+    rc_esc_g4 = task_runner.main(
+        [
+            "record-replan",
+            "--ledger",
+            str(ledger_path),
+            "--readiness",
+            str(r_part_c),
+            "--packet",
+            str(pkt_part_c),
+            "--human-approved",
+            "--max-g4-rounds",
+            "8",
+            "--split-children",
+            "ROOT-PART-C",
+            "--repo-root",
+            str(tmp_path),
+        ]
+    )
+    assert rc_esc_g4 == 2
+    escalated = task_runner.load_ledger(ledger_path)
+    assert escalated["state"] == "ESCALATE_TO_HUMAN"
+    assert escalated["human_cap_increases_used"] == 1
+    assert escalated["circuit_breakers"]["max_g4_rounds_per_root_task"] == 6
+    assert escalated["task_id"] == "ROOT-PART-A"
+    assert any(ev.get("kind") == "ESCALATE_TO_HUMAN" for ev in escalated["events"])
+
+    # 4b. Second human-approved cap increase via budget_usd raise -> ESCALATE_TO_HUMAN (rc == 2).
+    budget_ledger_path = tmp_path / "harness" / "runs" / "ROOT-BUDGET" / "ledger.json"
+    b_led = task_runner.init_or_load_ledger(
+        budget_ledger_path, root_task_id="ROOT-BUDGET", base_sha=base_sha, budget_usd=6.0
+    )
+    b_led["total_candidates"] = 6
+    b_led["state"] = "PAUSED_BUDGET"
+    task_runner.save_ledger(budget_ledger_path, b_led)
+
+    pkt_b_a, r_b_a = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-BUDGET",
+        task_id="ROOT-BUDGET-A",
+        packet_version=2,
+        budget_usd=6.0,
+    )
+    _, rc_b1, msg_b1 = task_runner.record_replan(
+        budget_ledger_path,
+        r_b_a,
+        packet_path=pkt_b_a,
+        human_approved=True,
+        max_total_candidates=7,
+        split_children=["ROOT-BUDGET-A"],
+        repo_root=tmp_path,
+    )
+    assert rc_b1 == 0, msg_b1
+    assert task_runner.load_ledger(budget_ledger_path)["human_cap_increases_used"] == 1
+
+    pkt_b_c, r_b_c = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-BUDGET",
+        task_id="ROOT-BUDGET-C",
+        packet_version=3,
+        budget_usd=10.0,
+    )
+    led_b2, rc_b2, msg_b2 = task_runner.record_replan(
+        budget_ledger_path,
+        r_b_c,
+        packet_path=pkt_b_c,
+        human_approved=True,
+        split_children=["ROOT-BUDGET-C"],
+        repo_root=tmp_path,
+    )
+    assert rc_b2 == 2
+    assert "ESCALATE_TO_HUMAN" in msg_b2
+    assert led_b2["state"] == "ESCALATE_TO_HUMAN"
+    assert led_b2["human_cap_increases_used"] == 1
+    assert led_b2["budget_limit_usd"] == pytest.approx(6.0)
+    assert any(ev.get("kind") == "ESCALATE_TO_HUMAN" for ev in led_b2["events"])
+
+
+def test_h5_escalate_to_human_is_terminal_and_corrupt_fields_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ESCALATE_TO_HUMAN refuses dispatch/replan/peer/gate/G4; corrupt H5 ledger fields raise."""
+    from harness.scripts import codex_room_review
+
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    ledger_path = tmp_path / "harness" / "runs" / "ROOT-TERM" / "ledger.json"
+    task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="ROOT-TERM", base_sha=base_sha, budget_usd=6.0
+    )
+
+    # Backfill check on legacy ledger missing H5 fields.
+    raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+    raw.pop("human_cap_increases_used", None)
+    raw.pop("split_replan_history", None)
+    ledger_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    loaded = task_runner.load_ledger(ledger_path)
+    assert loaded["human_cap_increases_used"] == 0
+    assert loaded["split_replan_history"] == []
+
+    # Transition to ESCALATE_TO_HUMAN and verify all mutating entrypoints refuse (rc == 2).
+    (tmp_path / "backend" / "app" / "feature.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git(tmp_path, "add", "backend/app/feature.py")
+    _git(tmp_path, "commit", "-m", "cand for terminal check")
+    cand_sha = _git(tmp_path, "rev-parse", "HEAD")
+
+    loaded["state"] = "ESCALATE_TO_HUMAN"
+    loaded["candidate_sha"] = cand_sha
+    loaded["total_candidates"] = 6
+    loaded["g4_rounds_total"] = 6
+    loaded["human_cap_increases_used"] = 1
+    task_runner.save_ledger(ledger_path, loaded)
+
+    pkt_a, r_a = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-TERM", task_id="ROOT-TERM-A", packet_version=2
+    )
+    ok_disp, led_disp, rc_disp, _ = task_runner.check_dispatch(
+        ledger_path, r_a, pkt_a, "gemini-4-hydrogen-high", repo_root=tmp_path
+    )
+    assert ok_disp is False and rc_disp == 2
+    assert led_disp["state"] == "ESCALATE_TO_HUMAN"
+
+    led_rep, rc_rep, msg_rep = task_runner.record_replan(
+        ledger_path,
+        r_a,
+        packet_path=pkt_a,
+        human_approved=True,
+        split_children=["ROOT-TERM-A"],
+        repo_root=tmp_path,
+    )
+    assert rc_rep == 2
+    assert "ESCALATE_TO_HUMAN" in msg_rep
+    assert led_rep["state"] == "ESCALATE_TO_HUMAN"
+
+    out_peer, led_peer, rc_peer = task_runner.record_peer_outcome(
+        ledger_path,
+        signal="CANDIDATE_READY",
+        candidate_sha=cand_sha,
+        readiness_path=r_a,
+        packet_path=pkt_a,
+        repo_root=tmp_path,
+    )
+    assert out_peer == "ESCALATE_TO_HUMAN" and rc_peer == 2
+    assert led_peer["state"] == "ESCALATE_TO_HUMAN"
+    assert led_peer["total_candidates"] == 6
+
+    led_gate, rc_gate = task_runner.record_gate_outcome(
+        ledger_path, gate="G4", outcome="CHANGES_REQUESTED", candidate_sha=cand_sha
+    )
+    assert rc_gate == 2
+    assert led_gate["state"] == "ESCALATE_TO_HUMAN"
+    assert led_gate["g4_rounds_total"] == 6
+
+    # G4 codex_room_review refuses execution and does not overwrite ESCALATE_TO_HUMAN.
+    capsys.readouterr()
+    rc_g4_cli = codex_room_review.main(
+        [
+            "--task-id",
+            "ROOT-TERM",
+            "--commit",
+            cand_sha,
+            "--base",
+            base_sha,
+            "--repo-root",
+            str(tmp_path),
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(tmp_path / "g4_out_escalated"),
+        ]
+    )
+    g4_stderr = capsys.readouterr().err
+    assert rc_g4_cli == 2
+    assert "ESCALATE_TO_HUMAN" in g4_stderr
+    assert task_runner.load_ledger(ledger_path)["state"] == "ESCALATE_TO_HUMAN"
+
+    # Corrupt H5 fields raise ValueError on load_ledger.
+    corrupt_cases: list[tuple[str, object]] = [
+        ("human_cap_increases_used", True),
+        ("human_cap_increases_used", -1),
+        ("human_cap_increases_used", "1"),
+        ("split_replan_history", "not-a-list"),
+        ("split_replan_history", ["not-a-dict"]),
+    ]
+    base_snapshot = json.loads(ledger_path.read_text(encoding="utf-8"))
+    for field, bad_val in corrupt_cases:
+        corrupt = dict(base_snapshot)
+        corrupt[field] = bad_val
+        ledger_path.write_text(json.dumps(corrupt, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            task_runner.load_ledger(ledger_path)
+
+
+
 
 
 

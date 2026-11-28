@@ -6411,6 +6411,45 @@ def test_receipt_cli_verify_red_proof_flag_runs_reexecution(tmp_path: Path) -> N
     assert receipt_json["red_proof_verification"]["overlaid_test_files"] == ["tests/test_bug.py"]
 
 
+def test_g5_receipt_blocks_escalate_to_human_ledger(tmp_path: Path) -> None:
+    """H5: receipt.py returns BLOCKED (exit 2) when ledger state is ESCALATE_TO_HUMAN."""
+    from harness.scripts import task_runner
+
+    base = "1" * 40
+    cand = "2" * 40
+    escalated_ledger = {
+        "schema_version": 2,
+        "root_task_id": "H5-ESC-G5",
+        "task_id": "H5-ESC-G5-A",
+        "packet_version": 2,
+        "base_sha": base,
+        "candidate_sha": cand,
+        "state": "ESCALATE_TO_HUMAN",
+        "total_candidates": 6,
+        "candidates_in_packet": 1,
+        "g4_rounds_total": 2,
+        "g4_rounds_in_packet": 1,
+        "human_cap_increases_used": 1,
+        "g4_invocations_by_sha": {cand: 1},
+        "active_g4_reservations": {},
+        "circuit_breakers": dict(task_runner.DEFAULT_CIRCUIT_BREAKERS),
+    }
+
+    res = evaluate_receipt(
+        task_id="H5-ESC-G5",
+        phase=1,
+        base_sha=base,
+        candidate_sha=cand,
+        verifier_data=_verifier(cand),
+        review_data=_review(cand),
+        ledger_data=escalated_ledger,
+        require_ledger=True,
+    )
+    assert res["conclusion"] == "BLOCKED"
+    assert any("ESCALATE_TO_HUMAN" in b for b in res["blockers"])
+
+
+
 
 
 

@@ -2301,6 +2301,7 @@ def _preflight_g4_caps(
 
     halted_states = {
         "PAUSED_BUDGET",
+        "ESCALATE_TO_HUMAN",
         "NEEDS_REPLAN",
         "BLOCKED",
         "BLOCKED_BRIEF",
@@ -2598,6 +2599,14 @@ def _preflight_g4_caps(
             print(
                 "[codex_room_review] BLOCKED: Active G4 review already in flight "
                 f"for task {args.task_id!r}.",
+                file=sys.stderr,
+            )
+            return 2, None, None
+
+        if ledger["state"] == "ESCALATE_TO_HUMAN":
+            print(
+                "[codex_room_review] ESCALATE_TO_HUMAN: Ledger state is "
+                "'ESCALATE_TO_HUMAN'; G4 refused.",
                 file=sys.stderr,
             )
             return 2, None, None
@@ -4329,7 +4338,7 @@ def _execute_after_preflight(
             return 2
         if report["review_gate_status"] in {"BLOCKED", "BLOCKED_AUTH", "BLOCKED_INFRA"}:
             return 2
-        if resulting_ledger_state in {"PAUSED_BUDGET", "STALE_RESERVATION"} or (
+        if resulting_ledger_state in {"PAUSED_BUDGET", "STALE_RESERVATION", "ESCALATE_TO_HUMAN"} or (
             report["review_gate_status"] == "PASSED"
             and resulting_ledger_state
             in {"BLOCKED", "BLOCKED_AUTH", "BLOCKED_INFRA", "NEEDS_REPLAN"}

@@ -857,7 +857,14 @@ def _evaluate_ledger_and_attempts(
         return blockers
 
     state = ledger_data.get("state")
-    halted_states = {"PAUSED_BUDGET", "BLOCKED", "BLOCKED_BRIEF", "BLOCKED_AUTH", "BLOCKED_INFRA"}
+    halted_states = {
+        "PAUSED_BUDGET",
+        "ESCALATE_TO_HUMAN",
+        "BLOCKED",
+        "BLOCKED_BRIEF",
+        "BLOCKED_AUTH",
+        "BLOCKED_INFRA",
+    }
     if state in halted_states:
         blockers.append(
             f"Task ledger is halted in state {state!r}; cannot issue VERIFIED receipt."

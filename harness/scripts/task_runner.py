@@ -416,6 +416,7 @@ def _ensure_ledger_defaults(
         "total_candidates",
         "candidates_in_packet",
         "consecutive_failed_candidates",
+        "human_cap_increases_used",
     ):
         if cnt_key not in data:
             data[cnt_key] = 0
@@ -423,6 +424,15 @@ def _ensure_ledger_defaults(
             raise ValueError(
                 f"Invalid {cnt_key!r} in ledger.json: expected non-negative int."
             )
+
+    if "split_replan_history" not in data:
+        data["split_replan_history"] = []
+    elif not isinstance(data["split_replan_history"], list) or any(
+        not isinstance(item, dict) for item in data["split_replan_history"]
+    ):
+        raise ValueError(
+            "Invalid 'split_replan_history' in ledger.json: expected list of dicts."
+        )
 
     for map_key in (
         "g4_invocations_by_sha",
@@ -1255,6 +1265,8 @@ def init_or_load_ledger(
             "last_g4_candidate_sha": None,
             "last_g4_status": None,
             "auto_replans_used": 0,
+            "human_cap_increases_used": 0,
+            "split_replan_history": [],
             "transient_retries_in_stage": 0,
             "budget_limit_usd": valid_budget,
             "spent_api_equiv_usd": 0.0,
@@ -1928,6 +1940,8 @@ def _check_dispatch_locked(
 
 
 def _apply_candidate_failure_breakers(ledger: dict[str, Any]) -> str:
+    if ledger.get("state") == "ESCALATE_TO_HUMAN":
+        return "ESCALATE_TO_HUMAN"
     breakers = ledger["circuit_breakers"]
     max_g4_root = int(breakers.get("max_g4_rounds_per_root_task", 6))
     max_g4_pkt = int(breakers.get("max_g4_rounds_per_packet_version", 3))
@@ -2106,6 +2120,8 @@ def _record_peer_outcome_locked(
     signal_payload: dict[str, Any] | None,
 ) -> tuple[str, dict[str, Any], int]:
     ledger = load_ledger(ledger_path)
+    if ledger["state"] == "ESCALATE_TO_HUMAN":
+        return "ESCALATE_TO_HUMAN", ledger, 2
     if ledger["state"] != "ACTIVE_PEER_G1":
         raise ValueError(
             f"Cannot record Peer outcome while ledger is in state {ledger['state']!r} "
@@ -2348,6 +2364,8 @@ def record_gate_outcome(
 
     with _ledger_lock(ledger_path):
         ledger = load_ledger(ledger_path)
+        if ledger["state"] == "ESCALATE_TO_HUMAN":
+            return ledger, 2
         if (
             norm_gate == "G4"
             and norm_outcome == "PASSED"
@@ -3806,6 +3824,42 @@ def has_unresolved_orphan_attempt_locks(
     return False
 
 
+def _validate_split_children(
+    split_children: Any,
+    *,
+    current_task_id: str,
+    new_task_id: str,
+) -> tuple[list[str] | None, str | None]:
+    """Validate structured split child IDs: non-empty, unique, safe, includes new_task_id, excludes current_task_id."""
+    if not isinstance(split_children, list) or not split_children:
+        return None, "split_children must be a non-empty list of child task IDs."
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_child in split_children:
+        if not isinstance(raw_child, str):
+            return None, f"Invalid split_children entry {raw_child!r}: expected non-empty string."
+        candidate = raw_child.strip()
+        try:
+            safe_child = _validate_safe_task_id(candidate, "split_children")
+        except ValueError as exc:
+            return None, str(exc)
+        if safe_child in seen:
+            return None, f"Duplicate entry {safe_child!r} in split_children."
+        seen.add(safe_child)
+        cleaned.append(safe_child)
+    if current_task_id and current_task_id in seen:
+        return (
+            None,
+            f"split_children must not include current task_id {current_task_id!r}.",
+        )
+    if new_task_id not in seen:
+        return (
+            None,
+            f"split_children must include the new split task_id {new_task_id!r}.",
+        )
+    return cleaned, None
+
+
 def record_replan(
     ledger_path: Path,
     readiness_path: Path,
@@ -3814,6 +3868,8 @@ def record_replan(
     human_approved: bool = False,
     max_total_candidates: int | None = None,
     max_g4_rounds: int | None = None,
+    split_children: list[str] | None = None,
+    split_reason: str | None = None,
     repo_root: Path | None = None,
     policy_path: Path | None = None,
 ) -> tuple[dict[str, Any], int, str]:
@@ -3861,6 +3917,8 @@ def record_replan(
         current_state = ledger["state"]
         if current_state == "VERIFIED":
             return ledger, 2, "Refusing replan: ledger is already VERIFIED."
+        if current_state == "ESCALATE_TO_HUMAN":
+            return ledger, 2, "Refusing replan: ledger is halted in ESCALATE_TO_HUMAN."
 
         for cand_t in tracker_candidates:
             if cand_t.is_file():
@@ -4016,27 +4074,139 @@ def record_replan(
             save_ledger(ledger_path, ledger)
             return ledger, 2, msg
 
+        cb = ledger.get("circuit_breakers", {})
+        old_max_cand = int(cb.get("max_total_candidates_per_root_task", 6))
+        old_max_g4 = int(cb.get("max_g4_rounds_per_root_task", 6))
+        old_budget = float(ledger.get("budget_limit_usd", 0.0))
+        spent = float(ledger.get("spent_api_equiv_usd", 0.0))
+        reserved = _active_reserved_usd(ledger)
+        committed_usd = round(spent + reserved, 8)
+        candidate_cap_reached = int(ledger.get("total_candidates", 0)) >= old_max_cand
+        g4_cap_reached = int(ledger.get("g4_rounds_total", 0)) >= old_max_g4
+        budget_cap_reached = old_budget > 0 and committed_usd > round(old_budget, 8)
+        created_at = datetime.fromisoformat(str(ledger["created_at_utc"]))
+        wall_limit = float(ledger.get("deadlines_sec", {}).get("root_task_wall_clock", 5400))
+        wall_cap_reached = current_state == "PAUSED_BUDGET" and (
+            (_now_utc() - created_at).total_seconds() > wall_limit
+        )
+
+        if human_approved:
+            proposed_max_cand = (
+                int(max_total_candidates)
+                if max_total_candidates is not None
+                else (
+                    int(ledger.get("total_candidates", 0)) + 1
+                    if candidate_cap_reached
+                    else old_max_cand
+                )
+            )
+            proposed_max_g4 = (
+                int(max_g4_rounds)
+                if max_g4_rounds is not None
+                else (
+                    int(ledger.get("g4_rounds_total", 0)) + 1
+                    if g4_cap_reached
+                    else old_max_g4
+                )
+            )
+            explicit_cap_increase = (proposed_max_cand > old_max_cand) or (
+                proposed_max_g4 > old_max_g4
+            )
+            budget_increase = round(new_budget, 8) > round(old_budget, 8)
+        else:
+            proposed_max_cand = old_max_cand
+            proposed_max_g4 = old_max_g4
+            explicit_cap_increase = False
+            budget_increase = False
+
+        requires_split = (
+            candidate_cap_reached
+            or g4_cap_reached
+            or budget_cap_reached
+            or wall_cap_reached
+            or explicit_cap_increase
+        )
+        is_cap_increase = human_approved and (requires_split or budget_increase)
+
+        if is_cap_increase and int(ledger.get("human_cap_increases_used", 0)) >= 1:
+            ledger["state"] = "ESCALATE_TO_HUMAN"
+            msg = (
+                "ESCALATE_TO_HUMAN: maximum of 1 human-approved cap increase per root task "
+                "already used."
+            )
+            _append_event(
+                ledger,
+                "ESCALATE_TO_HUMAN",
+                {
+                    "reason": msg,
+                    "human_cap_increases_used": int(ledger.get("human_cap_increases_used", 0)),
+                    "requested_max_total_candidates": proposed_max_cand,
+                    "requested_max_g4_rounds": proposed_max_g4,
+                    "requested_budget_usd": new_budget,
+                },
+            )
+            save_ledger(ledger_path, ledger)
+            return ledger, 2, msg
+
+        current_task_id = str(ledger.get("task_id", ""))
+        new_task_id = str(readiness.get("task_id", current_task_id))
+        if requires_split and (not new_task_id or new_task_id == current_task_id):
+            return (
+                ledger,
+                2,
+                f"Reached cap requires a structured replan that splits the packet into a "
+                f"narrower child task_id (got unchanged task_id {new_task_id!r}).",
+            )
+
+        validated_children: list[str] | None = None
+        if split_children is not None:
+            validated_children, split_err = _validate_split_children(
+                split_children,
+                current_task_id=current_task_id,
+                new_task_id=new_task_id,
+            )
+            if split_err:
+                return ledger, 2, split_err
+
+        effective_children: list[str] | None = validated_children
+        if requires_split and effective_children is None:
+            effective_children = [new_task_id]
+
+        if committed_usd > round(new_budget, 8):
+            return (
+                ledger,
+                2,
+                f"Committed spend (${committed_usd:.4f}) exceeds new budget (${new_budget:.4f}); "
+                f"raise budget_usd in packet before replanning.",
+            )
+
         if not human_approved:
             ledger["auto_replans_used"] = int(ledger["auto_replans_used"]) + 1
         else:
             ledger["budget_limit_usd"] = new_budget
             cb = ledger.setdefault("circuit_breakers", {})
-            if max_total_candidates is not None:
-                cb["max_total_candidates_per_root_task"] = int(max_total_candidates)
-            elif int(ledger.get("total_candidates", 0)) >= int(
-                cb.get("max_total_candidates_per_root_task", 6)
-            ):
-                cb["max_total_candidates_per_root_task"] = (
-                    int(ledger.get("total_candidates", 0)) + 1
+            cb["max_total_candidates_per_root_task"] = proposed_max_cand
+            cb["max_g4_rounds_per_root_task"] = proposed_max_g4
+            if is_cap_increase:
+                ledger["human_cap_increases_used"] = (
+                    int(ledger.get("human_cap_increases_used", 0)) + 1
                 )
-            if max_g4_rounds is not None:
-                cb["max_g4_rounds_per_root_task"] = int(max_g4_rounds)
-            elif int(ledger.get("g4_rounds_total", 0)) >= int(
-                cb.get("max_g4_rounds_per_root_task", 6)
-            ):
-                cb["max_g4_rounds_per_root_task"] = int(ledger.get("g4_rounds_total", 0)) + 1
+
+        if requires_split or effective_children is not None:
+            ledger.setdefault("split_replan_history", []).append(
+                {
+                    "ts_utc": _now_utc().isoformat(),
+                    "packet_version": int(new_version),
+                    "from_task_id": current_task_id,
+                    "to_task_id": new_task_id,
+                    "split_children": list(effective_children or [new_task_id]),
+                    "split_reason": (split_reason or "").strip() or "Packet split on reached cap",
+                    "cap_increased": bool(is_cap_increase),
+                }
+            )
+
         ledger["packet_version"] = new_version
-        ledger["task_id"] = str(readiness.get("task_id", ledger["task_id"]))
+        ledger["task_id"] = new_task_id
         ledger["base_sha"] = new_base_sha
         ledger["candidate_sha"] = None
         ledger["candidates_in_packet"] = 0
@@ -4044,11 +4214,16 @@ def record_replan(
         ledger["consecutive_failed_candidates"] = 0
         ledger["transient_retries_in_stage"] = 0
         ledger["state"] = "ACTIVE_PEER_G1"
-        _append_event(
-            ledger,
-            "REPLAN_APPLIED",
-            {"packet_version": new_version, "human_approved": human_approved},
-        )
+        replan_detail: dict[str, Any] = {
+            "packet_version": new_version,
+            "human_approved": human_approved,
+            "cap_increased": bool(is_cap_increase),
+            "human_cap_increases_used": int(ledger.get("human_cap_increases_used", 0)),
+        }
+        if requires_split or effective_children is not None:
+            replan_detail["split_to_task_id"] = new_task_id
+            replan_detail["split_children"] = list(effective_children or [new_task_id])
+        _append_event(ledger, "REPLAN_APPLIED", replan_detail)
         save_ledger(ledger_path, ledger)
         return ledger, 0, f"Replan applied (packet_version={new_version})."
 
@@ -4195,7 +4370,7 @@ def apply_usage_to_ledger_dict(
     limit = float(ledger["budget_limit_usd"])
     rc = 0
     if round(committed, 8) > round(limit, 8):
-        if ledger["state"] != "VERIFIED":
+        if ledger["state"] not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
             ledger["state"] = "PAUSED_BUDGET"
             rc = 2
         _append_event(
@@ -4256,7 +4431,7 @@ def reserve_budget(
 
     with _ledger_lock(ledger_path):
         ledger = load_ledger(ledger_path)
-        if ledger["state"] == "VERIFIED":
+        if ledger["state"] in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
             return False, ledger, 2
         reservations = ledger.setdefault("active_reservations", {})
         other_reserved = sum(
@@ -4356,6 +4531,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--human-approved", action="store_true")
     p_rep.add_argument("--max-total-candidates", type=int, default=None)
     p_rep.add_argument("--max-g4-rounds", type=int, default=None)
+    p_rep.add_argument("--split-children", default=None)
+    p_rep.add_argument("--split-reason", default=None)
     p_rep.add_argument("--repo-root", type=Path, default=None)
     p_rep.add_argument("--policy", type=Path, default=None)
     p_rep.add_argument("--json", action="store_true")
@@ -4474,6 +4651,11 @@ def _dispatch_cli(args: argparse.Namespace) -> int:
         return rc
 
     if cmd == "record-replan":
+        parsed_split_children: list[str] | None = None
+        if args.split_children is not None:
+            parsed_split_children = [
+                part.strip() for part in str(args.split_children).split(",") if part.strip()
+            ]
         ledger, rc, msg = record_replan(
             args.ledger,
             args.readiness,
@@ -4481,6 +4663,8 @@ def _dispatch_cli(args: argparse.Namespace) -> int:
             human_approved=args.human_approved,
             max_total_candidates=args.max_total_candidates,
             max_g4_rounds=args.max_g4_rounds,
+            split_children=parsed_split_children,
+            split_reason=args.split_reason,
             repo_root=args.repo_root,
             policy_path=args.policy,
         )
