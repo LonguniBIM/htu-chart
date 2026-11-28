@@ -109,18 +109,101 @@ def validate_instance_against_schema(
     return errors
 
 
-def cleanup_readonly_tree(path: Path) -> None:
-    """Remove a directory tree or file, clearing Windows read-only attributes first."""
-    if not path.exists() and not path.is_symlink():
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if ``path`` is a symlink, Windows junction, or NTFS reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return False
+    try:
+        if hasattr(os.path, "isjunction") and os.path.isjunction(path):
+            return True
+    except OSError:
+        return False
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_attr)
+
+
+def detach_reparse_or_symlink(path: Path) -> None:
+    """Detach a symlink or Windows junction without descending into or mutating its target."""
+    if not is_reparse_or_symlink(path):
         return
-    if path.is_file() or path.is_symlink():
-        if not path.is_symlink():
-            os.chmod(path, stat.S_IWRITE)
+    try:
+        is_sym = path.is_symlink()
+    except OSError:
+        is_sym = False
+    if os.name == "nt" and not is_sym:
+        try:
+            os.rmdir(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        if os.name == "nt":
+            try:
+                os.rmdir(path)
+                return
+            except FileNotFoundError:
+                return
+        raise
+
+
+def cleanup_readonly_tree(path: Path) -> None:
+    """Remove a directory tree, link, or file, detaching symlinks/junctions safely first."""
+    if not path.exists() and not is_reparse_or_symlink(path):
+        return
+    if is_reparse_or_symlink(path):
+        detach_reparse_or_symlink(path)
+        return
+    if path.is_file():
+        os.chmod(path, stat.S_IWRITE)
         path.unlink(missing_ok=True)
         return
 
+    try:
+        os.chmod(path, stat.S_IRWXU)
+    except OSError:
+        pass
+
+    for root_str, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        root_p = Path(root_str)
+        kept_dirs: list[str] = []
+        for dname in dirs:
+            entry = root_p / dname
+            if is_reparse_or_symlink(entry):
+                detach_reparse_or_symlink(entry)
+            else:
+                try:
+                    os.chmod(entry, stat.S_IRWXU)
+                except OSError:
+                    pass
+                kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+        for fname in files:
+            entry = root_p / fname
+            if is_reparse_or_symlink(entry):
+                detach_reparse_or_symlink(entry)
+            else:
+                try:
+                    os.chmod(entry, stat.S_IWRITE)
+                except OSError:
+                    pass
+
     def _clear_ro(func: Any, target: str, _exc: Any) -> None:
-        os.chmod(target, stat.S_IWRITE)
+        target_p = Path(target)
+        if is_reparse_or_symlink(target_p):
+            detach_reparse_or_symlink(target_p)
+            return
+        os.chmod(target, stat.S_IRWXU if target_p.is_dir() else stat.S_IWRITE)
         func(target)
 
     if sys.version_info >= (3, 12):

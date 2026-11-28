@@ -474,3 +474,67 @@ def test_build_verifier_commit_blocks_uncommitted_module_leak_via_caller_pythonp
     assert report["status"] == "FAILED"
     pytest_step = next(s for s in report["steps"] if s["name"] == "harness_pytest")
     assert pytest_step["status"] == "FAILED"
+
+
+def test_isolated_python_env_sets_uv_no_sync(tmp_path: Path) -> None:
+    """_isolated_python_env must set UV_NO_SYNC=1 to block uv venv auto-sync."""
+    live_root = tmp_path / "live"
+    target_root = tmp_path / "runs" / "frozen" / "topstep-chart-app"
+    live_root.mkdir(parents=True)
+    target_root.mkdir(parents=True)
+
+    env = build_verifier._isolated_python_env(live_root, target_root)
+    assert env.get("UV_NO_SYNC") == "1"
+
+
+def test_build_verifier_commit_blocks_when_backend_venv_missing_without_invoking_uv(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Frozen --commit mode must return BLOCKED (exit 2) when backend/.venv is absent and never invoke uv."""
+    _setup_mini_repo(tmp_path)
+    backend_dir = tmp_path / "backend"
+    (backend_dir / "app").mkdir(parents=True)
+    (backend_dir / "tests").mkdir(parents=True)
+    (backend_dir / "pyproject.toml").write_text(
+        '[project]\nname = "mini"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (backend_dir / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (backend_dir / "tests" / "test_b.py").write_text(
+        "def test_b():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+    )
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "backend no venv"], cwd=tmp_path, check=True, capture_output=True)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    uv_invocations: list[str] = []
+    orig_resolve_tool = build_verifier._resolve_tool
+
+    def _spy_resolve_tool(name: str, python_module: str | None = None) -> list[str]:
+        if name == "uv":
+            uv_invocations.append(name)
+        return orig_resolve_tool(name, python_module=python_module)
+
+    monkeypatch.setattr(build_verifier, "_resolve_tool", _spy_resolve_tool)
+    monkeypatch.setattr(build_verifier, "_resolve_backend_venv_python", lambda _root: None)
+
+    frozen_dest = tmp_path / "out_novenv" / "frozen" / "topstep-chart-app"
+    report = run_verifier(
+        tmp_path,
+        phase=1,
+        strict_clean=False,
+        commit_sha=sha,
+        frozen_dir=frozen_dest,
+    )
+    assert report["status"] == "BLOCKED"
+    assert uv_invocations == []
+    assert not (frozen_dest / "backend" / ".venv").exists()
+    suite_step = next(s for s in report["steps"] if s["name"] == "backend_suite")
+    assert suite_step["status"] == "BLOCKED"
+    assert suite_step["exit_code"] == 2
+    assert "frozen" in suite_step["summary"].lower()

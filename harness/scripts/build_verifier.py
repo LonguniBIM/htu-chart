@@ -372,6 +372,7 @@ def _isolated_python_env(live_root: Path, target_root: Path) -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
     env["TOPSTEP_LIVE_ROOT"] = str(live_root.resolve())
     env["TOPSTEP_FROZEN_ROOT"] = str(target_root.resolve())
+    env["UV_NO_SYNC"] = "1"
     venv_root = live_root / "backend" / ".venv"
     if venv_root.is_dir():
         env["TOPSTEP_VENV_ROOT"] = str(venv_root.resolve())
@@ -704,6 +705,23 @@ def run_verifier(
                         deadline=deadline,
                         env=isolated_env,
                     )
+                )
+            elif target_root != root:
+                steps.append(
+                    {
+                        "name": "backend_suite",
+                        "command": ["uv", "run", "--directory", str(backend_dir), "pytest", "-q"],
+                        "cwd": str(target_root),
+                        "status": "BLOCKED",
+                        "exit_code": 2,
+                        "duration_ms": 0,
+                        "stdout_sha256": _sha256_text(""),
+                        "stderr_sha256": _sha256_text(""),
+                        "summary": (
+                            "Frozen commit-archive verification requires an existing backend/.venv in the live root "
+                            "and refuses to run 'uv run' inside the frozen tree."
+                        ),
+                    }
                 )
             else:
                 uv_cmd = _resolve_tool("uv")
