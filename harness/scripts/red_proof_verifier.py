@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -829,10 +830,18 @@ def _evaluate_green_outcome(
     return None, None
 
 
-def _pytest_testcase_id(tc: ET.Element) -> tuple[str, ...]:
+def _pytest_testcase_id(tc: ET.Element, cwd_rel: str = ".") -> tuple[str, ...]:
     classname = str(tc.attrib.get("classname", "")).strip()
     name = str(tc.attrib.get("name", "")).strip()
-    return (classname, name) if classname else (name,)
+    if not classname and not name:
+        return ("",)
+    norm_cwd = cwd_rel.strip().replace("\\", "/").strip("/")
+    if norm_cwd and norm_cwd != ".":
+        prefix = norm_cwd.replace("/", ".")
+        full_classname = f"{prefix}.{classname}" if classname else prefix
+    else:
+        full_classname = classname
+    return (full_classname, name) if full_classname else (name,)
 
 
 def _format_testcase_id(tid: tuple[str, ...] | str) -> str:
@@ -843,7 +852,8 @@ def _format_testcase_id(tid: tuple[str, ...] | str) -> str:
 
 def _parse_pytest_junit_report(
     report_path: Path,
-) -> tuple[dict[str, set[tuple[str, ...]]] | None, str | None]:
+    cwd_rel: str = ".",
+) -> tuple[dict[str, Counter[tuple[str, ...]]] | None, str | None]:
     if not report_path.is_file():
         return None, f"missing pytest JUnit XML report at '{report_path.name}'"
     try:
@@ -851,19 +861,19 @@ def _parse_pytest_junit_report(
     except (OSError, ET.ParseError) as exc:
         return None, f"malformed pytest JUnit XML report ({exc})"
     root = tree.getroot()
-    failed: set[tuple[str, ...]] = set()
-    errored: set[tuple[str, ...]] = set()
-    passed: set[tuple[str, ...]] = set()
+    failed: Counter[tuple[str, ...]] = Counter()
+    errored: Counter[tuple[str, ...]] = Counter()
+    passed: Counter[tuple[str, ...]] = Counter()
     for tc in root.iter("testcase"):
-        tid = _pytest_testcase_id(tc)
+        tid = _pytest_testcase_id(tc, cwd_rel=cwd_rel)
         if not any(tid):
             continue
         if tc.find("error") is not None:
-            errored.add(tid)
+            errored[tid] += 1
         elif tc.find("failure") is not None:
-            failed.add(tid)
+            failed[tid] += 1
         elif tc.find("skipped") is None:
-            passed.add(tid)
+            passed[tid] += 1
     return {"failed": failed, "errored": errored, "passed": passed}, None
 
 
@@ -899,7 +909,7 @@ def _parse_vitest_json_report(
     report_path: Path,
     *,
     tree: Path,
-) -> tuple[dict[str, set[str]] | None, str | None]:
+) -> tuple[dict[str, Counter[str]] | None, str | None]:
     if not report_path.is_file():
         return None, f"missing vitest JSON report at '{report_path.name}'"
     try:
@@ -908,8 +918,8 @@ def _parse_vitest_json_report(
         return None, f"malformed vitest JSON report ({exc})"
     if not isinstance(data, dict) or not isinstance(data.get("testResults"), list):
         return None, "malformed vitest JSON report (missing testResults list)"
-    failed: set[str] = set()
-    passed: set[str] = set()
+    failed: Counter[str] = Counter()
+    passed: Counter[str] = Counter()
     for suite in data["testResults"]:
         if not isinstance(suite, dict):
             continue
@@ -924,9 +934,9 @@ def _parse_vitest_json_report(
                 continue
             status = str(assertion.get("status", "")).strip().lower()
             if status == "failed":
-                failed.add(tid)
+                failed[tid] += 1
             elif status == "passed":
-                passed.add(tid)
+                passed[tid] += 1
     return {"failed": failed, "passed": passed}, None
 
 
@@ -935,9 +945,10 @@ def _extract_red_failed_cases(
     report_path: Path,
     *,
     tree: Path,
-) -> tuple[set[Any] | None, str | None]:
+    cwd_rel: str = ".",
+) -> tuple[Counter[Any] | None, str | None]:
     if runner == "pytest":
-        parsed, parse_err = _parse_pytest_junit_report(report_path)
+        parsed, parse_err = _parse_pytest_junit_report(report_path, cwd_rel=cwd_rel)
         if parse_err or parsed is None:
             return None, f"BLOCKED — {parse_err} on base_sha."
         if parsed["errored"]:
@@ -960,25 +971,33 @@ def _verify_green_parity(
     report_path: Path,
     *,
     tree: Path,
-    red_failed_cases: set[Any],
+    cwd_rel: str = ".",
+    red_failed_cases: Counter[Any],
 ) -> str | None:
     if runner == "pytest":
-        parsed, parse_err = _parse_pytest_junit_report(report_path)
+        parsed, parse_err = _parse_pytest_junit_report(report_path, cwd_rel=cwd_rel)
         if parse_err or parsed is None:
             return f"FAILED — {parse_err} on candidate_sha."
-        green_passed: set[Any] = parsed["passed"]
+        green_passed: Counter[Any] = parsed["passed"]
     else:
         parsed_v, parse_err_v = _parse_vitest_json_report(report_path, tree=tree)
         if parse_err_v or parsed_v is None:
             return f"FAILED — {parse_err_v} on candidate_sha."
         green_passed = parsed_v["passed"]
 
-    missing = red_failed_cases - green_passed
-    if missing:
-        missing_labels = ", ".join(sorted(_format_testcase_id(c) for c in missing))
+    missing_counts = {
+        tid: cnt for tid, cnt in red_failed_cases.items() if green_passed.get(tid, 0) < cnt
+    }
+    if missing_counts:
+        missing_labels = sorted(
+            f"{_format_testcase_id(tid)} (needed {cnt}, passed {green_passed.get(tid, 0)})"
+            if cnt > 1
+            else _format_testcase_id(tid)
+            for tid, cnt in missing_counts.items()
+        )
         return (
             "FAILED — GREEN on candidate_sha did not re-run and pass all failing RED test case(s): "
-            f"{missing_labels}."
+            f"{', '.join(missing_labels)}."
         )
     return None
 
@@ -1119,7 +1138,10 @@ def verify_red_proof_in_frozen_trees(
             }
 
         red_failed_cases, red_report_err = _extract_red_failed_cases(
-            red_spec["runner"], red_report_path, tree=base_tree
+            red_spec["runner"],
+            red_report_path,
+            tree=base_tree,
+            cwd_rel=red_spec["cwd_rel"],
         )
         if red_report_err or red_failed_cases is None:
             msg = red_report_err or "BLOCKED — failed to extract RED failing test cases."
@@ -1133,7 +1155,10 @@ def verify_red_proof_in_frozen_trees(
                 "red_stdout_sha256": _sha256_text(red_out),
                 "error": msg,
             }
-        red_failed_labels = sorted(_format_testcase_id(c) for c in red_failed_cases)
+        red_failed_labels = sorted(
+            f"{_format_testcase_id(tid)} (x{cnt})" if cnt > 1 else _format_testcase_id(tid)
+            for tid, cnt in red_failed_cases.items()
+        )
 
         try:
             green_cmd_list, green_cwd, green_env, green_prep_err = _prepare_runner_invocation(
@@ -1231,6 +1256,7 @@ def verify_red_proof_in_frozen_trees(
             green_spec["runner"],
             green_report_path,
             tree=cand_tree,
+            cwd_rel=green_spec["cwd_rel"],
             red_failed_cases=red_failed_cases,
         )
         if parity_err:

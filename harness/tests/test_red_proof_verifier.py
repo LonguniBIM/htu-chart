@@ -6,12 +6,14 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from harness.scripts import red_proof_verifier as rpv
+from harness.scripts import schema_utils
 from harness.scripts.receipt import evaluate_receipt
 
 
@@ -603,7 +605,7 @@ def test_frozen_vitest_end_to_end_attaches_and_detaches_junction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fix 3 & junction cleanup: real node vitest harness verifies RED->GREEN, module-error BLOCKED, and cleanup."""
+    """Fix 3 & junction cleanup: controlled mock vitest.mjs script verifies runner plumbing, junction lifecycle, JSON reporter arg passing, module-error BLOCKED, and cleanup."""
     temp_parent = tmp_path / "temp_root"
     temp_parent.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(temp_parent))
@@ -1145,7 +1147,7 @@ def test_run_managed_test_reaps_descendants_even_on_normal_exit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fix 5: _run_managed_test must call terminate_process_tree in finally even on code 0 exit."""
+    """_run_managed_test must call terminate_process_tree and reap background descendants on code 0 exit."""
     orig_terminate = rpv.terminate_process_tree
     terminate_calls: list[int] = []
 
@@ -1155,17 +1157,42 @@ def test_run_managed_test_reaps_descendants_even_on_normal_exit(
 
     monkeypatch.setattr(rpv, "terminate_process_tree", _spy_terminate)
 
-    rc, out, _, timed_out, spawn_err = rpv._run_managed_test(
-        [sys.executable, "-c", "print('ok')"],
-        cwd=tmp_path,
-        env=dict(os.environ),
-        timeout_sec=10.0,
+    pid_file = tmp_path / "grandchild.pid"
+    child_code = (
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"pid_file = Path({str(pid_file)!r})\n"
+        "kwargs = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'close_fds': True}\n"
+        "if os.name == 'nt':\n"
+        "    kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP\n"
+        "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], **kwargs)\n"
+        "pid_file.write_text(str(grandchild.pid), encoding='utf-8')\n"
+        "print('ok', flush=True)\n"
     )
-    assert rc == 0
-    assert timed_out is False
-    assert spawn_err is None
-    assert "ok" in out
-    assert len(terminate_calls) == 1
+
+    grandchild_pid: int | None = None
+    try:
+        rc, out, _, timed_out, spawn_err = rpv._run_managed_test(
+            [sys.executable, "-c", child_code],
+            cwd=tmp_path,
+            env=dict(os.environ),
+            timeout_sec=10.0,
+        )
+        assert rc == 0
+        assert timed_out is False
+        assert spawn_err is None
+        assert "ok" in out
+        assert len(terminate_calls) == 1
+        assert pid_file.is_file()
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert grandchild_pid > 0
+        alive, _ = schema_utils.get_process_identity(grandchild_pid)
+        assert alive is False, f"expected background grandchild pid={grandchild_pid} to be reaped"
+    finally:
+        if grandchild_pid is not None:
+            alive_cleanup, ct_cleanup = schema_utils.get_process_identity(grandchild_pid)
+            if alive_cleanup:
+                schema_utils.terminate_matching_process_tree(grandchild_pid, ct_cleanup)
 
 
 def test_runner_prep_exception_returns_blocked_and_cleans_temp(
@@ -1319,7 +1346,7 @@ def test_junit_error_and_vitest_json_parity_edge_cases(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     red_cases, red_v_err = rpv._extract_red_failed_cases("vitest", red_v, tree=base_tree)
-    assert red_v_err is None and red_cases == {"frontend/src/calc.test.ts::calc > add"}
+    assert red_v_err is None and red_cases == Counter({"frontend/src/calc.test.ts::calc > add": 1})
 
     # Candidate runs smoke.test.ts only (calc.test.ts deleted) -> parity must FAIL.
     green_v = tmp_path / "green-vitest.json"
@@ -1333,3 +1360,108 @@ def test_junit_error_and_vitest_json_parity_edge_cases(tmp_path: Path) -> None:
         "vitest", green_v, tree=cand_tree, red_failed_cases=red_cases
     )
     assert parity_err is not None and parity_err.startswith("FAILED")
+
+
+def test_pytest_cwd_rel_collision_negative_control(tmp_path: Path) -> None:
+    """Fix 1 (P2-001): uv run -C tests/buggy vs tests/healthy without __init__.py must NOT collide."""
+    repo = tmp_path / "cwd_collision_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    healthy_dir = repo / "tests" / "healthy"
+    healthy_dir.mkdir(parents=True)
+    (healthy_dir / "test_bug.py").write_text(
+        "def test_regression() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base with healthy test")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    buggy_dir = repo / "tests" / "buggy"
+    buggy_dir.mkdir(parents=True)
+    (buggy_dir / "test_bug.py").write_text(
+        "def test_regression() -> None:\n    assert False\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "candidate adds failing buggy regression test")
+    cand_sha = _git(repo, "rev-parse", "HEAD")
+
+    status, msg, detail = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo,
+        base_sha=base_sha,
+        candidate_sha=cand_sha,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError in tests/buggy/test_bug.py",
+            "green_sha": cand_sha,
+            "green_exit_code": 0,
+            "red_test_command": "uv run -C tests/buggy pytest test_bug.py -q",
+            "green_test_command": "uv run -C tests/healthy pytest test_bug.py -q",
+        },
+    )
+    assert status == "FAILED", msg
+    assert detail["red_failed_cases"] == ["tests.buggy.test_bug::test_regression"]
+    assert "tests.buggy.test_bug::test_regression" in msg
+
+
+def test_duplicate_vitest_fullname_parity_uses_multiset_counts(tmp_path: Path) -> None:
+    """Fix 2 (P1-001): duplicate fullName entries require matching pass count on GREEN."""
+    base_tree = tmp_path / "base"
+    cand_tree = tmp_path / "cand"
+    (base_tree / "frontend" / "src").mkdir(parents=True)
+    (cand_tree / "frontend" / "src").mkdir(parents=True)
+
+    suite_base = (base_tree / "frontend" / "src" / "items.test.ts").as_posix()
+    suite_cand = (cand_tree / "frontend" / "src" / "items.test.ts").as_posix()
+
+    red_v = tmp_path / "red-dup-vitest.json"
+    red_v.write_text(
+        '{"testResults":[{"name":"'
+        + suite_base
+        + '","assertionResults":['
+        '{"fullName":"handles items","title":"handles items","status":"failed"},'
+        '{"fullName":"handles items","title":"handles items","status":"failed"}'
+        "]}]}",
+        encoding="utf-8",
+    )
+    red_cases, red_err = rpv._extract_red_failed_cases("vitest", red_v, tree=base_tree)
+    assert red_err is None
+    assert red_cases == Counter({"frontend/src/items.test.ts::handles items": 2})
+
+    green_partial = tmp_path / "green-partial-vitest.json"
+    green_partial.write_text(
+        '{"testResults":[{"name":"'
+        + suite_cand
+        + '","assertionResults":['
+        '{"fullName":"handles items","title":"handles items","status":"passed"},'
+        '{"fullName":"handles items","title":"handles items","status":"pending"}'
+        "]}]}",
+        encoding="utf-8",
+    )
+    fail_err = rpv._verify_green_parity(
+        "vitest", green_partial, tree=cand_tree, red_failed_cases=red_cases
+    )
+    assert fail_err is not None and fail_err.startswith("FAILED")
+    assert "needed 2, passed 1" in fail_err
+
+    green_full = tmp_path / "green-full-vitest.json"
+    green_full.write_text(
+        '{"testResults":[{"name":"'
+        + suite_cand
+        + '","assertionResults":['
+        '{"fullName":"handles items","title":"handles items","status":"passed"},'
+        '{"fullName":"handles items","title":"handles items","status":"passed"}'
+        "]}]}",
+        encoding="utf-8",
+    )
+    assert (
+        rpv._verify_green_parity(
+            "vitest", green_full, tree=cand_tree, red_failed_cases=red_cases
+        )
+        is None
+    )
