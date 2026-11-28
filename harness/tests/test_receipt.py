@@ -6412,8 +6412,8 @@ def test_receipt_cli_verify_red_proof_flag_runs_reexecution(tmp_path: Path) -> N
 
 
 def test_g5_receipt_blocks_escalate_to_human_ledger(tmp_path: Path) -> None:
-    """H5: receipt.py returns BLOCKED (exit 2) when ledger state is ESCALATE_TO_HUMAN."""
-    from harness.scripts import task_runner
+    """H5: receipt.py returns BLOCKED (exit 2) on ESCALATE_TO_HUMAN or human_cap_increases_used > 1."""
+    from harness.scripts import receipt, task_runner
 
     base = "1" * 40
     cand = "2" * 40
@@ -6432,6 +6432,8 @@ def test_g5_receipt_blocks_escalate_to_human_ledger(tmp_path: Path) -> None:
         "human_cap_increases_used": 1,
         "g4_invocations_by_sha": {cand: 1},
         "active_g4_reservations": {},
+        "budget_limit_usd": 6.0,
+        "spent_api_equiv_usd": 0.0,
         "circuit_breakers": dict(task_runner.DEFAULT_CIRCUIT_BREAKERS),
     }
 
@@ -6446,7 +6448,92 @@ def test_g5_receipt_blocks_escalate_to_human_ledger(tmp_path: Path) -> None:
         require_ledger=True,
     )
     assert res["conclusion"] == "BLOCKED"
-    assert any("ESCALATE_TO_HUMAN" in b for b in res["blockers"])
+    assert any("halted in state 'ESCALATE_TO_HUMAN'" in b for b in res["blockers"])
+
+    v_path = tmp_path / "verifier.json"
+    r_path = tmp_path / "review.json"
+    l_esc_path = tmp_path / "ledger_escalated.json"
+    v_path.write_text(json.dumps(_verifier(cand)), encoding="utf-8")
+    r_path.write_text(json.dumps(_review(cand)), encoding="utf-8")
+    l_esc_path.write_text(json.dumps(escalated_ledger), encoding="utf-8")
+
+    out_esc = tmp_path / "out_esc"
+    rc_esc = receipt.main(
+        [
+            "--task-id",
+            "H5-ESC-G5",
+            "--phase",
+            "1",
+            "--base-sha",
+            base,
+            "--candidate-sha",
+            cand,
+            "--verifier-json",
+            str(v_path),
+            "--review-json",
+            str(r_path),
+            "--ledger",
+            str(l_esc_path),
+            "--require-ledger",
+            "--repo-root",
+            str(tmp_path),
+            "--out-dir",
+            str(out_esc),
+        ]
+    )
+    assert rc_esc == 2
+    rec_esc = json.loads((out_esc / "receipt.json").read_text(encoding="utf-8"))
+    assert rec_esc["conclusion"] == "BLOCKED"
+    assert any("halted in state 'ESCALATE_TO_HUMAN'" in b for b in rec_esc["blockers"])
+
+    # Defense-in-depth: human_cap_increases_used == 2 blocks even if state is READY_FOR_ACCEPTANCE.
+    over_cap_ledger = dict(escalated_ledger)
+    over_cap_ledger["state"] = "READY_FOR_ACCEPTANCE"
+    over_cap_ledger["human_cap_increases_used"] = 2
+
+    res_over = evaluate_receipt(
+        task_id="H5-ESC-G5",
+        phase=1,
+        base_sha=base,
+        candidate_sha=cand,
+        verifier_data=_verifier(cand),
+        review_data=_review(cand),
+        ledger_data=over_cap_ledger,
+        require_ledger=True,
+    )
+    assert res_over["conclusion"] == "BLOCKED"
+    assert any("human_cap_increases_used" in b for b in res_over["blockers"])
+
+    l_over_path = tmp_path / "ledger_over_cap.json"
+    l_over_path.write_text(json.dumps(over_cap_ledger), encoding="utf-8")
+    out_over = tmp_path / "out_over"
+    rc_over = receipt.main(
+        [
+            "--task-id",
+            "H5-ESC-G5",
+            "--phase",
+            "1",
+            "--base-sha",
+            base,
+            "--candidate-sha",
+            cand,
+            "--verifier-json",
+            str(v_path),
+            "--review-json",
+            str(r_path),
+            "--ledger",
+            str(l_over_path),
+            "--require-ledger",
+            "--repo-root",
+            str(tmp_path),
+            "--out-dir",
+            str(out_over),
+        ]
+    )
+    assert rc_over == 2
+    rec_over = json.loads((out_over / "receipt.json").read_text(encoding="utf-8"))
+    assert rec_over["conclusion"] == "BLOCKED"
+    assert any("human_cap_increases_used" in b for b in rec_over["blockers"])
 
 
 

@@ -870,6 +870,16 @@ def _evaluate_ledger_and_attempts(
             f"Task ledger is halted in state {state!r}; cannot issue VERIFIED receipt."
         )
 
+    human_cap_used = ledger_data.get("human_cap_increases_used", 0)
+    if (
+        not task_runner.is_strict_int(human_cap_used)
+        or human_cap_used < 0
+        or human_cap_used > 1
+    ):
+        blockers.append(
+            f"Ledger human_cap_increases_used={human_cap_used!r} violates maximum 1 cap increase per root task."
+        )
+
     if ledger_data.get("active_g4_reservations"):
         blockers.append("Task ledger still has active in-flight G4 reservation(s).")
 

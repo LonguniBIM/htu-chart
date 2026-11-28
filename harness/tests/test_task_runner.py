@@ -4484,14 +4484,33 @@ def test_h5_escalate_to_human_is_terminal_and_corrupt_fields_rejected(
 
     loaded["state"] = "ESCALATE_TO_HUMAN"
     loaded["candidate_sha"] = cand_sha
-    loaded["total_candidates"] = 6
-    loaded["g4_rounds_total"] = 6
-    loaded["human_cap_increases_used"] = 1
+    loaded["total_candidates"] = 1
+    loaded["g4_rounds_total"] = 1
+    loaded["human_cap_increases_used"] = 0
+    events_before_non_sat = len(loaded.get("events", []))
     task_runner.save_ledger(ledger_path, loaded)
 
     pkt_a, r_a = _make_split_packet_and_readiness(
         tmp_path, pkt1, root_task_id="ROOT-TERM", task_id="ROOT-TERM-A", packet_version=2
     )
+    # Non-saturated ESCALATE_TO_HUMAN ledger must still refuse record_replan without mutating events.
+    led_non_sat, rc_non_sat, msg_non_sat = task_runner.record_replan(
+        ledger_path,
+        r_a,
+        packet_path=pkt_a,
+        human_approved=True,
+        repo_root=tmp_path,
+    )
+    assert rc_non_sat == 2
+    assert "Refusing replan: ledger is halted in ESCALATE_TO_HUMAN." in msg_non_sat
+    assert led_non_sat["state"] == "ESCALATE_TO_HUMAN"
+    assert len(led_non_sat["events"]) == events_before_non_sat
+
+    loaded["total_candidates"] = 6
+    loaded["g4_rounds_total"] = 6
+    loaded["human_cap_increases_used"] = 1
+    task_runner.save_ledger(ledger_path, loaded)
+
     ok_disp, led_disp, rc_disp, _ = task_runner.check_dispatch(
         ledger_path, r_a, pkt_a, "gemini-4-hydrogen-high", repo_root=tmp_path
     )
@@ -4507,7 +4526,7 @@ def test_h5_escalate_to_human_is_terminal_and_corrupt_fields_rejected(
         repo_root=tmp_path,
     )
     assert rc_rep == 2
-    assert "ESCALATE_TO_HUMAN" in msg_rep
+    assert "Refusing replan: ledger is halted in ESCALATE_TO_HUMAN." in msg_rep
     assert led_rep["state"] == "ESCALATE_TO_HUMAN"
 
     out_peer, led_peer, rc_peer = task_runner.record_peer_outcome(
@@ -4567,6 +4586,523 @@ def test_h5_escalate_to_human_is_terminal_and_corrupt_fields_rejected(
         ledger_path.write_text(json.dumps(corrupt, indent=2) + "\n", encoding="utf-8")
         with pytest.raises(ValueError):
             task_runner.load_ledger(ledger_path)
+
+
+def test_h5_escalate_to_human_preserved_across_g4_reclaim_abort_and_outcome(
+    tmp_path: Path,
+) -> None:
+    """ESCALATE_TO_HUMAN is never overwritten by Stage C reclaim, G4 abort, or G4 outcome."""
+    from harness.scripts import codex_room_review
+
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+    (tmp_path / "backend" / "app" / "feature.py").write_text("VALUE = 7\n", encoding="utf-8")
+    _git(tmp_path, "add", "backend/app/feature.py")
+    _git(tmp_path, "commit", "-m", "cand for g4 terminal checks")
+    cand_sha = _git(tmp_path, "rev-parse", "HEAD")
+
+    dead_pid = 999998
+    now_dt = datetime.now(UTC)
+    past_iso = (now_dt - timedelta(minutes=5)).isoformat()
+    future_iso = (now_dt + timedelta(minutes=30)).isoformat()
+
+    # 1. Stage C dead-PID orphan reclaim (stage_c_gate == BLOCKED) preserves ESCALATE_TO_HUMAN.
+    ledger_blk = tmp_path / "harness" / "runs" / "ROOT-SC-BLK" / "ledger.json"
+    t_blk = task_runner.default_g4_tracker_path("ROOT-SC-BLK", repo_root=tmp_path)
+    att_blk = tmp_path / "harness" / "runs" / "ROOT-SC-BLK" / "attempts" / f"att1-{cand_sha[:12]}"
+    att_blk.mkdir(parents=True, exist_ok=True)
+    norm_blk = task_runner._norm_attempt_dir(att_blk)
+    res_blk = f"{dead_pid}-sc-blk"
+    (att_blk / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "reservation_id": res_blk,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": cand_sha,
+                "task_id": "ROOT-SC-BLK",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att_blk / "pass1.stderr.log").write_text(
+        "[codex_room_review] pass=pass1 terminated: raw_log_write_failed: disk full\n",
+        encoding="utf-8",
+    )
+    led1 = task_runner.init_or_load_ledger(
+        ledger_blk, root_task_id="ROOT-SC-BLK", base_sha=base_sha, budget_usd=6.0
+    )
+    led1["state"] = "ESCALATE_TO_HUMAN"
+    led1["human_cap_increases_used"] = 1
+    led1["active_g4_reservations"] = {
+        res_blk: {
+            "candidate_sha": cand_sha,
+            "out_dir": norm_blk,
+            "packet_version": 1,
+            "task_id": "ROOT-SC-BLK",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_blk, led1)
+    tr1 = task_runner.load_g4_tracker(t_blk, task_id="ROOT-SC-BLK")
+    tr1["in_flight"][res_blk] = {
+        "candidate_sha": cand_sha,
+        "out_dir": norm_blk,
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_blk, tr1)
+
+    rec1 = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_blk,
+        ledger_path=ledger_blk,
+        attempt_roots=[att_blk.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert rec1["reclaimed"][0]["gate_status"] == "BLOCKED"
+    loaded_blk = task_runner.load_ledger(ledger_blk)
+    assert loaded_blk["state"] == "ESCALATE_TO_HUMAN"
+    assert loaded_blk["active_g4_reservations"] == {}
+
+    pkt_sc, r_sc = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-SC-BLK", task_id="ROOT-SC-BLK-A", packet_version=2
+    )
+    _, rc_rep_blk, _ = task_runner.record_replan(
+        ledger_blk, r_sc, packet_path=pkt_sc, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_rep_blk == 2
+    assert task_runner.load_ledger(ledger_blk)["state"] == "ESCALATE_TO_HUMAN"
+
+    # 2. Stage C dead-PID orphan reclaim (over_budget == True) preserves ESCALATE_TO_HUMAN.
+    ledger_ob = tmp_path / "harness" / "runs" / "ROOT-SC-OB" / "ledger.json"
+    t_ob = task_runner.default_g4_tracker_path("ROOT-SC-OB", repo_root=tmp_path)
+    att_ob = tmp_path / "harness" / "runs" / "ROOT-SC-OB" / "attempts" / f"att1-{cand_sha[:12]}"
+    att_ob.mkdir(parents=True, exist_ok=True)
+    norm_ob = task_runner._norm_attempt_dir(att_ob)
+    res_ob = f"{dead_pid}-sc-ob"
+    (att_ob / ".review-attempt.lock").write_text(
+        json.dumps(
+            {
+                "pid": dead_pid,
+                "process_create_time": 123456,
+                "reservation_id": res_ob,
+                "hard_deadline_utc": future_iso,
+                "candidate_sha": cand_sha,
+                "task_id": "ROOT-SC-OB",
+                "dry_run": False,
+                "created_at_utc": past_iso,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att_ob / ".dispatch-started.json").write_text(json.dumps({"started": True}), encoding="utf-8")
+    led2 = task_runner.init_or_load_ledger(
+        ledger_ob, root_task_id="ROOT-SC-OB", base_sha=base_sha, budget_usd=6.0
+    )
+    led2["state"] = "ESCALATE_TO_HUMAN"
+    led2["spent_api_equiv_usd"] = 10.0
+    led2["human_cap_increases_used"] = 1
+    led2["active_g4_reservations"] = {
+        res_ob: {
+            "candidate_sha": cand_sha,
+            "out_dir": norm_ob,
+            "packet_version": 1,
+            "task_id": "ROOT-SC-OB",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_ob, led2)
+    tr2 = task_runner.load_g4_tracker(t_ob, task_id="ROOT-SC-OB")
+    tr2["in_flight"][res_ob] = {
+        "candidate_sha": cand_sha,
+        "out_dir": norm_ob,
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_ob, tr2)
+
+    task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_ob,
+        ledger_path=ledger_ob,
+        attempt_roots=[att_ob.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert task_runner.load_ledger(ledger_ob)["state"] == "ESCALATE_TO_HUMAN"
+
+    # 3. _release_g4_reservation_on_abort and _record_g4_outcome preserve ESCALATE_TO_HUMAN.
+    led3 = task_runner.load_ledger(ledger_ob)
+    res_abort = "res-abort-esc"
+    led3["active_g4_reservations"] = {
+        res_abort: {
+            "candidate_sha": cand_sha,
+            "out_dir": norm_ob,
+            "packet_version": 1,
+            "task_id": "ROOT-SC-OB",
+            "base_sha": base_sha,
+        }
+    }
+    task_runner.save_ledger(ledger_ob, led3)
+    tr3 = task_runner.load_g4_tracker(t_ob, task_id="ROOT-SC-OB")
+    tr3["in_flight"][res_abort] = {"candidate_sha": cand_sha, "out_dir": norm_ob}
+    task_runner.save_g4_tracker(t_ob, tr3)
+
+    codex_room_review._release_g4_reservation_on_abort(
+        t_ob,
+        ledger_ob,
+        res_abort,
+        git_top=tmp_path,
+        candidate_sha=cand_sha,
+        out_dir=att_ob,
+        owns_lock=False,
+    )
+    assert task_runner.load_ledger(ledger_ob)["state"] == "ESCALATE_TO_HUMAN"
+
+    res_out = "res-outcome-esc"
+    led4 = task_runner.load_ledger(ledger_ob)
+    led4["g4_rounds_total"] = 2
+    led4["active_g4_reservations"] = {
+        res_out: {
+            "candidate_sha": cand_sha,
+            "out_dir": norm_ob,
+            "packet_version": 1,
+            "task_id": "ROOT-SC-OB",
+            "base_sha": base_sha,
+        }
+    }
+    task_runner.save_ledger(ledger_ob, led4)
+    tr4 = task_runner.load_g4_tracker(t_ob, task_id="ROOT-SC-OB")
+    tr4["in_flight"][res_out] = {"candidate_sha": cand_sha, "out_dir": norm_ob}
+    task_runner.save_g4_tracker(t_ob, tr4)
+
+    report_out: dict[str, object] = {"review_gate_status": "PASSED", "errors": []}
+    pass_states = {
+        p: codex_room_review.PassState(pass_name=p, lens=lens)
+        for p, lens in codex_room_review.PASS_LENS_MAP.items()
+    }
+    resulting_res = codex_room_review._record_g4_outcome(
+        t_ob,
+        ledger_ob,
+        res_out,
+        task_id="ROOT-SC-OB",
+        git_top=tmp_path,
+        out_dir=att_ob,
+        candidate_sha=cand_sha,
+        report=report_out,
+        states=pass_states,
+        reused_passes=[],
+        active_backend="codex",
+        active_model=None,
+        primary_model=None,
+        route_models_by_tag={},
+    )
+    assert resulting_res == "STALE_RESERVATION"
+    loaded_after_res = task_runner.load_ledger(ledger_ob)
+    assert loaded_after_res["state"] == "ESCALATE_TO_HUMAN"
+    assert loaded_after_res["g4_rounds_total"] == 2
+
+    resulting_direct = codex_room_review._record_g4_outcome(
+        t_ob,
+        ledger_ob,
+        None,
+        task_id="ROOT-SC-OB",
+        git_top=tmp_path,
+        out_dir=att_ob,
+        candidate_sha=cand_sha,
+        report=report_out,
+        states=pass_states,
+        reused_passes=[],
+        active_backend="codex",
+        active_model=None,
+        primary_model=None,
+        route_models_by_tag={},
+    )
+    assert resulting_direct == "ESCALATE_TO_HUMAN"
+    loaded_after_out = task_runner.load_ledger(ledger_ob)
+    assert loaded_after_out["state"] == "ESCALATE_TO_HUMAN"
+    assert loaded_after_out["g4_rounds_total"] == 2
+
+
+def test_h5_tracker_union_g4_cap_and_pre_reservation_budget_pause_require_split(
+    tmp_path: Path,
+) -> None:
+    """Tracker/attempt union G4 round cap (==6) and reserve_budget PAUSED_BUDGET force split."""
+    base_sha, pkt1, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+
+    # 1. effective_g4_rounds == 6 (5 CHANGES_REQUESTED + 1 BLOCKED in tracker) when g4_rounds_total == 5.
+    ledger_g4 = tmp_path / "harness" / "runs" / "ROOT-G4U" / "ledger.json"
+    led_g4 = task_runner.init_or_load_ledger(
+        ledger_g4, root_task_id="ROOT-G4U", base_sha=base_sha, budget_usd=6.0
+    )
+    led_g4["g4_rounds_total"] = 5
+    led_g4["state"] = "PAUSED_BUDGET"
+    task_runner.save_ledger(ledger_g4, led_g4)
+
+    t_g4_path = task_runner.default_g4_tracker_path("ROOT-G4U", repo_root=tmp_path)
+    t_g4 = task_runner.load_g4_tracker(t_g4_path, task_id="ROOT-G4U")
+    for idx in range(5):
+        att_dir = tmp_path / "harness" / "runs" / "ROOT-G4U" / "attempts" / f"att-{idx}"
+        t_g4["completed_attempts"][task_runner._norm_attempt_dir(att_dir)] = {
+            "candidate_sha": f"{idx}" * 40,
+            "status": "CHANGES_REQUESTED",
+        }
+    blk_dir = tmp_path / "harness" / "runs" / "ROOT-G4U" / "attempts" / "att-blk"
+    t_g4["completed_attempts"][task_runner._norm_attempt_dir(blk_dir)] = {
+        "candidate_sha": "f" * 40,
+        "status": "BLOCKED",
+    }
+    task_runner.save_g4_tracker(t_g4_path, t_g4)
+
+    pkt_same, r_same = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-G4U", task_id="ROOT-G4U", packet_version=2
+    )
+    _, rc_same, msg_same = task_runner.record_replan(
+        ledger_g4, r_same, packet_path=pkt_same, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_same == 2 and "splits the packet" in msg_same
+
+    pkt_split, r_split = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-G4U", task_id="ROOT-G4U-A", packet_version=2
+    )
+    led_g4_ok, rc_g4_ok, msg_g4_ok = task_runner.record_replan(
+        ledger_g4, r_split, packet_path=pkt_split, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_g4_ok == 0, msg_g4_ok
+    assert led_g4_ok["circuit_breakers"]["max_g4_rounds_per_root_task"] == 7
+    assert led_g4_ok["human_cap_increases_used"] == 1
+
+    # 2. reserve_budget -> PAUSED_BUDGET (BUDGET_RESERVATION_REJECTED) forces split even with committed == 0.
+    ledger_res = tmp_path / "harness" / "runs" / "ROOT-RESB" / "ledger.json"
+    task_runner.init_or_load_ledger(
+        ledger_res, root_task_id="ROOT-RESB", base_sha=base_sha, budget_usd=6.0
+    )
+    ok_res, led_res, rc_res = task_runner.reserve_budget(ledger_res, "res-over", 10.0)
+    assert not ok_res and rc_res == 2 and led_res["state"] == "PAUSED_BUDGET"
+
+    pkt_res_same, r_res_same = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-RESB",
+        task_id="ROOT-RESB",
+        packet_version=2,
+        budget_usd=12.0,
+    )
+    _, rc_res_same, msg_res_same = task_runner.record_replan(
+        ledger_res, r_res_same, packet_path=pkt_res_same, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_res_same == 2 and "splits the packet" in msg_res_same
+
+    pkt_res_split, r_res_split = _make_split_packet_and_readiness(
+        tmp_path,
+        pkt1,
+        root_task_id="ROOT-RESB",
+        task_id="ROOT-RESB-A",
+        packet_version=2,
+        budget_usd=12.0,
+    )
+    led_res_ok, rc_res_ok, msg_res_ok = task_runner.record_replan(
+        ledger_res, r_res_split, packet_path=pkt_res_split, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_res_ok == 0, msg_res_ok
+    assert led_res_ok["budget_limit_usd"] == pytest.approx(12.0)
+    assert led_res_ok["human_cap_increases_used"] == 1
+
+
+def test_h5_wall_clock_extension_ceiling_headroom_split_cycle_and_task_id_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Verify wall-clock extension/2nd-escalation, headroom validation, split anti-cycle, and task_id guard."""
+    base_sha, pkt1, r1 = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=6.0)
+
+    # 1. Wall-clock pause -> 1st split extends root_task_wall_clock so check_dispatch succeeds; 2nd escalates.
+    ledger_wc = tmp_path / "harness" / "runs" / "ROOT-WC" / "ledger.json"
+    led_wc = task_runner.init_or_load_ledger(
+        ledger_wc, root_task_id="ROOT-WC", base_sha=base_sha, budget_usd=6.0
+    )
+    led_wc["created_at_utc"] = (datetime.now(UTC) - timedelta(seconds=6000)).isoformat()
+    task_runner.save_ledger(ledger_wc, led_wc)
+
+    pkt_wc1, r_wc1 = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-WC", task_id="ROOT-WC", packet_version=1
+    )
+    ok_w1, led_w1, rc_w1, _ = task_runner.check_dispatch(
+        ledger_wc, r_wc1, pkt_wc1, "gemini-4-hydrogen-high", repo_root=tmp_path
+    )
+    assert not ok_w1 and rc_w1 == 2 and led_w1["state"] == "PAUSED_BUDGET"
+
+    pkt_wc2, r_wc2 = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-WC", task_id="ROOT-WC-A", packet_version=2
+    )
+    led_wc_ok, rc_wc_ok, msg_wc_ok = task_runner.record_replan(
+        ledger_wc, r_wc2, packet_path=pkt_wc2, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_wc_ok == 0, msg_wc_ok
+    assert led_wc_ok["human_cap_increases_used"] == 1
+    assert led_wc_ok["deadlines_sec"]["root_task_wall_clock"] > 6000
+
+    ok_w2, led_w2, rc_w2, msg_w2 = task_runner.check_dispatch(
+        ledger_wc, r_wc2, pkt_wc2, "gemini-4-hydrogen-high", repo_root=tmp_path
+    )
+    assert ok_w2 is True and rc_w2 == 0, msg_w2
+
+    # 2nd wall-clock expiration + human_approved replan -> ESCALATE_TO_HUMAN.
+    led_w2["created_at_utc"] = (
+        datetime.now(UTC)
+        - timedelta(seconds=int(led_w2["deadlines_sec"]["root_task_wall_clock"]) + 600)
+    ).isoformat()
+    task_runner.save_ledger(ledger_wc, led_w2)
+    ok_w3, led_w3, rc_w3, _ = task_runner.check_dispatch(
+        ledger_wc, r_wc2, pkt_wc2, "gemini-4-hydrogen-high", repo_root=tmp_path
+    )
+    assert not ok_w3 and rc_w3 == 2 and led_w3["state"] == "PAUSED_BUDGET"
+
+    pkt_wc3, r_wc3 = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-WC", task_id="ROOT-WC-B", packet_version=3
+    )
+    led_wc_esc, rc_wc_esc, msg_wc_esc = task_runner.record_replan(
+        ledger_wc, r_wc3, packet_path=pkt_wc3, human_approved=True, repo_root=tmp_path
+    )
+    assert rc_wc_esc == 2 and "ESCALATE_TO_HUMAN" in msg_wc_esc
+    assert led_wc_esc["state"] == "ESCALATE_TO_HUMAN"
+
+    # 2. Non-increasing ceiling overrides return rc == 2 without burning human_cap_increases_used.
+    ledger_hr = tmp_path / "harness" / "runs" / "ROOT-HR" / "ledger.json"
+    led_hr = task_runner.init_or_load_ledger(
+        ledger_hr, root_task_id="ROOT-HR", base_sha=base_sha, budget_usd=6.0
+    )
+    led_hr["total_candidates"] = 6
+    led_hr["g4_rounds_total"] = 6
+    led_hr["state"] = "PAUSED_BUDGET"
+    task_runner.save_ledger(ledger_hr, led_hr)
+    pkt_hr, r_hr = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-HR", task_id="ROOT-HR-A", packet_version=2
+    )
+    for bad_kw in (
+        {"max_total_candidates": 6},
+        {"max_total_candidates": 5},
+        {"max_g4_rounds": 6},
+        {"max_g4_rounds": 5},
+    ):
+        led_bad_hr, rc_bad_hr, _ = task_runner.record_replan(
+            ledger_hr,
+            r_hr,
+            packet_path=pkt_hr,
+            human_approved=True,
+            repo_root=tmp_path,
+            **bad_kw,
+        )
+        assert rc_bad_hr == 2
+        assert led_bad_hr["human_cap_increases_used"] == 0
+        assert led_bad_hr["state"] == "PAUSED_BUDGET"
+
+    # 3. Split cycle (ROOT-CYC -> ROOT-CYC-A -> ROOT-CYC) and ancestor split_children refused.
+    ledger_cyc = tmp_path / "harness" / "runs" / "ROOT-CYC" / "ledger.json"
+    led_cyc = task_runner.init_or_load_ledger(
+        ledger_cyc, root_task_id="ROOT-CYC", base_sha=base_sha, budget_usd=6.0
+    )
+    led_cyc["total_candidates"] = 6
+    led_cyc["state"] = "PAUSED_BUDGET"
+    task_runner.save_ledger(ledger_cyc, led_cyc)
+    pkt_cyc_a, r_cyc_a = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-CYC", task_id="ROOT-CYC-A", packet_version=2
+    )
+    led_cyc_1, rc_cyc_1, msg_cyc_1 = task_runner.record_replan(
+        ledger_cyc,
+        r_cyc_a,
+        packet_path=pkt_cyc_a,
+        human_approved=True,
+        max_total_candidates=7,
+        split_children=["ROOT-CYC-A", "ROOT-CYC-B"],
+        repo_root=tmp_path,
+    )
+    assert rc_cyc_1 == 0, msg_cyc_1
+
+    led_cyc_1["total_candidates"] = 7
+    led_cyc_1["human_cap_increases_used"] = 0
+    led_cyc_1["state"] = "PAUSED_BUDGET"
+    task_runner.save_ledger(ledger_cyc, led_cyc_1)
+
+    pkt_cyc_back, r_cyc_back = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-CYC", task_id="ROOT-CYC", packet_version=3
+    )
+    _, rc_cyc_back, msg_cyc_back = task_runner.record_replan(
+        ledger_cyc,
+        r_cyc_back,
+        packet_path=pkt_cyc_back,
+        human_approved=True,
+        max_total_candidates=8,
+        repo_root=tmp_path,
+    )
+    assert rc_cyc_back == 2 and "non-ancestor" in msg_cyc_back
+
+    pkt_cyc_b, r_cyc_b = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-CYC", task_id="ROOT-CYC-B", packet_version=3
+    )
+    _, rc_anc_child, msg_anc_child = task_runner.record_replan(
+        ledger_cyc,
+        r_cyc_b,
+        packet_path=pkt_cyc_b,
+        human_approved=True,
+        max_total_candidates=8,
+        split_children=["ROOT-CYC", "ROOT-CYC-B"],
+        repo_root=tmp_path,
+    )
+    assert rc_anc_child == 2 and "ancestor" in msg_anc_child
+
+    # 4. Sibling split readiness.json task_id mismatch rejected by check_dispatch & record_peer_outcome.
+    ledger_mis = tmp_path / "harness" / "runs" / "ROOT-MIS" / "ledger.json"
+    led_mis = task_runner.init_or_load_ledger(
+        ledger_mis,
+        root_task_id="ROOT-MIS",
+        task_id="ROOT-PART-A",
+        base_sha=base_sha,
+        budget_usd=6.0,
+    )
+    led_mis["state"] = "ACTIVE_PEER_G1"
+    task_runner.save_ledger(ledger_mis, led_mis)
+
+    pkt_sib_b, r_sib_b = _make_split_packet_and_readiness(
+        tmp_path, pkt1, root_task_id="ROOT-MIS", task_id="ROOT-PART-B", packet_version=1
+    )
+    ok_mis, led_mis_after, rc_mis, msg_mis = task_runner.check_dispatch(
+        ledger_mis, r_sib_b, pkt_sib_b, "gemini-4-hydrogen-high", repo_root=tmp_path
+    )
+    assert not ok_mis and rc_mis == 2
+    assert led_mis_after["state"] == "BLOCKED_BRIEF"
+    assert "task_id" in msg_mis
+
+    led_mis_after["state"] = "ACTIVE_PEER_G1"
+    task_runner.save_ledger(ledger_mis, led_mis_after)
+    (tmp_path / "backend" / "app" / "feature.py").write_text("VALUE = 99\n", encoding="utf-8")
+    _git(tmp_path, "add", "backend/app/feature.py")
+    _git(tmp_path, "commit", "-m", "cand for sibling mismatch")
+    cand_mis = _git(tmp_path, "rev-parse", "HEAD")
+
+    with pytest.raises(ValueError, match="task_id"):
+        task_runner.record_peer_outcome(
+            ledger_mis,
+            signal="CANDIDATE_READY",
+            candidate_sha=cand_mis,
+            readiness_path=r_sib_b,
+            packet_path=pkt_sib_b,
+            repo_root=tmp_path,
+        )
+    assert r1.exists()
 
 
 

@@ -3179,8 +3179,9 @@ def _record_g4_outcome(
                         limit = float(ledger_corr.get("budget_limit_usd", 0.0))
                         reserved = task_runner._active_reserved_usd(ledger_corr)
                         committed = round(spent + reserved, 8)
-                        if ledger_corr.get("state") == "PAUSED_BUDGET" or (
-                            limit > 0 and committed > round(limit, 8)
+                        if ledger_corr.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"} and (
+                            ledger_corr.get("state") == "PAUSED_BUDGET"
+                            or (limit > 0 and committed > round(limit, 8))
                         ):
                             ledger_corr["state"] = "PAUSED_BUDGET"
                         task_runner._append_event(
@@ -3216,13 +3217,17 @@ def _record_g4_outcome(
                     limit = float(ledger_corr.get("budget_limit_usd", 0.0))
                     reserved = task_runner._active_reserved_usd(ledger_corr)
                     committed = round(spent + reserved, 8)
-                    ledger_corr["state"] = (
-                        "PAUSED_BUDGET"
-                        if (limit > 0 and committed > round(limit, 8))
-                        else "BLOCKED"
-                    )
-                    ledger_corr["last_g4_candidate_sha"] = candidate_sha
-                    ledger_corr["last_g4_status"] = "BLOCKED"
+                    if ledger_corr.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
+                        ledger_corr["state"] = (
+                            "PAUSED_BUDGET"
+                            if (
+                                ledger_corr.get("state") == "PAUSED_BUDGET"
+                                or (limit > 0 and committed > round(limit, 8))
+                            )
+                            else "BLOCKED"
+                        )
+                        ledger_corr["last_g4_candidate_sha"] = candidate_sha
+                        ledger_corr["last_g4_status"] = "BLOCKED"
                     task_runner._append_event(
                         ledger_corr, "G4_TRACKER_CORRUPT_BLOCKED", {"error": err_msg}
                     )
@@ -3300,7 +3305,10 @@ def _record_g4_outcome(
                 budget_exceeded = ledger.get("state") == "PAUSED_BUDGET" or (
                     limit > 0 and committed > round(limit, 8)
                 )
-                if budget_exceeded:
+                if budget_exceeded and ledger.get("state") not in {
+                    "VERIFIED",
+                    "ESCALATE_TO_HUMAN",
+                }:
                     ledger["state"] = "PAUSED_BUDGET"
                 task_runner._append_event(
                     ledger,
@@ -3348,71 +3356,83 @@ def _record_g4_outcome(
 
         resulting_state: str | None = None
         if ledger is not None and ledger_path is not None:
-            if effective_gate_status in {"PASSED", "CHANGES_REQUESTED"}:
-                ledger["g4_rounds_total"] = int(ledger.get("g4_rounds_total", 0)) + 1
-            spent = float(ledger.get("spent_api_equiv_usd", 0.0))
-            limit = float(ledger.get("budget_limit_usd", 0.0))
-            reserved = task_runner._active_reserved_usd(ledger)
-            committed = round(spent + reserved, 8)
-            budget_exceeded = ledger.get("state") == "PAUSED_BUDGET" or (
-                limit > 0 and committed > round(limit, 8)
-            )
-            if effective_gate_status in {"PASSED", "CHANGES_REQUESTED"}:
-                ledger["g4_rounds_in_packet"] = (
-                    int(ledger.get("g4_rounds_in_packet", 0)) + 1
-                )
-            ledger["last_g4_candidate_sha"] = candidate_sha
-            ledger["last_g4_status"] = effective_gate_status
-            ledger["transient_retries_in_stage"] = 0
-
-            if budget_exceeded:
-                ledger["state"] = "PAUSED_BUDGET"
+            if ledger.get("state") in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
                 task_runner._append_event(
                     ledger,
-                    "G4_BUDGET_PAUSED",
+                    "G4_TERMINAL_STATE_PRESERVED",
                     {
                         "candidate_sha": candidate_sha,
-                        "spent_usd": spent,
-                        "reserved_usd": reserved,
-                        "committed_usd": committed,
-                        "limit_usd": limit,
+                        "gate_status": effective_gate_status,
                     },
                 )
-            elif effective_gate_status == "PASSED":
-                ledger["candidate_sha"] = candidate_sha
-                ledger["state"] = "READY_FOR_ACCEPTANCE"
-                task_runner._append_event(
-                    ledger, "G4_PASSED", {"candidate_sha": candidate_sha}
-                )
-            elif blocked_by_prior_cr:
-                ledger["candidate_sha"] = None
-                ledger["state"] = "BLOCKED"
-                ledger["last_g4_status"] = "BLOCKED"
-                task_runner._append_event(
-                    ledger,
-                    "G4_BLOCKED_PRIOR_CHANGES_REQUESTED",
-                    {"candidate_sha": candidate_sha},
-                )
-            elif effective_gate_status == "CHANGES_REQUESTED":
-                ledger["candidate_sha"] = None
-                ledger["consecutive_failed_candidates"] = (
-                    int(ledger.get("consecutive_failed_candidates", 0)) + 1
-                )
-                task_runner._apply_candidate_failure_breakers(ledger)
-                task_runner._append_event(
-                    ledger,
-                    "G4_CHANGES_REQUESTED",
-                    {"candidate_sha": candidate_sha},
-                )
+                task_runner.save_ledger(ledger_path, ledger)
+                resulting_state = str(ledger["state"])
             else:
-                ledger["state"] = effective_gate_status
-                task_runner._append_event(
-                    ledger,
-                    f"G4_{effective_gate_status}",
-                    {"candidate_sha": candidate_sha, "errors": report.get("errors", [])},
+                if effective_gate_status in {"PASSED", "CHANGES_REQUESTED"}:
+                    ledger["g4_rounds_total"] = int(ledger.get("g4_rounds_total", 0)) + 1
+                spent = float(ledger.get("spent_api_equiv_usd", 0.0))
+                limit = float(ledger.get("budget_limit_usd", 0.0))
+                reserved = task_runner._active_reserved_usd(ledger)
+                committed = round(spent + reserved, 8)
+                budget_exceeded = ledger.get("state") == "PAUSED_BUDGET" or (
+                    limit > 0 and committed > round(limit, 8)
                 )
-            task_runner.save_ledger(ledger_path, ledger)
-            resulting_state = str(ledger["state"])
+                if effective_gate_status in {"PASSED", "CHANGES_REQUESTED"}:
+                    ledger["g4_rounds_in_packet"] = (
+                        int(ledger.get("g4_rounds_in_packet", 0)) + 1
+                    )
+                ledger["last_g4_candidate_sha"] = candidate_sha
+                ledger["last_g4_status"] = effective_gate_status
+                ledger["transient_retries_in_stage"] = 0
+
+                if budget_exceeded:
+                    ledger["state"] = "PAUSED_BUDGET"
+                    task_runner._append_event(
+                        ledger,
+                        "G4_BUDGET_PAUSED",
+                        {
+                            "candidate_sha": candidate_sha,
+                            "spent_usd": spent,
+                            "reserved_usd": reserved,
+                            "committed_usd": committed,
+                            "limit_usd": limit,
+                        },
+                    )
+                elif effective_gate_status == "PASSED":
+                    ledger["candidate_sha"] = candidate_sha
+                    ledger["state"] = "READY_FOR_ACCEPTANCE"
+                    task_runner._append_event(
+                        ledger, "G4_PASSED", {"candidate_sha": candidate_sha}
+                    )
+                elif blocked_by_prior_cr:
+                    ledger["candidate_sha"] = None
+                    ledger["state"] = "BLOCKED"
+                    ledger["last_g4_status"] = "BLOCKED"
+                    task_runner._append_event(
+                        ledger,
+                        "G4_BLOCKED_PRIOR_CHANGES_REQUESTED",
+                        {"candidate_sha": candidate_sha},
+                    )
+                elif effective_gate_status == "CHANGES_REQUESTED":
+                    ledger["candidate_sha"] = None
+                    ledger["consecutive_failed_candidates"] = (
+                        int(ledger.get("consecutive_failed_candidates", 0)) + 1
+                    )
+                    task_runner._apply_candidate_failure_breakers(ledger)
+                    task_runner._append_event(
+                        ledger,
+                        "G4_CHANGES_REQUESTED",
+                        {"candidate_sha": candidate_sha},
+                    )
+                else:
+                    ledger["state"] = effective_gate_status
+                    task_runner._append_event(
+                        ledger,
+                        f"G4_{effective_gate_status}",
+                        {"candidate_sha": candidate_sha, "errors": report.get("errors", [])},
+                    )
+                task_runner.save_ledger(ledger_path, ledger)
+                resulting_state = str(ledger["state"])
 
         if tracker_path is not None and tracker is not None:
             if reservation_id:
@@ -3446,9 +3466,10 @@ def _record_g4_outcome(
                 if t_err not in report.setdefault("errors", []):
                     report["errors"].append(t_err)
                 if ledger is not None and ledger_path is not None:
-                    if ledger.get("state") != "PAUSED_BUDGET":
+                    if ledger.get("state") not in {"PAUSED_BUDGET", "VERIFIED", "ESCALATE_TO_HUMAN"}:
                         ledger["state"] = "BLOCKED"
-                    ledger["last_g4_status"] = "BLOCKED"
+                    if ledger.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
+                        ledger["last_g4_status"] = "BLOCKED"
                     task_runner._append_event(
                         ledger,
                         "G4_TRACKER_SAVE_FAILED_BLOCKED",
@@ -3556,19 +3577,23 @@ def _release_g4_reservation_on_abort(
                         and str(ledger.get("task_id", ""))
                         == str(res_meta.get("task_id", ""))
                     )
-                    if over_budget:
-                        ledger["state"] = "PAUSED_BUDGET"
-                    elif epoch_ok:
-                        ledger["state"] = "BLOCKED"
-                    if epoch_ok:
-                        ledger["last_g4_candidate_sha"] = candidate_sha
-                        ledger["last_g4_status"] = "ABORTED"
+                    if ledger.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
+                        if over_budget:
+                            ledger["state"] = "PAUSED_BUDGET"
+                        elif epoch_ok:
+                            ledger["state"] = "BLOCKED"
+                        if epoch_ok:
+                            ledger["last_g4_candidate_sha"] = candidate_sha
+                            ledger["last_g4_status"] = "ABORTED"
                     task_runner._append_event(
                         ledger,
                         "G4_ABORTED_RELEASE" if epoch_ok else "G4_STALE_RESERVATION_ABORTED",
                         {"candidate_sha": candidate_sha, "reservation_id": reservation_id},
                     )
-                elif over_budget:
+                elif over_budget and ledger.get("state") not in {
+                    "VERIFIED",
+                    "ESCALATE_TO_HUMAN",
+                }:
                     ledger["state"] = "PAUSED_BUDGET"
                 task_runner.save_ledger(ledger_path, ledger)
 

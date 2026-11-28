@@ -1731,6 +1731,20 @@ def _check_dispatch_locked(
         save_ledger(ledger_path, ledger)
         return False, ledger, 2, msg
 
+    if (
+        readiness.get("task_id")
+        and ledger.get("task_id")
+        and readiness.get("task_id") != ledger.get("task_id")
+    ):
+        ledger["state"] = "BLOCKED_BRIEF"
+        msg = (
+            f"readiness task_id ({readiness.get('task_id')!r}) != "
+            f"ledger task_id ({ledger['task_id']!r})."
+        )
+        _append_event(ledger, "DISPATCH_BLOCKED_BRIEF", {"reason": msg})
+        save_ledger(ledger_path, ledger)
+        return False, ledger, 2, msg
+
     if readiness.get("packet_version") != ledger["packet_version"]:
         ledger["state"] = "BLOCKED_BRIEF"
         msg = (
@@ -2223,6 +2237,15 @@ def _record_peer_outcome_locked(
             raise ValueError(
                 f"readiness root_task_id ({readiness.get('root_task_id')!r}) != "
                 f"ledger root_task_id ({ledger['root_task_id']!r})."
+            )
+        if (
+            readiness.get("task_id")
+            and ledger.get("task_id")
+            and readiness.get("task_id") != ledger.get("task_id")
+        ):
+            raise ValueError(
+                f"readiness task_id ({readiness.get('task_id')!r}) != "
+                f"ledger task_id ({ledger['task_id']!r})."
             )
         if readiness.get("packet_version") != ledger["packet_version"]:
             raise ValueError(
@@ -3715,17 +3738,18 @@ def reclaim_stale_g4_reservations(
                 over_budget = ledger.get("state") == "PAUSED_BUDGET" or (
                     limit > 0 and committed > round(limit, 8)
                 )
-                ledger["last_g4_candidate_sha"] = r_sha
-                ledger["last_g4_status"] = stage_c_gate
-                if over_budget:
-                    ledger["state"] = "PAUSED_BUDGET"
-                elif stage_c_gate == "BLOCKED":
-                    ledger["state"] = "BLOCKED"
-                elif (
-                    ledger.get("state") == "REVIEW_FROZEN_G4"
-                    and (ledger.get("candidate_sha") == r_sha or popped_l is not None)
-                ):
-                    ledger["state"] = "BLOCKED_INFRA"
+                if ledger.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
+                    ledger["last_g4_candidate_sha"] = r_sha
+                    ledger["last_g4_status"] = stage_c_gate
+                    if over_budget:
+                        ledger["state"] = "PAUSED_BUDGET"
+                    elif stage_c_gate == "BLOCKED":
+                        ledger["state"] = "BLOCKED"
+                    elif (
+                        ledger.get("state") == "REVIEW_FROZEN_G4"
+                        and (ledger.get("candidate_sha") == r_sha or popped_l is not None)
+                    ):
+                        ledger["state"] = "BLOCKED_INFRA"
                 stage_c_event_detail: dict[str, Any] = {
                     "stage": event_stage,
                     "reason": reclaim_reason,
@@ -3829,8 +3853,9 @@ def _validate_split_children(
     *,
     current_task_id: str,
     new_task_id: str,
+    ancestor_task_ids: set[str] | None = None,
 ) -> tuple[list[str] | None, str | None]:
-    """Validate structured split child IDs: non-empty, unique, safe, includes new_task_id, excludes current_task_id."""
+    """Validate structured split child IDs: non-empty, unique, safe, includes new_task_id, excludes ancestors."""
     if not isinstance(split_children, list) or not split_children:
         return None, "split_children must be a non-empty list of child task IDs."
     cleaned: list[str] = []
@@ -3852,6 +3877,13 @@ def _validate_split_children(
             None,
             f"split_children must not include current task_id {current_task_id!r}.",
         )
+    if ancestor_task_ids:
+        for anc_id in sorted(ancestor_task_ids):
+            if anc_id in seen:
+                return (
+                    None,
+                    f"split_children must not include ancestor task_id {anc_id!r}.",
+                )
     if new_task_id not in seen:
         return (
             None,
@@ -4081,21 +4113,106 @@ def record_replan(
         spent = float(ledger.get("spent_api_equiv_usd", 0.0))
         reserved = _active_reserved_usd(ledger)
         committed_usd = round(spent + reserved, 8)
-        candidate_cap_reached = int(ledger.get("total_candidates", 0)) >= old_max_cand
-        g4_cap_reached = int(ledger.get("g4_rounds_total", 0)) >= old_max_g4
-        budget_cap_reached = old_budget > 0 and committed_usd > round(old_budget, 8)
-        created_at = datetime.fromisoformat(str(ledger["created_at_utc"]))
-        wall_limit = float(ledger.get("deadlines_sec", {}).get("root_task_wall_clock", 5400))
-        wall_cap_reached = current_state == "PAUSED_BUDGET" and (
-            (_now_utc() - created_at).total_seconds() > wall_limit
+        total_candidates = int(ledger.get("total_candidates", 0))
+
+        merged_tracker: dict[str, Any] | None = None
+        for cand_t in tracker_candidates:
+            if cand_t.is_file():
+                loaded_t = load_g4_tracker(cand_t)
+                merged_tracker = merge_g4_trackers(
+                    merged_tracker, loaded_t, include_in_flight=False
+                )
+        attempt_union = collect_g4_attempt_union(attempt_roots, merged_tracker)
+        effective_g4_rounds = max(
+            int(ledger.get("g4_rounds_total", 0)),
+            int(attempt_union["total_rounds"]),
         )
+
+        candidate_cap_reached = total_candidates >= old_max_cand
+        g4_cap_reached = effective_g4_rounds >= old_max_g4
+
+        pause_event_kinds = {
+            "AUTO_REPLAN_LIMIT_PAUSED",
+            "BUDGET_EXCEEDED",
+            "BUDGET_EXCEEDED_USAGE",
+            "BUDGET_RESERVATION_REJECTED",
+            "G4_BUDGET_PAUSED",
+            "G4_ROUND_CAP_PAUSED",
+            "CIRCUIT_BREAKER_PAUSED",
+            "WALL_CLOCK_EXCEEDED",
+        }
+        latest_pause_kind: str | None = None
+        if current_state == "PAUSED_BUDGET":
+            for ev in reversed(ledger.get("events", [])):
+                if not isinstance(ev, dict):
+                    continue
+                ev_kind = str(ev.get("kind") or "")
+                if ev_kind in {"DISPATCH_APPROVED", "REPLAN_APPLIED"}:
+                    break
+                if ev_kind in pause_event_kinds:
+                    latest_pause_kind = ev_kind
+                    break
+
+        recent_budget_pause = latest_pause_kind in {
+            "BUDGET_EXCEEDED",
+            "BUDGET_EXCEEDED_USAGE",
+            "BUDGET_RESERVATION_REJECTED",
+            "G4_BUDGET_PAUSED",
+        }
+        paused_on_cap_event = latest_pause_kind in {
+            "BUDGET_EXCEEDED",
+            "BUDGET_EXCEEDED_USAGE",
+            "BUDGET_RESERVATION_REJECTED",
+            "G4_BUDGET_PAUSED",
+            "G4_ROUND_CAP_PAUSED",
+            "CIRCUIT_BREAKER_PAUSED",
+            "WALL_CLOCK_EXCEEDED",
+        }
+        budget_cap_reached = (old_budget > 0 and committed_usd > round(old_budget, 8)) or (
+            recent_budget_pause
+        )
+        created_at = datetime.fromisoformat(str(ledger["created_at_utc"]))
+        elapsed_sec = (_now_utc() - created_at).total_seconds()
+        wall_limit = float(ledger.get("deadlines_sec", {}).get("root_task_wall_clock", 5400))
+        wall_cap_reached = current_state == "PAUSED_BUDGET" and (elapsed_sec > wall_limit)
+
+        if max_total_candidates is not None:
+            if max_total_candidates < old_max_cand:
+                return (
+                    ledger,
+                    2,
+                    f"Refusing replan: max_total_candidates={max_total_candidates} cannot lower "
+                    f"existing cap {old_max_cand}.",
+                )
+            if candidate_cap_reached and max_total_candidates <= total_candidates:
+                return (
+                    ledger,
+                    2,
+                    f"Refusing replan: max_total_candidates={max_total_candidates} must exceed "
+                    f"reached total_candidates ({total_candidates}).",
+                )
+        if max_g4_rounds is not None:
+            if max_g4_rounds < old_max_g4:
+                return (
+                    ledger,
+                    2,
+                    f"Refusing replan: max_g4_rounds={max_g4_rounds} cannot lower "
+                    f"existing cap {old_max_g4}.",
+                )
+            if g4_cap_reached and max_g4_rounds <= effective_g4_rounds:
+                return (
+                    ledger,
+                    2,
+                    f"Refusing replan: max_g4_rounds={max_g4_rounds} must exceed "
+                    f"reached effective G4 rounds ({effective_g4_rounds}).",
+                )
 
         if human_approved:
             proposed_max_cand = (
                 int(max_total_candidates)
                 if max_total_candidates is not None
                 else (
-                    int(ledger.get("total_candidates", 0)) + 1
+                    max(old_max_cand, total_candidates + 1)
                     if candidate_cap_reached
                     else old_max_cand
                 )
@@ -4104,7 +4221,7 @@ def record_replan(
                 int(max_g4_rounds)
                 if max_g4_rounds is not None
                 else (
-                    int(ledger.get("g4_rounds_total", 0)) + 1
+                    max(old_max_g4, effective_g4_rounds + 1)
                     if g4_cap_reached
                     else old_max_g4
                 )
@@ -4124,6 +4241,7 @@ def record_replan(
             or g4_cap_reached
             or budget_cap_reached
             or wall_cap_reached
+            or paused_on_cap_event
             or explicit_cap_increase
         )
         is_cap_increase = human_approved and (requires_split or budget_increase)
@@ -4150,12 +4268,24 @@ def record_replan(
 
         current_task_id = str(ledger.get("task_id", ""))
         new_task_id = str(readiness.get("task_id", current_task_id))
-        if requires_split and (not new_task_id or new_task_id == current_task_id):
+        ancestor_task_ids: set[str] = {
+            tid
+            for tid in (str(ledger.get("root_task_id", "")), current_task_id)
+            if tid
+        }
+        for hist_entry in ledger.get("split_replan_history", []):
+            if isinstance(hist_entry, dict):
+                from_tid = str(hist_entry.get("from_task_id") or "").strip()
+                if from_tid:
+                    ancestor_task_ids.add(from_tid)
+
+        if requires_split and (not new_task_id or new_task_id in ancestor_task_ids):
             return (
                 ledger,
                 2,
                 f"Reached cap requires a structured replan that splits the packet into a "
-                f"narrower child task_id (got unchanged task_id {new_task_id!r}).",
+                f"narrower non-ancestor child task_id (got task_id {new_task_id!r}, "
+                f"ancestors={sorted(ancestor_task_ids)!r}).",
             )
 
         validated_children: list[str] | None = None
@@ -4164,6 +4294,7 @@ def record_replan(
                 split_children,
                 current_task_id=current_task_id,
                 new_task_id=new_task_id,
+                ancestor_task_ids=ancestor_task_ids,
             )
             if split_err:
                 return ledger, 2, split_err
@@ -4180,6 +4311,7 @@ def record_replan(
                 f"raise budget_usd in packet before replanning.",
             )
 
+        extended_wall_clock_sec: int | None = None
         if not human_approved:
             ledger["auto_replans_used"] = int(ledger["auto_replans_used"]) + 1
         else:
@@ -4191,6 +4323,11 @@ def record_replan(
                 ledger["human_cap_increases_used"] = (
                     int(ledger.get("human_cap_increases_used", 0)) + 1
                 )
+                if wall_cap_reached:
+                    extended_wall_clock_sec = math.ceil(elapsed_sec + wall_limit)
+                    ledger.setdefault("deadlines_sec", {})["root_task_wall_clock"] = (
+                        extended_wall_clock_sec
+                    )
 
         if requires_split or effective_children is not None:
             ledger.setdefault("split_replan_history", []).append(
@@ -4220,6 +4357,8 @@ def record_replan(
             "cap_increased": bool(is_cap_increase),
             "human_cap_increases_used": int(ledger.get("human_cap_increases_used", 0)),
         }
+        if extended_wall_clock_sec is not None:
+            replan_detail["extended_wall_clock_sec"] = extended_wall_clock_sec
         if requires_split or effective_children is not None:
             replan_detail["split_to_task_id"] = new_task_id
             replan_detail["split_children"] = list(effective_children or [new_task_id])
