@@ -3221,6 +3221,88 @@ def test_h4b_reclaim_p2_002_malformed_raw_usage_blocks_reclaim_and_prevents_auto
     assert led_after["state"] == "BLOCKED"
     assert led_after["last_g4_status"] == "BLOCKED"
 
+    # P2-002 (Stage B CONSOLIDATED): BLOCKED_INFRA (interrupted_reclaimed=True) with malformed
+    # usage in pass1.raw.jsonl must force BLOCKED, omit stage_c_dirs_by_sha, and record detail.
+    att_b = tmp_path / "harness" / "runs" / "T-RUN-01" / "attempts" / f"att2-{base_sha[:12]}"
+    att_b.mkdir(parents=True, exist_ok=True)
+    norm_att_b = task_runner._norm_attempt_dir(att_b)
+    res_id_b = f"{dead_pid}-stage-b-malformed"
+    (att_b / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": base_sha,
+                "review_gate_status": "BLOCKED_INFRA",
+                "interrupted_reclaimed": True,
+                "passes_completed": 1,
+                "blocking_open_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (att_b / "pass1.raw.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": -3, "cached_input_tokens": 0, "output_tokens": "bad"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    led_b = task_runner.load_ledger(ledger_path)
+    led_b["state"] = "REVIEW_FROZEN_G4"
+    led_b["candidate_sha"] = base_sha
+    led_b["active_g4_reservations"] = {
+        res_id_b: {
+            "candidate_sha": base_sha,
+            "out_dir": norm_att_b,
+            "packet_version": 1,
+            "task_id": "T-RUN-01",
+            "base_sha": base_sha,
+            "pid": dead_pid,
+            "process_create_time": 123456,
+            "reserved_at_utc": past_iso,
+            "hard_deadline_utc": future_iso,
+        }
+    }
+    task_runner.save_ledger(ledger_path, led_b)
+    t_b = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    t_b["in_flight"][res_id_b] = {
+        "candidate_sha": base_sha,
+        "out_dir": norm_att_b,
+        "pid": dead_pid,
+        "process_create_time": 123456,
+        "reserved_at_utc": past_iso,
+        "hard_deadline_utc": future_iso,
+    }
+    task_runner.save_g4_tracker(t_path, t_b)
+
+    res_b = task_runner.reclaim_stale_g4_reservations(
+        tracker_path=t_path,
+        ledger_path=ledger_path,
+        attempt_roots=[att_b.parent],
+        repo_root=tmp_path,
+        now_utc=now_dt,
+    )
+    assert base_sha not in res_b["stage_c_dirs_by_sha"]
+    assert res_b["stage_c_dirs_by_sha"] == {}
+    assert len(res_b["reclaimed"]) == 1
+    assert res_b["reclaimed"][0]["stage"] == "CONSOLIDATED"
+    assert res_b["reclaimed"][0]["gate_status"] == "BLOCKED"
+    assert res_b["reclaimed"][0].get("malformed_usage_errors")
+
+    t_b_after = task_runner.load_g4_tracker(t_path, task_id="T-RUN-01")
+    assert t_b_after["completed_attempts"][norm_att_b]["status"] == "BLOCKED"
+    assert t_b_after["attempts"][res_id_b]["status"] == "BLOCKED"
+
+    led_b_after = task_runner.load_ledger(ledger_path)
+    assert led_b_after["state"] == "BLOCKED"
+    assert led_b_after["last_g4_status"] == "BLOCKED"
+    reclaim_ev = [
+        ev for ev in led_b_after.get("events", []) if ev.get("kind") == "G4_RESERVATION_RECLAIMED"
+    ][-1]
+    assert reclaim_ev["detail"].get("malformed_usage_errors")
+
 
 def test_h4b_reclaim_p1_002_stage_b_crash_recovery_preserves_interrupted_reclaimed_auto_link(
     tmp_path: Path,

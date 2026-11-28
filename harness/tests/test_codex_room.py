@@ -3637,7 +3637,7 @@ def test_g4_rejects_resume_from_missing_consolidated_review(
 def test_g4_persists_lock_only_attempts_across_out_dir_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """5 lock-only attempts under custom_x/attempts persist in tracker across --out-dir switch."""
+    """5 bare lock-only dirs block fail-closed; 5 completed attempts seed across --out-dir switch."""
     from harness.scripts import receipt as receipt_mod
     from harness.scripts import task_runner
 
@@ -3652,18 +3652,62 @@ def test_g4_persists_lock_only_attempts_across_out_dir_switch(
             encoding="utf-8",
         )
 
-    calls1 = _install_counting_codex_stub(tmp_path, monkeypatch, sha1)
-    out6 = custom_x_attempts / f"a6-{sha1[:12]}"
-    rc6 = codex_room_review.main(
+    calls0 = _install_counting_codex_stub(tmp_path, monkeypatch, sha1)
+    out6_lock = custom_x_attempts / f"a6-{sha1[:12]}"
+    rc6_lock = codex_room_review.main(
         [
             "--commit",
             sha1,
             "--task-id",
             "T-EXT-LOCK",
             "--out-dir",
-            str(out6),
+            str(out6_lock),
             "--repo-root",
             str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    assert rc6_lock == 2
+    assert _count_calls(calls0) == 0
+    assert not out6_lock.exists()
+
+    repo_dir_c, sha1_c = _init_policy_repo(tmp_path / "repo_completed_ext", qualified_routes=[])
+    custom_completed_attempts = tmp_path / "custom_completed_x" / "attempts"
+    for idx in range(5):
+        p_sha = f"{idx + 1}" * 40
+        p_dir = custom_completed_attempts / f"a{idx + 1}-{p_sha[:12]}"
+        p_dir.mkdir(parents=True, exist_ok=True)
+        (p_dir / ".review-attempt.lock").write_text(
+            json.dumps({"candidate_sha": p_sha, "task_id": "T-EXT-COMPLETED"}),
+            encoding="utf-8",
+        )
+        (p_dir / "consolidated-review.json").write_text(
+            json.dumps(
+                {
+                    "revision_sha": p_sha,
+                    "passes_completed": 2,
+                    "independent_contexts": True,
+                    "review_gate_status": "CHANGES_REQUESTED",
+                    "blocking_open_count": 0,
+                    "consolidated_findings": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    calls1 = _install_counting_codex_stub(tmp_path, monkeypatch, sha1_c)
+    out6 = custom_completed_attempts / f"a6-{sha1_c[:12]}"
+    rc6 = codex_room_review.main(
+        [
+            "--commit",
+            sha1_c,
+            "--task-id",
+            "T-EXT-COMPLETED",
+            "--out-dir",
+            str(out6),
+            "--repo-root",
+            str(repo_dir_c),
             "--backend",
             "codex",
         ]
@@ -3671,19 +3715,19 @@ def test_g4_persists_lock_only_attempts_across_out_dir_switch(
     assert rc6 == 0
     assert _count_calls(calls1) == 2
 
-    (repo_dir / "l7.txt").write_text("l7\n", encoding="utf-8")
-    sha2 = _commit_repo_change(repo_dir, "lock ext commit 7")
+    (repo_dir_c / "l7.txt").write_text("l7\n", encoding="utf-8")
+    sha2 = _commit_repo_change(repo_dir_c, "completed ext commit 7")
     calls2 = _install_counting_codex_stub(tmp_path, monkeypatch, sha2)
     rc7 = codex_room_review.main(
         [
             "--commit",
             sha2,
             "--task-id",
-            "T-EXT-LOCK",
+            "T-EXT-COMPLETED",
             "--out-dir",
-            str(tmp_path / "custom_lock_y" / "a7"),
+            str(tmp_path / "custom_completed_y" / "a7"),
             "--repo-root",
-            str(repo_dir),
+            str(repo_dir_c),
             "--backend",
             "codex",
         ]
@@ -3691,9 +3735,9 @@ def test_g4_persists_lock_only_attempts_across_out_dir_switch(
     assert rc7 == 2
     assert _count_calls(calls2) == 0
 
-    t_path = task_runner.default_g4_tracker_path("T-EXT-LOCK", repo_root=repo_dir)
-    t_data = task_runner.load_g4_tracker(t_path, task_id="T-EXT-LOCK")
-    canon_attempts = repo_dir / "harness" / "runs" / "T-EXT-LOCK" / "attempts"
+    t_path = task_runner.default_g4_tracker_path("T-EXT-COMPLETED", repo_root=repo_dir_c)
+    t_data = task_runner.load_g4_tracker(t_path, task_id="T-EXT-COMPLETED")
+    canon_attempts = repo_dir_c / "harness" / "runs" / "T-EXT-COMPLETED" / "attempts"
     assert task_runner.collect_g4_attempt_union([canon_attempts], t_data)["total_rounds"] >= 6
 
     extra = canon_attempts / f"att-extra-{sha2[:12]}"
@@ -3712,7 +3756,7 @@ def test_g4_persists_lock_only_attempts_across_out_dir_switch(
         encoding="utf-8",
     )
     rec = receipt_mod.evaluate_receipt(
-        task_id="T-EXT-LOCK",
+        task_id="T-EXT-COMPLETED",
         phase=1,
         base_sha="0" * 40,
         candidate_sha=sha2,
@@ -3725,7 +3769,7 @@ def test_g4_persists_lock_only_attempts_across_out_dir_switch(
             "blocking_open_count": 0,
             "consolidated_findings": [],
         },
-        repo_root=repo_dir,
+        repo_root=repo_dir_c,
     )
     assert rec["conclusion"] == "BLOCKED"
     assert any("7" in b and "max_g4_rounds_per_root_task" in b for b in rec["blockers"])
@@ -8615,6 +8659,63 @@ def test_h4b_reclaim_p1_001_preflight_blocks_orphan_lock_across_shas_and_ledger_
     assert "Active G4 review already in flight" in err_d
     assert not out_d.exists()
 
+    # Case D: bare {"candidate_sha": sha1} .review-attempt.lock with ZERO dispatch artifacts
+    # must fail closed in BOTH ledgerless and ledger modes (Option 1 parity).
+    bare_nolog = repo_dir / "harness" / "runs" / "T-H4B-NOLOG-BARE" / "attempts" / f"bare-{sha1[:12]}"
+    bare_nolog.mkdir(parents=True, exist_ok=True)
+    (bare_nolog / ".review-attempt.lock").write_text(
+        json.dumps({"candidate_sha": sha1}), encoding="utf-8"
+    )
+    out_bare_nolog = repo_dir / "harness" / "runs" / "T-H4B-NOLOG-BARE" / "attempts" / f"att2-{sha2[:12]}"
+    rc_bare_nolog = codex_room_review.main(
+        [
+            "--commit",
+            sha2,
+            "--task-id",
+            "T-H4B-NOLOG-BARE",
+            "--out-dir",
+            str(out_bare_nolog),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    err_bare_nolog = capsys.readouterr().err
+    assert rc_bare_nolog == 2
+    assert "Active G4 review already in flight" in err_bare_nolog
+    assert not out_bare_nolog.exists()
+
+    ledger_bare_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-H4B-LED-BARE", state="REVIEW_FROZEN_G4", candidate_sha=sha2
+    )
+    bare_led = repo_dir / "harness" / "runs" / "T-H4B-LED-BARE" / "attempts" / f"bare-{sha1[:12]}"
+    bare_led.mkdir(parents=True, exist_ok=True)
+    (bare_led / ".review-attempt.lock").write_text(
+        json.dumps({"candidate_sha": sha1}), encoding="utf-8"
+    )
+    out_bare_led = repo_dir / "harness" / "runs" / "T-H4B-LED-BARE" / "attempts" / f"att2-{sha2[:12]}"
+    rc_bare_led = codex_room_review.main(
+        [
+            "--commit",
+            sha2,
+            "--task-id",
+            "T-H4B-LED-BARE",
+            "--ledger",
+            str(ledger_bare_path),
+            "--out-dir",
+            str(out_bare_led),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+        ]
+    )
+    err_bare_led = capsys.readouterr().err
+    assert rc_bare_led == 2
+    assert "Active G4 review already in flight" in err_bare_led
+    assert not out_bare_led.exists()
+
     # Verify dry_run=True lock does NOT falsely block when resolved.
     (orphan_b / ".review-attempt.lock").write_text(
         json.dumps({"dry_run": True, "candidate_sha": sha1}), encoding="utf-8"
@@ -8625,7 +8726,7 @@ def test_h4b_reclaim_p1_001_preflight_blocks_orphan_lock_across_shas_and_ledger_
 def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P2-001: raw_log write/flush failure immediately terminates subprocess and fails closed."""
+    """P2-001/P1-002: raw_log write/flush failure fails closed as BLOCKED before auth/quota fallback."""
     import time
 
     script = tmp_path / "emit_and_sleep.py"
@@ -8645,14 +8746,20 @@ def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
     active_pid_path = tmp_path / ".active-pass-pass1.pid.json"
 
     class _FailingWriter:
-        def __init__(self, inner: Any) -> None:
+        def __init__(self, inner: Any, *, fail_write: bool = True, fail_flush: bool = True) -> None:
             self._inner = inner
+            self._fail_write = fail_write
+            self._fail_flush = fail_flush
 
-        def write(self, _data: str) -> int:
-            raise OSError("disk full")
+        def write(self, data: str) -> int:
+            if self._fail_write:
+                raise OSError("disk full")
+            return self._inner.write(data)
 
         def flush(self) -> None:
-            raise OSError("disk full")
+            if self._fail_flush:
+                raise OSError("disk full")
+            self._inner.flush()
 
         def close(self) -> None:
             self._inner.close()
@@ -8661,11 +8768,17 @@ def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
             return getattr(self._inner, name)
 
     orig_path_open = Path.open
+    target_paths: dict[Path, tuple[bool, bool]] = {
+        raw_log.resolve(): (True, True),
+    }
 
     def _patched_open(self: Path, *args: Any, **kwargs: Any) -> Any:
         fh = orig_path_open(self, *args, **kwargs)
-        if self.resolve() == raw_log.resolve() and args and "w" in str(args[0]):
-            return _FailingWriter(fh)
+        mode = str(args[0]) if args else str(kwargs.get("mode", "r"))
+        resolved = self.resolve()
+        if resolved in target_paths and "w" in mode:
+            fw, ff = target_paths[resolved]
+            return _FailingWriter(fh, fail_write=fw, fail_flush=ff)
         return fh
 
     monkeypatch.setattr(Path, "open", _patched_open)
@@ -8690,7 +8803,7 @@ def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
     # Fast-exit stub that writes pass1.json and exits 0 must still fail closed (return None) in _run_codex_pass.
     fast_out = tmp_path / "fast_codex_out"
     fast_out.mkdir(parents=True, exist_ok=True)
-    raw_log = fast_out / "pass1.raw.jsonl"
+    target_paths[(fast_out / "pass1.raw.jsonl").resolve()] = (True, True)
     fast_script = tmp_path / "fast_codex_stub.py"
     fast_script.write_text(
         "\n".join(
@@ -8725,6 +8838,88 @@ def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
     _rc_meta, term_meta = codex_room_review._pop_pass_exec_meta(fast_out, "pass1")
     assert term_meta is not None
     assert "raw_log_write_failed: disk full" in term_meta
+
+    # P1-002: End-to-end backend="auto" with qualified AGY fallback route must NOT fall back
+    # when raw_log write() or flush() raises OSError alongside quota markers on stderr.
+    repo_dir, sha_auto = _init_policy_repo(
+        tmp_path / "repo_raw_write_auto",
+        qualified_routes=["gemini-4-carbon-high"],
+    )
+    agy_called = tmp_path / "agy_called_raw_write.flag"
+    quota_codex_script = tmp_path / "codex_quota_plus_raw.py"
+    codex_prefix = _write_fake_codex_script(
+        quota_codex_script,
+        (
+            "import json, sys\n"
+            "if sys.argv[1:2] == ['app-server']: sys.exit(1)\n"
+            "_ = sys.stdin.read()\n"
+            "sys.stderr.write('429 Too Many Requests: usage_limit_reached\\n')\n"
+            "sys.stderr.flush()\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10}}), flush=True)\n"
+            "sys.exit(1)\n"
+        ),
+    )
+    agy_script = tmp_path / "agy_should_not_run.py"
+    agy_prefix = _write_fake_codex_script(
+        agy_script,
+        (
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(agy_called)!r}).write_text('called', encoding='utf-8')\n"
+            "print(json.dumps({'event': 'result', 'result': {'status': 'ERROR'}}), flush=True)\n"
+            "sys.exit(1)\n"
+        ),
+    )
+    monkeypatch.setattr(
+        codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_codex_command", lambda: codex_prefix)
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: agy_prefix)
+
+    for mode_label, fail_w, fail_f in [("write_err", True, False), ("flush_err", False, True)]:
+        out_auto = tmp_path / f"out_raw_{mode_label}"
+        target_paths[(out_auto / "pass1.raw.jsonl").resolve()] = (fail_w, fail_f)
+        target_paths[(out_auto / "pass2.raw.jsonl").resolve()] = (fail_w, fail_f)
+        rc_auto = codex_room_review.main(
+            [
+                "--commit",
+                sha_auto,
+                "--task-id",
+                f"T-RAW-{mode_label}",
+                "--out-dir",
+                str(out_auto),
+                "--repo-root",
+                str(repo_dir),
+                "--backend",
+                "auto",
+            ]
+        )
+        assert rc_auto == 2
+        assert not agy_called.exists()
+        consol_auto = json.loads((out_auto / "consolidated-review.json").read_text(encoding="utf-8"))
+        assert consol_auto["review_gate_status"] == "BLOCKED"
+        assert any("raw_log_write_failed" in e for e in consol_auto["errors"])
+
+    # Also verify classify_agy_failure prioritizes raw_log_write_failed over AGY auth/quota markers.
+    agy_fail_dir = tmp_path / "agy_raw_prio"
+    agy_fail_dir.mkdir(parents=True, exist_ok=True)
+    (agy_fail_dir / "pass1.stderr.log").write_text(
+        'AGY_ERROR: {"error_code": 429, "status": "RESOURCE_EXHAUSTED", "short_error": "quota"}\n'
+        "[codex_room_review] pass=pass1:agy terminated: raw_log_write_failed: disk full\n",
+        encoding="utf-8",
+    )
+    (agy_fail_dir / "pass1.raw.jsonl").write_text(
+        json.dumps({"event": "result", "result": {"status": "ERROR", "error_code": 401, "error": "unauthenticated"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    agy_cls = codex_room_review.classify_agy_failure(
+        agy_fail_dir,
+        "pass1",
+        returncode=1,
+        termination_reason="[codex_room_review] pass=pass1:agy terminated: raw_log_write_failed: disk full\n",
+    )
+    assert agy_cls.category == codex_room_review.OUTCOME_SCHEMA_OR_POLICY
+    assert "raw_log_write_failed" in agy_cls.reason
 
 
 

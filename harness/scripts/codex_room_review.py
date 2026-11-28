@@ -335,6 +335,14 @@ def classify_codex_failure(
         stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
     )
 
+    if "raw_log_write_failed" in (termination_reason or "") or (
+        "[codex_room_review]" in stderr_text and "raw_log_write_failed" in stderr_text
+    ):
+        return PassFailure(
+            OUTCOME_SCHEMA_OR_POLICY,
+            f"{pass_name}: raw_log_write_failed",
+        )
+
     sources: list[tuple[str, str, float | None]] = []
     for ev_text, ev_retry in _extract_codex_error_events(raw_text):
         sources.append((f"{pass_name}.raw.jsonl", ev_text, ev_retry))
@@ -471,6 +479,13 @@ def classify_agy_failure(
     stderr_text = (
         stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
     )
+    if "raw_log_write_failed" in (termination_reason or "") or (
+        "[codex_room_review]" in stderr_text and "raw_log_write_failed" in stderr_text
+    ):
+        return PassFailure(
+            OUTCOME_SCHEMA_OR_POLICY,
+            f"{pass_name}: raw_log_write_failed",
+        )
     stderr_provider = _non_watchdog_stderr(stderr_text)
     agy_errors = _extract_agy_error_objects(stderr_provider)
     result_errors = _extract_agy_result_errors(raw_text)
@@ -2411,9 +2426,7 @@ def _preflight_g4_caps(
             tracker.get("in_flight")
             or any_extra_in_flight
             or "IN_PROGRESS" in prior_sha_statuses
-            or task_runner.has_unresolved_orphan_attempt_locks(
-                run_attempt_roots, allow_bare_historical_other_sha=candidate_sha
-            )
+            or task_runner.has_unresolved_orphan_attempt_locks(run_attempt_roots)
         ):
             print(
                 "[codex_room_review] BLOCKED: Active G4 review already in flight "

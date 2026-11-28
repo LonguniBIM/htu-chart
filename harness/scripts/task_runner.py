@@ -3207,8 +3207,12 @@ def reclaim_stale_g4_reservations(
 
             if consol_obj is not None:
                 # Stage B — Consolidated
+                stage_b_malformed: list[str] = []
                 if out_dir is not None and _reconcile_raw_logs_for_reclaim(
-                    out_dir, ledger, repo_root=root_dir
+                    out_dir,
+                    ledger,
+                    repo_root=root_dir,
+                    malformed_errors_out=stage_b_malformed,
                 ):
                     mutated_ledger = True
                 popped_t = None
@@ -3223,6 +3227,8 @@ def reclaim_stale_g4_reservations(
                         mutated_ledger = True
 
                 gate_status = str(consol_obj.get("review_gate_status") or "BLOCKED")
+                if stage_b_malformed:
+                    gate_status = "BLOCKED"
                 eff_sha = str(consol_obj.get("revision_sha") or r_sha or "").strip() or r_sha
                 if owner_t is not None and owner_t_path is not None:
                     _materialize_tracker_legacy_counts(owner_t)
@@ -3287,37 +3293,42 @@ def reclaim_stale_g4_reservations(
                                 _apply_candidate_failure_breakers(ledger)
                             else:
                                 ledger["state"] = gate_status
+                    reclaim_event_detail: dict[str, Any] = {
+                        "stage": "CONSOLIDATED",
+                        "reason": reclaim_reason,
+                        "pid": pid,
+                        "reservation_id": res_id,
+                        "candidate_sha": eff_sha,
+                    }
+                    if stage_b_malformed:
+                        reclaim_event_detail["malformed_usage_errors"] = list(stage_b_malformed)
                     _append_event(
                         ledger,
                         "G4_RESERVATION_RECLAIMED",
-                        {
-                            "stage": "CONSOLIDATED",
-                            "reason": reclaim_reason,
-                            "pid": pid,
-                            "reservation_id": res_id,
-                            "candidate_sha": eff_sha,
-                        },
+                        reclaim_event_detail,
                     )
                     mutated_ledger = True
 
                 if (
-                    gate_status == "BLOCKED_INFRA"
+                    not stage_b_malformed
+                    and gate_status == "BLOCKED_INFRA"
                     and consol_obj.get("interrupted_reclaimed") is True
                     and eff_sha
                     and out_dir is not None
                 ):
                     stage_c_dirs_by_sha.setdefault(eff_sha, []).append(out_dir)
 
-                reclaimed_events.append(
-                    {
-                        "reservation_id": res_id,
-                        "stage": "CONSOLIDATED",
-                        "reason": reclaim_reason,
-                        "candidate_sha": eff_sha,
-                        "out_dir": str(out_dir) if out_dir is not None else None,
-                        "gate_status": gate_status,
-                    }
-                )
+                reclaim_entry: dict[str, Any] = {
+                    "reservation_id": res_id,
+                    "stage": "CONSOLIDATED",
+                    "reason": reclaim_reason,
+                    "candidate_sha": eff_sha,
+                    "out_dir": str(out_dir) if out_dir is not None else None,
+                    "gate_status": gate_status,
+                }
+                if stage_b_malformed:
+                    reclaim_entry["malformed_usage_errors"] = list(stage_b_malformed)
+                reclaimed_events.append(reclaim_entry)
                 continue
 
             has_dispatch_artifacts = out_dir is not None and out_dir.exists() and (
@@ -3561,48 +3572,8 @@ def reclaim_stale_g4_reservations(
     }
 
 
-def _is_bare_historical_other_sha_lock(
-    attempt_dir: Path,
-    lock_path: Path,
-    candidate_sha: str,
-) -> bool:
-    """Return True only for pre-H4 bare historical locks on a different valid SHA."""
-    try:
-        parsed = json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(parsed, dict):
-        return False
-    lock_sha = parsed.get("candidate_sha")
-    if not is_hex_sha40(lock_sha) or lock_sha == candidate_sha:
-        return False
-    active_lock_keys = (
-        "pid",
-        "reservation_id",
-        "reserved_at_utc",
-        "hard_deadline_utc",
-        "hard_deadline_sec",
-        "process_create_time",
-    )
-    if any(key in parsed for key in active_lock_keys):
-        return False
-    if (attempt_dir / ".dispatch-started.json").exists():
-        return False
-    if any(attempt_dir.glob(".active-pass-*.pid.json")):
-        return False
-    if any(attempt_dir.glob("pass*.json")):
-        return False
-    if any(attempt_dir.glob("pass*.raw.jsonl")):
-        return False
-    if any(attempt_dir.glob("pass*.stderr.log")):
-        return False
-    return True
-
-
 def has_unresolved_orphan_attempt_locks(
     attempt_roots: list[Path],
-    *,
-    allow_bare_historical_other_sha: str | None = None,
 ) -> bool:
     """Return True if any attempt dir has an unresolved non-dry-run .review-attempt.lock."""
     seen_att_roots: set[Path] = set()
@@ -3624,13 +3595,6 @@ def has_unresolved_orphan_attempt_locks(
                 continue
             lock_data = _read_optional_json_dict(lock_path)
             if isinstance(lock_data, dict) and lock_data.get("dry_run") is True:
-                continue
-            if (
-                allow_bare_historical_other_sha is not None
-                and _is_bare_historical_other_sha_lock(
-                    child, lock_path, allow_bare_historical_other_sha
-                )
-            ):
                 continue
             return True
     return False
