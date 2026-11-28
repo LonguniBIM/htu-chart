@@ -2626,6 +2626,40 @@ def _first_priceable_model_name(candidates: list[str | None]) -> str | None:
     return None
 
 
+def _stderr_raw_write_errors(attempt_dir: Path) -> list[str]:
+    """Detect watchdog raw_log_write_failed markers or unreadable pass stderr logs."""
+    if not attempt_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for stderr_path in sorted(attempt_dir.glob("pass*.stderr.log")):
+        try:
+            text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(
+                f"Unbillable raw_log_write_failed check failed reading {stderr_path.name}: {exc}"
+            )
+            continue
+        for line in text.splitlines():
+            if "[codex_room_review]" in line and "raw_log_write_failed" in line:
+                errors.append(
+                    f"Unbillable raw_log_write_failed marker in {stderr_path.name}."
+                )
+                break
+    return errors
+
+
+def _attempt_unbillable_raw_errors(attempt_dir: Path) -> list[str]:
+    """Return unbillable raw usage or stderr raw_log_write_failed errors for an attempt."""
+    if not attempt_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for raw_path in sorted(attempt_dir.glob("pass*.raw.jsonl")):
+        if raw_log_has_malformed_usage(raw_path):
+            errors.append(f"Unbillable malformed token usage in {raw_path.name}.")
+    errors.extend(_stderr_raw_write_errors(attempt_dir))
+    return errors
+
+
 def _reconcile_raw_logs_for_reclaim(
     attempt_dir: Path,
     ledger: dict[str, Any] | None,
@@ -2637,11 +2671,7 @@ def _reconcile_raw_logs_for_reclaim(
     if not attempt_dir.is_dir():
         return False
     if malformed_errors_out is not None:
-        for raw_path in sorted(attempt_dir.glob("pass*.raw.jsonl")):
-            if raw_log_has_malformed_usage(raw_path):
-                malformed_errors_out.append(
-                    f"Unbillable malformed token usage in {raw_path.name}."
-                )
+        malformed_errors_out.extend(_attempt_unbillable_raw_errors(attempt_dir))
     if ledger is None:
         return False
     norm_out = _norm_attempt_dir(attempt_dir)
@@ -2949,6 +2979,64 @@ def _recompute_tracker_rounds(tracker: dict[str, Any]) -> None:
     }
 
 
+def _append_unique_stage_c_dir(
+    stage_c_dirs_by_sha: dict[str, list[Path]],
+    sha: str,
+    out_dir: Path,
+) -> None:
+    """Append ``out_dir`` to ``stage_c_dirs_by_sha[sha]`` once per canonical path."""
+    bucket = stage_c_dirs_by_sha.setdefault(sha, [])
+    norm_out = _norm_attempt_dir(out_dir)
+    if all(_norm_attempt_dir(p) != norm_out for p in bucket):
+        bucket.append(out_dir)
+
+
+def _is_sha_superseded_or_active(
+    sha: str,
+    *,
+    attempt_roots: list[Path],
+    trackers_by_path: dict[Path, dict[str, Any]],
+    ledger: dict[str, Any] | None,
+) -> bool:
+    """Return True if ``sha`` has a terminal non-BLOCKED_INFRA outcome or active reservation."""
+    terminal_statuses = {"PASSED", "CHANGES_REQUESTED", "BLOCKED"}
+    if ledger is not None:
+        for meta in (ledger.get("active_g4_reservations") or {}).values():
+            if isinstance(meta, dict) and str(meta.get("candidate_sha") or "").strip() == sha:
+                return True
+        if (
+            str(ledger.get("last_g4_candidate_sha") or "").strip() == sha
+            and str(ledger.get("last_g4_status") or "").strip() in terminal_statuses
+        ):
+            return True
+        if (
+            str(ledger.get("candidate_sha") or "").strip() == sha
+            and str(ledger.get("state") or "").strip()
+            in {"READY_FOR_ACCEPTANCE", "VERIFIED", "BLOCKED"}
+        ):
+            return True
+
+    for t_d in trackers_by_path.values():
+        for meta in (t_d.get("in_flight") or {}).values():
+            if isinstance(meta, dict) and str(meta.get("candidate_sha") or "").strip() == sha:
+                return True
+        for sec in ("completed_attempts", "attempts"):
+            for entry in (t_d.get(sec) or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("candidate_sha") or "").strip() != sha:
+                    continue
+                st = str(entry.get("status") or "").strip()
+                if st in terminal_statuses or st == "IN_PROGRESS":
+                    return True
+
+    union = collect_g4_attempt_union(attempt_roots, None, candidate_sha=sha)
+    for st in union.get("sha_statuses", {}).values():
+        if st in terminal_statuses or st == "IN_PROGRESS":
+            return True
+    return False
+
+
 def reclaim_stale_g4_reservations(
     *,
     tracker_path: Path | None,
@@ -2989,6 +3077,7 @@ def reclaim_stale_g4_reservations(
 
     reclaimed_events: list[dict[str, Any]] = []
     stage_c_dirs_by_sha: dict[str, list[Path]] = {}
+    deferred_settled_stage_c: list[tuple[str, Path]] = []
     mutated_trackers: set[Path] = set()
     mutated_ledger = False
     pending_reclaimed_markers: list[tuple[Path, dict[str, Any]]] = []
@@ -3106,12 +3195,17 @@ def reclaim_stale_g4_reservations(
                     matched_key = out_to_cand_key[norm_child]
                 if (child / "consolidated-review.json").is_file():
                     consol_meta = _read_optional_json_dict(child / "consolidated-review.json")
-                    is_interrupted_infra = (
+                    consol_status = (
+                        str(consol_meta.get("review_gate_status") or "").strip()
+                        if isinstance(consol_meta, dict)
+                        else ""
+                    )
+                    is_interrupted_reclaimed = (
                         isinstance(consol_meta, dict)
                         and consol_meta.get("interrupted_reclaimed") is True
-                        and consol_meta.get("review_gate_status") == "BLOCKED_INFRA"
+                        and consol_status in {"BLOCKED_INFRA", "BLOCKED"}
                     )
-                    if not is_interrupted_infra or matched_key is not None:
+                    if not is_interrupted_reclaimed or matched_key is not None:
                         continue
                     consol_sha = str(consol_meta.get("revision_sha") or "").strip()
                     lock_sha = (
@@ -3120,21 +3214,49 @@ def reclaim_stale_g4_reservations(
                         else ""
                     )
                     eff_consol_sha = consol_sha or lock_sha
+                    settled_statuses = (
+                        {"BLOCKED", "PASSED", "CHANGES_REQUESTED"}
+                        if consol_status == "BLOCKED"
+                        else {"BLOCKED_INFRA", "BLOCKED", "PASSED", "CHANGES_REQUESTED"}
+                    )
                     tracker_settled = any(
                         isinstance((t_d.get("completed_attempts") or {}).get(norm_child), dict)
                         and str(
                             (t_d.get("completed_attempts") or {})[norm_child].get("status") or ""
                         )
-                        not in {"", "IN_PROGRESS"}
+                        in settled_statuses
                         for t_d in trackers_by_path.values()
+                    )
+                    ledger_cand = (
+                        str(ledger.get("candidate_sha") or "").strip()
+                        if ledger is not None
+                        else ""
+                    )
+                    ledger_last_cand = (
+                        str(ledger.get("last_g4_candidate_sha") or "").strip()
+                        if ledger is not None
+                        else ""
+                    )
+                    ledger_sha_matches = (
+                        not eff_consol_sha
+                        or ledger_cand == eff_consol_sha
+                        or (not ledger_cand and ledger_last_cand == eff_consol_sha)
                     )
                     ledger_still_frozen = (
                         ledger is not None
                         and not ledger.get("active_g4_reservations")
-                        and ledger.get("state") == "REVIEW_FROZEN_G4"
-                        and (not eff_consol_sha or ledger.get("candidate_sha") == eff_consol_sha)
+                        and (
+                            ledger.get("state") == "REVIEW_FROZEN_G4"
+                            or (
+                                consol_status == "BLOCKED"
+                                and ledger.get("state") == "BLOCKED_INFRA"
+                            )
+                        )
+                        and ledger_sha_matches
                     )
                     if tracker_settled and not ledger_still_frozen:
+                        if consol_status == "BLOCKED_INFRA" and eff_consol_sha:
+                            deferred_settled_stage_c.append((eff_consol_sha, child))
                         continue
                 if matched_key is not None:
                     _register_entry(
@@ -3328,7 +3450,14 @@ def reclaim_stale_g4_reservations(
                         and not ledger.get("active_g4_reservations")
                         and ledger.get("state")
                         in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
-                        and (not eff_sha or ledger.get("candidate_sha") == eff_sha)
+                        and (
+                            not eff_sha
+                            or ledger.get("candidate_sha") == eff_sha
+                            or (
+                                not ledger.get("candidate_sha")
+                                and ledger.get("last_g4_candidate_sha") == eff_sha
+                            )
+                        )
                     ):
                         ledger["last_g4_candidate_sha"] = eff_sha
                         ledger["last_g4_status"] = gate_status
@@ -3367,7 +3496,7 @@ def reclaim_stale_g4_reservations(
                     and eff_sha
                     and out_dir is not None
                 ):
-                    stage_c_dirs_by_sha.setdefault(eff_sha, []).append(out_dir)
+                    _append_unique_stage_c_dir(stage_c_dirs_by_sha, eff_sha, out_dir)
 
                 reclaim_entry: dict[str, Any] = {
                     "reservation_id": res_id,
@@ -3579,33 +3708,59 @@ def reclaim_stale_g4_reservations(
                     and (ledger.get("candidate_sha") == r_sha or popped_l is not None)
                 ):
                     ledger["state"] = "BLOCKED_INFRA"
+                stage_c_event_detail: dict[str, Any] = {
+                    "stage": event_stage,
+                    "reason": reclaim_reason,
+                    "pid": pid,
+                    "reservation_id": res_id,
+                    "candidate_sha": r_sha,
+                    "passes_completed": len(valid_passes),
+                }
+                if malformed_errors:
+                    stage_c_event_detail["malformed_usage_errors"] = list(malformed_errors)
+                if sha_mismatch_err:
+                    stage_c_event_detail["sha_mismatch_error"] = sha_mismatch_err
                 _append_event(
                     ledger,
                     "G4_RESERVATION_RECLAIMED",
-                    {
-                        "stage": event_stage,
-                        "reason": reclaim_reason,
-                        "pid": pid,
-                        "reservation_id": res_id,
-                        "candidate_sha": r_sha,
-                        "passes_completed": len(valid_passes),
-                    },
+                    stage_c_event_detail,
                 )
                 mutated_ledger = True
 
             if stage_c_gate == "BLOCKED_INFRA" and r_sha:
-                stage_c_dirs_by_sha.setdefault(r_sha, []).append(out_dir)
+                _append_unique_stage_c_dir(stage_c_dirs_by_sha, r_sha, out_dir)
 
-            reclaimed_events.append(
-                {
-                    "reservation_id": res_id,
-                    "stage": event_stage,
-                    "reason": reclaim_reason,
-                    "candidate_sha": r_sha,
-                    "out_dir": str(out_dir),
-                    "gate_status": stage_c_gate,
-                }
-            )
+            stage_c_entry: dict[str, Any] = {
+                "reservation_id": res_id,
+                "stage": event_stage,
+                "reason": reclaim_reason,
+                "candidate_sha": r_sha,
+                "out_dir": str(out_dir),
+                "gate_status": stage_c_gate,
+            }
+            if malformed_errors:
+                stage_c_entry["malformed_usage_errors"] = list(malformed_errors)
+            reclaimed_events.append(stage_c_entry)
+
+        for eff_sha, settled_dir in deferred_settled_stage_c:
+            if _attempt_unbillable_raw_errors(settled_dir):
+                continue
+            if not _is_sha_superseded_or_active(
+                eff_sha,
+                attempt_roots=attempt_roots,
+                trackers_by_path=trackers_by_path,
+                ledger=ledger,
+            ):
+                _append_unique_stage_c_dir(stage_c_dirs_by_sha, eff_sha, settled_dir)
+
+        for sha in list(stage_c_dirs_by_sha):
+            if _is_sha_superseded_or_active(
+                sha,
+                attempt_roots=attempt_roots,
+                trackers_by_path=trackers_by_path,
+                ledger=ledger,
+            ):
+                stage_c_dirs_by_sha.pop(sha, None)
 
         if mutated_ledger and ledger is not None and ledger_path is not None:
             save_ledger(ledger_path, ledger)
