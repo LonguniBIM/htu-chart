@@ -19,6 +19,7 @@ BLOCKING_FINDING = {
     "trigger_condition": "Error path",
     "evidence": "Line 10",
     "verification_method": "Unit test",
+    "reproduction": None,
     "plan_ref": "R03",
 }
 
@@ -67,7 +68,7 @@ def make_pass(lens: str, verdict: str, findings: list) -> dict:
         "unverified_areas": [],
     }}
 
-finding = {json.dumps(BLOCKING_FINDING)}
+finding = {BLOCKING_FINDING!r}
 p1_findings, p2_findings = [], []
 p1_verdict, p2_verdict = "APPROVE", "APPROVE"
 gate_status = "PASSED"
@@ -249,7 +250,7 @@ sha_m = re.search(r"Candidate SHA\\*\\*:\\s*`([0-9a-f]{{40}})`", prompt_text)
 sha = sha_m.group(1) if sha_m else "0" * 40
 is_pass2 = "security_and_invariants" in prompt_text
 lens = "security_and_invariants" if is_pass2 else "correctness_and_tests"
-finding = {json.dumps(BLOCKING_FINDING)}
+finding = {BLOCKING_FINDING!r}
 findings = []
 verdict = "APPROVE"
 frozen_src = pathlib.Path.cwd() / "topstep-chart-app"
@@ -257,13 +258,40 @@ py_blob = "\\n".join(
     p.read_text(encoding="utf-8", errors="replace") for p in sorted(frozen_src.rglob("*.py"))
 )
 if "self.active_contracts.add" in py_blob and not is_pass2:
-    findings = [finding]
+    findings = [
+        {{
+            **finding,
+            "reproduction": {{
+                "kind": "static_assert",
+                "command": "grep:backend/app/topstep/stream.py:self\\\\.active_contracts\\\\.add",
+                "expected_failure_pattern": "active_contracts.add",
+            }},
+        }}
+    ]
     verdict = "CHANGES_REQUESTED"
 elif "/api/Order/place" in py_blob and is_pass2:
-    findings = [finding]
+    findings = [
+        {{
+            **finding,
+            "reproduction": {{
+                "kind": "static_assert",
+                "command": "grep:backend/app/topstep/order_client.py:/api/Order/place",
+                "expected_failure_pattern": "/api/Order/place",
+            }},
+        }}
+    ]
     verdict = "CHANGES_REQUESTED"
 elif "patch.object" in py_blob and not is_pass2:
-    findings = [finding]
+    findings = [
+        {{
+            **finding,
+            "reproduction": {{
+                "kind": "static_assert",
+                "command": "grep:backend/tests/test_pnl.py:patch\\\\.object",
+                "expected_failure_pattern": "patch.object",
+            }},
+        }}
+    ]
     verdict = "CHANGES_REQUESTED"
 payload = {{
     "revision_sha": sha,
