@@ -9697,6 +9697,369 @@ def test_h1_empty_whitespace_evidence_and_malformed_reproduction_block_nc4() -> 
         assert res_r["errors"]
 
 
+def test_h1_v2_dedup_tries_all_reproduction_candidates_and_strips_internal_key(tmp_path: Path) -> None:
+    """H1-v2: Dedup preserves all reproduction candidates and adopts the first verified reproduction."""
+    sha = "a" * 40
+    frozen = tmp_path / "frozen_dup_repro"
+    (frozen / "tests").mkdir(parents=True)
+    (frozen / "tests" / "test_dup_repro.py").write_text(
+        "def test_ok() -> None:\n"
+        "    assert True\n\n"
+        "def test_real_bug() -> None:\n"
+        "    assert False, 'real_token_detected'\n",
+        encoding="utf-8",
+    )
+
+    bad_repro = {
+        "kind": "pytest",
+        "command": "pytest tests/test_dup_repro.py -k test_ok -q",
+        "expected_failure_pattern": "real_token_detected",
+    }
+    good_repro = {
+        "kind": "pytest",
+        "command": "pytest tests/test_dup_repro.py -k test_real_bug -q",
+        "expected_failure_pattern": "real_token_detected",
+    }
+    f_p1 = _sample_finding("P1-DUP", "high", "Missing auth check", line=10, reproduction=bad_repro)
+    f_p2 = _sample_finding("P2-DUP", "high", "  missing auth check ", line=10, reproduction=good_repro)
+
+    report = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_p1]),
+        _sample_pass(sha, "security_and_invariants", "CHANGES_REQUESTED", [f_p2]),
+        expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
+    )
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert report["blocking_open_count"] == 1
+    assert report["unsupported_count"] == 0
+    item = report["consolidated_findings"][0]
+    assert item["status"] == "OPEN"
+    assert item["blocking"] is True
+    assert item["detected_by"] == ["pass1", "pass2"]
+    assert item["reproduction"] == good_repro
+    assert item["reproduction_result"]["verified"] is True
+    assert "_repro_candidates" not in item
+
+    # When every candidate fails verification, finding downgrades cleanly and strips internal key.
+    other_bad_repro = {
+        "kind": "pytest",
+        "command": "pytest tests/test_dup_repro.py -k nonexistent -q",
+        "expected_failure_pattern": "real_token_detected",
+    }
+    f_p1_fail = _sample_finding("P1-FAIL", "high", "No repro works", line=11, reproduction=bad_repro)
+    f_p2_fail = _sample_finding("P2-FAIL", "high", "no repro works", line=11, reproduction=other_bad_repro)
+    report_fail = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_p1_fail]),
+        _sample_pass(sha, "security_and_invariants", "CHANGES_REQUESTED", [f_p2_fail]),
+        expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
+    )
+    assert report_fail["review_gate_status"] == "PASSED"
+    assert report_fail["blocking_open_count"] == 0
+    assert report_fail["unsupported_count"] == 1
+    item_fail = report_fail["consolidated_findings"][0]
+    assert item_fail["status"] == "UNSUPPORTED"
+    assert item_fail["blocking"] is False
+    assert item_fail["reproduction_result"]["verified"] is False
+    assert "_repro_candidates" not in item_fail
+
+
+def test_h1_v2_consolidate_only_frozen_tree_validation_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1-v2: --consolidate-only --frozen-tree must verify directory & SHA-256 before consolidating."""
+    from harness.scripts.schema_utils import materialize_frozen_tree
+
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_frozen_val")
+    (repo_dir / "tests").mkdir()
+    (repo_dir / "tests" / "test_fail.py").write_text(
+        "def test_fail() -> None:\n    assert False, 'real_failure'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "add test"], check=True, capture_output=True)
+    cand_sha = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    finding = _sample_finding(
+        "P1-FT",
+        "high",
+        "Failing test",
+        reproduction={
+            "kind": "pytest",
+            "command": "pytest tests/test_fail.py -q",
+            "expected_failure_pattern": "real_failure",
+        },
+    )
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(cand_sha, "correctness_and_tests", "CHANGES_REQUESTED", [finding])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(cand_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    repro_calls: list[Any] = []
+    orig_verify = codex_room_review._verify_finding_reproduction
+
+    def _spy_verify(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        repro_calls.append((args, kwargs))
+        return orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(codex_room_review, "_verify_finding_reproduction", _spy_verify)
+
+    # 1. Missing --frozen-tree directory -> exit 2 (BLOCKED), no reproduction executed.
+    out_missing = tmp_path / "out_missing"
+    rc_missing = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_missing),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--frozen-tree",
+            str(tmp_path / "nonexistent_frozen"),
+        ]
+    )
+    assert rc_missing == 2
+    rep_missing = json.loads((out_missing / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_missing["review_gate_status"] == "BLOCKED"
+    assert rep_missing["errors"]
+    assert repro_calls == []
+
+    # 2. Tampered --frozen-tree hash mismatch -> exit 2 (BLOCKED), no reproduction executed.
+    tampered_dir = tmp_path / "tampered_frozen"
+    materialize_frozen_tree(repo_dir, cand_sha, tampered_dir)
+    extra = tampered_dir / "tamper.txt"
+    extra.write_text("tampered\n", encoding="utf-8")
+
+    out_tampered = tmp_path / "out_tampered"
+    rc_tampered = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_tampered),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--frozen-tree",
+            str(tampered_dir),
+        ]
+    )
+    assert rc_tampered == 2
+    rep_tampered = json.loads((out_tampered / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_tampered["review_gate_status"] == "BLOCKED"
+    assert any("mismatch" in e.lower() for e in rep_tampered["errors"])
+    assert repro_calls == []
+
+    # 3. Symlink / Windows junction --frozen-tree -> exit 2 (BLOCKED), no reproduction executed.
+    valid_dir = tmp_path / "valid_frozen"
+    materialize_frozen_tree(repo_dir, cand_sha, valid_dir)
+    link_dir = tmp_path / "linked_frozen"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(valid_dir.resolve()), str(link_dir))
+    else:
+        os.symlink(str(valid_dir.resolve()), str(link_dir), target_is_directory=True)
+    try:
+        out_link = tmp_path / "out_link"
+        rc_link = codex_room_review.main(
+            [
+                "--commit",
+                cand_sha,
+                "--repo-root",
+                str(repo_dir),
+                "--out-dir",
+                str(out_link),
+                "--consolidate-only",
+                str(p1_path),
+                str(p2_path),
+                "--frozen-tree",
+                str(link_dir),
+            ]
+        )
+        assert rc_link == 2
+        rep_link = json.loads((out_link / "consolidated-review.json").read_text(encoding="utf-8"))
+        assert rep_link["review_gate_status"] == "BLOCKED"
+        assert repro_calls == []
+    finally:
+        codex_room_review.cleanup_readonly_tree(link_dir)
+
+    # 4. Valid verified --frozen-tree -> runs consolidation and verification normally.
+    out_valid = tmp_path / "out_valid"
+    rc_valid = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_valid),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--frozen-tree",
+            str(valid_dir),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_valid == 1
+    rep_valid = json.loads((out_valid / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_valid["review_gate_status"] == "CHANGES_REQUESTED"
+    assert rep_valid["blocking_open_count"] == 1
+    assert len(repro_calls) == 1
+
+
+def test_h1_v2_vitest_reproduction_and_junction_cleanup_on_failure_and_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1-v2: vitest reproduction attaches node_modules junction and always detaches without mutating target."""
+    from harness.scripts import red_proof_verifier
+    from harness.scripts.schema_utils import is_reparse_or_symlink
+
+    repo_root = tmp_path / "repo"
+    vitest_dir = repo_root / "frontend" / "node_modules" / "vitest"
+    vitest_dir.mkdir(parents=True)
+    (vitest_dir / "vitest.mjs").write_text("// stub vitest entry\n", encoding="utf-8")
+    sentinel = vitest_dir / "sentinel.txt"
+    sentinel.write_text("keep-intact", encoding="utf-8")
+
+    frozen_tree = tmp_path / "frozen"
+    (frozen_tree / "frontend" / "src").mkdir(parents=True)
+    link_path = frozen_tree / "frontend" / "node_modules"
+
+    monkeypatch.setattr(shutil, "which", lambda name: sys.executable if "node" in name else None)
+    sha = "b" * 40
+    vitest_repro = {
+        "kind": "vitest",
+        "command": "pnpm --dir frontend test src/chart.test.ts",
+        "expected_failure_pattern": "vitest_repro_boom",
+    }
+
+    # 1. Valid failing vitest output -> OPEN/blocking, junction attached during run and detached after.
+    saw_link: list[bool] = []
+
+    def _fake_vitest_fail(*_args: Any, **_kwargs: Any) -> tuple[int, str, str, bool, str | None]:
+        saw_link.append(is_reparse_or_symlink(link_path) and link_path.exists())
+        return 1, "Tests  1 failed (1)\nAssertionError: vitest_repro_boom", "", False, None
+
+    monkeypatch.setattr(red_proof_verifier, "_run_managed_test", _fake_vitest_fail)
+    f_vitest = _sample_finding("P1-VIT", "high", "Frontend state bug", reproduction=vitest_repro)
+    res_ok = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_vitest]),
+        _sample_pass(sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=sha,
+        frozen_tree=frozen_tree,
+        repo_root=repo_root,
+        verify_reproduction=True,
+    )
+    assert saw_link == [True]
+    assert res_ok["review_gate_status"] == "CHANGES_REQUESTED"
+    assert res_ok["blocking_open_count"] == 1
+    assert res_ok["consolidated_findings"][0]["reproduction_result"]["verified"] is True
+    assert not link_path.exists()
+    assert not is_reparse_or_symlink(link_path)
+    assert sentinel.read_text(encoding="utf-8") == "keep-intact"
+
+    # 2. Vitest reports no tests executed -> UNSUPPORTED, junction detached, sentinel intact.
+    def _fake_vitest_no_tests(*_args: Any, **_kwargs: Any) -> tuple[int, str, str, bool, str | None]:
+        saw_link.append(is_reparse_or_symlink(link_path) and link_path.exists())
+        return 1, "Test Files  0 passed\nTests  no tests", "", False, None
+
+    monkeypatch.setattr(red_proof_verifier, "_run_managed_test", _fake_vitest_no_tests)
+    res_no_tests = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_vitest]),
+        _sample_pass(sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=sha,
+        frozen_tree=frozen_tree,
+        repo_root=repo_root,
+        verify_reproduction=True,
+    )
+    assert saw_link == [True, True]
+    assert res_no_tests["review_gate_status"] == "PASSED"
+    assert res_no_tests["unsupported_count"] == 1
+    assert not link_path.exists()
+    assert not is_reparse_or_symlink(link_path)
+    assert sentinel.read_text(encoding="utf-8") == "keep-intact"
+
+    # 3. Runner raises exception mid-flight -> finally block still detaches junction safely.
+    def _fake_vitest_crash(*_args: Any, **_kwargs: Any) -> tuple[int, str, str, bool, str | None]:
+        saw_link.append(is_reparse_or_symlink(link_path) and link_path.exists())
+        raise RuntimeError("simulated runner crash")
+
+    monkeypatch.setattr(red_proof_verifier, "_run_managed_test", _fake_vitest_crash)
+    with pytest.raises(RuntimeError, match="simulated runner crash"):
+        codex_room_review._verify_test_reproduction(
+            "vitest",
+            vitest_repro["command"],
+            vitest_repro["expected_failure_pattern"],
+            frozen_tree=frozen_tree,
+            repo_root=repo_root,
+            timeout_sec=5.0,
+        )
+    assert saw_link == [True, True, True]
+    assert not link_path.exists()
+    assert not is_reparse_or_symlink(link_path)
+    assert sentinel.read_text(encoding="utf-8") == "keep-intact"
+
+
+def test_h1_v2_grep_redos_times_out_promptly_in_isolated_subprocess(tmp_path: Path) -> None:
+    """H1-v2: Catastrophic backtracking in grep static_assert times out promptly in child process."""
+    import time
+
+    frozen = tmp_path / "frozen_redos"
+    (frozen / "backend" / "app").mkdir(parents=True)
+    (frozen / "backend" / "app" / "target.py").write_text("a" * 30 + "!\n", encoding="utf-8")
+
+    started = time.monotonic()
+    res = codex_room_review._verify_finding_reproduction(
+        {
+            "kind": "static_assert",
+            "command": "grep:backend/app/target.py:(a+)+b",
+            "expected_failure_pattern": "",
+        },
+        frozen_tree=frozen,
+        repo_root=None,
+        timeout_sec=0.5,
+    )
+    elapsed = time.monotonic() - started
+    assert res["verified"] is False
+    assert elapsed < 5.0
+    assert "timed out" in res["reason"].lower()
+    assert res.get("error") == "grep reproduction timed out"
+
+    # Invalid regex also fails cleanly without hanging.
+    res_bad_re = codex_room_review._verify_finding_reproduction(
+        {
+            "kind": "static_assert",
+            "command": "grep:backend/app/target.py:([unclosed",
+            "expected_failure_pattern": "",
+        },
+        frozen_tree=frozen,
+        repo_root=None,
+        timeout_sec=1.0,
+    )
+    assert res_bad_re["verified"] is False
+    assert "invalid regex" in res_bad_re["reason"].lower()
+
+
+
 
 
 

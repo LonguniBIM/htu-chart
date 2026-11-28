@@ -126,7 +126,7 @@ def test_single_pass_or_stale_sha_review_is_blocked() -> None:
 def test_open_blocking_finding_or_unreviewed_fix_claim_fails() -> None:
     base = "1" * 40
     cand = "2" * 40
-    finding = {"id": "P2-01", "severity": "high", "blocking": True, "title": "Bypassable CSRF"}
+    finding = {"id": "P2-01", "severity": "high", "blocking": True, "title": "Bypassable CSRF", "evidence": "backend/app/api.py:12"}
 
     open_res = evaluate_receipt(
         task_id="P1-02",
@@ -182,7 +182,7 @@ def test_verified_when_all_gates_pass_and_cli_writes_markdown_table(tmp_path: Pa
         json.dumps(
             _review(
                 cand,
-                findings=[{"id": "P1-99", "severity": "medium", "blocking": True, "title": "False positive"}],
+                findings=[{"id": "P1-99", "severity": "medium", "blocking": True, "title": "False positive", "evidence": "backend/app/security.py:44"}],
             )
         ),
         encoding="utf-8",
@@ -324,7 +324,7 @@ def test_receipt_blocks_non_bool_independent_contexts_failed_gate_and_nonblockin
 
     critical_unblocked_review = _review(
         cand,
-        findings=[{"id": "P2-99", "severity": "critical", "blocking": False, "title": "Critical bypass"}],
+        findings=[{"id": "P2-99", "severity": "critical", "blocking": False, "title": "Critical bypass", "evidence": "backend/app/auth.py:10"}],
     )
     res_crit = evaluate_receipt(
         task_id="NC-03C",
@@ -401,7 +401,7 @@ def test_receipt_rejects_refuted_disposition_with_nonexistent_file_or_line(tmp_p
         ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
     ).stdout.strip()
 
-    finding = {"id": "P1-55", "severity": "high", "blocking": True, "title": "Real bug"}
+    finding = {"id": "P1-55", "severity": "high", "blocking": True, "title": "Real bug", "evidence": "backend/app/security.py:5"}
 
     bad_file_res = evaluate_receipt(
         task_id="NC-05A",
@@ -640,7 +640,7 @@ def test_receipt_rejects_refuted_evidence_when_commit_missing_in_git_even_if_fil
     disk_file.parent.mkdir(parents=True, exist_ok=True)
     disk_file.write_text("\n".join(f"# line {i}" for i in range(1, 60)) + "\n", encoding="utf-8")
 
-    finding = {"id": "P1-DISK", "severity": "high", "blocking": True, "title": "Bug"}
+    finding = {"id": "P1-DISK", "severity": "high", "blocking": True, "title": "Bug", "evidence": "backend/app/security.py:10"}
     res = evaluate_receipt(
         task_id="P1-003-NODISK",
         phase=1,
@@ -865,7 +865,7 @@ def test_receipt_rejects_git_tree_object_in_evidence_ref(tmp_path: Path) -> None
         ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
     ).stdout.strip()
 
-    finding = {"id": "P1-TREE", "severity": "high", "blocking": True, "title": "Bug"}
+    finding = {"id": "P1-TREE", "severity": "high", "blocking": True, "title": "Bug", "evidence": "backend/mod.py:1"}
     tree_ref_res = evaluate_receipt(
         task_id="P1-02-TREE",
         phase=1,
@@ -949,7 +949,7 @@ def test_receipt_task_manifest_require_frozen_and_git_commit_evidence(tmp_path: 
 
     # Add an untracked dirty file after cand_sha; REFUTED_WITH_EVIDENCE citing it must fail against cand_sha blob
     (repo / "dirty_only.py").write_text("x = 1\n", encoding="utf-8")
-    finding = {"id": "P1-88", "severity": "high", "blocking": True, "title": "Bug"}
+    finding = {"id": "P1-88", "severity": "high", "blocking": True, "title": "Bug", "evidence": "mod.py:1"}
     dirty_ref_res = evaluate_receipt(
         task_id="NC-05-GIT",
         phase=1,
@@ -1299,7 +1299,7 @@ def test_g5_receipt_blocks_paused_halted_or_over_cap_ledger_and_attempts(
         json.dumps(
             _review(
                 cand_sha,
-                findings=[{"id": "P1-77", "severity": "medium", "blocking": True, "title": "FP"}],
+                findings=[{"id": "P1-77", "severity": "medium", "blocking": True, "title": "FP", "evidence": "mod.py:1"}],
             )
         ),
         encoding="utf-8",
@@ -1875,6 +1875,7 @@ def test_g5_root_discovery_foreign_ledger_paused_with_findings_and_human_overrid
                 "line_start": 1,
                 "line_end": 1,
                 "title": "Open blocking finding",
+                "evidence": "mod.py:1",
                 "status": "OPEN",
             }
         ],
@@ -2648,6 +2649,7 @@ def test_fixed_disposition_resolves_historical_finding_via_autodiscovery_and_cli
         "category": "correctness",
         "file": "backend/app/api.py",
         "title": "Missing bounds check",
+        "evidence": "backend/app/api.py:12",
         "source_ids": ["P1-01"],
     }
     prior_review = _review(sha1, findings=[prior_finding])
@@ -2781,6 +2783,7 @@ def test_fixed_disposition_resolves_via_explicit_prior_reviews_param() -> None:
         "category": "persistence",
         "file": "harness/scripts/receipt.py",
         "title": "Unreachable FIXED branch",
+        "evidence": "harness/scripts/receipt.py:500",
     }
     res = evaluate_receipt(
         task_id="H3-PARAM",
@@ -2827,6 +2830,7 @@ def test_fixed_disposition_rejects_finding_still_present_or_renamed_on_candidate
         "category": "Correctness",
         "file": "backend/app/api.py",
         "title": "Missing   bounds check",
+        "evidence": "backend/app/api.py:12",
     }
     repo = tmp_path / "repo_rename"
     att = repo / "harness" / "runs" / "H3-NEG" / "attempts" / f"att1-{sha1[:12]}"
@@ -2869,6 +2873,7 @@ def test_fixed_disposition_rejects_finding_still_present_or_renamed_on_candidate
         "category": "correctness",
         "file": "backend\\app\\api.py",
         "title": "missing bounds check",
+        "evidence": "backend/app/api.py:12",
     }
     renamed_res = evaluate_receipt(
         task_id="H3-NEG",
@@ -2900,6 +2905,7 @@ def test_fixed_disposition_rejects_invalid_shas_prior_reviews_and_unknown_ids(
         "category": "correctness",
         "file": "mod.py",
         "title": "Real issue",
+        "evidence": "mod.py:1",
     }
 
     bad_cases = [
@@ -2978,6 +2984,7 @@ def test_fixed_disposition_ledger_guard_blocks_active_peer_g1_on_passed_review(
         "category": "correctness",
         "file": "mod.py",
         "title": "Old issue",
+        "evidence": "mod.py:1",
     }
 
     repo = tmp_path / "repo_ledger_guard"
@@ -3143,7 +3150,7 @@ def test_fixed_disposition_rejects_malformed_stale_and_unknown_dispositions(
     assert cand_mismatch["conclusion"] == "FAILED"
 
     # 5. Advisory finding in sha2 with REFUTED_WITH_EVIDENCE does not falsely fail as stale
-    adv_finding = {"id": "ADV-01", "severity": "low", "blocking": False, "title": "Style nit"}
+    adv_finding = {"id": "ADV-01", "severity": "low", "blocking": False, "title": "Style nit", "evidence": "mod.py:1"}
     adv_review = _review(sha2, findings=[adv_finding])
     adv_review["review_gate_status"] = "PASSED"
     adv_res = evaluate_receipt(
@@ -6656,6 +6663,126 @@ def test_h1_receipt_accepts_verified_unsupported_and_fails_closed_on_spoofed_or_
         )
         assert res_ev["conclusion"] == "BLOCKED"
         assert any("evidence" in b.lower() for b in res_ev["blockers"])
+
+
+def test_h1_v2_receipt_blocks_missing_evidence_and_invalid_reproduction_even_when_unsupported() -> None:
+    """H1-v2: Absent 'evidence' or malformed/empty 'reproduction' must BLOCK even on UNSUPPORTED/advisory findings."""
+    base = "1" * 40
+    cand = "2" * 40
+
+    # 1. Missing 'evidence' key on advisory and UNSUPPORTED findings -> BLOCKED
+    missing_ev_cases = [
+        {
+            "id": "P1-NOEV-ADV",
+            "severity": "low",
+            "blocking": False,
+            "status": "OPEN",
+            "title": "Advisory without evidence key",
+        },
+        {
+            "id": "P1-NOEV-UNSUP",
+            "severity": "high",
+            "blocking": False,
+            "status": "UNSUPPORTED",
+            "title": "UNSUPPORTED without evidence key",
+            "reproduction_result": {"verified": False, "reason": "missing reproduction"},
+        },
+    ]
+    for idx, bad_finding in enumerate(missing_ev_cases):
+        res_missing = evaluate_receipt(
+            task_id=f"H1-V2-NOEV-{idx}",
+            phase=1,
+            base_sha=base,
+            candidate_sha=cand,
+            verifier_data=_verifier(cand),
+            review_data={
+                "revision_sha": cand,
+                "passes_completed": 2,
+                "independent_contexts": True,
+                "review_gate_status": "PASSED",
+                "consolidated_findings": [bad_finding],
+            },
+        )
+        assert res_missing["conclusion"] == "BLOCKED"
+        assert any("evidence" in b.lower() for b in res_missing["blockers"])
+
+    # 2. Invalid/non-dict/whitespace-command reproduction on UNSUPPORTED finding -> BLOCKED
+    bad_repro_values = [
+        "pytest tests/test_x.py",
+        123,
+        {"kind": "bash", "command": "echo hi", "expected_failure_pattern": ""},
+        {"kind": "pytest", "command": "", "expected_failure_pattern": ""},
+        {"kind": "vitest", "command": "   \t\n ", "expected_failure_pattern": ""},
+        {"kind": "static_assert", "expected_failure_pattern": ""},
+    ]
+    for idx, bad_repro in enumerate(bad_repro_values):
+        res_bad_repro = evaluate_receipt(
+            task_id=f"H1-V2-REPRO-{idx}",
+            phase=1,
+            base_sha=base,
+            candidate_sha=cand,
+            verifier_data=_verifier(cand),
+            review_data={
+                "revision_sha": cand,
+                "passes_completed": 2,
+                "independent_contexts": True,
+                "review_gate_status": "PASSED",
+                "consolidated_findings": [
+                    {
+                        "id": f"P1-BR-{idx}",
+                        "severity": "high",
+                        "blocking": False,
+                        "status": "UNSUPPORTED",
+                        "title": "Unsupported with bad reproduction",
+                        "evidence": "backend/app/main.py:10",
+                        "reproduction": bad_repro,
+                        "reproduction_result": {"verified": False, "reason": "invalid"},
+                    }
+                ],
+            },
+        )
+        assert res_bad_repro["conclusion"] == "BLOCKED"
+        assert any("reproduction" in b.lower() for b in res_bad_repro["blockers"])
+
+    # 3. Positive control: UNSUPPORTED finding with valid evidence and valid reproduction -> VERIFIED
+    res_valid = evaluate_receipt(
+        task_id="H1-V2-OK",
+        phase=1,
+        base_sha=base,
+        candidate_sha=cand,
+        verifier_data=_verifier(cand),
+        review_data={
+            "revision_sha": cand,
+            "passes_completed": 2,
+            "independent_contexts": True,
+            "review_gate_status": "PASSED",
+            "consolidated_findings": [
+                {
+                    "id": "P1-VALID-U",
+                    "severity": "high",
+                    "blocking": False,
+                    "status": "UNSUPPORTED",
+                    "title": "Valid unsupported with failing repro",
+                    "evidence": "backend/app/main.py:10",
+                    "reproduction": {
+                        "kind": "pytest",
+                        "command": "pytest tests/test_ok.py -q",
+                        "expected_failure_pattern": "AssertionError",
+                    },
+                    "reproduction_result": {
+                        "verified": False,
+                        "kind": "pytest",
+                        "command": "pytest tests/test_ok.py -q",
+                        "exit_code": 0,
+                        "reason": "reproduction command passed (exit 0); expected failure",
+                        "output_sha256": None,
+                    },
+                }
+            ],
+        },
+    )
+    assert res_valid["conclusion"] == "VERIFIED"
+
 
 
 

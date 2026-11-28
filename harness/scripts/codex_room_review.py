@@ -1501,6 +1501,90 @@ def _verify_test_reproduction(
     )
 
 
+MAX_GREP_FILE_BYTES = 10 * 1024 * 1024
+
+_GREP_CHILD_SCRIPT = (
+    "import json, pathlib, re, sys\n"
+    "payload = json.loads(sys.stdin.read())\n"
+    "try:\n"
+    "    compiled = re.compile(payload['pattern'])\n"
+    "except re.error as exc:\n"
+    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': str(exc)}))\n"
+    "    sys.exit(2)\n"
+    "try:\n"
+    "    text = pathlib.Path(payload['path']).read_text(encoding='utf-8', errors='replace')\n"
+    "except OSError as exc:\n"
+    "    sys.stdout.write(json.dumps({'error_kind': 'io', 'error': str(exc)}))\n"
+    "    sys.exit(3)\n"
+    "matches = [f'{i}:{line}' for i, line in enumerate(text.splitlines(), 1) if compiled.search(line)]\n"
+    "sys.stdout.write(json.dumps({'matches': matches}))\n"
+)
+
+
+def _run_grep_subprocess(
+    *,
+    target: Path,
+    pattern: str,
+    frozen_tree: Path,
+    timeout_sec: float,
+) -> tuple[int | None, list[str], str | None, bool]:
+    """Execute grep regex matching in an isolated child Python process bounded by timeout_sec."""
+    env = red_proof_verifier._build_isolated_env(
+        frozen_tree, frozen_tree, {"cwd_rel": ".", "env": {}}
+    )
+    stdin_payload = json.dumps({"path": str(target), "pattern": pattern})
+    try:
+        proc, job_handle = spawn_managed_process(
+            [sys.executable, "-I", "-c", _GREP_CHILD_SCRIPT],
+            cwd=str(frozen_tree),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except (OSError, RuntimeError) as exc:
+        return None, [], f"grep spawn error: {exc}", False
+
+    terminated = False
+    try:
+        effective_timeout = timeout_sec if timeout_sec and timeout_sec > 0 else None
+        stdout, stderr = proc.communicate(input=stdin_payload, timeout=effective_timeout)
+        rc = proc.returncode if proc.returncode is not None else 1
+    except subprocess.TimeoutExpired:
+        terminated = True
+        terminate_process_tree(proc, job_handle=job_handle)
+        job_handle = None
+        try:
+            proc.communicate(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass
+        return 124, [], "grep reproduction timed out", True
+    finally:
+        if not terminated:
+            terminate_process_tree(proc, job_handle=job_handle)
+            job_handle = None
+        close_job_handle(job_handle)
+
+    try:
+        parsed = json.loads(stdout) if stdout.strip() else {}
+    except json.JSONDecodeError as exc:
+        return rc, [], f"grep subprocess returned invalid JSON ({rc}): {exc}", False
+    if not isinstance(parsed, dict):
+        return rc, [], f"grep subprocess returned unexpected payload ({rc})", False
+    if parsed.get("error"):
+        return rc, [], str(parsed["error"]), False
+    if rc != 0:
+        err_detail = stderr.strip() or f"exit code {rc}"
+        return rc, [], f"grep subprocess failed: {err_detail}", False
+    raw_matches = parsed.get("matches")
+    if not isinstance(raw_matches, list):
+        return rc, [], "grep subprocess omitted matches list", False
+    return 0, [str(m) for m in raw_matches], None, False
+
+
 def _verify_static_assert_reproduction(
     cmd_text: str,
     expected_pat: str,
@@ -1665,8 +1749,9 @@ def _verify_static_assert_reproduction(
                 reason=f"invalid regex in grep static_assert: {exc}",
                 output_sha256=None,
             )
+        del compiled
         try:
-            text = target.read_text(encoding="utf-8", errors="replace")
+            target_size = target.stat().st_size
         except OSError as exc:
             return _repro_result(
                 verified=False,
@@ -1676,11 +1761,44 @@ def _verify_static_assert_reproduction(
                 reason=f"failed reading target file {rel_posix!r}: {exc}",
                 output_sha256=None,
             )
-        matched_lines = [
-            f"{lineno}:{line}"
-            for lineno, line in enumerate(text.splitlines(), 1)
-            if compiled.search(line)
-        ]
+        if target_size > MAX_GREP_FILE_BYTES:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=None,
+                reason=(
+                    f"target file {rel_posix!r} exceeds grep size limit "
+                    f"({target_size} > {MAX_GREP_FILE_BYTES} bytes)"
+                ),
+                output_sha256=None,
+            )
+        rc, matched_lines, grep_err, timed_out = _run_grep_subprocess(
+            target=target,
+            pattern=pattern,
+            frozen_tree=frozen_tree,
+            timeout_sec=timeout_sec,
+        )
+        if timed_out:
+            res = _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=rc,
+                reason="grep reproduction timed out",
+                output_sha256=None,
+            )
+            res["error"] = "grep reproduction timed out"
+            return res
+        if grep_err:
+            return _repro_result(
+                verified=False,
+                kind="static_assert",
+                command=cmd_text,
+                exit_code=rc,
+                reason=f"failed running grep on {rel_posix!r}: {grep_err}",
+                output_sha256=None,
+            )
         if not matched_lines:
             return _repro_result(
                 verified=False,
@@ -1796,6 +1914,7 @@ def consolidate_reviews(
     frozen_tree: Path | None = None,
     repo_root: Path | None = None,
     verify_reproduction: bool = True,
+    repro_timeout_sec: float = 60.0,
 ) -> dict[str, Any]:
     """Consolidate two independent review passes on ``expected_sha``."""
     errors: list[str] = []
@@ -1896,7 +2015,9 @@ def consolidate_reviews(
             is_blocking = sev in BLOCKING_SEVERITIES
             line_start = raw_finding.get("line_start") if is_strict_int(raw_finding.get("line_start")) else 0
             line_end = raw_finding.get("line_end") if is_strict_int(raw_finding.get("line_end")) else 0
+            raw_repro = raw_finding.get("reproduction")
             if key not in merged_by_key:
+                repro_candidates = [raw_repro] if raw_repro is not None else []
                 merged_by_key[key] = {
                     "id": raw_finding.get("id", ""),
                     "severity": sev,
@@ -1913,7 +2034,8 @@ def consolidate_reviews(
                     "trigger_condition": raw_finding.get("trigger_condition", ""),
                     "evidence": raw_finding.get("evidence", ""),
                     "verification_method": raw_finding.get("verification_method", ""),
-                    "reproduction": raw_finding.get("reproduction"),
+                    "reproduction": raw_repro,
+                    "_repro_candidates": repro_candidates,
                     "plan_ref": raw_finding.get("plan_ref", ""),
                 }
             else:
@@ -1930,8 +2052,11 @@ def consolidate_reviews(
                 ev = str(raw_finding.get("evidence", "")).strip()
                 if ev and ev not in existing["evidence"]:
                     existing["evidence"] = f"{existing['evidence']}\n[{pass_label}] {ev}".strip()
-                if existing.get("reproduction") is None and raw_finding.get("reproduction") is not None:
-                    existing["reproduction"] = raw_finding.get("reproduction")
+                if raw_repro is not None:
+                    if raw_repro not in existing["_repro_candidates"]:
+                        existing["_repro_candidates"].append(raw_repro)
+                    if existing.get("reproduction") is None:
+                        existing["reproduction"] = raw_repro
 
     findings_list = sorted(
         merged_by_key.values(),
@@ -1939,19 +2064,31 @@ def consolidate_reviews(
     )
 
     for f in findings_list:
+        repro_candidates = f.pop("_repro_candidates", [])
         if f["severity"] in BLOCKING_SEVERITIES and verify_reproduction:
-            repro_res = _verify_finding_reproduction(
-                f.get("reproduction"),
-                frozen_tree=frozen_tree,
-                repo_root=repo_root,
-            )
-            f["reproduction_result"] = repro_res
-            if repro_res["verified"] is True:
-                f["blocking"] = True
-                f["status"] = "OPEN"
-            else:
-                f["blocking"] = False
-                f["status"] = "UNSUPPORTED"
+            candidates_to_try = repro_candidates or [f.get("reproduction")]
+            repro_res: dict[str, Any] | None = None
+            for cand_repro in candidates_to_try:
+                cand_res = _verify_finding_reproduction(
+                    cand_repro,
+                    frozen_tree=frozen_tree,
+                    repo_root=repo_root,
+                    timeout_sec=repro_timeout_sec,
+                )
+                if repro_res is None:
+                    repro_res = cand_res
+                if cand_res["verified"] is True:
+                    f["reproduction"] = cand_repro
+                    repro_res = cand_res
+                    break
+            if repro_res is not None:
+                f["reproduction_result"] = repro_res
+                if repro_res["verified"] is True:
+                    f["blocking"] = True
+                    f["status"] = "OPEN"
+                else:
+                    f["blocking"] = False
+                    f["status"] = "UNSUPPORTED"
 
     blocking_open_count = sum(1 for f in findings_list if f["blocking"] and f["status"] == "OPEN")
     unsupported_count = sum(1 for f in findings_list if f["status"] == "UNSUPPORTED")
@@ -4550,11 +4687,36 @@ def _execute_after_preflight(
                 Path(tmp_dir) / "topstep-chart-app",
                 base_sha=info["base_sha"],
             )
-            eff_frozen_tree = (
-                args.frozen_tree.resolve()
-                if args.frozen_tree is not None
-                else Path(frozen_meta["dest_dir"])
-            )
+            expected_tree_hash = frozen_meta["frozen_tree_sha256"]
+            if args.frozen_tree is not None:
+                raw_frozen_tree = args.frozen_tree
+                if is_reparse_or_symlink(raw_frozen_tree):
+                    raise ValueError(
+                        f"Refused symlink/reparse --frozen-tree path: {raw_frozen_tree}"
+                    )
+                if not raw_frozen_tree.exists() or not raw_frozen_tree.is_dir():
+                    raise ValueError(
+                        f"--frozen-tree directory not found or invalid: {raw_frozen_tree}"
+                    )
+                eff_frozen_tree = raw_frozen_tree.resolve()
+                if is_reparse_or_symlink(eff_frozen_tree):
+                    raise ValueError(
+                        f"Refused symlink/reparse --frozen-tree path: {eff_frozen_tree}"
+                    )
+                for entry in eff_frozen_tree.rglob("*"):
+                    if is_reparse_or_symlink(entry):
+                        raise ValueError(
+                            f"Refused symlink/reparse entry inside --frozen-tree: {entry}"
+                        )
+                actual_tree_hash, _ = compute_tree_sha256(eff_frozen_tree)
+                if actual_tree_hash != expected_tree_hash:
+                    raise ValueError(
+                        f"--frozen-tree SHA-256 mismatch: expected {expected_tree_hash}, "
+                        f"got {actual_tree_hash}"
+                    )
+            else:
+                eff_frozen_tree = Path(frozen_meta["dest_dir"])
+
             report = consolidate_reviews(
                 p1_data,
                 p2_data,
@@ -4563,18 +4725,24 @@ def _execute_after_preflight(
                 repo_root=git_top,
                 verify_reproduction=True,
             )
-            report["frozen_tree_sha256"] = frozen_meta["frozen_tree_sha256"]
-        except (ValueError, RuntimeError, TimeoutError) as exc:
-            report = consolidate_reviews(
-                p1_data,
-                p2_data,
-                expected_sha=candidate_sha,
-                frozen_tree=args.frozen_tree.resolve() if args.frozen_tree is not None else None,
-                repo_root=git_top,
-                verify_reproduction=True,
-            )
-            report["errors"].append(f"Unable to compute frozen_tree_sha256: {exc}")
-            report["review_gate_status"] = "BLOCKED"
+            report["frozen_tree_sha256"] = expected_tree_hash
+        except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+            err_msg = f"Invalid or unverified frozen tree in --consolidate-only: {exc}"
+            print(f"[codex_room_review] BLOCKED: {err_msg}", file=sys.stderr)
+            report = {
+                "revision_sha": candidate_sha,
+                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                "passes_completed": 0,
+                "independent_contexts": False,
+                "review_gate_status": "BLOCKED",
+                "blocking_open_count": 0,
+                "unsupported_count": 0,
+                "advisory_count": 0,
+                "consolidated_findings": [],
+                "test_quality_issues": [],
+                "unverified_areas": [],
+                "errors": [err_msg],
+            }
         finally:
             cleanup_readonly_tree(Path(tmp_dir))
         if not _write_once_outputs(out_dir, report):

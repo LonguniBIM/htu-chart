@@ -513,14 +513,40 @@ def _evaluate_review_gate(
                 [f"Finding {finding.get('id')!r} has non-boolean blocking flag {blocking_flag!r}."],
                 {"passes_completed": passes, "revision_sha": rev_sha},
             )
-        if "evidence" in finding and (
-            not isinstance(finding["evidence"], str) or not finding["evidence"].strip()
+        if (
+            "evidence" not in finding
+            or not isinstance(finding["evidence"], str)
+            or not finding["evidence"].strip()
         ):
             return (
                 "BLOCKED",
-                [f"Review finding {finding.get('id')!r} has empty/invalid 'evidence' string."],
+                [f"Review finding {finding.get('id')!r} has missing or empty/invalid 'evidence' string."],
                 {"passes_completed": passes, "revision_sha": rev_sha},
             )
+        if "reproduction" in finding and finding["reproduction"] is not None:
+            repro = finding["reproduction"]
+            if not isinstance(repro, dict):
+                return (
+                    "BLOCKED",
+                    [f"Review finding {finding.get('id')!r} has non-dict 'reproduction' field."],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            repro_kind = repro.get("kind")
+            if repro_kind not in ("pytest", "vitest", "static_assert"):
+                return (
+                    "BLOCKED",
+                    [f"Review finding {finding.get('id')!r} has invalid 'reproduction.kind' {repro_kind!r}."],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            repro_cmd = repro.get("command")
+            if not isinstance(repro_cmd, str) or not repro_cmd.strip():
+                return (
+                    "BLOCKED",
+                    [f"Review finding {finding.get('id')!r} has empty/invalid 'reproduction.command'."],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+
+    for finding in raw_findings:
         candidate_ids = _finding_ids(finding)
         effective_blocking = _is_blocking_finding(finding)
         if not effective_blocking:
