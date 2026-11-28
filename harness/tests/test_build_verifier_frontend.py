@@ -6,6 +6,8 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -322,6 +324,35 @@ def test_h7_frontend_zero_tests_collected_fails_verifier(tmp_path: Path, monkeyp
     assert step["exit_code"] == 1
 
 
+def test_h7_frontend_zero_passed_tests_with_nonzero_total_fails_verifier(tmp_path: Path, monkeypatch) -> None:
+    """P1-002: Isolated negative control where numTotalTests > 0 but numPassedTests == 0 must FAIL."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = _write_fake_pnpm_script(
+        tmp_path / "pnpm_zero_passed.py",
+        report_payload={
+            "success": True,
+            "numTotalTests": 2,
+            "numPassedTests": 0,
+            "numFailedTests": 0,
+            "numFailedTestSuites": 0,
+        },
+    )
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "FAILED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "FAILED"
+    assert step["exit_code"] == 1
+    assert "numPassedTests" in step["summary"]
+    out_args = [arg for arg in step["command"] if isinstance(arg, str) and arg.startswith("--outputFile=")]
+    assert len(out_args) == 1
+    report_path = Path(out_args[0].split("=", 1)[1])
+    assert report_path.parent.name.startswith("bv-vitest-")
+    assert not report_path.parent.exists()
+
+
 @pytest.mark.parametrize(
     ("case_name", "kwargs"),
     [
@@ -392,6 +423,12 @@ def test_h7_frontend_invalid_or_failing_vitest_report_fails_verifier(
     step = _find_step(report, "frontend_test")
     assert step["status"] == "FAILED"
     assert step["exit_code"] == 1
+    out_args = [arg for arg in step["command"] if isinstance(arg, str) and arg.startswith("--outputFile=")]
+    assert len(out_args) == 1
+    report_path = Path(out_args[0].split("=", 1)[1])
+    assert report_path.parent.name.startswith("bv-vitest-")
+    assert not report_path.parent.exists()
+    assert not list(app_dir.glob("bv-vitest-*"))
 
 
 def test_h7_frontend_valid_vitest_report_passes_and_cleans_temp_dir(tmp_path: Path, monkeypatch) -> None:
@@ -425,4 +462,198 @@ def test_h7_frontend_valid_vitest_report_passes_and_cleans_temp_dir(tmp_path: Pa
     assert not report_path.parent.exists()
     assert not report_path.is_relative_to(app_dir)
     assert not list(app_dir.glob("bv-vitest-*"))
+
+
+def test_h7_frontend_step_timeout_blocks_verifier_and_cleans_temp_dir(tmp_path: Path, monkeypatch) -> None:
+    """P1-001: Step timeout or deadline exhaustion on frontend_test must BLOCK (exit 2) and clean temp dir."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = tmp_path / "pnpm_hang_test.py"
+    pnpm_script.write_text(
+        "\n".join(
+            [
+                "import sys, time",
+                "args = sys.argv[1:]",
+                "idx = args.index('--dir')",
+                "script_name = args[idx + 2]",
+                "if script_name == 'test':",
+                "    time.sleep(30)",
+                "print(f'{script_name}:ok')",
+                "sys.exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    real_run_step = build_verifier._run_step
+
+    def _timeout_only_frontend_test(name: str, cmd: list[str], cwd: Path, **kwargs):
+        if name == "frontend_test":
+            kwargs["step_timeout_sec"] = 0.4
+        return real_run_step(name, cmd, cwd, **kwargs)
+
+    monkeypatch.setattr(build_verifier, "_run_step", _timeout_only_frontend_test)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False, step_timeout_sec=15.0, total_timeout_sec=30.0)
+    assert all(s["status"] == "PASSED" for s in report["steps"] if s["name"] != "frontend_test")
+    assert report["status"] == "BLOCKED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "BLOCKED"
+    assert step["exit_code"] == 2
+    assert "TIMED_OUT" in step["summary"]
+    out_args = [arg for arg in step["command"] if isinstance(arg, str) and arg.startswith("--outputFile=")]
+    assert len(out_args) == 1
+    report_path = Path(out_args[0].split("=", 1)[1])
+    assert report_path.parent.name.startswith("bv-vitest-")
+    assert not report_path.parent.exists()
+
+    # Also verify pre-step total deadline exhaustion returns BLOCKED (exit 2) and cleans temp dir
+    created_temps: list[Path] = []
+    real_temp_dir = tempfile.TemporaryDirectory
+
+    def _spy_temp_dir(*args, **kwargs):
+        td = real_temp_dir(*args, **kwargs)
+        created_temps.append(Path(td.name))
+        return td
+
+    monkeypatch.setattr(build_verifier.tempfile, "TemporaryDirectory", _spy_temp_dir)
+    expired_step = build_verifier._run_frontend_test_step(
+        pnpm_cmd=[sys.executable, str(pnpm_script)],
+        frontend_dir=app_dir / "frontend",
+        target_root=app_dir,
+        scripts={"test": "echo vitest-ok"},
+        step_timeout_sec=5.0,
+        deadline=time.monotonic() - 1.0,
+        isolated_env=None,
+    )
+    assert expired_step["status"] == "BLOCKED"
+    assert expired_step["exit_code"] == 2
+    assert "TIMED_OUT" in expired_step["summary"]
+    assert len(expired_step["stdout_sha256"]) == 64
+    assert len(expired_step["stderr_sha256"]) == 64
+    assert len(created_temps) == 1
+    assert not created_temps[0].exists()
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: FileNotFoundError("pnpm binary missing"),
+        lambda: OSError("spawn permission denied"),
+        lambda: RuntimeError("Job Object attach failed"),
+    ],
+)
+def test_h7_frontend_spawn_failure_blocks_verifier_and_cleans_temp_dir(
+    tmp_path: Path, monkeypatch, exc_factory
+) -> None:
+    """P1-001: Spawn failure (OSError/FileNotFoundError/RuntimeError) on frontend_test must BLOCK (exit 2)."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = _write_fake_pnpm_script(tmp_path / "pnpm_ok.py")
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    created_temps: list[Path] = []
+    real_temp_dir = tempfile.TemporaryDirectory
+
+    def _spy_temp_dir(*args, **kwargs):
+        td = real_temp_dir(*args, **kwargs)
+        created_temps.append(Path(td.name))
+        return td
+
+    monkeypatch.setattr(build_verifier.tempfile, "TemporaryDirectory", _spy_temp_dir)
+
+    real_spawn = build_verifier.spawn_managed_process
+
+    def _failing_spawn(cmd, **kwargs):
+        if any(isinstance(a, str) and a.startswith("--outputFile=") for a in cmd):
+            raise exc_factory()
+        return real_spawn(cmd, **kwargs)
+
+    monkeypatch.setattr(build_verifier, "spawn_managed_process", _failing_spawn)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "BLOCKED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "BLOCKED"
+    assert step["exit_code"] == 2
+    assert len(step["stdout_sha256"]) == 64
+    assert len(step["stderr_sha256"]) == 64
+    assert step["summary"]
+    assert len(created_temps) == 1
+    assert not created_temps[0].exists()
+
+
+def test_h7_frontend_mocked_run_step_spawn_error_blocks_and_cleans_temp_dir(tmp_path: Path, monkeypatch) -> None:
+    """P1-001: Even if _run_step itself raises FileNotFoundError/OSError, frontend_test must BLOCK and clean temp."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = _write_fake_pnpm_script(tmp_path / "pnpm_ok.py")
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    created_temps: list[Path] = []
+    real_temp_dir = tempfile.TemporaryDirectory
+
+    def _spy_temp_dir(*args, **kwargs):
+        td = real_temp_dir(*args, **kwargs)
+        created_temps.append(Path(td.name))
+        return td
+
+    monkeypatch.setattr(build_verifier.tempfile, "TemporaryDirectory", _spy_temp_dir)
+
+    real_run_step = build_verifier._run_step
+
+    def _mock_run_step(name: str, cmd: list[str], cwd: Path, **kwargs):
+        if name == "frontend_test":
+            raise FileNotFoundError("mocked _run_step missing executable")
+        return real_run_step(name, cmd, cwd, **kwargs)
+
+    monkeypatch.setattr(build_verifier, "_run_step", _mock_run_step)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "BLOCKED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "BLOCKED"
+    assert step["exit_code"] == 2
+    assert len(step["stdout_sha256"]) == 64
+    assert len(step["stderr_sha256"]) == 64
+    assert "mocked _run_step missing executable" in step["summary"]
+    assert len(created_temps) == 1
+    assert not created_temps[0].exists()
+
+
+def test_h7_frontend_nonzero_vitest_exit_fails_not_blocked(tmp_path: Path, monkeypatch) -> None:
+    """P1-001: Normal non-zero Vitest exit code (e.g. exit 2) must remain FAILED, not BLOCKED."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = tmp_path / "pnpm_fail_exit2.py"
+    pnpm_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "args = sys.argv[1:]",
+                "idx = args.index('--dir')",
+                "script_name = args[idx + 2]",
+                "if script_name == 'test':",
+                "    print('1 test failed', file=sys.stderr)",
+                "    sys.exit(2)",
+                "print(f'{script_name}:ok')",
+                "sys.exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "FAILED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "FAILED"
+    assert step["exit_code"] == 2
+    out_args = [arg for arg in step["command"] if isinstance(arg, str) and arg.startswith("--outputFile=")]
+    assert len(out_args) == 1
+    report_path = Path(out_args[0].split("=", 1)[1])
+    assert not report_path.parent.exists()
 

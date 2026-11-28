@@ -126,23 +126,42 @@ def _run_frontend_test_step(
     vitest_temp = tempfile.TemporaryDirectory(prefix="bv-vitest-")
     try:
         report_path = Path(vitest_temp.name) / "vitest-report.json"
-        step = _run_step(
-            "frontend_test",
-            [
-                *pnpm_cmd,
-                "--dir",
-                str(frontend_dir),
-                "test",
-                "--reporter=default",
-                "--reporter=json",
-                f"--outputFile={report_path}",
-            ],
-            cwd=target_root,
-            check_pytest=False,
-            step_timeout_sec=step_timeout_sec,
-            deadline=deadline,
-            env=isolated_env,
-        )
+        cmd = [
+            *pnpm_cmd,
+            "--dir",
+            str(frontend_dir),
+            "test",
+            "--reporter=default",
+            "--reporter=json",
+            f"--outputFile={report_path}",
+        ]
+        try:
+            step = _run_step(
+                "frontend_test",
+                cmd,
+                cwd=target_root,
+                check_pytest=False,
+                step_timeout_sec=step_timeout_sec,
+                deadline=deadline,
+                env=isolated_env,
+                block_on_infra_error=True,
+            )
+        except (OSError, RuntimeError) as exc:
+            err_msg = str(exc)
+            return {
+                "name": "frontend_test",
+                "command": cmd,
+                "cwd": str(target_root),
+                "status": "BLOCKED",
+                "exit_code": 2,
+                "duration_ms": 0,
+                "stdout_sha256": _sha256_text(""),
+                "stderr_sha256": _sha256_text(err_msg),
+                "summary": f"SPAWN_ERROR ({type(exc).__name__}): {err_msg}",
+            }
+        if step.get("status") == "FAILED" and step.get("exit_code") == 124:
+            step["status"] = "BLOCKED"
+            step["exit_code"] = 2
         if step["status"] == "PASSED" and step["exit_code"] == 0:
             ok, reason, metrics = _validate_vitest_report(report_path)
             if ok and metrics is not None:
@@ -193,7 +212,7 @@ def _run_cmd(
     *,
     timeout_sec: float | None = None,
     env: dict[str, str] | None = None,
-) -> tuple[int, str, str, bool]:
+) -> tuple[int, str, str, bool, str | None]:
     try:
         proc, job_handle = spawn_managed_process(
             cmd,
@@ -205,11 +224,12 @@ def _run_cmd(
             errors="replace",
             env=env,
         )
-    except RuntimeError as exc:
-        return 1, "", str(exc), False
+    except (OSError, RuntimeError) as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        return 1, "", err_msg, False, err_msg
     try:
         stdout, stderr = proc.communicate(timeout=timeout_sec if timeout_sec and timeout_sec > 0 else None)
-        return (proc.returncode if proc.returncode is not None else 1), stdout or "", stderr or "", False
+        return (proc.returncode if proc.returncode is not None else 1), stdout or "", stderr or "", False, None
     except subprocess.TimeoutExpired:
         terminate_process_tree(proc, job_handle=job_handle)
         job_handle = None
@@ -217,7 +237,7 @@ def _run_cmd(
             stdout, stderr = proc.communicate(timeout=2.0)
         except subprocess.TimeoutExpired:
             stdout, stderr = "", ""
-        return 124, stdout or "", stderr or "", True
+        return 124, stdout or "", stderr or "", True, None
     finally:
         close_job_handle(job_handle)
 
@@ -231,6 +251,7 @@ def _run_step(
     step_timeout_sec: float = 180.0,
     deadline: float | None = None,
     env: dict[str, str] | None = None,
+    block_on_infra_error: bool = False,
 ) -> dict[str, Any]:
     effective_timeout: float | None = step_timeout_sec if step_timeout_sec > 0 else None
     if deadline is not None:
@@ -240,8 +261,8 @@ def _run_step(
                 "name": name,
                 "command": cmd,
                 "cwd": str(cwd),
-                "status": "FAILED",
-                "exit_code": 124,
+                "status": "BLOCKED" if block_on_infra_error else "FAILED",
+                "exit_code": 2 if block_on_infra_error else 124,
                 "duration_ms": 0,
                 "stdout_sha256": _sha256_text(""),
                 "stderr_sha256": _sha256_text(""),
@@ -250,16 +271,22 @@ def _run_step(
         effective_timeout = min(effective_timeout, remaining) if effective_timeout is not None else remaining
 
     start = time.monotonic()
-    exit_code, stdout, stderr, timed_out = _run_cmd(cmd, cwd=cwd, timeout_sec=effective_timeout, env=env)
+    exit_code, stdout, stderr, timed_out, spawn_error = _run_cmd(
+        cmd, cwd=cwd, timeout_sec=effective_timeout, env=env
+    )
     duration_ms = int((time.monotonic() - start) * 1000)
     combined = f"{stdout}\n{stderr}".strip()
     status = "PASSED" if exit_code == 0 else "FAILED"
     note = ""
 
     if timed_out:
-        status = "FAILED"
-        exit_code = 124
-        note = f"TIMED_OUT after {effective_timeout:.2f}s"
+        status = "BLOCKED" if block_on_infra_error else "FAILED"
+        exit_code = 2 if block_on_infra_error else 124
+        timeout_str = f"{effective_timeout:.2f}s" if effective_timeout is not None else "unknown"
+        note = f"TIMED_OUT after {timeout_str}"
+    elif spawn_error is not None:
+        status = "BLOCKED" if block_on_infra_error else "FAILED"
+        exit_code = 2 if block_on_infra_error else 1
     elif check_pytest:
         if exit_code == 5 or PYTEST_ZERO_RE.search(combined) or not PYTEST_PASSED_RE.search(combined):
             status = "FAILED"
@@ -267,10 +294,13 @@ def _run_step(
             if exit_code == 0:
                 exit_code = 1
 
-    last_lines = [ln for ln in combined.splitlines() if ln.strip()][-6:]
-    summary = " | ".join(last_lines)
-    if note:
-        summary = f"{note} | {summary}" if summary else note
+    if spawn_error is not None:
+        summary = f"SPAWN_ERROR: {spawn_error}"
+    else:
+        last_lines = [ln for ln in combined.splitlines() if ln.strip()][-6:]
+        summary = " | ".join(last_lines)
+        if note:
+            summary = f"{note} | {summary}" if summary else note
 
     return {
         "name": name,
