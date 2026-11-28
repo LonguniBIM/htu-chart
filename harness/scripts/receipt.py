@@ -1144,9 +1144,71 @@ def _validate_task_manifest(manifest_path: Path, args: argparse.Namespace) -> st
 _FROZEN_TREE_NAMES = frozenset({"topstep-chart-app", "_site_guard"})
 
 
-def _write_frozen_cleanup_report(out_dir: Path, report: dict[str, Any]) -> None:
+def _merge_extra_protected_strs(*groups: Sequence[str | Path] | None) -> list[str]:
+    """Return sorted, deduplicated normalized path strings across multiple sources."""
+    merged: set[str] = set()
+    for group in groups:
+        if not group:
+            continue
+        for item in group:
+            raw = str(item).strip()
+            if raw:
+                merged.add(str(Path(os.path.abspath(raw))))
+    return sorted(merged, key=lambda s: Path(s).as_posix())
+
+
+def _load_sibling_frozen_cleanup(out_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Load and validate sibling ``frozen-cleanup.json`` fail-closed on symlink/read/JSON errors."""
+    path = out_dir / "frozen-cleanup.json"
+    if is_reparse_or_symlink(path):
+        return None, f"Refused symlink/junction frozen-cleanup.json: {path}"
     try:
-        task_runner._atomic_write_json(out_dir / "frozen-cleanup.json", report)
+        st = path.lstat()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"Failed to stat frozen-cleanup.json at {path}: {exc}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"Refused non-regular frozen-cleanup.json: {path}"
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"Unreadable frozen-cleanup.json at {path}: {exc}"
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return None, f"Invalid JSON in frozen-cleanup.json at {path}: {exc}"
+    if not isinstance(payload, dict):
+        return None, f"Invalid frozen-cleanup.json at {path}: expected JSON object."
+    _, extra_err = _extract_receipt_extra_protected_list(
+        payload, source_name="frozen-cleanup.json"
+    )
+    if extra_err is not None:
+        return None, extra_err
+    return payload, None
+
+
+def _write_frozen_cleanup_report(out_dir: Path, report: dict[str, Any]) -> None:
+    existing_fc, existing_err = _load_sibling_frozen_cleanup(out_dir)
+    if existing_err is not None:
+        print(
+            f"[receipt] WARNING: Refusing to overwrite frozen-cleanup.json at {out_dir}: {existing_err}",
+            file=sys.stderr,
+        )
+        return
+    report_to_write = dict(report)
+    existing_extra: list[str] = []
+    if existing_fc is not None:
+        existing_extra, _ = _extract_receipt_extra_protected_list(
+            existing_fc, source_name="frozen-cleanup.json"
+        )
+    raw_report_extra = report_to_write.get("extra_protected_paths")
+    report_extra_list = raw_report_extra if isinstance(raw_report_extra, list) else []
+    merged_extra = _merge_extra_protected_strs(existing_extra, report_extra_list)
+    if merged_extra or "extra_protected_paths" in report_to_write:
+        report_to_write["extra_protected_paths"] = merged_extra
+    try:
+        task_runner._atomic_write_json(out_dir / "frozen-cleanup.json", report_to_write)
     except OSError as exc:
         print(
             f"[receipt] WARNING: Failed to write frozen-cleanup.json at {out_dir}: {exc}",
@@ -2065,6 +2127,77 @@ def _extract_receipt_extra_protected_list(
     return out, None
 
 
+def _filter_valid_extra_protected_strs(
+    raw_items: Sequence[str | Path],
+    *,
+    active_root_raw: Path,
+    logical_repo: Path,
+    harness_dir_raw: Path,
+    runs_root_raw: Path,
+    runs_root: Path,
+    allowed_task_ids: set[str] | None = None,
+) -> list[str]:
+    """Return sorted, deduplicated strings for items that individually pass extra-protected validation."""
+    valid_paths: list[Path] = []
+    for item in raw_items:
+        ok_items, item_err = _validate_extra_protected_paths(
+            [item],
+            active_root_raw=active_root_raw,
+            logical_repo=logical_repo,
+            harness_dir_raw=harness_dir_raw,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
+            allowed_task_ids=allowed_task_ids,
+        )
+        if item_err is None:
+            valid_paths.extend(ok_items)
+    return _merge_extra_protected_strs(valid_paths)
+
+
+def _is_owned_ledger_for_report(
+    eff_ledger_path: Path | None,
+    *,
+    active_root_raw: Path,
+    logical_repo: Path,
+    runs_root_raw: Path,
+    runs_root: Path,
+    task_id: str,
+    allowed_report_ids: set[str],
+    packet_root_task_id: str | None,
+) -> bool:
+    """Return True only when ``eff_ledger_path`` is safely inside an allowed task dir and binds to ``task_id``."""
+    if eff_ledger_path is None:
+        return False
+    led_logical = _rebase_to_logical_repo(
+        eff_ledger_path, active_root_raw=active_root_raw, logical_repo=logical_repo
+    )
+    if is_reparse_or_symlink(led_logical) or not led_logical.is_relative_to(runs_root_raw):
+        return False
+    if _check_segment_symlinks(runs_root_raw, led_logical) is not None:
+        return False
+    rel = led_logical.relative_to(runs_root_raw)
+    if not rel.parts or rel.parts[0] not in allowed_report_ids:
+        return False
+    try:
+        led_res = led_logical.resolve(strict=False)
+    except OSError:
+        return False
+    if not led_res.is_relative_to(runs_root):
+        return False
+    rel_res = led_res.relative_to(runs_root)
+    if not rel_res.parts or rel_res.parts[0] not in allowed_report_ids:
+        return False
+    if led_logical.is_file():
+        raw_led = task_runner._read_optional_json_dict(led_logical)
+        if not isinstance(raw_led, dict):
+            return False
+        if task_runner.validate_ledger_task_binding(
+            raw_led, task_id=task_id, expected_root_task_id=packet_root_task_id
+        ):
+            return False
+    return True
+
+
 def cleanup_verified_frozen_trees(
     repo_root: Path,
     task_id: str,
@@ -2103,6 +2236,9 @@ def cleanup_verified_frozen_trees(
         root_junc_err,
     ) = _check_containment_roots_and_out_dir(repo_root=repo_root, out_dir=out_dir)
 
+    rec_extra_raw, rec_extra_err = _extract_receipt_extra_protected_list(
+        receipt_data, source_name="receipt_data"
+    )
     eff_ledger_path: Path | None = ledger_path
     if root_junc_err is not None:
         report: dict[str, Any] = {
@@ -2121,16 +2257,52 @@ def cleanup_verified_frozen_trees(
                     "error": root_junc_err,
                 }
             ],
+            "extra_protected_paths": _merge_extra_protected_strs(
+                extra_protected_paths, rec_extra_raw
+            ),
         }
-        if eff_ledger_path is not None:
-            report["ledger_path"] = str(eff_ledger_path)
         if can_write_report and out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
             _write_frozen_cleanup_report(out_dir_logical, report)
         return report
 
-    rec_extra_raw, rec_extra_err = _extract_receipt_extra_protected_list(
-        receipt_data, source_name="receipt_data"
+    sibling_cleanup_data: dict[str, Any] | None = None
+    if out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
+        sibling_cleanup_data, sibling_err = _load_sibling_frozen_cleanup(out_dir_logical)
+        if sibling_err is not None:
+            print(f"[receipt] WARNING: {sibling_err}", file=sys.stderr)
+            is_link_err = (
+                "symlink/junction" in sibling_err or "non-regular" in sibling_err
+            )
+            fail_status = "REFUSED" if is_link_err else "ERROR"
+            return {
+                "schema_version": 1,
+                "cleaned_at_utc": cleaned_at,
+                "task_id": task_id,
+                "status": fail_status,
+                "reason": sibling_err,
+                "error": sibling_err,
+                "deleted_count": 0,
+                "refused_count": 1 if is_link_err else 0,
+                "error_count": 0 if is_link_err else 1,
+                "targets": [
+                    {
+                        "path": str(out_dir_logical / "frozen-cleanup.json"),
+                        "status": fail_status,
+                        "error": sibling_err,
+                    }
+                ],
+            }
+
+    sib_extra_raw, _ = _extract_receipt_extra_protected_list(
+        sibling_cleanup_data, source_name="frozen-cleanup.json"
     )
+    raw_extra_combined: list[str | Path] = [
+        *(extra_protected_paths or ()),
+        *sib_extra_raw,
+        *rec_extra_raw,
+    ]
+    fallback_extra_strs = _merge_extra_protected_strs(raw_extra_combined)
+
     if rec_extra_err is not None:
         report = {
             "schema_version": 1,
@@ -2142,12 +2314,11 @@ def cleanup_verified_frozen_trees(
             "refused_count": 1,
             "error_count": 0,
             "targets": [{"path": str(out_dir_logical), "status": "REFUSED", "error": rec_extra_err}],
+            "extra_protected_paths": fallback_extra_strs,
         }
         if can_write_report and out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
             _write_frozen_cleanup_report(out_dir_logical, report)
         return report
-
-    raw_extra_combined: list[str | Path] = [*(extra_protected_paths or ()), *rec_extra_raw]
 
     try:
         pub_ok, pub_reason, expected_candidate_sha = _verify_published_receipt_files(
@@ -2166,8 +2337,18 @@ def cleanup_verified_frozen_trees(
                 "refused_count": 0,
                 "error_count": 0,
                 "targets": [],
+                "extra_protected_paths": fallback_extra_strs,
             }
-            if eff_ledger_path is not None:
+            if _is_owned_ledger_for_report(
+                eff_ledger_path,
+                active_root_raw=active_root_raw,
+                logical_repo=logical_repo,
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+                task_id=task_id,
+                allowed_report_ids={task_id},
+                packet_root_task_id=None,
+            ):
                 report["ledger_path"] = str(eff_ledger_path)
             if out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
                 _write_frozen_cleanup_report(out_dir_logical, report)
@@ -2193,6 +2374,9 @@ def cleanup_verified_frozen_trees(
         )
         if ownership_err is not None:
             err_status = ownership_kind or "REFUSED"
+            allowed_report_ids = {
+                tid for tid in (task_id, root_task_id, packet_root_task_id) if tid
+            }
             report = {
                 "schema_version": 1,
                 "cleaned_at_utc": cleaned_at,
@@ -2207,12 +2391,19 @@ def cleanup_verified_frozen_trees(
                     if err_status == "REFUSED"
                     else []
                 ),
+                "extra_protected_paths": fallback_extra_strs,
             }
-            if eff_ledger_path is not None:
+            if _is_owned_ledger_for_report(
+                eff_ledger_path,
+                active_root_raw=active_root_raw,
+                logical_repo=logical_repo,
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+                task_id=task_id,
+                allowed_report_ids=allowed_report_ids,
+                packet_root_task_id=packet_root_task_id,
+            ):
                 report["ledger_path"] = str(eff_ledger_path)
-            allowed_report_ids = {
-                tid for tid in (task_id, root_task_id, packet_root_task_id) if tid
-            }
             out_in_foreign = (
                 out_dir_logical.is_relative_to(runs_root_raw)
                 and bool(out_dir_logical.relative_to(runs_root_raw).parts)
@@ -2239,6 +2430,15 @@ def cleanup_verified_frozen_trees(
             allowed_task_ids=allowed_task_ids,
         )
         if extra_err is not None:
+            valid_extra_strs = _filter_valid_extra_protected_strs(
+                raw_extra_combined,
+                active_root_raw=active_root_raw,
+                logical_repo=logical_repo,
+                harness_dir_raw=harness_dir_raw,
+                runs_root_raw=runs_root_raw,
+                runs_root=runs_root,
+                allowed_task_ids=allowed_task_ids,
+            )
             report = {
                 "schema_version": 1,
                 "cleaned_at_utc": cleaned_at,
@@ -2249,6 +2449,7 @@ def cleanup_verified_frozen_trees(
                 "refused_count": 1,
                 "error_count": 0,
                 "targets": [{"path": str(out_dir_logical), "status": "REFUSED", "error": extra_err}],
+                "extra_protected_paths": valid_extra_strs,
             }
             if eff_ledger_path is not None:
                 report["ledger_path"] = str(eff_ledger_path)
@@ -2352,9 +2553,18 @@ def cleanup_verified_frozen_trees(
             "refused_count": 0,
             "error_count": 1,
             "targets": [],
-            "extra_protected_paths": sorted({str(Path(os.path.abspath(p))) for p in raw_extra_combined}),
+            "extra_protected_paths": fallback_extra_strs,
         }
-        if eff_ledger_path is not None:
+        if _is_owned_ledger_for_report(
+            eff_ledger_path,
+            active_root_raw=active_root_raw,
+            logical_repo=logical_repo,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
+            task_id=task_id,
+            allowed_report_ids={task_id},
+            packet_root_task_id=None,
+        ):
             report["ledger_path"] = str(eff_ledger_path)
         if out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
             _write_frozen_cleanup_report(out_dir_logical, report)
@@ -2515,6 +2725,21 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
     ) = _check_containment_roots_and_out_dir(
         repo_root=active_root_raw, out_dir=receipt_abs.parent
     )
+    rec_extra_list, rec_extra_err = _extract_receipt_extra_protected_list(
+        receipt_data, source_name="receipt.json"
+    )
+    cli_extra_paths = [
+        Path(os.path.abspath(p))
+        for p in (
+            args.task_packet,
+            args.red_proof_json,
+            args.dispositions_json,
+            args.debate_json,
+            args.task_manifest,
+            *(args.prior_review_json or ()),
+        )
+        if p is not None
+    ]
     if root_junc_err is not None:
         refused_report = {
             "schema_version": 1,
@@ -2532,6 +2757,9 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
                     "error": root_junc_err,
                 }
             ],
+            "extra_protected_paths": _merge_extra_protected_strs(
+                rec_extra_list, cli_extra_paths
+            ),
         }
         if can_write_report and out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
             _write_frozen_cleanup_report(out_dir, refused_report)
@@ -2541,15 +2769,26 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         )
         return 2
 
-    sibling_cleanup_data: dict[str, Any] | None = None
-    sibling_cleanup_path = out_dir / "frozen-cleanup.json"
-    if sibling_cleanup_path.is_file() and not is_reparse_or_symlink(sibling_cleanup_path):
-        try:
-            loaded_fc = json.loads(sibling_cleanup_path.read_text(encoding="utf-8"))
-            if isinstance(loaded_fc, dict):
-                sibling_cleanup_data = loaded_fc
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            sibling_cleanup_data = None
+    sibling_cleanup_data, sibling_err = _load_sibling_frozen_cleanup(out_dir)
+    if sibling_err is not None:
+        is_link_err = "symlink/junction" in sibling_err or "non-regular" in sibling_err
+        print(f"[receipt] {sibling_err}", file=sys.stderr)
+        if is_link_err:
+            print(
+                f"[receipt] cleanup_frozen status=REFUSED deleted=0 refused=1 errors=0 out={out_dir}"
+            )
+            return 2
+        print(
+            f"[receipt] cleanup_frozen status=ERROR deleted=0 refused=0 errors=1 out={out_dir}"
+        )
+        return 1
+
+    sib_extra_list, sib_extra_err = _extract_receipt_extra_protected_list(
+        sibling_cleanup_data, source_name="frozen-cleanup.json"
+    )
+    cli_fallback_extra = _merge_extra_protected_strs(
+        rec_extra_list, sib_extra_list, cli_extra_paths
+    )
 
     ledger_path: Path | None = None
     if args.ledger is not None:
@@ -2579,6 +2818,7 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
                     "refused_count": 1,
                     "error_count": 0,
                     "targets": [{"path": str(out_dir), "status": "REFUSED", "error": led_err}],
+                    "extra_protected_paths": cli_fallback_extra,
                 }
                 if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
                     _write_frozen_cleanup_report(out_dir, refused_report)
@@ -2672,12 +2912,6 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         except ValueError:
             tracker_path = None
 
-    rec_extra_list, rec_extra_err = _extract_receipt_extra_protected_list(
-        receipt_data, source_name="receipt.json"
-    )
-    sib_extra_list, sib_extra_err = _extract_receipt_extra_protected_list(
-        sibling_cleanup_data, source_name="frozen-cleanup.json"
-    )
     if rec_extra_err is not None or sib_extra_err is not None:
         bad_msg = rec_extra_err or sib_extra_err or "Invalid extra_protected_paths."
         print(f"[receipt] {bad_msg}", file=sys.stderr)
@@ -2686,20 +2920,9 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         )
         return 2
 
-    cli_extra_paths = [
-        Path(os.path.abspath(p))
-        for p in (
-            args.task_packet,
-            args.red_proof_json,
-            args.dispositions_json,
-            args.debate_json,
-            args.task_manifest,
-            *(args.prior_review_json or ()),
-        )
-        if p is not None
-    ]
+    raw_cli_extra = [*rec_extra_list, *sib_extra_list, *cli_extra_paths]
     validated_extra, extra_err = _validate_extra_protected_paths(
-        [*rec_extra_list, *sib_extra_list, *cli_extra_paths],
+        raw_cli_extra,
         active_root_raw=active_root_raw,
         logical_repo=logical_repo,
         harness_dir_raw=harness_dir_raw,
@@ -2707,6 +2930,14 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         runs_root=runs_root,
     )
     if extra_err is not None:
+        valid_cli_extra = _filter_valid_extra_protected_strs(
+            raw_cli_extra,
+            active_root_raw=active_root_raw,
+            logical_repo=logical_repo,
+            harness_dir_raw=harness_dir_raw,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
+        )
         refused_report = {
             "schema_version": 1,
             "cleaned_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -2717,6 +2948,7 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
             "refused_count": 1,
             "error_count": 0,
             "targets": [{"path": str(out_dir), "status": "REFUSED", "error": extra_err}],
+            "extra_protected_paths": valid_cli_extra,
         }
         if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
             _write_frozen_cleanup_report(out_dir, refused_report)

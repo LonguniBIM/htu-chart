@@ -4720,49 +4720,60 @@ def test_h8b_cleanup_cross_task_ledger_and_foreign_hint_isolated_plus_blank_sha(
     from harness.scripts import receipt as receipt_mod
     from harness.scripts import task_runner
 
-    fx_old = _setup_frozen_cleanup_fixture(tmp_path / "shared", task_id="TASK-OLD")
-    repo = Path(fx_old["repo"])
-    out_old = _publish_verified_frozen_fixture(fx_old, task_id="TASK-OLD")
+    def _create_sibling_tasks(repo: Path, old_cand: str) -> dict[str, Path]:
+        act_cand = "9" * 40
+        act_base = "8" * 40
+        act_run = repo / "harness" / "runs" / "TASK-ACTIVE"
+        act_att = act_run / "attempts" / f"a1-{act_cand[:12]}"
+        act_run_src = act_run / "frozen" / "topstep-chart-app"
+        act_att_src = act_att / "frozen" / "topstep-chart-app"
+        act_run_src.mkdir(parents=True, exist_ok=True)
+        act_att_src.mkdir(parents=True, exist_ok=True)
+        (act_run_src / "active.txt").write_text("KEEP_ACTIVE_RUN\n", encoding="utf-8")
+        (act_att_src / "active.txt").write_text("KEEP_ACTIVE_ATT\n", encoding="utf-8")
+        act_v = act_run / "verifier.json"
+        act_v.write_text(json.dumps(_verifier(act_cand, status="VERIFIED", phase=1)), encoding="utf-8")
 
-    # Active sibling task in-flight with custom a-ledger.json and active G4 reservation
-    act_cand = "9" * 40
-    act_base = "8" * 40
-    act_run = repo / "harness" / "runs" / "TASK-ACTIVE"
-    act_att = act_run / "attempts" / f"a1-{act_cand[:12]}"
-    act_run_src = act_run / "frozen" / "topstep-chart-app"
-    act_att_src = act_att / "frozen" / "topstep-chart-app"
-    act_run_src.mkdir(parents=True, exist_ok=True)
-    act_att_src.mkdir(parents=True, exist_ok=True)
-    (act_run_src / "active.txt").write_text("KEEP_ACTIVE_RUN\n", encoding="utf-8")
-    (act_att_src / "active.txt").write_text("KEEP_ACTIVE_ATT\n", encoding="utf-8")
-    act_v = act_run / "verifier.json"
-    act_v.write_text(json.dumps(_verifier(act_cand, status="VERIFIED", phase=1)), encoding="utf-8")
+        act_led_path = act_run / "a-ledger.json"
+        act_led = task_runner.init_or_load_ledger(
+            act_led_path, root_task_id="TASK-ACTIVE", base_sha=act_base, budget_usd=6.0
+        )
+        act_led["state"] = "REVIEW_FROZEN_G4"
+        act_led["candidate_sha"] = act_cand
+        act_led["active_g4_reservations"] = {"res-act": {"candidate_sha": act_cand}}
+        task_runner.save_ledger(act_led_path, act_led)
 
-    act_led_path = act_run / "a-ledger.json"
-    act_led = task_runner.init_or_load_ledger(
-        act_led_path, root_task_id="TASK-ACTIVE", base_sha=act_base, budget_usd=6.0
-    )
-    act_led["state"] = "REVIEW_FROZEN_G4"
-    act_led["candidate_sha"] = act_cand
-    act_led["active_g4_reservations"] = {"res-act": {"candidate_sha": act_cand}}
-    task_runner.save_ledger(act_led_path, act_led)
+        other_run = repo / "harness" / "runs" / "TASK-OTHER"
+        other_src = other_run / "frozen" / "topstep-chart-app"
+        other_src.mkdir(parents=True, exist_ok=True)
+        (other_src / "other.txt").write_text("KEEP_OTHER\n", encoding="utf-8")
+        other_led_path = other_run / "a-ledger.json"
+        other_led = task_runner.init_or_load_ledger(
+            other_led_path, root_task_id="TASK-OTHER", base_sha=act_base, budget_usd=6.0
+        )
+        other_led["state"] = "VERIFIED"
+        other_led["candidate_sha"] = old_cand
+        task_runner._append_event(other_led, "G5_VERIFIED", {"candidate_sha": old_cand})
+        task_runner.save_ledger(other_led_path, other_led)
 
-    # Also create a VERIFIED unrelated task with custom a-ledger.json to verify cross-task VERIFIED ledger rejection
-    other_run = repo / "harness" / "runs" / "TASK-OTHER"
-    other_src = other_run / "frozen" / "topstep-chart-app"
-    other_src.mkdir(parents=True, exist_ok=True)
-    (other_src / "other.txt").write_text("KEEP_OTHER\n", encoding="utf-8")
-    other_led_path = other_run / "a-ledger.json"
-    other_led = task_runner.init_or_load_ledger(
-        other_led_path, root_task_id="TASK-OTHER", base_sha=act_base, budget_usd=6.0
-    )
-    other_led["state"] = "VERIFIED"
-    other_led["candidate_sha"] = str(fx_old["cand"])
-    task_runner._append_event(other_led, "G5_VERIFIED", {"candidate_sha": str(fx_old["cand"])})
-    task_runner.save_ledger(other_led_path, other_led)
+        return {
+            "act_att": act_att,
+            "act_run_src": act_run_src,
+            "act_att_src": act_att_src,
+            "act_v": act_v,
+            "act_led_path": act_led_path,
+            "other_src": other_src,
+            "other_led_path": other_led_path,
+        }
 
-    # 1. Mismatched --ledger (both in-flight TASK-ACTIVE and VERIFIED TASK-OTHER)
-    for bad_led in (act_led_path, other_led_path):
+    # 1. Mismatched --ledger (both in-flight TASK-ACTIVE and VERIFIED TASK-OTHER), each isolated
+    for led_case in ("act_led_path", "other_led_path"):
+        fx_old = _setup_frozen_cleanup_fixture(tmp_path / f"case_led_{led_case}", task_id="TASK-OLD")
+        repo = Path(fx_old["repo"])
+        out_old = _publish_verified_frozen_fixture(fx_old, task_id="TASK-OLD")
+        sib = _create_sibling_tasks(repo, str(fx_old["cand"]))
+        bad_led = sib[led_case]
+
         rc_led = receipt_mod.main(
             [
                 "--cleanup-frozen-only",
@@ -4777,67 +4788,85 @@ def test_h8b_cleanup_cross_task_ledger_and_foreign_hint_isolated_plus_blank_sha(
         assert rc_led == 2
         rep_led = json.loads((out_old / "frozen-cleanup.json").read_text(encoding="utf-8"))
         assert rep_led["status"] in {"SKIPPED", "REFUSED"}
-        assert (act_run_src / "active.txt").is_file()
-        assert (act_att_src / "active.txt").is_file()
-        assert (other_src / "other.txt").is_file()
+        assert "foreign task" in rep_led["reason"].lower() or "ledger" in rep_led["reason"].lower()
+        assert (sib["act_run_src"] / "active.txt").is_file()
+        assert (sib["act_att_src"] / "active.txt").is_file()
+        assert (sib["other_src"] / "other.txt").is_file()
+        assert Path(fx_old["att_src"]).is_dir()
+        assert Path(fx_old["run_src"]).is_dir()
 
-    # 2. Foreign verifier_path hint pointing into TASK-ACTIVE (and TASK-OTHER)
-    orig_rec_bytes = (out_old / "receipt.json").read_bytes()
-    rec_with_foreign_v = json.loads(orig_rec_bytes.decode("utf-8"))
-    rec_with_foreign_v["verifier_path"] = str(act_v)
-    (out_old / "receipt.json").write_text(json.dumps(rec_with_foreign_v), encoding="utf-8")
+    # 2. Foreign verifier_path hint pointing into TASK-ACTIVE (isolated fixture, no prior frozen-cleanup.json)
+    fx_fv = _setup_frozen_cleanup_fixture(tmp_path / "case_foreign_verifier", task_id="TASK-OLD")
+    repo_fv = Path(fx_fv["repo"])
+    out_fv = _publish_verified_frozen_fixture(fx_fv, task_id="TASK-OLD")
+    sib_fv = _create_sibling_tasks(repo_fv, str(fx_fv["cand"]))
+    rec_with_foreign_v = json.loads((out_fv / "receipt.json").read_text(encoding="utf-8"))
+    rec_with_foreign_v["verifier_path"] = str(sib_fv["act_v"])
+    (out_fv / "receipt.json").write_text(json.dumps(rec_with_foreign_v), encoding="utf-8")
     rc_fv = receipt_mod.main(
         [
             "--cleanup-frozen-only",
             "--receipt-json",
-            str(out_old / "receipt.json"),
+            str(out_fv / "receipt.json"),
             "--repo-root",
-            str(repo),
+            str(repo_fv),
         ]
     )
     assert rc_fv == 2
-    rep_fv = json.loads((out_old / "frozen-cleanup.json").read_text(encoding="utf-8"))
-    assert rep_fv["status"] in {"SKIPPED", "REFUSED"}
-    assert (act_run_src / "active.txt").is_file()
-    assert (act_att_src / "active.txt").is_file()
+    rep_fv = json.loads((out_fv / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert rep_fv["status"] == "REFUSED"
+    assert "verifier_path" in rep_fv["reason"] and "foreign task" in rep_fv["reason"].lower()
+    assert (sib_fv["act_run_src"] / "active.txt").is_file()
+    assert (sib_fv["act_att_src"] / "active.txt").is_file()
+    assert Path(fx_fv["att_src"]).is_dir()
+    assert Path(fx_fv["run_src"]).is_dir()
 
-    # 3. Foreign out_dir inside TASK-ACTIVE for task_id=TASK-OLD
-    foreign_out = act_att / "foreign_receipt_out"
+    # 3. Foreign out_dir inside TASK-ACTIVE for task_id=TASK-OLD (isolated fixture)
+    fx_fo = _setup_frozen_cleanup_fixture(tmp_path / "case_foreign_outdir", task_id="TASK-OLD")
+    repo_fo = Path(fx_fo["repo"])
+    out_fo = _publish_verified_frozen_fixture(fx_fo, task_id="TASK-OLD")
+    sib_fo = _create_sibling_tasks(repo_fo, str(fx_fo["cand"]))
+    foreign_out = sib_fo["act_att"] / "foreign_receipt_out"
     foreign_out.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(str(out_old / "receipt.md"), str(foreign_out / "receipt.md"))
-    rec_valid = json.loads(orig_rec_bytes.decode("utf-8"))
+    shutil.copy2(str(out_fo / "receipt.md"), str(foreign_out / "receipt.md"))
+    rec_valid = json.loads((out_fo / "receipt.json").read_text(encoding="utf-8"))
     (foreign_out / "receipt.json").write_text(json.dumps(rec_valid), encoding="utf-8")
     rep_fout = receipt_mod.cleanup_verified_frozen_trees(
-        repo_root=repo,
+        repo_root=repo_fo,
         task_id="TASK-OLD",
         out_dir=foreign_out,
         receipt_data=rec_valid,
-        ledger_path=Path(fx_old["led_path"]),
-        tracker_path=Path(fx_old["trk_path"]),
+        ledger_path=Path(fx_fo["led_path"]),
+        tracker_path=Path(fx_fo["trk_path"]),
     )
-    assert rep_fout["status"] in {"SKIPPED", "REFUSED"}
-    assert (act_run_src / "active.txt").is_file()
-    assert (act_att_src / "active.txt").is_file()
+    assert rep_fout["status"] == "REFUSED"
+    assert "out_dir" in rep_fout["reason"] and "foreign task" in rep_fout["reason"].lower()
+    assert (sib_fo["act_run_src"] / "active.txt").is_file()
+    assert (sib_fo["act_att_src"] / "active.txt").is_file()
 
-    # 4. Blank or invalid candidate_sha on receipt.json -> SKIPPED
-    for bad_sha in ("", "   ", "not-a-sha"):
-        bad_rec = dict(rec_valid)
+    # 4. Blank or invalid candidate_sha on receipt.json -> SKIPPED specifically on candidate_sha
+    for idx, bad_sha in enumerate(("", "   ", "not-a-sha")):
+        fx_sha = _setup_frozen_cleanup_fixture(tmp_path / f"case_bad_sha_{idx}", task_id="TASK-OLD")
+        repo_sha = Path(fx_sha["repo"])
+        out_sha = _publish_verified_frozen_fixture(fx_sha, task_id="TASK-OLD")
+        bad_rec = json.loads((out_sha / "receipt.json").read_text(encoding="utf-8"))
         bad_rec["candidate_sha"] = bad_sha
-        (out_old / "receipt.json").write_text(json.dumps(bad_rec), encoding="utf-8")
+        (out_sha / "receipt.json").write_text(json.dumps(bad_rec), encoding="utf-8")
         rc_sha = receipt_mod.main(
             [
                 "--cleanup-frozen-only",
                 "--receipt-json",
-                str(out_old / "receipt.json"),
+                str(out_sha / "receipt.json"),
                 "--repo-root",
-                str(repo),
+                str(repo_sha),
             ]
         )
         assert rc_sha == 2
-        rep_sha = json.loads((out_old / "frozen-cleanup.json").read_text(encoding="utf-8"))
+        rep_sha = json.loads((out_sha / "frozen-cleanup.json").read_text(encoding="utf-8"))
         assert rep_sha["status"] == "SKIPPED"
-        assert Path(fx_old["att_src"]).is_dir()
-        assert Path(fx_old["run_src"]).is_dir()
+        assert "candidate_sha" in rep_sha["reason"]
+        assert Path(fx_sha["att_src"]).is_dir()
+        assert Path(fx_sha["run_src"]).is_dir()
 
 
 def test_h8b_cleanup_retry_preserves_extra_protected_paths(
@@ -4928,4 +4957,316 @@ def test_h8b_cleanup_retry_preserves_extra_protected_paths(
     assert manifest_inside.is_file()
     assert Path(fx["run_src"]).is_dir()
     assert not Path(fx["att_src"]).exists()
+
+
+def test_h8c_retry_preserves_sibling_extra_protected_across_refused_retry(
+    tmp_path: Path,
+) -> None:
+    """H8C P1-001/P2-001: Preserve extra_protected_paths from frozen-cleanup.json across refused retries."""
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    fx = _setup_frozen_cleanup_fixture(tmp_path / "main_task", task_id="H8C-PROT-RETRY")
+    out_dir = _publish_verified_frozen_fixture(fx, task_id="H8C-PROT-RETRY")
+    repo = Path(fx["repo"])
+
+    disp_inside = Path(fx["run_src"]) / "evidence" / "dispositions.json"
+    disp_inside.parent.mkdir(parents=True, exist_ok=True)
+    disp_inside.write_text(json.dumps({"dispositions": []}), encoding="utf-8")
+
+    # Ensure receipt.json itself does NOT carry extra_protected_paths
+    rec_before = json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))
+    assert "extra_protected_paths" not in rec_before
+
+    # Foreign task artifacts
+    f_cand = "9" * 40
+    f_base = "8" * 40
+    f_run = repo / "harness" / "runs" / "TASK-FOREIGN"
+    f_src = f_run / "frozen" / "topstep-chart-app"
+    f_src.mkdir(parents=True, exist_ok=True)
+    (f_src / "keep.txt").write_text("KEEP_FOREIGN\n", encoding="utf-8")
+    f_v_path = f_run / "verifier.json"
+    f_v_path.write_text(json.dumps(_verifier(f_cand, status="VERIFIED", phase=1)), encoding="utf-8")
+    f_manifest = f_run / "task-manifest.json"
+    f_manifest.write_text(json.dumps({"task_id": "TASK-FOREIGN"}), encoding="utf-8")
+    f_led_path = f_run / "a-ledger.json"
+    f_led = task_runner.init_or_load_ledger(
+        f_led_path, root_task_id="TASK-FOREIGN", base_sha=f_base, budget_usd=6.0
+    )
+    f_led["state"] = "VERIFIED"
+    f_led["candidate_sha"] = str(fx["cand"])
+    task_runner._append_event(f_led, "G5_VERIFIED", {"candidate_sha": str(fx["cand"])})
+    task_runner.save_ledger(f_led_path, f_led)
+
+    # Retry #1: pass --dispositions-json on CLI only -> records extra_protected_paths in frozen-cleanup.json
+    rc1 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+            "--dispositions-json",
+            str(disp_inside),
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc1 == 2
+    fc1 = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert fc1["status"] == "REFUSED"
+    disp_res = str(disp_inside.resolve())
+    assert disp_res in [str(Path(p).resolve()) for p in fc1.get("extra_protected_paths", [])]
+    assert disp_inside.is_file()
+
+    # Retry #2: foreign ledger -> must refuse/skip, preserve extra_protected_paths, and NOT poison ledger_path
+    rc2 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+            "--ledger",
+            str(f_led_path),
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc2 == 2
+    fc2 = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert fc2["status"] in {"SKIPPED", "REFUSED"}
+    assert disp_res in [str(Path(p).resolve()) for p in fc2.get("extra_protected_paths", [])]
+    assert fc2.get("ledger_path") != str(f_led_path)
+    assert fc2.get("ledger_path") != str(f_led_path.resolve())
+    assert (f_src / "keep.txt").is_file()
+    assert disp_inside.is_file()
+
+    # Retry #2b: foreign verifier -> must refuse, preserve extra_protected_paths
+    rc2b = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+            "--verifier-json",
+            str(f_v_path),
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc2b == 2
+    fc2b = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert fc2b["status"] in {"SKIPPED", "REFUSED"}
+    assert disp_res in [str(Path(p).resolve()) for p in fc2b.get("extra_protected_paths", [])]
+    assert (f_src / "keep.txt").is_file()
+    assert disp_inside.is_file()
+
+    # Retry #2c: foreign --task-manifest (extra_err branch) -> must refuse, preserve extra_protected_paths
+    rc2c = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+            "--task-manifest",
+            str(f_manifest),
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc2c == 2
+    fc2c = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert fc2c["status"] == "REFUSED"
+    assert disp_res in [str(Path(p).resolve()) for p in fc2c.get("extra_protected_paths", [])]
+    assert disp_inside.is_file()
+
+    # Retry #2d: junctioned --repo-root (root_junc_err branch in _run_cleanup_frozen_only) -> preserves extra_protected_paths
+    repo_link = tmp_path / "repo_junction"
+    _create_dir_link(repo_link, repo)
+    log_receipt = (
+        repo_link
+        / "harness"
+        / "runs"
+        / "H8C-PROT-RETRY"
+        / "attempts"
+        / f"a1-{str(fx['cand'])[:12]}"
+        / "receipt.json"
+    )
+    rc2d = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(log_receipt),
+            "--repo-root",
+            str(repo_link),
+        ]
+    )
+    assert rc2d == 2
+    fc2d = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert fc2d["status"] == "REFUSED"
+    assert disp_res in [str(Path(p).resolve()) for p in fc2d.get("extra_protected_paths", [])]
+    assert disp_inside.is_file()
+
+    # Retry #3: valid state and NO extra CLI flags -> keeps protected target REFUSED and evidence intact
+    rc3 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_dir / "receipt.json"),
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc3 == 2
+    fc3 = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert fc3["status"] == "REFUSED"
+    assert fc3["refused_count"] >= 1
+    assert disp_res in [str(Path(p).resolve()) for p in fc3.get("extra_protected_paths", [])]
+    assert disp_inside.is_file()
+    assert Path(fx["run_src"]).is_dir()
+
+
+def test_h8c_retry_unreadable_or_corrupt_sibling_cleanup_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8C P2-002: Unreadable, corrupt, non-dict, or symlinked frozen-cleanup.json fails closed."""
+    import os
+
+    from harness.scripts import receipt as receipt_mod
+
+    # Case 1: PermissionError reading sibling frozen-cleanup.json
+    fx1 = _setup_frozen_cleanup_fixture(tmp_path / "case_perm", task_id="H8C-PERM")
+    out1 = _publish_verified_frozen_fixture(fx1, task_id="H8C-PERM")
+    disp1 = Path(fx1["run_src"]) / "evidence" / "dispositions.json"
+    disp1.parent.mkdir(parents=True, exist_ok=True)
+    disp1.write_text("{}", encoding="utf-8")
+    fc1_path = out1 / "frozen-cleanup.json"
+    orig_fc1 = json.dumps({"schema_version": 1, "extra_protected_paths": [str(disp1)]}, indent=2)
+    fc1_path.write_text(orig_fc1, encoding="utf-8")
+
+    orig_read_text = Path.read_text
+
+    def _perm_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if os.path.abspath(self) == os.path.abspath(fc1_path):
+            raise PermissionError("simulated unreadable frozen-cleanup.json")
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _perm_read_text)
+    rc1 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out1 / "receipt.json"),
+            "--repo-root",
+            str(fx1["repo"]),
+        ]
+    )
+    assert rc1 != 0
+    assert Path(fx1["att_src"]).is_dir()
+    assert Path(fx1["run_src"]).is_dir()
+    assert Path(fx1["run_guard"]).is_dir()
+    assert disp1.is_file()
+
+    rep1 = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx1["repo"]),
+        task_id="H8C-PERM",
+        out_dir=out1,
+        receipt_data=json.loads(orig_read_text(out1 / "receipt.json", encoding="utf-8")),
+        verifier_path=Path(fx1["v_path"]),
+        review_path=Path(fx1["r_path"]),
+        ledger_path=Path(fx1["led_path"]),
+        tracker_path=Path(fx1["trk_path"]),
+    )
+    monkeypatch.undo()
+    assert rep1["status"] in {"ERROR", "REFUSED"}
+    assert rep1["deleted_count"] == 0
+    assert Path(fx1["att_src"]).is_dir()
+    assert Path(fx1["run_src"]).is_dir()
+    assert Path(fx1["run_guard"]).is_dir()
+    assert fc1_path.read_text(encoding="utf-8") == orig_fc1
+
+    # Case 2: Invalid JSON & non-dict JSON in sibling frozen-cleanup.json
+    for idx, bad_text in enumerate(("{not valid json", "[]", json.dumps({"extra_protected_paths": "not-a-list"}))):
+        fx2 = _setup_frozen_cleanup_fixture(tmp_path / f"case_bad_{idx}", task_id=f"H8C-BAD-{idx}")
+        out2 = _publish_verified_frozen_fixture(fx2, task_id=f"H8C-BAD-{idx}")
+        fc2_path = out2 / "frozen-cleanup.json"
+        fc2_path.write_text(bad_text, encoding="utf-8")
+
+        rc2 = receipt_mod.main(
+            [
+                "--cleanup-frozen-only",
+                "--receipt-json",
+                str(out2 / "receipt.json"),
+                "--repo-root",
+                str(fx2["repo"]),
+            ]
+        )
+        assert rc2 != 0
+        assert Path(fx2["att_src"]).is_dir()
+        assert Path(fx2["run_src"]).is_dir()
+        assert Path(fx2["run_guard"]).is_dir()
+        assert fc2_path.read_text(encoding="utf-8") == bad_text
+
+        rep2 = receipt_mod.cleanup_verified_frozen_trees(
+            repo_root=Path(fx2["repo"]),
+            task_id=f"H8C-BAD-{idx}",
+            out_dir=out2,
+            receipt_data=json.loads((out2 / "receipt.json").read_text(encoding="utf-8")),
+            verifier_path=Path(fx2["v_path"]),
+            review_path=Path(fx2["r_path"]),
+            ledger_path=Path(fx2["led_path"]),
+            tracker_path=Path(fx2["trk_path"]),
+        )
+        assert rep2["status"] in {"ERROR", "REFUSED"}
+        assert rep2["deleted_count"] == 0
+        assert Path(fx2["att_src"]).is_dir()
+        assert Path(fx2["run_src"]).is_dir()
+        assert Path(fx2["run_guard"]).is_dir()
+        assert fc2_path.read_text(encoding="utf-8") == bad_text
+
+    # Case 3: Symlink/junction at sibling frozen-cleanup.json
+    fx3 = _setup_frozen_cleanup_fixture(tmp_path / "case_symlink", task_id="H8C-SYMLINK")
+    out3 = _publish_verified_frozen_fixture(fx3, task_id="H8C-SYMLINK")
+    fc3_path = out3 / "frozen-cleanup.json"
+    outside_target = tmp_path / "outside_fc_dir"
+    outside_target.mkdir()
+    outside_file = tmp_path / "outside_fc.json"
+    outside_file.write_text(json.dumps({"extra_protected_paths": []}), encoding="utf-8")
+
+    used_real_symlink = False
+    try:
+        os.symlink(str(outside_file), str(fc3_path))
+        used_real_symlink = True
+    except OSError:
+        # Windows without Developer Mode: create a real directory junction at frozen-cleanup.json
+        _create_dir_link(fc3_path, outside_target)
+
+    rc3 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out3 / "receipt.json"),
+            "--repo-root",
+            str(fx3["repo"]),
+        ]
+    )
+    assert rc3 != 0
+    assert Path(fx3["att_src"]).is_dir()
+    assert Path(fx3["run_src"]).is_dir()
+    assert Path(fx3["run_guard"]).is_dir()
+
+    rep3 = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx3["repo"]),
+        task_id="H8C-SYMLINK",
+        out_dir=out3,
+        receipt_data=json.loads((out3 / "receipt.json").read_text(encoding="utf-8")),
+        verifier_path=Path(fx3["v_path"]),
+        review_path=Path(fx3["r_path"]),
+        ledger_path=Path(fx3["led_path"]),
+        tracker_path=Path(fx3["trk_path"]),
+    )
+    assert rep3["status"] == "REFUSED"
+    assert rep3["deleted_count"] == 0
+    assert receipt_mod.is_reparse_or_symlink(fc3_path)
+    if used_real_symlink:
+        assert fc3_path.is_symlink()
+    assert Path(fx3["att_src"]).is_dir()
+    assert Path(fx3["run_src"]).is_dir()
+    assert Path(fx3["run_guard"]).is_dir()
+
 
