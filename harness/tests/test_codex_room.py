@@ -11625,8 +11625,12 @@ def test_h2_discover_prior_reviews_ignores_unrelated_corrupt_attempts(tmp_path: 
     assert rep_fail["scope_freeze_applied"] is False
 
 
-def test_h2_backlog_out_rejects_frozen_and_attempts_directories(tmp_path: Path) -> None:
-    """P2-H2-A3-001: --backlog-out inside any frozen snapshot or attempts directory fails closed with zero lock/file writes."""
+def test_h2_backlog_out_rejects_frozen_and_attempts_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-H2-A3-001 / P1-H2B-A2-002: --backlog-out inside frozen or attempts dirs fails closed without lock/temp creation."""
+    import tempfile as _tempfile
+
     repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_frozen_backlog")
     _git_commit_file(
         repo_dir,
@@ -11677,24 +11681,64 @@ def test_h2_backlog_out_rejects_frozen_and_attempts_directories(tmp_path: Path) 
         )
         assert preflight_err is not None, f"Expected preflight rejection for {label}"
 
-        rc = codex_room_review.main(
-            [
-                "--commit",
-                r2_sha,
-                "--repo-root",
-                str(repo_dir),
-                "--out-dir",
-                str(out_dir),
-                "--consolidate-only",
-                str(p1_path),
-                str(p2_path),
-                "--scope-freeze-base-sha",
-                r1_sha,
-                "--backlog-out",
-                str(bad_target),
-            ]
-        )
+        backlog_io_calls: list[tuple[str, str]] = []
+        orig_os_open = os.open
+        orig_path_open = Path.open
+        orig_named_tmp = _tempfile.NamedTemporaryFile
+
+        def _spy_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            p_str = str(path)
+            if bad_target.name in p_str or "frozen" in p_str and p_str.endswith(".lock"):
+                backlog_io_calls.append(("os.open", p_str))
+            return orig_os_open(path, flags, *args, **kwargs)
+
+        def _spy_path_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self == bad_target or self.name == f"{bad_target.name}.lock":
+                backlog_io_calls.append(("Path.open", str(self)))
+            return orig_path_open(self, *args, **kwargs)
+
+        def _spy_named_tmp(*args: Any, **kwargs: Any) -> Any:
+            if str(kwargs.get("prefix", "")).startswith(".backlog-findings-"):
+                backlog_io_calls.append(("NamedTemporaryFile", str(kwargs.get("dir", ""))))
+            return orig_named_tmp(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", _spy_os_open)
+            mp.setattr(Path, "open", _spy_path_open)
+            mp.setattr(_tempfile, "NamedTemporaryFile", _spy_named_tmp)
+
+            direct_err = codex_room_review._persist_backlog_findings(
+                bad_target,
+                [f_ood],
+                scope_freeze_base_sha=r1_sha,
+                revision_sha=r2_sha,
+                deferred_at_utc="2026-11-28T00:00:00+00:00",
+                root_run_dir=root_run_dir,
+                out_dir=out_dir,
+                repo_root=repo_dir,
+            )
+            assert direct_err is not None, f"Expected direct persist rejection for {label}"
+            assert backlog_io_calls == [], f"Unexpected lock/tmp IO on direct reject for {label}: {backlog_io_calls}"
+
+            rc = codex_room_review.main(
+                [
+                    "--commit",
+                    r2_sha,
+                    "--repo-root",
+                    str(repo_dir),
+                    "--out-dir",
+                    str(out_dir),
+                    "--consolidate-only",
+                    str(p1_path),
+                    str(p2_path),
+                    "--scope-freeze-base-sha",
+                    r1_sha,
+                    "--backlog-out",
+                    str(bad_target),
+                ]
+            )
         assert rc == 2, f"Expected exit 2 for {label}"
+        assert backlog_io_calls == [], f"Unexpected lock/tmp IO on CLI reject for {label}: {backlog_io_calls}"
         rep = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
         assert rep["review_gate_status"] == "BLOCKED"
         assert rep["backlog_path"] is None
@@ -11833,6 +11877,324 @@ def test_h2b_discover_prior_reviews_reads_revision_sha_across_mismatched_dir_suf
     )
     assert rep_bad["review_gate_status"] == "BLOCKED"
     assert rep_bad["scope_freeze_applied"] is False
+
+
+def test_record_g4_outcome_does_not_self_block_when_findings_downgraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_record_g4_outcome excludes current out_dir and trusts prior PASSED consolidated-review.json."""
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_no_self_block", qualified_routes=[])
+    unverified_finding = _sample_finding(
+        "P1-UNV-SELF",
+        "high",
+        "Unverified claim downgraded by H1",
+        file="app.py",
+        line=1,
+        reproduction={
+            "kind": "static_assert",
+            "command": "grep:README.md:nonexistent_needle_xyz",
+            "expected_failure_pattern": "nonexistent_needle_xyz",
+        },
+    )
+    _install_counting_codex_stub(
+        tmp_path,
+        monkeypatch,
+        sha1,
+        pass1_verdict="CHANGES_REQUESTED",
+        pass1_findings=[unverified_finding],
+        emit_usage=True,
+    )
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir,
+        "T-SELF-DOWNGRADE",
+        state="REVIEW_FROZEN_G4",
+        candidate_sha=sha1,
+    )
+    attempts_dir = repo_dir / "harness" / "runs" / "T-SELF-DOWNGRADE" / "attempts"
+    att1 = attempts_dir / f"att1-{sha1[:12]}"
+    rc1 = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-SELF-DOWNGRADE",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(att1),
+            "--repo-root",
+            str(repo_dir),
+            "--backend",
+            "codex",
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc1 == 0
+    rep1 = json.loads((att1 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep1["pass1_verdict"] == "CHANGES_REQUESTED"
+    assert rep1["review_gate_status"] == "PASSED"
+    assert rep1["blocking_open_count"] == 0
+    assert rep1["unsupported_count"] == 1
+    assert not any("Prior blocking review" in e for e in rep1["errors"])
+    led_after_1 = task_runner.load_ledger(ledger_path)
+    assert led_after_1["state"] == "READY_FOR_ACCEPTANCE"
+
+    # Prior PASSED attempt (even with pass1_verdict=CHANGES_REQUESTED and pass1.json CR) must not trigger blocking.
+    other_dir = attempts_dir / f"att2-{sha1[:12]}"
+    assert (
+        codex_room_review._has_prior_blocking_review(
+            [attempts_dir], sha1, exclude_dir=other_dir
+        )
+        is False
+    )
+
+    # Separate genuinely blocking prior attempt on same candidate_sha MUST still block _record_g4_outcome.
+    prior_cr_dir = attempts_dir / f"att0-prior-cr-{sha1[:12]}"
+    prior_cr_dir.mkdir(parents=True, exist_ok=True)
+    (prior_cr_dir / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": sha1,
+                "review_gate_status": "CHANGES_REQUESTED",
+                "blocking_open_count": 1,
+                "consolidated_findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    led_reset = task_runner.load_ledger(ledger_path)
+    led_reset["state"] = "REVIEW_FROZEN_G4"
+    led_reset["candidate_sha"] = sha1
+    task_runner.save_ledger(ledger_path, led_reset)
+    t_path = task_runner.default_g4_tracker_path("T-SELF-DOWNGRADE", repo_root=repo_dir)
+    p1_state = codex_room_review.PassState(
+        pass_name="pass1", lens="correctness_and_tests", backend="codex", model="gpt-6.1-sol"
+    )
+    p2_state = codex_room_review.PassState(
+        pass_name="pass2", lens="security_and_invariants", backend="codex", model="gpt-6.1-sol"
+    )
+    blocked_rep: dict[str, Any] = {"review_gate_status": "PASSED", "errors": []}
+    final_state = codex_room_review._record_g4_outcome(
+        t_path,
+        ledger_path,
+        None,
+        task_id="T-SELF-DOWNGRADE",
+        git_top=repo_dir,
+        out_dir=other_dir,
+        candidate_sha=sha1,
+        report=blocked_rep,
+        states={"pass1": p1_state, "pass2": p2_state},
+        reused_passes=[],
+        active_backend="codex",
+        active_model="gpt-6.1-sol",
+        primary_model="gpt-6.1-sol",
+        route_models_by_tag={},
+    )
+    assert final_state == "BLOCKED"
+    assert blocked_rep["review_gate_status"] == "BLOCKED"
+    assert any("Prior blocking review" in e for e in blocked_rep["errors"])
+
+
+def test_h2b_missing_attempt_roots_with_prior_g4_fails_closed_even_when_passes_approve(
+    tmp_path: Path,
+) -> None:
+    """P1-H2B-A2-001: Missing attempt_roots with completed prior G4 SHA fails closed BLOCKED even on clean APPROVE."""
+    from harness.scripts import task_runner
+
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_missing_roots")
+    r1_sha = _git_commit_file(repo_dir, "backend/app/a.py", "a = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/b.py", "b = 2\n", "r2")
+
+    runs_dir = tmp_path / "runs" / "T-NO-ATT-ROOT"
+    runs_dir.mkdir(parents=True)
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-NO-ATT-ROOT", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].append({"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}})
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    p1_path = tmp_path / "p1_approve.json"
+    p2_path = tmp_path / "p2_approve.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "APPROVE", [])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    # Attempt roots do NOT exist on disk; passes both APPROVE with 0 findings -> must fail closed BLOCKED.
+    nonexistent_attempts = runs_dir / "attempts"
+    assert not nonexistent_attempts.exists()
+
+    rep_direct = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        attempt_roots=[nonexistent_attempts],
+        out_dir=tmp_path / "direct_out",
+    )
+    assert rep_direct["review_gate_status"] == "BLOCKED"
+    assert rep_direct["scope_freeze_applied"] is False
+    assert any("Missing valid prior consolidated-review.json" in e for e in rep_direct["errors"])
+
+    out_cli = tmp_path / "cli_out_outside_attempts"
+    rc_cli = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-NO-ATT-ROOT",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_cli),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+        ]
+    )
+    assert rc_cli == 2
+    rep_cli = json.loads((out_cli / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_cli["review_gate_status"] == "BLOCKED"
+    assert rep_cli["scope_freeze_applied"] is False
+
+    # Positive control: explicit --prior-review covering r1_sha allows PASSED.
+    prior_rev_path = tmp_path / "explicit_prior_r1.json"
+    prior_rev_path.write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+    out_ok = tmp_path / "cli_out_with_prior"
+    rc_ok = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-NO-ATT-ROOT",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_ok),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--prior-review",
+            str(prior_rev_path),
+        ]
+    )
+    assert rc_ok == 0
+    rep_ok = json.loads((out_ok / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_ok["review_gate_status"] == "PASSED"
+    assert rep_ok["scope_freeze_applied"] is True
+
+
+def test_h2b_backlog_out_allows_ancestor_dir_named_attempts(tmp_path: Path) -> None:
+    """P1-H2B-A2-002: Ancestor directories named 'attempts' above root_run_dir do not block valid backlog outputs."""
+    anc_base = tmp_path / "attempts" / "proj"
+    repo_dir, _ = _init_mini_git_repo(anc_base / "repo")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2")
+
+    f_ood = _sample_finding(
+        "P1-ANC-OOD",
+        "high",
+        "Out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+    p1_path = tmp_path / "p1_anc.json"
+    p2_path = tmp_path / "p2_anc.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    root_run_dir = anc_base / "run"
+    out_dir = root_run_dir / "attempts" / "att-2"
+    out_dir.mkdir(parents=True)
+    backlog_target = root_run_dir / "backlog-findings.json"
+
+    assert (
+        codex_room_review._validate_backlog_target_safe(
+            backlog_target,
+            None,
+            root_run_dir=root_run_dir,
+            out_dir=out_dir,
+            repo_root=repo_dir,
+        )
+        is None
+    )
+
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_dir),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--scope-freeze-base-sha",
+            r1_sha,
+            "--backlog-out",
+            str(backlog_target),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep["review_gate_status"] == "PASSED"
+    assert rep["deferred_backlog_count"] == 1
+    assert rep["backlog_path"] == str(backlog_target)
+    assert backlog_target.is_file()
+
+    # Inside repo_dir (which itself sits under 'attempts/proj/repo'), harness/runs/<task>/backlog-findings.json also works.
+    import shutil
+
+    frozen_snap = tmp_path / "frozen_snap"
+    shutil.copytree(repo_dir, frozen_snap)
+    in_repo_run = repo_dir / "harness" / "runs" / "T-ANC-INREPO"
+    in_repo_out = in_repo_run / "attempts" / "att-2"
+    in_repo_out.mkdir(parents=True)
+    rep_inrepo = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=frozen_snap,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+        out_dir=in_repo_out,
+        root_run_dir=in_repo_run,
+    )
+    assert rep_inrepo["review_gate_status"] == "PASSED"
+    assert (in_repo_run / "backlog-findings.json").is_file()
 
 
 

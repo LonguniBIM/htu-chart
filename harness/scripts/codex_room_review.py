@@ -1613,11 +1613,80 @@ def _load_explicit_prior_reviews(
     return loaded, errs
 
 
+def _inspect_prior_attempt_dir(
+    child: Path,
+    *,
+    matches_target_sha: bool,
+    has_unrelated_sha: bool,
+    norm_prior_shas: set[str],
+    seen_files: set[Path],
+    discovered: list[dict[str, Any]],
+    found_shas: set[str],
+    targeted_errs: list[str],
+    unattributed_errs: list[str],
+) -> None:
+    """Validate and collect ``consolidated-review.json`` from a single candidate attempt directory."""
+    dest_errs = (
+        targeted_errs
+        if matches_target_sha
+        else (None if has_unrelated_sha else unattributed_errs)
+    )
+    if is_reparse_or_symlink(child):
+        if dest_errs is not None:
+            dest_errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
+        return
+    if not child.is_dir():
+        return
+    rev_path = child / "consolidated-review.json"
+    if is_reparse_or_symlink(rev_path):
+        if dest_errs is not None:
+            dest_errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
+        return
+    if not rev_path.exists():
+        return
+    if not rev_path.is_file():
+        if dest_errs is not None:
+            dest_errs.append(
+                f"Prior consolidated-review.json path is not a regular file: {rev_path}"
+            )
+        return
+    resolved = rev_path.resolve()
+    if resolved in seen_files:
+        return
+    seen_files.add(resolved)
+    try:
+        obj = json.loads(rev_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if dest_errs is not None:
+            dest_errs.append(
+                f"Failed reading/parsing prior consolidated-review.json at {rev_path}: {exc}"
+            )
+        return
+    if not isinstance(obj, dict):
+        if dest_errs is not None:
+            dest_errs.append(
+                f"Invalid prior consolidated-review.json at {rev_path}: expected JSON object."
+            )
+        return
+    rev_sha = obj.get("revision_sha")
+    norm_rev_sha = rev_sha.strip().lower() if isinstance(rev_sha, str) else ""
+    if norm_rev_sha in norm_prior_shas:
+        if not isinstance(obj.get("consolidated_findings"), list):
+            targeted_errs.append(
+                f"Invalid prior consolidated-review.json at {rev_path}: "
+                f"missing 'consolidated_findings' list for {norm_rev_sha}."
+            )
+            return
+        discovered.append(obj)
+        found_shas.add(norm_rev_sha)
+
+
 def _discover_packet_prior_reviews(
     attempt_roots: Sequence[Path] | None,
     prior_shas: set[str] | frozenset[str],
     *,
     already_covered_shas: set[str] | frozenset[str] = (),
+    attempt_dirs: Sequence[Path | tuple[Path, str | None]] = (),
 ) -> tuple[list[dict[str, Any]], set[str], list[str]]:
     """Discover and validate prior ``consolidated-review.json`` files matching ``prior_shas``."""
     norm_prior_shas = {
@@ -1625,7 +1694,7 @@ def _discover_packet_prior_reviews(
         for s in prior_shas
         if isinstance(s, str) and HEX_SHA40_RE.fullmatch(str(s).strip())
     }
-    if not attempt_roots or not norm_prior_shas:
+    if (not attempt_roots and not attempt_dirs) or not norm_prior_shas:
         return [], set(), []
     target_sha12s = {s[:12] for s in norm_prior_shas}
     norm_covered = {
@@ -1639,7 +1708,7 @@ def _discover_packet_prior_reviews(
     targeted_errs: list[str] = []
     unattributed_errs: list[str] = []
     seen_files: set[Path] = set()
-    for root_dir in attempt_roots:
+    for root_dir in attempt_roots or ():
         if not isinstance(root_dir, Path):
             continue
         if is_reparse_or_symlink(root_dir):
@@ -1667,60 +1736,56 @@ def _discover_packet_prior_reviews(
             else:
                 matches_target_sha = dir_suffix in target_sha12s
                 has_unrelated_sha = not matches_target_sha
-
-            dest_errs = (
-                targeted_errs
-                if matches_target_sha
-                else (None if has_unrelated_sha else unattributed_errs)
+            _inspect_prior_attempt_dir(
+                child,
+                matches_target_sha=matches_target_sha,
+                has_unrelated_sha=has_unrelated_sha,
+                norm_prior_shas=norm_prior_shas,
+                seen_files=seen_files,
+                discovered=discovered,
+                found_shas=found_shas,
+                targeted_errs=targeted_errs,
+                unattributed_errs=unattributed_errs,
             )
-            if is_reparse_or_symlink(child):
-                if dest_errs is not None:
-                    dest_errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
+
+    for item in attempt_dirs:
+        if isinstance(item, tuple):
+            child, sha_hint = item
+        elif isinstance(item, Path):
+            child, sha_hint = item, None
+        else:
+            continue
+        if not isinstance(child, Path):
+            continue
+        if isinstance(sha_hint, str) and HEX_SHA40_RE.fullmatch(sha_hint.strip()):
+            norm_hint = sha_hint.strip().lower()
+            if norm_hint not in norm_prior_shas:
                 continue
-            if not child.is_dir():
-                continue
-            rev_path = child / "consolidated-review.json"
-            if is_reparse_or_symlink(rev_path):
-                if dest_errs is not None:
-                    dest_errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
-                continue
-            if not rev_path.exists():
-                continue
-            if not rev_path.is_file():
-                if dest_errs is not None:
-                    dest_errs.append(
-                        f"Prior consolidated-review.json path is not a regular file: {rev_path}"
-                    )
-                continue
-            resolved = rev_path.resolve()
-            if resolved in seen_files:
-                continue
-            seen_files.add(resolved)
-            try:
-                obj = json.loads(rev_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                if dest_errs is not None:
-                    dest_errs.append(
-                        f"Failed reading/parsing prior consolidated-review.json at {rev_path}: {exc}"
-                    )
-                continue
-            if not isinstance(obj, dict):
-                if dest_errs is not None:
-                    dest_errs.append(
-                        f"Invalid prior consolidated-review.json at {rev_path}: expected JSON object."
-                    )
-                continue
-            rev_sha = obj.get("revision_sha")
-            norm_rev_sha = rev_sha.strip().lower() if isinstance(rev_sha, str) else ""
-            if norm_rev_sha in norm_prior_shas:
-                if not isinstance(obj.get("consolidated_findings"), list):
-                    targeted_errs.append(
-                        f"Invalid prior consolidated-review.json at {rev_path}: "
-                        f"missing 'consolidated_findings' list for {norm_rev_sha}."
-                    )
-                    continue
-                discovered.append(obj)
-                found_shas.add(norm_rev_sha)
+            matches_target_sha = True
+            has_unrelated_sha = False
+        else:
+            dir_match = ATTEMPT_DIR_SHA_SUFFIX_RE.search(child.name)
+            dir_suffix = dir_match.group(1).lower() if dir_match else None
+            if dir_suffix is None:
+                matches_target_sha = False
+                has_unrelated_sha = False
+            elif len(dir_suffix) == 40:
+                matches_target_sha = dir_suffix in norm_prior_shas
+                has_unrelated_sha = not matches_target_sha
+            else:
+                matches_target_sha = dir_suffix in target_sha12s
+                has_unrelated_sha = not matches_target_sha
+        _inspect_prior_attempt_dir(
+            child,
+            matches_target_sha=matches_target_sha,
+            has_unrelated_sha=has_unrelated_sha,
+            norm_prior_shas=norm_prior_shas,
+            seen_files=seen_files,
+            discovered=discovered,
+            found_shas=found_shas,
+            targeted_errs=targeted_errs,
+            unattributed_errs=unattributed_errs,
+        )
 
     errs = list(targeted_errs)
     if unattributed_errs and not norm_prior_shas.issubset(found_shas | norm_covered):
@@ -1908,6 +1973,24 @@ def _derive_backlog_confinement_root(
     return None
 
 
+def _check_relative_forbidden_dirs(
+    target_abs: Path,
+    target_res: Path,
+    base_abs: Path,
+    base_res: Path,
+    target_raw: Path,
+) -> str | None:
+    """Reject ``frozen`` or ``attempts`` path components below ``base_abs``/``base_res``."""
+    for t_path, b_path in ((target_abs, base_abs), (target_res, base_res)):
+        if t_path == b_path or t_path.is_relative_to(b_path):
+            rel_parts = [p.lower() for p in t_path.relative_to(b_path).parts]
+            if "frozen" in rel_parts:
+                return f"Refused backlog output path inside frozen snapshot directory: {target_raw}"
+            if "attempts" in rel_parts:
+                return f"Refused backlog output path inside attempts directory: {target_raw}"
+    return None
+
+
 def _validate_backlog_target_safe(
     target: Path,
     frozen_tree: Path | None,
@@ -1923,14 +2006,6 @@ def _validate_backlog_target_safe(
         target_res = target_abs.resolve(strict=False)
     except OSError as exc:
         return f"Failed validating backlog output path {target}: {exc}"
-
-    for label_path in (target_abs, target_res):
-        anchor_len = 1 if label_path.anchor else 0
-        non_anchor_parts = [p.lower() for p in label_path.parts[anchor_len:]]
-        if "frozen" in non_anchor_parts:
-            return f"Refused backlog output path inside frozen snapshot directory: {target}"
-        if "attempts" in non_anchor_parts:
-            return f"Refused backlog output path inside attempts directory: {target}"
 
     if frozen_tree is not None:
         frozen_abs = Path(os.path.abspath(frozen_tree))
@@ -1968,6 +2043,9 @@ def _validate_backlog_target_safe(
         if target_res == r_res or target_res.is_relative_to(r_res):
             if not (target_res.is_relative_to(runs_res) and target_res != runs_res and target_res.parent != runs_res):
                 return f"Refused backlog output path resolving inside repository outside harness/runs/<task>: {target}"
+        rel_err = _check_relative_forbidden_dirs(target_abs, target_res, r_abs, r_res, target)
+        if rel_err:
+            return rel_err
 
         upstream_abs = r_abs.parent / "lightweight-charts"
         upstream_res = (r_res.parent / "lightweight-charts").resolve(strict=False)
@@ -1996,6 +2074,37 @@ def _validate_backlog_target_safe(
         err = _check_no_reparse_until(target_abs, conf_abs)
         if err:
             return err
+        rel_err = _check_relative_forbidden_dirs(target_abs, target_res, conf_abs, conf_res, target)
+        if rel_err:
+            return rel_err
+
+    if out_dir is not None:
+        out_abs = Path(os.path.abspath(out_dir))
+        try:
+            out_res = out_abs.resolve(strict=False)
+        except OSError as exc:
+            return f"Failed validating backlog output dir {out_dir}: {exc}"
+        rel_err = _check_relative_forbidden_dirs(target_abs, target_res, out_abs, out_res, target)
+        if rel_err:
+            return rel_err
+
+    if confinement_root is None:
+        for label_path in (target_abs, target_res):
+            anchor_len = 1 if label_path.anchor else 0
+            non_anchor_parts = [p.lower() for p in label_path.parts[anchor_len:]]
+            if "runs" in non_anchor_parts:
+                last_runs_idx = len(non_anchor_parts) - 1 - non_anchor_parts[::-1].index("runs")
+                tail_parts = non_anchor_parts[last_runs_idx + 1 :]
+                if "frozen" in tail_parts:
+                    return f"Refused backlog output path inside frozen snapshot directory: {target}"
+                if "attempts" in tail_parts:
+                    return f"Refused backlog output path inside attempts directory: {target}"
+            else:
+                parent_name = label_path.parent.name.lower()
+                if parent_name == "frozen":
+                    return f"Refused backlog output path inside frozen snapshot directory: {target}"
+                if parent_name == "attempts":
+                    return f"Refused backlog output path inside attempts directory: {target}"
 
     return None
 
@@ -2742,6 +2851,7 @@ def consolidate_reviews(
     out_dir: Path | None = None,
     root_run_dir: Path | None = None,
     attempt_roots: Sequence[Path] | None = None,
+    attempt_dirs: Sequence[Path | tuple[Path, str | None]] | None = None,
     write_backlog: bool = True,
 ) -> dict[str, Any]:
     """Consolidate two independent review passes on ``expected_sha``."""
@@ -3014,16 +3124,13 @@ def consolidate_reviews(
                 elif out_dir is not None and out_dir.parent.name == "attempts":
                     effective_attempt_roots.append(out_dir.parent)
 
-            has_existing_attempt_root = any(
-                isinstance(r, Path) and not is_reparse_or_symlink(r) and r.is_dir()
-                for r in effective_attempt_roots
-            )
             found_prior_shas: set[str] = set()
-            if effective_attempt_roots and distinct_prior_shas:
+            if (effective_attempt_roots or attempt_dirs) and distinct_prior_shas:
                 discovered_reviews, found_prior_shas, disc_errs = _discover_packet_prior_reviews(
                     effective_attempt_roots,
                     set(distinct_prior_shas),
                     already_covered_shas=explicit_prior_shas,
+                    attempt_dirs=attempt_dirs or (),
                 )
                 if disc_errs:
                     errors.extend(disc_errs)
@@ -3035,7 +3142,7 @@ def consolidate_reviews(
                 missing_prior_shas = list(
                     dict.fromkeys(sha for sha in distinct_prior_shas if sha not in covered_shas)
                 )
-                if missing_prior_shas and has_existing_attempt_root:
+                if missing_prior_shas:
                     errors.append(
                         "Missing valid prior consolidated-review.json for completed G4 round(s) "
                         f"in current packet_version: {', '.join(missing_prior_shas)}"
@@ -3055,19 +3162,12 @@ def consolidate_reviews(
                         continue
                     deferred_candidates.append(f)
 
-                if missing_prior_shas and deferred_candidates:
-                    errors.append(
-                        "Missing valid prior consolidated-review.json for completed G4 round(s) "
-                        f"in current packet_version before deferring findings: "
-                        f"{', '.join(missing_prior_shas)}"
-                    )
-                else:
-                    scope_freeze_applied = True
-                    effective_sf_base_sha = norm_prev
-                    for f in deferred_candidates:
-                        f["status"] = "DEFERRED_BACKLOG"
-                        f["blocking"] = False
-                        f["deferred_reason"] = "outside_round2_fix_diff"
+                scope_freeze_applied = True
+                effective_sf_base_sha = norm_prev
+                for f in deferred_candidates:
+                    f["status"] = "DEFERRED_BACKLOG"
+                    f["blocking"] = False
+                    f["deferred_reason"] = "outside_round2_fix_diff"
 
     blocking_open_count = sum(1 for f in findings_list if f["blocking"] and f["status"] == "OPEN")
     deferred_backlog_items = [f for f in findings_list if f["status"] == "DEFERRED_BACKLOG"]
@@ -3884,18 +3984,24 @@ def _resolve_scope_freeze_context(
     out_dir: Path,
     ledger_path: Path | None = None,
     tracker_path: Path | None = None,
-) -> tuple[dict[str, Any] | None, Path | None, list[Path], str | None]:
-    """Load optional ledger and derive root_run_dir and attempt_roots for H2 scope freeze."""
+) -> tuple[
+    dict[str, Any] | None,
+    Path | None,
+    list[Path],
+    list[tuple[Path, str | None]],
+    str | None,
+]:
+    """Load optional ledger and derive root_run_dir, attempt_roots, and tracker attempt_dirs for H2."""
     eff_ledger_path = ledger_path or _resolve_g4_ledger_path(args, git_top)
     if args.ledger is not None and (eff_ledger_path is None or not eff_ledger_path.is_file()):
-        return None, None, [], f"Ledger not found at {args.ledger}."
+        return None, None, [], [], f"Ledger not found at {args.ledger}."
 
     ledger_data: dict[str, Any] | None = None
     if eff_ledger_path is not None and eff_ledger_path.is_file():
         try:
             ledger_data = task_runner.load_ledger(eff_ledger_path, repo_root=git_top)
         except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
-            return None, None, [], f"Invalid ledger.json at {eff_ledger_path}: {exc}"
+            return None, None, [], [], f"Invalid ledger.json at {eff_ledger_path}: {exc}"
 
     root_id: str | None = None
     if isinstance(ledger_data, dict) and isinstance(ledger_data.get("root_task_id"), str):
@@ -3920,16 +4026,21 @@ def _resolve_scope_freeze_context(
             root_run_dir = None
 
     raw_roots: list[Path] = [git_top / "harness" / "runs" / args.task_id / "attempts"]
+    tracker_candidates: list[Path] = [git_top / "harness" / "runs" / args.task_id / "g4-tracker.json"]
     if eff_ledger_path is not None:
         raw_roots.append(eff_ledger_path.parent / "attempts")
+        tracker_candidates.append(eff_ledger_path.parent / "g4-tracker.json")
     if tracker_path is not None:
         raw_roots.append(tracker_path.parent / "attempts")
+        tracker_candidates.append(tracker_path)
     if out_dir.parent.name == "attempts":
         raw_roots.append(out_dir.parent)
     if root_id:
         raw_roots.append(git_top / "harness" / "runs" / root_id / "attempts")
+        tracker_candidates.append(git_top / "harness" / "runs" / root_id / "g4-tracker.json")
         for sib_dir in task_runner.discover_child_runs_for_root(root_id, repo_root=git_top):
             raw_roots.append(sib_dir / "attempts")
+            tracker_candidates.append(sib_dir / "g4-tracker.json")
 
     attempt_roots: list[Path] = []
     seen: set[str] = set()
@@ -3938,7 +4049,55 @@ def _resolve_scope_freeze_context(
         if key not in seen:
             seen.add(key)
             attempt_roots.append(Path(key))
-    return ledger_data, root_run_dir, attempt_roots, None
+
+    attempt_dirs: list[tuple[Path, str | None]] = []
+    seen_trk: set[str] = set()
+    seen_att_dirs: set[tuple[str, str | None]] = set()
+    for trk_p in tracker_candidates:
+        trk_key = os.path.abspath(trk_p)
+        if trk_key in seen_trk:
+            continue
+        seen_trk.add(trk_key)
+        if is_reparse_or_symlink(trk_p) or not trk_p.is_file():
+            continue
+        trk_obj = task_runner._read_optional_json_dict(trk_p)
+        if not isinstance(trk_obj, dict):
+            continue
+        comp_map = trk_obj.get("completed_attempts")
+        if isinstance(comp_map, dict):
+            for raw_out, ent in comp_map.items():
+                if not isinstance(ent, dict) or not isinstance(raw_out, str):
+                    continue
+                if raw_out.startswith(("attempt:", "in-flight:")):
+                    continue
+                cand = ent.get("candidate_sha")
+                norm_c = (
+                    cand.strip().lower()
+                    if isinstance(cand, str) and HEX_SHA40_RE.fullmatch(cand.strip())
+                    else None
+                )
+                d_key = (os.path.abspath(raw_out), norm_c)
+                if d_key not in seen_att_dirs:
+                    seen_att_dirs.add(d_key)
+                    attempt_dirs.append((Path(raw_out), norm_c))
+        att_map = trk_obj.get("attempts")
+        if isinstance(att_map, dict):
+            for ent in att_map.values():
+                if not isinstance(ent, dict) or not isinstance(ent.get("out_dir"), str):
+                    continue
+                raw_out = ent["out_dir"]
+                cand = ent.get("candidate_sha")
+                norm_c = (
+                    cand.strip().lower()
+                    if isinstance(cand, str) and HEX_SHA40_RE.fullmatch(cand.strip())
+                    else None
+                )
+                d_key = (os.path.abspath(raw_out), norm_c)
+                if d_key not in seen_att_dirs:
+                    seen_att_dirs.add(d_key)
+                    attempt_dirs.append((Path(raw_out), norm_c))
+
+    return ledger_data, root_run_dir, attempt_roots, attempt_dirs, None
 
 
 def _resolve_g4_ledger_path(args: argparse.Namespace, git_top: Path) -> Path | None:
@@ -4819,32 +4978,45 @@ def _has_prior_blocking_review(
     candidate_sha: str,
     *,
     resume_dir: Path | None = None,
+    exclude_dir: Path | None = None,
 ) -> bool:
     """Inspect historical consolidated and standalone pass JSONs for prior blocking findings."""
+    excluded_resolved = (
+        Path(os.path.abspath(exclude_dir)).resolve(strict=False)
+        if exclude_dir is not None
+        else None
+    )
     candidate_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
     for root_dir in attempt_roots:
         if root_dir.is_dir():
             for p in sorted(p for p in root_dir.iterdir() if p.is_dir()):
-                rp = p.resolve()
+                rp = Path(os.path.abspath(p)).resolve(strict=False)
+                if excluded_resolved is not None and rp == excluded_resolved:
+                    continue
                 if rp not in seen_dirs:
                     seen_dirs.add(rp)
                     candidate_dirs.append(rp)
     if resume_dir is not None and resume_dir.is_dir():
-        rp = resume_dir.resolve()
-        if rp not in seen_dirs:
+        rp = Path(os.path.abspath(resume_dir)).resolve(strict=False)
+        if (excluded_resolved is None or rp != excluded_resolved) and rp not in seen_dirs:
             seen_dirs.add(rp)
             candidate_dirs.append(rp)
     for d_path in candidate_dirs:
         rev = task_runner._read_optional_json_dict(d_path / "consolidated-review.json")
         if isinstance(rev, dict) and str(rev.get("revision_sha", "")).strip() == candidate_sha:
+            gate_status = rev.get("review_gate_status")
+            try:
+                blocking_cnt = int(rev.get("blocking_open_count") or 0)
+            except (TypeError, ValueError):
+                blocking_cnt = 1
+            if gate_status == "CHANGES_REQUESTED" or blocking_cnt > 0:
+                return True
+            if gate_status == "PASSED" and blocking_cnt == 0:
+                continue
             if rev.get("pass1_verdict") == "CHANGES_REQUESTED":
                 return True
             if rev.get("pass2_verdict") == "CHANGES_REQUESTED":
-                return True
-            if rev.get("review_gate_status") == "CHANGES_REQUESTED":
-                return True
-            if int(rev.get("blocking_open_count") or 0) > 0:
                 return True
         for pattern in ("pass1*.json", "pass2*.json"):
             for pass_file in sorted(d_path.glob(pattern)):
@@ -5113,7 +5285,10 @@ def _record_g4_outcome(
         prior_changes_requested = (
             "CHANGES_REQUESTED" in prior_sha_statuses
             or _has_prior_blocking_review(
-                attempt_roots, candidate_sha, resume_dir=resume_dir
+                attempt_roots,
+                candidate_sha,
+                resume_dir=resume_dir,
+                exclude_dir=out_dir,
             )
             or (
                 ledger is not None
@@ -5885,7 +6060,7 @@ def _execute_after_preflight(
 
             if explicit_prior_errs:
                 raise ValueError("; ".join(explicit_prior_errs))
-            sf_ledger, sf_root_dir, sf_attempt_roots, sf_ctx_err = _resolve_scope_freeze_context(
+            sf_ledger, sf_root_dir, sf_attempt_roots, sf_attempt_dirs, sf_ctx_err = _resolve_scope_freeze_context(
                 args, git_top=git_top, out_dir=out_dir
             )
             if sf_ctx_err:
@@ -5905,6 +6080,7 @@ def _execute_after_preflight(
                 out_dir=out_dir,
                 root_run_dir=sf_root_dir,
                 attempt_roots=sf_attempt_roots,
+                attempt_dirs=sf_attempt_dirs,
             )
             post_label = "--frozen-tree" if args.frozen_tree is not None else "frozen-src snapshot"
             _, post_err = _verify_frozen_tree_integrity(
@@ -6182,7 +6358,7 @@ def _execute_after_preflight(
 
     def _finalize_and_exit() -> int:
         _sync_abort_ctx()
-        sf_ledger, sf_root_dir, sf_attempt_roots, sf_ctx_err = _resolve_scope_freeze_context(
+        sf_ledger, sf_root_dir, sf_attempt_roots, sf_attempt_dirs, sf_ctx_err = _resolve_scope_freeze_context(
             args,
             git_top=git_top,
             out_dir=out_dir,
@@ -6209,6 +6385,7 @@ def _execute_after_preflight(
             out_dir=out_dir,
             root_run_dir=sf_root_dir,
             attempt_roots=sf_attempt_roots,
+            attempt_dirs=sf_attempt_dirs,
             write_backlog=False,
         )
         if forced_gate_status:
