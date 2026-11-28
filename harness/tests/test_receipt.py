@@ -3368,6 +3368,70 @@ def test_non_verified_receipt_does_not_delete_frozen_trees(tmp_path: Path) -> No
     assert not (out_dir / "frozen-cleanup.json").exists()
 
 
+def _publish_verified_frozen_fixture(
+    fx: dict[str, Path | str],
+    *,
+    task_id: str,
+    with_receipt_json: bool = True,
+    with_receipt_md: bool = True,
+    with_g5_verified_event: bool = True,
+    ledger_state: str = "VERIFIED",
+) -> Path:
+    """Publish durable receipt.json, receipt.md, and ledger state for direct cleanup tests."""
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    cand = str(fx["cand"])
+    out_dir = Path(fx["att_dir"])
+    led_path = Path(fx["led_path"])
+
+    if led_path.is_file():
+        led = task_runner.load_ledger(led_path)
+        led["state"] = ledger_state
+        led["candidate_sha"] = cand
+        if with_g5_verified_event:
+            task_runner._append_event(led, "G5_VERIFIED", {"candidate_sha": cand})
+        task_runner.save_ledger(led_path, led)
+
+    receipt_payload = {
+        "schema_version": 1,
+        "task_id": task_id,
+        "phase": 1,
+        "base_sha": str(fx["base"]),
+        "candidate_sha": cand,
+        "generated_at_utc": "2026-11-28T00:00:00+00:00",
+        "is_bugfix": False,
+        "behavior_summary": "Frozen cleanup verification fixture.",
+        "gates": {
+            "red_to_green": "NOT_APPLICABLE",
+            "verifier": "PASSED",
+            "review": "PASSED",
+        },
+        "red_to_green_detail": "",
+        "commands_summary": ["pytest -q"],
+        "review_summary": {
+            "review_backend": "codex",
+            "review_model": "gpt-6.1-sol",
+            "passes_completed": 2,
+            "unresolved_blocking": [],
+        },
+        "debate_summary": {},
+        "artifact_hashes": {},
+        "failures": [],
+        "blockers": [],
+        "conclusion": "VERIFIED",
+    }
+    if with_receipt_json:
+        (out_dir / "receipt.json").write_text(
+            json.dumps(receipt_payload, indent=2) + "\n", encoding="utf-8"
+        )
+    if with_receipt_md:
+        (out_dir / "receipt.md").write_text(
+            receipt_mod.render_receipt_markdown(receipt_payload), encoding="utf-8"
+        )
+    return out_dir
+
+
 def test_cleanup_skips_when_active_reservation_or_orphan_lock_exists(
     tmp_path: Path,
 ) -> None:
@@ -3377,48 +3441,46 @@ def test_cleanup_skips_when_active_reservation_or_orphan_lock_exists(
 
     # Case A: active reservation in ledger/tracker
     fx_res = _setup_frozen_cleanup_fixture(tmp_path / "case_res", task_id="H8-RES")
+    out_res = _publish_verified_frozen_fixture(fx_res, task_id="H8-RES")
     led = task_runner.load_ledger(Path(fx_res["led_path"]))
-    led["state"] = "VERIFIED"
     led["active_g4_reservations"] = {"res-1": {"candidate_sha": str(fx_res["cand"])}}
     task_runner.save_ledger(Path(fx_res["led_path"]), led)
 
-    out_res = Path(fx_res["att_dir"])
     res_report = receipt_mod.cleanup_verified_frozen_trees(
         repo_root=Path(fx_res["repo"]),
         task_id="H8-RES",
         out_dir=out_res,
-        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-RES"},
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-RES", "candidate_sha": str(fx_res["cand"])},
         verifier_path=Path(fx_res["v_path"]),
         review_path=Path(fx_res["r_path"]),
         ledger_path=Path(fx_res["led_path"]),
         tracker_path=Path(fx_res["trk_path"]),
     )
     assert res_report["status"] == "SKIPPED"
+    assert "active_g4_reservations" in res_report["reason"]
     assert json.loads((out_res / "frozen-cleanup.json").read_text(encoding="utf-8"))["status"] == "SKIPPED"
     assert Path(fx_res["att_src"]).is_dir()
     assert Path(fx_res["run_src"]).is_dir()
 
     # Case B: unresolved orphan .review-attempt.lock
     fx_lock = _setup_frozen_cleanup_fixture(tmp_path / "case_lock", task_id="H8-LOCK")
-    led_lock = task_runner.load_ledger(Path(fx_lock["led_path"]))
-    led_lock["state"] = "VERIFIED"
-    task_runner.save_ledger(Path(fx_lock["led_path"]), led_lock)
+    out_lock = _publish_verified_frozen_fixture(fx_lock, task_id="H8-LOCK")
     orphan_att = Path(fx_lock["run_dir"]) / "attempts" / "a2-orphan"
     orphan_att.mkdir(parents=True, exist_ok=True)
     (orphan_att / ".review-attempt.lock").write_text(json.dumps({"pid": 999999}), encoding="utf-8")
 
-    out_lock = Path(fx_lock["att_dir"])
     lock_report = receipt_mod.cleanup_verified_frozen_trees(
         repo_root=Path(fx_lock["repo"]),
         task_id="H8-LOCK",
         out_dir=out_lock,
-        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-LOCK"},
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-LOCK", "candidate_sha": str(fx_lock["cand"])},
         verifier_path=Path(fx_lock["v_path"]),
         review_path=Path(fx_lock["r_path"]),
         ledger_path=Path(fx_lock["led_path"]),
         tracker_path=Path(fx_lock["trk_path"]),
     )
     assert lock_report["status"] == "SKIPPED"
+    assert ".review-attempt.lock" in lock_report["reason"]
     assert Path(fx_lock["att_src"]).is_dir()
     assert Path(fx_lock["run_src"]).is_dir()
 
@@ -3428,7 +3490,6 @@ def test_cleanup_refuses_symlink_or_junction_escaping_runs_root(tmp_path: Path) 
     import os
 
     from harness.scripts import receipt as receipt_mod
-    from harness.scripts import task_runner
 
     external_secret = tmp_path / "outside_secret"
     external_secret.mkdir()
@@ -3436,9 +3497,7 @@ def test_cleanup_refuses_symlink_or_junction_escaping_runs_root(tmp_path: Path) 
     secret_file.write_text("DO_NOT_DELETE\n", encoding="utf-8")
 
     fx = _setup_frozen_cleanup_fixture(tmp_path, task_id="H8-ESC")
-    led = task_runner.load_ledger(Path(fx["led_path"]))
-    led["state"] = "VERIFIED"
-    task_runner.save_ledger(Path(fx["led_path"]), led)
+    out_dir = _publish_verified_frozen_fixture(fx, task_id="H8-ESC")
 
     # Replace <run_dir>/frozen/topstep-chart-app with a link pointing outside harness/runs/
     run_src = Path(fx["run_src"])
@@ -3454,12 +3513,11 @@ def test_cleanup_refuses_symlink_or_junction_escaping_runs_root(tmp_path: Path) 
     else:
         os.symlink(str(external_secret), str(run_src), target_is_directory=True)
 
-    out_dir = Path(fx["att_dir"])
     report = receipt_mod.cleanup_verified_frozen_trees(
         repo_root=Path(fx["repo"]),
         task_id="H8-ESC",
         out_dir=out_dir,
-        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-ESC"},
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-ESC", "candidate_sha": str(fx["cand"])},
         verifier_path=Path(fx["v_path"]),
         review_path=Path(fx["r_path"]),
         ledger_path=Path(fx["led_path"]),
@@ -3556,6 +3614,444 @@ def test_cleanup_frozen_only_refuses_non_verified_receipt(tmp_path: Path) -> Non
     assert Path(fx["att_src"]).is_dir()
     assert Path(fx["run_src"]).is_dir()
     assert Path(fx["run_guard"]).is_dir()
+
+
+def _create_dir_link(link_path: Path, target_path: Path) -> None:
+    import os
+
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"mklink /J failed: {proc.stderr or proc.stdout}"
+    else:
+        os.symlink(str(target_path), str(link_path), target_is_directory=True)
+
+
+def test_cleanup_refuses_harness_or_runs_junction_even_with_resolved_external_hints(
+    tmp_path: Path,
+) -> None:
+    """P2-001: Junction on harness or harness/runs must be refused even when hints are already resolved."""
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    for link_level in ("runs", "harness"):
+        case_root = tmp_path / f"case_{link_level}"
+        repo = case_root / "repo"
+        external_base = case_root / "outside_store"
+        if link_level == "runs":
+            runs_dir = external_base
+            (repo / "harness").mkdir(parents=True, exist_ok=True)
+            link_path = repo / "harness" / "runs"
+        else:
+            runs_dir = external_base / "runs"
+            repo.mkdir(parents=True, exist_ok=True)
+            link_path = repo / "harness"
+
+        task_id = f"H8-JUNC-{link_level.upper()}"
+        cand = "2" * 40
+        base = "1" * 40
+        ext_run = runs_dir / task_id
+        ext_att = ext_run / "attempts" / f"a1-{cand[:12]}"
+        ext_run_src = ext_run / "frozen" / "topstep-chart-app"
+        ext_att_src = ext_att / "frozen" / "topstep-chart-app"
+        ext_run_src.mkdir(parents=True, exist_ok=True)
+        ext_att_src.mkdir(parents=True, exist_ok=True)
+
+        run_sentinel = ext_run_src / "sentinel.txt"
+        att_sentinel = ext_att_src / "sentinel.txt"
+        run_sentinel.write_text("KEEP_RUN_SENTINEL\n", encoding="utf-8")
+        att_sentinel.write_text("KEEP_ATT_SENTINEL\n", encoding="utf-8")
+
+        v_path = ext_run / "verifier.json"
+        r_path = ext_att / "consolidated-review.json"
+        v_path.write_text(json.dumps(_verifier(cand, status="VERIFIED", phase=1)), encoding="utf-8")
+        r_path.write_text(json.dumps(_review(cand)), encoding="utf-8")
+
+        led_path = ext_run / "ledger.json"
+        led = task_runner.init_or_load_ledger(
+            led_path, root_task_id=task_id, base_sha=base, budget_usd=6.0
+        )
+        led["state"] = "VERIFIED"
+        led["candidate_sha"] = cand
+        task_runner._append_event(led, "G5_VERIFIED", {"candidate_sha": cand})
+        task_runner.save_ledger(led_path, led)
+
+        trk_path = ext_run / "g4-tracker.json"
+        trk = task_runner.load_g4_tracker(trk_path, task_id=task_id)
+        task_runner.save_g4_tracker(trk_path, trk)
+
+        receipt_payload = {
+            "schema_version": 1,
+            "task_id": task_id,
+            "phase": 1,
+            "base_sha": base,
+            "candidate_sha": cand,
+            "generated_at_utc": "2026-11-28T00:00:00+00:00",
+            "is_bugfix": False,
+            "behavior_summary": "Junction escape guard.",
+            "gates": {"red_to_green": "NOT_APPLICABLE", "verifier": "PASSED", "review": "PASSED"},
+            "red_to_green_detail": "",
+            "commands_summary": ["pytest -q"],
+            "review_summary": {"review_backend": "codex", "passes_completed": 2, "unresolved_blocking": []},
+            "debate_summary": {},
+            "artifact_hashes": {},
+            "failures": [],
+            "blockers": [],
+            "conclusion": "VERIFIED",
+        }
+        (ext_att / "receipt.json").write_text(json.dumps(receipt_payload), encoding="utf-8")
+        (ext_att / "receipt.md").write_text(
+            receipt_mod.render_receipt_markdown(receipt_payload), encoding="utf-8"
+        )
+
+        _create_dir_link(link_path, external_base)
+
+        # Pass ALREADY-RESOLVED external paths directly as hints
+        report = receipt_mod.cleanup_verified_frozen_trees(
+            repo_root=repo,
+            task_id=task_id,
+            out_dir=ext_att,
+            receipt_data=receipt_payload,
+            verifier_path=v_path,
+            review_path=r_path,
+            ledger_path=led_path,
+            tracker_path=trk_path,
+        )
+        assert report["status"] == "REFUSED"
+        assert report["deleted_count"] == 0
+        assert report["refused_count"] >= 1
+        assert run_sentinel.read_text(encoding="utf-8") == "KEEP_RUN_SENTINEL\n"
+        assert att_sentinel.read_text(encoding="utf-8") == "KEEP_ATT_SENTINEL\n"
+
+
+def test_cleanup_skips_without_durable_receipt_md_or_g5_verified_ledger(
+    tmp_path: Path,
+) -> None:
+    """P1-001/P2-002: Missing/empty receipt.md, missing receipt.json, or unverified/missing ledger skips cleanup."""
+    from harness.scripts import receipt as receipt_mod
+
+    # 1. Missing receipt.md (direct + --cleanup-frozen-only)
+    fx_nomd = _setup_frozen_cleanup_fixture(tmp_path / "no_md", task_id="H8-NOMD")
+    out_nomd = _publish_verified_frozen_fixture(fx_nomd, task_id="H8-NOMD", with_receipt_md=False)
+    rep_nomd = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_nomd["repo"]),
+        task_id="H8-NOMD",
+        out_dir=out_nomd,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-NOMD", "candidate_sha": str(fx_nomd["cand"])},
+        verifier_path=Path(fx_nomd["v_path"]),
+        review_path=Path(fx_nomd["r_path"]),
+        ledger_path=Path(fx_nomd["led_path"]),
+        tracker_path=Path(fx_nomd["trk_path"]),
+    )
+    assert rep_nomd["status"] == "SKIPPED"
+    assert Path(fx_nomd["att_src"]).is_dir()
+    assert Path(fx_nomd["run_src"]).is_dir()
+    rc_nomd = receipt_mod.main(
+        ["--cleanup-frozen-only", "--receipt-json", str(out_nomd / "receipt.json")]
+    )
+    assert rc_nomd == 2
+    assert Path(fx_nomd["att_src"]).is_dir()
+    assert Path(fx_nomd["run_src"]).is_dir()
+
+    # 2. Empty receipt.md (0 bytes)
+    fx_emp = _setup_frozen_cleanup_fixture(tmp_path / "empty_md", task_id="H8-EMPTYMD")
+    out_emp = _publish_verified_frozen_fixture(fx_emp, task_id="H8-EMPTYMD", with_receipt_md=False)
+    (out_emp / "receipt.md").write_text("", encoding="utf-8")
+    rep_emp = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_emp["repo"]),
+        task_id="H8-EMPTYMD",
+        out_dir=out_emp,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-EMPTYMD", "candidate_sha": str(fx_emp["cand"])},
+        verifier_path=Path(fx_emp["v_path"]),
+        review_path=Path(fx_emp["r_path"]),
+        ledger_path=Path(fx_emp["led_path"]),
+        tracker_path=Path(fx_emp["trk_path"]),
+    )
+    assert rep_emp["status"] == "SKIPPED"
+    rc_emp = receipt_mod.main(
+        ["--cleanup-frozen-only", "--receipt-json", str(out_emp / "receipt.json")]
+    )
+    assert rc_emp == 2
+    assert Path(fx_emp["att_src"]).is_dir()
+
+    # 3. Missing receipt.json on disk
+    fx_nojson = _setup_frozen_cleanup_fixture(tmp_path / "no_json", task_id="H8-NOJSON")
+    out_nojson = _publish_verified_frozen_fixture(
+        fx_nojson, task_id="H8-NOJSON", with_receipt_json=False
+    )
+    rep_nojson = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_nojson["repo"]),
+        task_id="H8-NOJSON",
+        out_dir=out_nojson,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-NOJSON", "candidate_sha": str(fx_nojson["cand"])},
+        verifier_path=Path(fx_nojson["v_path"]),
+        review_path=Path(fx_nojson["r_path"]),
+        ledger_path=Path(fx_nojson["led_path"]),
+        tracker_path=Path(fx_nojson["trk_path"]),
+    )
+    assert rep_nojson["status"] == "SKIPPED"
+    assert Path(fx_nojson["att_src"]).is_dir()
+
+    # 4. Missing ledger.json on disk
+    fx_noled = _setup_frozen_cleanup_fixture(
+        tmp_path / "no_ledger", task_id="H8-NOLED", with_ledger=False
+    )
+    out_noled = _publish_verified_frozen_fixture(fx_noled, task_id="H8-NOLED")
+    rep_noled = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_noled["repo"]),
+        task_id="H8-NOLED",
+        out_dir=out_noled,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-NOLED", "candidate_sha": str(fx_noled["cand"])},
+        verifier_path=Path(fx_noled["v_path"]),
+        review_path=Path(fx_noled["r_path"]),
+        ledger_path=None,
+        tracker_path=Path(fx_noled["trk_path"]),
+    )
+    assert rep_noled["status"] == "SKIPPED"
+    rc_noled = receipt_mod.main(
+        ["--cleanup-frozen-only", "--receipt-json", str(out_noled / "receipt.json")]
+    )
+    assert rc_noled == 2
+    assert Path(fx_noled["att_src"]).is_dir()
+
+    # 5. Ledger has state=VERIFIED but lacks G5_VERIFIED event
+    fx_noev = _setup_frozen_cleanup_fixture(tmp_path / "no_g5_event", task_id="H8-NOEV")
+    out_noev = _publish_verified_frozen_fixture(
+        fx_noev, task_id="H8-NOEV", with_g5_verified_event=False
+    )
+    rep_noev = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_noev["repo"]),
+        task_id="H8-NOEV",
+        out_dir=out_noev,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-NOEV", "candidate_sha": str(fx_noev["cand"])},
+        verifier_path=Path(fx_noev["v_path"]),
+        review_path=Path(fx_noev["r_path"]),
+        ledger_path=Path(fx_noev["led_path"]),
+        tracker_path=Path(fx_noev["trk_path"]),
+    )
+    assert rep_noev["status"] == "SKIPPED"
+    assert "G5_VERIFIED" in rep_noev["reason"]
+    rc_noev = receipt_mod.main(
+        ["--cleanup-frozen-only", "--receipt-json", str(out_noev / "receipt.json")]
+    )
+    assert rc_noev == 2
+    assert Path(fx_noev["att_src"]).is_dir()
+
+    # 6. Ledger still in READY_FOR_ACCEPTANCE (not VERIFIED)
+    fx_notver = _setup_frozen_cleanup_fixture(tmp_path / "not_verified", task_id="H8-RFA")
+    out_notver = _publish_verified_frozen_fixture(
+        fx_notver,
+        task_id="H8-RFA",
+        with_g5_verified_event=False,
+        ledger_state="READY_FOR_ACCEPTANCE",
+    )
+    rep_notver = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx_notver["repo"]),
+        task_id="H8-RFA",
+        out_dir=out_notver,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-RFA", "candidate_sha": str(fx_notver["cand"])},
+        verifier_path=Path(fx_notver["v_path"]),
+        review_path=Path(fx_notver["r_path"]),
+        ledger_path=Path(fx_notver["led_path"]),
+        tracker_path=Path(fx_notver["trk_path"]),
+    )
+    assert rep_notver["status"] == "SKIPPED"
+    assert Path(fx_notver["att_src"]).is_dir()
+
+
+def test_cleanup_acquires_tracker_locks_before_ledger_locks_in_dag_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-002: Cleanup must acquire g4-tracker.json lock BEFORE custom a-ledger.json to prevent deadlocks."""
+    import shutil
+    import threading
+    import time
+    from contextlib import contextmanager
+
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    fx = _setup_frozen_cleanup_fixture(tmp_path, task_id="H8-DAG")
+    a_ledger_path = Path(fx["run_dir"]) / "a-ledger.json"
+    shutil.move(str(fx["led_path"]), str(a_ledger_path))
+    fx["led_path"] = a_ledger_path
+    out_dir = _publish_verified_frozen_fixture(fx, task_id="H8-DAG")
+    trk_path = Path(fx["trk_path"])
+    assert a_ledger_path.as_posix() < trk_path.as_posix()
+
+    orig_lock = task_runner._ledger_lock
+    helper_holds_tracker = threading.Event()
+    cleanup_entering_first_lock = threading.Event()
+    helper_done = threading.Event()
+    helper_errors: list[BaseException] = []
+    cleanup_lock_order: list[Path] = []
+    cleanup_tid = threading.get_ident()
+
+    @contextmanager
+    def _instrumented_lock(path: Path):
+        if threading.get_ident() == cleanup_tid and path.name in {
+            "g4-tracker.json",
+            "a-ledger.json",
+        }:
+            cleanup_lock_order.append(path.resolve())
+            cleanup_entering_first_lock.set()
+        with orig_lock(path):
+            yield
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _instrumented_lock)
+
+    def _helper_dag_worker() -> None:
+        try:
+            with orig_lock(trk_path):
+                helper_holds_tracker.set()
+                assert cleanup_entering_first_lock.wait(timeout=5.0)
+                time.sleep(0.05)
+                with orig_lock(a_ledger_path):
+                    pass
+            helper_done.set()
+        except BaseException as exc:  # pragma: no cover - captured for assertion
+            helper_errors.append(exc)
+
+    worker = threading.Thread(target=_helper_dag_worker, daemon=True)
+    worker.start()
+    assert helper_holds_tracker.wait(timeout=5.0)
+
+    report = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx["repo"]),
+        task_id="H8-DAG",
+        out_dir=out_dir,
+        receipt_data={"conclusion": "VERIFIED", "task_id": "H8-DAG", "candidate_sha": str(fx["cand"])},
+        verifier_path=Path(fx["v_path"]),
+        review_path=Path(fx["r_path"]),
+        ledger_path=a_ledger_path,
+        tracker_path=trk_path,
+    )
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert not helper_errors
+    assert helper_done.is_set()
+    assert cleanup_lock_order == [trk_path.resolve(), a_ledger_path.resolve()]
+    assert report["status"] == "CLEANED"
+    assert report["deleted_count"] == 3
+
+
+def test_cleanup_records_error_report_when_discovery_or_guard_lock_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-003: PermissionError in discovery and TimeoutError in guard lock record ERROR without failing VERIFIED."""
+    from contextlib import contextmanager
+
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    # Sub-case A: PermissionError inside _discover_frozen_tree_targets (attempts/ iterdir)
+    fx_perm = _setup_frozen_cleanup_fixture(tmp_path / "perm", task_id="H8-PERM")
+    out_perm = Path(fx_perm["att_dir"])
+    attempts_dir = (Path(fx_perm["run_dir"]) / "attempts").resolve()
+    orig_iterdir = Path.iterdir
+    attempts_iter_calls = {"count": 0}
+
+    def _perm_iterdir(self: Path):
+        if self.resolve() == attempts_dir:
+            attempts_iter_calls["count"] += 1
+            if attempts_iter_calls["count"] >= 2:
+                raise PermissionError("simulated permission denied on attempts/")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _perm_iterdir)
+    rc_perm = receipt_mod.main(
+        [
+            "--task-id",
+            "H8-PERM",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx_perm["base"]),
+            "--candidate-sha",
+            str(fx_perm["cand"]),
+            "--verifier-json",
+            str(fx_perm["v_path"]),
+            "--review-json",
+            str(fx_perm["r_path"]),
+            "--ledger",
+            str(fx_perm["led_path"]),
+            "--repo-root",
+            str(fx_perm["repo"]),
+            "--out-dir",
+            str(out_perm),
+        ]
+    )
+    monkeypatch.undo()
+
+    assert rc_perm == 0
+    assert json.loads((out_perm / "receipt.json").read_text(encoding="utf-8"))["conclusion"] == "VERIFIED"
+    perm_led = json.loads(Path(fx_perm["led_path"]).read_text(encoding="utf-8"))
+    assert perm_led["state"] == "VERIFIED"
+    assert any(ev.get("kind") == "G5_VERIFIED" for ev in perm_led.get("events", []))
+    assert Path(fx_perm["att_src"]).is_dir()
+    assert Path(fx_perm["run_src"]).is_dir()
+    perm_cleanup = json.loads((out_perm / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert perm_cleanup["status"] == "ERROR"
+    assert perm_cleanup["error_count"] == 1
+    assert perm_cleanup["deleted_count"] == 0
+    assert "PermissionError" in perm_cleanup["reason"]
+
+    # Sub-case B: TimeoutError during guard lock acquisition
+    fx_to = _setup_frozen_cleanup_fixture(tmp_path / "timeout", task_id="H8-TOUT")
+    out_to = Path(fx_to["att_dir"])
+    orig_lock = task_runner._ledger_lock
+
+    @contextmanager
+    def _timeout_after_publish(path: Path):
+        if (out_to / "receipt.json").exists() and path.name in {
+            "g4-tracker.json",
+            "ledger.json",
+        }:
+            raise TimeoutError("simulated lock timeout during cleanup guard")
+        with orig_lock(path):
+            yield
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _timeout_after_publish)
+    rc_to = receipt_mod.main(
+        [
+            "--task-id",
+            "H8-TOUT",
+            "--phase",
+            "1",
+            "--base-sha",
+            str(fx_to["base"]),
+            "--candidate-sha",
+            str(fx_to["cand"]),
+            "--verifier-json",
+            str(fx_to["v_path"]),
+            "--review-json",
+            str(fx_to["r_path"]),
+            "--ledger",
+            str(fx_to["led_path"]),
+            "--repo-root",
+            str(fx_to["repo"]),
+            "--out-dir",
+            str(out_to),
+        ]
+    )
+    monkeypatch.undo()
+
+    assert rc_to == 0
+    assert json.loads((out_to / "receipt.json").read_text(encoding="utf-8"))["conclusion"] == "VERIFIED"
+    to_led = json.loads(Path(fx_to["led_path"]).read_text(encoding="utf-8"))
+    assert to_led["state"] == "VERIFIED"
+    assert any(ev.get("kind") == "G5_VERIFIED" for ev in to_led.get("events", []))
+    assert Path(fx_to["att_src"]).is_dir()
+    assert Path(fx_to["run_src"]).is_dir()
+    to_cleanup = json.loads((out_to / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    assert to_cleanup["status"] == "ERROR"
+    assert to_cleanup["error_count"] == 1
+    assert to_cleanup["deleted_count"] == 0
+    assert "TimeoutError" in to_cleanup["reason"]
 
 
 
