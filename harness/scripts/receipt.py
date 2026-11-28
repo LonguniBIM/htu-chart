@@ -1152,7 +1152,7 @@ def _merge_extra_protected_strs(*groups: Sequence[str | Path] | None) -> list[st
             continue
         for item in group:
             raw = str(item).strip()
-            if raw:
+            if raw and "\x00" not in raw:
                 merged.add(str(Path(os.path.abspath(raw))))
     return sorted(merged, key=lambda s: Path(s).as_posix())
 
@@ -1189,27 +1189,53 @@ def _load_sibling_frozen_cleanup(out_dir: Path) -> tuple[dict[str, Any] | None, 
 
 
 def _write_frozen_cleanup_report(out_dir: Path, report: dict[str, Any]) -> None:
-    existing_fc, existing_err = _load_sibling_frozen_cleanup(out_dir)
-    if existing_err is not None:
+    report_path = out_dir / "frozen-cleanup.json"
+    if is_reparse_or_symlink(out_dir):
         print(
-            f"[receipt] WARNING: Refusing to overwrite frozen-cleanup.json at {out_dir}: {existing_err}",
+            f"[receipt] WARNING: Refusing to overwrite frozen-cleanup.json at {out_dir}: "
+            f"Refused symlink/junction out_dir: {out_dir}",
             file=sys.stderr,
         )
         return
-    report_to_write = dict(report)
-    existing_extra: list[str] = []
-    if existing_fc is not None:
-        existing_extra, _ = _extract_receipt_extra_protected_list(
-            existing_fc, source_name="frozen-cleanup.json"
+    if not out_dir.is_dir():
+        return
+    # Check report_path before _ledger_lock so .resolve() never follows a symlink/junction out of out_dir.
+    if is_reparse_or_symlink(report_path):
+        print(
+            f"[receipt] WARNING: Refusing to overwrite frozen-cleanup.json at {out_dir}: "
+            f"Refused symlink/junction frozen-cleanup.json: {report_path}",
+            file=sys.stderr,
         )
-    raw_report_extra = report_to_write.get("extra_protected_paths")
-    report_extra_list = raw_report_extra if isinstance(raw_report_extra, list) else []
-    merged_extra = _merge_extra_protected_strs(existing_extra, report_extra_list)
-    if merged_extra or "extra_protected_paths" in report_to_write:
-        report_to_write["extra_protected_paths"] = merged_extra
+        return
     try:
-        task_runner._atomic_write_json(out_dir / "frozen-cleanup.json", report_to_write)
-    except OSError as exc:
+        with task_runner._ledger_lock(report_path):
+            if is_reparse_or_symlink(out_dir) or is_reparse_or_symlink(report_path):
+                print(
+                    f"[receipt] WARNING: Refusing to overwrite frozen-cleanup.json at {out_dir}: "
+                    f"Refused symlink/junction frozen-cleanup.json: {report_path}",
+                    file=sys.stderr,
+                )
+                return
+            existing_fc, existing_err = _load_sibling_frozen_cleanup(out_dir)
+            if existing_err is not None:
+                print(
+                    f"[receipt] WARNING: Refusing to overwrite frozen-cleanup.json at {out_dir}: {existing_err}",
+                    file=sys.stderr,
+                )
+                return
+            report_to_write = dict(report)
+            existing_extra: list[str] = []
+            if existing_fc is not None:
+                existing_extra, _ = _extract_receipt_extra_protected_list(
+                    existing_fc, source_name="frozen-cleanup.json"
+                )
+            raw_report_extra = report_to_write.get("extra_protected_paths")
+            report_extra_list = raw_report_extra if isinstance(raw_report_extra, list) else []
+            merged_extra = _merge_extra_protected_strs(existing_extra, report_extra_list)
+            if merged_extra or "extra_protected_paths" in report_to_write:
+                report_to_write["extra_protected_paths"] = merged_extra
+            task_runner._atomic_write_json(report_path, report_to_write)
+    except (OSError, TimeoutError) as exc:
         print(
             f"[receipt] WARNING: Failed to write frozen-cleanup.json at {out_dir}: {exc}",
             file=sys.stderr,
@@ -1371,6 +1397,21 @@ def _check_containment_roots_and_out_dir(
     )
 
     if root_err is not None:
+        out_under_bad = (
+            out_dir_logical.is_relative_to(active_root_raw)
+            or out_dir_logical.is_relative_to(logical_repo)
+        )
+        can_write = (
+            not out_under_bad
+            and not is_reparse_or_symlink(out_dir_logical)
+            and not is_reparse_or_symlink(out_dir_logical.parent)
+        )
+        if can_write:
+            for anc in out_dir_logical.parents:
+                if anc.name == "harness" and anc.parent != anc:
+                    if _check_segment_symlinks(anc.parent, out_dir_logical) is not None:
+                        can_write = False
+                    break
         return (
             active_root_raw,
             logical_repo,
@@ -1378,7 +1419,7 @@ def _check_containment_roots_and_out_dir(
             runs_root_raw,
             runs_root,
             out_dir_logical,
-            False,
+            can_write,
             active_root_raw,
             root_err,
         )
@@ -2127,33 +2168,6 @@ def _extract_receipt_extra_protected_list(
     return out, None
 
 
-def _filter_valid_extra_protected_strs(
-    raw_items: Sequence[str | Path],
-    *,
-    active_root_raw: Path,
-    logical_repo: Path,
-    harness_dir_raw: Path,
-    runs_root_raw: Path,
-    runs_root: Path,
-    allowed_task_ids: set[str] | None = None,
-) -> list[str]:
-    """Return sorted, deduplicated strings for items that individually pass extra-protected validation."""
-    valid_paths: list[Path] = []
-    for item in raw_items:
-        ok_items, item_err = _validate_extra_protected_paths(
-            [item],
-            active_root_raw=active_root_raw,
-            logical_repo=logical_repo,
-            harness_dir_raw=harness_dir_raw,
-            runs_root_raw=runs_root_raw,
-            runs_root=runs_root,
-            allowed_task_ids=allowed_task_ids,
-        )
-        if item_err is None:
-            valid_paths.extend(ok_items)
-    return _merge_extra_protected_strs(valid_paths)
-
-
 def _is_owned_ledger_for_report(
     eff_ledger_path: Path | None,
     *,
@@ -2430,15 +2444,6 @@ def cleanup_verified_frozen_trees(
             allowed_task_ids=allowed_task_ids,
         )
         if extra_err is not None:
-            valid_extra_strs = _filter_valid_extra_protected_strs(
-                raw_extra_combined,
-                active_root_raw=active_root_raw,
-                logical_repo=logical_repo,
-                harness_dir_raw=harness_dir_raw,
-                runs_root_raw=runs_root_raw,
-                runs_root=runs_root,
-                allowed_task_ids=allowed_task_ids,
-            )
             report = {
                 "schema_version": 1,
                 "cleaned_at_utc": cleaned_at,
@@ -2449,7 +2454,7 @@ def cleanup_verified_frozen_trees(
                 "refused_count": 1,
                 "error_count": 0,
                 "targets": [{"path": str(out_dir_logical), "status": "REFUSED", "error": extra_err}],
-                "extra_protected_paths": valid_extra_strs,
+                "extra_protected_paths": fallback_extra_strs,
             }
             if eff_ledger_path is not None:
                 report["ledger_path"] = str(eff_ledger_path)
@@ -2930,14 +2935,6 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         runs_root=runs_root,
     )
     if extra_err is not None:
-        valid_cli_extra = _filter_valid_extra_protected_strs(
-            raw_cli_extra,
-            active_root_raw=active_root_raw,
-            logical_repo=logical_repo,
-            harness_dir_raw=harness_dir_raw,
-            runs_root_raw=runs_root_raw,
-            runs_root=runs_root,
-        )
         refused_report = {
             "schema_version": 1,
             "cleaned_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -2948,7 +2945,7 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
             "refused_count": 1,
             "error_count": 0,
             "targets": [{"path": str(out_dir), "status": "REFUSED", "error": extra_err}],
-            "extra_protected_paths": valid_cli_extra,
+            "extra_protected_paths": cli_fallback_extra,
         }
         if out_dir.is_dir() and not is_reparse_or_symlink(out_dir):
             _write_frozen_cleanup_report(out_dir, refused_report)
