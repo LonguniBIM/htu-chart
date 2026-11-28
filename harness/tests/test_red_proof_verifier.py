@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -404,3 +405,380 @@ def test_negative_missing_test_commands_and_exit_code_mismatch_block(
     assert det_mismatch["executed"] is True
     assert det_mismatch["red_observed_exit_code"] == 1
     assert list(temp_parent.glob("h6-red-proof-*")) == []
+
+
+def test_clustered_short_flags_and_npm_default_cwd_rel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 1 & Fix 4: clustered unsafe short flags BLOCK before spawn; benign flags & npm/pnpm defaults work."""
+    for good_cmd in (
+        "pytest -q tests/test_bug.py",
+        "pytest -ra tests/test_bug.py",
+        "pytest -rA tests/test_bug.py",
+        "pytest -rx tests/test_bug.py",
+        "pytest -vv -qq -s -x tests/test_bug.py",
+        'pytest -k "test_a" -m "not slow" tests/test_bug.py',
+        "pytest -kc tests/test_bug.py",
+    ):
+        spec, err = rpv.parse_test_command(good_cmd)
+        assert err is None and spec is not None, f"expected acceptance for {good_cmd!r}, got {err}"
+        assert spec["runner"] == "pytest"
+
+    npm_default, npm_err = rpv.parse_test_command("npm test")
+    assert npm_err is None and npm_default is not None
+    assert npm_default["cwd_rel"] == "frontend"
+    assert npm_default["args"] == ["run"]
+
+    npm_file, npm_file_err = rpv.parse_test_command("npm test -- src/chart.test.ts")
+    assert npm_file_err is None and npm_file is not None
+    assert npm_file["cwd_rel"] == "frontend"
+    assert npm_file["args"] == ["run", "src/chart.test.ts"]
+
+    pnpm_file, pnpm_err = rpv.parse_test_command("pnpm test -- src/chart.test.ts")
+    assert pnpm_err is None and pnpm_file is not None
+    assert pnpm_file["cwd_rel"] == "frontend"
+    assert pnpm_file["args"] == ["run", "src/chart.test.ts"]
+
+    custom_fe, custom_err = rpv.parse_test_command("npm --prefix custom_fe test")
+    assert custom_err is None and custom_fe is not None
+    assert custom_fe["cwd_rel"] == "custom_fe"
+    assert custom_fe["args"] == ["run"]
+
+    repo, base_sha, cand_sha = _init_bugfix_repo(tmp_path)
+    sentinel = tmp_path / "cluster_spawn_sentinel.txt"
+
+    def _forbidden_spawn(*args: Any, **kwargs: Any) -> Any:
+        sentinel.write_text("spawned", encoding="utf-8")
+        raise AssertionError("spawn_managed_process must not be called for clustered unsafe flags")
+
+    monkeypatch.setattr(rpv, "spawn_managed_process", _forbidden_spawn)
+
+    for bad_cmd in (
+        "pytest -qc../outside.ini tests/test_bug.py",
+        "pytest -vpoutside_plugin tests/test_bug.py",
+        "pytest -xo=addopts=-s tests/test_bug.py",
+        "pytest -v -p outside_plugin tests/test_bug.py",
+        "pytest --basetemp=/tmp/evil tests/test_bug.py",
+        "npx vitest -wc src/a.test.ts",
+    ):
+        parsed_spec, parse_err = rpv.parse_test_command(bad_cmd)
+        assert parsed_spec is None and parse_err is not None, f"expected BLOCKED for {bad_cmd!r}"
+        assert parse_err.startswith("BLOCKED"), parse_err
+
+        status, msg, detail = rpv.verify_red_proof_in_frozen_trees(
+            repo_root=repo,
+            base_sha=base_sha,
+            candidate_sha=cand_sha,
+            red_proof={
+                "red_sha": base_sha,
+                "red_exit_code": 1,
+                "red_failure_reason": "AssertionError: boom",
+                "green_sha": cand_sha,
+                "green_exit_code": 0,
+                "red_test_command": bad_cmd,
+                "green_test_command": bad_cmd,
+            },
+        )
+        assert status == "BLOCKED", f"expected BLOCKED for {bad_cmd!r}, got {status}: {msg}"
+        assert detail["executed"] is False
+        assert not sentinel.exists()
+
+
+def test_parent_env_control_vars_stripped_and_isolated_in_frozen_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 2: PYTEST_*, NODE_OPTIONS, PYTHON*, VITEST*, NPM_CONFIG_* are stripped from parent env."""
+    poison_vars = {
+        "PYTEST_ADDOPTS": "-p outside_plugin --ignore=tests/test_bug.py",
+        "PYTEST_PLUGINS": "nonexistent_evil_plugin",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "NODE_OPTIONS": "--require=bad.js",
+        "NODE_EXTRA_CA_CERTS": "/tmp/evil.pem",
+        "NODE_PATH": "/tmp/evil_node",
+        "PYTHONSTARTUP": "/tmp/evil_startup.py",
+        "PYTHONEXECUTABLE": "/tmp/evil_python",
+        "PYTHONUSERBASE": "/tmp/evil_userbase",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONINSPECT": "1",
+        "PYTHONOPTIMIZE": "2",
+        "PYTHONWARNINGS": "error",
+        "VITEST_SEGFAULT_RETRY": "3",
+        "NPM_CONFIG_REGISTRY": "https://evil.invalid/",
+        "npm_config_script_shell": "/bin/sh",
+        "VIRTUAL_ENV": "/tmp/evil_venv",
+    }
+    for key, val in poison_vars.items():
+        monkeypatch.setenv(key, val)
+
+    tree = tmp_path / "frozen_tree"
+    tree_cwd = tree / "backend"
+    tree_cwd.mkdir(parents=True)
+    isolated = rpv._build_isolated_env(tree, tree_cwd, {"cwd_rel": "backend", "env": {"PYTHONUNBUFFERED": "1"}})
+
+    upper_keys = {k.upper() for k in isolated}
+    for key in poison_vars:
+        assert key.upper() not in upper_keys, f"{key} leaked into isolated env"
+    assert isolated["PYTHONIOENCODING"] == "utf-8"
+    assert isolated["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert isolated["PYTHONUNBUFFERED"] == "1"
+    assert isolated["UV_NO_SYNC"] == "1"
+    assert isolated["CI"] == "true"
+    assert isolated["PYTHONPATH"] == str(tree_cwd)
+
+    # Real frozen execution: PYTEST_ADDOPTS="--ignore=tests/test_bug.py" must NOT make pytest skip the test!
+    repo, base_sha, cand_sha = _init_bugfix_repo(tmp_path)
+    cmd = _python_pytest_cmd("tests/test_bug.py -q")
+    status, msg, detail = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo,
+        base_sha=base_sha,
+        candidate_sha=cand_sha,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: assert -1 == 5",
+            "green_sha": cand_sha,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+    )
+    assert status == "PASSED", msg
+    assert detail["red_observed_exit_code"] == 1
+    assert detail["green_observed_exit_code"] == 0
+
+
+def test_vitest_outcome_evaluation_handles_ansi_and_rejects_import_or_zero_test_errors() -> None:
+    """Fix 3: Vitest RED rejects module/import/startup errors; RED/GREEN strip ANSI and require real tests."""
+    for bad_red_output in (
+        "Error: Cannot find module './missing'\nTest Files  1 failed (1)\nTests  no tests",
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'missing'",
+        'Failed to resolve import "./missing"\nTest Files  1 failed (1)',
+        "Unhandled Errors\nReferenceError: window is not defined\nTest Files  1 failed (1)\nTests  no tests",
+        "\x1b[31mTest Files  1 failed (1)\x1b[39m\n\x1b[31m     Tests  no tests\x1b[39m",
+        "No test suite found in file src/empty.test.ts",
+    ):
+        status, msg = rpv._evaluate_red_outcome(
+            runner="vitest",
+            observed_exit=1,
+            combined_output=bad_red_output,
+            reported_red_exit=1,
+        )
+        assert status == "BLOCKED", f"expected BLOCKED for {bad_red_output!r}, got {status}: {msg}"
+
+    ok_red_status, ok_red_msg = rpv._evaluate_red_outcome(
+        runner="vitest",
+        observed_exit=1,
+        combined_output="\x1b[31mTest Files  1 failed (1)\x1b[39m\n\x1b[31m     Tests  1 failed (1)\x1b[39m",
+        reported_red_exit=1,
+    )
+    assert ok_red_status is None and ok_red_msg is None
+
+    ok_green_status, ok_green_msg = rpv._evaluate_green_outcome(
+        runner="vitest",
+        observed_exit=0,
+        combined_output="\x1b[32mTest Files  1 passed (1)\x1b[39m\n\x1b[32m     Tests  2 passed (2)\x1b[39m",
+        reported_green_exit=0,
+    )
+    assert ok_green_status is None and ok_green_msg is None
+
+    for bad_green_output in (
+        "Test Files  1 passed (1)\nTests  no tests",
+        "Test Files  0 passed (0)\nTests  0 passed (0)",
+        "No test suite found",
+        "No test files found, exiting with code 0",
+    ):
+        status, msg = rpv._evaluate_green_outcome(
+            runner="vitest",
+            observed_exit=0,
+            combined_output=bad_green_output,
+            reported_green_exit=0,
+        )
+        assert status == "FAILED", f"expected FAILED for {bad_green_output!r}, got {status}: {msg}"
+
+
+def test_frozen_vitest_end_to_end_attaches_and_detaches_junction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 3 & junction cleanup: real node vitest harness verifies RED->GREEN, module-error BLOCKED, and cleanup."""
+    temp_parent = tmp_path / "temp_root"
+    temp_parent.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_parent))
+
+    repo = tmp_path / "vitest_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    fe_src = repo / "frontend" / "src"
+    fe_src.mkdir(parents=True)
+    (repo / "frontend" / "package.json").write_text('{"name":"fe","type":"module"}\n', encoding="utf-8")
+    (fe_src / "calc.mjs").write_text("export function add(a, b) { return a - b; }\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base buggy frontend")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (fe_src / "calc.mjs").write_text("export function add(a, b) { return a + b; }\n", encoding="utf-8")
+    (fe_src / "calc.test.ts").write_text(
+        'import { add } from "./calc.mjs";\nexport default async () => add(2, 3) === 5;\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "candidate fix and vitest regression test")
+    cand_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Untracked node_modules/vitest/vitest.mjs in working repo forces junction attachment into frozen trees.
+    vitest_dir = repo / "frontend" / "node_modules" / "vitest"
+    vitest_dir.mkdir(parents=True)
+    vitest_mjs = vitest_dir / "vitest.mjs"
+    vitest_mjs.write_text(
+        "import path from 'node:path';\n"
+        "import { pathToFileURL } from 'node:url';\n"
+        "const target = process.argv[3];\n"
+        "try {\n"
+        "  const mod = await import(pathToFileURL(path.resolve(target)).href);\n"
+        "  const ok = await mod.default();\n"
+        "  if (!ok) {\n"
+        "    console.error('\\x1b[31mTest Files  1 failed (1)\\x1b[39m');\n"
+        "    console.error('\\x1b[31m     Tests  1 failed (1)\\x1b[39m');\n"
+        "    process.exit(1);\n"
+        "  }\n"
+        "  console.log('\\x1b[32mTest Files  1 passed (1)\\x1b[39m');\n"
+        "  console.log('\\x1b[32m     Tests  1 passed (1)\\x1b[39m');\n"
+        "  process.exit(0);\n"
+        "} catch (err) {\n"
+        "  console.error(`Error: Cannot find module ${err.message}`);\n"
+        "  console.error('Test Files  1 failed (1)');\n"
+        "  console.error('     Tests  no tests');\n"
+        "  process.exit(1);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    cmd = "npm test -- src/calc.test.ts"
+    status, msg, detail = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo,
+        base_sha=base_sha,
+        candidate_sha=cand_sha,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "Vitest assertion failed",
+            "green_sha": cand_sha,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+    )
+    assert status == "PASSED", msg
+    assert detail["overlaid_test_files"] == ["frontend/src/calc.test.ts"]
+    assert detail["red_observed_exit_code"] == 1
+    assert detail["green_observed_exit_code"] == 0
+    assert vitest_mjs.is_file()
+    assert list(temp_parent.glob("h6-red-proof-*")) == []
+
+    # Negative control: missing module on base_sha must return BLOCKED, never valid RED.
+    (fe_src / "calc.test.ts").write_text(
+        'import { missing } from "./does_not_exist.mjs";\nexport default async () => missing();\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "broken import in test")
+    broken_sha = _git(repo, "rev-parse", "HEAD")
+
+    bad_status, bad_msg, bad_detail = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo,
+        base_sha=base_sha,
+        candidate_sha=broken_sha,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "Cannot find module",
+            "green_sha": broken_sha,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+    )
+    assert bad_status == "BLOCKED", bad_msg
+    assert bad_detail["executed"] is True
+    assert vitest_mjs.is_file()
+    assert list(temp_parent.glob("h6-red-proof-*")) == []
+
+
+def test_runner_timeout_returns_blocked_and_cleans_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timeout during RED or GREEN re-execution must return BLOCKED and remove temp trees."""
+    temp_parent = tmp_path / "temp_root"
+    temp_parent.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_parent))
+
+    repo, base_sha, cand_sha = _init_bugfix_repo(
+        tmp_path,
+        test_body=(
+            "import time\n"
+            "from calc import add\n\n"
+            "def test_timeout_case() -> None:\n"
+            "    if add(2, 3) == 5:\n"
+            "        time.sleep(5)\n"
+            "    assert add(2, 3) == 5\n"
+        ),
+    )
+    cmd = _python_pytest_cmd("tests/test_bug.py -q")
+
+    # GREEN times out after RED fails quickly.
+    status_green_to, msg_green_to, det_green_to = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo,
+        base_sha=base_sha,
+        candidate_sha=cand_sha,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: assert -1 == 5",
+            "green_sha": cand_sha,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+        timeout_sec=2.0,
+    )
+    assert status_green_to == "BLOCKED", msg_green_to
+    assert det_green_to["executed"] is True
+    assert "timed out" in msg_green_to.lower()
+    assert list(temp_parent.glob("h6-red-proof-*")) == []
+
+    # RED times out immediately when test sleeps unconditionally and timeout is tight.
+    repo2, base_sha2, cand_sha2 = _init_bugfix_repo(
+        tmp_path / "red_to",
+        test_body=(
+            "import time\n"
+            "from calc import add\n\n"
+            "def test_red_timeout() -> None:\n"
+            "    time.sleep(5)\n"
+            "    assert add(2, 3) == 5\n"
+        ),
+    )
+    status_red_to, msg_red_to, det_red_to = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo2,
+        base_sha=base_sha2,
+        candidate_sha=cand_sha2,
+        red_proof={
+            "red_sha": base_sha2,
+            "red_exit_code": 1,
+            "red_failure_reason": "timeout",
+            "green_sha": cand_sha2,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+        timeout_sec=1.5,
+    )
+    assert status_red_to == "BLOCKED", msg_red_to
+    assert det_red_to["executed"] is False
+    assert list(temp_parent.glob("h6-red-proof-*")) == []
+    assert os.path.isdir(repo2)

@@ -55,6 +55,8 @@ except ImportError:
         terminate_process_tree,
     )
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
 ENV_OR_IMPORT_ERROR_MARKERS = (
     "modulenotfounderror",
     "importerror",
@@ -64,6 +66,13 @@ ENV_OR_IMPORT_ERROR_MARKERS = (
     "collected 0 items",
     "fixture not found",
     "missing dependency",
+    "cannot find module",
+    "cannot find package",
+    "err_module_not_found",
+    "failed to resolve import",
+    "no test files found",
+    "no test suite found",
+    "failed to load config",
 )
 
 HARMLESS_ENV_KEYS = frozenset(
@@ -75,6 +84,17 @@ HARMLESS_ENV_KEYS = frozenset(
         "TERM",
     }
 )
+
+ISOLATED_ENV_EXACT_STRIP = frozenset(
+    {
+        "VIRTUAL_ENV",
+        "NODE_OPTIONS",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_PATH",
+    }
+)
+ISOLATED_ENV_PREFIX_STRIP = ("PYTEST_", "VITEST", "NPM_CONFIG_")
+PYTHON_ENV_KEEP = frozenset({"PYTHONIOENCODING", "PYTHONUTF8"})
 
 SHELL_META_TOKENS = (";", "&&", "||", "|", ">", "<", "`", "$(")
 
@@ -97,8 +117,13 @@ PYTEST_UNSAFE_PREFIXES = (
     "--config-file=",
     "--basetemp=",
 )
+PYTEST_UNSAFE_SHORT_LETTERS = frozenset({"o", "p", "c"})
+PYTEST_VALUE_SHORT_LETTERS = frozenset({"k", "m", "r", "W"})
+
 VITEST_UNSAFE_FLAGS = frozenset({"-c", "--config", "-w", "--watch"})
 VITEST_UNSAFE_PREFIXES = ("--config=", "--watch=")
+VITEST_UNSAFE_SHORT_LETTERS = frozenset({"c", "w"})
+VITEST_VALUE_SHORT_LETTERS = frozenset({"t"})
 
 PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -106,6 +131,9 @@ FRONTEND_TEST_FILE_RE = re.compile(r"^.+\.(?:test|spec)\.(?:ts|tsx|js|jsx)$", re
 PYTEST_FAILED_RE = re.compile(r"\b\d+\s+failed\b", re.IGNORECASE)
 PYTEST_PASSED_RE = re.compile(r"\b\d+\s+passed\b", re.IGNORECASE)
 PYTEST_ZERO_RE = re.compile(r"(?:collected\s+0\s+items|no\s+tests\s+ran)", re.IGNORECASE)
+VITEST_TESTS_FAILED_RE = re.compile(r"\btests\s+(?:[^\n]*?\b)?[1-9]\d*\s+failed\b", re.IGNORECASE)
+VITEST_TESTS_PASSED_RE = re.compile(r"\btests\s+(?:[^\n]*?\b)?[1-9]\d*\s+passed\b", re.IGNORECASE)
+VITEST_NO_TESTS_RE = re.compile(r"\btests\s+no\s+tests\b", re.IGNORECASE)
 
 
 def _strip_quotes(tok: str) -> str:
@@ -146,6 +174,48 @@ def _check_single_path_value(val: str, raw_arg: str) -> str | None:
     segments = re.split(r"[/\\]", file_part)
     if any(seg in {"..", ".git"} for seg in segments):
         return f"BLOCKED — path traversal or .git reference is forbidden in test command: {raw_arg!r}."
+    return None
+
+
+def _has_disallowed_short_cluster(
+    arg: str,
+    unsafe_letters: frozenset[str],
+    value_letters: frozenset[str],
+) -> bool:
+    """Inspect single-dash option clusters left-to-right until a value-consuming option."""
+    if not arg.startswith("-") or arg.startswith("--") or len(arg) <= 1:
+        return False
+    for ch in arg[1:]:
+        if ch in unsafe_letters:
+            return True
+        if ch in value_letters:
+            return False
+    return False
+
+
+def _validate_runner_args(runner: str, args: list[str]) -> str | None:
+    """Validate runner CLI flags (including short-option clusters) and argument paths."""
+    if runner == "pytest":
+        unsafe_flags = PYTEST_UNSAFE_FLAGS
+        unsafe_prefixes = PYTEST_UNSAFE_PREFIXES
+        unsafe_short = PYTEST_UNSAFE_SHORT_LETTERS
+        value_short = PYTEST_VALUE_SHORT_LETTERS
+    else:
+        unsafe_flags = VITEST_UNSAFE_FLAGS
+        unsafe_prefixes = VITEST_UNSAFE_PREFIXES
+        unsafe_short = VITEST_UNSAFE_SHORT_LETTERS
+        value_short = VITEST_VALUE_SHORT_LETTERS
+
+    for arg in args:
+        if (
+            arg in unsafe_flags
+            or arg.startswith(unsafe_prefixes)
+            or _has_disallowed_short_cluster(arg, unsafe_short, value_short)
+        ):
+            return f"BLOCKED — disallowed {runner} flag {arg!r}."
+        path_err = _validate_arg_path_safety(arg)
+        if path_err:
+            return path_err
     return None
 
 
@@ -255,6 +325,7 @@ def parse_test_command(command_text: str) -> tuple[dict[str, Any] | None, str | 
             return None, f"BLOCKED — disallowed uv run target {tokens[j]!r}; only pytest is allowed."
     elif exe in {"npm", "npm.cmd", "npm.exe", "pnpm", "pnpm.cmd", "pnpm.exe"}:
         dir_flags = ("--prefix",) if exe.startswith("npm") else ("--dir", "-C")
+        explicit_dir = False
         j = idx + 1
         while j < len(tokens):
             tok = tokens[j]
@@ -265,6 +336,7 @@ def parse_test_command(command_text: str) -> tuple[dict[str, Any] | None, str | 
                 if dir_err or norm_dir is None:
                     return None, dir_err
                 cwd_rel = norm_dir
+                explicit_dir = True
                 j += 2
                 continue
             if any(tok.startswith(f"{flag}=") for flag in dir_flags):
@@ -272,11 +344,14 @@ def parse_test_command(command_text: str) -> tuple[dict[str, Any] | None, str | 
                 if dir_err or norm_dir is None:
                     return None, dir_err
                 cwd_rel = norm_dir
+                explicit_dir = True
                 j += 1
                 continue
             if tok.startswith("-"):
                 return None, f"BLOCKED — disallowed {exe} flag {tok!r}."
             break
+        if not explicit_dir:
+            cwd_rel = "frontend"
         if j >= len(tokens) or tokens[j] != "test":
             return None, f"BLOCKED — {exe} only permits the 'test' subcommand."
         j += 1
@@ -303,28 +378,10 @@ def parse_test_command(command_text: str) -> tuple[dict[str, Any] | None, str | 
     else:
         return None, f"BLOCKED — disallowed test runner {tokens[idx]!r}."
 
-    if runner == "pytest":
-        for arg in args:
-            if (
-                arg in PYTEST_UNSAFE_FLAGS
-                or arg.startswith(PYTEST_UNSAFE_PREFIXES)
-                or (not arg.startswith("--") and arg.startswith(("-o", "-p", "-c")))
-            ):
-                return None, f"BLOCKED — disallowed pytest flag {arg!r}."
-            path_err = _validate_arg_path_safety(arg)
-            if path_err:
-                return None, path_err
-    else:
-        for arg in args:
-            if (
-                arg in VITEST_UNSAFE_FLAGS
-                or arg.startswith(VITEST_UNSAFE_PREFIXES)
-                or (not arg.startswith("--") and arg.startswith(("-c", "-w")))
-            ):
-                return None, f"BLOCKED — disallowed vitest flag {arg!r}."
-            path_err = _validate_arg_path_safety(arg)
-            if path_err:
-                return None, path_err
+    arg_err = _validate_runner_args(runner, args)
+    if arg_err:
+        return None, arg_err
+    if runner == "vitest":
         if not args or args[0] != "run":
             args = ["run", *args]
         env_overrides["CI"] = "true"
@@ -480,10 +537,18 @@ def _resolve_backend_venv_python(repo_root: Path, git_top: Path) -> Path | None:
     return None
 
 
+def _is_stripped_parent_env_key(key: str) -> bool:
+    upper = key.upper()
+    if upper in ISOLATED_ENV_EXACT_STRIP:
+        return True
+    if upper.startswith(ISOLATED_ENV_PREFIX_STRIP):
+        return True
+    return upper.startswith("PYTHON") and upper not in PYTHON_ENV_KEEP
+
+
 def _build_isolated_env(tree: Path, tree_cwd: Path, spec: dict[str, Any]) -> dict[str, str]:
-    env = os.environ.copy()
-    for key in ("PYTHONPATH", "VIRTUAL_ENV", "PYTHONHOME"):
-        env.pop(key, None)
+    env = {k: v for k, v in os.environ.items() if not _is_stripped_parent_env_key(k)}
+    env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["UV_NO_SYNC"] = "1"
     env["CI"] = "true"
@@ -625,7 +690,8 @@ def _evaluate_red_outcome(
             f"BLOCKED — RED pytest exited with non-test-failure code {observed_exit} on base_sha.",
         )
 
-    lowered = combined_output.lower()
+    clean_output = ANSI_ESCAPE_RE.sub("", combined_output)
+    lowered = clean_output.lower()
     for marker in ENV_OR_IMPORT_ERROR_MARKERS:
         if marker in lowered:
             return (
@@ -633,16 +699,22 @@ def _evaluate_red_outcome(
                 f"BLOCKED — RED re-execution hit environment/import/collection error ({marker!r}) on base_sha.",
             )
 
-    if runner == "pytest" and not PYTEST_FAILED_RE.search(combined_output):
+    if runner == "pytest" and not PYTEST_FAILED_RE.search(clean_output):
         return (
             "BLOCKED",
             "BLOCKED — RED pytest output did not report an observed test failure count on base_sha.",
         )
-    if runner == "vitest" and "no test files found" in lowered:
-        return (
-            "BLOCKED",
-            "BLOCKED — RED vitest reported no test files found on base_sha.",
-        )
+    if runner == "vitest":
+        if VITEST_NO_TESTS_RE.search(lowered):
+            return (
+                "BLOCKED",
+                "BLOCKED — RED vitest reported no executed tests on base_sha.",
+            )
+        if not VITEST_TESTS_FAILED_RE.search(lowered):
+            return (
+                "BLOCKED",
+                "BLOCKED — RED vitest output did not report an observed failing test count on base_sha.",
+            )
 
     if not is_strict_int(reported_red_exit) or observed_exit != reported_red_exit:
         return (
@@ -665,9 +737,10 @@ def _evaluate_green_outcome(
             f"FAILED — GREEN re-execution failed on candidate_sha (exit={observed_exit}).",
         )
 
-    lowered = combined_output.lower()
+    clean_output = ANSI_ESCAPE_RE.sub("", combined_output)
+    lowered = clean_output.lower()
     if runner == "pytest":
-        if PYTEST_ZERO_RE.search(combined_output) or not PYTEST_PASSED_RE.search(combined_output):
+        if PYTEST_ZERO_RE.search(clean_output) or not PYTEST_PASSED_RE.search(clean_output):
             return (
                 "FAILED",
                 "FAILED — GREEN pytest executed zero passing tests on candidate_sha.",
@@ -675,8 +748,10 @@ def _evaluate_green_outcome(
     elif runner == "vitest":
         if (
             "no test files found" in lowered
+            or "no test suite found" in lowered
+            or VITEST_NO_TESTS_RE.search(lowered)
             or re.search(r"\b0\s+passed\b", lowered)
-            or not PYTEST_PASSED_RE.search(combined_output)
+            or not VITEST_TESTS_PASSED_RE.search(lowered)
         ):
             return (
                 "FAILED",
