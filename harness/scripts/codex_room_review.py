@@ -190,6 +190,7 @@ SEVERITY_RANK = {
 BLOCKING_SEVERITIES = frozenset({"critical", "high", "medium"})
 
 HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
+ATTEMPT_DIR_SHA_SUFFIX_RE = re.compile(r"(?:^|-)([0-9a-f]{12}|[0-9a-f]{40})$", re.IGNORECASE)
 DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 PRIOR_G4_ROUND_EVENTS = frozenset(
     {
@@ -1392,49 +1393,98 @@ def _is_critical_prop_firm_or_secret_finding(finding: dict[str, Any]) -> bool:
     return False
 
 
+def _extract_packet_prior_g4_shas_with_errors(
+    ledger_data: dict[str, Any] | None,
+    *,
+    extra_event_kinds: Sequence[str] | frozenset[str] = (),
+) -> tuple[list[str], bool, list[str]]:
+    """Return (chronological 40-hex G4 candidate SHAs for current packet_version, saw_replan, errors)."""
+    if ledger_data is None:
+        return [], False, []
+    if not isinstance(ledger_data, dict):
+        return [], False, ["Invalid ledger_data: expected JSON object."]
+    events = ledger_data.get("events")
+    if not isinstance(events, list):
+        return [], False, ["Invalid ledger_data.events: expected list."]
+    raw_pv = ledger_data.get("packet_version", 1)
+    if not is_strict_int(raw_pv) or raw_pv < 1:
+        return [], False, [f"Invalid ledger packet_version: {raw_pv!r}."]
+
+    errs: list[str] = []
+    start_idx = 0
+    saw_replan = False
+    matched_pv_replan = False
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            errs.append(f"Malformed ledger event at index {idx}: expected JSON object.")
+            continue
+        if str(ev.get("kind", "")) == "REPLAN_APPLIED":
+            start_idx = idx + 1
+            saw_replan = True
+            ev_detail = ev.get("detail")
+            ev_pv = ev_detail.get("packet_version") if isinstance(ev_detail, dict) else None
+            if not isinstance(ev_detail, dict) or not is_strict_int(ev_pv) or ev_pv < 1:
+                errs.append(
+                    f"Malformed REPLAN_APPLIED event at ledger index {idx}: "
+                    "missing or invalid integer detail.packet_version."
+                )
+            elif ev_pv == raw_pv:
+                matched_pv_replan = True
+    if raw_pv > 1 and not matched_pv_replan:
+        raw_g4_pkt = ledger_data.get("g4_rounds_in_packet", 0)
+        if is_strict_int(raw_g4_pkt) and raw_g4_pkt >= 1:
+            errs.append(
+                f"Ledger packet_version={raw_pv} with g4_rounds_in_packet={raw_g4_pkt} "
+                "is missing a matching REPLAN_APPLIED boundary event."
+            )
+        return [], True, errs
+
+    allowed_kinds = (PRIOR_G4_ROUND_EVENTS | frozenset(extra_event_kinds)) - NON_COMPLETED_G4_EVENTS
+    # Validate candidate_sha on G4_BLOCKED in current packet_version even when
+    # consolidate_reviews does not use G4_BLOCKED as a scope-freeze base.
+    validated_kinds = allowed_kinds | frozenset({"G4_BLOCKED"})
+    shas: list[str] = []
+    for rel_idx, ev in enumerate(events[start_idx:]):
+        abs_idx = start_idx + rel_idx
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind", ""))
+        if kind in NON_COMPLETED_G4_EVENTS or kind not in validated_kinds:
+            continue
+        detail = ev.get("detail")
+        if kind == "G4_RESERVATION_RECLAIMED":
+            if not isinstance(detail, dict):
+                errs.append(
+                    f"Malformed G4_RESERVATION_RECLAIMED event at ledger index {abs_idx}: "
+                    "missing detail object."
+                )
+                continue
+            if detail.get("stage") != "CONSOLIDATED":
+                continue
+        raw_sha = detail.get("candidate_sha") if isinstance(detail, dict) else None
+        if not isinstance(raw_sha, str) or not HEX_SHA40_RE.fullmatch(raw_sha.strip()):
+            errs.append(
+                f"Malformed or missing candidate_sha in completed {kind} event "
+                f"at ledger index {abs_idx}: {raw_sha!r}."
+            )
+            continue
+        if kind in allowed_kinds:
+            shas.append(raw_sha.strip().lower())
+    if errs:
+        return [], saw_replan, errs
+    return shas, saw_replan, []
+
+
 def _extract_packet_prior_g4_shas(
     ledger_data: dict[str, Any] | None,
     *,
     extra_event_kinds: Sequence[str] | frozenset[str] = (),
 ) -> tuple[list[str], bool]:
     """Return (chronological 40-hex G4 candidate SHAs for current packet_version, saw_replan)."""
-    if not isinstance(ledger_data, dict):
-        return [], False
-    events = ledger_data.get("events")
-    if not isinstance(events, list):
-        return [], False
-    raw_pv = ledger_data.get("packet_version", 1)
-    if not is_strict_int(raw_pv) or raw_pv < 1:
-        return [], False
-
-    start_idx = 0
-    saw_replan = False
-    matched_pv_replan = False
-    for idx, ev in enumerate(events):
-        if isinstance(ev, dict) and str(ev.get("kind", "")) == "REPLAN_APPLIED":
-            start_idx = idx + 1
-            saw_replan = True
-            ev_detail = ev.get("detail")
-            if isinstance(ev_detail, dict) and ev_detail.get("packet_version") == raw_pv:
-                matched_pv_replan = True
-    if raw_pv > 1 and not matched_pv_replan:
-        return [], True
-
-    allowed_kinds = (PRIOR_G4_ROUND_EVENTS | frozenset(extra_event_kinds)) - NON_COMPLETED_G4_EVENTS
-    shas: list[str] = []
-    for ev in events[start_idx:]:
-        if not isinstance(ev, dict):
-            continue
-        kind = str(ev.get("kind", ""))
-        if kind in NON_COMPLETED_G4_EVENTS or kind not in allowed_kinds:
-            continue
-        detail = ev.get("detail")
-        if kind == "G4_RESERVATION_RECLAIMED":
-            if not isinstance(detail, dict) or detail.get("stage") != "CONSOLIDATED":
-                continue
-        raw_sha = detail.get("candidate_sha") if isinstance(detail, dict) else None
-        if isinstance(raw_sha, str) and HEX_SHA40_RE.fullmatch(raw_sha.strip()):
-            shas.append(raw_sha.strip().lower())
+    shas, saw_replan, _ = _extract_packet_prior_g4_shas_with_errors(
+        ledger_data,
+        extra_event_kinds=extra_event_kinds,
+    )
     return shas, saw_replan
 
 
@@ -1565,45 +1615,70 @@ def _load_explicit_prior_reviews(
 
 def _discover_packet_prior_reviews(
     attempt_roots: Sequence[Path] | None,
-    prior_shas: set[str],
+    prior_shas: set[str] | frozenset[str],
+    *,
+    already_covered_shas: set[str] | frozenset[str] = (),
 ) -> tuple[list[dict[str, Any]], set[str], list[str]]:
     """Discover and validate prior ``consolidated-review.json`` files matching ``prior_shas``."""
-    if not attempt_roots or not prior_shas:
+    norm_prior_shas = {
+        str(s).strip().lower()
+        for s in prior_shas
+        if isinstance(s, str) and HEX_SHA40_RE.fullmatch(str(s).strip())
+    }
+    if not attempt_roots or not norm_prior_shas:
         return [], set(), []
+    target_sha12s = {s[:12] for s in norm_prior_shas}
+    norm_covered = {
+        str(s).strip().lower()
+        for s in already_covered_shas
+        if isinstance(s, str) and HEX_SHA40_RE.fullmatch(str(s).strip())
+    }
+
     discovered: list[dict[str, Any]] = []
     found_shas: set[str] = set()
-    errs: list[str] = []
+    targeted_errs: list[str] = []
+    unattributed_errs: list[str] = []
     seen_files: set[Path] = set()
     for root_dir in attempt_roots:
         if not isinstance(root_dir, Path):
             continue
         if is_reparse_or_symlink(root_dir):
-            errs.append(f"Refused symlink/reparse prior attempt root: {root_dir}")
+            targeted_errs.append(f"Refused symlink/reparse prior attempt root: {root_dir}")
             continue
         if not root_dir.exists():
             continue
         if not root_dir.is_dir():
-            errs.append(f"Invalid prior attempt root (not a directory): {root_dir}")
+            targeted_errs.append(f"Invalid prior attempt root (not a directory): {root_dir}")
             continue
         try:
             children = sorted(root_dir.iterdir())
         except OSError as exc:
-            errs.append(f"Failed listing prior attempt root {root_dir}: {exc}")
+            targeted_errs.append(f"Failed listing prior attempt root {root_dir}: {exc}")
             continue
         for child in children:
+            dir_match = ATTEMPT_DIR_SHA_SUFFIX_RE.search(child.name)
+            dir_sha12 = dir_match.group(1)[:12].lower() if dir_match else None
+            matches_target_sha12 = dir_sha12 is not None and dir_sha12 in target_sha12s
+            has_unrelated_sha12 = dir_sha12 is not None and dir_sha12 not in target_sha12s
+            if has_unrelated_sha12:
+                continue
+
+            dest_errs = targeted_errs if matches_target_sha12 else unattributed_errs
             if is_reparse_or_symlink(child):
-                errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
+                dest_errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
                 continue
             if not child.is_dir():
                 continue
             rev_path = child / "consolidated-review.json"
             if is_reparse_or_symlink(rev_path):
-                errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
+                dest_errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
                 continue
             if not rev_path.exists():
                 continue
             if not rev_path.is_file():
-                errs.append(f"Prior consolidated-review.json path is not a regular file: {rev_path}")
+                dest_errs.append(
+                    f"Prior consolidated-review.json path is not a regular file: {rev_path}"
+                )
                 continue
             resolved = rev_path.resolve()
             if resolved in seen_files:
@@ -1612,26 +1687,30 @@ def _discover_packet_prior_reviews(
             try:
                 obj = json.loads(rev_path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                errs.append(
+                dest_errs.append(
                     f"Failed reading/parsing prior consolidated-review.json at {rev_path}: {exc}"
                 )
                 continue
             if not isinstance(obj, dict):
-                errs.append(
+                dest_errs.append(
                     f"Invalid prior consolidated-review.json at {rev_path}: expected JSON object."
                 )
                 continue
             rev_sha = obj.get("revision_sha")
             norm_rev_sha = rev_sha.strip().lower() if isinstance(rev_sha, str) else ""
-            if norm_rev_sha in prior_shas:
+            if norm_rev_sha in norm_prior_shas:
                 if not isinstance(obj.get("consolidated_findings"), list):
-                    errs.append(
+                    targeted_errs.append(
                         f"Invalid prior consolidated-review.json at {rev_path}: "
                         f"missing 'consolidated_findings' list for {norm_rev_sha}."
                     )
                     continue
                 discovered.append(obj)
                 found_shas.add(norm_rev_sha)
+
+    errs = list(targeted_errs)
+    if unattributed_errs and not norm_prior_shas.issubset(found_shas | norm_covered):
+        errs.extend(unattributed_errs)
     return discovered, found_shas, errs
 
 
@@ -1830,6 +1909,14 @@ def _validate_backlog_target_safe(
         target_res = target_abs.resolve(strict=False)
     except OSError as exc:
         return f"Failed validating backlog output path {target}: {exc}"
+
+    for label_path in (target_abs, target_res):
+        anchor_len = 1 if label_path.anchor else 0
+        non_anchor_parts = [p.lower() for p in label_path.parts[anchor_len:]]
+        if "frozen" in non_anchor_parts:
+            return f"Refused backlog output path inside frozen snapshot directory: {target}"
+        if "attempts" in non_anchor_parts:
+            return f"Refused backlog output path inside attempts directory: {target}"
 
     if frozen_tree is not None:
         frozen_abs = Path(os.path.abspath(frozen_tree))
@@ -2837,17 +2924,20 @@ def consolidate_reviews(
                     f"{label} reported CHANGES_REQUESTED without any blocking finding (critical/high/medium)."
                 )
 
-    prior_pkt_shas, _ = _extract_packet_prior_g4_shas(ledger_data)
+    prior_pkt_shas, _, prior_pkt_errs = _extract_packet_prior_g4_shas_with_errors(ledger_data)
+    if prior_pkt_errs:
+        errors.extend(prior_pkt_errs)
     norm_expected_sha = str(expected_sha).strip().lower()
     distinct_prior_shas = [s for s in prior_pkt_shas if s != norm_expected_sha]
     raw_g4_pkt = ledger_data.get("g4_rounds_in_packet", 0) if isinstance(ledger_data, dict) else 0
     g4_pkt = int(raw_g4_pkt) if is_strict_int(raw_g4_pkt) else 0
 
     candidate_prev_sha: str | None = None
-    if scope_freeze_base_sha is not None:
-        candidate_prev_sha = scope_freeze_base_sha
-    elif isinstance(ledger_data, dict) and g4_pkt >= 1 and distinct_prior_shas:
-        candidate_prev_sha = distinct_prior_shas[-1]
+    if not prior_pkt_errs:
+        if scope_freeze_base_sha is not None:
+            candidate_prev_sha = scope_freeze_base_sha
+        elif isinstance(ledger_data, dict) and g4_pkt >= 1 and distinct_prior_shas:
+            candidate_prev_sha = distinct_prior_shas[-1]
 
     scope_freeze_applied = False
     effective_sf_base_sha: str | None = None
@@ -2919,6 +3009,7 @@ def consolidate_reviews(
                 discovered_reviews, found_prior_shas, disc_errs = _discover_packet_prior_reviews(
                     effective_attempt_roots,
                     set(distinct_prior_shas),
+                    already_covered_shas=explicit_prior_shas,
                 )
                 if disc_errs:
                     errors.extend(disc_errs)

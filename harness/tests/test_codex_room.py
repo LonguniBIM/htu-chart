@@ -11340,6 +11340,369 @@ def test_h2_persist_backlog_findings_cross_process_lock_and_fail_closed(
     assert list(target.parent.glob(".backlog-findings-*.tmp")) == []
 
 
+def test_h2_malformed_completed_g4_sha_or_replan_fails_closed_blocked(tmp_path: Path) -> None:
+    """P1-H2-A3-001: Malformed/missing candidate_sha in completed G4 events or REPLAN_APPLIED fails closed BLOCKED."""
+    r1_sha_valid = "a" * 40
+    old_sha = "b" * 40
+
+    # Unit checks: never skip malformed completed events or fall back to an earlier SHA.
+    bad_ledgers: list[tuple[dict[str, Any], str]] = [
+        (
+            {
+                "packet_version": 1,
+                "g4_rounds_in_packet": 1,
+                "events": [{"kind": "G4_CHANGES_REQUESTED", "detail": {}}],
+            },
+            "missing candidate_sha",
+        ),
+        (
+            {
+                "packet_version": 1,
+                "g4_rounds_in_packet": 2,
+                "events": [
+                    {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha_valid}},
+                    {"kind": "G4_PASSED", "detail": {"candidate_sha": "not-40-hex"}},
+                ],
+            },
+            "non-40-hex after valid event",
+        ),
+        (
+            {
+                "packet_version": 1,
+                "g4_rounds_in_packet": 1,
+                "events": [{"kind": "G4_BLOCKED", "detail": {"candidate_sha": 12345}}],
+            },
+            "non-str candidate_sha in G4_BLOCKED",
+        ),
+        (
+            {
+                "packet_version": 1,
+                "g4_rounds_in_packet": 1,
+                "events": [
+                    {
+                        "kind": "G4_RESERVATION_RECLAIMED",
+                        "detail": {"stage": "CONSOLIDATED", "candidate_sha": "deadbeef"},
+                    }
+                ],
+            },
+            "bad candidate_sha in consolidated reclaim",
+        ),
+        (
+            {
+                "packet_version": 2,
+                "g4_rounds_in_packet": 1,
+                "events": [
+                    {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": old_sha}},
+                    {"kind": "REPLAN_APPLIED", "detail": {"packet_version": "2"}},
+                    {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha_valid}},
+                ],
+            },
+            "malformed REPLAN_APPLIED detail.packet_version",
+        ),
+    ]
+    for bad_led, label in bad_ledgers:
+        shas, _, errs = codex_room_review._extract_packet_prior_g4_shas_with_errors(bad_led)
+        assert shas == [], f"Expected empty shas for {label}, got {shas}"
+        assert errs, f"Expected errors for {label}"
+
+    # End-to-end CLI negative control: Round 2 with valid r1 event + malformed completed G4 event -> BLOCKED (exit 2).
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_bad_g4_sha")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2")
+    f_ood = _sample_finding(
+        "P1-BAD-SHA",
+        "high",
+        "Out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    from harness.scripts import task_runner
+
+    runs_dir = tmp_path / "runs" / "T-BAD-SHA"
+    attempts_dir = runs_dir / "attempts"
+    att1_dir = attempts_dir / f"att1-{r1_sha[:12]}"
+    att1_dir.mkdir(parents=True)
+    (att1_dir / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-BAD-SHA", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 2
+    ledger_obj["events"].extend(
+        [
+            {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}},
+            {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": "short-bad-sha"}},
+        ]
+    )
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    out_dir = attempts_dir / f"att2-{r2_sha[:12]}"
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-BAD-SHA",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_dir),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc == 2
+    rep = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep["review_gate_status"] == "BLOCKED"
+    assert rep["scope_freeze_applied"] is False
+    assert rep["scope_freeze_base_sha"] is None
+    assert rep["deferred_backlog_count"] == 0
+    assert any("candidate_sha" in e for e in rep["errors"])
+    assert not (runs_dir / "backlog-findings.json").exists()
+
+
+def test_h2_discover_prior_reviews_ignores_unrelated_corrupt_attempts(tmp_path: Path) -> None:
+    """P1-H2-A3-002: Corrupt/unreadable reports in older/unrelated attempts do not block current packet_version."""
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_disc_scope")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    old_sha = _git_commit_file(repo_dir, "backend/app/legacy.py", "old = 1\n", "old pv1")
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1 pv2")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2 pv2")
+
+    runs_dir = tmp_path / "runs" / "T-DISC-SCOPE"
+    attempts_dir = runs_dir / "attempts"
+
+    # Unrelated / older packet corrupt attempt directories.
+    unrelated_corrupt = attempts_dir / "a0-deadbeef1234"
+    unrelated_corrupt.mkdir(parents=True)
+    (unrelated_corrupt / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    old_pkt_bad_schema = attempts_dir / f"a0-{old_sha[:12]}"
+    old_pkt_bad_schema.mkdir(parents=True)
+    (old_pkt_bad_schema / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": old_sha}),
+        encoding="utf-8",
+    )
+
+    # Valid current-packet prior review for r1_sha.
+    att1_dir = attempts_dir / f"a1-{r1_sha[:12]}"
+    att1_dir.mkdir(parents=True)
+    att1_rev = att1_dir / "consolidated-review.json"
+    att1_rev.write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    # Unit positive control: discovers r1_sha cleanly and ignores a0-deadbeef1234 / a0-<old_sha>.
+    discovered, found_shas, errs = codex_room_review._discover_packet_prior_reviews(
+        [attempts_dir], {r1_sha}
+    )
+    assert errs == []
+    assert found_shas == {r1_sha}
+    assert len(discovered) == 1
+
+    # End-to-end CLI positive control: pv=2 after REPLAN_APPLIED passes with scope freeze despite corrupt a0-*.
+    f_ood = _sample_finding(
+        "P1-SCOPE-OK",
+        "high",
+        "Out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    from harness.scripts import task_runner
+
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-DISC-SCOPE", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 2
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].extend(
+        [
+            {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": old_sha}},
+            {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
+            {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}},
+        ]
+    )
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    out_pass = attempts_dir / f"a2-{r2_sha[:12]}"
+    rc_pass = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-DISC-SCOPE",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_pass),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_pass == 0
+    rep_pass = json.loads((out_pass / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_pass["review_gate_status"] == "PASSED"
+    assert rep_pass["scope_freeze_applied"] is True
+    assert rep_pass["scope_freeze_base_sha"] == r1_sha
+    assert rep_pass["deferred_backlog_count"] == 1
+
+    # Negative control: corrupting current-packet prior review a1-<r1_sha[:12]> still fails closed BLOCKED.
+    att1_rev.write_text("{corrupt-current-packet", encoding="utf-8")
+    out_fail = attempts_dir / f"a3-{r2_sha[:12]}"
+    rc_fail = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-DISC-SCOPE",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_fail),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_fail == 2
+    rep_fail = json.loads((out_fail / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_fail["review_gate_status"] == "BLOCKED"
+    assert rep_fail["scope_freeze_applied"] is False
+
+
+def test_h2_backlog_out_rejects_frozen_and_attempts_directories(tmp_path: Path) -> None:
+    """P2-H2-A3-001: --backlog-out inside any frozen snapshot or attempts directory fails closed with zero lock/file writes."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_frozen_backlog")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2")
+
+    f_ood = _sample_finding(
+        "P2-FRZ-BL",
+        "high",
+        "Out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    root_run_dir = tmp_path / "runs" / "T-FRZ-BL"
+    prev_frozen_app = root_run_dir / "attempts" / "a1-deadbeef1234" / "frozen" / "topstep-chart-app"
+    prev_frozen_app.mkdir(parents=True)
+    bad_targets = [
+        ("prev_frozen_snapshot", prev_frozen_app / "backlog-findings.json", root_run_dir / "attempts" / "att-2"),
+        ("prev_attempt_dir", root_run_dir / "attempts" / "a1-deadbeef1234" / "backlog-findings.json", root_run_dir / "attempts" / "att-3"),
+        ("frozen_dir_direct", root_run_dir / "frozen" / "backlog-findings.json", root_run_dir / "attempts" / "att-4"),
+    ]
+    for label, bad_target, out_dir in bad_targets:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Also confirm preflight validation (frozen_tree=None) rejects before lock/write.
+        preflight_err = codex_room_review._validate_backlog_target_safe(
+            bad_target,
+            None,
+            root_run_dir=root_run_dir,
+            out_dir=out_dir,
+            repo_root=repo_dir,
+        )
+        assert preflight_err is not None, f"Expected preflight rejection for {label}"
+
+        rc = codex_room_review.main(
+            [
+                "--commit",
+                r2_sha,
+                "--repo-root",
+                str(repo_dir),
+                "--out-dir",
+                str(out_dir),
+                "--consolidate-only",
+                str(p1_path),
+                str(p2_path),
+                "--scope-freeze-base-sha",
+                r1_sha,
+                "--backlog-out",
+                str(bad_target),
+            ]
+        )
+        assert rc == 2, f"Expected exit 2 for {label}"
+        rep = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
+        assert rep["review_gate_status"] == "BLOCKED"
+        assert rep["backlog_path"] is None
+        assert not bad_target.exists()
+        assert not (bad_target.parent / f"{bad_target.name}.lock").exists()
+
+
+
 
 
 
