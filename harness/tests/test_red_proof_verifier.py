@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from harness.scripts import red_proof_verifier as rpv
+from harness.scripts.receipt import evaluate_receipt
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -635,12 +636,36 @@ def test_frozen_vitest_end_to_end_attaches_and_detaches_junction(
     vitest_dir.mkdir(parents=True)
     vitest_mjs = vitest_dir / "vitest.mjs"
     vitest_mjs.write_text(
+        "import fs from 'node:fs';\n"
         "import path from 'node:path';\n"
         "import { pathToFileURL } from 'node:url';\n"
-        "const target = process.argv[3];\n"
+        "const args = process.argv.slice(2);\n"
+        "let outputFile = '';\n"
+        "let target = '';\n"
+        "for (let i = 1; i < args.length; i++) {\n"
+        "  if (args[i].startsWith('--outputFile=')) {\n"
+        "    outputFile = args[i].slice('--outputFile='.length);\n"
+        "  } else if (!args[i].startsWith('-') && !target) {\n"
+        "    target = args[i];\n"
+        "  }\n"
+        "}\n"
         "try {\n"
-        "  const mod = await import(pathToFileURL(path.resolve(target)).href);\n"
+        "  const resolvedTarget = path.resolve(target);\n"
+        "  const mod = await import(pathToFileURL(resolvedTarget).href);\n"
         "  const ok = await mod.default();\n"
+        "  if (outputFile) {\n"
+        "    fs.writeFileSync(outputFile, JSON.stringify({\n"
+        "      testResults: [{\n"
+        "        name: resolvedTarget,\n"
+        "        status: ok ? 'passed' : 'failed',\n"
+        "        assertionResults: [{\n"
+        "          fullName: 'calc > add regression',\n"
+        "          title: 'add regression',\n"
+        "          status: ok ? 'passed' : 'failed'\n"
+        "        }]\n"
+        "      }]\n"
+        "    }), 'utf8');\n"
+        "  }\n"
         "  if (!ok) {\n"
         "    console.error('\\x1b[31mTest Files  1 failed (1)\\x1b[39m');\n"
         "    console.error('\\x1b[31m     Tests  1 failed (1)\\x1b[39m');\n"
@@ -677,6 +702,7 @@ def test_frozen_vitest_end_to_end_attaches_and_detaches_junction(
     assert detail["overlaid_test_files"] == ["frontend/src/calc.test.ts"]
     assert detail["red_observed_exit_code"] == 1
     assert detail["green_observed_exit_code"] == 0
+    assert detail["red_failed_cases"] == ["frontend/src/calc.test.ts::calc > add regression"]
     assert vitest_mjs.is_file()
     assert list(temp_parent.glob("h6-red-proof-*")) == []
 
@@ -725,13 +751,29 @@ def test_runner_timeout_returns_blocked_and_cleans_temp(
             "from calc import add\n\n"
             "def test_timeout_case() -> None:\n"
             "    if add(2, 3) == 5:\n"
-            "        time.sleep(5)\n"
+            "        time.sleep(10)\n"
             "    assert add(2, 3) == 5\n"
         ),
     )
     cmd = _python_pytest_cmd("tests/test_bug.py -q")
 
-    # GREEN times out after RED fails quickly.
+    orig_run_managed = rpv._run_managed_test
+    run_calls: list[int] = []
+
+    def _timeout_green_only(
+        cmd_list: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout_sec: float | None,
+    ) -> tuple[int, str, str, bool, str | None]:
+        run_calls.append(1)
+        effective = 0.5 if len(run_calls) == 2 else timeout_sec
+        return orig_run_managed(cmd_list, cwd=cwd, env=env, timeout_sec=effective)
+
+    monkeypatch.setattr(rpv, "_run_managed_test", _timeout_green_only)
+
+    # GREEN times out deterministically after RED finishes with a generous budget.
     status_green_to, msg_green_to, det_green_to = rpv.verify_red_proof_in_frozen_trees(
         repo_root=repo,
         base_sha=base_sha,
@@ -745,21 +787,35 @@ def test_runner_timeout_returns_blocked_and_cleans_temp(
             "red_test_command": cmd,
             "green_test_command": cmd,
         },
-        timeout_sec=2.0,
+        timeout_sec=30.0,
     )
+    assert len(run_calls) == 2
     assert status_green_to == "BLOCKED", msg_green_to
     assert det_green_to["executed"] is True
     assert "timed out" in msg_green_to.lower()
     assert list(temp_parent.glob("h6-red-proof-*")) == []
 
-    # RED times out immediately when test sleeps unconditionally and timeout is tight.
+    # RED times out deterministically without risking git-archive timeout on slow CI.
+    red_calls: list[int] = []
+
+    def _timeout_red(
+        cmd_list: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout_sec: float | None,
+    ) -> tuple[int, str, str, bool, str | None]:
+        red_calls.append(1)
+        return orig_run_managed(cmd_list, cwd=cwd, env=env, timeout_sec=0.5)
+
+    monkeypatch.setattr(rpv, "_run_managed_test", _timeout_red)
     repo2, base_sha2, cand_sha2 = _init_bugfix_repo(
         tmp_path / "red_to",
         test_body=(
             "import time\n"
             "from calc import add\n\n"
             "def test_red_timeout() -> None:\n"
-            "    time.sleep(5)\n"
+            "    time.sleep(10)\n"
             "    assert add(2, 3) == 5\n"
         ),
     )
@@ -776,9 +832,504 @@ def test_runner_timeout_returns_blocked_and_cleans_temp(
             "red_test_command": cmd,
             "green_test_command": cmd,
         },
-        timeout_sec=1.5,
+        timeout_sec=30.0,
     )
+    assert len(red_calls) == 1
     assert status_red_to == "BLOCKED", msg_red_to
     assert det_red_to["executed"] is False
     assert list(temp_parent.glob("h6-red-proof-*")) == []
     assert os.path.isdir(repo2)
+
+
+def test_negative_response_file_arguments_block_before_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 1: @response-file arguments must BLOCK before spawning any process."""
+    repo, base_sha, cand_sha = _init_bugfix_repo(tmp_path)
+    outside_args = tmp_path / "args.txt"
+    outside_args.write_text("-o\naddopts=-s\n", encoding="utf-8")
+
+    def _forbidden_spawn(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("spawn_managed_process must not be called for @response-file args")
+
+    monkeypatch.setattr(rpv, "spawn_managed_process", _forbidden_spawn)
+
+    for bad_cmd in (
+        f"pytest @{outside_args.as_posix()}",
+        "pytest @C:/outside/args.txt",
+        "uv run --directory backend pytest @proof.args",
+        "npx vitest @vitest.args",
+    ):
+        spec, err = rpv.parse_test_command(bad_cmd)
+        assert spec is None and err is not None, f"expected BLOCKED for {bad_cmd!r}"
+        assert "response file" in err.lower(), err
+
+        status, msg, detail = rpv.verify_red_proof_in_frozen_trees(
+            repo_root=repo,
+            base_sha=base_sha,
+            candidate_sha=cand_sha,
+            red_proof={
+                "red_sha": base_sha,
+                "red_exit_code": 1,
+                "red_failure_reason": "AssertionError: boom",
+                "green_sha": cand_sha,
+                "green_exit_code": 0,
+                "red_test_command": bad_cmd,
+                "green_test_command": bad_cmd,
+            },
+        )
+        assert status == "BLOCKED", msg
+        assert detail["executed"] is False
+
+    # Caller also cannot override --junitxml or --outputFile/--reporter.
+    for override_cmd in (
+        "pytest --junitxml=outside.xml tests/test_bug.py",
+        "pytest --junit-xml outside.xml tests/test_bug.py",
+        "npx vitest --outputFile=evil.json src/a.test.ts",
+        "npx vitest --reporter=verbose src/a.test.ts",
+    ):
+        spec, err = rpv.parse_test_command(override_cmd)
+        assert spec is None and err is not None, f"expected rejection for {override_cmd!r}"
+
+
+def test_negative_deleted_or_skipped_failing_test_fails_parity_and_receipt(
+    tmp_path: Path,
+) -> None:
+    """Fix 2: Deleting or skipping a failing RED testcase on candidate_sha must FAIL parity & receipt."""
+    # Case A: candidate deletes failing tests/test_bug.py while tests/test_smoke.py passes.
+    repo_del = tmp_path / "repo_del"
+    repo_del.mkdir()
+    _git(repo_del, "init")
+    _git(repo_del, "config", "user.email", "test@example.com")
+    _git(repo_del, "config", "user.name", "Test User")
+    (repo_del / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a - b\n", encoding="utf-8")
+    (repo_del / "tests").mkdir()
+    (repo_del / "tests" / "test_bug.py").write_text(
+        "from calc import add\n\ndef test_regression() -> None:\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    (repo_del / "tests" / "test_smoke.py").write_text(
+        "def test_smoke() -> None:\n    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    _git(repo_del, "add", ".")
+    _git(repo_del, "commit", "-m", "base with failing test_bug and passing test_smoke")
+    base_del = _git(repo_del, "rev-parse", "HEAD")
+
+    (repo_del / "tests" / "test_bug.py").unlink()
+    _git(repo_del, "add", "-A")
+    _git(repo_del, "commit", "-m", "candidate deletes failing test_bug.py")
+    cand_del = _git(repo_del, "rev-parse", "HEAD")
+
+    cmd = _python_pytest_cmd("tests -q")
+    status_del, msg_del, det_del = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo_del,
+        base_sha=base_del,
+        candidate_sha=cand_del,
+        red_proof={
+            "red_sha": base_del,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: assert -1 == 5",
+            "green_sha": cand_del,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+    )
+    assert status_del == "FAILED", msg_del
+    assert "did not re-run and pass" in msg_del
+    assert det_del["red_failed_cases"] == ["tests.test_bug::test_regression"]
+
+    tree_hash = "e" * 64
+    v_data = {
+        "status": "VERIFIED",
+        "phase": 1,
+        "git_sha": cand_del,
+        "worktree_dirty": False,
+        "source_mode": "frozen_commit_archive",
+        "frozen_tree_sha256": tree_hash,
+        "steps": [
+            {"name": "arch_check", "command": ["python", "harness/scripts/arch_check.py"], "status": "PASSED", "exit_code": 0},
+            {"name": "harness_ruff", "command": ["ruff", "check", "harness"], "status": "PASSED", "exit_code": 0},
+            {"name": "harness_pytest", "command": ["pytest", "harness/tests", "-q"], "status": "PASSED", "exit_code": 0},
+            {"name": "upstream_fork_clean", "command": ["git", "status"], "status": "PASSED", "exit_code": 0},
+            {"name": "backend_ruff", "command": ["ruff", "check", "backend"], "status": "PASSED", "exit_code": 0},
+            {"name": "backend_pytest", "command": ["pytest", "backend/tests", "-q"], "status": "PASSED", "exit_code": 0},
+        ],
+    }
+    r_data = {
+        "revision_sha": cand_del,
+        "passes_completed": 2,
+        "independent_contexts": True,
+        "review_gate_status": "PASSED",
+        "consolidated_findings": [],
+        "frozen_tree_sha256": tree_hash,
+    }
+    receipt_del = evaluate_receipt(
+        task_id="H6-PARITY-DEL",
+        phase=1,
+        base_sha=base_del,
+        candidate_sha=cand_del,
+        verifier_data=v_data,
+        review_data=r_data,
+        is_bugfix=True,
+        red_proof={
+            "red_sha": base_del,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: assert -1 == 5",
+            "green_sha": cand_del,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+        repo_root=repo_del,
+        require_frozen=True,
+    )
+    assert receipt_del["conclusion"] == "FAILED", receipt_del
+    assert receipt_del["gates"]["red_to_green"] == "FAILED"
+
+    # Case B: failing test is dynamically skipped on candidate_sha while test_smoke.py passes.
+    repo_skip, base_skip, cand_skip = _init_bugfix_repo(
+        tmp_path / "skip_repo",
+        test_body=(
+            "import pytest\n"
+            "from calc import add\n\n"
+            "def test_add_regression() -> None:\n"
+            "    if add(2, 3) == 5:\n"
+            "        pytest.skip('skipped when fixed')\n"
+            "    assert add(2, 3) == 5\n"
+        ),
+        base_extra_files={"tests/test_smoke.py": "def test_smoke() -> None:\n    assert 1 + 1 == 2\n"},
+    )
+    status_skip, msg_skip, det_skip = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo_skip,
+        base_sha=base_skip,
+        candidate_sha=cand_skip,
+        red_proof={
+            "red_sha": base_skip,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: assert -1 == 5",
+            "green_sha": cand_skip,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+    )
+    assert status_skip == "FAILED", msg_skip
+    assert "did not re-run and pass" in msg_skip
+    assert det_skip["red_failed_cases"] == ["tests.test_bug::test_add_regression"]
+
+    v_skip = dict(v_data, git_sha=cand_skip)
+    r_skip = dict(r_data, revision_sha=cand_skip)
+    receipt_skip = evaluate_receipt(
+        task_id="H6-PARITY-SKIP",
+        phase=1,
+        base_sha=base_skip,
+        candidate_sha=cand_skip,
+        verifier_data=v_skip,
+        review_data=r_skip,
+        is_bugfix=True,
+        red_proof={
+            "red_sha": base_skip,
+            "red_exit_code": 1,
+            "red_failure_reason": "AssertionError: assert -1 == 5",
+            "green_sha": cand_skip,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+        repo_root=repo_skip,
+        require_frozen=True,
+    )
+    assert receipt_skip["conclusion"] == "FAILED", receipt_skip
+    assert receipt_skip["gates"]["red_to_green"] == "FAILED"
+
+
+def test_dir_charset_rejects_shell_chars_and_attach_dir_link_uses_winapi_without_cmd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 3: Unsafe directory characters BLOCK; Windows junctions use _winapi.CreateJunction without cmd."""
+    for bad_cmd in (
+        "npm --prefix frontend&whoami&x test",
+        "npm --prefix front%OS% test",
+        "npm --prefix front^end test",
+        "pnpm --dir front!end test",
+        "uv run --directory back$end pytest tests/test_bug.py",
+    ):
+        spec, err = rpv.parse_test_command(bad_cmd)
+        assert spec is None and err is not None, f"expected BLOCKED for {bad_cmd!r}"
+        assert err.startswith("BLOCKED"), err
+
+    def _forbidden_cmd(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("run_managed_cmd (cmd /c mklink) must not be called by _attach_dir_link")
+
+    monkeypatch.setattr(rpv, "run_managed_cmd", _forbidden_cmd)
+
+    target = tmp_path / "target_nm"
+    target.mkdir()
+    (target / "marker.txt").write_text("ok", encoding="utf-8")
+    link = tmp_path / "frozen" / "node_modules"
+
+    if os.name == "nt":
+        import _winapi
+
+        orig_create_junction = _winapi.CreateJunction
+        junction_calls: list[tuple[str, str]] = []
+
+        def _spy_junction(src: str, dst: str) -> Any:
+            junction_calls.append((src, dst))
+            return orig_create_junction(src, dst)
+
+        monkeypatch.setattr(_winapi, "CreateJunction", _spy_junction)
+        attached = rpv._attach_dir_link(link, target)
+        assert attached is True
+        assert junction_calls == [(str(target.resolve()), str(link))]
+        assert (link / "marker.txt").read_text(encoding="utf-8") == "ok"
+        rpv.detach_reparse_or_symlink(link)
+        assert (target / "marker.txt").is_file()
+    else:
+        attached = rpv._attach_dir_link(link, target)
+        assert attached is True
+        assert link.is_symlink()
+        rpv.detach_reparse_or_symlink(link)
+
+
+def test_root_invoked_backend_pytest_selects_backend_venv_or_blocks_when_absent(
+    tmp_path: Path,
+) -> None:
+    """Fix 4: Root-invoked pytest targeting backend/... uses backend/.venv when backend/pyproject.toml exists."""
+    repo = tmp_path / "repo"
+    frozen = tmp_path / "frozen"
+    (frozen / "backend" / "tests").mkdir(parents=True)
+    (frozen / "backend" / "pyproject.toml").write_text("[project]\nname='be'\n", encoding="utf-8")
+
+    spec, err = rpv.parse_test_command("pytest backend/tests/test_foo.py -q")
+    assert err is None and spec is not None
+    assert spec["cwd_rel"] == "."
+
+    # Without backend/.venv -> BLOCKED fail-closed.
+    cmd_missing, _, _, prep_err_missing = rpv._prepare_runner_invocation(
+        repo_root=repo,
+        git_top=repo,
+        tree=frozen,
+        spec=spec,
+        attached_links=[],
+    )
+    assert cmd_missing is None and prep_err_missing is not None
+    assert prep_err_missing.startswith("BLOCKED") and "backend/.venv" in prep_err_missing
+
+    # With backend/.venv present -> selects backend/.venv python.
+    venv_py = (
+        repo / "backend" / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else repo / "backend" / ".venv" / "bin" / "python"
+    )
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_text("", encoding="utf-8")
+
+    cmd_ok, tree_cwd, env, prep_err_ok = rpv._prepare_runner_invocation(
+        repo_root=repo,
+        git_top=repo,
+        tree=frozen,
+        spec=spec,
+        attached_links=[],
+    )
+    assert prep_err_ok is None and cmd_ok is not None and tree_cwd == frozen and env is not None
+    assert Path(cmd_ok[0]) == venv_py
+    assert str(frozen / "backend") in env["PYTHONPATH"]
+
+
+def test_run_managed_test_reaps_descendants_even_on_normal_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 5: _run_managed_test must call terminate_process_tree in finally even on code 0 exit."""
+    orig_terminate = rpv.terminate_process_tree
+    terminate_calls: list[int] = []
+
+    def _spy_terminate(proc: subprocess.Popen[str], job_handle: int | None = None) -> None:
+        terminate_calls.append(proc.pid)
+        orig_terminate(proc, job_handle=job_handle)
+
+    monkeypatch.setattr(rpv, "terminate_process_tree", _spy_terminate)
+
+    rc, out, _, timed_out, spawn_err = rpv._run_managed_test(
+        [sys.executable, "-c", "print('ok')"],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=10.0,
+    )
+    assert rc == 0
+    assert timed_out is False
+    assert spawn_err is None
+    assert "ok" in out
+    assert len(terminate_calls) == 1
+
+
+def test_runner_prep_exception_returns_blocked_and_cleans_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 6: OSError/RuntimeError from _attach_dir_link on RED or GREEN returns BLOCKED cleanly with zero temp leaks."""
+    temp_parent = tmp_path / "temp_root"
+    temp_parent.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_parent))
+
+    repo = tmp_path / "vitest_prep_err"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    fe_src = repo / "frontend" / "src"
+    fe_src.mkdir(parents=True)
+    (repo / "frontend" / "package.json").write_text('{"name":"fe","type":"module"}\n', encoding="utf-8")
+    (fe_src / "calc.mjs").write_text("export function add(a, b) { return a - b; }\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (fe_src / "calc.mjs").write_text("export function add(a, b) { return a + b; }\n", encoding="utf-8")
+    (fe_src / "calc.test.ts").write_text(
+        'import { add } from "./calc.mjs";\nexport default async () => add(2, 3) === 5;\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "cand")
+    cand_sha = _git(repo, "rev-parse", "HEAD")
+
+    vitest_dir = repo / "frontend" / "node_modules" / "vitest"
+    vitest_dir.mkdir(parents=True)
+    vitest_mjs = vitest_dir / "vitest.mjs"
+    vitest_mjs.write_text(
+        "import fs from 'node:fs';\n"
+        "import path from 'node:path';\n"
+        "import { pathToFileURL } from 'node:url';\n"
+        "const args = process.argv.slice(2);\n"
+        "let outputFile = '';\n"
+        "let target = '';\n"
+        "for (let i = 1; i < args.length; i++) {\n"
+        "  if (args[i].startsWith('--outputFile=')) outputFile = args[i].slice('--outputFile='.length);\n"
+        "  else if (!args[i].startsWith('-') && !target) target = args[i];\n"
+        "}\n"
+        "const resolvedTarget = path.resolve(target);\n"
+        "const mod = await import(pathToFileURL(resolvedTarget).href);\n"
+        "const ok = await mod.default();\n"
+        "if (outputFile) {\n"
+        "  fs.writeFileSync(outputFile, JSON.stringify({ testResults: [{ name: resolvedTarget, status: ok ? 'passed' : 'failed', assertionResults: [{ fullName: 'calc > add', title: 'add', status: ok ? 'passed' : 'failed' }] }] }), 'utf8');\n"
+        "}\n"
+        "if (!ok) { console.error('Test Files  1 failed (1)\\nTests  1 failed (1)'); process.exit(1); }\n"
+        "console.log('Test Files  1 passed (1)\\nTests  1 passed (1)');\n"
+        "process.exit(0);\n",
+        encoding="utf-8",
+    )
+
+    cmd = "npm test -- src/calc.test.ts"
+
+    # RED prep failure
+    def _fail_red_link(link_path: Path, target_path: Path) -> bool:
+        raise OSError("simulated junction failure on RED")
+
+    monkeypatch.setattr(rpv, "_attach_dir_link", _fail_red_link)
+    st_red, msg_red, det_red = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo,
+        base_sha=base_sha,
+        candidate_sha=cand_sha,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "Vitest failure",
+            "green_sha": cand_sha,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+    )
+    assert st_red == "BLOCKED", msg_red
+    assert det_red["executed"] is False
+    assert "simulated junction failure on RED" in msg_red
+    assert list(temp_parent.glob("h6-red-proof-*")) == []
+
+    # GREEN prep failure (RED succeeds, second _attach_dir_link raises RuntimeError)
+    orig_attach = rpv._attach_dir_link
+    monkeypatch.undo()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_parent))
+    # Re-apply a clean attach mock over the real module function
+    link_calls: list[int] = []
+
+    def _fail_green_link(link_path: Path, target_path: Path) -> bool:
+        link_calls.append(1)
+        if len(link_calls) >= 2:
+            raise RuntimeError("simulated junction failure on GREEN")
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target_path.resolve()), str(link_path))
+        else:
+            os.symlink(str(target_path.resolve()), str(link_path), target_is_directory=True)
+        return True
+
+    assert callable(orig_attach)
+    monkeypatch.setattr(rpv, "_attach_dir_link", _fail_green_link)
+    st_green, msg_green, det_green = rpv.verify_red_proof_in_frozen_trees(
+        repo_root=repo,
+        base_sha=base_sha,
+        candidate_sha=cand_sha,
+        red_proof={
+            "red_sha": base_sha,
+            "red_exit_code": 1,
+            "red_failure_reason": "Vitest failure",
+            "green_sha": cand_sha,
+            "green_exit_code": 0,
+            "red_test_command": cmd,
+            "green_test_command": cmd,
+        },
+    )
+    assert st_green == "BLOCKED", msg_green
+    assert det_green["executed"] is True
+    assert "simulated junction failure on GREEN" in msg_green
+    assert list(temp_parent.glob("h6-red-proof-*")) == []
+
+
+def test_junit_error_and_vitest_json_parity_edge_cases(tmp_path: Path) -> None:
+    """Fix 2 edge cases: pytest <error> returns BLOCKED; vitest suite deletion fails parity."""
+    red_xml = tmp_path / "red-junit.xml"
+    red_xml.write_text(
+        '<testsuites><testsuite><testcase classname="tests.test_bug" name="test_x">'
+        '<error message="fixture error">boom</error>'
+        "</testcase></testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    cases, err = rpv._extract_red_failed_cases("pytest", red_xml, tree=tmp_path)
+    assert cases is None and err is not None and err.startswith("BLOCKED")
+
+    base_tree = tmp_path / "base"
+    cand_tree = tmp_path / "cand"
+    (base_tree / "frontend" / "src").mkdir(parents=True)
+    (cand_tree / "frontend" / "src").mkdir(parents=True)
+
+    red_v = tmp_path / "red-vitest.json"
+    red_v.write_text(
+        '{"testResults":[{"name":"'
+        + (base_tree / "frontend" / "src" / "calc.test.ts").as_posix()
+        + '","assertionResults":[{"fullName":"calc > add","title":"add","status":"failed"}]}]}',
+        encoding="utf-8",
+    )
+    red_cases, red_v_err = rpv._extract_red_failed_cases("vitest", red_v, tree=base_tree)
+    assert red_v_err is None and red_cases == {"frontend/src/calc.test.ts::calc > add"}
+
+    # Candidate runs smoke.test.ts only (calc.test.ts deleted) -> parity must FAIL.
+    green_v = tmp_path / "green-vitest.json"
+    green_v.write_text(
+        '{"testResults":[{"name":"'
+        + (cand_tree / "frontend" / "src" / "smoke.test.ts").as_posix()
+        + '","assertionResults":[{"fullName":"smoke > ok","title":"ok","status":"passed"}]}]}',
+        encoding="utf-8",
+    )
+    parity_err = rpv._verify_green_parity(
+        "vitest", green_v, tree=cand_tree, red_failed_cases=red_cases
+    )
+    assert parity_err is not None and parity_err.startswith("FAILED")

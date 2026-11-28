@@ -11,6 +11,7 @@ containment.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -108,6 +110,8 @@ PYTEST_UNSAFE_FLAGS = frozenset(
         "-c",
         "--config-file",
         "--basetemp",
+        "--junitxml",
+        "--junit-xml",
     }
 )
 PYTEST_UNSAFE_PREFIXES = (
@@ -116,15 +120,36 @@ PYTEST_UNSAFE_PREFIXES = (
     "--confcutdir=",
     "--config-file=",
     "--basetemp=",
+    "--junitxml=",
+    "--junit-xml=",
 )
 PYTEST_UNSAFE_SHORT_LETTERS = frozenset({"o", "p", "c"})
 PYTEST_VALUE_SHORT_LETTERS = frozenset({"k", "m", "r", "W"})
 
-VITEST_UNSAFE_FLAGS = frozenset({"-c", "--config", "-w", "--watch"})
-VITEST_UNSAFE_PREFIXES = ("--config=", "--watch=")
+VITEST_UNSAFE_FLAGS = frozenset(
+    {
+        "-c",
+        "--config",
+        "-w",
+        "--watch",
+        "--outputFile",
+        "--output-file",
+        "--reporter",
+        "--reporters",
+    }
+)
+VITEST_UNSAFE_PREFIXES = (
+    "--config=",
+    "--watch=",
+    "--outputFile=",
+    "--output-file=",
+    "--reporter=",
+    "--reporters=",
+)
 VITEST_UNSAFE_SHORT_LETTERS = frozenset({"c", "w"})
 VITEST_VALUE_SHORT_LETTERS = frozenset({"t"})
 
+SAFE_REL_DIR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 FRONTEND_TEST_FILE_RE = re.compile(r"^.+\.(?:test|spec)\.(?:ts|tsx|js|jsx)$", re.IGNORECASE)
@@ -160,7 +185,12 @@ def _validate_safe_rel_dir(raw_dir: str) -> tuple[str | None, str | None]:
         return ".", None
     parts = norm.split("/")
     for part in parts:
-        if not part or part in {".", "..", ".git"} or ":" in part:
+        if (
+            not part
+            or part in {".", "..", ".git"}
+            or ":" in part
+            or not SAFE_REL_DIR_SEGMENT_RE.fullmatch(part)
+        ):
             return None, f"BLOCKED — unsafe directory segment in test command: {raw_dir!r}."
     return "/".join(parts), None
 
@@ -207,6 +237,9 @@ def _validate_runner_args(runner: str, args: list[str]) -> str | None:
         value_short = VITEST_VALUE_SHORT_LETTERS
 
     for arg in args:
+        stripped_arg = _strip_quotes(arg).strip()
+        if arg.startswith("@") or stripped_arg.startswith("@"):
+            return f"BLOCKED — response file argument {arg!r} is disallowed."
         if (
             arg in unsafe_flags
             or arg.startswith(unsafe_prefixes)
@@ -514,18 +547,34 @@ def _attach_dir_link(link_path: Path, target_path: Path) -> bool:
         return False
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
-        proc = run_managed_cmd(
-            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path.resolve())],
-            timeout_sec=30.0,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Failed to create directory junction '{link_path}' -> '{target_path}': "
-                f"{(proc.stderr or proc.stdout).strip()}"
-            )
+        import _winapi
+
+        _winapi.CreateJunction(str(target_path.resolve()), str(link_path))
     else:
         os.symlink(str(target_path.resolve()), str(link_path), target_is_directory=True)
     return True
+
+
+def _args_target_backend(args: list[str]) -> bool:
+    """Return True if any non-flag pytest target argument points inside ``backend``."""
+    skip_next = False
+    for raw in args:
+        if skip_next:
+            skip_next = False
+            continue
+        tok = _strip_quotes(raw).strip()
+        if tok in {"-k", "-m", "-W", "-r", "--tb", "--capture", "--color", "--maxfail", "--durations"}:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        norm = tok.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        path_part = norm.split("::", 1)[0].rstrip("/")
+        if path_part == "backend" or path_part.startswith("backend/"):
+            return True
+    return False
 
 
 def _resolve_backend_venv_python(repo_root: Path, git_top: Path) -> Path | None:
@@ -569,6 +618,7 @@ def _prepare_runner_invocation(
     tree: Path,
     spec: dict[str, Any],
     attached_links: list[Path],
+    report_path: Path | None = None,
 ) -> tuple[list[str] | None, Path | None, dict[str, str] | None, str | None]:
     tree_resolved = tree.resolve()
     tree_cwd = tree / spec["cwd_rel"] if spec["cwd_rel"] != "." else tree
@@ -581,7 +631,9 @@ def _prepare_runner_invocation(
 
     if spec["runner"] == "pytest":
         needs_backend_venv = (
-            spec["cwd_rel"] == "backend" or (tree_cwd / "pyproject.toml").is_file()
+            spec["cwd_rel"] == "backend"
+            or (tree_cwd / "pyproject.toml").is_file()
+            or ((tree / "backend" / "pyproject.toml").is_file() and _args_target_backend(spec["args"]))
         )
         if needs_backend_venv:
             python_exe = _resolve_backend_venv_python(repo_root, git_top)
@@ -594,7 +646,8 @@ def _prepare_runner_invocation(
                 )
         else:
             python_exe = Path(sys.executable)
-        cmd = [str(python_exe), "-m", "pytest", "-p", "no:cacheprovider", *spec["args"]]
+        extra_report_args = [f"--junitxml={report_path}"] if report_path is not None else []
+        cmd = [str(python_exe), "-m", "pytest", "-p", "no:cacheprovider", *extra_report_args, *spec["args"]]
         return cmd, tree_cwd, env, None
 
     # Vitest runner
@@ -625,7 +678,12 @@ def _prepare_runner_invocation(
         return None, None, None, "BLOCKED — node executable not found on PATH."
 
     vitest_args = spec["args"] if spec["args"] and spec["args"][0] == "run" else ["run", *spec["args"]]
-    cmd = [node_exe, str(vitest_mjs), *vitest_args]
+    extra_report_args = (
+        ["--reporter=default", "--reporter=json", f"--outputFile={report_path}"]
+        if report_path is not None
+        else []
+    )
+    cmd = [node_exe, str(vitest_mjs), vitest_args[0], *extra_report_args, *vitest_args[1:]]
     return cmd, tree_cwd, env, None
 
 
@@ -650,6 +708,7 @@ def _run_managed_test(
     except (OSError, RuntimeError) as exc:
         return 2, "", "", False, f"{type(exc).__name__}: {exc}"
 
+    terminated = False
     try:
         effective_timeout = timeout_sec if timeout_sec and timeout_sec > 0 else None
         stdout, stderr = proc.communicate(timeout=effective_timeout)
@@ -661,6 +720,7 @@ def _run_managed_test(
             None,
         )
     except subprocess.TimeoutExpired:
+        terminated = True
         terminate_process_tree(proc, job_handle=job_handle)
         job_handle = None
         try:
@@ -669,6 +729,9 @@ def _run_managed_test(
             stdout, stderr = "", ""
         return 124, stdout or "", stderr or "", True, None
     finally:
+        if not terminated:
+            terminate_process_tree(proc, job_handle=job_handle)
+            job_handle = None
         close_job_handle(job_handle)
 
 
@@ -766,6 +829,160 @@ def _evaluate_green_outcome(
     return None, None
 
 
+def _pytest_testcase_id(tc: ET.Element) -> tuple[str, ...]:
+    classname = str(tc.attrib.get("classname", "")).strip()
+    name = str(tc.attrib.get("name", "")).strip()
+    return (classname, name) if classname else (name,)
+
+
+def _format_testcase_id(tid: tuple[str, ...] | str) -> str:
+    if isinstance(tid, tuple):
+        return "::".join(part for part in tid if part)
+    return str(tid)
+
+
+def _parse_pytest_junit_report(
+    report_path: Path,
+) -> tuple[dict[str, set[tuple[str, ...]]] | None, str | None]:
+    if not report_path.is_file():
+        return None, f"missing pytest JUnit XML report at '{report_path.name}'"
+    try:
+        tree = ET.parse(report_path)
+    except (OSError, ET.ParseError) as exc:
+        return None, f"malformed pytest JUnit XML report ({exc})"
+    root = tree.getroot()
+    failed: set[tuple[str, ...]] = set()
+    errored: set[tuple[str, ...]] = set()
+    passed: set[tuple[str, ...]] = set()
+    for tc in root.iter("testcase"):
+        tid = _pytest_testcase_id(tc)
+        if not any(tid):
+            continue
+        if tc.find("error") is not None:
+            errored.add(tid)
+        elif tc.find("failure") is not None:
+            failed.add(tid)
+        elif tc.find("skipped") is None:
+            passed.add(tid)
+    return {"failed": failed, "errored": errored, "passed": passed}, None
+
+
+def _rel_suite_name(suite_name: Any, tree: Path) -> str:
+    if not isinstance(suite_name, str) or not suite_name.strip():
+        return ""
+    raw = suite_name.strip()
+    for root in (tree, tree.resolve()):
+        try:
+            return Path(raw).resolve().relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
+            pass
+        prefix = str(root).rstrip("/\\")
+        if raw.startswith(prefix):
+            return raw[len(prefix) :].lstrip("/\\").replace("\\", "/")
+    return raw.replace("\\", "/")
+
+
+def _vitest_testcase_id(suite: dict[str, Any], assertion: dict[str, Any], tree: Path) -> str:
+    raw_full = assertion.get("fullName")
+    raw_title = assertion.get("title")
+    if isinstance(raw_full, str) and raw_full.strip():
+        label = raw_full.strip()
+    elif isinstance(raw_title, str) and raw_title.strip():
+        label = raw_title.strip()
+    else:
+        return ""
+    rel_suite = _rel_suite_name(suite.get("name"), tree)
+    return f"{rel_suite}::{label}" if rel_suite else label
+
+
+def _parse_vitest_json_report(
+    report_path: Path,
+    *,
+    tree: Path,
+) -> tuple[dict[str, set[str]] | None, str | None]:
+    if not report_path.is_file():
+        return None, f"missing vitest JSON report at '{report_path.name}'"
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"malformed vitest JSON report ({exc})"
+    if not isinstance(data, dict) or not isinstance(data.get("testResults"), list):
+        return None, "malformed vitest JSON report (missing testResults list)"
+    failed: set[str] = set()
+    passed: set[str] = set()
+    for suite in data["testResults"]:
+        if not isinstance(suite, dict):
+            continue
+        assertions = suite.get("assertionResults")
+        if not isinstance(assertions, list):
+            continue
+        for assertion in assertions:
+            if not isinstance(assertion, dict):
+                continue
+            tid = _vitest_testcase_id(suite, assertion, tree)
+            if not tid:
+                continue
+            status = str(assertion.get("status", "")).strip().lower()
+            if status == "failed":
+                failed.add(tid)
+            elif status == "passed":
+                passed.add(tid)
+    return {"failed": failed, "passed": passed}, None
+
+
+def _extract_red_failed_cases(
+    runner: str,
+    report_path: Path,
+    *,
+    tree: Path,
+) -> tuple[set[Any] | None, str | None]:
+    if runner == "pytest":
+        parsed, parse_err = _parse_pytest_junit_report(report_path)
+        if parse_err or parsed is None:
+            return None, f"BLOCKED — {parse_err} on base_sha."
+        if parsed["errored"]:
+            err_labels = ", ".join(sorted(_format_testcase_id(c) for c in parsed["errored"]))
+            return None, f"BLOCKED — RED pytest reported test error(s) on base_sha: {err_labels}."
+        if not parsed["failed"]:
+            return None, "BLOCKED — RED pytest JUnit report recorded zero failing test cases on base_sha."
+        return parsed["failed"], None
+
+    parsed_v, parse_err_v = _parse_vitest_json_report(report_path, tree=tree)
+    if parse_err_v or parsed_v is None:
+        return None, f"BLOCKED — {parse_err_v} on base_sha."
+    if not parsed_v["failed"]:
+        return None, "BLOCKED — RED vitest JSON report recorded zero failing test cases on base_sha."
+    return parsed_v["failed"], None
+
+
+def _verify_green_parity(
+    runner: str,
+    report_path: Path,
+    *,
+    tree: Path,
+    red_failed_cases: set[Any],
+) -> str | None:
+    if runner == "pytest":
+        parsed, parse_err = _parse_pytest_junit_report(report_path)
+        if parse_err or parsed is None:
+            return f"FAILED — {parse_err} on candidate_sha."
+        green_passed: set[Any] = parsed["passed"]
+    else:
+        parsed_v, parse_err_v = _parse_vitest_json_report(report_path, tree=tree)
+        if parse_err_v or parsed_v is None:
+            return f"FAILED — {parse_err_v} on candidate_sha."
+        green_passed = parsed_v["passed"]
+
+    missing = red_failed_cases - green_passed
+    if missing:
+        missing_labels = ", ".join(sorted(_format_testcase_id(c) for c in missing))
+        return (
+            "FAILED — GREEN on candidate_sha did not re-run and pass all failing RED test case(s): "
+            f"{missing_labels}."
+        )
+    return None
+
+
 def verify_red_proof_in_frozen_trees(
     *,
     repo_root: Path,
@@ -828,13 +1045,28 @@ def verify_red_proof_in_frozen_trees(
             msg = f"BLOCKED — frozen tree preparation failed: {exc}"
             return "BLOCKED", msg, {"executed": False, "status": "BLOCKED", "error": str(exc)}
 
-        red_cmd_list, red_cwd, red_env, red_prep_err = _prepare_runner_invocation(
-            repo_root=repo_root,
-            git_top=git_top,
-            tree=base_tree,
-            spec=red_spec,
-            attached_links=attached_links,
-        )
+        red_report_path = temp_root / ("red-junit.xml" if red_spec["runner"] == "pytest" else "red-vitest.json")
+        green_report_path = temp_root / ("green-junit.xml" if green_spec["runner"] == "pytest" else "green-vitest.json")
+
+        try:
+            red_cmd_list, red_cwd, red_env, red_prep_err = _prepare_runner_invocation(
+                repo_root=repo_root,
+                git_top=git_top,
+                tree=base_tree,
+                spec=red_spec,
+                attached_links=attached_links,
+                report_path=red_report_path,
+            )
+        except (OSError, RuntimeError, ValueError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            msg = f"BLOCKED — failed to prepare RED runner: {exc}"
+            return "BLOCKED", msg, {
+                "executed": False,
+                "status": "BLOCKED",
+                "base_tree_sha256": base_tree_sha256,
+                "candidate_tree_sha256": cand_tree_sha256,
+                "overlaid_test_files": overlaid_files,
+                "error": str(exc),
+            }
         if red_prep_err or red_cmd_list is None or red_cwd is None or red_env is None:
             msg = red_prep_err or "BLOCKED — failed to prepare RED runner."
             return "BLOCKED", msg, {
@@ -886,13 +1118,45 @@ def verify_red_proof_in_frozen_trees(
                 "error": red_bad_msg,
             }
 
-        green_cmd_list, green_cwd, green_env, green_prep_err = _prepare_runner_invocation(
-            repo_root=repo_root,
-            git_top=git_top,
-            tree=cand_tree,
-            spec=green_spec,
-            attached_links=attached_links,
+        red_failed_cases, red_report_err = _extract_red_failed_cases(
+            red_spec["runner"], red_report_path, tree=base_tree
         )
+        if red_report_err or red_failed_cases is None:
+            msg = red_report_err or "BLOCKED — failed to extract RED failing test cases."
+            return "BLOCKED", msg, {
+                "executed": True,
+                "status": "BLOCKED",
+                "base_tree_sha256": base_tree_sha256,
+                "candidate_tree_sha256": cand_tree_sha256,
+                "overlaid_test_files": overlaid_files,
+                "red_observed_exit_code": red_exit,
+                "red_stdout_sha256": _sha256_text(red_out),
+                "error": msg,
+            }
+        red_failed_labels = sorted(_format_testcase_id(c) for c in red_failed_cases)
+
+        try:
+            green_cmd_list, green_cwd, green_env, green_prep_err = _prepare_runner_invocation(
+                repo_root=repo_root,
+                git_top=git_top,
+                tree=cand_tree,
+                spec=green_spec,
+                attached_links=attached_links,
+                report_path=green_report_path,
+            )
+        except (OSError, RuntimeError, ValueError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            msg = f"BLOCKED — failed to prepare GREEN runner: {exc}"
+            return "BLOCKED", msg, {
+                "executed": True,
+                "status": "BLOCKED",
+                "base_tree_sha256": base_tree_sha256,
+                "candidate_tree_sha256": cand_tree_sha256,
+                "overlaid_test_files": overlaid_files,
+                "red_observed_exit_code": red_exit,
+                "red_stdout_sha256": _sha256_text(red_out),
+                "red_failed_cases": red_failed_labels,
+                "error": str(exc),
+            }
         if green_prep_err or green_cmd_list is None or green_cwd is None or green_env is None:
             msg = green_prep_err or "BLOCKED — failed to prepare GREEN runner."
             return "BLOCKED", msg, {
@@ -903,6 +1167,7 @@ def verify_red_proof_in_frozen_trees(
                 "overlaid_test_files": overlaid_files,
                 "red_observed_exit_code": red_exit,
                 "red_stdout_sha256": _sha256_text(red_out),
+                "red_failed_cases": red_failed_labels,
                 "error": msg,
             }
 
@@ -918,6 +1183,7 @@ def verify_red_proof_in_frozen_trees(
                 "overlaid_test_files": overlaid_files,
                 "red_observed_exit_code": red_exit,
                 "red_stdout_sha256": _sha256_text(red_out),
+                "red_failed_cases": red_failed_labels,
                 "error": str(exc),
             }
 
@@ -935,6 +1201,7 @@ def verify_red_proof_in_frozen_trees(
                 "overlaid_test_files": overlaid_files,
                 "red_observed_exit_code": red_exit,
                 "red_stdout_sha256": _sha256_text(red_out),
+                "red_failed_cases": red_failed_labels,
                 "error": reason,
             }
 
@@ -956,7 +1223,29 @@ def verify_red_proof_in_frozen_trees(
                 "green_observed_exit_code": green_exit,
                 "red_stdout_sha256": _sha256_text(red_out),
                 "green_stdout_sha256": _sha256_text(green_out),
+                "red_failed_cases": red_failed_labels,
                 "error": green_bad_msg,
+            }
+
+        parity_err = _verify_green_parity(
+            green_spec["runner"],
+            green_report_path,
+            tree=cand_tree,
+            red_failed_cases=red_failed_cases,
+        )
+        if parity_err:
+            return "FAILED", parity_err, {
+                "executed": True,
+                "status": "FAILED",
+                "base_tree_sha256": base_tree_sha256,
+                "candidate_tree_sha256": cand_tree_sha256,
+                "overlaid_test_files": overlaid_files,
+                "red_observed_exit_code": red_exit,
+                "green_observed_exit_code": green_exit,
+                "red_stdout_sha256": _sha256_text(red_out),
+                "green_stdout_sha256": _sha256_text(green_out),
+                "red_failed_cases": red_failed_labels,
+                "error": parity_err,
             }
 
         ok_msg = (
@@ -973,6 +1262,7 @@ def verify_red_proof_in_frozen_trees(
             "green_observed_exit_code": green_exit,
             "red_stdout_sha256": _sha256_text(red_out),
             "green_stdout_sha256": _sha256_text(green_out),
+            "red_failed_cases": red_failed_labels,
         }
     finally:
         for link_path in reversed(attached_links):
