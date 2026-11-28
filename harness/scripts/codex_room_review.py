@@ -1657,28 +1657,40 @@ def _discover_packet_prior_reviews(
             continue
         for child in children:
             dir_match = ATTEMPT_DIR_SHA_SUFFIX_RE.search(child.name)
-            dir_sha12 = dir_match.group(1)[:12].lower() if dir_match else None
-            matches_target_sha12 = dir_sha12 is not None and dir_sha12 in target_sha12s
-            has_unrelated_sha12 = dir_sha12 is not None and dir_sha12 not in target_sha12s
-            if has_unrelated_sha12:
-                continue
+            dir_suffix = dir_match.group(1).lower() if dir_match else None
+            if dir_suffix is None:
+                matches_target_sha = False
+                has_unrelated_sha = False
+            elif len(dir_suffix) == 40:
+                matches_target_sha = dir_suffix in norm_prior_shas
+                has_unrelated_sha = not matches_target_sha
+            else:
+                matches_target_sha = dir_suffix in target_sha12s
+                has_unrelated_sha = not matches_target_sha
 
-            dest_errs = targeted_errs if matches_target_sha12 else unattributed_errs
+            dest_errs = (
+                targeted_errs
+                if matches_target_sha
+                else (None if has_unrelated_sha else unattributed_errs)
+            )
             if is_reparse_or_symlink(child):
-                dest_errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
+                if dest_errs is not None:
+                    dest_errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
                 continue
             if not child.is_dir():
                 continue
             rev_path = child / "consolidated-review.json"
             if is_reparse_or_symlink(rev_path):
-                dest_errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
+                if dest_errs is not None:
+                    dest_errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
                 continue
             if not rev_path.exists():
                 continue
             if not rev_path.is_file():
-                dest_errs.append(
-                    f"Prior consolidated-review.json path is not a regular file: {rev_path}"
-                )
+                if dest_errs is not None:
+                    dest_errs.append(
+                        f"Prior consolidated-review.json path is not a regular file: {rev_path}"
+                    )
                 continue
             resolved = rev_path.resolve()
             if resolved in seen_files:
@@ -1687,14 +1699,16 @@ def _discover_packet_prior_reviews(
             try:
                 obj = json.loads(rev_path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                dest_errs.append(
-                    f"Failed reading/parsing prior consolidated-review.json at {rev_path}: {exc}"
-                )
+                if dest_errs is not None:
+                    dest_errs.append(
+                        f"Failed reading/parsing prior consolidated-review.json at {rev_path}: {exc}"
+                    )
                 continue
             if not isinstance(obj, dict):
-                dest_errs.append(
-                    f"Invalid prior consolidated-review.json at {rev_path}: expected JSON object."
-                )
+                if dest_errs is not None:
+                    dest_errs.append(
+                        f"Invalid prior consolidated-review.json at {rev_path}: expected JSON object."
+                    )
                 continue
             rev_sha = obj.get("revision_sha")
             norm_rev_sha = rev_sha.strip().lower() if isinstance(rev_sha, str) else ""

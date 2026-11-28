@@ -11702,6 +11702,139 @@ def test_h2_backlog_out_rejects_frozen_and_attempts_directories(tmp_path: Path) 
         assert not (bad_target.parent / f"{bad_target.name}.lock").exists()
 
 
+def test_h2b_discover_prior_reviews_reads_revision_sha_across_mismatched_dir_suffix(
+    tmp_path: Path,
+) -> None:
+    """P1-H2B-001: _discover_packet_prior_reviews & consolidate_reviews inspect revision_sha before skipping mismatched dir suffixes."""
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_mismatched_suffix")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    _git_commit_file(repo_dir, "backend/app/prior_bug.py", "p = 1\n", "add prior target")
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2")
+
+    runs_dir = tmp_path / "runs" / "T-MISMATCH-SUFFIX"
+    attempts_dir = runs_dir / "attempts"
+
+    # Unrelated corrupt attempt dirs (both 12-hex and 40-hex suffixes).
+    corrupt_12 = attempts_dir / "a0-cafebabe9999"
+    corrupt_12.mkdir(parents=True)
+    (corrupt_12 / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    corrupt_40 = attempts_dir / ("a0-" + "9" * 40)
+    corrupt_40.mkdir(parents=True)
+    (corrupt_40 / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    # Valid current-packet prior review stored under a custom / mismatched suffix dir.
+    prior_finding = {
+        **_sample_finding(
+            "P1-PRIOR-1",
+            "high",
+            "Unfixed prior issue",
+            file="backend/app/prior_bug.py",
+            line=1,
+            reproduction=_h2_failing_repro(),
+        ),
+        "line_end": 1,
+        "status": "OPEN",
+        "blocking": True,
+    }
+    mismatched_dir = attempts_dir / "a1-deadbeef1234"
+    mismatched_dir.mkdir(parents=True)
+    mismatched_rev = mismatched_dir / "consolidated-review.json"
+    mismatched_rev.write_text(
+        json.dumps(
+            {
+                "revision_sha": r1_sha,
+                "consolidated_findings": [prior_finding],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Unit positive control: discovers r1_sha from a1-deadbeef1234 despite corrupt a0-cafebabe9999.
+    discovered, found_shas, errs = codex_room_review._discover_packet_prior_reviews(
+        [attempts_dir], {r1_sha}
+    )
+    assert errs == []
+    assert found_shas == {r1_sha}
+    assert len(discovered) == 1
+    assert discovered[0]["revision_sha"] == r1_sha
+
+    from harness.scripts import task_runner
+
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-MISMATCH-SUFFIX", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].append({"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}})
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    # Full consolidate_reviews Round 2: loads a1-deadbeef1234 report, keeps prior finding OPEN,
+    # defers net-new out-of-diff finding, and does NOT falsely fail BLOCKED.
+    f_repeat = _sample_finding(
+        "P1-PRIOR-R2",
+        "high",
+        "Unfixed prior issue",
+        file="backend/app/prior_bug.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_repeat["line_end"] = 1
+    f_ood = _sample_finding(
+        "P1-OOD-NEW",
+        "high",
+        "Net-new out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+
+    rep_r2 = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_repeat, f_ood]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        attempt_roots=[attempts_dir],
+        out_dir=attempts_dir / "a2-custom-out",
+        root_run_dir=runs_dir,
+    )
+    assert rep_r2["review_gate_status"] == "CHANGES_REQUESTED"
+    assert rep_r2["scope_freeze_applied"] is True
+    assert rep_r2["scope_freeze_base_sha"] == r1_sha
+    assert rep_r2["deferred_backlog_count"] == 1
+    statuses = {f["title"]: f["status"] for f in rep_r2["consolidated_findings"]}
+    assert statuses["Unfixed prior issue"] == "OPEN"
+    assert statuses["Net-new out-of-diff finding"] == "DEFERRED_BACKLOG"
+
+    # Negative control: invalid schema in mismatched dir claiming r1_sha still fails closed BLOCKED.
+    mismatched_rev.write_text(json.dumps({"revision_sha": r1_sha}), encoding="utf-8")
+    _, _, bad_errs = codex_room_review._discover_packet_prior_reviews([attempts_dir], {r1_sha})
+    assert bad_errs
+    rep_bad = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        attempt_roots=[attempts_dir],
+        out_dir=attempts_dir / "a3-custom-out",
+        root_run_dir=runs_dir,
+    )
+    assert rep_bad["review_gate_status"] == "BLOCKED"
+    assert rep_bad["scope_freeze_applied"] is False
+
+
 
 
 
