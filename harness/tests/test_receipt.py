@@ -37,6 +37,7 @@ def _verifier(sha: str, status: str = "VERIFIED", phase: int = 1, frozen: bool =
             [
                 {"name": "frontend_typecheck", "command": ["pnpm", "--dir", "frontend", "typecheck"], "status": step_status, "exit_code": step_exit},
                 {"name": "frontend_build", "command": ["pnpm", "--dir", "frontend", "build"], "status": step_status, "exit_code": step_exit},
+                {"name": "frontend_test", "command": ["pnpm", "--dir", "frontend", "test"], "status": step_status, "exit_code": step_exit},
             ]
         )
     payload: dict = {
@@ -3164,6 +3165,26 @@ def test_fixed_disposition_rejects_malformed_stale_and_unknown_dispositions(
         repo_root=tmp_path,
     )
     assert adv_res["conclusion"] == "VERIFIED"
+
+
+def test_h7_frontend_receipt_blocks_missing_frontend_test_phase3() -> None:
+    """H7: Phase >= 3 receipt evaluation must BLOCK when frontend_test step is absent."""
+    base = "1" * 40
+    cand = "2" * 40
+    verifier = _verifier(cand, phase=3)
+    verifier["steps"] = [s for s in verifier["steps"] if s["name"] != "frontend_test"]
+
+    res = evaluate_receipt(
+        task_id="H7-FE-TEST-MISSING",
+        phase=3,
+        base_sha=base,
+        candidate_sha=cand,
+        verifier_data=verifier,
+        review_data=_review(cand),
+    )
+    assert res["conclusion"] == "BLOCKED"
+    assert any("frontend_test" in blocker for blocker in res["blockers"])
+
 
 
 

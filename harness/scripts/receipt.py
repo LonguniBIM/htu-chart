@@ -695,7 +695,7 @@ def _evaluate_verifier_gate(
     if phase >= 1:
         required_steps.update({"backend_ruff", "backend_pytest"})
     if phase >= 3:
-        required_steps.update({"frontend_typecheck", "frontend_build"})
+        required_steps.update({"frontend_typecheck", "frontend_build", "frontend_test"})
 
     passed_step_names = {str(s.get("name", "")) for s in steps}
     missing_steps = sorted(required_steps - passed_step_names)

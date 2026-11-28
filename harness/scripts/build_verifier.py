@@ -25,6 +25,8 @@ try:
     from harness.scripts.schema_utils import (
         cleanup_readonly_tree,
         close_job_handle,
+        is_strict_bool,
+        is_strict_int,
         materialize_frozen_tree,
         run_managed_cmd,
         spawn_managed_process,
@@ -34,6 +36,8 @@ except ImportError:
     from schema_utils import (
         cleanup_readonly_tree,
         close_job_handle,
+        is_strict_bool,
+        is_strict_int,
         materialize_frozen_tree,
         run_managed_cmd,
         spawn_managed_process,
@@ -43,6 +47,117 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed")
 PYTEST_ZERO_RE = re.compile(r"(?:collected\s+0\s+items|no\s+tests\s+ran)", re.IGNORECASE)
+
+
+def _validate_vitest_report(report_path: Path) -> tuple[bool, str, dict[str, int] | None]:
+    """Validate structured Vitest JSON output strictly against zero-test and bool-as-int bypasses."""
+    if not report_path.is_file():
+        return False, "Vitest JSON report missing after frontend_test exited 0.", None
+    try:
+        raw = report_path.read_text(encoding="utf-8")
+        report = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, f"Malformed Vitest JSON report: {exc}", None
+
+    if not isinstance(report, dict):
+        return False, f"Vitest JSON report must be a JSON object, got {type(report).__name__}.", None
+
+    success = report.get("success")
+    if not is_strict_bool(success) or success is not True:
+        return False, f"Vitest report 'success' must be boolean True, got {success!r}.", None
+
+    failed_suites = report.get("numFailedTestSuites")
+    if not is_strict_int(failed_suites) or failed_suites != 0:
+        return False, f"Vitest report 'numFailedTestSuites' must be integer 0, got {failed_suites!r}.", None
+
+    failed_tests = report.get("numFailedTests")
+    if not is_strict_int(failed_tests) or failed_tests != 0:
+        return False, f"Vitest report 'numFailedTests' must be integer 0, got {failed_tests!r}.", None
+
+    total_tests = report.get("numTotalTests")
+    if not is_strict_int(total_tests) or total_tests < 1:
+        return False, f"Vitest report 'numTotalTests' must be >= 1 (zero tests executed), got {total_tests!r}.", None
+
+    passed_tests = report.get("numPassedTests")
+    if not is_strict_int(passed_tests) or passed_tests < 1:
+        return False, f"Vitest report 'numPassedTests' must be >= 1, got {passed_tests!r}.", None
+
+    return (
+        True,
+        "",
+        {
+            "numTotalTests": total_tests,
+            "numPassedTests": passed_tests,
+            "numFailedTests": failed_tests,
+            "numFailedTestSuites": failed_suites,
+        },
+    )
+
+
+def _run_frontend_test_step(
+    *,
+    pnpm_cmd: list[str],
+    frontend_dir: Path,
+    target_root: Path,
+    scripts: Any,
+    step_timeout_sec: float,
+    deadline: float | None,
+    isolated_env: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Run mandatory Vitest suite with structured JSON report validation."""
+    has_test_script = (
+        isinstance(scripts, dict)
+        and isinstance(scripts.get("test"), str)
+        and bool(scripts["test"].strip())
+    )
+    if not has_test_script:
+        return {
+            "name": "frontend_test",
+            "command": [*pnpm_cmd, "--dir", str(frontend_dir), "test"],
+            "cwd": str(target_root),
+            "status": "BLOCKED",
+            "exit_code": 2,
+            "duration_ms": 0,
+            "stdout_sha256": _sha256_text(""),
+            "stderr_sha256": _sha256_text(""),
+            "summary": "Required frontend/package.json scripts.test missing, empty, or invalid.",
+        }
+
+    vitest_temp = tempfile.TemporaryDirectory(prefix="bv-vitest-")
+    try:
+        report_path = Path(vitest_temp.name) / "vitest-report.json"
+        step = _run_step(
+            "frontend_test",
+            [
+                *pnpm_cmd,
+                "--dir",
+                str(frontend_dir),
+                "test",
+                "--reporter=default",
+                "--reporter=json",
+                f"--outputFile={report_path}",
+            ],
+            cwd=target_root,
+            check_pytest=False,
+            step_timeout_sec=step_timeout_sec,
+            deadline=deadline,
+            env=isolated_env,
+        )
+        if step["status"] == "PASSED" and step["exit_code"] == 0:
+            ok, reason, metrics = _validate_vitest_report(report_path)
+            if ok and metrics is not None:
+                step["vitest_report"] = metrics
+            else:
+                step["status"] = "FAILED"
+                step["exit_code"] = 1
+                existing_summary = step.get("summary", "")
+                step["summary"] = f"{reason} | {existing_summary}" if existing_summary else reason
+        return step
+    finally:
+        try:
+            vitest_temp.cleanup()
+        except OSError:
+            cleanup_readonly_tree(Path(vitest_temp.name))
 
 
 def _sha256_text(text: str) -> str:
@@ -616,7 +731,7 @@ def run_verifier(
 
             pnpm_cmd = _resolve_tool("pnpm")
             pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
-            scripts = pkg_data.get("scripts", {})
+            scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
             steps.append(
                 _run_step(
                     "frontend_typecheck",
@@ -639,19 +754,29 @@ def run_verifier(
                     env=isolated_env,
                 )
             )
-            for optional_script in ("lint", "test"):
-                if optional_script in scripts:
-                    steps.append(
-                        _run_step(
-                            f"frontend_{optional_script}",
-                            [*pnpm_cmd, "--dir", str(frontend_dir), optional_script],
-                            cwd=target_root,
-                            check_pytest=False,
-                            step_timeout_sec=step_timeout_sec,
-                            deadline=deadline,
-                            env=isolated_env,
-                        )
+            if isinstance(scripts, dict) and "lint" in scripts:
+                steps.append(
+                    _run_step(
+                        "frontend_lint",
+                        [*pnpm_cmd, "--dir", str(frontend_dir), "lint"],
+                        cwd=target_root,
+                        check_pytest=False,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        env=isolated_env,
                     )
+                )
+            steps.append(
+                _run_frontend_test_step(
+                    pnpm_cmd=pnpm_cmd,
+                    frontend_dir=frontend_dir,
+                    target_root=target_root,
+                    scripts=scripts,
+                    step_timeout_sec=step_timeout_sec,
+                    deadline=deadline,
+                    isolated_env=isolated_env,
+                )
+            )
         elif phase >= 3:
             steps.append(
                 {

@@ -8,13 +8,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from harness.scripts import build_verifier
 from harness.scripts.build_verifier import run_verifier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _setup_repo_with_frontend(root: Path) -> None:
+def _setup_repo_with_frontend(root: Path, scripts: dict[str, object] | None = None) -> None:
     app_dir = root / "topstep-chart-app"
     scripts_dir = app_dir / "harness" / "scripts"
     tests_dir = app_dir / "harness" / "tests"
@@ -34,19 +36,18 @@ def _setup_repo_with_frontend(root: Path) -> None:
     (backend_dir / "pyproject.toml").write_text('[project]\nname = "mini"\nversion = "0.1.0"\n', encoding="utf-8")
     (backend_tests / "test_ok.py").write_text("def test_backend_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
     (app_dir / ".gitignore").write_text("frontend/node_modules/\n", encoding="utf-8")
+    effective_scripts: dict[str, object] = (
+        {
+            "typecheck": "echo typecheck",
+            "build": "echo build",
+            "lint": "echo lint",
+            "test": "echo vitest-ok",
+        }
+        if scripts is None
+        else scripts
+    )
     (frontend_dir / "package.json").write_text(
-        json.dumps(
-            {
-                "name": "frontend",
-                "scripts": {
-                    "typecheck": "echo typecheck",
-                    "build": "echo build",
-                    "lint": "echo lint",
-                    "test": "echo vitest-ok",
-                },
-            }
-        )
-        + "\n",
+        json.dumps({"name": "frontend", "scripts": effective_scripts}) + "\n",
         encoding="utf-8",
     )
 
@@ -55,6 +56,64 @@ def _setup_repo_with_frontend(root: Path) -> None:
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=app_dir, check=True, capture_output=True)
     subprocess.run(["git", "add", "."], cwd=app_dir, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "frontend base"], cwd=app_dir, check=True, capture_output=True)
+
+
+def _patch_verifier_tools(monkeypatch, pnpm_script: Path) -> None:
+    monkeypatch.setattr(build_verifier, "_resolve_backend_venv_python", lambda _root: Path(sys.executable))
+    monkeypatch.setattr(
+        build_verifier,
+        "_resolve_tool",
+        lambda name, python_module=None: (
+            [sys.executable, str(pnpm_script)]
+            if name == "pnpm"
+            else [sys.executable, "-m", python_module]
+            if python_module
+            else [sys.executable, "-c", "pass"]
+        ),
+    )
+
+
+def _write_fake_pnpm_script(
+    path: Path,
+    *,
+    report_payload: object | None = None,
+    raw_report_text: str | None = None,
+    skip_report: bool = False,
+) -> Path:
+    lines = [
+        "import json",
+        "import sys",
+        "from pathlib import Path",
+        "args = sys.argv[1:]",
+        "idx = args.index('--dir')",
+        "script_name = args[idx + 2]",
+        "out_file = None",
+        "for arg in args:",
+        "    if arg.startswith('--outputFile='):",
+        "        out_file = Path(arg.split('=', 1)[1])",
+        "        break",
+        "if script_name == 'test' and out_file is not None:",
+    ]
+    if skip_report:
+        lines.append("    pass")
+    elif raw_report_text is not None:
+        lines.append(f"    out_file.write_text({raw_report_text!r}, encoding='utf-8')")
+    else:
+        payload = (
+            {
+                "success": True,
+                "numTotalTests": 3,
+                "numPassedTests": 3,
+                "numFailedTests": 0,
+                "numFailedTestSuites": 0,
+            }
+            if report_payload is None
+            else report_payload
+        )
+        lines.append(f"    out_file.write_text(json.dumps({payload!r}), encoding='utf-8')")
+    lines.extend(["print(f'{script_name}:ok')", "sys.exit(0)"])
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 
 
 def test_build_verifier_commit_attaches_and_detaches_frontend_junctions(
@@ -79,12 +138,26 @@ def test_build_verifier_commit_attaches_and_detaches_frontend_junctions(
     probe_script.write_text(
         "\n".join(
             [
+                "import json",
                 "import sys",
                 "from pathlib import Path",
                 "args = sys.argv[1:]",
                 "idx = args.index('--dir')",
                 "frontend_dir = Path(args[idx + 1])",
-                "script_name = args[-1]",
+                "script_name = args[idx + 2]",
+                "for arg in args:",
+                "    if arg.startswith('--outputFile='):",
+                "        out_path = Path(arg.split('=', 1)[1])",
+                "        out_path.write_text(",
+                "            json.dumps({",
+                "                'success': True,",
+                "                'numTotalTests': 3,",
+                "                'numPassedTests': 3,",
+                "                'numFailedTests': 0,",
+                "                'numFailedTestSuites': 0,",
+                "            }),",
+                "            encoding='utf-8',",
+                "        )",
                 "nm_ok = (frontend_dir / 'node_modules' / 'pkg.txt').is_file()",
                 "lwc_ok = (frontend_dir.parent.parent / 'lightweight-charts' / 'dist.txt').is_file()",
                 "print(f'{script_name}:nm={nm_ok}:lwc={lwc_ok}')",
@@ -195,3 +268,161 @@ def test_build_verifier_commit_detaches_frontend_junctions_on_step_failure(
     assert not (frozen_out.parent / "lightweight-charts").exists()
     assert (live_node_modules / "pkg.txt").exists()
     assert (live_lwc / "dist.txt").exists()
+
+
+def _find_step(report: dict, name: str) -> dict:
+    for step in report["steps"]:
+        if step["name"] == name:
+            return step
+    raise AssertionError(f"Expected step {name!r} in {[s['name'] for s in report['steps']]}")
+
+
+def test_h7_frontend_missing_test_script_blocks_verifier(tmp_path: Path, monkeypatch) -> None:
+    """H7: Missing or empty scripts.test in frontend/package.json must BLOCK frontend_test and return exit code 2."""
+    for idx, scripts in enumerate(
+        (
+            {"typecheck": "echo ok", "build": "echo ok"},
+            {"typecheck": "echo ok", "build": "echo ok", "test": "   "},
+        )
+    ):
+        case_dir = tmp_path / f"case_{idx}"
+        _setup_repo_with_frontend(case_dir, scripts=scripts)
+        app_dir = case_dir / "topstep-chart-app"
+        pnpm_script = _write_fake_pnpm_script(case_dir / "pnpm_ok.py")
+        _patch_verifier_tools(monkeypatch, pnpm_script)
+
+        report = run_verifier(app_dir, phase=3, strict_clean=False)
+        assert report["status"] == "BLOCKED"
+        step = _find_step(report, "frontend_test")
+        assert step["status"] == "BLOCKED"
+        assert step["exit_code"] == 2
+        assert build_verifier.main(["--root", str(app_dir), "--phase", "3"]) == 2
+
+
+def test_h7_frontend_zero_tests_collected_fails_verifier(tmp_path: Path, monkeypatch) -> None:
+    """H7: Vitest exiting 0 with numTotalTests=0 and numPassedTests=0 must FAIL frontend_test."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = _write_fake_pnpm_script(
+        tmp_path / "pnpm_zero.py",
+        report_payload={
+            "success": True,
+            "numTotalTests": 0,
+            "numPassedTests": 0,
+            "numFailedTests": 0,
+            "numFailedTestSuites": 0,
+        },
+    )
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "FAILED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "FAILED"
+    assert step["exit_code"] == 1
+
+
+@pytest.mark.parametrize(
+    ("case_name", "kwargs"),
+    [
+        ("missing_report", {"skip_report": True}),
+        ("invalid_json", {"raw_report_text": "{not-valid-json"}),
+        ("non_dict_json", {"raw_report_text": "[]"}),
+        (
+            "success_false",
+            {
+                "report_payload": {
+                    "success": False,
+                    "numTotalTests": 2,
+                    "numPassedTests": 2,
+                    "numFailedTests": 0,
+                    "numFailedTestSuites": 0,
+                }
+            },
+        ),
+        (
+            "failed_tests_nonzero",
+            {
+                "report_payload": {
+                    "success": True,
+                    "numTotalTests": 2,
+                    "numPassedTests": 1,
+                    "numFailedTests": 1,
+                    "numFailedTestSuites": 0,
+                }
+            },
+        ),
+        (
+            "failed_suites_nonzero",
+            {
+                "report_payload": {
+                    "success": True,
+                    "numTotalTests": 2,
+                    "numPassedTests": 2,
+                    "numFailedTests": 0,
+                    "numFailedTestSuites": 1,
+                }
+            },
+        ),
+        (
+            "bool_for_int",
+            {
+                "report_payload": {
+                    "success": True,
+                    "numTotalTests": 2,
+                    "numPassedTests": True,
+                    "numFailedTests": 0,
+                    "numFailedTestSuites": 0,
+                }
+            },
+        ),
+    ],
+)
+def test_h7_frontend_invalid_or_failing_vitest_report_fails_verifier(
+    tmp_path: Path, monkeypatch, case_name: str, kwargs: dict
+) -> None:
+    """H7: Exit 0 from pnpm test with missing, malformed, failing, or bool-masquerading JSON report must FAIL."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = _write_fake_pnpm_script(tmp_path / f"pnpm_{case_name}.py", **kwargs)
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "FAILED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "FAILED"
+    assert step["exit_code"] == 1
+
+
+def test_h7_frontend_valid_vitest_report_passes_and_cleans_temp_dir(tmp_path: Path, monkeypatch) -> None:
+    """H7: Valid Vitest JSON report passes frontend_test and cleans up temporary report directory."""
+    _setup_repo_with_frontend(tmp_path)
+    app_dir = tmp_path / "topstep-chart-app"
+    pnpm_script = _write_fake_pnpm_script(
+        tmp_path / "pnpm_valid.py",
+        report_payload={
+            "success": True,
+            "numTotalTests": 4,
+            "numPassedTests": 4,
+            "numFailedTests": 0,
+            "numFailedTestSuites": 0,
+        },
+    )
+    _patch_verifier_tools(monkeypatch, pnpm_script)
+
+    report = run_verifier(app_dir, phase=3, strict_clean=False)
+    assert report["status"] == "VERIFIED"
+    step = _find_step(report, "frontend_test")
+    assert step["status"] == "PASSED"
+    assert step["exit_code"] == 0
+    cmd = step["command"]
+    assert "--reporter=default" in cmd
+    assert "--reporter=json" in cmd
+    out_args = [arg for arg in cmd if isinstance(arg, str) and arg.startswith("--outputFile=")]
+    assert len(out_args) == 1
+    report_path = Path(out_args[0].split("=", 1)[1])
+    assert report_path.parent.name.startswith("bv-vitest-")
+    assert not report_path.parent.exists()
+    assert not report_path.is_relative_to(app_dir)
+    assert not list(app_dir.glob("bv-vitest-*"))
+
