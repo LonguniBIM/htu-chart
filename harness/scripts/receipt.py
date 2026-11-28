@@ -531,8 +531,30 @@ def _evaluate_review_gate(
                     [f"Review finding {finding.get('id')!r} has non-dict 'reproduction' field."],
                     {"passes_completed": passes, "revision_sha": rev_sha},
                 )
+            expected_repro_keys = {"kind", "command", "expected_failure_pattern"}
+            actual_repro_keys = set(repro.keys())
+            missing_repro_keys = sorted(expected_repro_keys - actual_repro_keys)
+            if missing_repro_keys:
+                return (
+                    "BLOCKED",
+                    [
+                        f"Review finding {finding.get('id')!r} has 'reproduction' missing "
+                        f"required key(s): {missing_repro_keys}."
+                    ],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            extra_repro_keys = sorted(actual_repro_keys - expected_repro_keys)
+            if extra_repro_keys:
+                return (
+                    "BLOCKED",
+                    [
+                        f"Review finding {finding.get('id')!r} has unexpected key(s) in "
+                        f"'reproduction': {extra_repro_keys}."
+                    ],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
             repro_kind = repro.get("kind")
-            if repro_kind not in ("pytest", "vitest", "static_assert"):
+            if not isinstance(repro_kind, str) or repro_kind not in ("pytest", "vitest", "static_assert"):
                 return (
                     "BLOCKED",
                     [f"Review finding {finding.get('id')!r} has invalid 'reproduction.kind' {repro_kind!r}."],
@@ -543,6 +565,16 @@ def _evaluate_review_gate(
                 return (
                     "BLOCKED",
                     [f"Review finding {finding.get('id')!r} has empty/invalid 'reproduction.command'."],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            repro_pattern = repro.get("expected_failure_pattern")
+            if not isinstance(repro_pattern, str):
+                return (
+                    "BLOCKED",
+                    [
+                        f"Review finding {finding.get('id')!r} has non-string "
+                        f"'reproduction.expected_failure_pattern'."
+                    ],
                     {"passes_completed": passes, "revision_sha": rev_sha},
                 )
 

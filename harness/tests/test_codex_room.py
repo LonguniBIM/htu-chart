@@ -10058,6 +10058,148 @@ def test_h1_v2_grep_redos_times_out_promptly_in_isolated_subprocess(tmp_path: Pa
     assert res_bad_re["verified"] is False
     assert "invalid regex" in res_bad_re["reason"].lower()
 
+    # Empty pattern in grep: fails cleanly without crashing.
+    res_empty_re = codex_room_review._verify_finding_reproduction(
+        {
+            "kind": "static_assert",
+            "command": "grep:backend/app/target.py:",
+            "expected_failure_pattern": "",
+        },
+        frozen_tree=frozen,
+        repo_root=None,
+        timeout_sec=1.0,
+    )
+    assert res_empty_re["verified"] is False
+
+
+def test_h1_v2_grep_deeply_nested_parens_returns_unverified_without_recursion_error(
+    tmp_path: Path,
+) -> None:
+    """P2-H1-003: Deeply nested regex compiles inside isolated worker and catches RecursionError cleanly."""
+    frozen = tmp_path / "frozen_deep_regex"
+    (frozen / "backend" / "app").mkdir(parents=True)
+    (frozen / "backend" / "app" / "target.py").write_text("a\n", encoding="utf-8")
+
+    deep_pattern = ("(" * 700) + "a" + (")" * 700)
+    res = codex_room_review._verify_finding_reproduction(
+        {
+            "kind": "static_assert",
+            "command": f"grep:backend/app/target.py:{deep_pattern}",
+            "expected_failure_pattern": "",
+        },
+        frozen_tree=frozen,
+        repo_root=None,
+        timeout_sec=5.0,
+    )
+    assert res["verified"] is False
+    assert res["exit_code"] == 2
+    assert "invalid regex" in res["reason"].lower()
+
+
+def test_h1_v2_consolidate_only_fails_closed_if_frozen_tree_mutated_during_repro(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-H1-002 / P2-H1-001: --consolidate-only re-verifies frozen_tree hash after reproduction and BLOCKS on mutation."""
+    from harness.scripts.schema_utils import materialize_frozen_tree
+
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "tests").mkdir(parents=True)
+    subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test User"], check=True)
+    (repo_dir / "tests" / "test_pass.py").write_text(
+        "def test_ok():\n    assert True\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
+    cand_sha = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    finding = _sample_finding(
+        "P1-MUT",
+        "high",
+        "Mutating test",
+        reproduction={
+            "kind": "pytest",
+            "command": "pytest tests/test_pass.py -q",
+            "expected_failure_pattern": "boom",
+        },
+    )
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(cand_sha, "correctness_and_tests", "CHANGES_REQUESTED", [finding])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(cand_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    def _mutating_verify(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        ft = kwargs.get("frozen_tree")
+        assert isinstance(ft, Path)
+        (ft / "mutated_during_repro.txt").write_text("dirty\n", encoding="utf-8")
+        return {
+            "verified": False,
+            "kind": "pytest",
+            "command": "pytest tests/test_pass.py -q",
+            "exit_code": 0,
+            "reason": "passed",
+            "output_sha256": None,
+        }
+
+    monkeypatch.setattr(codex_room_review, "_verify_finding_reproduction", _mutating_verify)
+
+    # 1. Explicit --frozen-tree mutated during reproduction -> BLOCKED (exit 2), no stale PASSED/hash written.
+    valid_dir = tmp_path / "valid_frozen"
+    materialize_frozen_tree(repo_dir, cand_sha, valid_dir)
+    out_explicit = tmp_path / "out_explicit"
+    rc_explicit = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_explicit),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--frozen-tree",
+            str(valid_dir),
+        ]
+    )
+    assert rc_explicit == 2
+    rep_explicit = json.loads((out_explicit / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_explicit["review_gate_status"] == "BLOCKED"
+    assert "frozen_tree_sha256" not in rep_explicit
+    assert any("mismatch" in e.lower() or "read-only" in e.lower() for e in rep_explicit["errors"])
+
+    # 2. Default materialized snapshot mutated during reproduction -> also BLOCKED (exit 2).
+    out_default = tmp_path / "out_default"
+    rc_default = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_default),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+        ]
+    )
+    assert rc_default == 2
+    rep_default = json.loads((out_default / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_default["review_gate_status"] == "BLOCKED"
+    assert "frozen_tree_sha256" not in rep_default
+    assert any("mismatch" in e.lower() or "read-only" in e.lower() for e in rep_default["errors"])
+
 
 
 

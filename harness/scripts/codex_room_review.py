@@ -1506,17 +1506,25 @@ MAX_GREP_FILE_BYTES = 10 * 1024 * 1024
 _GREP_CHILD_SCRIPT = (
     "import json, pathlib, re, sys\n"
     "payload = json.loads(sys.stdin.read())\n"
+    "pattern = payload.get('pattern')\n"
+    "if not isinstance(pattern, str) or not pattern:\n"
+    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': 'invalid regex: empty pattern'}))\n"
+    "    sys.exit(2)\n"
     "try:\n"
-    "    compiled = re.compile(payload['pattern'])\n"
-    "except re.error as exc:\n"
-    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': str(exc)}))\n"
+    "    compiled = re.compile(pattern)\n"
+    "except (re.error, RecursionError) as exc:\n"
+    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))\n"
     "    sys.exit(2)\n"
     "try:\n"
     "    text = pathlib.Path(payload['path']).read_text(encoding='utf-8', errors='replace')\n"
     "except OSError as exc:\n"
     "    sys.stdout.write(json.dumps({'error_kind': 'io', 'error': str(exc)}))\n"
     "    sys.exit(3)\n"
-    "matches = [f'{i}:{line}' for i, line in enumerate(text.splitlines(), 1) if compiled.search(line)]\n"
+    "try:\n"
+    "    matches = [f'{i}:{line}' for i, line in enumerate(text.splitlines(), 1) if compiled.search(line)]\n"
+    "except RecursionError as exc:\n"
+    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))\n"
+    "    sys.exit(2)\n"
     "sys.stdout.write(json.dumps({'matches': matches}))\n"
 )
 
@@ -1529,6 +1537,8 @@ def _run_grep_subprocess(
     timeout_sec: float,
 ) -> tuple[int | None, list[str], str | None, bool]:
     """Execute grep regex matching in an isolated child Python process bounded by timeout_sec."""
+    if not isinstance(pattern, str) or not pattern:
+        return None, [], "invalid regex: empty pattern", False
     env = red_proof_verifier._build_isolated_env(
         frozen_tree, frozen_tree, {"cwd_rel": ".", "env": {}}
     )
@@ -1739,18 +1749,6 @@ def _verify_static_assert_reproduction(
                 output_sha256=None,
             )
         try:
-            compiled = re.compile(pattern)
-        except re.error as exc:
-            return _repro_result(
-                verified=False,
-                kind="static_assert",
-                command=cmd_text,
-                exit_code=None,
-                reason=f"invalid regex in grep static_assert: {exc}",
-                output_sha256=None,
-            )
-        del compiled
-        try:
             target_size = target.stat().st_size
         except OSError as exc:
             return _repro_result(
@@ -1791,7 +1789,7 @@ def _verify_static_assert_reproduction(
             res["error"] = "grep reproduction timed out"
             return res
         if grep_err:
-            return _repro_result(
+            res = _repro_result(
                 verified=False,
                 kind="static_assert",
                 command=cmd_text,
@@ -1799,6 +1797,8 @@ def _verify_static_assert_reproduction(
                 reason=f"failed running grep on {rel_posix!r}: {grep_err}",
                 output_sha256=None,
             )
+            res["error"] = grep_err
+            return res
         if not matched_lines:
             return _repro_result(
                 verified=False,
@@ -4616,6 +4616,37 @@ def main(argv: list[str] | None = None) -> int:
         )
 
 
+def _verify_frozen_tree_integrity(
+    tree_path: Path,
+    *,
+    expected_hash: str,
+    label: str = "--frozen-tree",
+    raw_path: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate symlink/reparse safety and SHA-256 hash of a frozen tree."""
+    if raw_path is not None:
+        if is_reparse_or_symlink(raw_path):
+            return None, f"Refused symlink/reparse {label} path: {raw_path}"
+        if not raw_path.exists() or not raw_path.is_dir():
+            return None, f"{label} directory not found or invalid: {raw_path}"
+    if is_reparse_or_symlink(tree_path):
+        return None, f"Refused symlink/reparse {label} path: {tree_path}"
+    if not tree_path.exists() or not tree_path.is_dir():
+        return None, f"{label} directory not found or invalid: {tree_path}"
+    try:
+        for entry in tree_path.rglob("*"):
+            if is_reparse_or_symlink(entry):
+                return None, f"Refused symlink/reparse entry inside {label}: {entry}"
+        actual_hash, _ = compute_tree_sha256(tree_path)
+    except OSError as exc:
+        return None, f"Failed hashing {label} ({tree_path}): {exc}"
+    if actual_hash != expected_hash:
+        return actual_hash, (
+            f"{label} SHA-256 mismatch: expected {expected_hash}, got {actual_hash}"
+        )
+    return actual_hash, None
+
+
 def _execute_after_preflight(
     *,
     args: argparse.Namespace,
@@ -4699,21 +4730,14 @@ def _execute_after_preflight(
                         f"--frozen-tree directory not found or invalid: {raw_frozen_tree}"
                     )
                 eff_frozen_tree = raw_frozen_tree.resolve()
-                if is_reparse_or_symlink(eff_frozen_tree):
-                    raise ValueError(
-                        f"Refused symlink/reparse --frozen-tree path: {eff_frozen_tree}"
-                    )
-                for entry in eff_frozen_tree.rglob("*"):
-                    if is_reparse_or_symlink(entry):
-                        raise ValueError(
-                            f"Refused symlink/reparse entry inside --frozen-tree: {entry}"
-                        )
-                actual_tree_hash, _ = compute_tree_sha256(eff_frozen_tree)
-                if actual_tree_hash != expected_tree_hash:
-                    raise ValueError(
-                        f"--frozen-tree SHA-256 mismatch: expected {expected_tree_hash}, "
-                        f"got {actual_tree_hash}"
-                    )
+                _, pre_err = _verify_frozen_tree_integrity(
+                    eff_frozen_tree,
+                    expected_hash=expected_tree_hash,
+                    label="--frozen-tree",
+                    raw_path=raw_frozen_tree,
+                )
+                if pre_err:
+                    raise ValueError(pre_err)
             else:
                 eff_frozen_tree = Path(frozen_meta["dest_dir"])
 
@@ -4725,6 +4749,17 @@ def _execute_after_preflight(
                 repo_root=git_top,
                 verify_reproduction=True,
             )
+            post_label = "--frozen-tree" if args.frozen_tree is not None else "frozen-src snapshot"
+            _, post_err = _verify_frozen_tree_integrity(
+                eff_frozen_tree,
+                expected_hash=expected_tree_hash,
+                label=post_label,
+                raw_path=args.frozen_tree,
+            )
+            if post_err:
+                raise ValueError(
+                    f"Read-only violation during reproduction in {post_label}: {post_err}"
+                )
             report["frozen_tree_sha256"] = expected_tree_hash
         except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
             err_msg = f"Invalid or unverified frozen tree in --consolidate-only: {exc}"
@@ -4999,10 +5034,14 @@ def _execute_after_preflight(
         for err in stage_extra_errors:
             if err and err not in report["errors"]:
                 report["errors"].append(err)
-        frozen_hash_final, _ = compute_tree_sha256(frozen_src_dir)
-        if frozen_hash_final != frozen_meta["frozen_tree_sha256"]:
+        _, post_frozen_err = _verify_frozen_tree_integrity(
+            frozen_src_dir,
+            expected_hash=frozen_meta["frozen_tree_sha256"],
+            label="frozen-src snapshot",
+        )
+        if post_frozen_err:
             report["errors"].append(
-                "Read-only violation: frozen-src snapshot changed during review."
+                f"Read-only violation: frozen-src snapshot changed during review ({post_frozen_err})."
             )
             report["review_gate_status"] = "BLOCKED"
         if _patch_modified():
@@ -5149,11 +5188,15 @@ def _execute_after_preflight(
             after_status = _git_output(git_top, ["status", "--porcelain"]).stdout
         except TimeoutError as exc:
             return f"Read-only check failed after agy pass: {exc}"
-        frozen_hash_after, _ = compute_tree_sha256(frozen_src_dir)
+        _, agy_frozen_err = _verify_frozen_tree_integrity(
+            frozen_src_dir,
+            expected_hash=frozen_meta["frozen_tree_sha256"],
+            label="frozen-src snapshot",
+        )
         if after_status != before_status:
             return "Read-only violation: git worktree changed during agy review pass."
-        if frozen_hash_after != frozen_meta["frozen_tree_sha256"]:
-            return "Read-only violation: frozen-src snapshot modified during agy review pass."
+        if agy_frozen_err:
+            return f"Read-only violation: frozen-src snapshot modified during agy review pass ({agy_frozen_err})."
         if _patch_modified():
             return "Read-only violation: candidate.patch modified during agy review pass."
         return None

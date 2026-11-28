@@ -6784,6 +6784,79 @@ def test_h1_v2_receipt_blocks_missing_evidence_and_invalid_reproduction_even_whe
     assert res_valid["conclusion"] == "VERIFIED"
 
 
+def test_h1_v2_receipt_enforces_strict_reproduction_schema_on_unsupported_and_open() -> None:
+    """P1-H1-001 / P2-H1-002: Missing/non-str expected_failure_pattern or extra keys in reproduction must BLOCK."""
+    base = "1" * 40
+    cand = "2" * 40
+
+    bad_schema_repros = [
+        {"kind": "pytest", "command": "pytest tests/test_x.py -q"},
+        {"kind": "pytest", "command": "pytest tests/test_x.py -q", "expected_failure_pattern": 123},
+        {"kind": "pytest", "command": "pytest tests/test_x.py -q", "expected_failure_pattern": "", "extra": 1},
+    ]
+
+    for idx, bad_repro in enumerate(bad_schema_repros):
+        # 1. UNSUPPORTED (blocking=False) with invalid reproduction schema -> BLOCKED
+        res_unsup = evaluate_receipt(
+            task_id=f"H1-SCHEMA-U-{idx}",
+            phase=1,
+            base_sha=base,
+            candidate_sha=cand,
+            verifier_data=_verifier(cand),
+            review_data={
+                "revision_sha": cand,
+                "passes_completed": 2,
+                "independent_contexts": True,
+                "review_gate_status": "PASSED",
+                "consolidated_findings": [
+                    {
+                        "id": f"P1-SU-{idx}",
+                        "severity": "high",
+                        "blocking": False,
+                        "status": "UNSUPPORTED",
+                        "title": "Unsupported with bad repro schema",
+                        "evidence": "backend/app/main.py:10",
+                        "reproduction": bad_repro,
+                        "reproduction_result": {"verified": False, "reason": "invalid"},
+                    }
+                ],
+            },
+        )
+        assert res_unsup["conclusion"] == "BLOCKED"
+        assert res_unsup["conclusion"] != "VERIFIED"
+        assert any("reproduction" in b.lower() for b in res_unsup["blockers"])
+
+        # 2. OPEN (blocking=True) with invalid reproduction schema -> BLOCKED (not merely FAILED)
+        res_open = evaluate_receipt(
+            task_id=f"H1-SCHEMA-O-{idx}",
+            phase=1,
+            base_sha=base,
+            candidate_sha=cand,
+            verifier_data=_verifier(cand),
+            review_data={
+                "revision_sha": cand,
+                "passes_completed": 2,
+                "independent_contexts": True,
+                "review_gate_status": "CHANGES_REQUESTED",
+                "consolidated_findings": [
+                    {
+                        "id": f"P1-SO-{idx}",
+                        "severity": "high",
+                        "blocking": True,
+                        "status": "OPEN",
+                        "title": "Open with bad repro schema",
+                        "evidence": "backend/app/main.py:10",
+                        "reproduction": bad_repro,
+                        "reproduction_result": {"verified": True, "reason": "failed"},
+                    }
+                ],
+            },
+        )
+        assert res_open["conclusion"] == "BLOCKED"
+        assert res_open["conclusion"] != "VERIFIED"
+        assert any("reproduction" in b.lower() for b in res_open["blockers"])
+
+
 
 
 
