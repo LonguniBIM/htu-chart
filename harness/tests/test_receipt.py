@@ -5057,23 +5057,42 @@ def test_h8c_retry_preserves_sibling_extra_protected_across_refused_retry(
     assert (f_src / "keep.txt").is_file()
     assert disp_inside.is_file()
 
-    # Retry #2c: foreign --task-manifest (extra_err branch) -> must refuse, preserve extra_protected_paths
+    # Retry #2c: foreign --task-manifest (extra_err branch) on an isolated sub-fixture
+    # so foreign-task contamination does not mask Retry #3's in-task target refusal check.
+    fx_fm = _setup_frozen_cleanup_fixture(tmp_path / "foreign_manifest", task_id="H8C-PROT-FM")
+    out_fm = _publish_verified_frozen_fixture(fx_fm, task_id="H8C-PROT-FM")
+    disp_fm = Path(fx_fm["run_src"]) / "evidence" / "dispositions.json"
+    disp_fm.parent.mkdir(parents=True, exist_ok=True)
+    disp_fm.write_text(json.dumps({"dispositions": []}), encoding="utf-8")
+    rc_fm1 = receipt_mod.main(
+        [
+            "--cleanup-frozen-only",
+            "--receipt-json",
+            str(out_fm / "receipt.json"),
+            "--dispositions-json",
+            str(disp_fm),
+            "--repo-root",
+            str(fx_fm["repo"]),
+        ]
+    )
+    assert rc_fm1 == 2
     rc2c = receipt_mod.main(
         [
             "--cleanup-frozen-only",
             "--receipt-json",
-            str(out_dir / "receipt.json"),
+            str(out_fm / "receipt.json"),
             "--task-manifest",
             str(f_manifest),
             "--repo-root",
-            str(repo),
+            str(fx_fm["repo"]),
         ]
     )
     assert rc2c == 2
-    fc2c = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    fc2c = json.loads((out_fm / "frozen-cleanup.json").read_text(encoding="utf-8"))
     assert fc2c["status"] == "REFUSED"
-    assert disp_res in [str(Path(p).resolve()) for p in fc2c.get("extra_protected_paths", [])]
-    assert disp_inside.is_file()
+    disp_fm_res = str(disp_fm.resolve())
+    assert disp_fm_res in [str(Path(p).resolve()) for p in fc2c.get("extra_protected_paths", [])]
+    assert disp_fm.is_file()
 
     # Retry #2d: junctioned --repo-root in a CLEAN isolated sub-fixture (no pre-existing frozen-cleanup.json)
     fx_junc = _setup_frozen_cleanup_fixture(tmp_path / "junc_isolated", task_id="H8C-JUNC-ISO")
@@ -5120,9 +5139,17 @@ def test_h8c_retry_preserves_sibling_extra_protected_across_refused_retry(
     assert rc2d_retry == 2
     fc2d_retry = json.loads((out_junc / "frozen-cleanup.json").read_text(encoding="utf-8"))
     assert fc2d_retry["status"] == "REFUSED"
+    assert fc2d_retry["refused_count"] == 1
+    assert fc2d_retry["deleted_count"] == 2
     assert disp_junc_res in [str(Path(p).resolve()) for p in fc2d_retry.get("extra_protected_paths", [])]
+    junc_targets = {
+        str(Path(t["path"]).resolve()): t for t in fc2d_retry.get("targets", [])
+    }
+    assert junc_targets[str(Path(fx_junc["run_src"]).resolve())]["status"] == "REFUSED"
     assert disp_junc.is_file()
     assert Path(fx_junc["run_src"]).is_dir()
+    assert not Path(fx_junc["att_src"]).exists()
+    assert not Path(fx_junc["run_guard"]).exists()
 
     # Passing --receipt-json THROUGH the repo_link junction also refuses and never writes through the junction
     fx_junc_thru = _setup_frozen_cleanup_fixture(tmp_path / "junc_thru", task_id="H8C-JUNC-THRU")
@@ -5152,6 +5179,7 @@ def test_h8c_retry_preserves_sibling_extra_protected_across_refused_retry(
     assert Path(fx_junc_thru["run_src"]).is_dir()
 
     # Retry #3: valid state and NO extra CLI flags -> keeps protected target REFUSED and evidence intact
+    # without foreign-task contamination in frozen-cleanup.json.
     rc3 = receipt_mod.main(
         [
             "--cleanup-frozen-only",
@@ -5162,9 +5190,13 @@ def test_h8c_retry_preserves_sibling_extra_protected_across_refused_retry(
         ]
     )
     assert rc3 == 2
-    fc3 = json.loads((out_dir / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    fc3_text = (out_dir / "frozen-cleanup.json").read_text(encoding="utf-8")
+    assert "TASK-FOREIGN" not in fc3_text
+    fc3 = json.loads(fc3_text)
     assert fc3["status"] == "REFUSED"
-    assert fc3["refused_count"] >= 1
+    assert fc3["refused_count"] == 1
+    fc3_targets = {str(Path(t["path"]).resolve()): t for t in fc3.get("targets", [])}
+    assert fc3_targets[str(Path(fx["run_src"]).resolve())]["status"] == "REFUSED"
     assert disp_res in [str(Path(p).resolve()) for p in fc3.get("extra_protected_paths", [])]
     assert disp_inside.is_file()
     assert Path(fx["run_src"]).is_dir()
@@ -5753,6 +5785,255 @@ def test_h8c_retry_preserves_symlink_rejected_extra_protected_across_retry(
     assert Path(fx2["run_src"]).is_dir()
     assert Path(fx2["att_src"]).is_dir()
     assert outside_disp2.is_file()
+
+
+def test_h8c_retry_concurrent_writer_during_cleanup_protects_frozen_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8C P1-001/P2-H8C-003: Serialize sibling read -> protection -> deletion -> write per out_dir."""
+    import os
+    import threading
+    from contextlib import contextmanager
+
+    from harness.scripts import receipt as receipt_mod
+    from harness.scripts import task_runner
+
+    # Part 1: Writer B holds out_dir report lock before atomic write; cleanup thread A must wait
+    # until B finishes writing extra_protected_paths before A reads frozen-cleanup.json and deletes.
+    fx1 = _setup_frozen_cleanup_fixture(tmp_path / "race_wait_b", task_id="H8C-RACE-A")
+    out1 = _publish_verified_frozen_fixture(fx1, task_id="H8C-RACE-A")
+    rec1 = json.loads((out1 / "receipt.json").read_text(encoding="utf-8"))
+
+    target_t = Path(fx1["run_src"])
+    evidence_file = target_t / "evidence" / "dispositions.json"
+    evidence_file.parent.mkdir(parents=True, exist_ok=True)
+    evidence_file.write_text(json.dumps({"dispositions": []}), encoding="utf-8")
+
+    att_prot = Path(fx1["att_src"]) / "evidence" / "task-manifest.json"
+    att_prot.parent.mkdir(parents=True, exist_ok=True)
+    att_prot.write_text(json.dumps({"task_id": "H8C-RACE-A"}), encoding="utf-8")
+
+    report1_res = str((out1 / "frozen-cleanup.json").resolve())
+    orig_lock = task_runner._ledger_lock
+    orig_atomic_write = task_runner._atomic_write_json
+
+    b_ready_to_write = threading.Event()
+    a_entered_report_lock_attempt = threading.Event()
+    b_errors: list[BaseException] = []
+    tid_a = threading.get_ident()
+    tid_b_holder: dict[str, int | None] = {"tid": None}
+
+    @contextmanager
+    def _spied_lock_part1(lp: Path):
+        if (
+            threading.get_ident() == tid_a
+            and str(lp.resolve()) == report1_res
+            and not a_entered_report_lock_attempt.is_set()
+        ):
+            a_entered_report_lock_attempt.set()
+        with orig_lock(lp):
+            yield
+
+    def _spied_write_part1(target: Path, data: dict):
+        if threading.get_ident() == tid_b_holder["tid"] and str(target.resolve()) == report1_res:
+            b_ready_to_write.set()
+            assert a_entered_report_lock_attempt.wait(timeout=5.0), (
+                "cleanup thread A never attempted out_dir report lock"
+            )
+        return orig_atomic_write(target, data)
+
+    def _writer_b_part1() -> None:
+        tid_b_holder["tid"] = threading.get_ident()
+        try:
+            receipt_mod._write_frozen_cleanup_report(
+                out1,
+                {
+                    "schema_version": 1,
+                    "cleaned_at_utc": "2026-11-28T00:00:00+00:00",
+                    "task_id": "H8C-RACE-A",
+                    "status": "REFUSED",
+                    "reason": "writer_b_protected",
+                    "deleted_count": 0,
+                    "refused_count": 1,
+                    "error_count": 0,
+                    "targets": [],
+                    "extra_protected_paths": [str(evidence_file)],
+                },
+            )
+        except BaseException as exc:  # pragma: no cover - captured for assertion
+            b_errors.append(exc)
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _spied_lock_part1)
+    monkeypatch.setattr(task_runner, "_atomic_write_json", _spied_write_part1)
+
+    t_b1 = threading.Thread(target=_writer_b_part1, daemon=True)
+    t_b1.start()
+    assert b_ready_to_write.wait(timeout=5.0)
+
+    rep1 = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx1["repo"]),
+        task_id="H8C-RACE-A",
+        out_dir=out1,
+        receipt_data=rec1,
+        verifier_path=Path(fx1["v_path"]),
+        review_path=Path(fx1["r_path"]),
+        ledger_path=Path(fx1["led_path"]),
+        tracker_path=Path(fx1["trk_path"]),
+        extra_protected_paths=[att_prot],
+    )
+    t_b1.join(timeout=5.0)
+    monkeypatch.undo()
+
+    assert not t_b1.is_alive()
+    assert not b_errors
+    assert evidence_file.is_file(), "Target T was deleted because cleanup read stale frozen-cleanup.json!"
+    assert target_t.is_dir()
+    assert att_prot.is_file()
+    assert Path(fx1["att_src"]).is_dir()
+    assert not Path(fx1["run_guard"]).exists()
+    assert rep1["status"] == "REFUSED"
+    assert rep1["refused_count"] == 2
+    assert rep1["deleted_count"] == 1
+    targets1 = {str(Path(t["path"]).resolve()): t for t in rep1.get("targets", [])}
+    assert targets1[str(target_t.resolve())]["status"] == "REFUSED"
+    assert targets1[str(Path(fx1["att_src"]).resolve())]["status"] == "REFUSED"
+    fc1 = json.loads((out1 / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    saved1 = {str(Path(os.path.abspath(p))) for p in fc1.get("extra_protected_paths", [])}
+    assert str(Path(os.path.abspath(att_prot))) in saved1
+    assert str(Path(os.path.abspath(evidence_file))) in saved1
+
+    # Part 2: Cleanup A acquires out_dir report lock before reading sibling metadata;
+    # writer B signaled right before target discovery must wait until A completes full cycle.
+    fx2 = _setup_frozen_cleanup_fixture(tmp_path / "race_b_waits", task_id="H8C-RACE-B")
+    out2 = _publish_verified_frozen_fixture(fx2, task_id="H8C-RACE-B")
+    rec2 = json.loads((out2 / "receipt.json").read_text(encoding="utf-8"))
+
+    att_prot2 = Path(fx2["att_src"]) / "evidence" / "task-manifest.json"
+    att_prot2.parent.mkdir(parents=True, exist_ok=True)
+    att_prot2.write_text(json.dumps({"task_id": "H8C-RACE-B"}), encoding="utf-8")
+    disp2 = Path(fx2["run_src"]) / "evidence" / "dispositions.json"
+    disp2.parent.mkdir(parents=True, exist_ok=True)
+    disp2.write_text(json.dumps({"dispositions": []}), encoding="utf-8")
+
+    report2_res = str((out2 / "frozen-cleanup.json").resolve())
+    orig_discover = receipt_mod._discover_frozen_tree_targets
+
+    timeline: list[tuple[str, str]] = []
+    timeline_mu = threading.Lock()
+    lock_owner: dict[str, int | None] = {"tid": None, "depth": 0}
+    a_at_discover = threading.Event()
+    b2_errors: list[BaseException] = []
+    tid_b2_holder: dict[str, int | None] = {"tid": None}
+
+    def _tag_for_tid(tid: int) -> str:
+        if tid == tid_a:
+            return "A"
+        if tid == tid_b2_holder["tid"]:
+            return "B"
+        return "OTHER"
+
+    @contextmanager
+    def _spied_lock_part2(lp: Path):
+        is_rep = str(lp.resolve()) == report2_res
+        tid = threading.get_ident()
+        with orig_lock(lp):
+            entered_outer = False
+            if is_rep:
+                with timeline_mu:
+                    assert lock_owner["tid"] in (None, tid)
+                    lock_owner["tid"] = tid
+                    lock_owner["depth"] += 1
+                    if lock_owner["depth"] == 1:
+                        entered_outer = True
+                        timeline.append((_tag_for_tid(tid), "lock_enter"))
+            try:
+                yield
+            finally:
+                if is_rep:
+                    with timeline_mu:
+                        lock_owner["depth"] -= 1
+                        if lock_owner["depth"] == 0:
+                            lock_owner["tid"] = None
+                            if entered_outer:
+                                timeline.append((_tag_for_tid(tid), "lock_exit"))
+
+    def _spied_discover_part2(**kwargs: object):
+        with timeline_mu:
+            assert lock_owner["tid"] == tid_a and lock_owner["depth"] >= 1, (
+                "_discover_frozen_tree_targets ran without holding out_dir report lock"
+            )
+            timeline.append(("A", "discover"))
+        a_at_discover.set()
+        return orig_discover(**kwargs)  # type: ignore[arg-type]
+
+    def _spied_write_part2(target: Path, data: dict):
+        if str(target.resolve()) == report2_res:
+            tid = threading.get_ident()
+            with timeline_mu:
+                assert lock_owner["tid"] == tid and lock_owner["depth"] >= 1
+                timeline.append((_tag_for_tid(tid), "write"))
+        return orig_atomic_write(target, data)
+
+    def _writer_b_part2() -> None:
+        tid_b2_holder["tid"] = threading.get_ident()
+        try:
+            assert a_at_discover.wait(timeout=5.0)
+            receipt_mod._write_frozen_cleanup_report(
+                out2,
+                {
+                    "schema_version": 1,
+                    "cleaned_at_utc": "2026-11-28T00:00:00+00:00",
+                    "task_id": "H8C-RACE-B",
+                    "status": "REFUSED",
+                    "reason": "writer_b_late",
+                    "deleted_count": 0,
+                    "refused_count": 1,
+                    "error_count": 0,
+                    "targets": [],
+                    "extra_protected_paths": [str(disp2)],
+                },
+            )
+        except BaseException as exc:  # pragma: no cover - captured for assertion
+            b2_errors.append(exc)
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _spied_lock_part2)
+    monkeypatch.setattr(receipt_mod, "_discover_frozen_tree_targets", _spied_discover_part2)
+    monkeypatch.setattr(task_runner, "_atomic_write_json", _spied_write_part2)
+
+    t_b2 = threading.Thread(target=_writer_b_part2, daemon=True)
+    t_b2.start()
+
+    rep2 = receipt_mod.cleanup_verified_frozen_trees(
+        repo_root=Path(fx2["repo"]),
+        task_id="H8C-RACE-B",
+        out_dir=out2,
+        receipt_data=rec2,
+        verifier_path=Path(fx2["v_path"]),
+        review_path=Path(fx2["r_path"]),
+        ledger_path=Path(fx2["led_path"]),
+        tracker_path=Path(fx2["trk_path"]),
+        extra_protected_paths=[att_prot2],
+    )
+    t_b2.join(timeout=5.0)
+    monkeypatch.undo()
+
+    assert not t_b2.is_alive()
+    assert not b2_errors
+    assert rep2["status"] == "REFUSED"
+    assert timeline == [
+        ("A", "lock_enter"),
+        ("A", "discover"),
+        ("A", "write"),
+        ("A", "lock_exit"),
+        ("B", "lock_enter"),
+        ("B", "write"),
+        ("B", "lock_exit"),
+    ]
+    fc2 = json.loads((out2 / "frozen-cleanup.json").read_text(encoding="utf-8"))
+    saved2 = {str(Path(os.path.abspath(p))) for p in fc2.get("extra_protected_paths", [])}
+    assert str(Path(os.path.abspath(att_prot2))) in saved2
+    assert str(Path(os.path.abspath(disp2))) in saved2
+
 
 
 

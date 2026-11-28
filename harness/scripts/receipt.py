@@ -2279,6 +2279,81 @@ def cleanup_verified_frozen_trees(
             _write_frozen_cleanup_report(out_dir_logical, report)
         return report
 
+    report_path = out_dir_logical / "frozen-cleanup.json"
+    can_lock_out_dir = (
+        out_dir_logical.is_dir()
+        and not is_reparse_or_symlink(out_dir_logical)
+        and not is_reparse_or_symlink(report_path)
+    )
+    with ExitStack() as out_lock_stack:
+        if can_lock_out_dir:
+            try:
+                out_lock_stack.enter_context(task_runner._ledger_lock(report_path))
+            except (OSError, TimeoutError) as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                print(
+                    f"[receipt] WARNING: Frozen tree cleanup failed acquiring out_dir report lock: {err_msg}",
+                    file=sys.stderr,
+                )
+                return {
+                    "schema_version": 1,
+                    "cleaned_at_utc": cleaned_at,
+                    "task_id": task_id,
+                    "status": "ERROR",
+                    "reason": err_msg,
+                    "error": err_msg,
+                    "deleted_count": 0,
+                    "refused_count": 0,
+                    "error_count": 1,
+                    "targets": [],
+                    "extra_protected_paths": _merge_extra_protected_strs(
+                        extra_protected_paths, rec_extra_raw
+                    ),
+                }
+        return _cleanup_verified_frozen_trees_locked(
+            cleaned_at=cleaned_at,
+            active_root_raw=active_root_raw,
+            logical_repo=logical_repo,
+            harness_dir_raw=harness_dir_raw,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
+            out_dir_logical=out_dir_logical,
+            can_write_report=can_write_report,
+            task_id=task_id,
+            receipt_data=receipt_data,
+            rec_extra_raw=rec_extra_raw,
+            rec_extra_err=rec_extra_err,
+            verifier_path=verifier_path,
+            review_path=review_path,
+            ledger_path=ledger_path,
+            eff_ledger_path=eff_ledger_path,
+            tracker_path=tracker_path,
+            extra_protected_paths=extra_protected_paths,
+        )
+
+
+def _cleanup_verified_frozen_trees_locked(
+    *,
+    cleaned_at: str,
+    active_root_raw: Path,
+    logical_repo: Path,
+    harness_dir_raw: Path,
+    runs_root_raw: Path,
+    runs_root: Path,
+    out_dir_logical: Path,
+    can_write_report: bool,
+    task_id: str,
+    receipt_data: dict[str, Any],
+    rec_extra_raw: list[str],
+    rec_extra_err: str | None,
+    verifier_path: Path | None,
+    review_path: Path | None,
+    ledger_path: Path | None,
+    eff_ledger_path: Path | None,
+    tracker_path: Path | None,
+    extra_protected_paths: Sequence[Path] | None,
+) -> dict[str, Any]:
+    """Execute frozen cleanup under the per-``out_dir`` ``frozen-cleanup.json`` lock."""
     sibling_cleanup_data: dict[str, Any] | None = None
     if out_dir_logical.is_dir() and not is_reparse_or_symlink(out_dir_logical):
         sibling_cleanup_data, sibling_err = _load_sibling_frozen_cleanup(out_dir_logical)
@@ -2774,6 +2849,57 @@ def _run_cleanup_frozen_only(args: argparse.Namespace) -> int:
         )
         return 2
 
+    report_path = out_dir / "frozen-cleanup.json"
+    can_lock_out_dir = (
+        out_dir.is_dir()
+        and not is_reparse_or_symlink(out_dir)
+        and not is_reparse_or_symlink(report_path)
+    )
+    with ExitStack() as out_lock_stack:
+        if can_lock_out_dir:
+            try:
+                out_lock_stack.enter_context(task_runner._ledger_lock(report_path))
+            except (OSError, TimeoutError) as exc:
+                print(
+                    f"[receipt] Failed acquiring out_dir report lock at {report_path}: {exc}",
+                    file=sys.stderr,
+                )
+                print(
+                    f"[receipt] cleanup_frozen status=ERROR deleted=0 refused=0 errors=1 out={out_dir}"
+                )
+                return 1
+        return _run_cleanup_frozen_only_locked(
+            args=args,
+            receipt_data=receipt_data,
+            task_id=task_id,
+            active_root_raw=active_root_raw,
+            logical_repo=logical_repo,
+            harness_dir_raw=harness_dir_raw,
+            runs_root_raw=runs_root_raw,
+            runs_root=runs_root,
+            out_dir=out_dir,
+            rec_extra_list=rec_extra_list,
+            rec_extra_err=rec_extra_err,
+            cli_extra_paths=cli_extra_paths,
+        )
+
+
+def _run_cleanup_frozen_only_locked(
+    *,
+    args: argparse.Namespace,
+    receipt_data: dict[str, Any],
+    task_id: str,
+    active_root_raw: Path,
+    logical_repo: Path,
+    harness_dir_raw: Path,
+    runs_root_raw: Path,
+    runs_root: Path,
+    out_dir: Path,
+    rec_extra_list: list[str],
+    rec_extra_err: str | None,
+    cli_extra_paths: list[Path],
+) -> int:
+    """Execute ``--cleanup-frozen-only`` sibling read, CLI validation, and cleanup under ``out_dir`` lock."""
     sibling_cleanup_data, sibling_err = _load_sibling_frozen_cleanup(out_dir)
     if sibling_err is not None:
         is_link_err = "symlink/junction" in sibling_err or "non-regular" in sibling_err
