@@ -71,7 +71,7 @@ VALID_SEVERITIES = frozenset({"critical", "high", "medium", "low", "info"})
 BLOCKING_SEVERITIES = frozenset({"critical", "high", "medium"})
 EVIDENCE_REF_RE = re.compile(r"^(?P<path>[^\s:]+):(?P<start>\d+)(?:-(?P<end>\d+))?$")
 HEX_SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
-EXTRA_RECEIPT_PRIOR_G4_EVENTS = frozenset({"G4_BLOCKED", "G4_INVOCATION_RESERVED"})
+EXTRA_RECEIPT_PRIOR_G4_EVENTS = frozenset({"G4_BLOCKED"})
 
 
 def _sha256_file(path: Path | None) -> str | None:

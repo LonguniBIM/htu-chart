@@ -7230,26 +7230,56 @@ def test_h2_round2_receipt_blocks_missing_repro_empty_events_and_csrf_secret_lea
     assert res_csrf["conclusion"] == "BLOCKED"
     assert res_csrf["conclusion"] != "VERIFIED"
 
-    # 4. Positive control: G4_BLOCKED / G4_INVOCATION_RESERVED in current packet_version=2 after REPLAN_APPLIED -> VERIFIED
-    for ev_kind in ("G4_BLOCKED", "G4_INVOCATION_RESERVED"):
-        res_ok = evaluate_receipt(
+    # 4. Positive control: G4_BLOCKED in current packet_version=2 after REPLAN_APPLIED -> VERIFIED
+    res_ok = evaluate_receipt(
+        task_id="H2-NEG",
+        phase=1,
+        base_sha=base,
+        candidate_sha=r2_sha,
+        verifier_data=_verifier(r2_sha),
+        review_data=_r2_review([_valid_deferred()]),
+        ledger_data=_ledger(
+            [
+                {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": other_sha}},
+                {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
+                {"kind": "G4_BLOCKED", "detail": {"candidate_sha": r1_sha}},
+                {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+            ],
+            pv=2,
+        ),
+    )
+    assert res_ok["conclusion"] == "VERIFIED"
+
+    # 5. P1-H2-002 / P2-H2-002 negative control: G4_INVOCATION_RESERVED never proves a prior completed G4 round -> BLOCKED
+    for res_ledger in (
+        _ledger(
+            [
+                {"kind": "G4_INVOCATION_RESERVED", "detail": {"candidate_sha": r1_sha}},
+                {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+            ],
+            pv=1,
+        ),
+        _ledger(
+            [
+                {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": other_sha}},
+                {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
+                {"kind": "G4_INVOCATION_RESERVED", "detail": {"candidate_sha": r1_sha}},
+                {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+            ],
+            pv=2,
+        ),
+    ):
+        res_reserved = evaluate_receipt(
             task_id="H2-NEG",
             phase=1,
             base_sha=base,
             candidate_sha=r2_sha,
             verifier_data=_verifier(r2_sha),
             review_data=_r2_review([_valid_deferred()]),
-            ledger_data=_ledger(
-                [
-                    {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": other_sha}},
-                    {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
-                    {"kind": ev_kind, "detail": {"candidate_sha": r1_sha}},
-                    {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
-                ],
-                pv=2,
-            ),
+            ledger_data=res_ledger,
         )
-        assert res_ok["conclusion"] == "VERIFIED"
+        assert res_reserved["conclusion"] == "BLOCKED"
+        assert res_reserved["conclusion"] != "VERIFIED"
 
 
 

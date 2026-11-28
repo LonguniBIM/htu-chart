@@ -10953,6 +10953,393 @@ def test_h2_persist_backlog_findings_concurrent_threads_no_lost_updates(
     assert titles == {"First deferred issue", "Second deferred issue"}
 
 
+def test_h2_prior_g4_discovery_rejects_g4_invocation_reserved(tmp_path: Path) -> None:
+    """P1-H2-002 / P2-H2-002: G4_INVOCATION_RESERVED never counts as a prior completed G4 round."""
+    r1_sha = "a" * 40
+    old_sha = "c" * 40
+
+    ledger_pv1 = {
+        "packet_version": 1,
+        "g4_rounds_in_packet": 1,
+        "events": [
+            {"kind": "G4_INVOCATION_RESERVED", "detail": {"candidate_sha": r1_sha}},
+        ],
+    }
+    shas_pv1, saw_replan_pv1 = codex_room_review._extract_packet_prior_g4_shas(
+        ledger_pv1,
+        extra_event_kinds=frozenset({"G4_BLOCKED", "G4_INVOCATION_RESERVED"}),
+    )
+    assert shas_pv1 == []
+    assert saw_replan_pv1 is False
+
+    ledger_pv2 = {
+        "packet_version": 2,
+        "g4_rounds_in_packet": 1,
+        "events": [
+            {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": old_sha}},
+            {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
+            {"kind": "G4_INVOCATION_RESERVED", "detail": {"candidate_sha": r1_sha}},
+        ],
+    }
+    shas_pv2, saw_replan_pv2 = codex_room_review._extract_packet_prior_g4_shas(
+        ledger_pv2,
+        extra_event_kinds=frozenset({"G4_BLOCKED", "G4_INVOCATION_RESERVED"}),
+    )
+    assert shas_pv2 == []
+    assert saw_replan_pv2 is True
+
+    # Consolidating r2_sha with only G4_INVOCATION_RESERVED on r1_sha does NOT trigger scope freeze.
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_reserved")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    cand_sha = _git_commit_file(repo_dir, "backend/app/changed.py", "c = 1\n", "r2")
+    finding = _sample_finding(
+        "P1-RES",
+        "high",
+        "Out-of-diff finding must remain OPEN without completed prior G4",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    finding["line_end"] = 1
+    report = consolidate_reviews(
+        _sample_pass(cand_sha, "correctness_and_tests", "CHANGES_REQUESTED", [finding]),
+        _sample_pass(cand_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=cand_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data={
+            "packet_version": 1,
+            "g4_rounds_in_packet": 1,
+            "events": [
+                {"kind": "G4_INVOCATION_RESERVED", "detail": {"candidate_sha": r1_sha}},
+            ],
+        },
+        out_dir=tmp_path / "runs" / "T-RES" / "attempts" / "att-2",
+    )
+    assert report["scope_freeze_applied"] is False
+    assert report["scope_freeze_base_sha"] is None
+    assert report["deferred_backlog_count"] == 0
+    assert report["blocking_open_count"] == 1
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert report["consolidated_findings"][0]["status"] == "OPEN"
+
+
+def test_h2_auto_discovered_prior_review_missing_or_corrupt_fails_closed_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-H2-001 / P2-H2-001: Missing, unreadable, corrupt, or invalid prior consolidated-review.json -> BLOCKED (exit 2), zero deferral."""
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_disc_fail")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2")
+
+    f_ood = _sample_finding(
+        "P1-DISC-OOD",
+        "high",
+        "Out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    from harness.scripts import task_runner
+
+    runs_dir = tmp_path / "runs" / "T-DISC-FAIL"
+    attempts_dir = runs_dir / "attempts"
+    att1_dir = attempts_dir / f"att1-{r1_sha[:12]}"
+    att1_dir.mkdir(parents=True)
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-DISC-FAIL", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].append({"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}})
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    def _assert_blocked_no_deferral(rep: dict[str, Any]) -> None:
+        assert rep["review_gate_status"] == "BLOCKED"
+        assert rep["scope_freeze_applied"] is False
+        assert rep["scope_freeze_base_sha"] is None
+        assert rep["deferred_backlog_count"] == 0
+        assert rep["backlog_path"] is None
+        assert all(f["status"] != "DEFERRED_BACKLOG" for f in rep["consolidated_findings"])
+        assert not (runs_dir / "backlog-findings.json").exists()
+
+    # 1. Missing consolidated-review.json for prior completed G4 round r1_sha (direct + CLI)
+    rep_missing = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        attempt_roots=[attempts_dir],
+        out_dir=attempts_dir / "att2-direct-missing",
+    )
+    _assert_blocked_no_deferral(rep_missing)
+
+    out_cli_missing = attempts_dir / "att2-cli-missing"
+    rc_missing = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-DISC-FAIL",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_cli_missing),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_missing == 2
+    _assert_blocked_no_deferral(
+        json.loads((out_cli_missing / "consolidated-review.json").read_text(encoding="utf-8"))
+    )
+
+    # 2. Corrupt JSON in prior consolidated-review.json -> BLOCKED (exit 2), zero deferral
+    prior_rev_file = att1_dir / "consolidated-review.json"
+    prior_rev_file.write_text("{corrupt-json", encoding="utf-8")
+    out_cli_corrupt = attempts_dir / "att2-cli-corrupt"
+    rc_corrupt = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-DISC-FAIL",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_cli_corrupt),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_corrupt == 2
+    _assert_blocked_no_deferral(
+        json.loads((out_cli_corrupt / "consolidated-review.json").read_text(encoding="utf-8"))
+    )
+
+    # 3. Missing consolidated_findings list in prior consolidated-review.json -> BLOCKED (exit 2)
+    prior_rev_file.write_text(
+        json.dumps({"revision_sha": r1_sha, "review_gate_status": "CHANGES_REQUESTED"}),
+        encoding="utf-8",
+    )
+    out_cli_bad_schema = attempts_dir / "att2-cli-badschema"
+    rc_bad_schema = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-DISC-FAIL",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_cli_bad_schema),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_bad_schema == 2
+    _assert_blocked_no_deferral(
+        json.loads((out_cli_bad_schema / "consolidated-review.json").read_text(encoding="utf-8"))
+    )
+
+    # 4. Unreadable prior consolidated-review.json (OSError on read_text) -> BLOCKED, zero deferral
+    prior_rev_file.write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+    orig_read_text = Path.read_text
+
+    def _deny_prior_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == prior_rev_file:
+            raise PermissionError("simulated unreadable prior review")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny_prior_read)
+    rep_unreadable = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        attempt_roots=[attempts_dir],
+        out_dir=attempts_dir / "att2-unreadable",
+    )
+    _assert_blocked_no_deferral(rep_unreadable)
+
+
+def test_h2_persist_backlog_findings_cross_process_lock_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-H2-003: Cross-process locking serializes writes; lock timeout/os.replace failure fails closed without corruption."""
+    target = tmp_path / "runs" / "T-XPROC" / "backlog-findings.json"
+    seed_err = codex_room_review._persist_backlog_findings(
+        target,
+        [_sample_finding("P1-SEED", "high", "Initial seeded finding", file="backend/app/seed.py", line=1)],
+        scope_freeze_base_sha="1" * 40,
+        revision_sha="2" * 40,
+        deferred_at_utc="2026-11-28T00:00:00+00:00",
+    )
+    assert seed_err is None
+    go_flag = tmp_path / "go.flag"
+
+    worker_code = (
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "from harness.scripts import codex_room_review\n"
+        "target = Path(sys.argv[1])\n"
+        "go_flag = Path(sys.argv[2])\n"
+        "fid = sys.argv[3]\n"
+        "title = sys.argv[4]\n"
+        "file_path = sys.argv[5]\n"
+        "orig_read = Path.read_text\n"
+        "def slow_read(self, *a, **kw):\n"
+        "    txt = orig_read(self, *a, **kw)\n"
+        "    if self.name == 'backlog-findings.json':\n"
+        "        time.sleep(0.15)\n"
+        "    return txt\n"
+        "Path.read_text = slow_read\n"
+        "while not go_flag.exists():\n"
+        "    time.sleep(0.01)\n"
+        "err = codex_room_review._persist_backlog_findings(\n"
+        "    target,\n"
+        "    [{'id': fid, 'severity': 'high', 'category': 'correctness', 'file': file_path, 'line_start': 10, 'title': title}],\n"
+        "    scope_freeze_base_sha='1' * 40,\n"
+        "    revision_sha='2' * 40,\n"
+        "    deferred_at_utc='2026-11-28T00:00:00+00:00',\n"
+        ")\n"
+        "if err:\n"
+        "    print(err, file=sys.stderr)\n"
+        "    sys.exit(2)\n"
+    )
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
+
+    p1 = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            worker_code,
+            str(target),
+            str(go_flag),
+            "P1-XP-1",
+            "Cross process finding one",
+            "backend/app/xp1.py",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            worker_code,
+            str(target),
+            str(go_flag),
+            "P1-XP-2",
+            "Cross process finding two",
+            "backend/app/xp2.py",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    go_flag.write_text("go\n", encoding="utf-8")
+    out1, err1 = p1.communicate(timeout=20)
+    out2, err2 = p2.communicate(timeout=20)
+    assert p1.returncode == 0, f"p1 failed: {out1} {err1}"
+    assert p2.returncode == 0, f"p2 failed: {out2} {err2}"
+
+    doc = json.loads(target.read_text(encoding="utf-8"))
+    assert {item["title"] for item in doc["findings"]} == {
+        "Initial seeded finding",
+        "Cross process finding one",
+        "Cross process finding two",
+    }
+    snapshot_before_failures = target.read_text(encoding="utf-8")
+
+    new_finding = _sample_finding(
+        "P1-FAIL", "high", "Should not be written on failure", file="backend/app/fail.py", line=5
+    )
+
+    # Lock timeout fails closed and preserves existing backlog-findings.json intact.
+    def _timeout_lock(_fh: Any, timeout_sec: float = 10.0) -> None:
+        raise TimeoutError("simulated lock timeout")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(codex_room_review, "_acquire_backlog_file_lock", _timeout_lock)
+        lock_err = codex_room_review._persist_backlog_findings(
+            target,
+            [new_finding],
+            scope_freeze_base_sha="1" * 40,
+            revision_sha="3" * 40,
+            deferred_at_utc="2026-11-28T00:01:00+00:00",
+        )
+    assert lock_err is not None and "locking" in lock_err.lower()
+    assert target.read_text(encoding="utf-8") == snapshot_before_failures
+
+    # os.replace failure fails closed, cleans temp files, and preserves existing backlog-findings.json.
+    def _fail_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("simulated replace failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_replace)
+        replace_err = codex_room_review._persist_backlog_findings(
+            target,
+            [new_finding],
+            scope_freeze_base_sha="1" * 40,
+            revision_sha="3" * 40,
+            deferred_at_utc="2026-11-28T00:01:00+00:00",
+        )
+    assert replace_err is not None and "failed writing" in replace_err.lower()
+    assert target.read_text(encoding="utf-8") == snapshot_before_failures
+    assert list(target.parent.glob(".backlog-findings-*.tmp")) == []
+
+
 
 
 

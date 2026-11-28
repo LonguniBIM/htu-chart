@@ -199,6 +199,7 @@ PRIOR_G4_ROUND_EVENTS = frozenset(
         "G4_RESERVATION_RECLAIMED",
     }
 )
+NON_COMPLETED_G4_EVENTS = frozenset({"G4_INVOCATION_RESERVED"})
 NEARBY_LINE_TOLERANCE = 3
 SEC001_PROP_FIRM_RE = re.compile(
     r"(?:\bsec-?001\b|/api/order\b|/api/position\b|/hubs/user\b|"
@@ -1419,13 +1420,13 @@ def _extract_packet_prior_g4_shas(
     if raw_pv > 1 and not matched_pv_replan:
         return [], True
 
-    allowed_kinds = PRIOR_G4_ROUND_EVENTS | frozenset(extra_event_kinds)
+    allowed_kinds = (PRIOR_G4_ROUND_EVENTS | frozenset(extra_event_kinds)) - NON_COMPLETED_G4_EVENTS
     shas: list[str] = []
     for ev in events[start_idx:]:
         if not isinstance(ev, dict):
             continue
         kind = str(ev.get("kind", ""))
-        if kind not in allowed_kinds:
+        if kind in NON_COMPLETED_G4_EVENTS or kind not in allowed_kinds:
             continue
         detail = ev.get("detail")
         if kind == "G4_RESERVATION_RECLAIMED":
@@ -1565,20 +1566,44 @@ def _load_explicit_prior_reviews(
 def _discover_packet_prior_reviews(
     attempt_roots: Sequence[Path] | None,
     prior_shas: set[str],
-) -> list[dict[str, Any]]:
-    """Discover prior ``consolidated-review.json`` files matching ``prior_shas`` in ``attempt_roots``."""
+) -> tuple[list[dict[str, Any]], set[str], list[str]]:
+    """Discover and validate prior ``consolidated-review.json`` files matching ``prior_shas``."""
     if not attempt_roots or not prior_shas:
-        return []
+        return [], set(), []
     discovered: list[dict[str, Any]] = []
+    found_shas: set[str] = set()
+    errs: list[str] = []
     seen_files: set[Path] = set()
     for root_dir in attempt_roots:
-        if not isinstance(root_dir, Path) or is_reparse_or_symlink(root_dir) or not root_dir.is_dir():
+        if not isinstance(root_dir, Path):
             continue
-        for child in sorted(root_dir.iterdir()):
-            if is_reparse_or_symlink(child) or not child.is_dir():
+        if is_reparse_or_symlink(root_dir):
+            errs.append(f"Refused symlink/reparse prior attempt root: {root_dir}")
+            continue
+        if not root_dir.exists():
+            continue
+        if not root_dir.is_dir():
+            errs.append(f"Invalid prior attempt root (not a directory): {root_dir}")
+            continue
+        try:
+            children = sorted(root_dir.iterdir())
+        except OSError as exc:
+            errs.append(f"Failed listing prior attempt root {root_dir}: {exc}")
+            continue
+        for child in children:
+            if is_reparse_or_symlink(child):
+                errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
+                continue
+            if not child.is_dir():
                 continue
             rev_path = child / "consolidated-review.json"
-            if is_reparse_or_symlink(rev_path) or not rev_path.is_file():
+            if is_reparse_or_symlink(rev_path):
+                errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
+                continue
+            if not rev_path.exists():
+                continue
+            if not rev_path.is_file():
+                errs.append(f"Prior consolidated-review.json path is not a regular file: {rev_path}")
                 continue
             resolved = rev_path.resolve()
             if resolved in seen_files:
@@ -1586,15 +1611,28 @@ def _discover_packet_prior_reviews(
             seen_files.add(resolved)
             try:
                 obj = json.loads(rev_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                errs.append(
+                    f"Failed reading/parsing prior consolidated-review.json at {rev_path}: {exc}"
+                )
                 continue
             if not isinstance(obj, dict):
+                errs.append(
+                    f"Invalid prior consolidated-review.json at {rev_path}: expected JSON object."
+                )
                 continue
             rev_sha = obj.get("revision_sha")
-            if isinstance(rev_sha, str) and rev_sha.strip().lower() in prior_shas:
-                if isinstance(obj.get("consolidated_findings"), list):
-                    discovered.append(obj)
-    return discovered
+            norm_rev_sha = rev_sha.strip().lower() if isinstance(rev_sha, str) else ""
+            if norm_rev_sha in prior_shas:
+                if not isinstance(obj.get("consolidated_findings"), list):
+                    errs.append(
+                        f"Invalid prior consolidated-review.json at {rev_path}: "
+                        f"missing 'consolidated_findings' list for {norm_rev_sha}."
+                    )
+                    continue
+                discovered.append(obj)
+                found_shas.add(norm_rev_sha)
+    return discovered, found_shas, errs
 
 
 def _collect_prior_findings(prior_reviews: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1902,11 +1940,17 @@ def _persist_backlog_findings(
 
     tlock = _get_backlog_thread_lock(resolved_target)
     with tlock:
-        resolved_target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            resolved_target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return f"Failed preparing backlog directory for {target}: {exc}"
         if is_reparse_or_symlink(resolved_target) or is_reparse_or_symlink(lock_path):
             return f"Refused symlink/reparse backlog path or lock file: {resolved_target}"
 
-        lock_fh = lock_path.open("a+b")
+        try:
+            lock_fh = lock_path.open("a+b")
+        except OSError as exc:
+            return f"Failed opening backlog lock file at {target}: {exc}"
         try:
             lock_fh.seek(0, os.SEEK_END)
             if lock_fh.tell() == 0:
@@ -2852,25 +2896,73 @@ def consolidate_reviews(
             errors.append(diff_err)
         elif not errors and norm_prev is not None:
             all_prior_reviews: list[dict[str, Any]] = list(prior_reviews or ())
-            if attempt_roots and distinct_prior_shas:
-                all_prior_reviews.extend(
-                    _discover_packet_prior_reviews(attempt_roots, set(distinct_prior_shas))
+            explicit_prior_shas: set[str] = set()
+            for rev in all_prior_reviews:
+                if isinstance(rev, dict):
+                    r_sha = rev.get("revision_sha")
+                    if isinstance(r_sha, str) and HEX_SHA40_RE.fullmatch(r_sha.strip()):
+                        explicit_prior_shas.add(r_sha.strip().lower())
+
+            effective_attempt_roots: list[Path] = list(attempt_roots or ())
+            if not effective_attempt_roots:
+                if root_run_dir is not None:
+                    effective_attempt_roots.append(root_run_dir / "attempts")
+                elif out_dir is not None and out_dir.parent.name == "attempts":
+                    effective_attempt_roots.append(out_dir.parent)
+
+            has_existing_attempt_root = any(
+                isinstance(r, Path) and not is_reparse_or_symlink(r) and r.is_dir()
+                for r in effective_attempt_roots
+            )
+            found_prior_shas: set[str] = set()
+            if effective_attempt_roots and distinct_prior_shas:
+                discovered_reviews, found_prior_shas, disc_errs = _discover_packet_prior_reviews(
+                    effective_attempt_roots,
+                    set(distinct_prior_shas),
                 )
-            prior_findings = _collect_prior_findings(all_prior_reviews)
-            scope_freeze_applied = True
-            effective_sf_base_sha = norm_prev
-            for f in findings_list:
-                if f.get("status") != "OPEN" or f.get("blocking") is not True:
-                    continue
-                if _is_critical_prop_firm_or_secret_finding(f):
-                    continue
-                if _matches_prior_finding(f, prior_findings):
-                    continue
-                if _intersects_diff_intervals(f, diff_intervals):
-                    continue
-                f["status"] = "DEFERRED_BACKLOG"
-                f["blocking"] = False
-                f["deferred_reason"] = "outside_round2_fix_diff"
+                if disc_errs:
+                    errors.extend(disc_errs)
+                all_prior_reviews.extend(discovered_reviews)
+
+            missing_prior_shas: list[str] = []
+            if isinstance(ledger_data, dict) and distinct_prior_shas:
+                covered_shas = explicit_prior_shas | found_prior_shas
+                missing_prior_shas = list(
+                    dict.fromkeys(sha for sha in distinct_prior_shas if sha not in covered_shas)
+                )
+                if missing_prior_shas and has_existing_attempt_root:
+                    errors.append(
+                        "Missing valid prior consolidated-review.json for completed G4 round(s) "
+                        f"in current packet_version: {', '.join(missing_prior_shas)}"
+                    )
+
+            if not errors:
+                prior_findings = _collect_prior_findings(all_prior_reviews)
+                deferred_candidates: list[dict[str, Any]] = []
+                for f in findings_list:
+                    if f.get("status") != "OPEN" or f.get("blocking") is not True:
+                        continue
+                    if _is_critical_prop_firm_or_secret_finding(f):
+                        continue
+                    if _matches_prior_finding(f, prior_findings):
+                        continue
+                    if _intersects_diff_intervals(f, diff_intervals):
+                        continue
+                    deferred_candidates.append(f)
+
+                if missing_prior_shas and deferred_candidates:
+                    errors.append(
+                        "Missing valid prior consolidated-review.json for completed G4 round(s) "
+                        f"in current packet_version before deferring findings: "
+                        f"{', '.join(missing_prior_shas)}"
+                    )
+                else:
+                    scope_freeze_applied = True
+                    effective_sf_base_sha = norm_prev
+                    for f in deferred_candidates:
+                        f["status"] = "DEFERRED_BACKLOG"
+                        f["blocking"] = False
+                        f["deferred_reason"] = "outside_round2_fix_diff"
 
     blocking_open_count = sum(1 for f in findings_list if f["blocking"] and f["status"] == "OPEN")
     deferred_backlog_items = [f for f in findings_list if f["status"] == "DEFERRED_BACKLOG"]
