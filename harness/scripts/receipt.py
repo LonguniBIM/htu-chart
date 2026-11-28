@@ -24,6 +24,11 @@ from typing import Any
 
 try:
     from harness.scripts import task_runner
+    from harness.scripts.codex_room_review import (
+        HEX_SHA40_RE,
+        _extract_packet_prior_g4_shas,
+        _is_critical_prop_firm_or_secret_finding,
+    )
     from harness.scripts.codex_room_sync import is_excluded_model, load_model_policy
     from harness.scripts.red_proof_verifier import (
         ENV_OR_IMPORT_ERROR_MARKERS,
@@ -40,6 +45,11 @@ try:
     )
 except ImportError:
     import task_runner
+    from codex_room_review import (
+        HEX_SHA40_RE,
+        _extract_packet_prior_g4_shas,
+        _is_critical_prop_firm_or_secret_finding,
+    )
     from codex_room_sync import is_excluded_model, load_model_policy
     from red_proof_verifier import (
         ENV_OR_IMPORT_ERROR_MARKERS,
@@ -263,6 +273,13 @@ def _is_blocking_finding(finding: dict[str, Any]) -> bool:
         ):
             return False
         return True
+    if status == "DEFERRED_BACKLOG":
+        if (
+            finding.get("blocking") is False
+            and not _is_critical_prop_firm_or_secret_finding(finding)
+        ):
+            return False
+        return True
     sev = str(finding.get("severity", "")).lower()
     return (sev in BLOCKING_SEVERITIES) or (finding.get("blocking") is True)
 
@@ -444,6 +461,7 @@ def _evaluate_review_gate(
     excluded_prefixes: tuple[str, ...] = (),
     prior_reviews: list[dict[str, Any]] | None = None,
     attempt_roots: list[Path] | None = None,
+    ledger_data: dict[str, Any] | None = None,
 ) -> tuple[str, list[str], dict[str, Any]]:
     if not isinstance(review_data, dict):
         return "BLOCKED", ["Missing consolidated Codex Room review JSON."], {"passes_completed": 0}
@@ -577,6 +595,82 @@ def _evaluate_review_gate(
                     ],
                     {"passes_completed": passes, "revision_sha": rev_sha},
                 )
+        f_status = str(finding.get("status", "")).strip().upper()
+        if f_status == "DEFERRED_BACKLOG":
+            if (
+                not is_strict_bool(review_data.get("scope_freeze_applied"))
+                or review_data.get("scope_freeze_applied") is not True
+            ):
+                return (
+                    "BLOCKED",
+                    [
+                        f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG but "
+                        f"scope_freeze_applied is not True."
+                    ],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            sf_base = review_data.get("scope_freeze_base_sha")
+            if (
+                not isinstance(sf_base, str)
+                or not HEX_SHA40_RE.fullmatch(sf_base.strip())
+                or sf_base.strip().lower() == candidate_sha.strip().lower()
+            ):
+                return (
+                    "BLOCKED",
+                    [
+                        f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG with invalid or "
+                        f"non-distinct scope_freeze_base_sha ({sf_base!r})."
+                    ],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            if blocking_flag is not False:
+                return (
+                    "BLOCKED",
+                    [
+                        f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG but blocking is "
+                        f"{blocking_flag!r} (expected False)."
+                    ],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            if _is_critical_prop_firm_or_secret_finding(finding):
+                return (
+                    "BLOCKED",
+                    [
+                        f"Critical SEC-001/SEC-002 finding {finding.get('id')!r} cannot be "
+                        f"deferred as DEFERRED_BACKLOG."
+                    ],
+                    {"passes_completed": passes, "revision_sha": rev_sha},
+                )
+            if ledger_data is not None:
+                g4_pkt = ledger_data.get("g4_rounds_in_packet", 0)
+                if not is_strict_int(g4_pkt) or g4_pkt < 2:
+                    return (
+                        "BLOCKED",
+                        [
+                            f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG in Round 1 "
+                            f"(ledger g4_rounds_in_packet={g4_pkt!r} < 2)."
+                        ],
+                        {"passes_completed": passes, "revision_sha": rev_sha},
+                    )
+                pkt_shas, saw_replan = _extract_packet_prior_g4_shas(ledger_data)
+                if saw_replan and not pkt_shas:
+                    return (
+                        "BLOCKED",
+                        [
+                            f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without any "
+                            f"G4 round events since last REPLAN_APPLIED."
+                        ],
+                        {"passes_completed": passes, "revision_sha": rev_sha},
+                    )
+                if pkt_shas and not any(s != candidate_sha.strip().lower() for s in pkt_shas):
+                    return (
+                        "BLOCKED",
+                        [
+                            f"Finding {finding.get('id')!r} is DEFERRED_BACKLOG without a distinct "
+                            f"prior G4 candidate SHA in the current packet_version."
+                        ],
+                        {"passes_completed": passes, "revision_sha": rev_sha},
+                    )
 
     for finding in raw_findings:
         candidate_ids = _finding_ids(finding)
@@ -728,6 +822,11 @@ def _evaluate_review_gate(
         "fallback_used": bool(review_data.get("fallback_used", False)),
         "fallback_reason": review_data.get("fallback_reason"),
         "total_findings": len(raw_findings),
+        "deferred_backlog_findings": sum(
+            1
+            for f in raw_findings
+            if isinstance(f, dict) and str(f.get("status", "")).strip().upper() == "DEFERRED_BACKLOG"
+        ),
         "unsupported_findings": sum(
             1
             for f in raw_findings
@@ -1119,6 +1218,7 @@ def evaluate_receipt(
         excluded_prefixes=excluded_prefixes,
         prior_reviews=prior_reviews,
         attempt_roots=attempt_roots,
+        ledger_data=ledger_data,
     )
     if review_gate == "FAILED":
         failures.extend(review_reasons)
@@ -2302,6 +2402,7 @@ def _collect_protected_cleanup_paths(
             "readiness.json",
             "verifier.json",
             "consolidated-review.json",
+            "backlog-findings.json",
         ):
             protected.append(run_dir / artifact_name)
     return protected

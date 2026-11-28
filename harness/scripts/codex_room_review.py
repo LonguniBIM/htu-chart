@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -187,6 +188,41 @@ SEVERITY_RANK = {
     "info": 0,
 }
 BLOCKING_SEVERITIES = frozenset({"critical", "high", "medium"})
+
+HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
+DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+PRIOR_G4_ROUND_EVENTS = frozenset(
+    {
+        "G4_PASSED",
+        "G4_CHANGES_REQUESTED",
+        "G4_BUDGET_PAUSED",
+        "G4_RESERVATION_RECLAIMED",
+    }
+)
+NEARBY_LINE_TOLERANCE = 5
+SEC001_PROP_FIRM_RE = re.compile(
+    r"(?:\bsec-?001\b|/api/order\b|/api/position\b|/hubs/user\b|"
+    r"\b(?:place|modify|cancel)_?order\b|\bclose_?position\b|"
+    r"\border[\s_-]*(?:placement|execution|mutation|submission)\b)",
+    re.IGNORECASE,
+)
+SEC002_CODE_RE = re.compile(
+    r"(?:\bsec-?002\b|\bzero[-_\s]?secret[-_\s]?in[-_\s]?browser\b|"
+    r"\b(?:topstepx_api_key|telegram_bot_token|topstepx_username)\b)",
+    re.IGNORECASE,
+)
+SEC002_SECRET_NOUN_RE = re.compile(
+    r"(?:\bsecrets?\b|\bcredentials?\b|\bapi[-_\s]?keys?\b|\bbot[-_\s]?tokens?\b|"
+    r"\bauth[-_\s]?tokens?\b|\baccess[-_\s]?tokens?\b|\bbearer\s+tokens?\b|"
+    r"\bpasswords?\b|\btokens?\b)",
+    re.IGNORECASE,
+)
+SEC002_EXPOSURE_CONTEXT_RE = re.compile(
+    r"(?:\bbrowser\b|\bfrontend\b|\bclient\b|\blocalstorage\b|\bsessionstorage\b|"
+    r"\bhtml\b|\bbundle\b|\blogs?\b|\bunredacted\b|/api/status\b|"
+    r"\bexpos(?:e|ed|ing|ure)\b|\bleak(?:s|ed|ing)?\b|\bplaintext\b)",
+    re.IGNORECASE,
+)
 
 
 def validate_strict_json_schema(schema: Any, path: str = "$") -> list[str]:
@@ -1311,6 +1347,447 @@ def _normalize_title(title: str) -> str:
     return re.sub(r"\s+", " ", title.strip().lower())
 
 
+def _normalize_finding_path(raw: Any) -> str:
+    norm = str(raw or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_critical_prop_firm_or_secret_finding(finding: dict[str, Any]) -> bool:
+    """Return True iff finding is critical and matches SEC-001 (Prop Firm) or SEC-002 (Secret exposure)."""
+    if not isinstance(finding, dict):
+        return False
+    if str(finding.get("severity", "")).strip().lower() != "critical":
+        return False
+    raw_src = finding.get("source_ids")
+    src_text = " ".join(str(s) for s in raw_src) if isinstance(raw_src, list) else ""
+    parts = [
+        str(finding.get("id", "")),
+        src_text,
+        str(finding.get("category", "")),
+        str(finding.get("plan_ref", "")),
+        str(finding.get("title", "")),
+        str(finding.get("behavior_affected", "")),
+        str(finding.get("trigger_condition", "")),
+        str(finding.get("evidence", "")),
+        str(finding.get("verification_method", "")),
+    ]
+    combined = " ".join(p for p in parts if p)
+    if SEC001_PROP_FIRM_RE.search(combined):
+        return True
+    if SEC002_CODE_RE.search(combined):
+        return True
+    if SEC002_SECRET_NOUN_RE.search(combined) and SEC002_EXPOSURE_CONTEXT_RE.search(combined):
+        # Avoid false-positive match on pure CSRF validation findings unless secret/credential/key is mentioned.
+        if "csrf" in combined.lower() and not re.search(
+            r"\b(?:secret|credential|api[-_\s]?key|bot[-_\s]?token|password)\b",
+            combined,
+            re.IGNORECASE,
+        ):
+            return False
+        return True
+    return False
+
+
+def _extract_packet_prior_g4_shas(ledger_data: dict[str, Any] | None) -> tuple[list[str], bool]:
+    """Return (chronological 40-hex G4 candidate SHAs since last REPLAN_APPLIED, saw_replan)."""
+    if not isinstance(ledger_data, dict):
+        return [], False
+    events = ledger_data.get("events")
+    if not isinstance(events, list):
+        return [], False
+    start_idx = 0
+    saw_replan = False
+    for idx, ev in enumerate(events):
+        if isinstance(ev, dict) and str(ev.get("kind", "")) == "REPLAN_APPLIED":
+            start_idx = idx + 1
+            saw_replan = True
+    shas: list[str] = []
+    for ev in events[start_idx:]:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind", ""))
+        if kind not in PRIOR_G4_ROUND_EVENTS:
+            continue
+        detail = ev.get("detail")
+        if kind == "G4_RESERVATION_RECLAIMED":
+            if not isinstance(detail, dict) or detail.get("stage") != "CONSOLIDATED":
+                continue
+        raw_sha = detail.get("candidate_sha") if isinstance(detail, dict) else None
+        if isinstance(raw_sha, str) and HEX_SHA40_RE.fullmatch(raw_sha.strip()):
+            shas.append(raw_sha.strip().lower())
+    return shas, saw_replan
+
+
+def _parse_git_diff_intervals(diff_text: str) -> dict[str, list[tuple[int, int]]]:
+    """Parse ``git diff -U0`` output into new-file line intervals per repo-relative POSIX path."""
+    intervals: dict[str, list[tuple[int, int]]] = {}
+    current_old_path: str | None = None
+    active_path: str | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            current_old_path = None
+            active_path = None
+            continue
+        if line.startswith("--- "):
+            raw_old = line[4:].rstrip("\r\n")
+            if raw_old.startswith("a/"):
+                current_old_path = _normalize_finding_path(raw_old[2:])
+            elif raw_old != "/dev/null":
+                current_old_path = _normalize_finding_path(raw_old)
+            else:
+                current_old_path = None
+            continue
+        if line.startswith("+++ "):
+            raw_new = line[4:].rstrip("\r\n")
+            if raw_new.startswith("b/"):
+                active_path = _normalize_finding_path(raw_new[2:])
+            elif raw_new == "/dev/null":
+                active_path = current_old_path
+            else:
+                active_path = _normalize_finding_path(raw_new)
+            continue
+        if line.startswith("@@ ") and active_path:
+            match = DIFF_HUNK_RE.match(line)
+            if not match:
+                continue
+            new_start = int(match.group(1))
+            new_count = int(match.group(2)) if match.group(2) is not None else 1
+            if new_count > 0:
+                iv = (new_start, new_start + new_count - 1)
+            else:
+                iv = (max(1, new_start), new_start + 1)
+            intervals.setdefault(active_path, []).append(iv)
+    return intervals
+
+
+def _compute_scope_freeze_diff_intervals(
+    repo_root: Path,
+    prev_sha: str,
+    candidate_sha: str,
+) -> tuple[dict[str, list[tuple[int, int]]], str | None, str | None]:
+    """Validate ``prev_sha`` and compute changed line intervals for ``prev_sha..candidate_sha``."""
+    if not isinstance(prev_sha, str) or not HEX_SHA40_RE.fullmatch(prev_sha.strip()):
+        return {}, None, f"Invalid scope_freeze_base_sha: expected 40-char hex, got {prev_sha!r}."
+    norm_prev = prev_sha.strip().lower()
+    norm_cand = str(candidate_sha).strip().lower()
+    if norm_prev == norm_cand:
+        return (
+            {},
+            None,
+            f"scope_freeze_base_sha ({norm_prev}) must differ from candidate_sha ({norm_cand}).",
+        )
+    try:
+        git_top = resolve_git_toplevel(repo_root)
+    except (ValueError, TimeoutError) as exc:
+        return {}, None, f"Scope freeze requires a valid git repository: {exc}"
+    try:
+        cat_prev = _git_output(git_top, ["cat-file", "-e", f"{norm_prev}^{{commit}}"])
+        if cat_prev.returncode != 0:
+            return (
+                {},
+                None,
+                f"Unreachable scope_freeze_base_sha {norm_prev}: {cat_prev.stderr.strip() or 'not a commit'}",
+            )
+        cat_cand = _git_output(git_top, ["cat-file", "-e", f"{norm_cand}^{{commit}}"])
+        if cat_cand.returncode != 0:
+            return (
+                {},
+                None,
+                f"Unreachable candidate_sha {norm_cand} for scope freeze: {cat_cand.stderr.strip() or 'not a commit'}",
+            )
+        diff_proc = _git_output(
+            git_top,
+            [
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                f"{norm_prev}..{norm_cand}",
+            ],
+        )
+    except TimeoutError as exc:
+        return {}, None, f"Scope freeze git diff timed out: {exc}"
+    if diff_proc.returncode != 0:
+        return (
+            {},
+            None,
+            f"Scope freeze git diff failed ({diff_proc.returncode}): {diff_proc.stderr.strip()}",
+        )
+    return _parse_git_diff_intervals(diff_proc.stdout), norm_prev, None
+
+
+def _load_explicit_prior_reviews(
+    paths: Sequence[Path] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load and strictly validate explicit ``--prior-review`` JSON files (fail-closed)."""
+    loaded: list[dict[str, Any]] = []
+    errs: list[str] = []
+    for raw_path in paths or ():
+        if is_reparse_or_symlink(raw_path):
+            errs.append(f"Refused symlink/reparse --prior-review path: {raw_path}")
+            continue
+        if not raw_path.is_file():
+            errs.append(f"Prior review file not found: {raw_path}")
+            continue
+        try:
+            obj = json.loads(raw_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            errs.append(f"Failed to parse prior review JSON {raw_path}: {exc}")
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("consolidated_findings"), list):
+            errs.append(f"Invalid prior review JSON structure in {raw_path}: expected object with consolidated_findings list.")
+            continue
+        loaded.append(obj)
+    return loaded, errs
+
+
+def _discover_packet_prior_reviews(
+    attempt_roots: Sequence[Path] | None,
+    prior_shas: set[str],
+) -> list[dict[str, Any]]:
+    """Discover prior ``consolidated-review.json`` files matching ``prior_shas`` in ``attempt_roots``."""
+    if not attempt_roots or not prior_shas:
+        return []
+    discovered: list[dict[str, Any]] = []
+    seen_files: set[Path] = set()
+    for root_dir in attempt_roots:
+        if not isinstance(root_dir, Path) or is_reparse_or_symlink(root_dir) or not root_dir.is_dir():
+            continue
+        for child in sorted(root_dir.iterdir()):
+            if is_reparse_or_symlink(child) or not child.is_dir():
+                continue
+            rev_path = child / "consolidated-review.json"
+            if is_reparse_or_symlink(rev_path) or not rev_path.is_file():
+                continue
+            resolved = rev_path.resolve()
+            if resolved in seen_files:
+                continue
+            seen_files.add(resolved)
+            try:
+                obj = json.loads(rev_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            rev_sha = obj.get("revision_sha")
+            if isinstance(rev_sha, str) and rev_sha.strip().lower() in prior_shas:
+                if isinstance(obj.get("consolidated_findings"), list):
+                    discovered.append(obj)
+    return discovered
+
+
+def _collect_prior_findings(prior_reviews: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collect active/historical findings from prior G4 reviews in the same packet_version."""
+    collected: list[dict[str, Any]] = []
+    for rev in prior_reviews:
+        if not isinstance(rev, dict):
+            continue
+        raw_findings = rev.get("consolidated_findings")
+        if not isinstance(raw_findings, list):
+            continue
+        for pf in raw_findings:
+            if not isinstance(pf, dict):
+                continue
+            p_status = str(pf.get("status", "OPEN")).strip().upper()
+            if p_status in {"DEFERRED_BACKLOG", "UNSUPPORTED"}:
+                continue
+            p_sev = str(pf.get("severity", "")).strip().lower()
+            if pf.get("blocking") is True or p_sev in BLOCKING_SEVERITIES or p_status == "OPEN":
+                collected.append(pf)
+    return collected
+
+
+def _finding_normalized_ids(finding: dict[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    raw_id = finding.get("id")
+    if isinstance(raw_id, str) and raw_id.strip():
+        ids.add(raw_id.strip().lower())
+    raw_src = finding.get("source_ids")
+    if isinstance(raw_src, list):
+        for sid in raw_src:
+            if isinstance(sid, str) and sid.strip():
+                ids.add(sid.strip().lower())
+    return ids
+
+
+def _matches_prior_finding(
+    finding: dict[str, Any],
+    prior_findings: Sequence[dict[str, Any]],
+) -> bool:
+    """Return True if ``finding`` matches a prior finding on the same file in the same packet_version."""
+    cur_file = _normalize_finding_path(finding.get("file", ""))
+    if not cur_file:
+        return False
+    cur_cat = str(finding.get("category", "")).strip().lower()
+    cur_title = _normalize_title(str(finding.get("title", "")))
+    cur_ids = _finding_normalized_ids(finding)
+    cur_start = finding.get("line_start") if is_strict_int(finding.get("line_start")) else 0
+    cur_end = finding.get("line_end") if is_strict_int(finding.get("line_end")) else cur_start
+    if cur_end < cur_start:
+        cur_end = cur_start
+
+    for pf in prior_findings:
+        pf_file = _normalize_finding_path(pf.get("file", ""))
+        if pf_file != cur_file:
+            continue
+        pf_cat = str(pf.get("category", "")).strip().lower()
+        pf_title = _normalize_title(str(pf.get("title", "")))
+        if cur_title and pf_title and cur_title == pf_title and cur_cat == pf_cat:
+            return True
+        pf_ids = _finding_normalized_ids(pf)
+        if cur_ids and pf_ids and (cur_ids & pf_ids):
+            return True
+        pf_start = pf.get("line_start") if is_strict_int(pf.get("line_start")) else 0
+        pf_end = pf.get("line_end") if is_strict_int(pf.get("line_end")) else pf_start
+        if pf_end < pf_start:
+            pf_end = pf_start
+        if cur_start > 0 and pf_start > 0:
+            if cur_start <= pf_end + NEARBY_LINE_TOLERANCE and pf_start <= cur_end + NEARBY_LINE_TOLERANCE:
+                return True
+    return False
+
+
+def _intersects_diff_intervals(
+    finding: dict[str, Any],
+    diff_intervals: dict[str, list[tuple[int, int]]],
+) -> bool:
+    """Return True if finding's ``(file, line_start..line_end)`` overlaps any changed diff interval."""
+    norm_file = _normalize_finding_path(finding.get("file", ""))
+    file_ivs = diff_intervals.get(norm_file)
+    if not file_ivs:
+        return False
+    f_start = finding.get("line_start") if is_strict_int(finding.get("line_start")) else 0
+    f_end = finding.get("line_end") if is_strict_int(finding.get("line_end")) else f_start
+    if f_end < f_start:
+        f_end = f_start
+    return any(f_start <= iv_end and iv_start <= f_end for iv_start, iv_end in file_ivs)
+
+
+def _resolve_backlog_out_path(
+    *,
+    backlog_out: Path | None,
+    root_run_dir: Path | None,
+    out_dir: Path | None,
+) -> Path | None:
+    if backlog_out is not None:
+        if backlog_out.exists() and backlog_out.is_dir():
+            return backlog_out / "backlog-findings.json"
+        return backlog_out
+    if root_run_dir is not None:
+        return root_run_dir / "backlog-findings.json"
+    if out_dir is not None:
+        if out_dir.parent.name == "attempts":
+            return out_dir.parent.parent / "backlog-findings.json"
+        return out_dir / "backlog-findings.json"
+    return None
+
+
+def _validate_backlog_target_safe(target: Path, frozen_tree: Path | None) -> str | None:
+    if is_reparse_or_symlink(target) or is_reparse_or_symlink(target.parent):
+        return f"Refused symlink/reparse backlog output path: {target}"
+    if frozen_tree is not None:
+        target_abs = Path(os.path.abspath(target))
+        frozen_abs = Path(os.path.abspath(frozen_tree))
+        if target_abs == frozen_abs or target_abs.is_relative_to(frozen_abs):
+            return f"Refused backlog output path inside frozen_tree: {target}"
+        try:
+            target_res = target_abs.resolve(strict=False)
+            frozen_res = frozen_abs.resolve(strict=False)
+            if target_res == frozen_res or target_res.is_relative_to(frozen_res):
+                return f"Refused backlog output path resolving inside frozen_tree: {target}"
+        except OSError as exc:
+            return f"Failed validating backlog output path {target}: {exc}"
+    return None
+
+
+def _backlog_entry_dedup_key(item: dict[str, Any]) -> tuple[str, str, str, int]:
+    line_raw = item.get("line_start", 0)
+    line_num = line_raw if is_strict_int(line_raw) else 0
+    return (
+        _normalize_finding_path(item.get("file", "")),
+        str(item.get("category", "")).strip().lower(),
+        _normalize_title(str(item.get("title", ""))),
+        line_num,
+    )
+
+
+def _persist_backlog_findings(
+    target: Path,
+    deferred_findings: list[dict[str, Any]],
+    *,
+    scope_freeze_base_sha: str,
+    revision_sha: str,
+    deferred_at_utc: str,
+    frozen_tree: Path | None = None,
+) -> str | None:
+    """Atomically append and deduplicate deferred findings in ``backlog-findings.json``."""
+    safe_err = _validate_backlog_target_safe(target, frozen_tree)
+    if safe_err:
+        return safe_err
+
+    dedup_map: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    if target.exists():
+        if not target.is_file():
+            return f"Backlog path exists and is not a regular file: {target}"
+        try:
+            existing_raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return f"Corrupt existing backlog-findings.json at {target}: {exc}"
+        if not isinstance(existing_raw, dict) or not isinstance(existing_raw.get("findings"), list):
+            return f"Invalid backlog-findings.json structure at {target}: expected object with 'findings' list."
+        for item in existing_raw["findings"]:
+            if not isinstance(item, dict):
+                return f"Invalid non-dict entry in backlog-findings.json at {target}."
+            dedup_map[_backlog_entry_dedup_key(item)] = item
+
+    for finding in deferred_findings:
+        entry = dict(finding)
+        entry["scope_freeze_base_sha"] = scope_freeze_base_sha
+        entry["revision_sha"] = revision_sha
+        entry["deferred_at_utc"] = deferred_at_utc
+        key = _backlog_entry_dedup_key(entry)
+        if key not in dedup_map:
+            dedup_map[key] = entry
+
+    payload = {
+        "schema_version": 1,
+        "updated_at_utc": deferred_at_utc,
+        "deferred_at_utc": deferred_at_utc,
+        "revision_sha": revision_sha,
+        "scope_freeze_base_sha": scope_freeze_base_sha,
+        "findings": list(dedup_map.values()),
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=".backlog-findings-",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(json.dumps(payload, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return f"Failed writing backlog-findings.json at {target}: {exc}"
+    return None
+
+
 def _finding_dedup_key(f: dict[str, Any]) -> tuple[str, int, str, str]:
     line_raw = f.get("line_start", 0)
     line_num = line_raw if is_strict_int(line_raw) else 0
@@ -1915,6 +2392,14 @@ def consolidate_reviews(
     repo_root: Path | None = None,
     verify_reproduction: bool = True,
     repro_timeout_sec: float = 60.0,
+    scope_freeze_base_sha: str | None = None,
+    prior_reviews: Sequence[dict[str, Any]] | None = None,
+    ledger_data: dict[str, Any] | None = None,
+    backlog_out: Path | None = None,
+    out_dir: Path | None = None,
+    root_run_dir: Path | None = None,
+    attempt_roots: Sequence[Path] | None = None,
+    write_backlog: bool = True,
 ) -> dict[str, Any]:
     """Consolidate two independent review passes on ``expected_sha``."""
     errors: list[str] = []
@@ -1932,8 +2417,12 @@ def consolidate_reviews(
             "independent_contexts": False,
             "review_gate_status": "BLOCKED",
             "blocking_open_count": 0,
+            "deferred_backlog_count": 0,
             "unsupported_count": 0,
             "advisory_count": 0,
+            "scope_freeze_applied": False,
+            "scope_freeze_base_sha": None,
+            "backlog_path": None,
             "consolidated_findings": [],
             "test_quality_issues": [],
             "unverified_areas": [],
@@ -1991,8 +2480,12 @@ def consolidate_reviews(
             "pass2_verdict": pass2_data.get("verdict"),
             "review_gate_status": "BLOCKED",
             "blocking_open_count": 0,
+            "deferred_backlog_count": 0,
             "unsupported_count": 0,
             "advisory_count": 0,
+            "scope_freeze_applied": False,
+            "scope_freeze_base_sha": None,
+            "backlog_path": None,
             "consolidated_findings": [],
             "test_quality_issues": [],
             "unverified_areas": [],
@@ -2090,10 +2583,6 @@ def consolidate_reviews(
                     f["blocking"] = False
                     f["status"] = "UNSUPPORTED"
 
-    blocking_open_count = sum(1 for f in findings_list if f["blocking"] and f["status"] == "OPEN")
-    unsupported_count = sum(1 for f in findings_list if f["status"] == "UNSUPPORTED")
-    advisory_count = sum(1 for f in findings_list if not f["blocking"])
-
     for label, payload in (("Pass 1", pass1_data), ("Pass 2", pass2_data)):
         if payload.get("verdict") == "CHANGES_REQUESTED":
             p_findings = payload.get("findings", [])
@@ -2106,6 +2595,91 @@ def consolidate_reviews(
                     f"{label} reported CHANGES_REQUESTED without any blocking finding (critical/high/medium)."
                 )
 
+    prior_pkt_shas, _ = _extract_packet_prior_g4_shas(ledger_data)
+    norm_expected_sha = str(expected_sha).strip().lower()
+    distinct_prior_shas = [s for s in prior_pkt_shas if s != norm_expected_sha]
+    raw_g4_pkt = ledger_data.get("g4_rounds_in_packet", 0) if isinstance(ledger_data, dict) else 0
+    g4_pkt = int(raw_g4_pkt) if is_strict_int(raw_g4_pkt) else 0
+
+    candidate_prev_sha: str | None = None
+    if scope_freeze_base_sha is not None:
+        candidate_prev_sha = scope_freeze_base_sha
+    elif isinstance(ledger_data, dict) and g4_pkt >= 1 and distinct_prior_shas:
+        candidate_prev_sha = distinct_prior_shas[-1]
+
+    scope_freeze_applied = False
+    effective_sf_base_sha: str | None = None
+    backlog_path_str: str | None = None
+    generated_at_utc = datetime.now(timezone.utc).isoformat()
+
+    if candidate_prev_sha is not None:
+        backlog_target = _resolve_backlog_out_path(
+            backlog_out=backlog_out,
+            root_run_dir=root_run_dir,
+            out_dir=out_dir,
+        )
+        if backlog_target is not None:
+            safe_err = _validate_backlog_target_safe(backlog_target, frozen_tree)
+            if safe_err:
+                errors.append(safe_err)
+        diff_intervals, norm_prev, diff_err = _compute_scope_freeze_diff_intervals(
+            repo_root or REPO_ROOT,
+            candidate_prev_sha,
+            expected_sha,
+        )
+        if diff_err:
+            errors.append(diff_err)
+        elif not errors and norm_prev is not None:
+            all_prior_reviews: list[dict[str, Any]] = list(prior_reviews or ())
+            if attempt_roots and distinct_prior_shas:
+                all_prior_reviews.extend(
+                    _discover_packet_prior_reviews(attempt_roots, set(distinct_prior_shas))
+                )
+            prior_findings = _collect_prior_findings(all_prior_reviews)
+            scope_freeze_applied = True
+            effective_sf_base_sha = norm_prev
+            for f in findings_list:
+                if f.get("status") != "OPEN" or f.get("blocking") is not True:
+                    continue
+                if _is_critical_prop_firm_or_secret_finding(f):
+                    continue
+                if _matches_prior_finding(f, prior_findings):
+                    continue
+                if _intersects_diff_intervals(f, diff_intervals):
+                    continue
+                f["status"] = "DEFERRED_BACKLOG"
+                f["blocking"] = False
+                f["deferred_reason"] = "outside_round2_fix_diff"
+
+    blocking_open_count = sum(1 for f in findings_list if f["blocking"] and f["status"] == "OPEN")
+    deferred_backlog_items = [f for f in findings_list if f["status"] == "DEFERRED_BACKLOG"]
+    deferred_backlog_count = len(deferred_backlog_items)
+    unsupported_count = sum(1 for f in findings_list if f["status"] == "UNSUPPORTED")
+    advisory_count = sum(1 for f in findings_list if not f["blocking"])
+
+    if deferred_backlog_items and not errors and effective_sf_base_sha is not None:
+        backlog_target = _resolve_backlog_out_path(
+            backlog_out=backlog_out,
+            root_run_dir=root_run_dir,
+            out_dir=out_dir,
+        )
+        if backlog_target is not None:
+            if write_backlog:
+                b_err = _persist_backlog_findings(
+                    backlog_target,
+                    deferred_backlog_items,
+                    scope_freeze_base_sha=effective_sf_base_sha,
+                    revision_sha=expected_sha,
+                    deferred_at_utc=generated_at_utc,
+                    frozen_tree=frozen_tree,
+                )
+                if b_err:
+                    errors.append(b_err)
+                else:
+                    backlog_path_str = str(backlog_target)
+            else:
+                backlog_path_str = str(backlog_target)
+
     p1_tqi = pass1_data.get("test_quality_issues") if isinstance(pass1_data.get("test_quality_issues"), list) else []
     p2_tqi = pass2_data.get("test_quality_issues") if isinstance(pass2_data.get("test_quality_issues"), list) else []
     p1_unv = pass1_data.get("unverified_areas") if isinstance(pass1_data.get("unverified_areas"), list) else []
@@ -2116,6 +2690,9 @@ def consolidate_reviews(
 
     if errors:
         gate_status = "BLOCKED"
+        scope_freeze_applied = False
+        effective_sf_base_sha = None
+        backlog_path_str = None
     elif blocking_open_count == 0:
         gate_status = "PASSED"
     else:
@@ -2123,15 +2700,19 @@ def consolidate_reviews(
 
     return {
         "revision_sha": expected_sha,
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "generated_at_utc": generated_at_utc,
         "passes_completed": 2,
         "independent_contexts": independent_contexts,
         "pass1_verdict": pass1_data.get("verdict"),
         "pass2_verdict": pass2_data.get("verdict"),
         "review_gate_status": gate_status,
         "blocking_open_count": blocking_open_count,
+        "deferred_backlog_count": deferred_backlog_count,
         "unsupported_count": unsupported_count,
         "advisory_count": advisory_count,
+        "scope_freeze_applied": scope_freeze_applied,
+        "scope_freeze_base_sha": effective_sf_base_sha,
+        "backlog_path": backlog_path_str,
         "consolidated_findings": findings_list,
         "test_quality_issues": test_issues,
         "unverified_areas": unverified,
@@ -2170,9 +2751,15 @@ def render_consolidated_markdown(report: dict[str, Any]) -> str:
             f"(independent contexts: `{report['independent_contexts']}`)"
         ),
         f"- **Blocking Open Findings**: `{report['blocking_open_count']}`",
+        f"- **Deferred Backlog Findings**: `{report.get('deferred_backlog_count', 0)}`",
         f"- **Unsupported (Non-Blocking) Findings**: `{report.get('unsupported_count', 0)}`",
         f"- **Advisory Findings**: `{report['advisory_count']}`",
+        f"- **Scope Freeze Applied**: `{bool(report.get('scope_freeze_applied', False))}`",
     ]
+    if report.get("scope_freeze_base_sha"):
+        lines.append(f"- **Scope Freeze Base SHA**: `{report['scope_freeze_base_sha']}`")
+    if report.get("backlog_path"):
+        lines.append(f"- **Backlog Path**: `{report['backlog_path']}`")
     if report.get("pass1_backend") or report.get("pass2_backend"):
         p1_b = report.get("pass1_backend") or "none"
         p1_m = report.get("pass1_model") or "none"
@@ -2215,6 +2802,16 @@ def render_consolidated_markdown(report: dict[str, Any]) -> str:
                 repro_res = uf.get("reproduction_result") or {}
                 reason = repro_res.get("reason") or "unverified reproduction"
                 lines.append(f"- `{uf['id']}` (`{uf['severity']}`): {reason}")
+        deferred_items = [
+            f for f in report["consolidated_findings"] if f.get("status") == "DEFERRED_BACKLOG"
+        ]
+        if deferred_items:
+            lines.extend(["", "### Deferred Backlog Findings (Scope Freeze)", ""])
+            for df in deferred_items:
+                reason = df.get("deferred_reason") or "outside_round2_fix_diff"
+                lines.append(
+                    f"- `{df['id']}` (`{df['severity']}`, `{df['file']}:{df['line_start']}`): {reason}"
+                )
         lines.append("")
 
     if report["test_quality_issues"]:
@@ -2721,6 +3318,25 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional frozen snapshot directory for reproduction verification in --consolidate-only.",
     )
+    parser.add_argument(
+        "--scope-freeze-base-sha",
+        type=str,
+        default=None,
+        help="Optional prior G4 candidate SHA for Round 2+ scope freeze diff.",
+    )
+    parser.add_argument(
+        "--prior-review",
+        action="append",
+        type=Path,
+        default=None,
+        help="Repeatable path to prior consolidated-review.json in the same packet_version.",
+    )
+    parser.add_argument(
+        "--backlog-out",
+        type=Path,
+        default=None,
+        help="Optional output path for deferred backlog-findings.json (never inside frozen_tree).",
+    )
     parser.add_argument("--fail-on-blocking", action="store_true")
     return parser
 
@@ -2838,6 +3454,64 @@ def _should_enforce_g4_caps(
     ):
         return False
     return True
+
+
+def _resolve_scope_freeze_context(
+    args: argparse.Namespace,
+    *,
+    git_top: Path,
+    out_dir: Path,
+    ledger_path: Path | None = None,
+    tracker_path: Path | None = None,
+) -> tuple[dict[str, Any] | None, Path | None, list[Path], str | None]:
+    """Load optional ledger and derive root_run_dir and attempt_roots for H2 scope freeze."""
+    eff_ledger_path = ledger_path or _resolve_g4_ledger_path(args, git_top)
+    if args.ledger is not None and (eff_ledger_path is None or not eff_ledger_path.is_file()):
+        return None, None, [], f"Ledger not found at {args.ledger}."
+
+    ledger_data: dict[str, Any] | None = None
+    if eff_ledger_path is not None and eff_ledger_path.is_file():
+        try:
+            ledger_data = task_runner.load_ledger(eff_ledger_path, repo_root=git_top)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            return None, None, [], f"Invalid ledger.json at {eff_ledger_path}: {exc}"
+
+    root_id: str | None = None
+    if isinstance(ledger_data, dict) and isinstance(ledger_data.get("root_task_id"), str):
+        root_id = str(ledger_data["root_task_id"]).strip() or None
+    if root_id is None:
+        packet_cand = args.task_packet or (git_top / "harness" / "runs" / args.task_id / "packet.md")
+        root_id = task_runner.extract_root_task_id(task_packet=packet_cand)
+
+    if eff_ledger_path is not None:
+        root_run_dir: Path | None = eff_ledger_path.parent
+    elif tracker_path is not None:
+        root_run_dir = tracker_path.parent
+    elif out_dir.parent.name == "attempts":
+        root_run_dir = out_dir.parent.parent
+    else:
+        root_run_dir = out_dir
+
+    raw_roots: list[Path] = [git_top / "harness" / "runs" / args.task_id / "attempts"]
+    if eff_ledger_path is not None:
+        raw_roots.append(eff_ledger_path.parent / "attempts")
+    if tracker_path is not None:
+        raw_roots.append(tracker_path.parent / "attempts")
+    if out_dir.parent.name == "attempts":
+        raw_roots.append(out_dir.parent)
+    if root_id:
+        raw_roots.append(git_top / "harness" / "runs" / root_id / "attempts")
+        for sib_dir in task_runner.discover_child_runs_for_root(root_id, repo_root=git_top):
+            raw_roots.append(sib_dir / "attempts")
+
+    attempt_roots: list[Path] = []
+    seen: set[str] = set()
+    for p in raw_roots:
+        key = os.path.abspath(p)
+        if key not in seen:
+            seen.add(key)
+            attempt_roots.append(Path(key))
+    return ledger_data, root_run_dir, attempt_roots, None
 
 
 def _resolve_g4_ledger_path(args: argparse.Namespace, git_top: Path) -> Path | None:
@@ -4445,6 +5119,26 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     candidate_sha = info["candidate_sha"]
+    explicit_prior_reviews, explicit_prior_errs = _load_explicit_prior_reviews(args.prior_review)
+    if args.consolidate_only is None:
+        if explicit_prior_errs:
+            print(
+                f"[codex_room_review] BLOCKED: {'; '.join(explicit_prior_errs)}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.scope_freeze_base_sha is not None:
+            _, _, sf_pre_err = _compute_scope_freeze_diff_intervals(
+                git_top, args.scope_freeze_base_sha, candidate_sha
+            )
+            if sf_pre_err:
+                print(f"[codex_room_review] BLOCKED: {sf_pre_err}", file=sys.stderr)
+                return 2
+        if args.backlog_out is not None:
+            b_safe_err = _validate_backlog_target_safe(args.backlog_out, None)
+            if b_safe_err:
+                print(f"[codex_room_review] BLOCKED: {b_safe_err}", file=sys.stderr)
+                return 2
     if args.out_dir is not None:
         out_dir = args.out_dir.resolve()
     else:
@@ -4534,6 +5228,8 @@ def main(argv: list[str] | None = None) -> int:
             active_reservation_id=active_reservation_id,
             reservation_meta=reservation_meta,
             abort_ctx=abort_ctx,
+            explicit_prior_reviews=explicit_prior_reviews,
+            explicit_prior_errs=explicit_prior_errs,
         )
 
     try:
@@ -4670,6 +5366,8 @@ def _execute_after_preflight(
     active_reservation_id: str | None,
     reservation_meta: dict[str, Any] | None = None,
     abort_ctx: dict[str, Any] | None = None,
+    explicit_prior_reviews: list[dict[str, Any]] | None = None,
+    explicit_prior_errs: list[str] | None = None,
 ) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     lock_path = out_dir / ".review-attempt.lock"
@@ -4741,6 +5439,14 @@ def _execute_after_preflight(
             else:
                 eff_frozen_tree = Path(frozen_meta["dest_dir"])
 
+            if explicit_prior_errs:
+                raise ValueError("; ".join(explicit_prior_errs))
+            sf_ledger, sf_root_dir, sf_attempt_roots, sf_ctx_err = _resolve_scope_freeze_context(
+                args, git_top=git_top, out_dir=out_dir
+            )
+            if sf_ctx_err:
+                raise ValueError(sf_ctx_err)
+
             report = consolidate_reviews(
                 p1_data,
                 p2_data,
@@ -4748,6 +5454,13 @@ def _execute_after_preflight(
                 frozen_tree=eff_frozen_tree,
                 repo_root=git_top,
                 verify_reproduction=True,
+                scope_freeze_base_sha=args.scope_freeze_base_sha,
+                prior_reviews=explicit_prior_reviews,
+                ledger_data=sf_ledger,
+                backlog_out=args.backlog_out,
+                out_dir=out_dir,
+                root_run_dir=sf_root_dir,
+                attempt_roots=sf_attempt_roots,
             )
             post_label = "--frozen-tree" if args.frozen_tree is not None else "frozen-src snapshot"
             _, post_err = _verify_frozen_tree_integrity(
@@ -4771,8 +5484,12 @@ def _execute_after_preflight(
                 "independent_contexts": False,
                 "review_gate_status": "BLOCKED",
                 "blocking_open_count": 0,
+                "deferred_backlog_count": 0,
                 "unsupported_count": 0,
                 "advisory_count": 0,
+                "scope_freeze_applied": False,
+                "scope_freeze_base_sha": None,
+                "backlog_path": None,
                 "consolidated_findings": [],
                 "test_quality_issues": [],
                 "unverified_areas": [],
@@ -5021,6 +5738,19 @@ def _execute_after_preflight(
 
     def _finalize_and_exit() -> int:
         _sync_abort_ctx()
+        sf_ledger, sf_root_dir, sf_attempt_roots, sf_ctx_err = _resolve_scope_freeze_context(
+            args,
+            git_top=git_top,
+            out_dir=out_dir,
+            ledger_path=active_ledger_path,
+            tracker_path=active_tracker_path,
+        )
+        if explicit_prior_errs:
+            for p_err in explicit_prior_errs:
+                if p_err not in stage_extra_errors:
+                    stage_extra_errors.append(p_err)
+        if sf_ctx_err and sf_ctx_err not in stage_extra_errors:
+            stage_extra_errors.append(sf_ctx_err)
         report = consolidate_reviews(
             states["pass1"].payload,
             states["pass2"].payload,
@@ -5028,6 +5758,14 @@ def _execute_after_preflight(
             frozen_tree=frozen_src_dir,
             repo_root=git_top,
             verify_reproduction=True,
+            scope_freeze_base_sha=args.scope_freeze_base_sha,
+            prior_reviews=explicit_prior_reviews,
+            ledger_data=sf_ledger,
+            backlog_out=args.backlog_out,
+            out_dir=out_dir,
+            root_run_dir=sf_root_dir,
+            attempt_roots=sf_attempt_roots,
+            write_backlog=False,
         )
         if forced_gate_status:
             report["review_gate_status"] = forced_gate_status
@@ -5049,6 +5787,10 @@ def _execute_after_preflight(
                 "Read-only violation: candidate.patch changed during review."
             )
             report["review_gate_status"] = "BLOCKED"
+        if report.get("review_gate_status") in {"BLOCKED", "BLOCKED_AUTH", "BLOCKED_INFRA"}:
+            report["backlog_path"] = None
+            report["scope_freeze_applied"] = False
+            report["scope_freeze_base_sha"] = None
         report["frozen_tree_sha256"] = frozen_meta["frozen_tree_sha256"]
         report["candidate_patch_path"] = frozen_meta["patch_path"]
         report["worktree_dirty_at_review"] = info["worktree_dirty"]
@@ -5089,6 +5831,32 @@ def _execute_after_preflight(
         wrote_box = [False]
 
         def _do_write_outputs() -> bool:
+            if report.get("review_gate_status") not in {"BLOCKED", "BLOCKED_AUTH", "BLOCKED_INFRA"}:
+                deferred_items = [
+                    f
+                    for f in report.get("consolidated_findings", [])
+                    if isinstance(f, dict) and f.get("status") == "DEFERRED_BACKLOG"
+                ]
+                b_path_str = report.get("backlog_path")
+                b_base_sha = report.get("scope_freeze_base_sha")
+                if deferred_items and isinstance(b_path_str, str) and b_path_str and isinstance(b_base_sha, str) and b_base_sha:
+                    b_err = _persist_backlog_findings(
+                        Path(b_path_str),
+                        deferred_items,
+                        scope_freeze_base_sha=b_base_sha,
+                        revision_sha=candidate_sha,
+                        deferred_at_utc=str(report.get("generated_at_utc") or datetime.now(timezone.utc).isoformat()),
+                        frozen_tree=frozen_src_dir,
+                    )
+                    if b_err:
+                        report["review_gate_status"] = "BLOCKED"
+                        report["backlog_path"] = None
+                        if b_err not in report.setdefault("errors", []):
+                            report["errors"].append(b_err)
+                        wrote_box[0] = False
+                        return False
+            else:
+                report["backlog_path"] = None
             ok = _write_once_outputs(out_dir, report)
             wrote_box[0] = ok
             if not ok:

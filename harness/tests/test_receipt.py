@@ -6857,6 +6857,248 @@ def test_h1_v2_receipt_enforces_strict_reproduction_schema_on_unsupported_and_op
         assert any("reproduction" in b.lower() for b in res_open["blockers"])
 
 
+def test_h2_receipt_accepts_valid_round2_deferred_backlog_and_round1_without_h2_fields() -> None:
+    """H2: Valid Round 2+ DEFERRED_BACKLOG passes G5 and records count; Round 1 without H2 fields still passes."""
+    base = "1" * 40
+    r1_sha = "2" * 40
+    r2_sha = "3" * 40
+
+    # 1. Valid Round 1 PASSED review without H2 keys evaluates normally.
+    res_r1 = evaluate_receipt(
+        task_id="H2-R1-COMPAT",
+        phase=1,
+        base_sha=base,
+        candidate_sha=r1_sha,
+        verifier_data=_verifier(r1_sha),
+        review_data=_review(r1_sha),
+    )
+    assert res_r1["conclusion"] == "VERIFIED"
+    assert res_r1["review_summary"]["deferred_backlog_findings"] == 0
+
+    # 2. Valid Round 2+ DEFERRED_BACKLOG with Round 2+ ledger -> VERIFIED.
+    r2_review = {
+        "revision_sha": r2_sha,
+        "passes_completed": 2,
+        "independent_contexts": True,
+        "review_gate_status": "PASSED",
+        "scope_freeze_applied": True,
+        "scope_freeze_base_sha": r1_sha,
+        "deferred_backlog_count": 1,
+        "consolidated_findings": [
+            {
+                "id": "P1-DEF-1",
+                "severity": "high",
+                "blocking": False,
+                "status": "DEFERRED_BACKLOG",
+                "deferred_reason": "outside_round2_fix_diff",
+                "title": "Pre-existing bug in untouched module",
+                "evidence": "backend/app/untouched.py:12",
+            }
+        ],
+    }
+    r2_ledger = {
+        "schema_version": 2,
+        "root_task_id": "H2-R2-OK",
+        "task_id": "H2-R2-OK",
+        "packet_version": 1,
+        "base_sha": base,
+        "candidate_sha": r2_sha,
+        "state": "READY_FOR_ACCEPTANCE",
+        "g4_rounds_total": 2,
+        "g4_rounds_in_packet": 2,
+        "g4_invocations_by_sha": {r1_sha: 1, r2_sha: 1},
+        "total_candidates": 2,
+        "candidates_in_packet": 2,
+        "spent_api_equiv_usd": 0.1,
+        "budget_limit_usd": 6.0,
+        "active_g4_reservations": {},
+        "events": [
+            {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}},
+            {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+        ],
+    }
+    res_r2 = evaluate_receipt(
+        task_id="H2-R2-OK",
+        phase=1,
+        base_sha=base,
+        candidate_sha=r2_sha,
+        verifier_data=_verifier(r2_sha),
+        review_data=r2_review,
+        ledger_data=r2_ledger,
+    )
+    assert res_r2["conclusion"] == "VERIFIED"
+    assert res_r2["review_summary"]["deferred_backlog_findings"] == 1
+    assert res_r2["review_summary"]["unresolved_blocking"] == []
+
+
+def test_h2_receipt_fails_closed_on_spoofed_or_invalid_deferred_backlog() -> None:
+    """H2: Round 1, spoofed scope_freeze metadata, blocking=True, or critical SEC-001/002 DEFERRED_BACKLOG must BLOCK."""
+    base = "1" * 40
+    r1_sha = "2" * 40
+    r2_sha = "3" * 40
+
+    def _base_r2_ledger(g4_pkt: int = 2, events: list[dict] | None = None) -> dict:
+        return {
+            "schema_version": 2,
+            "root_task_id": "H2-GUARD",
+            "task_id": "H2-GUARD",
+            "packet_version": 1,
+            "base_sha": base,
+            "candidate_sha": r2_sha,
+            "state": "READY_FOR_ACCEPTANCE",
+            "g4_rounds_total": g4_pkt,
+            "g4_rounds_in_packet": g4_pkt,
+            "g4_invocations_by_sha": {r2_sha: 1},
+            "total_candidates": 2,
+            "candidates_in_packet": 2,
+            "spent_api_equiv_usd": 0.1,
+            "budget_limit_usd": 6.0,
+            "active_g4_reservations": {},
+            "events": (
+                events
+                if events is not None
+                else [
+                    {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}},
+                    {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+                ]
+            ),
+        }
+
+    def _deferred_finding(**overrides: object) -> dict:
+        item: dict = {
+            "id": "P1-DEF",
+            "severity": "high",
+            "blocking": False,
+            "status": "DEFERRED_BACKLOG",
+            "title": "Out of diff issue",
+            "evidence": "backend/app/untouched.py:10",
+            "plan_ref": "F02",
+        }
+        item.update(overrides)
+        return item
+
+    # 1. Round 1 ledger (g4_rounds_in_packet == 1) with DEFERRED_BACKLOG -> BLOCKED
+    res_r1_blocked = evaluate_receipt(
+        task_id="H2-GUARD",
+        phase=1,
+        base_sha=base,
+        candidate_sha=r2_sha,
+        verifier_data=_verifier(r2_sha),
+        review_data={
+            "revision_sha": r2_sha,
+            "passes_completed": 2,
+            "independent_contexts": True,
+            "review_gate_status": "PASSED",
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": r1_sha,
+            "consolidated_findings": [_deferred_finding()],
+        },
+        ledger_data=_base_r2_ledger(
+            g4_pkt=1,
+            events=[{"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}}],
+        ),
+    )
+    assert res_r1_blocked["conclusion"] == "BLOCKED"
+
+    # 2. Post-replan forged g4_rounds_in_packet=2 without distinct prior SHA in current packet_version -> BLOCKED
+    res_replan_forged = evaluate_receipt(
+        task_id="H2-GUARD",
+        phase=1,
+        base_sha=base,
+        candidate_sha=r2_sha,
+        verifier_data=_verifier(r2_sha),
+        review_data={
+            "revision_sha": r2_sha,
+            "passes_completed": 2,
+            "independent_contexts": True,
+            "review_gate_status": "PASSED",
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": r1_sha,
+            "consolidated_findings": [_deferred_finding()],
+        },
+        ledger_data=_base_r2_ledger(
+            g4_pkt=2,
+            events=[
+                {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}},
+                {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
+                {"kind": "G4_PASSED", "detail": {"candidate_sha": r2_sha}},
+            ],
+        ),
+    )
+    assert res_replan_forged["conclusion"] == "BLOCKED"
+
+    # 3. Spoofed review metadata & non-deferrable findings -> BLOCKED
+    bad_review_variants = [
+        {
+            "scope_freeze_applied": False,
+            "scope_freeze_base_sha": r1_sha,
+            "consolidated_findings": [_deferred_finding()],
+        },
+        {
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": None,
+            "consolidated_findings": [_deferred_finding()],
+        },
+        {
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": r2_sha,
+            "consolidated_findings": [_deferred_finding()],
+        },
+        {
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": "bad-sha",
+            "consolidated_findings": [_deferred_finding()],
+        },
+        {
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": r1_sha,
+            "consolidated_findings": [_deferred_finding(blocking=True)],
+        },
+        {
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": r1_sha,
+            "consolidated_findings": [
+                _deferred_finding(
+                    id="P2-SEC1",
+                    severity="critical",
+                    title="SEC-001 order placement via /api/Order/place",
+                    plan_ref="SEC-001",
+                )
+            ],
+        },
+        {
+            "scope_freeze_applied": True,
+            "scope_freeze_base_sha": r1_sha,
+            "consolidated_findings": [
+                _deferred_finding(
+                    id="P2-SEC2",
+                    severity="critical",
+                    title="TOPSTEPX_API_KEY exposed in browser localStorage",
+                    plan_ref="SEC-002",
+                )
+            ],
+        },
+    ]
+    for idx, variant in enumerate(bad_review_variants):
+        res_bad = evaluate_receipt(
+            task_id="H2-GUARD",
+            phase=1,
+            base_sha=base,
+            candidate_sha=r2_sha,
+            verifier_data=_verifier(r2_sha),
+            review_data={
+                "revision_sha": r2_sha,
+                "passes_completed": 2,
+                "independent_contexts": True,
+                "review_gate_status": "PASSED",
+                **variant,
+            },
+            ledger_data=_base_r2_ledger(),
+        )
+        assert res_bad["conclusion"] == "BLOCKED", f"Variant {idx} was not BLOCKED: {res_bad}"
+
+
+
 
 
 

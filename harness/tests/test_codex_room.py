@@ -10201,6 +10201,515 @@ def test_h1_v2_consolidate_only_fails_closed_if_frozen_tree_mutated_during_repro
     assert any("mismatch" in e.lower() or "read-only" in e.lower() for e in rep_default["errors"])
 
 
+def _git_commit_file(repo_dir: Path, rel_path: str, content: str, message: str) -> str:
+    target = repo_dir / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", message], check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _h2_failing_repro(rel_test_path: str = "tests/test_repro.py", pat: str = "h2_repro_fail") -> dict[str, Any]:
+    return {
+        "kind": "pytest",
+        "command": f"pytest {rel_test_path} -q",
+        "expected_failure_pattern": pat,
+    }
+
+
+def test_h2_round1_does_not_defer_verified_out_of_diff_finding(tmp_path: Path) -> None:
+    """H2: Round 1 (including post-REPLAN_APPLIED Round 1) keeps all verified blocking findings OPEN."""
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_r1")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    _git_commit_file(
+        repo_dir,
+        "backend/app/untouched.py",
+        "\n".join(f"line_{i} = {i}" for i in range(1, 25)) + "\n",
+        "add untouched",
+    )
+    r1_sha = _git_commit_file(
+        repo_dir,
+        "backend/app/changed.py",
+        "def ok() -> int:\n    return 1\n",
+        "round 1 candidate",
+    )
+
+    finding = _sample_finding(
+        "P1-R1",
+        "high",
+        "Out-of-diff finding in Round 1",
+        file="backend/app/untouched.py",
+        line=10,
+        reproduction=_h2_failing_repro(),
+    )
+    replan_round1_ledger = {
+        "packet_version": 2,
+        "g4_rounds_in_packet": 0,
+        "events": [
+            {"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": base_sha}},
+            {"kind": "REPLAN_APPLIED", "detail": {"packet_version": 2}},
+        ],
+    }
+    report = consolidate_reviews(
+        _sample_pass(r1_sha, "correctness_and_tests", "CHANGES_REQUESTED", [finding]),
+        _sample_pass(r1_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r1_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=replan_round1_ledger,
+        out_dir=tmp_path / "runs" / "T-R1" / "attempts" / "att-1",
+    )
+    assert report["scope_freeze_applied"] is False
+    assert report["scope_freeze_base_sha"] is None
+    assert report["deferred_backlog_count"] == 0
+    assert report["backlog_path"] is None
+    assert report["blocking_open_count"] == 1
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert report["consolidated_findings"][0]["status"] == "OPEN"
+    assert report["consolidated_findings"][0]["blocking"] is True
+    assert not (tmp_path / "runs" / "T-R1" / "backlog-findings.json").exists()
+
+
+def test_h2_round2_admits_in_diff_and_pure_deletion_hunk_findings(tmp_path: Path) -> None:
+    """H2: Round 2 admits findings overlapping changed hunks including pure-deletion sites."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_indiff")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    (repo_dir / "backend" / "app").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "backend" / "app" / "mod.py").write_text(
+        "\n".join(f"x_{i} = {i}" for i in range(1, 21)) + "\n",
+        encoding="utf-8",
+    )
+    r1_sha = _git_commit_file(
+        repo_dir,
+        "backend/app/del_target.py",
+        "\n".join(f"d_{i} = {i}" for i in range(1, 11)) + "\n",
+        "round 1",
+    )
+
+    mod_lines = (repo_dir / "backend" / "app" / "mod.py").read_text(encoding="utf-8").splitlines()
+    mod_lines[14] = "x_15 = 999"
+    (repo_dir / "backend" / "app" / "mod.py").write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
+    del_lines = (repo_dir / "backend" / "app" / "del_target.py").read_text(encoding="utf-8").splitlines()
+    # Pure deletion of lines 4..6
+    r2_sha = _git_commit_file(
+        repo_dir,
+        "backend/app/del_target.py",
+        "\n".join([*del_lines[:3], *del_lines[6:]]) + "\n",
+        "round 2 fix + pure deletion",
+    )
+
+    f_mod = _sample_finding(
+        "P1-MOD",
+        "high",
+        "Regression in modified line",
+        file="backend/app/mod.py",
+        line=15,
+        reproduction=_h2_failing_repro(),
+    )
+    f_del = _sample_finding(
+        "P2-DEL",
+        "medium",
+        "Missing cleanup at deleted lines",
+        file="backend/app/del_target.py",
+        line=3,
+        reproduction=_h2_failing_repro(),
+    )
+    f_del["line_end"] = 4
+
+    report = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_mod]),
+        _sample_pass(r2_sha, "security_and_invariants", "CHANGES_REQUESTED", [f_del]),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+    )
+    assert report["scope_freeze_applied"] is True
+    assert report["scope_freeze_base_sha"] == r1_sha
+    assert report["blocking_open_count"] == 2
+    assert report["deferred_backlog_count"] == 0
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert all(f["status"] == "OPEN" and f["blocking"] is True for f in report["consolidated_findings"])
+
+
+def test_h2_round2_admits_regression_matching_prior_round_even_when_untouched(tmp_path: Path) -> None:
+    """H2: Findings matching Round 1 in the same packet_version stay OPEN even if untouched in Round 2."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_reg")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(
+        repo_dir,
+        "backend/app/legacy.py",
+        "\n".join(f"val_{i} = {i}" for i in range(1, 20)) + "\n",
+        "round 1",
+    )
+    r2_sha = _git_commit_file(
+        repo_dir,
+        "backend/app/other.py",
+        "other = 1\n",
+        "round 2 only touches other.py",
+    )
+
+    runs_dir = tmp_path / "harness" / "runs" / "T-REG"
+    r1_att = runs_dir / "attempts" / f"att1-{r1_sha[:12]}"
+    r1_att.mkdir(parents=True)
+    r1_finding = _sample_finding(
+        "P1-OLD-1",
+        "high",
+        "Unfixed auth bypass",
+        file="backend/app/legacy.py",
+        line=10,
+        reproduction=_h2_failing_repro(),
+    )
+    r1_report = {
+        "revision_sha": r1_sha,
+        "passes_completed": 2,
+        "independent_contexts": True,
+        "review_gate_status": "CHANGES_REQUESTED",
+        "consolidated_findings": [{**r1_finding, "status": "OPEN", "blocking": True}],
+    }
+    (r1_att / "consolidated-review.json").write_text(json.dumps(r1_report), encoding="utf-8")
+
+    # Round 2 raises same issue with shifted line (+2) and new ID on untouched legacy.py.
+    r2_finding = _sample_finding(
+        "P1-R2-NEWID",
+        "high",
+        "Unfixed auth bypass",
+        file="backend/app/legacy.py",
+        line=12,
+        reproduction=_h2_failing_repro(),
+    )
+    ledger_r2 = {
+        "packet_version": 1,
+        "g4_rounds_in_packet": 1,
+        "events": [{"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}}],
+    }
+    report = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [r2_finding]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_r2,
+        attempt_roots=[runs_dir / "attempts"],
+    )
+    assert report["scope_freeze_applied"] is True
+    assert report["scope_freeze_base_sha"] == r1_sha
+    assert report["blocking_open_count"] == 1
+    assert report["deferred_backlog_count"] == 0
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert report["consolidated_findings"][0]["status"] == "OPEN"
+
+
+def test_h2_round2_never_defers_critical_sec001_or_sec002_findings(tmp_path: Path) -> None:
+    """H2: Critical SEC-001 (Prop Firm) and SEC-002 (Zero-Secret) findings stay OPEN outside diff."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_sec")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/base.py", "ok = True\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fix.py", "fixed = True\n", "r2")
+
+    f_sec1 = _sample_finding(
+        "P2-SEC1",
+        "critical",
+        "SEC-001 order placement via /api/Order/place",
+        file="backend/app/topstep_client.py",
+        line=5,
+        reproduction=_h2_failing_repro(),
+    )
+    f_sec1["plan_ref"] = "SEC-001"
+    f_sec2 = _sample_finding(
+        "P2-SEC2",
+        "critical",
+        "TOPSTEPX_API_KEY exposed in frontend html",
+        file="frontend/src/cfg.ts",
+        line=8,
+        reproduction=_h2_failing_repro(),
+    )
+    f_sec2["plan_ref"] = "SEC-002"
+
+    # Helper sanity: non-critical SEC-001 and non-SEC critical are False
+    assert codex_room_review._is_critical_prop_firm_or_secret_finding(f_sec1) is True
+    assert codex_room_review._is_critical_prop_firm_or_secret_finding(f_sec2) is True
+    assert codex_room_review._is_critical_prop_firm_or_secret_finding({**f_sec1, "severity": "high"}) is False
+    assert codex_room_review._is_critical_prop_firm_or_secret_finding(
+        _sample_finding("P1-CRASH", "critical", "Unhandled crash in parser", file="backend/app/p.py")
+    ) is False
+
+    report = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(r2_sha, "security_and_invariants", "CHANGES_REQUESTED", [f_sec1, f_sec2]),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+    )
+    assert report["scope_freeze_applied"] is True
+    assert report["blocking_open_count"] == 2
+    assert report["deferred_backlog_count"] == 0
+    assert report["review_gate_status"] == "CHANGES_REQUESTED"
+    assert all(f["status"] == "OPEN" and f["blocking"] is True for f in report["consolidated_findings"])
+
+
+def test_h2_round2_defers_out_of_diff_finding_persists_and_dedups_backlog(tmp_path: Path) -> None:
+    """H2: Verified out-of-diff blocking findings defer to DEFERRED_BACKLOG, unverified stay UNSUPPORTED, and backlog dedups."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_defer")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(
+        repo_dir,
+        "backend/app/untouched.py",
+        "\n".join(f"u_{i} = {i}" for i in range(1, 40)) + "\n",
+        "r1",
+    )
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "fixed = 1\n", "r2")
+
+    f_high_ood = _sample_finding(
+        "P1-OOD-1",
+        "high",
+        "Pre-existing bug in untouched file",
+        file="backend/app/untouched.py",
+        line=10,
+        reproduction=_h2_failing_repro(),
+    )
+    f_med_ood = _sample_finding(
+        "P2-OOD-2",
+        "medium",
+        "Pre-existing medium issue",
+        file="backend/app/untouched.py",
+        line=20,
+        reproduction=_h2_failing_repro(),
+    )
+    f_unverified = _sample_finding(
+        "P1-UNVER",
+        "high",
+        "Unverified claim in untouched file",
+        file="backend/app/untouched.py",
+        line=30,
+        reproduction=None,
+    )
+
+    att2_dir = tmp_path / "runs" / "T-DEFER" / "attempts" / "att-2"
+    att2_dir.mkdir(parents=True)
+    report = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_high_ood, f_unverified]),
+        _sample_pass(r2_sha, "security_and_invariants", "CHANGES_REQUESTED", [f_med_ood]),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+        out_dir=att2_dir,
+    )
+    expected_backlog = tmp_path / "runs" / "T-DEFER" / "backlog-findings.json"
+    assert report["scope_freeze_applied"] is True
+    assert report["scope_freeze_base_sha"] == r1_sha
+    assert report["blocking_open_count"] == 0
+    assert report["deferred_backlog_count"] == 2
+    assert report["unsupported_count"] == 1
+    assert report["review_gate_status"] == "PASSED"
+    assert report["backlog_path"] == str(expected_backlog)
+    assert expected_backlog.is_file()
+
+    by_id = {f["id"]: f for f in report["consolidated_findings"]}
+    assert by_id["P1-OOD-1"]["status"] == "DEFERRED_BACKLOG"
+    assert by_id["P1-OOD-1"]["blocking"] is False
+    assert by_id["P1-OOD-1"]["deferred_reason"] == "outside_round2_fix_diff"
+    assert by_id["P2-OOD-2"]["status"] == "DEFERRED_BACKLOG"
+    assert by_id["P2-OOD-2"]["blocking"] is False
+    assert by_id["P1-UNVER"]["status"] == "UNSUPPORTED"
+    assert by_id["P1-UNVER"]["blocking"] is False
+
+    backlog_doc = json.loads(expected_backlog.read_text(encoding="utf-8"))
+    assert backlog_doc["scope_freeze_base_sha"] == r1_sha
+    assert backlog_doc["revision_sha"] == r2_sha
+    assert backlog_doc["deferred_at_utc"]
+    assert len(backlog_doc["findings"]) == 2
+
+    # Second call targeting same backlog_out deduplicates cleanly without inflating count.
+    consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_high_ood]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+        backlog_out=expected_backlog,
+    )
+    backlog_doc_2 = json.loads(expected_backlog.read_text(encoding="utf-8"))
+    assert len(backlog_doc_2["findings"]) == 2
+
+    # Refuses writing backlog inside frozen_tree (fail-closed BLOCKED).
+    bad_backlog = repo_dir / "backlog-findings.json"
+    rep_bad_path = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_high_ood]),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        scope_freeze_base_sha=r1_sha,
+        backlog_out=bad_backlog,
+    )
+    assert rep_bad_path["review_gate_status"] == "BLOCKED"
+    assert not bad_backlog.exists()
+
+
+def test_h2_consolidate_only_cli_with_scope_freeze_flags_and_fail_closed(tmp_path: Path) -> None:
+    """H2: --consolidate-only wires --scope-freeze-base-sha, --prior-review, --backlog-out and fails closed."""
+    repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_cli")
+    _git_commit_file(
+        repo_dir,
+        "tests/test_repro.py",
+        "def test_repro() -> None:\n    assert False, 'h2_repro_fail'\n",
+        "add repro",
+    )
+    r1_sha = _git_commit_file(repo_dir, "backend/app/untouched.py", "u = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/fixed.py", "f = 2\n", "r2")
+
+    f_ood = _sample_finding(
+        "P1-CLI-OOD",
+        "high",
+        "Out-of-diff finding",
+        file="backend/app/untouched.py",
+        line=1,
+        reproduction=_h2_failing_repro(),
+    )
+    f_ood["line_end"] = 1
+    p1_path = tmp_path / "p1.json"
+    p2_path = tmp_path / "p2.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "CHANGES_REQUESTED", [f_ood])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+
+    backlog_file = tmp_path / "custom-backlog.json"
+    out_pass = tmp_path / "out_pass"
+    rc_pass = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_pass),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--scope-freeze-base-sha",
+            r1_sha,
+            "--backlog-out",
+            str(backlog_file),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_pass == 0
+    rep_pass = json.loads((out_pass / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_pass["review_gate_status"] == "PASSED"
+    assert rep_pass["scope_freeze_applied"] is True
+    assert rep_pass["scope_freeze_base_sha"] == r1_sha
+    assert rep_pass["deferred_backlog_count"] == 1
+    assert rep_pass["backlog_path"] == str(backlog_file)
+    assert backlog_file.is_file()
+
+    # With --prior-review containing same finding, Round 2 admits it -> exit 1 under --fail-on-blocking.
+    prior_rev_path = tmp_path / "prior_r1.json"
+    prior_rev_path.write_text(
+        json.dumps(
+            {
+                "revision_sha": r1_sha,
+                "consolidated_findings": [{**f_ood, "status": "OPEN", "blocking": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_admit = tmp_path / "out_admit"
+    rc_admit = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_admit),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--scope-freeze-base-sha",
+            r1_sha,
+            "--prior-review",
+            str(prior_rev_path),
+            "--fail-on-blocking",
+        ]
+    )
+    assert rc_admit == 1
+    rep_admit = json.loads((out_admit / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_admit["review_gate_status"] == "CHANGES_REQUESTED"
+    assert rep_admit["blocking_open_count"] == 1
+    assert rep_admit["deferred_backlog_count"] == 0
+
+    # Fail-closed BLOCKED (exit 2) cases: invalid base SHA, same SHA, unreachable SHA, missing/corrupt prior review.
+    bad_prior = tmp_path / "bad_prior.json"
+    bad_prior.write_text("{not-json", encoding="utf-8")
+    fail_cases = [
+        (["--scope-freeze-base-sha", "not-a-sha"], "invalid_sha"),
+        (["--scope-freeze-base-sha", r2_sha], "same_sha"),
+        (["--scope-freeze-base-sha", "9" * 40], "unreachable_sha"),
+        (["--scope-freeze-base-sha", r1_sha, "--prior-review", str(tmp_path / "missing.json")], "missing_prior"),
+        (["--scope-freeze-base-sha", r1_sha, "--prior-review", str(bad_prior)], "corrupt_prior"),
+    ]
+    for extra_args, label in fail_cases:
+        out_err = tmp_path / f"out_{label}"
+        rc_err = codex_room_review.main(
+            [
+                "--commit",
+                r2_sha,
+                "--repo-root",
+                str(repo_dir),
+                "--out-dir",
+                str(out_err),
+                "--consolidate-only",
+                str(p1_path),
+                str(p2_path),
+                *extra_args,
+            ]
+        )
+        assert rc_err == 2, f"Expected exit 2 for {label}"
+        rep_err = json.loads((out_err / "consolidated-review.json").read_text(encoding="utf-8"))
+        assert rep_err["review_gate_status"] == "BLOCKED"
+
+
+
 
 
 
