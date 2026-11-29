@@ -555,6 +555,14 @@ export function ChartPane({
         bar,
       );
     }
+    const paneIndicators = useAgentStore.getState().indicatorsByPane[paneIdRef.current];
+    if (
+      paneIndicators !== undefined &&
+      paneIndicators.length > 0 &&
+      (bar.is_closed || paneIndicators.some((ind) => ind.confirmation_timing === "intrabar"))
+    ) {
+      void useAgentStore.getState().loadPaneIndicators(paneIdRef.current);
+    }
   }, [syncOverlayPrimitive]);
 
   useEffect(() => {

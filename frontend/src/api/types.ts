@@ -779,6 +779,7 @@ export interface AgentIndicatorLine {
 export interface AgentIndicatorMarker {
   time: number;
   detected_at_time?: number | undefined;
+  source_bar_refs?: number[] | undefined;
   direction: "bullish" | "bearish";
   position: "aboveBar" | "belowBar" | "inBar";
   shape: "arrowUp" | "arrowDown" | "circle" | "square";
@@ -798,6 +799,7 @@ export interface AgentIndicatorBox {
   start_time: number;
   end_time: number;
   detected_at_time?: number | undefined;
+  source_bar_refs?: number[] | undefined;
   mitigated?: boolean | undefined;
   invalidated?: boolean | undefined;
   label?: string | undefined;

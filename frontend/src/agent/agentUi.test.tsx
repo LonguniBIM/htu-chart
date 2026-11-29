@@ -20,6 +20,7 @@ import type {
   AgentValidateIndicatorResponse,
   AgentWorkspaceSnapshot,
   BarsResponse,
+  ContractsResponse,
   DrawingCommandRequest,
   DrawingCommandResponse,
   DrawingRecord,
@@ -28,8 +29,11 @@ import type {
   OhlcvBar,
   PaneConfig,
   RootSymbol,
+  StatusResponse,
+  WsBarUpdateMessage,
 } from "../api/types";
 import type { MarketWsClient } from "../api/wsClient";
+import { App } from "../App";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { useBacktestStore } from "../backtest/backtestStore";
 import { ChartPane } from "../chart/ChartPane";
@@ -160,6 +164,18 @@ vi.mock("lightweight-charts", () => {
   };
 });
 
+const fetchSessionMock = vi.fn<
+  (signal?: AbortSignal) => Promise<{ authenticated: boolean; csrf_token: string }>
+>();
+const fetchStatusMock = vi.fn<(signal?: AbortSignal) => Promise<StatusResponse>>();
+const listLayoutsMock = vi.fn<(signal?: AbortSignal) => Promise<LayoutRecord[]>>();
+const fetchContractsMock = vi.fn<
+  (
+    symbols?: readonly RootSymbol[],
+    live?: boolean,
+    signal?: AbortSignal,
+  ) => Promise<ContractsResponse>
+>();
 const fetchBarsMock = vi.fn<(params: FetchBarsParams, signal?: AbortSignal) => Promise<BarsResponse>>();
 const fetchDrawingsMock = vi.fn<
   (
@@ -235,6 +251,14 @@ vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
   return {
     ...actual,
+    fetchSession: (signal?: AbortSignal) => fetchSessionMock(signal),
+    fetchStatus: (signal?: AbortSignal) => fetchStatusMock(signal),
+    listLayouts: (signal?: AbortSignal) => listLayoutsMock(signal),
+    fetchContracts: (
+      symbols?: readonly RootSymbol[],
+      live?: boolean,
+      signal?: AbortSignal,
+    ) => fetchContractsMock(symbols, live, signal),
     fetchBars: (params: FetchBarsParams, signal?: AbortSignal) => fetchBarsMock(params, signal),
     fetchDrawings: (
       symbol: RootSymbol,
@@ -293,6 +317,49 @@ function makeFakeWsClient(): MarketWsClient {
   };
   return stub as unknown as MarketWsClient;
 }
+
+function createInteractiveFakeWsClient() {
+  const barListeners = new Set<(msg: WsBarUpdateMessage) => void>();
+  const stub = {
+    subscribe: vi.fn(() => vi.fn()),
+    onBarUpdate: vi.fn((listener: (msg: WsBarUpdateMessage) => void) => {
+      barListeners.add(listener);
+      return () => {
+        barListeners.delete(listener);
+      };
+    }),
+    onResyncRequired: vi.fn(() => vi.fn()),
+    onSubscribed: vi.fn(() => vi.fn()),
+    onConnectionState: vi.fn(() => vi.fn()),
+  };
+  return {
+    client: stub as unknown as MarketWsClient,
+    emitBarUpdate: (msg: WsBarUpdateMessage) => {
+      for (const listener of barListeners) {
+        listener(msg);
+      }
+    },
+  };
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const REAL_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 function makeBar(time: number, close: number): OhlcvBar {
   return {
@@ -526,6 +593,17 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           replay_cursor_time: null,
           selected_object_ids: [],
         },
+        {
+          pane_id: "pane-2",
+          root_symbol: "MNQ",
+          contract_id: "CON.F.US.MNQ.H26",
+          timeframe: "15m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
       ],
       updated_at_utc: 1700003600,
     };
@@ -544,6 +622,17 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           playback_mode: "replay",
           replay_cursor_time: null, // must normalize to playback_mode="live"
           visible_time_range: { from: 1700003600.8, to: 1700000000.2 }, // must sort & int-truncate
+          selected_object_ids: [],
+        },
+        {
+          pane_id: "pane-2",
+          root_symbol: "MNQ",
+          contract_id: "CON.F.US.MNQ.H26",
+          timeframe: "15m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
           selected_object_ids: [],
         },
       ],
@@ -579,6 +668,17 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           live_mode: false,
           playback_mode: "live",
           visible_time_range: { from: 1700000000, to: 1700003600 },
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+        {
+          pane_id: "pane-2",
+          root_symbol: "MNQ",
+          contract_id: "CON.F.US.MNQ.H26",
+          timeframe: "15m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
           replay_cursor_time: null,
           selected_object_ids: [],
         },
@@ -1058,7 +1158,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     unsubBad();
 
     const unsubGood = registerPaneCaptureProvider("pane-1", () => ({
-      imageDataUrl: "data:image/png;base64,AAAA",
+      imageDataUrl: REAL_PNG_DATA_URL,
       width: 640,
       height: 360,
     }));
@@ -1399,5 +1499,1029 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(useAgentStore.getState().sessionEpoch).toBe(prevEpoch + 1);
     expect(useAgentStore.getState().isOpen).toBe(false);
     expect(useAgentStore.getState().indicatorsByPane).toEqual({});
+  });
+
+  it("resets mitigated/invalidated on rewind and rejects invalid/future source_bar_refs on markers and boxes", () => {
+    /**
+     * Contract: filterAgentOutputsByReplayCursor resets mitigated/invalidated to false when
+     * box.end_time > cursorTime (while preserving them when box.end_time <= cursorTime), and
+     * rejects markers/boxes with future, non-finite, or non-array source_bar_refs.
+     * Defect caught: P1-04 future source_bar_refs leakage and P2-02 future mitigated/invalidated leak.
+     */
+    const cursor = 1700000600;
+    const out = filterAgentOutputsByReplayCursor(
+      {
+        lines: [],
+        markers: [
+          {
+            time: 1700000300,
+            detected_at_time: 1700000300,
+            source_bar_refs: [1700000000, 1700000300],
+            direction: "bullish",
+            position: "belowBar",
+            shape: "arrowUp",
+            color: "#26a69a",
+            text: "Valid Marker",
+          },
+          {
+            time: 1700000300,
+            detected_at_time: 1700000300,
+            source_bar_refs: [1700000000, 1700000900],
+            direction: "bullish",
+            position: "belowBar",
+            shape: "arrowUp",
+            color: "#26a69a",
+            text: "Future Ref Marker",
+          },
+          {
+            time: 1700000300,
+            detected_at_time: 1700000300,
+            source_bar_refs: [Number.NaN],
+            direction: "bullish",
+            position: "belowBar",
+            shape: "arrowUp",
+            color: "#26a69a",
+            text: "NaN Ref Marker",
+          },
+          {
+            time: 1700000300,
+            detected_at_time: 1700000300,
+            source_bar_refs: "bad" as unknown as number[],
+            direction: "bullish",
+            position: "belowBar",
+            shape: "arrowUp",
+            color: "#26a69a",
+            text: "Bad Ref Type Marker",
+          },
+        ],
+        boxes: [
+          {
+            kind: "fvg",
+            direction: "bullish",
+            top: 5010,
+            bottom: 5004,
+            midpoint: 5007,
+            start_time: 1700000000,
+            end_time: 1700001200,
+            detected_at_time: 1700000300,
+            source_bar_refs: [1700000000, 1700000300],
+            mitigated: true,
+            invalidated: true,
+            label: "Extended Clamped",
+          },
+          {
+            kind: "order_block",
+            direction: "bearish",
+            top: 5020,
+            bottom: 5015,
+            midpoint: 5017.5,
+            start_time: 1700000000,
+            end_time: 1700000600,
+            detected_at_time: 1700000300,
+            source_bar_refs: [1700000000, 1700000600],
+            mitigated: true,
+            invalidated: false,
+            label: "Already Mitigated",
+          },
+          {
+            kind: "fvg",
+            direction: "bullish",
+            top: 5010,
+            bottom: 5004,
+            midpoint: 5007,
+            start_time: 1700000000,
+            end_time: 1700000600,
+            detected_at_time: 1700000300,
+            source_bar_refs: [1700000900],
+            label: "Future Ref Box",
+          },
+        ],
+      },
+      cursor,
+    );
+
+    expect(out.markers.map((m) => m.text)).toEqual(["Valid Marker"]);
+    expect(out.boxes.map((b) => b.label)).toEqual(["Extended Clamped", "Already Mitigated"]);
+    expect(out.boxes[0]!.end_time).toBe(cursor);
+    expect(out.boxes[0]!.mitigated).toBe(false);
+    expect(out.boxes[0]!.invalidated).toBe(false);
+    expect(out.boxes[1]!.end_time).toBe(1700000600);
+    expect(out.boxes[1]!.mitigated).toBe(true);
+    expect(out.boxes[1]!.invalidated).toBe(false);
+  });
+
+  it("enforces live_indicator 3-step UI flow and invalidates Apply on post-Preview draft edits", async () => {
+    /**
+     * Contract: live_indicator follows 1. Validate -> 2. Preview -> 3. Apply Indicator in UI,
+     * editing RuleSpec JSON after Preview disables Apply and blocks applyCurrentIndicator, and
+     * re-validating + re-previewing updates indicatorsByPane and clears previewResult.
+     * Defect caught: Stale preview surviving post-preview edits or live_indicator apply failing to persist.
+     */
+    validateAgentIndicatorMock.mockResolvedValue({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      validation_token: "val-ema",
+      normalized_spec: AGENT_RULE_PRESETS.ema,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    });
+    previewAgentIndicatorMock.mockResolvedValue({
+      preview_token: "prev-ema",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 15,
+      replay_cursor_time: null,
+      lines: [
+        {
+          id: "agent-ema-20",
+          name: "EMA (20)",
+          kind: "ema",
+          pane: "main",
+          color: "#2962ff",
+          points: [{ time: 1700000000, value: 5000 }],
+        },
+      ],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    applyAgentIndicatorMock.mockResolvedValue({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "agent-ema-20",
+      name: "EMA (20)",
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      outputs: {
+        lines: [
+          {
+            id: "agent-ema-20",
+            name: "EMA (20)",
+            kind: "ema",
+            pane: "main",
+            color: "#2962ff",
+            points: [{ time: 1700000000, value: 5000 }],
+          },
+        ],
+        markers: [],
+        boxes: [],
+      },
+    });
+
+    useAgentStore.getState().setOpen(true);
+    useAgentStore.getState().selectPreset("ema");
+
+    render(
+      <AgentPanel
+        activeTarget={TARGET_PANE_1}
+        activeDrawingScope={{
+          symbol: "MES",
+          contractId: "CON.F.US.MES.H26",
+          paneId: "pane-1",
+        }}
+        statusData={{ agent: { enabled: true, custom_code_enabled: false, sandbox_available: false } }}
+      />,
+    );
+
+    const validateBtn = screen.getByRole("button", { name: "1. Validate" }) as HTMLButtonElement;
+    const previewBtn = screen.getByRole("button", { name: "2. Preview" }) as HTMLButtonElement;
+    const applyBtn = screen.getByRole("button", { name: "3. Apply Indicator" }) as HTMLButtonElement;
+
+    await act(async () => {
+      fireEvent.click(validateBtn);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(previewBtn);
+      await Promise.resolve();
+    });
+    expect(applyBtn.disabled).toBe(false);
+
+    // Edit RuleSpec AFTER Preview -> disables Apply and blocks programmatic applyCurrentIndicator
+    const specTextarea = screen.getByLabelText("RuleSpec JSON") as HTMLTextAreaElement;
+    fireEvent.change(specTextarea, {
+      target: { value: specTextarea.value.replace('"period": 20', '"period": 21') },
+    });
+    expect(applyBtn.disabled).toBe(true);
+    expect(previewBtn.disabled).toBe(true);
+
+    const blockedApply = await useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, null);
+    expect(blockedApply).toBeNull();
+    expect(applyAgentIndicatorMock).not.toHaveBeenCalled();
+
+    // Re-validate -> Re-preview -> Apply
+    await act(async () => {
+      fireEvent.click(validateBtn);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(previewBtn);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(applyBtn);
+      await Promise.resolve();
+    });
+
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(1);
+    expect(useAgentStore.getState().previewResult).toBeNull();
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]?.map((i) => i.indicator_id)).toEqual([
+      "agent-ema-20",
+    ]);
+  });
+
+  it("ignores stale scope loadPaneIndicators, older HTTP revisions, and fixes debounce collapse syncedGeneration", async () => {
+    /**
+     * Contract:
+     * 1. Switching pane scope aborts/invalidates in-flight loadPaneIndicators so late MES responses never overwrite MNQ.
+     * 2. HTTP loadPaneIndicators / loadContextDetail with context_revision < WS rev is ignored.
+     * 3. scheduleContextSync(A) -> scheduleContextSync(B) -> scheduleContextSync(A) within 150ms advances
+     *    syncedGeneration === localDirtyGeneration so subsequent WS updates are accepted.
+     * Defect caught: P1-02/P2-01 stale scope overwrite, P1-06 revision regression, P1-05 stuck dirty generation.
+     */
+    vi.useFakeTimers();
+    const makeSnap = (sym: RootSymbol, rev: number): AgentWorkspaceSnapshot => ({
+      workspace_id: "default",
+      context_revision: rev,
+      active_pane_id: "pane-1",
+      active_pane: {
+        pane_id: "pane-1",
+        root_symbol: sym,
+        contract_id: `CON.F.US.${sym}.H26`,
+        timeframe: "5m",
+        live_mode: false,
+        playback_mode: "live",
+        visible_time_range: null,
+        replay_cursor_time: null,
+        selected_object_ids: [],
+      },
+      panes: [
+        {
+          pane_id: "pane-1",
+          root_symbol: sym,
+          contract_id: `CON.F.US.${sym}.H26`,
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+      ],
+      updated_at_utc: 1700000600,
+    });
+
+    // 1. Debounce collapse: sync A -> schedule B -> schedule A within 150ms
+    const snapA = makeSnap("MES", 1);
+    updateAgentContextMock.mockResolvedValueOnce(snapA);
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: snapA.panes,
+    });
+    expect(useAgentStore.getState().syncedGeneration).toBe(
+      useAgentStore.getState().localDirtyGeneration,
+    );
+
+    const reqB: AgentContextUpdateRequest = {
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [{ ...snapA.panes[0]!, timeframe: "15m" }],
+    };
+    const reqA: AgentContextUpdateRequest = {
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: snapA.panes,
+    };
+    useAgentStore.getState().scheduleContextSync(reqB);
+    useAgentStore.getState().scheduleContextSync(reqA);
+    expect(useAgentStore.getState().syncedGeneration).toBe(
+      useAgentStore.getState().localDirtyGeneration,
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    expect(updateAgentContextMock).toHaveBeenCalledTimes(1);
+
+    // Subsequent WS rev 2 must NOT be dropped
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      ...makeSnap("MES", 2),
+    });
+    expect(useAgentStore.getState().contextRevision).toBe(2);
+
+    // 2. Stale scope loadPaneIndicators: MES resolves late after switch to MNQ
+    const deferredMesInd = createDeferred<AgentIndicatorsListResponse>();
+    let capturedSignal: AbortSignal | undefined;
+    fetchAgentIndicatorsMock.mockImplementationOnce((_params, signal) => {
+      capturedSignal = signal;
+      return deferredMesInd.promise;
+    });
+
+    const mesLoadPromise = useAgentStore.getState().loadPaneIndicators("pane-1");
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: makeSnap("MNQ", 3).panes,
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    deferredMesInd.resolve({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 10,
+      replay_cursor_time: null,
+      indicators: [
+        {
+          indicator_id: "stale-mes",
+          name: "Stale MES",
+          tier: "rule_spec",
+          spec_digest: "d-mes",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700000600,
+          outputs: { lines: [], markers: [], boxes: [] },
+        },
+      ],
+    });
+    const mesLoadRes = await mesLoadPromise;
+    expect(mesLoadRes).toBeNull();
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toBeUndefined();
+
+    // 3. Older HTTP revision (rev 7) resolving after WS rev 8 must be ignored
+    const deferredOlderInd = createDeferred<AgentIndicatorsListResponse>();
+    fetchAgentIndicatorsMock.mockReturnValueOnce(deferredOlderInd.promise);
+    const olderPromise = useAgentStore.getState().loadPaneIndicators("pane-1");
+
+    const wsInd: AgentActiveIndicator = {
+      indicator_id: "ws-rev-8",
+      name: "WS Rev 8",
+      tier: "rule_spec",
+      spec_digest: "d-8",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000700,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    useAgentStore.getState().applyWsIndicatorsUpdate({
+      type: "agent_indicators_update",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 8,
+      indicators: [wsInd],
+    });
+
+    deferredOlderInd.resolve({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 7,
+      replay_cursor_time: null,
+      indicators: [],
+    });
+    const olderRes = await olderPromise;
+    expect(olderRes).toBeNull();
+    expect(useAgentStore.getState().contextRevision).toBe(8);
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]?.map((i) => i.indicator_id)).toEqual([
+      "ws-rev-8",
+    ]);
+  });
+
+  it("aborts in-flight requests and pre-await mutations when reset() fires, and fails closed on PUT /context errors", async () => {
+    /**
+     * Contract:
+     * 1. reset() cancels pending debounce timers, aborts in-flight requests, and stops
+     *    applyCurrentIndicator / undoAgentScope from firing mutations if reset() runs during loadScope await.
+     * 2. Failing PUT /api/agent/context blocks runPreview, applyCurrentIndicator, and capturePaneSnapshot
+     *    fail-closed without calling downstream endpoints.
+     * Defect caught: P1-01 post-logout mutations after await, P1-07/P2-03 stale backend preview/apply/capture.
+     */
+    vi.useFakeTimers();
+
+    // 1a. Pending debounce timer cancelled by reset()
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [
+        {
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+      ],
+    });
+    useAgentStore.getState().reset();
+    await act(async () => {
+      vi.advanceTimersByTime(AGENT_CONTEXT_SYNC_DEBOUNCE_MS * 2);
+      await Promise.resolve();
+    });
+    expect(updateAgentContextMock).not.toHaveBeenCalled();
+
+    // 1b. In-flight validateDraft aborted & late response ignored on reset()
+    const deferredValidate = createDeferred<AgentValidateIndicatorResponse>();
+    let validateSignal: AbortSignal | undefined;
+    validateAgentIndicatorMock.mockImplementationOnce((_payload, signal) => {
+      validateSignal = signal;
+      return deferredValidate.promise;
+    });
+    const validatePromise = useAgentStore.getState().validateDraft();
+    expect(validateSignal?.aborted).toBe(false);
+    useAgentStore.getState().reset();
+    expect(validateSignal?.aborted).toBe(true);
+    deferredValidate.resolve({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "late",
+      validation_token: "val-late",
+      normalized_spec: AGENT_RULE_PRESETS.fvg,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    });
+    expect(await validatePromise).toBeNull();
+    expect(useAgentStore.getState().validationResult).toBeNull();
+
+    // 1c. Pre-await sessionEpoch check in applyCurrentIndicator & undoAgentScope during loadScope await
+    const scopeTarget = { symbol: "MES" as const, contractId: "CON.F.US.MES.H26", paneId: "pane-1" };
+    useAgentStore.getState().selectPreset("price_threshold");
+    validateAgentIndicatorMock.mockResolvedValueOnce({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-1",
+      validation_token: "val-1",
+      normalized_spec: AGENT_RULE_PRESETS.price_threshold,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    });
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-1",
+      spec_digest: "dig-1",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 5,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [{ type: "hline" }],
+    });
+    await useAgentStore.getState().validateDraft();
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
+
+    const deferredDrawings1 = createDeferred<DrawingScopeResponse>();
+    fetchDrawingsMock.mockReturnValueOnce(deferredDrawings1.promise);
+    const applyDuringReset = useAgentStore
+      .getState()
+      .applyCurrentIndicator(TARGET_PANE_1, scopeTarget);
+    await Promise.resolve();
+    useAgentStore.getState().reset();
+    deferredDrawings1.resolve(makeScopeResponse([], 1, false, false));
+    expect(await applyDuringReset).toBeNull();
+    expect(applyAgentIndicatorMock).not.toHaveBeenCalled();
+
+    useDrawingStore.getState().reset();
+    const deferredDrawings2 = createDeferred<DrawingScopeResponse>();
+    fetchDrawingsMock.mockReturnValueOnce(deferredDrawings2.promise);
+    const undoDuringReset = useAgentStore.getState().undoAgentScope("pane-1", scopeTarget);
+    await Promise.resolve();
+    useAgentStore.getState().reset();
+    deferredDrawings2.resolve(makeScopeResponse([], 2, true, false));
+    expect(await undoDuringReset).toBe(false);
+    expect(undoAgentObjectsMock).not.toHaveBeenCalled();
+
+    // 2. Fail-closed PUT /context blocks runPreview, applyCurrentIndicator, and capturePaneSnapshot
+    useAgentStore.getState().selectPreset("ema");
+    validateAgentIndicatorMock.mockResolvedValueOnce({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      validation_token: "val-ema",
+      normalized_spec: AGENT_RULE_PRESETS.ema,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    });
+    await useAgentStore.getState().validateDraft();
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-ema",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 5,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
+
+    const unsubCap = registerPaneCaptureProvider("pane-1", () => ({
+      imageDataUrl: REAL_PNG_DATA_URL,
+      width: 640,
+      height: 360,
+    }));
+    updateAgentContextMock.mockRejectedValue(new Error("PUT context 500 failure"));
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [
+        {
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: { from: 1700000000, to: 1700000600 },
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+      ],
+    });
+
+    previewAgentIndicatorMock.mockClear();
+    expect(await useAgentStore.getState().runPreview(TARGET_PANE_1)).toBeNull();
+    expect(previewAgentIndicatorMock).not.toHaveBeenCalled();
+    expect(useAgentStore.getState().error).toContain("PUT context 500 failure");
+
+    expect(await useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, scopeTarget)).toBeNull();
+    expect(applyAgentIndicatorMock).not.toHaveBeenCalled();
+
+    expect(await useAgentStore.getState().capturePaneSnapshot("pane-1")).toBeNull();
+    expect(uploadAgentCaptureMock).not.toHaveBeenCalled();
+    unsubCap();
+  });
+
+  it("enforces replay cursor on rendered ChartPane overlays with exact coordinates, live closed-bar refresh, and AgentPanel drawing list", async () => {
+    /**
+     * Contract:
+     * 1. ChartPane filters agentBoxes (asserting exact x1/x2/yTop/yBottom/yMid & mitigated/invalidated reset),
+     *    markers, and oscillator LineSeries by replayCursorTime during active replay.
+     * 2. ChartPane refreshes loadPaneIndicators on closed bar_update (and skips open bars for on_bar_close).
+     * 3. AgentPanel hides future created_by='agent' drawings during active replay.
+     * Defect caught: P1-03 frozen live indicators, P2-02/P2-04 future replay box/drawing leakage.
+     */
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 5004),
+      makeBar(1700000600, 5008),
+    ];
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000600,
+      count: 3,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars,
+    });
+    const pastDrawing: DrawingRecord = {
+      id: "agent-past",
+      revision: 1,
+      type: "hline",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "agent",
+      source_bar_refs: [1700000000],
+      coordinates: { anchors: [{ role: "level", time: 1700000000, price: 5000 }] },
+      style: {},
+      metadata: { detected_at_time: 1700000000 },
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    const futureDrawing: DrawingRecord = {
+      id: "agent-future",
+      revision: 1,
+      type: "hline",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "agent",
+      source_bar_refs: [1700000600],
+      coordinates: { anchors: [{ role: "level", time: 1700000600, price: 5008 }] },
+      style: {},
+      metadata: { detected_at_time: 1700000600 },
+      created_at_utc: 1700000600,
+      updated_at_utc: 1700000600,
+    };
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([pastDrawing, futureDrawing], 2, true, false));
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 3,
+      replay_cursor_time: null,
+      indicators: [],
+    });
+
+    useAgentStore.setState({
+      isOpen: true,
+      indicatorsByPane: {
+        "pane-1": [
+          {
+            indicator_id: "agent-rsi-fvg",
+            name: "RSI+FVG",
+            tier: "rule_spec",
+            spec_digest: "dig-combo",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: 1700000600,
+            outputs: {
+              lines: [
+                {
+                  id: "rsi-14",
+                  name: "RSI (14)",
+                  kind: "rsi",
+                  pane: "oscillator",
+                  color: "#ab47bc",
+                  points: [
+                    { time: 1700000000, value: 40 },
+                    { time: 1700000300, value: 55 },
+                    { time: 1700000600, value: 78 },
+                  ],
+                },
+              ],
+              markers: [
+                {
+                  time: 1700000300,
+                  detected_at_time: 1700000300,
+                  direction: "bullish",
+                  position: "belowBar",
+                  shape: "arrowUp",
+                  color: "#26a69a",
+                  text: "Past Signal",
+                },
+                {
+                  time: 1700000600,
+                  detected_at_time: 1700000600,
+                  direction: "bearish",
+                  position: "aboveBar",
+                  shape: "arrowDown",
+                  color: "#ef5350",
+                  text: "Future Signal",
+                },
+              ],
+              boxes: [
+                {
+                  kind: "fvg",
+                  direction: "bullish",
+                  top: 5006,
+                  bottom: 5002,
+                  midpoint: 5004,
+                  start_time: 1700000000,
+                  end_time: 1700000600,
+                  detected_at_time: 1700000300,
+                  mitigated: true,
+                  invalidated: true,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+    const interactiveWs = createInteractiveFakeWsClient();
+
+    render(
+      <>
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={interactiveWs.client}
+          coordinator={new PaneFetchCoordinator()}
+        />
+        <AgentPanel
+          activeTarget={{ ...TARGET_PANE_1, playbackMode: "replay", replayCursorTime: 1700000300 }}
+          activeDrawingScope={{ symbol: "MES", contractId: "CON.F.US.MES.H26", paneId: "pane-1" }}
+          statusData={{ agent: { enabled: true, custom_code_enabled: false, sandbox_available: false } }}
+        />
+      </>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Open bar_update must NOT refresh on_bar_close indicator; closed bar_update MUST
+    fetchAgentIndicatorsMock.mockClear();
+    act(() => {
+      interactiveWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MES.H26",
+        live_mode: false,
+        timeframe: "5m",
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: {
+          time: 1700000900,
+          open: 5008,
+          high: 5010,
+          low: 5007,
+          close: 5009,
+          volume: 50,
+          is_closed: false,
+        },
+      });
+    });
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    act(() => {
+      interactiveWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MES.H26",
+        live_mode: false,
+        timeframe: "5m",
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: {
+          time: 1700000900,
+          open: 5008,
+          high: 5011,
+          low: 5007,
+          close: 5010,
+          volume: 90,
+          is_closed: true,
+        },
+      });
+    });
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+
+    // Start replay at bar index 1 (cursorTime = 1700000300)
+    act(() => {
+      useReplayStore.getState().startReplayAtBar(
+        {
+          paneId: "pane-1",
+          contractId: "CON.F.US.MES.H26",
+          rootSymbol: "MES",
+          timeframe: "5m",
+          liveMode: false,
+        },
+        bars,
+        1,
+      );
+    });
+
+    // Exact projectedAgentBoxes coordinates & reset mitigated/invalidated flags
+    const btPrimitive = attachPrimitiveMock.mock.calls[1]![0] as BacktestOverlayPrimitive;
+    const snap = btPrimitive.getRenderSnapshot();
+    expect(snap.projectedAgentBoxes).toHaveLength(1);
+    const projected = snap.projectedAgentBoxes[0]!;
+    expect(projected.x1).toBe(100);
+    expect(projected.x2).toBe(130);
+    expect(projected.yTop).toBe(176);
+    expect(projected.yBottom).toBe(192);
+    expect(projected.yMid).toBe(184);
+    expect(projected.box.mitigated).toBe(false);
+    expect(projected.box.invalidated).toBe(false);
+
+    // Oscillator line & markers filtered to <= 1700000300
+    const lastLinePoints = lineSetData.mock.calls.at(-1)?.[0] as Array<{ time: number }>;
+    expect(lastLinePoints.map((p) => p.time)).toEqual([1700000000, 1700000300]);
+    const lastMarkers = setMarkersMock.mock.calls.at(-1)?.[0] as Array<{ text: string }>;
+    expect(lastMarkers.map((m) => m.text)).toEqual(["Past Signal"]);
+
+    // AgentPanel hides future agent drawing while showing past agent drawing
+    expect(screen.getByText(/agent-past/)).toBeTruthy();
+    expect(screen.queryByText(/agent-future/)).toBeNull();
+  });
+
+  it("enforces App PUT /api/agent/context -> GET /api/agent/indicators ordering on bootstrap", async () => {
+    /**
+     * Contract: When App authenticates with agent.enabled=true, it issues PUT /api/agent/context
+     * before GET /api/agent/indicators so backend pane scope is established prior to indicator fetch.
+     * Defect caught: P2-01 parallel scheduleContextSync + loadPaneIndicators race.
+     */
+    vi.useFakeTimers();
+    const callOrder: string[] = [];
+    fetchSessionMock.mockResolvedValue({ authenticated: true, csrf_token: "csrf-app" });
+    fetchStatusMock.mockResolvedValue({
+      connected: true,
+      live: false,
+      feed_state: "LIVE",
+      agent: { enabled: true, custom_code_enabled: false, sandbox_available: false },
+    });
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: { selected: { id: "CON.F.US.MES.H26" }, error_type: null, error: null },
+        MNQ: { selected: { id: "CON.F.US.MNQ.H26" }, error_type: null, error: null },
+        MYM: { selected: { id: "CON.F.US.MYM.H26" }, error_type: null, error: null },
+        MGC: { selected: { id: "CON.F.US.MGC.H26" }, error_type: null, error: null },
+      },
+    });
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000300,
+      count: 1,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars: [makeBar(1700000000, 5000)],
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 0, false, false));
+    updateAgentContextMock.mockImplementation(async (payload) => {
+      callOrder.push("PUT /api/agent/context");
+      return {
+        workspace_id: payload.workspace_id ?? "default",
+        context_revision: 2,
+        active_pane_id: payload.active_pane_id ?? "pane-1",
+        active_pane: {
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+        panes: (payload.panes ?? []).map((p) => ({
+          pane_id: p.pane_id,
+          root_symbol: p.root_symbol ?? "MES",
+          contract_id: p.contract_id ?? null,
+          timeframe: p.timeframe ?? "5m",
+          live_mode: Boolean(p.live_mode),
+          playback_mode: p.playback_mode ?? "live",
+          visible_time_range: p.visible_time_range ?? null,
+          replay_cursor_time: p.replay_cursor_time ?? null,
+          selected_object_ids: p.selected_object_ids ?? [],
+        })),
+        updated_at_utc: 1700000300,
+      };
+    });
+    fetchAgentIndicatorsMock.mockImplementation(async (params) => {
+      callOrder.push(`GET /api/agent/indicators:${params?.pane_id ?? ""}`);
+      return {
+        workspace_id: "default",
+        pane_id: params?.pane_id ?? "pane-1",
+        context_revision: 2,
+        replay_cursor_time: null,
+        indicators: [],
+      };
+    });
+
+    render(<App />);
+    await act(async () => {
+      for (let i = 0; i < 12; i += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(callOrder).toEqual([]);
+    await act(async () => {
+      vi.advanceTimersByTime(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(callOrder).toEqual(["PUT /api/agent/context", "GET /api/agent/indicators:pane-1"]);
+  });
+
+  it("verifies real client.ts Agent HTTP wrappers (method, URL, CSRF header, credentials, AbortSignal)", async () => {
+    /**
+     * Contract: Unmocked client.ts wrappers send exact HTTP methods, URLs, credentials='same-origin',
+     * X-CSRF-Token on mutations, JSON bodies, and AbortSignal to fetch.
+     * Defect caught: Broken URL paths, missing CSRF headers, or dropped AbortSignal in client.ts.
+     */
+    const actualClient = await vi.importActual<typeof import("../api/client")>("../api/client");
+    const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      fetchCalls.push({ url, init });
+      if (url === "/api/auth/session") {
+        return new Response(
+          JSON.stringify({ authenticated: true, csrf_token: "csrf-token-xyz" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+
+    await actualClient.fetchSession();
+    const ac = new AbortController();
+
+    await actualClient.updateAgentContext(
+      { workspace_id: "default", active_pane_id: "pane-1", panes: [] },
+      ac.signal,
+    );
+    await actualClient.uploadAgentCapture(
+      {
+        workspace_id: "default",
+        pane_id: "pane-1",
+        image_data_url: REAL_PNG_DATA_URL,
+        width: 640,
+        height: 360,
+      },
+      ac.signal,
+    );
+    await actualClient.validateAgentIndicator(
+      {
+        tier: "rule_spec",
+        rule_spec: AGENT_RULE_PRESETS.ema,
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+      },
+      ac.signal,
+    );
+    await actualClient.previewAgentIndicator(
+      {
+        workspace_id: "default",
+        pane_id: "pane-1",
+        tier: "rule_spec",
+        rule_spec: AGENT_RULE_PRESETS.ema,
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+      },
+      ac.signal,
+    );
+    await actualClient.applyAgentIndicator(
+      {
+        workspace_id: "default",
+        pane_id: "pane-1",
+        tier: "rule_spec",
+        rule_spec: AGENT_RULE_PRESETS.ema,
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+      },
+      ac.signal,
+    );
+    await actualClient.removeAgentIndicator(
+      "agent-ema-20",
+      { workspace_id: "default", pane_id: "pane-1" },
+      ac.signal,
+    );
+
+    const mutationCalls = fetchCalls.slice(1);
+    expect(mutationCalls.map((c) => [c.url, c.init?.method])).toEqual([
+      ["/api/agent/context", "PUT"],
+      ["/api/agent/capture", "POST"],
+      ["/api/agent/indicators/validate", "POST"],
+      ["/api/agent/indicators/preview", "POST"],
+      ["/api/agent/indicators/apply", "POST"],
+      ["/api/agent/indicators/agent-ema-20?workspace_id=default&pane_id=pane-1", "DELETE"],
+    ]);
+    for (const call of mutationCalls) {
+      expect(call.init?.credentials).toBe("same-origin");
+      expect(call.init?.signal).toBe(ac.signal);
+      expect((call.init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-token-xyz");
+    }
+    actualClient.clearCsrfToken();
   });
 });

@@ -1073,22 +1073,21 @@ export function App() {
 
   useEffect(() => {
     if (!isAgentSyncEnabled || agentContextUpdateRequest === null) {
-      return;
-    }
-    useAgentStore.getState().scheduleContextSync(agentContextUpdateRequest);
-  }, [agentContextUpdateRequest, isAgentSyncEnabled]);
-
-  useEffect(() => {
-    if (!isAgentSyncEnabled || activeAgentTarget === null) {
       loadedAgentIndicatorsKeyRef.current = "";
       return;
     }
-    const key = `${activeAgentTarget.paneId}|${activeAgentTarget.rootSymbol}|${activeAgentTarget.contractId ?? ""}|${activeAgentTarget.timeframe}|${activeAgentTarget.liveMode ? 1 : 0}`;
-    if (key !== loadedAgentIndicatorsKeyRef.current) {
-      loadedAgentIndicatorsKeyRef.current = key;
-      void useAgentStore.getState().loadPaneIndicators(activeAgentTarget.paneId);
+    const refreshPaneIds: string[] = [];
+    if (activeAgentTarget !== null) {
+      const key = `${activeAgentTarget.paneId}|${activeAgentTarget.rootSymbol}|${activeAgentTarget.contractId ?? ""}|${activeAgentTarget.timeframe}|${activeAgentTarget.liveMode ? 1 : 0}`;
+      if (key !== loadedAgentIndicatorsKeyRef.current) {
+        loadedAgentIndicatorsKeyRef.current = key;
+        refreshPaneIds.push(activeAgentTarget.paneId);
+      }
     }
-  }, [activeAgentTarget, isAgentSyncEnabled]);
+    useAgentStore.getState().scheduleContextSync(agentContextUpdateRequest, {
+      refreshPaneIds,
+    });
+  }, [activeAgentTarget, agentContextUpdateRequest, isAgentSyncEnabled]);
 
   useEffect(() => {
     if (authStage !== "authenticated") {

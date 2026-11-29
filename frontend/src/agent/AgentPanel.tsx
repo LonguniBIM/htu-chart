@@ -5,6 +5,8 @@ import type {
   AgentRuleSpec,
   StatusResponse,
 } from "../api/types";
+import { filterDrawingsByReplayCursor } from "../replay/replayEngine";
+import { useReplayStore } from "../replay/replayStore";
 import {
   buildDrawingScopeKey,
   useDrawingStore,
@@ -128,11 +130,29 @@ export function AgentPanel({
   const selectedDrawingId = useDrawingStore((s) =>
     drawingScopeKey ? (s.selectedByScope[drawingScopeKey] ?? null) : null,
   );
+  const replayTarget = useReplayStore((s) => s.target);
+  const replaySession = useReplayStore((s) => s.session);
+  const isReplayActiveOnPane =
+    activeTarget !== null &&
+    replaySession !== null &&
+    replayTarget !== null &&
+    replayTarget.paneId === activeTarget.paneId &&
+    replayTarget.contractId.trim().toUpperCase() ===
+      (activeTarget.contractId ?? "").trim().toUpperCase() &&
+    replayTarget.timeframe === activeTarget.timeframe &&
+    replayTarget.liveMode === activeTarget.liveMode;
+  const replayCursorTime = isReplayActiveOnPane
+    ? (replaySession.bars[replaySession.cursorIndex]?.time ?? null)
+    : null;
 
-  const agentDrawings = useMemo(
-    () => (scopeState?.drawings ?? []).filter((d) => d.created_by === "agent"),
-    [scopeState?.drawings],
-  );
+  const agentDrawings = useMemo(() => {
+    const rawDrawings = scopeState?.drawings ?? [];
+    const visibleDrawings =
+      replayCursorTime !== null
+        ? filterDrawingsByReplayCursor(rawDrawings, replayCursorTime)
+        : rawDrawings;
+    return visibleDrawings.filter((d) => d.created_by === "agent");
+  }, [replayCursorTime, scopeState?.drawings]);
 
   if (!isOpen) {
     return null;
