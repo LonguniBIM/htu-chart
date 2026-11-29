@@ -192,18 +192,24 @@ AGENT_SANDBOX_RUNTIME=auto
 - `AGENT_ENABLED=true` enables `/api/agent/*` routes and the 12 MCP tools (set `false` to disable both with HTTP `503` / MCP `agent_disabled`).
 - `AGENT_CUSTOM_CODE_ENABLED=false` keeps Tier 2 arbitrary Python disabled by default (`403 sandbox_disabled`), leaving the safe Tier 1 declarative **Rule Spec DSL** active. Only set `true` if a `docker` or `podman` runtime is available on the host for the isolated `--network=none --read-only` Tier 2 container sandbox.
 
-### Live `McpLocalBridge` Sync (`DATA_DIR` + `--workers 1`)
+### Live `McpLocalBridge` Sync (`DATA_DIR`, `--workers 1` & `0600` UID Alignment)
 
-During FastAPI startup (single-worker `--workers 1`), `McpLocalBridge` binds strictly to `127.0.0.1:0` (`SEC-003`) and atomically writes `<DATA_DIR>/agent_mcp_bridge.json` with a per-process random authentication token (removed on shutdown):
+During FastAPI startup (single-worker `--workers 1`), `McpLocalBridge` binds strictly to `127.0.0.1:0` (`SEC-003`) and atomically writes `<DATA_DIR>/agent_mcp_bridge.json` with mode `0600` (on POSIX) containing a per-process random authentication token (removed on shutdown).
 
-- **Shared `DATA_DIR` Required for Live Sync**: Start the MCP stdio server with `--data-dir` pointing to the **exact same `DATA_DIR`** used by the running backend on the same host (for Docker Compose, use a host bind mount such as `./data:/app/data` with UID/GID `10001:10001`, or run the backend natively).
-- **Live Bridge vs. `--standalone`**:
-  - `python -m app.mcp.server --data-dir /path/to/topstep-chart-app/data` (default bridge mode) proxies JSON-RPC 2.0 over `<DATA_DIR>/agent_mcp_bridge.json` (`127.0.0.1`) so MCP tool calls share live browser context, WebSocket updates, and replay cursor state (failing closed if the backend is stopped).
-  - `python -m app.mcp.server --data-dir /path/to/topstep-chart-app/data --standalone` starts an isolated local `SqliteStore`/`ParquetStore`/`ChartContextService` against `DATA_DIR` when the backend server is offline (no live browser/WebSocket sync).
+Because `0600` restricts bridge token access to the owning OS UID and `.env.example` defaults `DATA_DIR=./data` (which resolves relative to the backend's `topstep-chart-app/backend` working directory as `backend/data`), align `DATA_DIR` and UID ownership using one of the following modes:
 
-### Example `~/.gemini/config/mcp_config.json` Entry
+- **Option A — Host Native Backend (Recommended for host `mcp_config.json`)**:
+  1. Run the FastAPI backend natively (`--workers 1`) under the **same OS user account** as Antigravity so the MCP stdio process shares UID ownership of `0600` `agent_mcp_bridge.json`.
+  2. Set an **absolute** `DATA_DIR=/path/to/topstep-chart-app/data` in `topstep-chart-app/.env` **before** starting the native backend, and pass the exact same path via `--data-dir` in `mcp_config.json` (so both processes read/write the identical `agent_mcp_bridge.json`).
+- **Option B — Docker Compose Live Bridge (`topstep-chart-app` service, UID `10001`)**:
+  - The container (`Dockerfile`) runs as `appuser` (UID `10001`) with `DATA_DIR=/app/data`, so a different host UID (e.g., UID `1000`) cannot read `0600` `agent_mcp_bridge.json` even across a host bind mount.
+  - Keep `0600` intact and launch the MCP stdio server **inside** the running `topstep-chart-app` container via `docker compose -f /path/to/topstep-chart-app/docker-compose.yml exec -T topstep-chart-app /app/backend/.venv/bin/python -m app.mcp.server --data-dir /app/data`.
+- **Option C — `--standalone` Offline Mode**:
+  - `python -m app.mcp.server --data-dir /path/to/topstep-chart-app/data --standalone` starts an isolated local `SqliteStore`/`ParquetStore`/`ChartContextService` against a readable local `DATA_DIR` when the backend server is offline (no live browser/WebSocket sync).
 
-Add the local stdio server under `mcpServers` (pointing `"command"` to your `backend/.venv` Python binary and `"cwd"` to `topstep-chart-app/backend`):
+### Example `~/.gemini/config/mcp_config.json` Entries
+
+#### Native Host Backend (`DATA_DIR=/path/to/topstep-chart-app/data` set in `.env`, same OS UID)
 
 ```json
 {
@@ -222,7 +228,32 @@ Add the local stdio server under `mcpServers` (pointing `"command"` to your `bac
 }
 ```
 
-*(On Windows, set `"command"` to `C:\\path\\to\\topstep-chart-app\\backend\\.venv\\Scripts\\python.exe` and use Windows paths for `"cwd"` and `--data-dir`; append `"--standalone"` to `"args"` only when intentionally running offline without the live FastAPI server.)*
+*(On Windows, set `DATA_DIR=C:\path\to\topstep-chart-app\data` in `.env`, set `"command"` to `C:\\path\\to\\topstep-chart-app\\backend\\.venv\\Scripts\\python.exe`, and use matching Windows paths for `"cwd"` and `--data-dir`; append `"--standalone"` to `"args"` only when intentionally running offline without the live FastAPI server.)*
+
+#### Docker Compose Backend (`topstep-chart-app` service, UID `10001`)
+
+```json
+{
+  "mcpServers": {
+    "topstep-chart": {
+      "command": "docker",
+      "args": [
+        "compose",
+        "-f",
+        "/path/to/topstep-chart-app/docker-compose.yml",
+        "exec",
+        "-T",
+        "topstep-chart-app",
+        "/app/backend/.venv/bin/python",
+        "-m",
+        "app.mcp.server",
+        "--data-dir",
+        "/app/data"
+      ]
+    }
+  }
+}
+```
 
 > **Compliance & Bind Reminders (`SEC-001`, `SEC-003`)**:
 > - `SEC-001`: No MCP tool, HTTP route, or SignalR hub may ever call TopstepX order, position, or user-hub endpoints or mutate live broker orders.
