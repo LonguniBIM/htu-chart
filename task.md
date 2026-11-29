@@ -1,6 +1,6 @@
 # Task List: TopstepX Futures Terminal (`topstep-chart-app`)
 
-> **Status**: Phase 1 `VERIFIED` (`1918f9156d45`, `7d724bc79a76`); Phase 2 (`F03`, `R06`, `F07`) `VERIFIED` (`84abff087ab3`, `bb81eb9add7d`); Phase 3 (`F06`, 1–8 Pane Layouts & 5 `SYNC IN LAYOUT` Toggles) `VERIFIED` (`447d74adda07`, `238c9bf0bec9`); Phase 4 Part 1 (`7d4bd0bea595`) & Phase 4 Part 2 (`012beed9b598`) `VERIFIED`; **Phase 5 Part 1 (`725b935fc202`) & Phase 5 Part 2 (`4759bc0f9fe1`) `VERIFIED`** (`206` harness, `312` backend, `141` frontend tests passed; G4 `PASSED` with `0` blocking findings; immutable G5 `receipt.json` `VERIFIED`). Ready for Phase 6 (Chart Agent Workspace & MCP Integration).
+> **Status**: Phase 1 `VERIFIED` (`1918f9156d45`, `7d724bc79a76`); Phase 2 (`F03`, `R06`, `F07`) `VERIFIED` (`84abff087ab3`, `bb81eb9add7d`); Phase 3 (`F06`, 1–8 Pane Layouts & 5 `SYNC IN LAYOUT` Toggles) `VERIFIED` (`447d74adda07`, `238c9bf0bec9`); Phase 4 Part 1 (`7d4bd0bea595`) & Phase 4 Part 2 (`012beed9b598`) `VERIFIED`; Phase 5 Part 1 (`725b935fc202`) & Phase 5 Part 2 (`4759bc0f9fe1`) `VERIFIED`; **Phase 6 Part 1 (`cc44da69621b`) & Phase 6 Part 2 (`9dc1dff72b521cf1c487d7040ff3fb1734156178`) `VERIFIED`** (`377` harness, `325` backend, `173` frontend tests passed; G4 `PASSED` with `0` blocking findings). Ready for Phase 7 (Orchestration Primitives: Loop, Graph & Local UI Automation).
 
 ## Phase 1 — Backend FastAPI, Parquet Cache, Security & Contract Integrity (F01, F02, F04, F05, R03, R04, R05)
 - [x] Initialize `topstep-chart-app/backend/` with `uv` (`pyproject.toml`, FastAPI, Polars, PyArrow, SQLite, httpx, argon2-cffi, pytest) and remove temporary `server.mjs`
@@ -39,11 +39,11 @@
 - [x] Write & pass Phase 5 `pytest` suite (causality, both-hit fills, rewind accuracy, P&L arithmetic, backtest isolation/cancellation under simulated live feed) (`725b935fc202`, `4759bc0f9fe1`)
 
 ## Phase 6 — Chart Agent Workspace & MCP Integration (Module 7, R01)
-- [x] Build `ChartContextService` exposing shared workspace/pane/contract/timeframe/visible range/replay cursor/selected objects/OHLCV/drawings with stable IDs & revisions
-- [x] Implement MCP Server (`backend/app/mcp/server.py`) with schemas: `get_chart_context`, `get_bars`, `list_chart_objects`, `get_selected_objects`, `create_chart_objects`, `update_chart_objects`, `delete_chart_objects`, `capture_chart`, `validate_indicator`, `run_indicator_preview`, `apply_indicator`, `remove_indicator`
-- [x] **[R01]** Implement Tier 1 safe **declarative Rule Spec DSL** (default for Agent indicators, zero arbitrary code execution) + Tier 2 opt-in `AGENT_CUSTOM_CODE_ENABLED=false` **OS-enforced container sandbox** (`--network=none --read-only --cap-drop=ALL`, no host secret/data mounts, fail-closed on unsupported hosts)
-- [x] Integrate Frontend Agent/Copilot bridge (inspired by `CopilotKit` / `OpenBB` widget context sharing) with shared `CommandService` Undo/Redo
-- [x] Write & pass Phase 6 tests (shared revision sync, zoom/layout coordinate fidelity, replay non-leakage, OS sandbox filesystem/network denial & fail-closed behavior, zero live-order capability)
+- [x] Build `ChartContextService` exposing shared workspace/pane/contract/timeframe/visible range/replay cursor/selected objects/OHLCV/drawings with stable IDs & revisions (`cc44da69621b`)
+- [x] Implement MCP Server (`backend/app/mcp/server.py`) with `McpLocalBridge` + `--standalone` and 12 tools: `get_chart_context`, `get_bars`, `list_chart_objects`, `get_selected_objects`, `create_chart_objects`, `update_chart_objects`, `delete_chart_objects`, `capture_chart`, `validate_indicator`, `run_indicator_preview`, `apply_indicator`, `remove_indicator` (`cc44da69621b`)
+- [x] **[R01]** Implement Tier 1 safe **declarative Rule Spec DSL** (8 presets: `fvg`, `order_block`, `liquidity_sweep`, `ema`, `session_vwap`, `rsi`, `ema_crossover`, `price_threshold`, zero arbitrary code execution) + Tier 2 opt-in `AGENT_CUSTOM_CODE_ENABLED=false` **OS-enforced container sandbox** (`--network=none --read-only --cap-drop=ALL`, no host secret/data mounts, fail-closed on unsupported hosts) (`cc44da69621b`)
+- [x] Integrate Frontend Agent/Copilot bridge (`agentStore.ts`, `AgentPanel.tsx`, `ChartPane.tsx`, `BacktestOverlayPrimitive.ts`) with `150ms` bidirectional context sync, `agent-oscillator` scale isolation, `F08` replay cursor guards, and shared `CommandService` Undo/Redo (`9dc1dff72b521cf1c487d7040ff3fb1734156178`)
+- [x] Write & pass Phase 6 tests (shared revision sync, zoom/layout coordinate fidelity, replay non-leakage, OS sandbox filesystem/network denial & fail-closed behavior, zero live-order capability) (`cc44da69621b`, `9dc1dff72b521cf1c487d7040ff3fb1734156178`)
 
 
 ## Phase 7 — Orchestration Primitives: Loop, Graph & Local UI Automation (Module 8)

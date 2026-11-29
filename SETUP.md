@@ -164,3 +164,66 @@ WantedBy=multi-user.target
 - **TopstepX API Key Rotation**: Set `TOPSTEPX_KEY_UPDATED_AT=YYYY-MM-DD`, `KEY_ROTATION_DAYS=30`, and `KEY_ROTATION_ENFORCE=false` (or `true` to hard-block stale keys). The terminal warns automatically when rotation is due.
 - **Backtest Kill-Switch (`R02`)**: Set `BACKTEST_ENABLED=false` in `.env` and restart to reject new `POST /api/backtest` submissions with HTTP `503` while keeping live charting and alerts running.
 - **Telegram Weekend Test**: Configure `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` and use `/api/alerts` rules for live ICT FVG / Sweep notifications.
+
+---
+
+## 6. Chart Agent Workspace & Antigravity MCP Setup
+
+The **Chart Agent Workspace** lets Antigravity (or any local MCP stdio client) inspect live chart state, manage revisioned drawings through `CommandService`, and validate/preview/apply indicators while remaining **100% read-only** toward TopstepX.
+
+### Single-Quoted `APP_PASSWORD_HASH` in `.env`
+
+Always wrap your Argon2id hash in **single quotes** inside `topstep-chart-app/.env`:
+
+```dotenv
+APP_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$...'
+```
+
+Argon2id hashes contain `$` delimiters; single quotes prevent Docker Compose from expanding `$argon2id`, `$v`, `$m`, etc. as empty environment variables while `load_settings()` (`pydantic-settings`) still parses the exact hash cleanly.
+
+### Agent Defaults & Kill-Switches in `.env`
+
+```dotenv
+AGENT_ENABLED=true
+AGENT_CUSTOM_CODE_ENABLED=false
+AGENT_SANDBOX_RUNTIME=auto
+```
+
+- `AGENT_ENABLED=true` enables `/api/agent/*` routes and the 12 MCP tools (set `false` to disable both with HTTP `503` / MCP `agent_disabled`).
+- `AGENT_CUSTOM_CODE_ENABLED=false` keeps Tier 2 arbitrary Python disabled by default (`403 sandbox_disabled`), leaving the safe Tier 1 declarative **Rule Spec DSL** active. Only set `true` if a `docker` or `podman` runtime is available on the host for the isolated `--network=none --read-only` Tier 2 container sandbox.
+
+### Live `McpLocalBridge` Sync (`DATA_DIR` + `--workers 1`)
+
+During FastAPI startup (single-worker `--workers 1`), `McpLocalBridge` binds strictly to `127.0.0.1:0` (`SEC-003`) and atomically writes `<DATA_DIR>/agent_mcp_bridge.json` with a per-process random authentication token (removed on shutdown):
+
+- **Shared `DATA_DIR` Required for Live Sync**: Start the MCP stdio server with `--data-dir` pointing to the **exact same `DATA_DIR`** used by the running backend on the same host (for Docker Compose, use a host bind mount such as `./data:/app/data` with UID/GID `10001:10001`, or run the backend natively).
+- **Live Bridge vs. `--standalone`**:
+  - `python -m app.mcp.server --data-dir /path/to/topstep-chart-app/data` (default bridge mode) proxies JSON-RPC 2.0 over `<DATA_DIR>/agent_mcp_bridge.json` (`127.0.0.1`) so MCP tool calls share live browser context, WebSocket updates, and replay cursor state (failing closed if the backend is stopped).
+  - `python -m app.mcp.server --data-dir /path/to/topstep-chart-app/data --standalone` starts an isolated local `SqliteStore`/`ParquetStore`/`ChartContextService` against `DATA_DIR` when the backend server is offline (no live browser/WebSocket sync).
+
+### Example `~/.gemini/config/mcp_config.json` Entry
+
+Add the local stdio server under `mcpServers` (pointing `"command"` to your `backend/.venv` Python binary and `"cwd"` to `topstep-chart-app/backend`):
+
+```json
+{
+  "mcpServers": {
+    "topstep-chart": {
+      "command": "/path/to/topstep-chart-app/backend/.venv/bin/python",
+      "args": [
+        "-m",
+        "app.mcp.server",
+        "--data-dir",
+        "/path/to/topstep-chart-app/data"
+      ],
+      "cwd": "/path/to/topstep-chart-app/backend"
+    }
+  }
+}
+```
+
+*(On Windows, set `"command"` to `C:\\path\\to\\topstep-chart-app\\backend\\.venv\\Scripts\\python.exe` and use Windows paths for `"cwd"` and `--data-dir`; append `"--standalone"` to `"args"` only when intentionally running offline without the live FastAPI server.)*
+
+> **Compliance & Bind Reminders (`SEC-001`, `SEC-003`)**:
+> - `SEC-001`: No MCP tool, HTTP route, or SignalR hub may ever call TopstepX order, position, or user-hub endpoints or mutate live broker orders.
+> - `SEC-003`: Never bind FastAPI or the local MCP bridge to an unspecified wildcard IP address; always bind explicitly to `127.0.0.1` or your Tailscale interface IP.

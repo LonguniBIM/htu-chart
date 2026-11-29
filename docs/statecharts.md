@@ -263,7 +263,9 @@ stateDiagram-v2
 
 ---
 
-## 9. Chart Agent Context, Indicator Gate & Tier-2 OS Sandbox (`R01`, `F08`, Phase 6)
+## 9. Chart Agent Context, MCP Bridge & Indicator Gate (`R01`, `F08`, Phase 6)
+
+### §9.3 Backend Indicator Gate, Tier-2 OS Sandbox & MCP Transport (`routes_agent.py`, `server.py`)
 
 ```mermaid
 stateDiagram-v2
@@ -281,29 +283,33 @@ stateDiagram-v2
 ```
 
 **Invariants**:
-- **Mandatory Gate Ordering (`R01`, §7.4)**: `apply_indicator` requires prior `validate_indicator` AND `run_indicator_preview` on the exact `(pane_scope_key, spec_digest)` (and matching `preview_token` when supplied); modifying the spec or switching pane symbol/contract/timeframe/mode invalidates the preview (`409 indicator_workflow_order`).
-- **Fail-Closed Tier-2 OS Container Sandbox (`R01`, `R02`)**: `AGENT_CUSTOM_CODE_ENABLED` defaults to `false`; AST inspection validates syntax/signature only and is never a security boundary. Missing `docker`/`podman` runtime fails closed (`503 SandboxUnavailableError`) with zero local `python` fallback. Active container runs serialize behind `asyncio.Semaphore(1)`, strip all broker/auth secrets from host `env`, enforce `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534` with zero host mounts, and kill the process tree + `rm -f <container_name>` on timeout, output cap overflow, or cancellation.
-- **No Future Leakage in Replay (`F08`)**: When `playback_mode == "replay"`, `replay_cursor_time` is mandatory and all `get_bars` (including pre-resample `resample_from` filtering), `list_chart_objects`, `get_selected_objects`, `create/update/delete_chart_objects`, `capture_chart`, and `run_indicator_preview` / `apply_indicator` enforce strict `<= effective_cursor` causality. Live/post-cursor captures and post-cursor drawing mutations are rejected or suppressed.
+- **Mandatory Gate Ordering (`R01`, §7.4)**: `apply_indicator` (`POST /api/agent/indicators/apply` or MCP `apply_indicator`) requires prior `validate_indicator` (`POST /api/agent/indicators/validate`) AND `run_indicator_preview` (`POST /api/agent/indicators/preview`) on the exact `(pane_scope_key, spec_digest)` (and matching `preview_token` when supplied); modifying the spec or switching pane symbol/contract/timeframe/mode invalidates the preview (`409 indicator_workflow_order`).
+- **Tier 1 Rule Spec Presets (`backend/app/engine/indicators.py`)**: Default Agent indicator execution uses declarative `RuleSpec` (`spec_version: "1.0"`) supporting 8 presets (`fvg` / FVG, `order_block` / Order Block, `liquidity_sweep` / Liquidity Sweep, `ema` / EMA, `session_vwap` / Session VWAP with `18:00 America/New_York` Globex reset, `rsi` / RSI, `ema_crossover` / EMA Crossover, and `price_threshold` / Price Threshold), causal `extension_policy`, and explicit `repaint_allowed=True` opt-in for `confirmation_timing="intrabar"`.
+- **Fail-Closed Tier-2 OS Container Sandbox (`R01`, `R02`)**: `AGENT_CUSTOM_CODE_ENABLED` defaults to `false` (`403 sandbox_disabled`); AST inspection validates syntax/signature only and is never a security boundary. Missing `docker`/`podman` runtime fails closed (`503 sandbox_unavailable`) with zero local `python` fallback. Active container runs serialize behind `asyncio.Semaphore(1)`, strip all broker/auth secrets from host `env`, enforce `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534 --memory=256m --cpus=0.5 --pids-limit=32` with zero host mounts, and kill the process tree + `rm -f <container_name>` on timeout, output cap overflow, or cancellation.
+- **Authenticated `/api/agent/*` Surface (`backend/app/api/routes_agent.py`)**: Guarded by `AGENT_ENABLED=true` (`503` when `false`) plus `require_session`/`require_csrf`: `GET/PUT /api/agent/context`, `POST /api/agent/capture`, `GET /api/agent/objects`, `POST /api/agent/objects/undo`, `POST /api/agent/objects/redo`, `GET /api/agent/indicators`, `POST /api/agent/indicators/validate`, `POST /api/agent/indicators/preview`, `POST /api/agent/indicators/apply`, `DELETE /api/agent/indicators/{indicator_id}`, `GET /api/agent/mcp/tools`, `POST /api/agent/mcp/call`, and `POST /api/agent/mcp`. Chart object mutations (`create`/`update`/`delete`) enter via MCP tools (`create_chart_objects`, `update_chart_objects`, `delete_chart_objects` -> `ChartContextService` -> `CommandService`), `/api/agent/mcp/call` or `/api/agent/mcp`, or UI `/api/drawings/{symbol}` — there is no `POST /api/agent/objects` route.
+- **MCP Bridge (`McpLocalBridge`) vs `--standalone` (`backend/app/mcp/server.py`)**: FastAPI lifespan (`--workers 1`) starts `McpLocalBridge` bound strictly to `127.0.0.1:0` (`SEC-003`) and writes `<DATA_DIR>/agent_mcp_bridge.json` with a per-process random `auth_token` (`hmac.compare_digest`). `python -m app.mcp.server [--data-dir <path>]` proxies JSON-RPC 2.0 over that loopback bridge to share live browser/WS context and fails closed (`-32002`) when the bridge is offline; `--standalone` runs an isolated `SqliteStore`/`ParquetStore`/`ChartContextService` on `--data-dir` without live UI/WS sync.
+- **No Future Leakage in Replay (`F08`)**: When `playback_mode == "replay"`, `replay_cursor_time` is mandatory and `get_bars` (including pre-resample `resample_from` filtering and mid-bucket `1m` straddling reconstruction), `list_chart_objects`, `get_selected_objects`, `create/update/delete_chart_objects`, `capture_chart`, and `run_indicator_preview` / `apply_indicator` enforce strict `<= effective_cursor` causality. Live/post-cursor captures and post-cursor drawing mutations are rejected or suppressed.
 
 ---
 
-### §9.4 Frontend Agent Store & Context Bridge Lifecycle
+### §9.4 Frontend Agent Store & Context Bridge Lifecycle (`frontend/src/agent/agentStore.ts`)
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE: "reset() / unauthenticated"
-    IDLE --> CONTEXT_SYNCED: "scheduleContextSync() 150ms debounce -> PUT /api/agent/context"
-    CONTEXT_SYNCED --> CONTEXT_SYNCED: "applyWsContextUpdate() when !pendingLocalDirty && rev >= contextRevision"
+    IDLE --> CONTEXT_SYNCED: "scheduleContextSync() 150ms debounce or syncContextNow() -> PUT /api/agent/context"
+    CONTEXT_SYNCED --> CONTEXT_SYNCED: "applyWsContextUpdate() when !hasPendingLocalDirty and msg.context_revision >= contextRevision"
     CONTEXT_SYNCED --> DRAFT_VALIDATED: "validateDraft() -> POST /api/agent/indicators/validate"
     DRAFT_VALIDATED --> DRAFT_VALIDATED: "Draft edited -> invalidates validatedDraftFingerprint"
-    DRAFT_VALIDATED --> PREVIEW_READY: "flushContextSync() + runPreview() -> POST /api/agent/indicators/preview"
-    PREVIEW_READY --> DRAFT_VALIDATED: "Pane scopeKey changed or 409 indicator_workflow_order"
-    PREVIEW_READY --> CONTEXT_SYNCED: "applyCurrentIndicator() -> live_indicator or one_off_draw OCC + loadScope()"
-    CONTEXT_SYNCED --> IDLE: "Logout / 401 / 403 -> abort controllers, clear timer, bump sessionEpoch"
+    DRAFT_VALIDATED --> PREVIEW_READY: "ensureContextSyncedForAction() + runPreview() -> POST /api/agent/indicators/preview"
+    PREVIEW_READY --> DRAFT_VALIDATED: "Pane scopeKey changed, replay cursor invalidated custom preview, or 409 indicator_workflow_order"
+    PREVIEW_READY --> CONTEXT_SYNCED: "applyCurrentIndicator() -> live_indicator / custom_code or one_off_draw OCC + loadScope()"
+    CONTEXT_SYNCED --> IDLE: "reset() / 401 or 403 (except sandbox_disabled) -> abort controllers, clear timer, bump sessionEpoch"
 ```
 
 **Invariants**:
-- **Echo-Free Bidirectional Sync**: `scheduleContextSync` canonicalizes `visible_time_range` (`[946_684_800, 4_102_444_800]`, integer `from <= to`), enforces `playback_mode === "replay"` iff `replay_cursor_time !== null`, compares JSON fingerprints with `lastSyncedFingerprint`, and drops stale WS `agent_context_update` frames while `localDirtyGeneration > syncedGeneration`.
-- **Timer Layer Isolation (`SLOP-002`)**: The `150ms` context sync debounce timer lives strictly inside `frontend/src/agent/agentStore.ts`; `ChartPane.tsx` and `drawings/` contain zero raw timers.
+- **Echo-Free Bidirectional Sync & Foreign Scope Guard**: `scheduleContextSync` canonicalizes `visible_time_range` (`[946_684_800, 4_102_444_800]`, integer `from <= to`), enforces `playback_mode === "replay"` iff `replay_cursor_time !== null`, serializes `PUT /api/agent/context` via `drainContextSyncQueue` with JSON fingerprint deduplication, drops stale WS `agent_context_update` frames while `pendingContextRequest !== null || localDirtyGeneration > syncedGeneration`, and marks `foreignWsScopePanes` when remote WS scope mismatches local rendered scope (blocking `loadPaneIndicators`, `runPreview`, `applyCurrentIndicator`, and `undoAgentScope`/`redoAgentScope` until local `PUT /api/agent/context` commits cleanly).
+- **Fail-Closed Action Preflight & Replay Capture Guard**: `ensureContextSyncedForAction` blocks `runPreview`, `applyCurrentIndicator`, `undoAgentScope`, `redoAgentScope`, and `capturePaneSnapshot` if pending context sync fails; `capturePaneSnapshot` (`POST /api/agent/capture`) validates `renderedScopeKey`, `playbackMode`, `replayCursorTime`, `maxRenderedBarTime <= replayCursorTime`, and preserves explicit `null` `visibleTimeRange` in Bar Replay.
+- **Timer Layer Isolation (`SLOP-002`)**: The `150ms` context sync debounce timer (`AGENT_CONTEXT_SYNC_DEBOUNCE_MS`) lives strictly inside `frontend/src/agent/agentStore.ts`; `ChartPane.tsx` and `drawings/` contain zero raw timers.
 - **2-Primitive & Oscillator Scale Isolation**: `ChartPane.tsx` renders Agent boxes through `BacktestOverlayPrimitive` (`agentBoxes`) to preserve 2 attached `ISeriesPrimitive` instances per pane, and isolates `pane === "oscillator"` lines onto `priceScaleId: "agent-oscillator"` (`scaleMargins: { top: 0.72, bottom: 0.04 }`).
 
