@@ -12427,6 +12427,167 @@ def test_h2c_discover_prior_reviews_custom_tracker_dir_positive_control(
     assert rep["errors"] == []
 
 
+def test_h2c_targeted_or_hinted_prior_review_missing_or_mismatched_sha_fails_closed_blocked(
+    tmp_path: Path,
+) -> None:
+    """P2-H2C-001: Targeted or tracker-attributed JSON lacking valid matching revision_sha fails closed BLOCKED."""
+    from harness.scripts import task_runner
+
+    prior_sha = "a" * 40
+    other_prior_sha = "c" * 40
+    unit_attempts = tmp_path / "unit_bad_rev_attempts"
+    bad_hinted = unit_attempts / "a1-deadbeef1234"
+    bad_hinted.mkdir(parents=True)
+
+    valid_other = unit_attempts / f"a2-{prior_sha[:12]}"
+    valid_other.mkdir(parents=True)
+    (valid_other / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": prior_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+    valid_second = unit_attempts / f"a2-{other_prior_sha[:12]}"
+    valid_second.mkdir(parents=True)
+    (valid_second / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": other_prior_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    hinted_payloads: list[tuple[str, dict[str, Any], set[str]]] = [
+        ("empty_obj", {}, {prior_sha}),
+        ("invalid_sha", {"revision_sha": "invalid"}, {prior_sha}),
+        (
+            "unrelated_sha",
+            {"revision_sha": "b" * 40, "consolidated_findings": []},
+            {prior_sha},
+        ),
+        (
+            "mismatched_other_prior_sha",
+            {"revision_sha": other_prior_sha, "consolidated_findings": []},
+            {prior_sha, other_prior_sha},
+        ),
+    ]
+    for label, payload, prior_set in hinted_payloads:
+        (bad_hinted / "consolidated-review.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        discovered, found_shas, errs = codex_room_review._discover_packet_prior_reviews(
+            [unit_attempts],
+            prior_set,
+            already_covered_shas=prior_set,
+            attempt_dirs=[(bad_hinted, prior_sha)],
+        )
+        assert errs, f"Expected targeted error for hinted {label}"
+        assert any("a1-deadbeef1234" in e for e in errs), f"Missing dir name in errs for {label}: {errs}"
+        assert prior_sha in found_shas
+        assert len(discovered) >= 1
+
+    # Duplicate hinted entries for same directory with conflicting sha_hints also fail closed.
+    (bad_hinted / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": prior_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+    _, _, errs_conflict_hints = codex_room_review._discover_packet_prior_reviews(
+        [unit_attempts],
+        {prior_sha, other_prior_sha},
+        already_covered_shas={prior_sha, other_prior_sha},
+        attempt_dirs=[(bad_hinted, prior_sha), (bad_hinted, other_prior_sha)],
+    )
+    assert errs_conflict_hints
+    assert any("a1-deadbeef1234" in e for e in errs_conflict_hints)
+
+    # Dir-suffix matched target (without tracker hint) also rejects {}, invalid, or mismatched SHA.
+    suffix_attempts = tmp_path / "suffix_bad_rev_attempts"
+    bad_suffix_dir = suffix_attempts / f"a1-{prior_sha[:12]}"
+    bad_suffix_dir.mkdir(parents=True)
+    for label, payload, prior_set in hinted_payloads:
+        (bad_suffix_dir / "consolidated-review.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        _, _, errs_suffix = codex_room_review._discover_packet_prior_reviews(
+            [suffix_attempts],
+            prior_set,
+            already_covered_shas=prior_set,
+        )
+        assert errs_suffix, f"Expected targeted error for suffix-matched {label}"
+        assert any(f"a1-{prior_sha[:12]}" in e for e in errs_suffix)
+
+    # Full consolidate_reviews negative control with valid report + explicit prior_reviews covering r1_sha.
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_bad_rev_neg")
+    r1_sha = _git_commit_file(repo_dir, "backend/app/a.py", "a = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/b.py", "b = 2\n", "r2")
+
+    runs_dir = tmp_path / "runs" / "T-BAD-REV-NEG"
+    attempts_dir = runs_dir / "attempts"
+    hinted_bad = attempts_dir / "a1-deadbeef1234"
+    hinted_bad.mkdir(parents=True)
+    valid_r1_dir = attempts_dir / f"a2-{r1_sha[:12]}"
+    valid_r1_dir.mkdir(parents=True)
+    (valid_r1_dir / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-BAD-REV-NEG", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].append({"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}})
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    explicit_prior = {"revision_sha": r1_sha, "consolidated_findings": []}
+    for idx, payload in enumerate(
+        [
+            {},
+            {"revision_sha": "invalid"},
+            {"revision_sha": "b" * 40, "consolidated_findings": []},
+        ]
+    ):
+        (hinted_bad / "consolidated-review.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        rep = consolidate_reviews(
+            _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+            _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+            expected_sha=r2_sha,
+            frozen_tree=repo_dir,
+            repo_root=repo_dir,
+            ledger_data=ledger_obj,
+            prior_reviews=[explicit_prior],
+            attempt_roots=[attempts_dir],
+            attempt_dirs=[(hinted_bad, r1_sha)],
+            out_dir=attempts_dir / f"a3-{idx}-{r2_sha[:12]}",
+            root_run_dir=runs_dir,
+        )
+        assert rep["review_gate_status"] == "BLOCKED"
+        assert rep["scope_freeze_applied"] is False
+        assert any("a1-deadbeef1234" in e for e in rep["errors"])
+
+    # Suffix-matched unhinted target dir with {} also blocks consolidate_reviews despite explicit prior_reviews.
+    (hinted_bad / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+    (valid_r1_dir / "consolidated-review.json").write_text("{}", encoding="utf-8")
+    rep_suffix = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        prior_reviews=[explicit_prior],
+        attempt_roots=[attempts_dir],
+        out_dir=attempts_dir / f"a4-{r2_sha[:12]}",
+        root_run_dir=runs_dir,
+    )
+    assert rep_suffix["review_gate_status"] == "BLOCKED"
+    assert rep_suffix["scope_freeze_applied"] is False
+    assert any(f"a2-{r1_sha[:12]}" in e for e in rep_suffix["errors"])
+
+
+
 
 
 
