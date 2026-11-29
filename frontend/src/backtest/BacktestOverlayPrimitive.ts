@@ -11,7 +11,12 @@ import type {
   SeriesType,
   Time,
 } from "lightweight-charts";
-import type { BacktestTradeLine, BacktestZone, OhlcvBar } from "../api/types";
+import type {
+  AgentOverlayBox,
+  BacktestTradeLine,
+  BacktestZone,
+  OhlcvBar,
+} from "../api/types";
 import type { ReplayPosition } from "../replay/replayEngine";
 
 type MediaCanvasTarget = Parameters<IPrimitivePaneRenderer["draw"]>[0];
@@ -21,6 +26,8 @@ export interface BacktestOverlayInput {
   tradeLines: readonly BacktestTradeLine[];
   showZones: boolean;
   showTradeLines: boolean;
+  agentBoxes?: readonly AgentOverlayBox[] | undefined;
+  showAgentBoxes?: boolean | undefined;
   replayPosition: ReplayPosition | null;
   bars: readonly OhlcvBar[];
   timeframeSec: number;
@@ -29,6 +36,15 @@ export interface BacktestOverlayInput {
 
 export interface ProjectedZone {
   zone: BacktestZone;
+  x1: number;
+  x2: number;
+  yTop: number;
+  yBottom: number;
+  yMid: number | null;
+}
+
+export interface ProjectedAgentBox {
+  box: AgentOverlayBox;
   x1: number;
   x2: number;
   yTop: number;
@@ -299,6 +315,77 @@ class BacktestOverlayRenderer implements IPrimitivePaneRenderer {
         }
       }
 
+      if (snap.showAgentBoxes) {
+        for (const item of snap.projectedAgentBoxes) {
+          const { box, x1, x2, yTop, yBottom, yMid } = item;
+          const minX = Math.min(x1, x2);
+          const width = Math.max(4, Math.abs(x2 - x1));
+          const minY = Math.min(yTop, yBottom);
+          const height = Math.max(2, Math.abs(yBottom - yTop));
+          const isBullish = box.direction === "bullish";
+          const isPreview = Boolean(box.isPreview);
+          const isMuted = Boolean(box.mitigated || box.invalidated);
+
+          context.save();
+          if (isMuted) {
+            context.globalAlpha = 0.42;
+          }
+
+          const isFvg = box.kind === "fvg";
+          const strokeColor = isFvg
+            ? isBullish
+              ? "#10b981"
+              : "#f43f5e"
+            : isBullish
+              ? "#06b6d4"
+              : "#a855f7";
+          const fillColor = isFvg
+            ? isBullish
+              ? "rgba(16, 185, 129, 0.14)"
+              : "rgba(244, 63, 94, 0.14)"
+            : isBullish
+              ? "rgba(6, 182, 212, 0.14)"
+              : "rgba(168, 85, 247, 0.14)";
+
+          context.fillStyle = fillColor;
+          context.fillRect(minX, minY, width, height);
+
+          if (isPreview) {
+            context.setLineDash([5, 4]);
+          }
+          context.strokeStyle = strokeColor;
+          context.lineWidth = isPreview ? 1.5 : 1;
+          context.strokeRect(minX, minY, width, height);
+
+          if (yMid !== null) {
+            context.setLineDash([3, 3]);
+            context.beginPath();
+            context.strokeStyle = strokeColor;
+            context.lineWidth = 1;
+            context.moveTo(minX, yMid);
+            context.lineTo(minX + width, yMid);
+            context.stroke();
+          }
+
+          context.setLineDash([]);
+          const tag = isPreview ? "[Preview]" : "[Agent]";
+          const kindLabel = box.label ?? box.kind.toUpperCase();
+          const statusSuffix = box.invalidated
+            ? " (inv)"
+            : box.mitigated
+              ? " (mit)"
+              : "";
+          drawBadge(
+            context,
+            `${tag} ${kindLabel}${statusSuffix}`,
+            minX + 3,
+            Math.max(2, minY + 3),
+            isPreview ? "rgba(30, 64, 175, 0.88)" : "rgba(15, 23, 42, 0.88)",
+          );
+          context.restore();
+        }
+      }
+
       if (snap.showTradeLines) {
         for (const item of snap.projectedTradeLines) {
           const { line, x1, y1, x2, y2 } = item;
@@ -388,6 +475,8 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
   private _tradeLines: readonly BacktestTradeLine[] = [];
   private _showZones = true;
   private _showTradeLines = true;
+  private _agentBoxes: readonly AgentOverlayBox[] = [];
+  private _showAgentBoxes = true;
   private _replayPosition: ReplayPosition | null = null;
   private _bars: readonly OhlcvBar[] = [];
   private _timeframeSec = 300;
@@ -396,6 +485,7 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
   private _viewportHeight = 0;
 
   private _projectedZones: ProjectedZone[] = [];
+  private _projectedAgentBoxes: ProjectedAgentBox[] = [];
   private _projectedTradeLines: ProjectedTradeLine[] = [];
   private _projectedReplayLevels: ProjectedReplayLevel[] = [];
   private _priceAxisViews: ISeriesPrimitiveAxisView[] = [];
@@ -417,6 +507,7 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
     this._series = null;
     this._requestUpdate = null;
     this._projectedZones = [];
+    this._projectedAgentBoxes = [];
     this._projectedTradeLines = [];
     this._projectedReplayLevels = [];
     this._priceAxisViews = [];
@@ -433,6 +524,8 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
     this._tradeLines = input.tradeLines;
     this._showZones = input.showZones;
     this._showTradeLines = input.showTradeLines;
+    this._agentBoxes = input.agentBoxes ?? [];
+    this._showAgentBoxes = input.showAgentBoxes ?? true;
     this._replayPosition = input.replayPosition;
     this._bars = input.bars;
     this._timeframeSec = input.timeframeSec;
@@ -444,6 +537,7 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
   updateAllViews(): void {
     if (this._chart === null || this._series === null) {
       this._projectedZones = [];
+      this._projectedAgentBoxes = [];
       this._projectedTradeLines = [];
       this._projectedReplayLevels = [];
       this._priceAxisViews = [];
@@ -474,6 +568,38 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
         const yMidCoord = series.priceToCoordinate(midPrice);
         nextZones.push({
           zone,
+          x1,
+          x2,
+          yTop: Number(yTop),
+          yBottom: Number(yBottom),
+          yMid: yMidCoord !== null && Number.isFinite(yMidCoord) ? Number(yMidCoord) : null,
+        });
+      }
+    }
+
+    const nextAgentBoxes: ProjectedAgentBox[] = [];
+    if (this._showAgentBoxes) {
+      for (const box of this._agentBoxes) {
+        const x1 = projectTimeToX(box.start_time, timeScale, this._bars, this._timeframeSec);
+        const x2 = projectTimeToX(box.end_time, timeScale, this._bars, this._timeframeSec);
+        const yTop = series.priceToCoordinate(box.top);
+        const yBottom = series.priceToCoordinate(box.bottom);
+        if (
+          x1 === null ||
+          x2 === null ||
+          yTop === null ||
+          yBottom === null ||
+          !Number.isFinite(yTop) ||
+          !Number.isFinite(yBottom)
+        ) {
+          continue;
+        }
+        const yMidCoord =
+          box.midpoint !== null && Number.isFinite(box.midpoint)
+            ? series.priceToCoordinate(box.midpoint)
+            : null;
+        nextAgentBoxes.push({
+          box,
           x1,
           x2,
           yTop: Number(yTop),
@@ -540,6 +666,7 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
     }
 
     this._projectedZones = nextZones;
+    this._projectedAgentBoxes = nextAgentBoxes;
     this._projectedTradeLines = nextLines;
     this._projectedReplayLevels = nextLevels;
     this._priceAxisViews = nextAxisViews;
@@ -556,9 +683,11 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
   getRenderSnapshot(): {
     series: ISeriesApi<SeriesType, Time> | null;
     projectedZones: readonly ProjectedZone[];
+    projectedAgentBoxes: readonly ProjectedAgentBox[];
     projectedTradeLines: readonly ProjectedTradeLine[];
     projectedReplayLevels: readonly ProjectedReplayLevel[];
     showZones: boolean;
+    showAgentBoxes: boolean;
     showTradeLines: boolean;
     tickSize: number;
     viewportWidth: number;
@@ -567,9 +696,11 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
     return {
       series: this._series,
       projectedZones: this._projectedZones,
+      projectedAgentBoxes: this._projectedAgentBoxes,
       projectedTradeLines: this._projectedTradeLines,
       projectedReplayLevels: this._projectedReplayLevels,
       showZones: this._showZones,
+      showAgentBoxes: this._showAgentBoxes,
       showTradeLines: this._showTradeLines,
       tickSize: this._tickSize,
       viewportWidth: this._viewportWidth,

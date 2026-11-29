@@ -163,6 +163,21 @@ export interface ContractsResponse {
   contracts: Record<string, ContractResolutionEntry>;
 }
 
+export interface AgentStatusSnapshot {
+  enabled: boolean;
+  custom_code_enabled: boolean;
+  sandbox_runtime?: string | undefined;
+  sandbox_available?: boolean | undefined;
+  sandbox_detail?: string | undefined;
+  sandbox_image?: string | undefined;
+  active_runtime?: string | null | undefined;
+  max_bars?: number | undefined;
+  timeout_sec?: number | undefined;
+  workspaces_count?: number | undefined;
+  active_indicator_count?: number | undefined;
+  active_indicators_count?: number | undefined;
+}
+
 export interface StatusResponse {
   connected?: boolean;
   live?: boolean;
@@ -170,6 +185,7 @@ export interface StatusResponse {
   key_age_days?: number | null;
   key_rotation_days?: number;
   key_rotation_due?: boolean;
+  agent?: AgentStatusSnapshot | undefined;
   [key: string]: unknown;
 }
 
@@ -360,12 +376,32 @@ export interface WsDrawingsUpdateMessage {
   drawings: DrawingRecord[];
 }
 
+export interface WsAgentContextUpdateMessage {
+  type: "agent_context_update";
+  workspace_id: string;
+  context_revision: number;
+  active_pane_id: string;
+  active_pane: AgentPaneContext;
+  panes: AgentPaneContext[];
+  updated_at_utc: number;
+}
+
+export interface WsAgentIndicatorsUpdateMessage {
+  type: "agent_indicators_update";
+  workspace_id: string;
+  pane_id: string;
+  context_revision: number;
+  indicators: AgentActiveIndicator[];
+}
+
 export type WsInboundMessage =
   | WsBarUpdateMessage
   | WsFeedStatusMessage
   | WsResyncRequiredMessage
   | WsSubscribedMessage
   | WsDrawingsUpdateMessage
+  | WsAgentContextUpdateMessage
+  | WsAgentIndicatorsUpdateMessage
   | WsErrorMessage
   | WsPongMessage;
 
@@ -559,4 +595,371 @@ export interface BacktestJobListResponse {
   running_job_id: string | null;
   queue_depth: number;
   max_queue_depth: number;
+}
+
+export interface AgentVisibleTimeRange {
+  from: number;
+  to: number;
+}
+
+export interface AgentPaneContext {
+  pane_id: string;
+  root_symbol: RootSymbol;
+  contract_id: string | null;
+  timeframe: Timeframe;
+  live_mode: boolean;
+  playback_mode: PlaybackMode;
+  visible_time_range: AgentVisibleTimeRange | null;
+  replay_cursor_time: number | null;
+  selected_object_ids: string[];
+}
+
+export interface AgentContextPaneUpdateInput {
+  pane_id: string;
+  root_symbol?: RootSymbol | undefined;
+  contract_id?: string | null | undefined;
+  timeframe?: Timeframe | undefined;
+  live_mode?: boolean | undefined;
+  playback_mode?: PlaybackMode | undefined;
+  visible_time_range?: AgentVisibleTimeRange | null | undefined;
+  replay_cursor_time?: number | null | undefined;
+  selected_object_ids?: string[] | undefined;
+}
+
+export interface AgentContextUpdateRequest {
+  workspace_id?: string | undefined;
+  active_pane_id?: string | null | undefined;
+  panes?: AgentContextPaneUpdateInput[] | undefined;
+}
+
+export interface AgentWorkspaceSnapshot {
+  workspace_id: string;
+  context_revision: number;
+  active_pane_id: string;
+  active_pane: AgentPaneContext;
+  panes: AgentPaneContext[];
+  updated_at_utc: number;
+}
+
+export interface AgentContextDetailResponse extends AgentWorkspaceSnapshot {
+  target_pane: AgentPaneContext;
+  active_indicators: AgentActiveIndicator[];
+  has_capture: boolean;
+  custom_code_enabled: boolean;
+  sandbox_available: boolean;
+}
+
+export interface AgentCaptureUploadRequest {
+  workspace_id?: string | undefined;
+  pane_id: string;
+  image_data_url: string;
+  width: number;
+  height: number;
+  playback_mode?: PlaybackMode | null | undefined;
+  replay_cursor_time?: number | null | undefined;
+  visible_time_range?: AgentVisibleTimeRange | null | undefined;
+}
+
+export interface AgentCaptureUploadResponse {
+  stored: boolean;
+  workspace_id: string;
+  pane_id: string;
+  width: number;
+  height: number;
+  playback_mode: PlaybackMode;
+  replay_cursor_time: number | null;
+  captured_at_utc: number;
+}
+
+export interface AgentObjectsListResponse {
+  workspace_id: string;
+  pane_id: string;
+  symbol: RootSymbol;
+  contract_id: string | null;
+  scope_revision: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  replay_cursor_time: number | null;
+  drawings: DrawingRecord[];
+}
+
+export interface AgentUndoRedoRequest {
+  workspace_id?: string | undefined;
+  pane_id?: string | null | undefined;
+  expected_revision: number;
+  idempotency_key?: string | undefined;
+}
+
+export type AgentIndicatorTier = "rule_spec" | "custom_code";
+export type AgentIndicatorMode = "one_off_draw" | "live_indicator";
+export type AgentConfirmationTiming = "on_bar_close" | "intrabar";
+export type AgentTouchInvalidationRule = "none" | "wick_cross" | "close_through";
+
+export type AgentDetectionRule =
+  | {
+      kind: "fvg";
+      direction?: "bullish" | "bearish" | "both" | undefined;
+      min_gap_ticks?: number | undefined;
+    }
+  | {
+      kind: "order_block";
+      direction?: "bullish" | "bearish" | "both" | undefined;
+      lookback?: number | undefined;
+    }
+  | {
+      kind: "liquidity_sweep";
+      direction?: "bullish" | "bearish" | "both" | undefined;
+      swing_lookback?: number | undefined;
+    }
+  | {
+      kind: "ema";
+      period?: number | undefined;
+      color?: string | null | undefined;
+    }
+  | {
+      kind: "session_vwap";
+      color?: string | null | undefined;
+    }
+  | {
+      kind: "rsi";
+      period?: number | undefined;
+      overbought?: number | null | undefined;
+      oversold?: number | null | undefined;
+    }
+  | {
+      kind: "ema_crossover";
+      fast_period?: number | undefined;
+      slow_period?: number | undefined;
+    }
+  | {
+      kind: "price_threshold";
+      field?: "open" | "high" | "low" | "close" | undefined;
+      op: "gt" | "gte" | "lt" | "lte" | "crosses_above" | "crosses_below";
+      level: number;
+    };
+
+export interface AgentZoneCoordinatesSpec {
+  price_anchors?: "high_low" | "open_close" | undefined;
+  include_midpoint?: boolean | undefined;
+}
+
+export interface AgentExtensionPolicySpec {
+  mode?: "fixed_bars" | "until_50pct_touch" | "until_invalidation" | undefined;
+  max_bars?: number | undefined;
+}
+
+export interface AgentRuleSpec {
+  spec_version: "1.0";
+  indicator_id?: string | null | undefined;
+  name: string;
+  mode: AgentIndicatorMode;
+  confirmation_timing: AgentConfirmationTiming;
+  repaint_allowed: boolean;
+  detection_rule: AgentDetectionRule;
+  zone_coordinates?: AgentZoneCoordinatesSpec | undefined;
+  extension_policy?: AgentExtensionPolicySpec | undefined;
+  touch_invalidation_rule?: AgentTouchInvalidationRule | undefined;
+  style?: Record<string, unknown> | undefined;
+}
+
+export interface AgentIndicatorLinePoint {
+  time: number;
+  value: number;
+}
+
+export interface AgentIndicatorLine {
+  id: string;
+  name: string;
+  kind: string;
+  pane: "main" | "oscillator" | string;
+  color: string;
+  points: AgentIndicatorLinePoint[];
+}
+
+export interface AgentIndicatorMarker {
+  time: number;
+  detected_at_time?: number | undefined;
+  direction: "bullish" | "bearish";
+  position: "aboveBar" | "belowBar" | "inBar";
+  shape: "arrowUp" | "arrowDown" | "circle" | "square";
+  color: string;
+  text: string;
+  price?: number | undefined;
+  value?: number | undefined;
+  [key: string]: unknown;
+}
+
+export interface AgentIndicatorBox {
+  kind: "fvg" | "order_block" | string;
+  direction: "bullish" | "bearish";
+  top: number;
+  bottom: number;
+  midpoint: number | null;
+  start_time: number;
+  end_time: number;
+  detected_at_time?: number | undefined;
+  mitigated?: boolean | undefined;
+  invalidated?: boolean | undefined;
+  label?: string | undefined;
+}
+
+export interface AgentOverlayBox extends AgentIndicatorBox {
+  isPreview?: boolean | undefined;
+}
+
+export interface AgentIndicatorOutputs {
+  lines: AgentIndicatorLine[];
+  markers: AgentIndicatorMarker[];
+  boxes: AgentIndicatorBox[];
+}
+
+export interface AgentValidateIndicatorRequest {
+  tier: AgentIndicatorTier;
+  rule_spec?: AgentRuleSpec | null | undefined;
+  code?: string | null | undefined;
+  params?: Record<string, unknown> | null | undefined;
+  confirmation_timing: AgentConfirmationTiming;
+  repaint_allowed: boolean;
+}
+
+export interface AgentValidateIndicatorResponse {
+  valid: boolean;
+  tier: AgentIndicatorTier;
+  spec_digest: string | null;
+  validation_token: string | null;
+  normalized_spec: AgentRuleSpec | null;
+  errors: string[];
+  warnings: string[];
+  custom_code_enabled: boolean;
+  sandbox_available: boolean;
+}
+
+export interface AgentPreviewIndicatorRequest {
+  workspace_id?: string | undefined;
+  pane_id?: string | null | undefined;
+  tier: AgentIndicatorTier;
+  rule_spec?: AgentRuleSpec | null | undefined;
+  code?: string | null | undefined;
+  params?: Record<string, unknown> | null | undefined;
+  confirmation_timing: AgentConfirmationTiming;
+  repaint_allowed: boolean;
+  spec_digest?: string | null | undefined;
+  contract_id?: string | null | undefined;
+  limit?: number | null | undefined;
+  resample_from?: Timeframe | null | undefined;
+  replay_cursor_time?: number | null | undefined;
+}
+
+export interface AgentPreviewIndicatorResponse extends AgentIndicatorOutputs {
+  preview_token: string;
+  spec_digest: string;
+  tier: AgentIndicatorTier;
+  workspace_id: string;
+  pane_id: string;
+  root_symbol: RootSymbol;
+  contract_id: string;
+  timeframe: Timeframe;
+  bar_count: number;
+  replay_cursor_time: number | null;
+  drawing_candidates: Array<Record<string, unknown>>;
+}
+
+export interface AgentApplyIndicatorRequest {
+  workspace_id?: string | undefined;
+  pane_id?: string | null | undefined;
+  tier: AgentIndicatorTier;
+  rule_spec?: AgentRuleSpec | null | undefined;
+  code?: string | null | undefined;
+  params?: Record<string, unknown> | null | undefined;
+  confirmation_timing: AgentConfirmationTiming;
+  repaint_allowed: boolean;
+  spec_digest?: string | null | undefined;
+  preview_token?: string | null | undefined;
+  indicator_id?: string | null | undefined;
+  name?: string | null | undefined;
+  expected_revision?: number | null | undefined;
+  idempotency_key?: string | null | undefined;
+  contract_id?: string | null | undefined;
+  limit?: number | null | undefined;
+  resample_from?: Timeframe | null | undefined;
+  replay_cursor_time?: number | null | undefined;
+}
+
+export interface AgentApplyOneOffResponse {
+  applied: boolean;
+  mode: "one_off_draw";
+  tier: AgentIndicatorTier;
+  spec_digest: string;
+  pane_id: string;
+  affected_ids: string[];
+  scope_revision: number;
+  deduplicated?: boolean | undefined;
+  drawings: DrawingRecord[];
+}
+
+export interface AgentApplyLiveIndicatorResponse {
+  applied: boolean;
+  mode: "live_indicator";
+  indicator_id: string;
+  name: string;
+  tier: AgentIndicatorTier;
+  spec_digest: string;
+  workspace_id: string;
+  pane_id: string;
+  context_revision: number;
+  replay_cursor_time: number | null;
+  outputs: AgentIndicatorOutputs;
+}
+
+export type AgentApplyIndicatorResponse =
+  | AgentApplyOneOffResponse
+  | AgentApplyLiveIndicatorResponse;
+
+export interface AgentActiveIndicator {
+  indicator_id: string;
+  name: string;
+  tier: AgentIndicatorTier;
+  spec_digest: string;
+  confirmation_timing: AgentConfirmationTiming;
+  repaint_allowed: boolean;
+  applied_at_utc: number;
+  outputs: AgentIndicatorOutputs;
+}
+
+export interface AgentIndicatorsListResponse {
+  workspace_id: string;
+  pane_id: string;
+  context_revision: number;
+  replay_cursor_time: number | null;
+  indicators: AgentActiveIndicator[];
+}
+
+export interface AgentRemoveIndicatorResponse {
+  removed: boolean;
+  indicator_id: string;
+  workspace_id: string;
+  pane_id: string;
+  context_revision: number;
+  indicators: AgentActiveIndicator[];
+}
+
+export interface AgentMcpToolSchema {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface AgentMcpToolsResponse {
+  tools: AgentMcpToolSchema[];
+}
+
+export interface AgentMcpCallRequest {
+  name: string;
+  arguments?: Record<string, unknown> | null | undefined;
+}
+
+export interface AgentMcpCallResponse {
+  content: Array<{ type: string; text: string }>;
+  structuredContent?: Record<string, unknown> | undefined;
+  isError: boolean;
 }

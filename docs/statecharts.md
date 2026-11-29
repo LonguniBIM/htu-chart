@@ -285,3 +285,25 @@ stateDiagram-v2
 - **Fail-Closed Tier-2 OS Container Sandbox (`R01`, `R02`)**: `AGENT_CUSTOM_CODE_ENABLED` defaults to `false`; AST inspection validates syntax/signature only and is never a security boundary. Missing `docker`/`podman` runtime fails closed (`503 SandboxUnavailableError`) with zero local `python` fallback. Active container runs serialize behind `asyncio.Semaphore(1)`, strip all broker/auth secrets from host `env`, enforce `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534` with zero host mounts, and kill the process tree + `rm -f <container_name>` on timeout, output cap overflow, or cancellation.
 - **No Future Leakage in Replay (`F08`)**: When `playback_mode == "replay"`, `replay_cursor_time` is mandatory and all `get_bars` (including pre-resample `resample_from` filtering), `list_chart_objects`, `get_selected_objects`, `create/update/delete_chart_objects`, `capture_chart`, and `run_indicator_preview` / `apply_indicator` enforce strict `<= effective_cursor` causality. Live/post-cursor captures and post-cursor drawing mutations are rejected or suppressed.
 
+---
+
+### §9.4 Frontend Agent Store & Context Bridge Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE: "reset() / unauthenticated"
+    IDLE --> CONTEXT_SYNCED: "scheduleContextSync() 150ms debounce -> PUT /api/agent/context"
+    CONTEXT_SYNCED --> CONTEXT_SYNCED: "applyWsContextUpdate() when !pendingLocalDirty && rev >= contextRevision"
+    CONTEXT_SYNCED --> DRAFT_VALIDATED: "validateDraft() -> POST /api/agent/indicators/validate"
+    DRAFT_VALIDATED --> DRAFT_VALIDATED: "Draft edited -> invalidates validatedDraftFingerprint"
+    DRAFT_VALIDATED --> PREVIEW_READY: "flushContextSync() + runPreview() -> POST /api/agent/indicators/preview"
+    PREVIEW_READY --> DRAFT_VALIDATED: "Pane scopeKey changed or 409 indicator_workflow_order"
+    PREVIEW_READY --> CONTEXT_SYNCED: "applyCurrentIndicator() -> live_indicator or one_off_draw OCC + loadScope()"
+    CONTEXT_SYNCED --> IDLE: "Logout / 401 / 403 -> abort controllers, clear timer, bump sessionEpoch"
+```
+
+**Invariants**:
+- **Echo-Free Bidirectional Sync**: `scheduleContextSync` canonicalizes `visible_time_range` (`[946_684_800, 4_102_444_800]`, integer `from <= to`), enforces `playback_mode === "replay"` iff `replay_cursor_time !== null`, compares JSON fingerprints with `lastSyncedFingerprint`, and drops stale WS `agent_context_update` frames while `localDirtyGeneration > syncedGeneration`.
+- **Timer Layer Isolation (`SLOP-002`)**: The `150ms` context sync debounce timer lives strictly inside `frontend/src/agent/agentStore.ts`; `ChartPane.tsx` and `drawings/` contain zero raw timers.
+- **2-Primitive & Oscillator Scale Isolation**: `ChartPane.tsx` renders Agent boxes through `BacktestOverlayPrimitive` (`agentBoxes`) to preserve 2 attached `ISeriesPrimitive` instances per pane, and isolates `pane === "oscillator"` lines onto `priceScaleId: "agent-oscillator"` (`scaleMargins: { top: 0.72, bottom: 0.04 }`).
+

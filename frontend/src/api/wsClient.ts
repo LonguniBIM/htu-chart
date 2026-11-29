@@ -1,5 +1,7 @@
 import type {
   Timeframe,
+  WsAgentContextUpdateMessage,
+  WsAgentIndicatorsUpdateMessage,
   WsBarUpdateMessage,
   WsDrawingsUpdateMessage,
   WsErrorMessage,
@@ -16,6 +18,8 @@ type FeedStatusListener = (message: WsFeedStatusMessage) => void;
 type ResyncRequiredListener = (message: WsResyncRequiredMessage) => void;
 type SubscribedListener = (message: WsSubscribedMessage) => void;
 type DrawingsUpdateListener = (message: WsDrawingsUpdateMessage) => void;
+type AgentContextUpdateListener = (message: WsAgentContextUpdateMessage) => void;
+type AgentIndicatorsUpdateListener = (message: WsAgentIndicatorsUpdateMessage) => void;
 type ErrorListener = (message: WsErrorMessage) => void;
 type ConnectionStateListener = (state: WsConnectionState) => void;
 type SessionExpiredListener = (reason: string) => void;
@@ -57,6 +61,8 @@ export class MarketWsClient {
   private readonly resyncListeners = new Set<ResyncRequiredListener>();
   private readonly subscribedListeners = new Set<SubscribedListener>();
   private readonly drawingsUpdateListeners = new Set<DrawingsUpdateListener>();
+  private readonly agentContextUpdateListeners = new Set<AgentContextUpdateListener>();
+  private readonly agentIndicatorsUpdateListeners = new Set<AgentIndicatorsUpdateListener>();
   private readonly errorListeners = new Set<ErrorListener>();
   private readonly connectionListeners = new Set<ConnectionStateListener>();
   private readonly sessionExpiredListeners = new Set<SessionExpiredListener>();
@@ -188,6 +194,20 @@ export class MarketWsClient {
     };
   }
 
+  onAgentContextUpdate(listener: AgentContextUpdateListener): () => void {
+    this.agentContextUpdateListeners.add(listener);
+    return () => {
+      this.agentContextUpdateListeners.delete(listener);
+    };
+  }
+
+  onAgentIndicatorsUpdate(listener: AgentIndicatorsUpdateListener): () => void {
+    this.agentIndicatorsUpdateListeners.add(listener);
+    return () => {
+      this.agentIndicatorsUpdateListeners.delete(listener);
+    };
+  }
+
   onError(listener: ErrorListener): () => void {
     this.errorListeners.add(listener);
     return () => {
@@ -289,6 +309,14 @@ export class MarketWsClient {
         }
       } else if (parsed.type === "drawings_update") {
         for (const listener of this.drawingsUpdateListeners) {
+          listener(parsed);
+        }
+      } else if (parsed.type === "agent_context_update") {
+        for (const listener of this.agentContextUpdateListeners) {
+          listener(parsed);
+        }
+      } else if (parsed.type === "agent_indicators_update") {
+        for (const listener of this.agentIndicatorsUpdateListeners) {
           listener(parsed);
         }
       } else if (parsed.type === "error") {

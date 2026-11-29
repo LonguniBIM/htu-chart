@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { AgentPanel } from "./agent/AgentPanel";
+import { useAgentStore, type AgentTargetPaneInfo } from "./agent/agentStore";
 import {
   ApiError,
   clearCsrfToken,
@@ -10,6 +12,8 @@ import {
   logout,
 } from "./api/client";
 import type {
+  AgentContextPaneUpdateInput,
+  AgentContextUpdateRequest,
   ContractResolutionEntry,
   LayoutRecord,
   PaneConfig,
@@ -77,7 +81,12 @@ export function App() {
   const activeLayout = useLayoutStore((state) => state.activeLayout);
   const activePaneId = useLayoutStore((state) => state.activePaneId);
   const isReplayOpen = useReplayStore((state) => state.isOpen);
+  const replayTarget = useReplayStore((state) => state.target);
+  const replaySession = useReplayStore((state) => state.session);
   const isBacktestOpen = useBacktestStore((state) => state.isOpen);
+  const isAgentOpen = useAgentStore((state) => state.isOpen);
+  const agentVisibleRangesByPane = useAgentStore((state) => state.visibleRangesByPane);
+  const drawingSelectedByScope = useDrawingStore((state) => state.selectedByScope);
 
   const wsClient = useMemo(
     () =>
@@ -119,6 +128,7 @@ export function App() {
   const prevActiveLayoutIdRef = useRef<string | null>(null);
   const activeLayoutRef = useRef<LayoutRecord | null>(null);
   activeLayoutRef.current = activeLayout;
+  const loadedAgentIndicatorsKeyRef = useRef<string>("");
 
   const isContractModeInFlight = useCallback((mode: boolean): boolean => {
     for (const modes of inFlightContractControllersRef.current.values()) {
@@ -175,6 +185,8 @@ export function App() {
       useDrawingStore.getState().reset();
       useBacktestStore.getState().setAuthErrorHandler(null);
       useBacktestStore.getState().reset();
+      useAgentStore.getState().setAuthErrorHandler(null);
+      useAgentStore.getState().reset();
       useReplayStore.getState().reset();
     };
   }, [abortAllLayoutControllers, abortAndClearController, coordinator, wsClient]);
@@ -204,7 +216,9 @@ export function App() {
       useLayoutStore.getState().reset();
       useDrawingStore.getState().reset();
       useBacktestStore.getState().reset();
+      useAgentStore.getState().reset();
       useReplayStore.getState().reset();
+      loadedAgentIndicatorsKeyRef.current = "";
       activeLayoutRef.current = null;
       prevActiveLayoutIdRef.current = null;
       setContracts({});
@@ -222,6 +236,7 @@ export function App() {
     useLayoutStore.getState().setAuthErrorHandler(authHandler);
     useDrawingStore.getState().setAuthErrorHandler(authHandler);
     useBacktestStore.getState().setAuthErrorHandler(authHandler);
+    useAgentStore.getState().setAuthErrorHandler(authHandler);
   }, [invalidateSessionLocally]);
 
   const fetchContractsForModes = useCallback(
@@ -518,6 +533,18 @@ export function App() {
     const removeDrawingsListener = wsClient.onDrawingsUpdate((msg) => {
       useDrawingStore.getState().applyWsDrawingsUpdate(msg);
     });
+    const removeAgentContextListener =
+      typeof wsClient.onAgentContextUpdate === "function"
+        ? wsClient.onAgentContextUpdate((msg) => {
+            useAgentStore.getState().applyWsContextUpdate(msg);
+          })
+        : null;
+    const removeAgentIndicatorsListener =
+      typeof wsClient.onAgentIndicatorsUpdate === "function"
+        ? wsClient.onAgentIndicatorsUpdate((msg) => {
+            useAgentStore.getState().applyWsIndicatorsUpdate(msg);
+          })
+        : null;
     const removeSessionExpiredListener = wsClient.onSessionExpired(() => {
       invalidateSessionLocally(null);
     });
@@ -526,6 +553,8 @@ export function App() {
       removeStatusListener();
       removeErrorListener();
       removeDrawingsListener();
+      removeAgentContextListener?.();
+      removeAgentIndicatorsListener?.();
       removeSessionExpiredListener();
     };
   }, [invalidateSessionLocally, retryUnresolvedContracts, wsClient]);
@@ -958,6 +987,109 @@ export function App() {
     };
   }, [activePaneTarget]);
 
+  const activeAgentTarget = useMemo<AgentTargetPaneInfo | null>(() => {
+    if (activePaneTarget === null) {
+      return null;
+    }
+    const isReplayActiveOnPane =
+      replaySession !== null &&
+      replayTarget !== null &&
+      replayTarget.paneId === activePaneTarget.paneId &&
+      replayTarget.contractId.trim().toUpperCase() ===
+        (activePaneTarget.contractId ?? "").trim().toUpperCase() &&
+      replayTarget.timeframe === activePaneTarget.timeframe &&
+      replayTarget.liveMode === activePaneTarget.liveMode;
+    const cursorTime = isReplayActiveOnPane
+      ? (replaySession.bars[replaySession.cursorIndex]?.time ?? null)
+      : null;
+    return {
+      paneId: activePaneTarget.paneId,
+      rootSymbol: activePaneTarget.rootSymbol,
+      contractId: activePaneTarget.contractId,
+      timeframe: activePaneTarget.timeframe,
+      liveMode: activePaneTarget.liveMode,
+      playbackMode: cursorTime !== null ? "replay" : "live",
+      replayCursorTime: cursorTime,
+    };
+  }, [activePaneTarget, replaySession, replayTarget]);
+
+  const agentContextUpdateRequest = useMemo<AgentContextUpdateRequest | null>(() => {
+    if (activeLayout === null || activeLayout.panes.length === 0) {
+      return null;
+    }
+    const panes: AgentContextPaneUpdateInput[] = activeLayout.panes.map((pane) => {
+      const cacheKey = `${pane.live_mode ? "live" : "sim"}:${pane.root_symbol}`;
+      const entry = contracts[cacheKey];
+      const resolvedContractId =
+        entry?.selected !== null && entry?.selected !== undefined
+          ? (entry.selected.id ?? entry.selected.contractId ?? null)
+          : null;
+      const isReplayOnPane =
+        replaySession !== null &&
+        replayTarget !== null &&
+        replayTarget.paneId === pane.pane_id &&
+        replayTarget.contractId.trim().toUpperCase() ===
+          (resolvedContractId ?? "").trim().toUpperCase() &&
+        replayTarget.timeframe === pane.timeframe &&
+        replayTarget.liveMode === pane.live_mode;
+      const cursorTime = isReplayOnPane
+        ? (replaySession.bars[replaySession.cursorIndex]?.time ?? null)
+        : null;
+      const scopeKey = resolvedContractId
+        ? buildDrawingScopeKey(pane.root_symbol, resolvedContractId, pane.pane_id)
+        : "";
+      const selectedId = scopeKey ? (drawingSelectedByScope[scopeKey] ?? null) : null;
+      return {
+        pane_id: pane.pane_id,
+        root_symbol: pane.root_symbol,
+        contract_id: resolvedContractId,
+        timeframe: pane.timeframe,
+        live_mode: pane.live_mode,
+        playback_mode: cursorTime !== null ? "replay" : "live",
+        visible_time_range: agentVisibleRangesByPane[pane.pane_id] ?? null,
+        replay_cursor_time: cursorTime,
+        selected_object_ids: selectedId ? [selectedId] : [],
+      };
+    });
+    return {
+      workspace_id: "default",
+      active_pane_id: activePaneId ?? activeLayout.panes[0]?.pane_id ?? null,
+      panes,
+    };
+  }, [
+    activeLayout,
+    activePaneId,
+    agentVisibleRangesByPane,
+    contracts,
+    drawingSelectedByScope,
+    replaySession,
+    replayTarget,
+  ]);
+
+  const isAgentSyncEnabled =
+    authStage === "authenticated" &&
+    activeLayout !== null &&
+    (statusData?.agent?.enabled === true || isAgentOpen);
+
+  useEffect(() => {
+    if (!isAgentSyncEnabled || agentContextUpdateRequest === null) {
+      return;
+    }
+    useAgentStore.getState().scheduleContextSync(agentContextUpdateRequest);
+  }, [agentContextUpdateRequest, isAgentSyncEnabled]);
+
+  useEffect(() => {
+    if (!isAgentSyncEnabled || activeAgentTarget === null) {
+      loadedAgentIndicatorsKeyRef.current = "";
+      return;
+    }
+    const key = `${activeAgentTarget.paneId}|${activeAgentTarget.rootSymbol}|${activeAgentTarget.contractId ?? ""}|${activeAgentTarget.timeframe}|${activeAgentTarget.liveMode ? 1 : 0}`;
+    if (key !== loadedAgentIndicatorsKeyRef.current) {
+      loadedAgentIndicatorsKeyRef.current = key;
+      void useAgentStore.getState().loadPaneIndicators(activeAgentTarget.paneId);
+    }
+  }, [activeAgentTarget, isAgentSyncEnabled]);
+
   useEffect(() => {
     if (authStage !== "authenticated") {
       return;
@@ -1080,6 +1212,8 @@ export function App() {
         onToggleReplay={() => useReplayStore.getState().togglePanel()}
         isBacktestOpen={isBacktestOpen}
         onToggleBacktest={() => useBacktestStore.getState().togglePanel()}
+        isAgentOpen={isAgentOpen}
+        onToggleAgent={() => useAgentStore.getState().togglePanel()}
       />
       <ReplayControlBar activeTarget={activeReplayTarget} />
       <div className="terminal-body">
@@ -1098,6 +1232,12 @@ export function App() {
           onAuthError={handlePaneAuthError}
         />
         <BacktestPanel activeTarget={activePaneTarget} />
+        <AgentPanel
+          activeTarget={activeAgentTarget}
+          activeDrawingScope={activeDrawingScope}
+          statusData={statusData}
+          contextUpdateRequest={agentContextUpdateRequest}
+        />
       </div>
     </div>
   );

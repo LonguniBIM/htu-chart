@@ -627,12 +627,50 @@ export function filterDrawingsByReplayCursor(
   drawings: readonly DrawingRecord[],
   cursorTime: number,
 ): DrawingRecord[] {
-  return drawings.filter((drawing) => {
-    const detectedAt = drawing.metadata?.detected_at_time;
-    if (typeof detectedAt === "number" && Number.isFinite(detectedAt)) {
-      return detectedAt <= cursorTime;
+  const result: DrawingRecord[] = [];
+  for (const drawing of drawings) {
+    if (
+      drawing.source_bar_refs.some(
+        (ref) => typeof ref !== "number" || !Number.isFinite(ref) || ref > cursorTime,
+      )
+    ) {
+      continue;
     }
+
     const anchors = drawing.coordinates.anchors;
-    return anchors.length > 0 && anchors.every((anchor) => anchor.time <= cursorTime);
-  });
+    if (anchors.length === 0 || anchors.some((a) => !Number.isFinite(a.time))) {
+      continue;
+    }
+
+    const detectedAt = drawing.metadata?.detected_at_time;
+    if (typeof detectedAt === "number") {
+      if (!Number.isFinite(detectedAt) || detectedAt > cursorTime) {
+        continue;
+      }
+      const hasNonEndFuture = anchors.some((a) => a.role !== "end" && a.time > cursorTime);
+      if (hasNonEndFuture) {
+        continue;
+      }
+      const needsClamp = anchors.some((a) => a.time > cursorTime);
+      if (!needsClamp) {
+        result.push(drawing);
+      } else {
+        result.push({
+          ...drawing,
+          coordinates: {
+            ...drawing.coordinates,
+            anchors: anchors.map((a) =>
+              a.time > cursorTime ? { ...a, time: cursorTime } : a,
+            ),
+          },
+        });
+      }
+      continue;
+    }
+
+    if (anchors.every((anchor) => anchor.time <= cursorTime)) {
+      result.push(drawing);
+    }
+  }
+  return result;
 }

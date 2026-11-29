@@ -1,4 +1,22 @@
 import type {
+  AgentApplyIndicatorRequest,
+  AgentApplyIndicatorResponse,
+  AgentCaptureUploadRequest,
+  AgentCaptureUploadResponse,
+  AgentContextDetailResponse,
+  AgentContextUpdateRequest,
+  AgentIndicatorsListResponse,
+  AgentMcpCallRequest,
+  AgentMcpCallResponse,
+  AgentMcpToolsResponse,
+  AgentObjectsListResponse,
+  AgentPreviewIndicatorRequest,
+  AgentPreviewIndicatorResponse,
+  AgentRemoveIndicatorResponse,
+  AgentUndoRedoRequest,
+  AgentValidateIndicatorRequest,
+  AgentValidateIndicatorResponse,
+  AgentWorkspaceSnapshot,
   BacktestJobDetail,
   BacktestJobListResponse,
   BacktestJobStatus,
@@ -550,4 +568,232 @@ export async function cancelBacktestJob(
     `/api/backtest/${encodeURIComponent(jobId)}`,
     opts,
   );
+}
+
+export async function fetchAgentContext(
+  params?: { workspace_id?: string | undefined; pane_id?: string | undefined },
+  signal?: AbortSignal,
+): Promise<AgentContextDetailResponse> {
+  const query = new URLSearchParams();
+  if (params?.workspace_id !== undefined) {
+    query.set("workspace_id", params.workspace_id);
+  }
+  if (params?.pane_id !== undefined) {
+    query.set("pane_id", params.pane_id);
+  }
+  const qs = query.toString();
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentContextDetailResponse>(
+    qs ? `/api/agent/context?${qs}` : "/api/agent/context",
+    opts,
+  );
+}
+
+export async function updateAgentContext(
+  payload: AgentContextUpdateRequest,
+  signal?: AbortSignal,
+): Promise<AgentWorkspaceSnapshot> {
+  const opts: RequestOptions = {
+    method: "PUT",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentWorkspaceSnapshot>("/api/agent/context", opts);
+}
+
+export async function uploadAgentCapture(
+  payload: AgentCaptureUploadRequest,
+  signal?: AbortSignal,
+): Promise<AgentCaptureUploadResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentCaptureUploadResponse>("/api/agent/capture", opts);
+}
+
+export async function fetchAgentObjects(
+  params?: {
+    workspace_id?: string | undefined;
+    pane_id?: string | undefined;
+    symbol?: RootSymbol | undefined;
+    root_symbol?: RootSymbol | undefined;
+    contract_id?: string | undefined;
+    replay_cursor_time?: number | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<AgentObjectsListResponse> {
+  const query = new URLSearchParams();
+  if (params?.workspace_id !== undefined) {
+    query.set("workspace_id", params.workspace_id);
+  }
+  if (params?.pane_id !== undefined) {
+    query.set("pane_id", params.pane_id);
+  }
+  if (params?.symbol !== undefined) {
+    query.set("symbol", params.symbol);
+  }
+  if (params?.root_symbol !== undefined) {
+    query.set("root_symbol", params.root_symbol);
+  }
+  if (params?.contract_id !== undefined) {
+    query.set("contract_id", params.contract_id);
+  }
+  if (params?.replay_cursor_time !== undefined) {
+    query.set("replay_cursor_time", String(params.replay_cursor_time));
+  }
+  const qs = query.toString();
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentObjectsListResponse>(
+    qs ? `/api/agent/objects?${qs}` : "/api/agent/objects",
+    opts,
+  );
+}
+
+export async function undoAgentObjects(
+  payload: AgentUndoRedoRequest,
+  signal?: AbortSignal,
+): Promise<DrawingCommandResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<DrawingCommandResponse>("/api/agent/objects/undo", opts);
+}
+
+export async function redoAgentObjects(
+  payload: AgentUndoRedoRequest,
+  signal?: AbortSignal,
+): Promise<DrawingCommandResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<DrawingCommandResponse>("/api/agent/objects/redo", opts);
+}
+
+export async function fetchAgentIndicators(
+  params?: { workspace_id?: string | undefined; pane_id?: string | undefined },
+  signal?: AbortSignal,
+): Promise<AgentIndicatorsListResponse> {
+  const query = new URLSearchParams();
+  if (params?.workspace_id !== undefined) {
+    query.set("workspace_id", params.workspace_id);
+  }
+  if (params?.pane_id !== undefined) {
+    query.set("pane_id", params.pane_id);
+  }
+  const qs = query.toString();
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentIndicatorsListResponse>(
+    qs ? `/api/agent/indicators?${qs}` : "/api/agent/indicators",
+    opts,
+  );
+}
+
+export async function validateAgentIndicator(
+  payload: AgentValidateIndicatorRequest,
+  signal?: AbortSignal,
+): Promise<AgentValidateIndicatorResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentValidateIndicatorResponse>("/api/agent/indicators/validate", opts);
+}
+
+export async function previewAgentIndicator(
+  payload: AgentPreviewIndicatorRequest,
+  signal?: AbortSignal,
+): Promise<AgentPreviewIndicatorResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentPreviewIndicatorResponse>("/api/agent/indicators/preview", opts);
+}
+
+export async function applyAgentIndicator(
+  payload: AgentApplyIndicatorRequest,
+  signal?: AbortSignal,
+): Promise<AgentApplyIndicatorResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentApplyIndicatorResponse>("/api/agent/indicators/apply", opts);
+}
+
+export async function removeAgentIndicator(
+  indicatorId: string,
+  params?: { workspace_id?: string | undefined; pane_id?: string | undefined },
+  signal?: AbortSignal,
+): Promise<AgentRemoveIndicatorResponse> {
+  const query = new URLSearchParams();
+  if (params?.workspace_id !== undefined) {
+    query.set("workspace_id", params.workspace_id);
+  }
+  if (params?.pane_id !== undefined) {
+    query.set("pane_id", params.pane_id);
+  }
+  const qs = query.toString();
+  const opts: RequestOptions = {
+    method: "DELETE",
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  const baseUrl = `/api/agent/indicators/${encodeURIComponent(indicatorId)}`;
+  return apiRequest<AgentRemoveIndicatorResponse>(qs ? `${baseUrl}?${qs}` : baseUrl, opts);
+}
+
+export async function fetchAgentMcpTools(signal?: AbortSignal): Promise<AgentMcpToolsResponse> {
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentMcpToolsResponse>("/api/agent/mcp/tools", opts);
+}
+
+export async function callAgentMcpTool(
+  payload: AgentMcpCallRequest,
+  signal?: AbortSignal,
+): Promise<AgentMcpCallResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentMcpCallResponse>("/api/agent/mcp/call", opts);
 }

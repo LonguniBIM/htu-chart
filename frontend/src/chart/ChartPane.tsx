@@ -18,12 +18,19 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
+import {
+  filterAgentOutputsByReplayCursor,
+  registerPaneCaptureProvider,
+  useAgentStore,
+} from "../agent/agentStore";
 import { ApiError, fetchBars } from "../api/client";
 import { scheduleRetry } from "../api/retryTimer";
 import {
   ROOT_SYMBOLS,
   TIMEFRAMES,
   isLiveWsTimeframe,
+  type AgentOverlayBox,
+  type AgentVisibleTimeRange,
   type BarsQuality,
   type OhlcvBar,
   type PaneConfig,
@@ -243,6 +250,7 @@ export function ChartPane({
   const backtestPrimitiveRef = useRef<BacktestOverlayPrimitive | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const indicatorSeriesMapRef = useRef<Map<string, ISeriesApi<"Line">>>(new Map());
+  const agentIndicatorSeriesMapRef = useRef<Map<string, ISeriesApi<"Line">>>(new Map());
   const wasReplayActiveRef = useRef<boolean>(false);
   const suppressTimeClickRef = useRef(false);
   const draftRef = useRef<DrawingDraft | null>(null);
@@ -364,6 +372,40 @@ export function ChartPane({
   const showTradeLines = useBacktestStore((s) => s.showTradeLines);
   const showMarkers = useBacktestStore((s) => s.showMarkers);
   const showIndicators = useBacktestStore((s) => s.showIndicators);
+
+  const agentIndicatorsForPane = useAgentStore((s) => s.indicatorsByPane[pane.pane_id]);
+  const agentPreviewResult = useAgentStore((s) => s.previewResult);
+  const agentShowLines = useAgentStore((s) => s.showLines);
+  const agentShowBoxes = useAgentStore((s) => s.showBoxes);
+  const agentShowMarkers = useAgentStore((s) => s.showMarkers);
+  const agentShowPreview = useAgentStore((s) => s.showPreview);
+
+  const matchingAgentPreview = useMemo(() => {
+    if (agentPreviewResult === null || !agentShowPreview) {
+      return null;
+    }
+    if (
+      agentPreviewResult.pane_id !== pane.pane_id ||
+      agentPreviewResult.timeframe !== pane.timeframe ||
+      agentPreviewResult.root_symbol !== pane.root_symbol
+    ) {
+      return null;
+    }
+    if (
+      resolvedContractIdForScope &&
+      agentPreviewResult.contract_id.trim().toUpperCase() !== resolvedContractIdForScope
+    ) {
+      return null;
+    }
+    return agentPreviewResult;
+  }, [
+    agentPreviewResult,
+    agentShowPreview,
+    pane.pane_id,
+    pane.root_symbol,
+    pane.timeframe,
+    resolvedContractIdForScope,
+  ]);
 
   const matchingBacktestResult = useMemo(() => {
     if (backtestActiveJob?.status !== "COMPLETED" || backtestActiveJob.result === null) {
@@ -1137,6 +1179,16 @@ export function ChartPane({
 
     const timeScale = chart.timeScale();
     const handleVisibleTimeRangeChange = (range: IRange<Time> | null) => {
+      if (
+        range !== null &&
+        typeof range.from === "number" &&
+        typeof range.to === "number"
+      ) {
+        useAgentStore.getState().reportPaneVisibleTimeRange(paneIdRef.current, {
+          from: range.from,
+          to: range.to,
+        });
+      }
       if (suppressRangeEchoRef.current) {
         suppressRangeEchoRef.current = false;
         cancelPendingRangeSuppressionRaf();
@@ -1172,6 +1224,7 @@ export function ChartPane({
     resizeObserver.observe(container);
 
     const indicatorSeriesMap = indicatorSeriesMapRef.current;
+    const agentIndicatorSeriesMap = agentIndicatorSeriesMapRef.current;
 
     return () => {
       unsubscribeDrawingStore();
@@ -1199,6 +1252,7 @@ export function ChartPane({
       markersPluginRef.current?.detach();
       markersPluginRef.current = null;
       indicatorSeriesMap.clear();
+      agentIndicatorSeriesMap.clear();
       backtestPrimitiveRef.current = null;
       primitiveRef.current = null;
       chart.remove();
@@ -1500,6 +1554,25 @@ export function ChartPane({
         if (liveCursorTime === null) {
           chartRef.current?.timeScale().fitContent();
         }
+        const rawFittedRange =
+          typeof chartRef.current?.timeScale().getVisibleRange === "function"
+            ? chartRef.current.timeScale().getVisibleRange()
+            : null;
+        if (
+          rawFittedRange !== null &&
+          typeof rawFittedRange.from === "number" &&
+          typeof rawFittedRange.to === "number"
+        ) {
+          useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, {
+            from: rawFittedRange.from,
+            to: rawFittedRange.to,
+          });
+        } else if (visibleBars.length > 0) {
+          useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, {
+            from: visibleBars[0]!.time,
+            to: visibleBars[visibleBars.length - 1]!.time,
+          });
+        }
         setBarsQuality(response.quality ?? null);
         setLoadStatus(`${mergedBars.length} bars`);
         if (didOverflow) {
@@ -1595,6 +1668,36 @@ export function ChartPane({
     };
   }, [pane.pane_id]);
 
+  useEffect(() => {
+    return registerPaneCaptureProvider(pane.pane_id, () => {
+      const chart = chartRef.current;
+      if (chart === null || typeof chart.takeScreenshot !== "function") {
+        return null;
+      }
+      const canvas = chart.takeScreenshot();
+      if (!canvas || typeof canvas.toDataURL !== "function") {
+        return null;
+      }
+      const imageDataUrl = canvas.toDataURL("image/png");
+      const rawRange =
+        typeof chart.timeScale().getVisibleRange === "function"
+          ? chart.timeScale().getVisibleRange()
+          : null;
+      const visibleTimeRange: AgentVisibleTimeRange | null =
+        rawRange !== null &&
+        typeof rawRange.from === "number" &&
+        typeof rawRange.to === "number"
+          ? { from: rawRange.from, to: rawRange.to }
+          : null;
+      return {
+        imageDataUrl,
+        width: Math.max(1, Math.round(canvas.width || containerRef.current?.clientWidth || 1)),
+        height: Math.max(1, Math.round(canvas.height || containerRef.current?.clientHeight || 1)),
+        visibleTimeRange,
+      };
+    });
+  }, [pane.pane_id]);
+
   const replaySessionBars = isReplayActiveOnPane && replaySession !== null ? replaySession.bars : null;
 
   useEffect(() => {
@@ -1642,11 +1745,53 @@ export function ChartPane({
           ? filterTradeLinesByReplayCursor(matchingBacktestResult.trade_lines, replayCursorTime)
           : matchingBacktestResult.trade_lines
         : [];
+
+    const activeIndicators = agentIndicatorsForPane ?? [];
+    const filteredActiveAgentOutputs = activeIndicators.map((ind) => ({
+      indicator: ind,
+      outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime),
+    }));
+    const filteredPreviewOutputs =
+      matchingAgentPreview !== null
+        ? filterAgentOutputsByReplayCursor(
+            {
+              lines: matchingAgentPreview.lines,
+              markers: matchingAgentPreview.markers,
+              boxes: matchingAgentPreview.boxes,
+            },
+            replayCursorTime,
+          )
+        : null;
+
+    const agentBoxes: AgentOverlayBox[] = [];
+    if (agentShowBoxes) {
+      for (const { indicator, outputs } of filteredActiveAgentOutputs) {
+        for (const box of outputs.boxes) {
+          agentBoxes.push({
+            ...box,
+            isPreview: false,
+            label: box.label ?? indicator.name,
+          });
+        }
+      }
+      if (filteredPreviewOutputs !== null) {
+        for (const box of filteredPreviewOutputs.boxes) {
+          agentBoxes.push({
+            ...box,
+            isPreview: true,
+            label: box.label ?? box.kind.toUpperCase(),
+          });
+        }
+      }
+    }
+
     btPrimitive?.setData({
       zones: filteredZones,
       tradeLines: filteredLines,
       showZones,
       showTradeLines,
+      agentBoxes,
+      showAgentBoxes: agentShowBoxes,
       replayPosition: replayOpenPosition,
       bars: barsRef.current,
       timeframeSec: TIMEFRAME_SECONDS[pane.timeframe],
@@ -1655,19 +1800,49 @@ export function ChartPane({
 
     const markersPlugin = markersPluginRef.current;
     if (markersPlugin !== null) {
+      const mergedMarkers: SeriesMarker<Time>[] = [];
       if (matchingBacktestResult !== null && showMarkers) {
         const filteredMarkers =
           replayCursorTime !== null
             ? filterMarkersByReplayCursor(matchingBacktestResult.markers, replayCursorTime)
             : matchingBacktestResult.markers;
-        const lwcMarkers: SeriesMarker<Time>[] = filteredMarkers.map((m) => ({
-          time: m.time as UTCTimestamp,
-          position: m.position,
-          color: m.color,
-          shape: m.shape,
-          text: m.text,
-        }));
-        markersPlugin.setMarkers(lwcMarkers);
+        for (const m of filteredMarkers) {
+          mergedMarkers.push({
+            time: m.time as UTCTimestamp,
+            position: m.position,
+            color: m.color,
+            shape: m.shape,
+            text: m.text,
+          });
+        }
+      }
+      if (agentShowMarkers) {
+        for (const { outputs } of filteredActiveAgentOutputs) {
+          for (const m of outputs.markers) {
+            mergedMarkers.push({
+              time: m.time as UTCTimestamp,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: m.text,
+            });
+          }
+        }
+        if (filteredPreviewOutputs !== null) {
+          for (const m of filteredPreviewOutputs.markers) {
+            mergedMarkers.push({
+              time: m.time as UTCTimestamp,
+              position: m.position,
+              color: m.color,
+              shape: m.shape,
+              text: `[Preview] ${m.text}`,
+            });
+          }
+        }
+      }
+      if (mergedMarkers.length > 0) {
+        mergedMarkers.sort((a, b) => Number(a.time) - Number(b.time));
+        markersPlugin.setMarkers(mergedMarkers);
       } else {
         markersPlugin.setMarkers([]);
       }
@@ -1675,7 +1850,9 @@ export function ChartPane({
 
     const chart = chartRef.current;
     const seriesMap = indicatorSeriesMapRef.current;
+    const agentSeriesMap = agentIndicatorSeriesMapRef.current;
     const hasLineSeries = (LineSeries as unknown) !== undefined;
+
     if (chart === null || !hasLineSeries || matchingBacktestResult === null || !showIndicators) {
       if (chart !== null) {
         for (const series of seriesMap.values()) {
@@ -1685,44 +1862,131 @@ export function ChartPane({
         }
       }
       seriesMap.clear();
+    } else {
+      const rawIndicators = matchingBacktestResult.indicators.filter((ind) => ind.overlay);
+      const filteredIndicators =
+        replayCursorTime !== null
+          ? filterIndicatorsByReplayCursor(rawIndicators, replayCursorTime)
+          : rawIndicators;
+      const nextIds = new Set(filteredIndicators.map((ind) => ind.id));
+      for (const [id, series] of Array.from(seriesMap.entries())) {
+        if (!nextIds.has(id)) {
+          if (typeof chart.removeSeries === "function") {
+            chart.removeSeries(series);
+          }
+          seriesMap.delete(id);
+        }
+      }
+      for (const ind of filteredIndicators) {
+        let lineSeries = seriesMap.get(ind.id);
+        if (lineSeries === undefined) {
+          lineSeries = chart.addSeries(LineSeries, {
+            color: ind.color,
+            lineWidth: 2,
+            title: ind.name,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          });
+          seriesMap.set(ind.id, lineSeries);
+        }
+        lineSeries.setData(
+          ind.points.map((pt) => ({
+            time: pt.time as UTCTimestamp,
+            value: pt.value,
+          })),
+        );
+      }
+    }
+
+    if (chart === null || !hasLineSeries || !agentShowLines) {
+      if (chart !== null) {
+        for (const series of agentSeriesMap.values()) {
+          if (typeof chart.removeSeries === "function") {
+            chart.removeSeries(series);
+          }
+        }
+      }
+      agentSeriesMap.clear();
       return;
     }
 
-    const rawIndicators = matchingBacktestResult.indicators.filter((ind) => ind.overlay);
-    const filteredIndicators =
-      replayCursorTime !== null
-        ? filterIndicatorsByReplayCursor(rawIndicators, replayCursorTime)
-        : rawIndicators;
-    const nextIds = new Set(filteredIndicators.map((ind) => ind.id));
-    for (const [id, series] of Array.from(seriesMap.entries())) {
-      if (!nextIds.has(id)) {
+    const desiredAgentLines: Array<{
+      key: string;
+      title: string;
+      color: string;
+      pane: string;
+      isPreview: boolean;
+      points: readonly { time: number; value: number }[];
+    }> = [];
+    for (const { indicator, outputs } of filteredActiveAgentOutputs) {
+      for (const line of outputs.lines) {
+        desiredAgentLines.push({
+          key: `active:${indicator.indicator_id}:${line.id}:${line.pane}`,
+          title: line.name,
+          color: line.color,
+          pane: line.pane,
+          isPreview: false,
+          points: line.points,
+        });
+      }
+    }
+    if (filteredPreviewOutputs !== null) {
+      for (const line of filteredPreviewOutputs.lines) {
+        desiredAgentLines.push({
+          key: `preview:${line.id}:${line.pane}`,
+          title: `[Preview] ${line.name}`,
+          color: line.color,
+          pane: line.pane,
+          isPreview: true,
+          points: line.points,
+        });
+      }
+    }
+
+    const nextAgentKeys = new Set(desiredAgentLines.map((item) => item.key));
+    for (const [key, series] of Array.from(agentSeriesMap.entries())) {
+      if (!nextAgentKeys.has(key)) {
         if (typeof chart.removeSeries === "function") {
           chart.removeSeries(series);
         }
-        seriesMap.delete(id);
+        agentSeriesMap.delete(key);
       }
     }
-    for (const ind of filteredIndicators) {
-      let lineSeries = seriesMap.get(ind.id);
+
+    for (const item of desiredAgentLines) {
+      let lineSeries = agentSeriesMap.get(item.key);
       if (lineSeries === undefined) {
+        const isOscillator = item.pane === "oscillator";
         lineSeries = chart.addSeries(LineSeries, {
-          color: ind.color,
-          lineWidth: 2,
-          title: ind.name,
+          color: item.color,
+          lineWidth: item.isPreview ? 1 : 2,
+          ...(item.isPreview ? { lineStyle: 2 } : {}),
+          title: item.title,
           priceLineVisible: false,
           lastValueVisible: false,
+          ...(isOscillator ? { priceScaleId: "agent-oscillator" } : {}),
         });
-        seriesMap.set(ind.id, lineSeries);
+        if (isOscillator && typeof lineSeries.priceScale === "function") {
+          lineSeries.priceScale().applyOptions({
+            scaleMargins: { top: 0.72, bottom: 0.04 },
+          });
+        }
+        agentSeriesMap.set(item.key, lineSeries);
       }
       lineSeries.setData(
-        ind.points.map((pt) => ({
+        item.points.map((pt) => ({
           time: pt.time as UTCTimestamp,
           value: pt.value,
         })),
       );
     }
   }, [
+    agentIndicatorsForPane,
+    agentShowBoxes,
+    agentShowLines,
+    agentShowMarkers,
     loadStatus,
+    matchingAgentPreview,
     matchingBacktestResult,
     pane.root_symbol,
     pane.timeframe,

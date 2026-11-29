@@ -1,0 +1,1863 @@
+import { create } from "zustand";
+import {
+  ApiError,
+  applyAgentIndicator,
+  fetchAgentContext,
+  fetchAgentIndicators,
+  fetchAgentMcpTools,
+  previewAgentIndicator,
+  redoAgentObjects,
+  removeAgentIndicator,
+  undoAgentObjects,
+  updateAgentContext,
+  uploadAgentCapture,
+  validateAgentIndicator,
+} from "../api/client";
+import type {
+  AgentActiveIndicator,
+  AgentApplyIndicatorRequest,
+  AgentApplyIndicatorResponse,
+  AgentCaptureUploadResponse,
+  AgentConfirmationTiming,
+  AgentContextPaneUpdateInput,
+  AgentContextUpdateRequest,
+  AgentIndicatorBox,
+  AgentIndicatorLine,
+  AgentIndicatorMarker,
+  AgentIndicatorOutputs,
+  AgentIndicatorTier,
+  AgentMcpToolSchema,
+  AgentPreviewIndicatorRequest,
+  AgentPreviewIndicatorResponse,
+  AgentRuleSpec,
+  AgentValidateIndicatorResponse,
+  AgentVisibleTimeRange,
+  AgentWorkspaceSnapshot,
+  PlaybackMode,
+  RootSymbol,
+  Timeframe,
+  WsAgentContextUpdateMessage,
+  WsAgentIndicatorsUpdateMessage,
+} from "../api/types";
+import { useDrawingStore, type DrawingScopeTarget, buildDrawingScopeKey } from "../store/drawingStore";
+import { type AuthErrorHandler, useLayoutStore } from "../store/layoutStore";
+
+export const AGENT_CONTEXT_SYNC_DEBOUNCE_MS = 150;
+export const MIN_AGENT_TIMESTAMP_SEC = 946_684_800;
+export const MAX_AGENT_TIMESTAMP_SEC = 4_102_444_800;
+
+export type AgentRulePresetKey =
+  | "fvg"
+  | "order_block"
+  | "liquidity_sweep"
+  | "ema"
+  | "session_vwap"
+  | "rsi"
+  | "ema_crossover"
+  | "price_threshold";
+
+export const AGENT_RULE_PRESETS: Record<AgentRulePresetKey, AgentRuleSpec> = {
+  fvg: {
+    spec_version: "1.0",
+    indicator_id: "agent-fvg",
+    name: "Fair Value Gaps (FVG)",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "fvg",
+      direction: "both",
+      min_gap_ticks: 1,
+    },
+    zone_coordinates: {
+      price_anchors: "high_low",
+      include_midpoint: true,
+    },
+    extension_policy: {
+      mode: "until_50pct_touch",
+      max_bars: 20,
+    },
+    touch_invalidation_rule: "none",
+  },
+  order_block: {
+    spec_version: "1.0",
+    indicator_id: "agent-ob",
+    name: "Order Blocks (OB)",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "order_block",
+      direction: "both",
+      lookback: 3,
+    },
+    zone_coordinates: {
+      price_anchors: "high_low",
+      include_midpoint: true,
+    },
+    extension_policy: {
+      mode: "until_invalidation",
+      max_bars: 25,
+    },
+    touch_invalidation_rule: "wick_cross",
+  },
+  liquidity_sweep: {
+    spec_version: "1.0",
+    indicator_id: "agent-liquidity-sweep",
+    name: "Liquidity Sweeps",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "liquidity_sweep",
+      direction: "both",
+      swing_lookback: 5,
+    },
+  },
+  ema: {
+    spec_version: "1.0",
+    indicator_id: "agent-ema-20",
+    name: "EMA (20)",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "ema",
+      period: 20,
+      color: "#2962ff",
+    },
+  },
+  session_vwap: {
+    spec_version: "1.0",
+    indicator_id: "agent-session-vwap",
+    name: "Globex Session VWAP",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "session_vwap",
+      color: "#ff9800",
+    },
+  },
+  rsi: {
+    spec_version: "1.0",
+    indicator_id: "agent-rsi-14",
+    name: "RSI (14)",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "rsi",
+      period: 14,
+      overbought: 70,
+      oversold: 30,
+    },
+  },
+  ema_crossover: {
+    spec_version: "1.0",
+    indicator_id: "agent-ema-cross-9-21",
+    name: "EMA 9/21 Crossover",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "ema_crossover",
+      fast_period: 9,
+      slow_period: 21,
+    },
+  },
+  price_threshold: {
+    spec_version: "1.0",
+    indicator_id: "agent-price-threshold",
+    name: "Price Threshold",
+    mode: "one_off_draw",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "price_threshold",
+      field: "close",
+      op: "crosses_above",
+      level: 5000,
+    },
+  },
+};
+
+export const DEFAULT_CUSTOM_INDICATOR_CODE = [
+  "def compute_indicator(bars, params=None):",
+  '    """Causal indicator template returning lines, markers, and boxes."""',
+  "    period = int((params or {}).get('period', 10))",
+  "    if period < 1 or len(bars) < period:",
+  "        return {'lines': [], 'markers': [], 'boxes': []}",
+  "    points = []",
+  "    for idx in range(period - 1, len(bars)):",
+  "        window = bars[idx - period + 1 : idx + 1]",
+  "        avg = sum(float(b['close']) for b in window) / float(period)",
+  "        points.append({'time': int(bars[idx]['time']), 'value': avg})",
+  "    return {",
+  "        'lines': [{'id': 'custom-sma', 'name': f'SMA ({period})', 'kind': 'custom', 'pane': 'main', 'color': '#38bdf8', 'points': points}],",
+  "        'markers': [],",
+  "        'boxes': [],",
+  "    }",
+].join("\n");
+
+export interface PaneCapturePayload {
+  imageDataUrl: string;
+  width: number;
+  height: number;
+  visibleTimeRange?: AgentVisibleTimeRange | null | undefined;
+}
+
+export type PaneCaptureProvider = () => Promise<PaneCapturePayload | null> | PaneCapturePayload | null;
+
+export interface AgentTargetPaneInfo {
+  paneId: string;
+  rootSymbol: RootSymbol;
+  contractId: string | null;
+  timeframe: Timeframe;
+  liveMode: boolean;
+  playbackMode: PlaybackMode;
+  replayCursorTime: number | null;
+}
+
+export type AgentOverlayFlag = "showLines" | "showBoxes" | "showMarkers" | "showPreview";
+
+export interface AgentStoreState {
+  isOpen: boolean;
+  workspaceId: string;
+  workspaceContext: AgentWorkspaceSnapshot | null;
+  contextRevision: number;
+  localDirtyGeneration: number;
+  syncedGeneration: number;
+  lastSyncedFingerprint: string | null;
+  visibleRangesByPane: Record<string, AgentVisibleTimeRange>;
+
+  tier: AgentIndicatorTier;
+  selectedPreset: AgentRulePresetKey;
+  ruleSpecText: string;
+  customCode: string;
+  customParamsText: string;
+  customName: string;
+  confirmationTiming: AgentConfirmationTiming;
+  repaintAllowed: boolean;
+
+  validationResult: AgentValidateIndicatorResponse | null;
+  validatedDraftFingerprint: string | null;
+  previewResult: AgentPreviewIndicatorResponse | null;
+  previewDraftFingerprint: string | null;
+  indicatorsByPane: Record<string, AgentActiveIndicator[]>;
+
+  mcpTools: AgentMcpToolSchema[];
+  mcpToolsLoaded: boolean;
+  mcpToolsLoading: boolean;
+
+  showLines: boolean;
+  showBoxes: boolean;
+  showMarkers: boolean;
+  showPreview: boolean;
+
+  syncingContext: boolean;
+  validating: boolean;
+  previewing: boolean;
+  applying: boolean;
+  removingId: string | null;
+  capturing: boolean;
+  undoingObjects: boolean;
+  lastCapture: AgentCaptureUploadResponse | null;
+  error: string | null;
+  notice: string | null;
+
+  sessionEpoch: number;
+  authErrorHandler: AuthErrorHandler | null;
+
+  setAuthErrorHandler: (handler: AuthErrorHandler | null) => void;
+  togglePanel: () => void;
+  setOpen: (open: boolean) => void;
+  setTier: (tier: AgentIndicatorTier) => void;
+  selectPreset: (preset: AgentRulePresetKey) => void;
+  setRuleSpecText: (text: string) => void;
+  setCustomCode: (code: string) => void;
+  setCustomParamsText: (text: string) => void;
+  setCustomName: (name: string) => void;
+  setConfirmationTiming: (timing: AgentConfirmationTiming) => void;
+  setRepaintAllowed: (allowed: boolean) => void;
+  toggleOverlayFlag: (flag: AgentOverlayFlag) => void;
+  clearMessages: () => void;
+  clearPreview: () => void;
+
+  reportPaneVisibleTimeRange: (
+    paneId: string,
+    range: AgentVisibleTimeRange | null,
+  ) => void;
+  scheduleContextSync: (request: AgentContextUpdateRequest) => void;
+  flushContextSync: () => Promise<AgentWorkspaceSnapshot | null>;
+  syncContextNow: (request: AgentContextUpdateRequest) => Promise<AgentWorkspaceSnapshot | null>;
+  loadContextDetail: (paneId?: string) => Promise<void>;
+  applyWsContextUpdate: (msg: WsAgentContextUpdateMessage) => void;
+  applyWsIndicatorsUpdate: (msg: WsAgentIndicatorsUpdateMessage) => void;
+
+  loadPaneIndicators: (paneId: string) => Promise<AgentActiveIndicator[] | null>;
+  validateDraft: () => Promise<AgentValidateIndicatorResponse | null>;
+  runPreview: (targetPane: AgentTargetPaneInfo) => Promise<AgentPreviewIndicatorResponse | null>;
+  applyCurrentIndicator: (
+    targetPane: AgentTargetPaneInfo,
+    drawingScope: DrawingScopeTarget | null,
+  ) => Promise<AgentApplyIndicatorResponse | null>;
+  removeActiveIndicator: (paneId: string, indicatorId: string) => Promise<boolean>;
+
+  undoAgentScope: (paneId: string, drawingScope: DrawingScopeTarget) => Promise<boolean>;
+  redoAgentScope: (paneId: string, drawingScope: DrawingScopeTarget) => Promise<boolean>;
+  capturePaneSnapshot: (paneId: string) => Promise<AgentCaptureUploadResponse | null>;
+  loadMcpTools: () => Promise<AgentMcpToolSchema[]>;
+  reset: () => void;
+}
+
+export function filterAgentOutputsByReplayCursor(
+  outputs: AgentIndicatorOutputs,
+  cursorTime: number | null,
+): AgentIndicatorOutputs {
+  if (cursorTime === null) {
+    return {
+      lines: outputs.lines.map((line) => ({
+        ...line,
+        points: [...line.points],
+      })),
+      markers: outputs.markers.map((marker) => ({ ...marker })),
+      boxes: outputs.boxes.map((box) => ({ ...box })),
+    };
+  }
+
+  const lines: AgentIndicatorLine[] = outputs.lines.map((line) => ({
+    ...line,
+    points: line.points.filter((pt) => pt.time <= cursorTime),
+  }));
+
+  const markers: AgentIndicatorMarker[] = outputs.markers.filter(
+    (marker) =>
+      marker.time <= cursorTime && (marker.detected_at_time ?? marker.time) <= cursorTime,
+  );
+
+  const boxes: AgentIndicatorBox[] = [];
+  for (const box of outputs.boxes) {
+    if (box.start_time > cursorTime) {
+      continue;
+    }
+    const detectedAt = box.detected_at_time ?? box.end_time;
+    if (detectedAt > cursorTime) {
+      continue;
+    }
+    boxes.push({
+      ...box,
+      end_time: Math.min(box.end_time, cursorTime),
+    });
+  }
+
+  return { lines, markers, boxes };
+}
+
+function clampAgentTimestamp(ts: number): number {
+  const truncated = Math.trunc(ts);
+  return Math.max(MIN_AGENT_TIMESTAMP_SEC, Math.min(MAX_AGENT_TIMESTAMP_SEC, truncated));
+}
+
+export function normalizeAgentVisibleTimeRange(
+  range: AgentVisibleTimeRange | null | undefined,
+): AgentVisibleTimeRange | null {
+  if (range === null || range === undefined) {
+    return null;
+  }
+  if (!Number.isFinite(range.from) || !Number.isFinite(range.to)) {
+    return null;
+  }
+  const a = clampAgentTimestamp(range.from);
+  const b = clampAgentTimestamp(range.to);
+  return {
+    from: Math.min(a, b),
+    to: Math.max(a, b),
+  };
+}
+
+function canonicalizePaneUpdate(pane: AgentContextPaneUpdateInput): {
+  pane_id: string;
+  root_symbol: RootSymbol;
+  contract_id: string | null;
+  timeframe: Timeframe;
+  live_mode: boolean;
+  playback_mode: PlaybackMode;
+  visible_time_range: AgentVisibleTimeRange | null;
+  replay_cursor_time: number | null;
+  selected_object_ids: string[];
+} {
+  const hasValidCursor =
+    pane.playback_mode === "replay" &&
+    typeof pane.replay_cursor_time === "number" &&
+    Number.isFinite(pane.replay_cursor_time);
+  const playbackMode: PlaybackMode = hasValidCursor ? "replay" : "live";
+  const replayCursorTime = hasValidCursor
+    ? clampAgentTimestamp(pane.replay_cursor_time!)
+    : null;
+
+  const contractId =
+    typeof pane.contract_id === "string" && pane.contract_id.trim().length > 0
+      ? pane.contract_id.trim().toUpperCase()
+      : null;
+
+  const selectedIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (const rawId of pane.selected_object_ids ?? []) {
+    const cleaned = rawId.trim();
+    if (cleaned && !seenIds.has(cleaned)) {
+      seenIds.add(cleaned);
+      selectedIds.push(cleaned);
+    }
+  }
+
+  return {
+    pane_id: pane.pane_id.trim(),
+    root_symbol: pane.root_symbol ?? "MES",
+    contract_id: contractId,
+    timeframe: pane.timeframe ?? "5m",
+    live_mode: Boolean(pane.live_mode),
+    playback_mode: playbackMode,
+    visible_time_range: normalizeAgentVisibleTimeRange(pane.visible_time_range),
+    replay_cursor_time: replayCursorTime,
+    selected_object_ids: selectedIds,
+  };
+}
+
+export function canonicalizeAgentContextRequest(
+  request: AgentContextUpdateRequest,
+): AgentContextUpdateRequest {
+  const workspaceId = request.workspace_id?.trim() || "default";
+  const activePaneId =
+    typeof request.active_pane_id === "string" && request.active_pane_id.trim().length > 0
+      ? request.active_pane_id.trim()
+      : null;
+  const panes = (request.panes ?? []).map(canonicalizePaneUpdate);
+  return {
+    workspace_id: workspaceId,
+    active_pane_id: activePaneId,
+    panes,
+  };
+}
+
+function contextFingerprint(request: AgentContextUpdateRequest): string {
+  return JSON.stringify(canonicalizeAgentContextRequest(request));
+}
+
+function snapshotToFingerprint(snapshot: AgentWorkspaceSnapshot): string {
+  return contextFingerprint({
+    workspace_id: snapshot.workspace_id,
+    active_pane_id: snapshot.active_pane_id,
+    panes: snapshot.panes,
+  });
+}
+
+function buildPaneScopeKey(pane: {
+  root_symbol?: RootSymbol | undefined;
+  contract_id?: string | null | undefined;
+  timeframe?: Timeframe | undefined;
+  live_mode?: boolean | undefined;
+}): string {
+  const sym = pane.root_symbol ?? "MES";
+  const cid = pane.contract_id ? pane.contract_id.trim().toUpperCase() : "";
+  const tf = pane.timeframe ?? "5m";
+  const live = pane.live_mode ? 1 : 0;
+  return `${sym}|${cid}|${tf}|${live}`;
+}
+
+export function computeAgentDraftFingerprint(params: {
+  tier: AgentIndicatorTier;
+  ruleSpecText: string;
+  customCode: string;
+  customParamsText: string;
+  confirmationTiming: AgentConfirmationTiming;
+  repaintAllowed: boolean;
+}): string {
+  if (params.tier === "rule_spec") {
+    return JSON.stringify({
+      tier: "rule_spec",
+      ruleSpecText: params.ruleSpecText.trim(),
+    });
+  }
+  return JSON.stringify({
+    tier: "custom_code",
+    customCode: params.customCode,
+    customParamsText: params.customParamsText.trim(),
+    confirmationTiming: params.confirmationTiming,
+    repaintAllowed: params.repaintAllowed,
+  });
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+function getApiErrorCode(err: ApiError): string | undefined {
+  if (err.code !== undefined) {
+    return err.code;
+  }
+  const objCode = err.detailObject?.code;
+  return typeof objCode === "string" ? objCode : undefined;
+}
+
+function isAuthStatusError(err: unknown): err is ApiError {
+  if (!(err instanceof ApiError)) {
+    return false;
+  }
+  if (err.status === 401) {
+    return true;
+  }
+  if (err.status === 403) {
+    return getApiErrorCode(err) !== "sandbox_disabled";
+  }
+  return false;
+}
+
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `agent-${crypto.randomUUID()}`;
+  }
+  return `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatRuleSpecJson(spec: AgentRuleSpec): string {
+  return JSON.stringify(spec, null, 2);
+}
+
+interface PaneTrackMeta {
+  scopeKey: string;
+  playbackMode: PlaybackMode;
+  replayCursorTime: number | null;
+}
+
+const captureProviders = new Map<string, PaneCaptureProvider>();
+const paneTrackMeta = new Map<string, PaneTrackMeta>();
+const indicatorRevisionByPane = new Map<string, number>();
+
+let contextSyncTimerId: number | null = null;
+let pendingContextRequest: AgentContextUpdateRequest | null = null;
+let pendingContextDirtyGeneration = 0;
+const pendingRefreshPanes = new Set<string>();
+let inFlightContextController: AbortController | null = null;
+let inFlightContextPromise: Promise<AgentWorkspaceSnapshot | null> | null = null;
+let validateController: AbortController | null = null;
+let previewController: AbortController | null = null;
+let applyController: AbortController | null = null;
+let indicatorsController: AbortController | null = null;
+let captureController: AbortController | null = null;
+let mcpController: AbortController | null = null;
+let undoRedoController: AbortController | null = null;
+
+export function registerPaneCaptureProvider(
+  paneId: string,
+  provider: PaneCaptureProvider,
+): () => void {
+  captureProviders.set(paneId, provider);
+  return () => {
+    if (captureProviders.get(paneId) === provider) {
+      captureProviders.delete(paneId);
+    }
+  };
+}
+
+function clearContextSyncTimer(): void {
+  if (contextSyncTimerId !== null) {
+    window.clearTimeout(contextSyncTimerId);
+    contextSyncTimerId = null;
+  }
+}
+
+function abortAllAgentControllers(): void {
+  clearContextSyncTimer();
+  pendingContextRequest = null;
+  pendingRefreshPanes.clear();
+  inFlightContextController?.abort();
+  inFlightContextController = null;
+  inFlightContextPromise = null;
+  validateController?.abort();
+  validateController = null;
+  previewController?.abort();
+  previewController = null;
+  applyController?.abort();
+  applyController = null;
+  indicatorsController?.abort();
+  indicatorsController = null;
+  captureController?.abort();
+  captureController = null;
+  mcpController?.abort();
+  mcpController = null;
+  undoRedoController?.abort();
+  undoRedoController = null;
+}
+
+export const useAgentStore = create<AgentStoreState>((set, get) => {
+  const handlePossibleAuthError = (err: unknown, requestEpoch: number): boolean => {
+    if (isAuthStatusError(err) && requestEpoch === get().sessionEpoch) {
+      get().authErrorHandler?.(err.status, err.detail);
+      return true;
+    }
+    return false;
+  };
+
+  const parseDraftPayload = (): {
+    ok: true;
+    tier: AgentIndicatorTier;
+    ruleSpec: AgentRuleSpec | null;
+    code: string | null;
+    params: Record<string, unknown> | null;
+    confirmationTiming: AgentConfirmationTiming;
+    repaintAllowed: boolean;
+    customName: string;
+    fingerprint: string;
+  } | {
+    ok: false;
+    error: string;
+  } => {
+    const state = get();
+    const fingerprint = computeAgentDraftFingerprint(state);
+    if (state.tier === "rule_spec") {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(state.ruleSpecText);
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          error: `Invalid RuleSpec JSON: ${err instanceof Error ? err.message : "parse error"}`,
+        };
+      }
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, error: "RuleSpec JSON must be an object" };
+      }
+      const spec = parsed as AgentRuleSpec;
+      if (typeof spec.name !== "string" || !spec.name.trim()) {
+        return { ok: false, error: "RuleSpec requires a non-empty 'name'" };
+      }
+      if (!spec.detection_rule || typeof spec.detection_rule !== "object") {
+        return { ok: false, error: "RuleSpec requires a 'detection_rule' object" };
+      }
+      const timing: AgentConfirmationTiming =
+        spec.confirmation_timing === "intrabar" ? "intrabar" : "on_bar_close";
+      const repaint = Boolean(spec.repaint_allowed);
+      return {
+        ok: true,
+        tier: "rule_spec",
+        ruleSpec: spec,
+        code: null,
+        params: null,
+        confirmationTiming: timing,
+        repaintAllowed: repaint,
+        customName: spec.name,
+        fingerprint,
+      };
+    }
+
+    if (!state.customCode.trim()) {
+      return { ok: false, error: "Custom Python code cannot be empty" };
+    }
+    let parsedParams: unknown = {};
+    if (state.customParamsText.trim()) {
+      try {
+        parsedParams = JSON.parse(state.customParamsText);
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          error: `Invalid params JSON: ${err instanceof Error ? err.message : "parse error"}`,
+        };
+      }
+    }
+    if (
+      parsedParams === null ||
+      typeof parsedParams !== "object" ||
+      Array.isArray(parsedParams)
+    ) {
+      return { ok: false, error: "Custom indicator params must be a JSON object" };
+    }
+    return {
+      ok: true,
+      tier: "custom_code",
+      ruleSpec: null,
+      code: state.customCode,
+      params: parsedParams as Record<string, unknown>,
+      confirmationTiming: state.confirmationTiming,
+      repaintAllowed: state.repaintAllowed,
+      customName: state.customName.trim() || "Custom Indicator",
+      fingerprint,
+    };
+  };
+
+  const applyPaneTrackingUpdates = (
+    panes: readonly AgentContextPaneUpdateInput[],
+  ): { clearedPanes: string[]; cursorChangedPanes: string[] } => {
+    const clearedPanes: string[] = [];
+    const cursorChangedPanes: string[] = [];
+    for (const pane of panes) {
+      const pid = pane.pane_id;
+      const nextScopeKey = buildPaneScopeKey(pane);
+      const nextPlayback: PlaybackMode = pane.playback_mode ?? "live";
+      const nextCursor = pane.replay_cursor_time ?? null;
+      const prev = paneTrackMeta.get(pid);
+      if (prev !== undefined) {
+        if (prev.scopeKey !== nextScopeKey) {
+          clearedPanes.push(pid);
+        } else if (
+          prev.playbackMode !== nextPlayback ||
+          prev.replayCursorTime !== nextCursor
+        ) {
+          cursorChangedPanes.push(pid);
+        }
+      }
+      paneTrackMeta.set(pid, {
+        scopeKey: nextScopeKey,
+        playbackMode: nextPlayback,
+        replayCursorTime: nextCursor,
+      });
+    }
+    return { clearedPanes, cursorChangedPanes };
+  };
+
+  const performContextSync = async (
+    canonical: AgentContextUpdateRequest,
+    dirtyGen: number,
+    refreshPanes: readonly string[],
+  ): Promise<AgentWorkspaceSnapshot | null> => {
+    inFlightContextController?.abort();
+    const controller = new AbortController();
+    inFlightContextController = controller;
+    const requestEpoch = get().sessionEpoch;
+    set({ syncingContext: true });
+
+    let runPromise: Promise<AgentWorkspaceSnapshot | null> | null = null;
+    runPromise = (async (): Promise<AgentWorkspaceSnapshot | null> => {
+      try {
+        const snapshot = await updateAgentContext(canonical, controller.signal);
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return null;
+        }
+        const fp = snapshotToFingerprint(snapshot);
+        set((state) => ({
+          workspaceContext: snapshot,
+          contextRevision: Math.max(state.contextRevision, snapshot.context_revision),
+          syncedGeneration: Math.max(state.syncedGeneration, dirtyGen),
+          lastSyncedFingerprint: fp,
+          syncingContext: false,
+        }));
+        const panesWithIndicators = refreshPanes.filter(
+          (pid) => (get().indicatorsByPane[pid]?.length ?? 0) > 0,
+        );
+        for (const pid of panesWithIndicators) {
+          void get().loadPaneIndicators(pid);
+        }
+        return snapshot;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return null;
+        }
+        set({ syncingContext: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return null;
+        }
+        set({
+          error: err instanceof Error ? err.message : "Failed to sync agent chart context",
+        });
+        return null;
+      } finally {
+        if (inFlightContextController === controller) {
+          inFlightContextController = null;
+        }
+        if (inFlightContextPromise === runPromise) {
+          inFlightContextPromise = null;
+        }
+      }
+    })();
+
+    inFlightContextPromise = runPromise;
+    return runPromise;
+  };
+
+  return {
+    isOpen: false,
+    workspaceId: "default",
+    workspaceContext: null,
+    contextRevision: 0,
+    localDirtyGeneration: 0,
+    syncedGeneration: 0,
+    lastSyncedFingerprint: null,
+    visibleRangesByPane: {},
+
+    tier: "rule_spec",
+    selectedPreset: "fvg",
+    ruleSpecText: formatRuleSpecJson(AGENT_RULE_PRESETS.fvg),
+    customCode: DEFAULT_CUSTOM_INDICATOR_CODE,
+    customParamsText: "{}",
+    customName: "Custom Indicator",
+    confirmationTiming: "on_bar_close",
+    repaintAllowed: false,
+
+    validationResult: null,
+    validatedDraftFingerprint: null,
+    previewResult: null,
+    previewDraftFingerprint: null,
+    indicatorsByPane: {},
+
+    mcpTools: [],
+    mcpToolsLoaded: false,
+    mcpToolsLoading: false,
+
+    showLines: true,
+    showBoxes: true,
+    showMarkers: true,
+    showPreview: true,
+
+    syncingContext: false,
+    validating: false,
+    previewing: false,
+    applying: false,
+    removingId: null,
+    capturing: false,
+    undoingObjects: false,
+    lastCapture: null,
+    error: null,
+    notice: null,
+
+    sessionEpoch: 0,
+    authErrorHandler: null,
+
+    setAuthErrorHandler: (handler) => {
+      set({ authErrorHandler: handler });
+    },
+
+    togglePanel: () => {
+      set((state) => ({ isOpen: !state.isOpen, error: null }));
+    },
+
+    setOpen: (open) => {
+      set({ isOpen: open, error: null });
+    },
+
+    setTier: (tier) => {
+      set({ tier, error: null, notice: null });
+    },
+
+    selectPreset: (preset) => {
+      const spec = AGENT_RULE_PRESETS[preset];
+      set({
+        tier: "rule_spec",
+        selectedPreset: preset,
+        ruleSpecText: formatRuleSpecJson(spec),
+        confirmationTiming: spec.confirmation_timing,
+        repaintAllowed: spec.repaint_allowed,
+        error: null,
+        notice: null,
+      });
+    },
+
+    setRuleSpecText: (text) => {
+      set({ ruleSpecText: text, error: null, notice: null });
+    },
+
+    setCustomCode: (code) => {
+      set({ customCode: code, error: null, notice: null });
+    },
+
+    setCustomParamsText: (text) => {
+      set({ customParamsText: text, error: null, notice: null });
+    },
+
+    setCustomName: (name) => {
+      set({ customName: name, error: null, notice: null });
+    },
+
+    setConfirmationTiming: (timing) => {
+      set({ confirmationTiming: timing, error: null, notice: null });
+    },
+
+    setRepaintAllowed: (allowed) => {
+      set({ repaintAllowed: allowed, error: null, notice: null });
+    },
+
+    toggleOverlayFlag: (flag) => {
+      set((state) => ({ [flag]: !state[flag] }));
+    },
+
+    clearMessages: () => {
+      set({ error: null, notice: null });
+    },
+
+    clearPreview: () => {
+      set({ previewResult: null, previewDraftFingerprint: null });
+    },
+
+    reportPaneVisibleTimeRange: (paneId, range) => {
+      const norm = normalizeAgentVisibleTimeRange(range);
+      set((state) => {
+        const existing = state.visibleRangesByPane[paneId];
+        if (norm === null) {
+          if (existing === undefined) {
+            return state;
+          }
+          const next = { ...state.visibleRangesByPane };
+          delete next[paneId];
+          return { visibleRangesByPane: next };
+        }
+        if (existing !== undefined && existing.from === norm.from && existing.to === norm.to) {
+          return state;
+        }
+        return {
+          visibleRangesByPane: {
+            ...state.visibleRangesByPane,
+            [paneId]: norm,
+          },
+        };
+      });
+    },
+
+    scheduleContextSync: (request) => {
+      const canonical = canonicalizeAgentContextRequest(request);
+      const { clearedPanes, cursorChangedPanes } = applyPaneTrackingUpdates(
+        canonical.panes ?? [],
+      );
+      if (clearedPanes.length > 0) {
+        set((state) => {
+          const nextIndicators = { ...state.indicatorsByPane };
+          for (const pid of clearedPanes) {
+            delete nextIndicators[pid];
+            indicatorRevisionByPane.delete(pid);
+          }
+          const shouldClearPreview =
+            state.previewResult !== null && clearedPanes.includes(state.previewResult.pane_id);
+          return {
+            indicatorsByPane: nextIndicators,
+            previewResult: shouldClearPreview ? null : state.previewResult,
+            previewDraftFingerprint: shouldClearPreview ? null : state.previewDraftFingerprint,
+          };
+        });
+      }
+
+      for (const pid of cursorChangedPanes) {
+        pendingRefreshPanes.add(pid);
+      }
+
+      const fp = contextFingerprint(canonical);
+      if (fp === get().lastSyncedFingerprint && inFlightContextController === null) {
+        clearContextSyncTimer();
+        pendingContextRequest = null;
+        if (cursorChangedPanes.length > 0) {
+          for (const pid of cursorChangedPanes) {
+            if ((get().indicatorsByPane[pid]?.length ?? 0) > 0) {
+              void get().loadPaneIndicators(pid);
+            }
+          }
+          pendingRefreshPanes.clear();
+        }
+        return;
+      }
+
+      const nextDirtyGen = get().localDirtyGeneration + 1;
+      set({ localDirtyGeneration: nextDirtyGen });
+      pendingContextRequest = canonical;
+      pendingContextDirtyGeneration = nextDirtyGen;
+
+      clearContextSyncTimer();
+      contextSyncTimerId = window.setTimeout(() => {
+        contextSyncTimerId = null;
+        void get().flushContextSync();
+      }, AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+    },
+
+    flushContextSync: async () => {
+      clearContextSyncTimer();
+      const pending = pendingContextRequest;
+      if (pending === null) {
+        if (inFlightContextPromise !== null) {
+          return inFlightContextPromise;
+        }
+        return get().workspaceContext;
+      }
+      const dirtyGen = pendingContextDirtyGeneration;
+      const refreshPanes = Array.from(pendingRefreshPanes);
+      pendingContextRequest = null;
+      pendingRefreshPanes.clear();
+      return performContextSync(pending, dirtyGen, refreshPanes);
+    },
+
+    syncContextNow: async (request) => {
+      clearContextSyncTimer();
+      const canonical = canonicalizeAgentContextRequest(request);
+      const { clearedPanes, cursorChangedPanes } = applyPaneTrackingUpdates(
+        canonical.panes ?? [],
+      );
+      if (clearedPanes.length > 0) {
+        set((state) => {
+          const nextIndicators = { ...state.indicatorsByPane };
+          for (const pid of clearedPanes) {
+            delete nextIndicators[pid];
+            indicatorRevisionByPane.delete(pid);
+          }
+          const shouldClearPreview =
+            state.previewResult !== null && clearedPanes.includes(state.previewResult.pane_id);
+          return {
+            indicatorsByPane: nextIndicators,
+            previewResult: shouldClearPreview ? null : state.previewResult,
+            previewDraftFingerprint: shouldClearPreview ? null : state.previewDraftFingerprint,
+          };
+        });
+      }
+      for (const pid of cursorChangedPanes) {
+        pendingRefreshPanes.add(pid);
+      }
+      const refreshPanes = Array.from(pendingRefreshPanes);
+      pendingContextRequest = null;
+      pendingRefreshPanes.clear();
+
+      const nextDirtyGen = get().localDirtyGeneration + 1;
+      set({ localDirtyGeneration: nextDirtyGen });
+      return performContextSync(canonical, nextDirtyGen, refreshPanes);
+    },
+
+    loadContextDetail: async (paneId) => {
+      const requestEpoch = get().sessionEpoch;
+      try {
+        const detail = await fetchAgentContext({
+          workspace_id: get().workspaceId,
+          ...(paneId !== undefined ? { pane_id: paneId } : {}),
+        });
+        if (requestEpoch !== get().sessionEpoch) {
+          return;
+        }
+        const fp = snapshotToFingerprint(detail);
+        set((state) => ({
+          workspaceContext: detail,
+          contextRevision: Math.max(state.contextRevision, detail.context_revision),
+          lastSyncedFingerprint: fp,
+          indicatorsByPane: {
+            ...state.indicatorsByPane,
+            [detail.target_pane.pane_id]: detail.active_indicators,
+          },
+        }));
+      } catch (err: unknown) {
+        if (requestEpoch !== get().sessionEpoch || isAbortError(err)) {
+          return;
+        }
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return;
+        }
+        set({
+          error: err instanceof Error ? err.message : "Failed to load agent context",
+        });
+      }
+    },
+
+    applyWsContextUpdate: (msg) => {
+      const state = get();
+      if (msg.workspace_id !== state.workspaceId) {
+        return;
+      }
+      if (msg.context_revision < state.contextRevision) {
+        return;
+      }
+      const hasPendingLocalDirty =
+        pendingContextRequest !== null || state.localDirtyGeneration > state.syncedGeneration;
+      if (hasPendingLocalDirty) {
+        return;
+      }
+
+      const snapshot: AgentWorkspaceSnapshot = {
+        workspace_id: msg.workspace_id,
+        context_revision: msg.context_revision,
+        active_pane_id: msg.active_pane_id,
+        active_pane: msg.active_pane,
+        panes: msg.panes,
+        updated_at_utc: msg.updated_at_utc,
+      };
+      const { clearedPanes } = applyPaneTrackingUpdates(msg.panes);
+      const fp = snapshotToFingerprint(snapshot);
+
+      set((prev) => {
+        const nextIndicators = { ...prev.indicatorsByPane };
+        for (const pid of clearedPanes) {
+          delete nextIndicators[pid];
+          indicatorRevisionByPane.delete(pid);
+        }
+        const shouldClearPreview =
+          prev.previewResult !== null && clearedPanes.includes(prev.previewResult.pane_id);
+        return {
+          workspaceContext: snapshot,
+          contextRevision: Math.max(prev.contextRevision, msg.context_revision),
+          lastSyncedFingerprint: fp,
+          indicatorsByPane: nextIndicators,
+          previewResult: shouldClearPreview ? null : prev.previewResult,
+          previewDraftFingerprint: shouldClearPreview ? null : prev.previewDraftFingerprint,
+        };
+      });
+
+      const layoutState = useLayoutStore.getState();
+      if (layoutState.activeLayout !== null && layoutState.activePaneId !== msg.active_pane_id) {
+        layoutState.selectPane(msg.active_pane_id);
+      }
+    },
+
+    applyWsIndicatorsUpdate: (msg) => {
+      const state = get();
+      if (msg.workspace_id !== state.workspaceId) {
+        return;
+      }
+      const prevPaneRev = indicatorRevisionByPane.get(msg.pane_id) ?? 0;
+      if (msg.context_revision < prevPaneRev) {
+        return;
+      }
+      indicatorRevisionByPane.set(msg.pane_id, msg.context_revision);
+      set((prev) => ({
+        contextRevision: Math.max(prev.contextRevision, msg.context_revision),
+        indicatorsByPane: {
+          ...prev.indicatorsByPane,
+          [msg.pane_id]: msg.indicators,
+        },
+      }));
+    },
+
+    loadPaneIndicators: async (paneId) => {
+      indicatorsController?.abort();
+      const controller = new AbortController();
+      indicatorsController = controller;
+      const requestEpoch = get().sessionEpoch;
+      try {
+        const res = await fetchAgentIndicators(
+          { workspace_id: get().workspaceId, pane_id: paneId },
+          controller.signal,
+        );
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return null;
+        }
+        indicatorRevisionByPane.set(res.pane_id, res.context_revision);
+        set((state) => ({
+          contextRevision: Math.max(state.contextRevision, res.context_revision),
+          indicatorsByPane: {
+            ...state.indicatorsByPane,
+            [res.pane_id]: res.indicators,
+          },
+        }));
+        return res.indicators;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return null;
+        }
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return null;
+        }
+        return null;
+      } finally {
+        if (indicatorsController === controller) {
+          indicatorsController = null;
+        }
+      }
+    },
+
+    validateDraft: async () => {
+      const parsed = parseDraftPayload();
+      if (!parsed.ok) {
+        set({ error: parsed.error, validationResult: null, validatedDraftFingerprint: null });
+        return null;
+      }
+
+      validateController?.abort();
+      const controller = new AbortController();
+      validateController = controller;
+      const requestEpoch = get().sessionEpoch;
+      set({ validating: true, error: null, notice: null });
+
+      try {
+        const res = await validateAgentIndicator(
+          {
+            tier: parsed.tier,
+            rule_spec: parsed.ruleSpec,
+            code: parsed.code,
+            params: parsed.params,
+            confirmation_timing: parsed.confirmationTiming,
+            repaint_allowed: parsed.repaintAllowed,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return null;
+        }
+        set({
+          validating: false,
+          validationResult: res,
+          validatedDraftFingerprint: res.valid ? parsed.fingerprint : null,
+          error: res.valid ? null : res.errors.join("; ") || "Indicator validation failed",
+          notice: res.valid
+            ? res.warnings.length > 0
+              ? `Validated (${res.warnings.join(" | ")})`
+              : `Validated (${res.spec_digest?.slice(0, 10) ?? "ok"})`
+            : null,
+        });
+        return res;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return null;
+        }
+        set({ validating: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return null;
+        }
+        set({
+          error: err instanceof Error ? err.message : "Failed to validate indicator",
+        });
+        return null;
+      } finally {
+        if (validateController === controller) {
+          validateController = null;
+        }
+      }
+    },
+
+    runPreview: async (targetPane) => {
+      await get().flushContextSync();
+      const parsed = parseDraftPayload();
+      if (!parsed.ok) {
+        set({ error: parsed.error });
+        return null;
+      }
+      const state = get();
+      if (
+        state.validationResult === null ||
+        !state.validationResult.valid ||
+        state.validatedDraftFingerprint !== parsed.fingerprint
+      ) {
+        set({ error: "Run step 1 (Validate) for the current specification before Preview." });
+        return null;
+      }
+      if (!targetPane.contractId) {
+        set({ error: "Target pane has no resolved contract for indicator preview." });
+        return null;
+      }
+
+      previewController?.abort();
+      const controller = new AbortController();
+      previewController = controller;
+      const requestEpoch = get().sessionEpoch;
+      set({ previewing: true, error: null, notice: null });
+
+      const reqPayload: AgentPreviewIndicatorRequest = {
+        workspace_id: get().workspaceId,
+        pane_id: targetPane.paneId,
+        tier: parsed.tier,
+        rule_spec: parsed.ruleSpec,
+        code: parsed.code,
+        params: parsed.params,
+        confirmation_timing: parsed.confirmationTiming,
+        repaint_allowed: parsed.repaintAllowed,
+        spec_digest: state.validationResult.spec_digest,
+        contract_id: targetPane.contractId,
+        ...(targetPane.replayCursorTime !== null
+          ? { replay_cursor_time: targetPane.replayCursorTime }
+          : {}),
+      };
+
+      try {
+        const res = await previewAgentIndicator(reqPayload, controller.signal);
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return null;
+        }
+        set({
+          previewing: false,
+          previewResult: res,
+          previewDraftFingerprint: parsed.fingerprint,
+          showPreview: true,
+          error: null,
+          notice: `Preview ready: ${res.lines.length} line(s), ${res.boxes.length} zone(s), ${res.markers.length} marker(s), ${res.drawing_candidates.length} candidate drawing(s) over ${res.bar_count} bars.`,
+        });
+        return res;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return null;
+        }
+        set({ previewing: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return null;
+        }
+        if (err instanceof ApiError && getApiErrorCode(err) === "indicator_workflow_order") {
+          set({
+            validationResult: null,
+            validatedDraftFingerprint: null,
+            previewResult: null,
+            previewDraftFingerprint: null,
+            error: err.detail || "Validation expired; please re-run Validate before Preview.",
+          });
+          return null;
+        }
+        set({
+          error: err instanceof Error ? err.message : "Indicator preview failed",
+        });
+        return null;
+      } finally {
+        if (previewController === controller) {
+          previewController = null;
+        }
+      }
+    },
+
+    applyCurrentIndicator: async (targetPane, drawingScope) => {
+      await get().flushContextSync();
+      const parsed = parseDraftPayload();
+      if (!parsed.ok) {
+        set({ error: parsed.error });
+        return null;
+      }
+      const currentState = get();
+      const preview = currentState.previewResult;
+      if (
+        preview === null ||
+        currentState.previewDraftFingerprint !== parsed.fingerprint ||
+        preview.pane_id !== targetPane.paneId
+      ) {
+        set({
+          error: "Run step 2 (Preview) on the active pane for the current spec before Apply.",
+        });
+        return null;
+      }
+
+      const isOneOff = parsed.tier === "rule_spec" && parsed.ruleSpec?.mode === "one_off_draw";
+      let expectedRevision: number | undefined;
+      if (isOneOff) {
+        if (drawingScope === null || !drawingScope.contractId) {
+          set({ error: "Target pane has no resolved drawing scope for one_off_draw commit." });
+          return null;
+        }
+        const scopeKey = buildDrawingScopeKey(
+          drawingScope.symbol,
+          drawingScope.contractId,
+          drawingScope.paneId,
+        );
+        let scopeState = useDrawingStore.getState().scopes[scopeKey];
+        if (!scopeState || !scopeState.initialized) {
+          await useDrawingStore.getState().loadScope(drawingScope);
+          scopeState = useDrawingStore.getState().scopes[scopeKey];
+        }
+        expectedRevision = scopeState?.scopeRevision ?? 0;
+      }
+
+      applyController?.abort();
+      const controller = new AbortController();
+      applyController = controller;
+      const requestEpoch = get().sessionEpoch;
+      set({ applying: true, error: null, notice: null });
+
+      const applyPayload: AgentApplyIndicatorRequest = {
+        workspace_id: get().workspaceId,
+        pane_id: targetPane.paneId,
+        tier: parsed.tier,
+        rule_spec: parsed.ruleSpec,
+        code: parsed.code,
+        params: parsed.params,
+        confirmation_timing: parsed.confirmationTiming,
+        repaint_allowed: parsed.repaintAllowed,
+        spec_digest: preview.spec_digest,
+        preview_token: preview.preview_token,
+        ...(parsed.tier === "custom_code" ? { name: parsed.customName } : {}),
+        ...(expectedRevision !== undefined
+          ? {
+              expected_revision: expectedRevision,
+              idempotency_key: generateIdempotencyKey(),
+            }
+          : {}),
+        ...(targetPane.contractId ? { contract_id: targetPane.contractId } : {}),
+        ...(targetPane.replayCursorTime !== null
+          ? { replay_cursor_time: targetPane.replayCursorTime }
+          : {}),
+      };
+
+      try {
+        const res = await applyAgentIndicator(applyPayload, controller.signal);
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return null;
+        }
+        if (res.mode === "one_off_draw") {
+          if (drawingScope !== null) {
+            await useDrawingStore.getState().loadScope(drawingScope);
+          }
+          if (requestEpoch !== get().sessionEpoch) {
+            return null;
+          }
+          set({
+            applying: false,
+            previewResult: null,
+            previewDraftFingerprint: null,
+            error: null,
+            notice: `Committed ${res.affected_ids.length} agent drawing(s) at rev ${res.scope_revision}.`,
+          });
+          return res;
+        }
+
+        const nextRecord: AgentActiveIndicator = {
+          indicator_id: res.indicator_id,
+          name: res.name,
+          tier: res.tier,
+          spec_digest: res.spec_digest,
+          confirmation_timing: parsed.confirmationTiming,
+          repaint_allowed: parsed.repaintAllowed,
+          applied_at_utc: Math.floor(Date.now() / 1000),
+          outputs: res.outputs,
+        };
+        indicatorRevisionByPane.set(res.pane_id, res.context_revision);
+        set((state) => {
+          const existing = state.indicatorsByPane[res.pane_id] ?? [];
+          const filtered = existing.filter((item) => item.indicator_id !== res.indicator_id);
+          return {
+            applying: false,
+            contextRevision: Math.max(state.contextRevision, res.context_revision),
+            indicatorsByPane: {
+              ...state.indicatorsByPane,
+              [res.pane_id]: [...filtered, nextRecord],
+            },
+            previewResult: null,
+            previewDraftFingerprint: null,
+            error: null,
+            notice: `Applied indicator "${res.name}" (${res.indicator_id}).`,
+          };
+        });
+        return res;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return null;
+        }
+        set({ applying: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return null;
+        }
+        if (err instanceof ApiError) {
+          const code = getApiErrorCode(err);
+          if (err.status === 409 && code === "revision_conflict") {
+            if (drawingScope !== null) {
+              await useDrawingStore.getState().loadScope(drawingScope);
+            }
+            if (requestEpoch === get().sessionEpoch) {
+              set({
+                error: "Drawing revision conflict — synced to latest revision. Retry commit.",
+              });
+            }
+            return null;
+          }
+          if (err.status === 409 && code === "indicator_workflow_order") {
+            set({
+              previewResult: null,
+              previewDraftFingerprint: null,
+              error:
+                err.detail ||
+                "Indicator workflow out of order or context changed — please re-run Preview.",
+            });
+            return null;
+          }
+        }
+        set({
+          error: err instanceof Error ? err.message : "Failed to apply indicator",
+        });
+        return null;
+      } finally {
+        if (applyController === controller) {
+          applyController = null;
+        }
+      }
+    },
+
+    removeActiveIndicator: async (paneId, indicatorId) => {
+      const requestEpoch = get().sessionEpoch;
+      set({ removingId: indicatorId, error: null, notice: null });
+      try {
+        const res = await removeAgentIndicator(indicatorId, {
+          workspace_id: get().workspaceId,
+          pane_id: paneId,
+        });
+        if (requestEpoch !== get().sessionEpoch) {
+          return false;
+        }
+        indicatorRevisionByPane.set(res.pane_id, res.context_revision);
+        set((state) => ({
+          removingId: null,
+          contextRevision: Math.max(state.contextRevision, res.context_revision),
+          indicatorsByPane: {
+            ...state.indicatorsByPane,
+            [res.pane_id]: res.indicators,
+          },
+          notice: `Removed indicator ${indicatorId}.`,
+        }));
+        return true;
+      } catch (err: unknown) {
+        if (requestEpoch !== get().sessionEpoch || isAbortError(err)) {
+          return false;
+        }
+        set({ removingId: null });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return false;
+        }
+        set({
+          error: err instanceof Error ? err.message : "Failed to remove indicator",
+        });
+        return false;
+      }
+    },
+
+    undoAgentScope: async (paneId, drawingScope) => {
+      if (!drawingScope.contractId) {
+        set({ error: "No resolved contract scope for Undo." });
+        return false;
+      }
+      const scopeKey = buildDrawingScopeKey(
+        drawingScope.symbol,
+        drawingScope.contractId,
+        drawingScope.paneId,
+      );
+      let scopeState = useDrawingStore.getState().scopes[scopeKey];
+      if (!scopeState || !scopeState.initialized) {
+        await useDrawingStore.getState().loadScope(drawingScope);
+        scopeState = useDrawingStore.getState().scopes[scopeKey];
+      }
+      const expectedRevision = scopeState?.scopeRevision ?? 0;
+
+      undoRedoController?.abort();
+      const controller = new AbortController();
+      undoRedoController = controller;
+      const requestEpoch = get().sessionEpoch;
+      set({ undoingObjects: true, error: null, notice: null });
+
+      try {
+        const res = await undoAgentObjects(
+          {
+            workspace_id: get().workspaceId,
+            pane_id: paneId,
+            expected_revision: expectedRevision,
+            idempotency_key: generateIdempotencyKey(),
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return false;
+        }
+        await useDrawingStore.getState().loadScope(drawingScope);
+        if (requestEpoch !== get().sessionEpoch) {
+          return false;
+        }
+        set({
+          undoingObjects: false,
+          notice: `Undo complete (rev ${res.scope_revision}).`,
+        });
+        return true;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return false;
+        }
+        set({ undoingObjects: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return false;
+        }
+        if (err instanceof ApiError && err.status === 409 && getApiErrorCode(err) === "revision_conflict") {
+          await useDrawingStore.getState().loadScope(drawingScope);
+        }
+        set({
+          error: err instanceof Error ? err.message : "Agent undo failed",
+        });
+        return false;
+      } finally {
+        if (undoRedoController === controller) {
+          undoRedoController = null;
+        }
+      }
+    },
+
+    redoAgentScope: async (paneId, drawingScope) => {
+      if (!drawingScope.contractId) {
+        set({ error: "No resolved contract scope for Redo." });
+        return false;
+      }
+      const scopeKey = buildDrawingScopeKey(
+        drawingScope.symbol,
+        drawingScope.contractId,
+        drawingScope.paneId,
+      );
+      let scopeState = useDrawingStore.getState().scopes[scopeKey];
+      if (!scopeState || !scopeState.initialized) {
+        await useDrawingStore.getState().loadScope(drawingScope);
+        scopeState = useDrawingStore.getState().scopes[scopeKey];
+      }
+      const expectedRevision = scopeState?.scopeRevision ?? 0;
+
+      undoRedoController?.abort();
+      const controller = new AbortController();
+      undoRedoController = controller;
+      const requestEpoch = get().sessionEpoch;
+      set({ undoingObjects: true, error: null, notice: null });
+
+      try {
+        const res = await redoAgentObjects(
+          {
+            workspace_id: get().workspaceId,
+            pane_id: paneId,
+            expected_revision: expectedRevision,
+            idempotency_key: generateIdempotencyKey(),
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return false;
+        }
+        await useDrawingStore.getState().loadScope(drawingScope);
+        if (requestEpoch !== get().sessionEpoch) {
+          return false;
+        }
+        set({
+          undoingObjects: false,
+          notice: `Redo complete (rev ${res.scope_revision}).`,
+        });
+        return true;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return false;
+        }
+        set({ undoingObjects: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return false;
+        }
+        if (err instanceof ApiError && err.status === 409 && getApiErrorCode(err) === "revision_conflict") {
+          await useDrawingStore.getState().loadScope(drawingScope);
+        }
+        set({
+          error: err instanceof Error ? err.message : "Agent redo failed",
+        });
+        return false;
+      } finally {
+        if (undoRedoController === controller) {
+          undoRedoController = null;
+        }
+      }
+    },
+
+    capturePaneSnapshot: async (paneId) => {
+      await get().flushContextSync();
+      const provider = captureProviders.get(paneId);
+      if (provider === undefined) {
+        set({ error: `No chart screenshot provider registered for ${paneId}.` });
+        return null;
+      }
+
+      captureController?.abort();
+      const controller = new AbortController();
+      captureController = controller;
+      const requestEpoch = get().sessionEpoch;
+      set({ capturing: true, error: null, notice: null });
+
+      try {
+        const payload = await provider();
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return null;
+        }
+        if (payload === null) {
+          set({
+            capturing: false,
+            error: "Chart canvas screenshot unavailable (takeScreenshot not supported).",
+          });
+          return null;
+        }
+        const prefix = "data:image/png;base64,";
+        if (
+          typeof payload.imageDataUrl !== "string" ||
+          !payload.imageDataUrl.startsWith(prefix) ||
+          payload.imageDataUrl.length <= prefix.length
+        ) {
+          set({
+            capturing: false,
+            error: "Invalid PNG screenshot data URL (must start with data:image/png;base64,).",
+          });
+          return null;
+        }
+        const width = Math.trunc(payload.width);
+        const height = Math.trunc(payload.height);
+        if (
+          !Number.isInteger(payload.width) ||
+          !Number.isInteger(payload.height) ||
+          width < 1 ||
+          width > 16384 ||
+          height < 1 ||
+          height > 16384
+        ) {
+          set({
+            capturing: false,
+            error: "Invalid PNG dimensions: width and height must be integers in [1, 16384].",
+          });
+          return null;
+        }
+
+        const tracked = paneTrackMeta.get(paneId);
+        const paneCtx = get().workspaceContext?.panes.find((p) => p.pane_id === paneId);
+        const playbackMode = tracked?.playbackMode ?? paneCtx?.playback_mode ?? "live";
+        const replayCursorTime =
+          playbackMode === "replay"
+            ? (tracked?.replayCursorTime ?? paneCtx?.replay_cursor_time ?? null)
+            : null;
+        const visibleRange = normalizeAgentVisibleTimeRange(
+          payload.visibleTimeRange ?? get().visibleRangesByPane[paneId] ?? paneCtx?.visible_time_range,
+        );
+
+        const res = await uploadAgentCapture(
+          {
+            workspace_id: get().workspaceId,
+            pane_id: paneId,
+            image_data_url: payload.imageDataUrl,
+            width,
+            height,
+            playback_mode: playbackMode,
+            replay_cursor_time: replayCursorTime,
+            visible_time_range: visibleRange,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return null;
+        }
+        set({
+          capturing: false,
+          lastCapture: res,
+          error: null,
+          notice: `Captured ${res.width}x${res.height} PNG for ${res.pane_id} (${res.playback_mode}).`,
+        });
+        return res;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return null;
+        }
+        set({ capturing: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return null;
+        }
+        set({
+          error: err instanceof Error ? err.message : "Failed to upload PNG capture",
+        });
+        return null;
+      } finally {
+        if (captureController === controller) {
+          captureController = null;
+        }
+      }
+    },
+
+    loadMcpTools: async () => {
+      mcpController?.abort();
+      const controller = new AbortController();
+      mcpController = controller;
+      const requestEpoch = get().sessionEpoch;
+      set({ mcpToolsLoading: true, error: null });
+
+      try {
+        const res = await fetchAgentMcpTools(controller.signal);
+        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+          return [];
+        }
+        set({
+          mcpTools: res.tools,
+          mcpToolsLoaded: true,
+          mcpToolsLoading: false,
+        });
+        return res.tools;
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          requestEpoch !== get().sessionEpoch
+        ) {
+          return [];
+        }
+        set({ mcpToolsLoading: false });
+        if (handlePossibleAuthError(err, requestEpoch)) {
+          return [];
+        }
+        set({
+          error: err instanceof Error ? err.message : "Failed to load MCP tools",
+        });
+        return [];
+      } finally {
+        if (mcpController === controller) {
+          mcpController = null;
+        }
+      }
+    },
+
+    reset: () => {
+      abortAllAgentControllers();
+      captureProviders.clear();
+      paneTrackMeta.clear();
+      indicatorRevisionByPane.clear();
+      set((state) => ({
+        isOpen: false,
+        workspaceId: "default",
+        workspaceContext: null,
+        contextRevision: 0,
+        localDirtyGeneration: 0,
+        syncedGeneration: 0,
+        lastSyncedFingerprint: null,
+        visibleRangesByPane: {},
+        tier: "rule_spec",
+        selectedPreset: "fvg",
+        ruleSpecText: formatRuleSpecJson(AGENT_RULE_PRESETS.fvg),
+        customCode: DEFAULT_CUSTOM_INDICATOR_CODE,
+        customParamsText: "{}",
+        customName: "Custom Indicator",
+        confirmationTiming: "on_bar_close",
+        repaintAllowed: false,
+        validationResult: null,
+        validatedDraftFingerprint: null,
+        previewResult: null,
+        previewDraftFingerprint: null,
+        indicatorsByPane: {},
+        mcpTools: [],
+        mcpToolsLoaded: false,
+        mcpToolsLoading: false,
+        showLines: true,
+        showBoxes: true,
+        showMarkers: true,
+        showPreview: true,
+        syncingContext: false,
+        validating: false,
+        previewing: false,
+        applying: false,
+        removingId: null,
+        capturing: false,
+        undoingObjects: false,
+        lastCapture: null,
+        error: null,
+        notice: null,
+        sessionEpoch: state.sessionEpoch + 1,
+      }));
+    },
+  };
+});

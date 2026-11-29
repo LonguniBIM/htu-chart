@@ -16,6 +16,8 @@ export interface TopToolbarProps {
   onToggleReplay?: (() => void) | undefined;
   isBacktestOpen?: boolean | undefined;
   onToggleBacktest?: (() => void) | undefined;
+  isAgentOpen?: boolean | undefined;
+  onToggleAgent?: (() => void) | undefined;
 }
 
 export function TopToolbar({
@@ -30,6 +32,8 @@ export function TopToolbar({
   onToggleReplay,
   isBacktestOpen = false,
   onToggleBacktest,
+  isAgentOpen = false,
+  onToggleAgent,
 }: TopToolbarProps) {
   const layouts = useLayoutStore((state) => state.layouts);
   const activeLayout = useLayoutStore((state) => state.activeLayout);
@@ -83,6 +87,16 @@ export function TopToolbar({
             onClick={onToggleBacktest}
           >
             Backtest
+          </button>
+        )}
+        {onToggleAgent !== undefined && (
+          <button
+            type="button"
+            className={`terminal-button ${isAgentOpen ? "terminal-button--active" : ""}`}
+            aria-pressed={isAgentOpen}
+            onClick={onToggleAgent}
+          >
+            Agent
           </button>
         )}
         <span>WS: {wsState}</span>

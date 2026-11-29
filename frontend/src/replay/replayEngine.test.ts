@@ -379,11 +379,46 @@ describe("replayEngine deterministic F08 causality & CME P&L", () => {
       id: "d3",
       metadata: { detected_at_time: 1700000900 },
     };
-    expect(
-      filterDrawingsByReplayCursor(
-        [baseDrawing, futureAnchorDrawing, futureDetectedAtDrawing],
-        cursorTime,
-      ).map((d) => d.id),
-    ).toEqual(["d1"]);
+    const futureSourceRefDrawing: DrawingRecord = {
+      ...baseDrawing,
+      id: "d4",
+      source_bar_refs: [1700000000, 1700000900],
+      metadata: { detected_at_time: 1700000600 },
+    };
+    const nanSourceRefDrawing: DrawingRecord = {
+      ...baseDrawing,
+      id: "d5",
+      source_bar_refs: [Number.NaN],
+      metadata: { detected_at_time: 1700000600 },
+    };
+    const liveZoneExtendedDrawing: DrawingRecord = {
+      ...baseDrawing,
+      id: "d6",
+      type: "fvg_box",
+      created_by: "agent",
+      source_bar_refs: [1700000000, 1700000600],
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5005 },
+          { role: "end", time: 1700001200, price: 5001 },
+        ],
+      },
+      metadata: { detected_at_time: 1700000600 },
+    };
+    const filteredDrawings = filterDrawingsByReplayCursor(
+      [
+        baseDrawing,
+        futureAnchorDrawing,
+        futureDetectedAtDrawing,
+        futureSourceRefDrawing,
+        nanSourceRefDrawing,
+        liveZoneExtendedDrawing,
+      ],
+      cursorTime,
+    );
+    expect(filteredDrawings.map((d) => d.id)).toEqual(["d1", "d6"]);
+    expect(filteredDrawings[1]!.coordinates.anchors[1]!.time).toBe(cursorTime);
+    // Input drawing must remain unmutated
+    expect(liveZoneExtendedDrawing.coordinates.anchors[1]!.time).toBe(1700001200);
   });
 });

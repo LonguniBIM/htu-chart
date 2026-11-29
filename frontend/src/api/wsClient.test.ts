@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LIVE_WS_TIMEFRAMES,
   isLiveWsTimeframe,
+  type WsAgentContextUpdateMessage,
+  type WsAgentIndicatorsUpdateMessage,
   type WsDrawingsUpdateMessage,
   type WsResyncRequiredMessage,
   type WsSubscribedMessage,
@@ -743,5 +745,115 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
     unsubscribe();
     ws2?.emitMessage({ ...payload, scope_revision: 4 });
     expect(received).toHaveLength(1);
+  });
+
+  it("dispatches agent_context_update and agent_indicators_update frames and honors unsubscribe", () => {
+    /**
+     * Contract: MarketWsClient routes agent_context_update and agent_indicators_update inbound frames
+     * from the active socket to registered listeners, ignores stale sockets, and stops after unsubscribe.
+     * Defect caught: Missing WS dispatch or stale-socket leak for Chart Agent context/indicator updates.
+     */
+    const client = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+    const contextMsgs: WsAgentContextUpdateMessage[] = [];
+    const indicatorMsgs: WsAgentIndicatorsUpdateMessage[] = [];
+    const unsubCtx = client.onAgentContextUpdate((msg) => {
+      contextMsgs.push(msg);
+    });
+    const unsubInd = client.onAgentIndicatorsUpdate((msg) => {
+      indicatorMsgs.push(msg);
+    });
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0];
+    ws1?.emitOpen();
+
+    client.disconnect();
+    client.connect();
+    const ws2 = FakeWebSocket.instances[1];
+    ws2?.emitOpen();
+
+    const ctxPayload: WsAgentContextUpdateMessage = {
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 5,
+      active_pane_id: "pane-1",
+      active_pane: {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "5m",
+        live_mode: false,
+        playback_mode: "live",
+        visible_time_range: { from: 1700000000, to: 1700003600 },
+        replay_cursor_time: null,
+        selected_object_ids: [],
+      },
+      panes: [
+        {
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: { from: 1700000000, to: 1700003600 },
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+      ],
+      updated_at_utc: 1700003600,
+    };
+
+    const indPayload: WsAgentIndicatorsUpdateMessage = {
+      type: "agent_indicators_update",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 6,
+      indicators: [
+        {
+          indicator_id: "ema-20",
+          name: "EMA 20",
+          tier: "rule_spec",
+          spec_digest: "abc123",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700003600,
+          outputs: {
+            lines: [
+              {
+                id: "ema-20",
+                name: "EMA 20",
+                kind: "ema",
+                pane: "main",
+                color: "#2962ff",
+                points: [{ time: 1700000000, value: 5000 }],
+              },
+            ],
+            markers: [],
+            boxes: [],
+          },
+        },
+      ],
+    };
+
+    // Stale socket must be ignored
+    ws1?.emitMessage({ ...ctxPayload, context_revision: 1 });
+    ws1?.emitMessage({ ...indPayload, context_revision: 2 });
+    expect(contextMsgs).toEqual([]);
+    expect(indicatorMsgs).toEqual([]);
+
+    // Active socket dispatches both
+    ws2?.emitMessage(ctxPayload);
+    ws2?.emitMessage(indPayload);
+    expect(contextMsgs).toEqual([ctxPayload]);
+    expect(indicatorMsgs).toEqual([indPayload]);
+
+    // Unsubscribe stops delivery
+    unsubCtx();
+    unsubInd();
+    ws2?.emitMessage({ ...ctxPayload, context_revision: 7 });
+    ws2?.emitMessage({ ...indPayload, context_revision: 8 });
+    expect(contextMsgs).toHaveLength(1);
+    expect(indicatorMsgs).toHaveLength(1);
   });
 });

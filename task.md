@@ -39,11 +39,11 @@
 - [x] Write & pass Phase 5 `pytest` suite (causality, both-hit fills, rewind accuracy, P&L arithmetic, backtest isolation/cancellation under simulated live feed) (`725b935fc202`, `4759bc0f9fe1`)
 
 ## Phase 6 — Chart Agent Workspace & MCP Integration (Module 7, R01)
-- [ ] Build `ChartContextService` exposing shared workspace/pane/contract/timeframe/visible range/replay cursor/selected objects/OHLCV/drawings with stable IDs & revisions
-- [ ] Implement MCP Server (`backend/app/mcp/server.py`) with schemas: `get_chart_context`, `get_bars`, `list_chart_objects`, `get_selected_objects`, `create_chart_objects`, `update_chart_objects`, `delete_chart_objects`, `capture_chart`, `validate_indicator`, `run_indicator_preview`, `apply_indicator`, `remove_indicator`
-- [ ] **[R01]** Implement Tier 1 safe **declarative Rule Spec DSL** (default for Agent indicators, zero arbitrary code execution) + Tier 2 opt-in `AGENT_CUSTOM_CODE_ENABLED=false` **OS-enforced container sandbox** (`--network=none --read-only --cap-drop=ALL`, no host secret/data mounts, fail-closed on unsupported hosts)
-- [ ] Integrate Frontend Agent/Copilot bridge (inspired by `CopilotKit` / `OpenBB` widget context sharing) with shared `CommandService` Undo/Redo
-- [ ] Write & pass Phase 6 tests (shared revision sync, zoom/layout coordinate fidelity, replay non-leakage, OS sandbox filesystem/network denial & fail-closed behavior, zero live-order capability)
+- [x] Build `ChartContextService` exposing shared workspace/pane/contract/timeframe/visible range/replay cursor/selected objects/OHLCV/drawings with stable IDs & revisions
+- [x] Implement MCP Server (`backend/app/mcp/server.py`) with schemas: `get_chart_context`, `get_bars`, `list_chart_objects`, `get_selected_objects`, `create_chart_objects`, `update_chart_objects`, `delete_chart_objects`, `capture_chart`, `validate_indicator`, `run_indicator_preview`, `apply_indicator`, `remove_indicator`
+- [x] **[R01]** Implement Tier 1 safe **declarative Rule Spec DSL** (default for Agent indicators, zero arbitrary code execution) + Tier 2 opt-in `AGENT_CUSTOM_CODE_ENABLED=false` **OS-enforced container sandbox** (`--network=none --read-only --cap-drop=ALL`, no host secret/data mounts, fail-closed on unsupported hosts)
+- [x] Integrate Frontend Agent/Copilot bridge (inspired by `CopilotKit` / `OpenBB` widget context sharing) with shared `CommandService` Undo/Redo
+- [x] Write & pass Phase 6 tests (shared revision sync, zoom/layout coordinate fidelity, replay non-leakage, OS sandbox filesystem/network denial & fail-closed behavior, zero live-order capability)
 
 
 ## Phase 7 — Orchestration Primitives: Loop, Graph & Local UI Automation (Module 8)
