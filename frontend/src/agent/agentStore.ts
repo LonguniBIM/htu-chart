@@ -633,6 +633,16 @@ interface FailedContextPayload {
   cursorRefreshPanes: string[];
 }
 
+interface CustomProvenanceEntry {
+  computedReplayCursorTime: number | null;
+  specDigest: string;
+  confirmationTiming: AgentConfirmationTiming;
+  repaintAllowed: boolean;
+  appliedContextRevision: number;
+  serverAppliedAtUtc?: number | undefined;
+  rawOutputs: AgentIndicatorOutputs;
+}
+
 const captureProviders = new Map<string, PaneCaptureProvider>();
 const paneTrackMeta = new Map<string, PaneTrackMeta>();
 const paneScopeGen = new Map<string, number>();
@@ -640,7 +650,7 @@ const indicatorRevisionByPane = new Map<string, number>();
 const paneIndicatorsControllers = new Map<string, AbortController>();
 const removeControllersByPane = new Map<string, Map<string, AbortController>>();
 const pendingScopeChangePanes = new Set<string>();
-const customIndicatorProvenance = new Map<string, number | null>();
+const customIndicatorProvenance = new Map<string, CustomProvenanceEntry>();
 
 let contextSyncTimerId: number | null = null;
 let pendingContextRequest: AgentContextUpdateRequest | null = null;
@@ -680,9 +690,81 @@ function clearCustomProvenanceForPane(paneId: string): void {
   }
 }
 
+function areOutputsConsistentWithProvenance(
+  incoming: AgentIndicatorOutputs,
+  raw: AgentIndicatorOutputs,
+): boolean {
+  if (incoming.lines.length !== raw.lines.length) {
+    return false;
+  }
+  for (let i = 0; i < incoming.lines.length; i += 1) {
+    const inLine = incoming.lines[i]!;
+    const rawLine = raw.lines[i]!;
+    if (
+      inLine.id !== rawLine.id ||
+      inLine.name !== rawLine.name ||
+      inLine.kind !== rawLine.kind ||
+      inLine.pane !== rawLine.pane ||
+      inLine.points.length > rawLine.points.length
+    ) {
+      return false;
+    }
+    for (let j = 0; j < inLine.points.length; j += 1) {
+      const inPt = inLine.points[j]!;
+      const rawPt = rawLine.points[j]!;
+      if (inPt.time !== rawPt.time || inPt.value !== rawPt.value) {
+        return false;
+      }
+    }
+  }
+
+  if (incoming.markers.length > raw.markers.length) {
+    return false;
+  }
+  for (let i = 0; i < incoming.markers.length; i += 1) {
+    const inM = incoming.markers[i]!;
+    const rawM = raw.markers[i]!;
+    if (
+      inM.time !== rawM.time ||
+      inM.direction !== rawM.direction ||
+      inM.position !== rawM.position ||
+      inM.shape !== rawM.shape ||
+      inM.color !== rawM.color ||
+      inM.text !== rawM.text ||
+      inM.price !== rawM.price ||
+      inM.value !== rawM.value
+    ) {
+      return false;
+    }
+  }
+
+  if (incoming.boxes.length > raw.boxes.length) {
+    return false;
+  }
+  for (let i = 0; i < incoming.boxes.length; i += 1) {
+    const inB = incoming.boxes[i]!;
+    const rawB = raw.boxes[i]!;
+    if (
+      inB.kind !== rawB.kind ||
+      inB.direction !== rawB.direction ||
+      inB.start_time !== rawB.start_time ||
+      inB.end_time > rawB.end_time ||
+      inB.top !== rawB.top ||
+      inB.bottom !== rawB.bottom ||
+      inB.midpoint !== rawB.midpoint ||
+      inB.label !== rawB.label
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function normalizeServerIndicators(
   paneId: string,
   indicators: readonly AgentActiveIndicator[],
+  contextRevision = 0,
 ): AgentActiveIndicator[] {
   const prefix = `${paneId}::`;
   const activeIds = new Set(indicators.map((ind) => ind.indicator_id));
@@ -698,16 +780,39 @@ function normalizeServerIndicators(
     }
     const provKey = `${paneId}::${ind.indicator_id}`;
     if (ind.computed_replay_cursor_time !== undefined) {
-      customIndicatorProvenance.set(provKey, ind.computed_replay_cursor_time);
+      customIndicatorProvenance.set(provKey, {
+        computedReplayCursorTime: ind.computed_replay_cursor_time,
+        specDigest: ind.spec_digest,
+        confirmationTiming: ind.confirmation_timing,
+        repaintAllowed: ind.repaint_allowed,
+        appliedContextRevision: contextRevision,
+        serverAppliedAtUtc: ind.applied_at_utc,
+        rawOutputs: ind.outputs,
+      });
       return ind;
     }
-    if (customIndicatorProvenance.has(provKey)) {
+    const entry = customIndicatorProvenance.get(provKey);
+    const matchesEntry =
+      entry !== undefined &&
+      entry.specDigest === ind.spec_digest &&
+      entry.confirmationTiming === ind.confirmation_timing &&
+      entry.repaintAllowed === ind.repaint_allowed &&
+      (entry.serverAppliedAtUtc === undefined ||
+        entry.serverAppliedAtUtc === ind.applied_at_utc) &&
+      areOutputsConsistentWithProvenance(ind.outputs, entry.rawOutputs);
+
+    if (matchesEntry) {
+      if (entry.serverAppliedAtUtc === undefined) {
+        entry.serverAppliedAtUtc = ind.applied_at_utc;
+      }
       return {
         ...ind,
-        computed_replay_cursor_time: customIndicatorProvenance.get(provKey) ?? null,
+        computed_replay_cursor_time: entry.computedReplayCursorTime,
       };
     }
-    // Fail-closed for custom_code with unknown/external provenance when replay becomes active
+
+    customIndicatorProvenance.delete(provKey);
+    // Fail-closed for custom_code with unknown/external/replaced provenance
     return {
       ...ind,
       computed_replay_cursor_time: null,
@@ -1070,79 +1175,124 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     return { clearedPanes, cursorChangedPanes, customPreviewInvalidatedPanes };
   };
 
-  const performContextSync = async (
-    canonical: AgentContextUpdateRequest,
-    dirtyGen: number,
-    explicitRefreshPanes: readonly string[],
-    cursorRefreshPanes: readonly string[],
-  ): Promise<AgentWorkspaceSnapshot | null> => {
-    inFlightContextController?.abort();
-    const controller = new AbortController();
-    inFlightContextController = controller;
+  const drainContextSyncQueue = (): Promise<AgentWorkspaceSnapshot | null> => {
+    if (inFlightContextPromise !== null) {
+      return inFlightContextPromise;
+    }
     const requestEpoch = get().sessionEpoch;
     set({ syncingContext: true });
 
     let runPromise: Promise<AgentWorkspaceSnapshot | null> | null = null;
     runPromise = (async (): Promise<AgentWorkspaceSnapshot | null> => {
+      let lastSnapshot: AgentWorkspaceSnapshot | null = null;
       try {
-        const snapshot = await updateAgentContext(canonical, controller.signal);
-        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
-          return null;
-        }
-        failedContextRequest = null;
-        lastContextSyncFailed = false;
-        for (const pane of snapshot.panes) {
-          pendingScopeChangePanes.delete(pane.pane_id);
-        }
-        const fp = snapshotToFingerprint(snapshot);
-        set((state) => ({
-          workspaceContext: snapshot,
-          contextRevision: Math.max(state.contextRevision, snapshot.context_revision),
-          syncedGeneration: Math.max(state.syncedGeneration, dirtyGen),
-          lastSyncedFingerprint: fp,
-          syncingContext: false,
-        }));
-        const triggered = new Set<string>();
-        for (const pid of explicitRefreshPanes) {
-          triggered.add(pid);
-          void get().loadPaneIndicators(pid);
-        }
-        for (const pid of cursorRefreshPanes) {
-          if (!triggered.has(pid) && (get().indicatorsByPane[pid]?.length ?? 0) > 0) {
-            triggered.add(pid);
-            void get().loadPaneIndicators(pid);
+        while (pendingContextRequest !== null) {
+          if (requestEpoch !== get().sessionEpoch) {
+            return null;
+          }
+          const canonical = pendingContextRequest;
+          const dirtyGen = pendingContextDirtyGeneration;
+          const explicitRefreshPanes = Array.from(pendingExplicitRefreshPanes);
+          const cursorRefreshPanes = Array.from(pendingCursorRefreshPanes);
+          pendingContextRequest = null;
+          pendingExplicitRefreshPanes.clear();
+          pendingCursorRefreshPanes.clear();
+
+          const controller = new AbortController();
+          inFlightContextController = controller;
+
+          try {
+            const snapshot = await updateAgentContext(canonical, controller.signal);
+            if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+              return null;
+            }
+            failedContextRequest = null;
+            lastContextSyncFailed = false;
+            lastSnapshot = snapshot;
+
+            const superseded =
+              pendingContextRequest !== null || get().localDirtyGeneration > dirtyGen;
+            if (superseded) {
+              set((state) => ({
+                contextRevision: Math.max(state.contextRevision, snapshot.context_revision),
+                syncedGeneration: Math.max(state.syncedGeneration, dirtyGen),
+                syncingContext: true,
+              }));
+              for (const pid of explicitRefreshPanes) {
+                pendingExplicitRefreshPanes.add(pid);
+              }
+              for (const pid of cursorRefreshPanes) {
+                pendingCursorRefreshPanes.add(pid);
+              }
+              continue;
+            }
+
+            for (const pane of snapshot.panes) {
+              pendingScopeChangePanes.delete(pane.pane_id);
+            }
+            const fp = snapshotToFingerprint(snapshot);
+            set((state) => ({
+              workspaceContext: snapshot,
+              contextRevision: Math.max(state.contextRevision, snapshot.context_revision),
+              syncedGeneration: Math.max(state.syncedGeneration, dirtyGen),
+              lastSyncedFingerprint: fp,
+              syncingContext: false,
+            }));
+            const triggered = new Set<string>();
+            for (const pid of explicitRefreshPanes) {
+              triggered.add(pid);
+              void get().loadPaneIndicators(pid);
+            }
+            for (const pid of cursorRefreshPanes) {
+              if (!triggered.has(pid) && (get().indicatorsByPane[pid]?.length ?? 0) > 0) {
+                triggered.add(pid);
+                void get().loadPaneIndicators(pid);
+              }
+            }
+          } catch (err: unknown) {
+            if (
+              controller.signal.aborted ||
+              isAbortError(err) ||
+              requestEpoch !== get().sessionEpoch
+            ) {
+              return null;
+            }
+            if (pendingContextRequest !== null) {
+              for (const pid of explicitRefreshPanes) {
+                pendingExplicitRefreshPanes.add(pid);
+              }
+              for (const pid of cursorRefreshPanes) {
+                pendingCursorRefreshPanes.add(pid);
+              }
+              continue;
+            }
+            lastContextSyncFailed = true;
+            failedContextRequest = {
+              request: canonical,
+              dirtyGen,
+              explicitRefreshPanes: [...explicitRefreshPanes],
+              cursorRefreshPanes: [...cursorRefreshPanes],
+            };
+            set({ syncingContext: false });
+            if (handlePossibleAuthError(err, requestEpoch)) {
+              return null;
+            }
+            set({
+              error: err instanceof Error ? err.message : "Failed to sync agent chart context",
+            });
+            return null;
+          } finally {
+            if (inFlightContextController === controller) {
+              inFlightContextController = null;
+            }
           }
         }
-        return snapshot;
-      } catch (err: unknown) {
-        if (
-          controller.signal.aborted ||
-          isAbortError(err) ||
-          requestEpoch !== get().sessionEpoch
-        ) {
-          return null;
+        if (requestEpoch === get().sessionEpoch && get().syncingContext) {
+          set({ syncingContext: false });
         }
-        lastContextSyncFailed = true;
-        if (pendingContextRequest === null) {
-          failedContextRequest = {
-            request: canonical,
-            dirtyGen,
-            explicitRefreshPanes: [...explicitRefreshPanes],
-            cursorRefreshPanes: [...cursorRefreshPanes],
-          };
-        }
-        set({ syncingContext: false });
-        if (handlePossibleAuthError(err, requestEpoch)) {
-          return null;
-        }
-        set({
-          error: err instanceof Error ? err.message : "Failed to sync agent chart context",
-        });
-        return null;
+        return lastSnapshot;
       } finally {
-        if (inFlightContextController === controller) {
-          inFlightContextController = null;
-        }
+        inFlightContextController = null;
         if (inFlightContextPromise === runPromise) {
           inFlightContextPromise = null;
         }
@@ -1395,7 +1545,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }
 
       const fp = contextFingerprint(canonical);
-      if (fp === get().lastSyncedFingerprint && inFlightContextController === null) {
+      if (
+        fp === get().lastSyncedFingerprint &&
+        inFlightContextController === null &&
+        inFlightContextPromise === null
+      ) {
         clearContextSyncTimer();
         pendingContextRequest = null;
         failedContextRequest = null;
@@ -1438,20 +1592,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
     flushContextSync: async () => {
       clearContextSyncTimer();
-      const pending = pendingContextRequest;
-      if (pending === null) {
-        if (inFlightContextPromise !== null) {
-          return inFlightContextPromise;
-        }
+      if (inFlightContextPromise !== null) {
+        return inFlightContextPromise;
+      }
+      if (pendingContextRequest === null) {
         return lastContextSyncFailed ? null : get().workspaceContext;
       }
-      const dirtyGen = pendingContextDirtyGeneration;
-      const explicitRefreshPanes = Array.from(pendingExplicitRefreshPanes);
-      const cursorRefreshPanes = Array.from(pendingCursorRefreshPanes);
-      pendingContextRequest = null;
-      pendingExplicitRefreshPanes.clear();
-      pendingCursorRefreshPanes.clear();
-      return performContextSync(pending, dirtyGen, explicitRefreshPanes, cursorRefreshPanes);
+      return drainContextSyncQueue();
     },
 
     syncContextNow: async (request, options) => {
@@ -1482,17 +1629,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       for (const pid of cursorChangedPanes) {
         pendingCursorRefreshPanes.add(pid);
       }
-      const explicitRefreshPanes = Array.from(pendingExplicitRefreshPanes);
-      const cursorRefreshPanes = Array.from(pendingCursorRefreshPanes);
-      pendingContextRequest = null;
-      pendingExplicitRefreshPanes.clear();
-      pendingCursorRefreshPanes.clear();
       failedContextRequest = null;
       lastContextSyncFailed = false;
 
       const nextDirtyGen = get().localDirtyGeneration + 1;
       set({ localDirtyGeneration: nextDirtyGen });
-      return performContextSync(canonical, nextDirtyGen, explicitRefreshPanes, cursorRefreshPanes);
+      pendingContextRequest = canonical;
+      pendingContextDirtyGeneration = nextDirtyGen;
+      return get().flushContextSync();
     },
 
     loadContextDetail: async (paneId) => {
@@ -1524,7 +1668,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           return;
         }
         const fp = snapshotToFingerprint(detail);
-        const normalizedIndicators = normalizeServerIndicators(targetPid, detail.active_indicators);
+        const normalizedIndicators = normalizeServerIndicators(
+          targetPid,
+          detail.active_indicators,
+          detail.context_revision,
+        );
         set((state) => {
           const prevIndRev = indicatorRevisionByPane.get(targetPid) ?? 0;
           const canUpdateContext = detail.context_revision >= state.contextRevision;
@@ -1633,7 +1781,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (msg.context_revision < prevPaneRev || msg.context_revision < state.contextRevision) {
         return;
       }
-      const normalizedIndicators = normalizeServerIndicators(msg.pane_id, msg.indicators);
+      const normalizedIndicators = normalizeServerIndicators(
+        msg.pane_id,
+        msg.indicators,
+        msg.context_revision,
+      );
       indicatorRevisionByPane.set(msg.pane_id, msg.context_revision);
       set((prev) => ({
         contextRevision: Math.max(prev.contextRevision, msg.context_revision),
@@ -1676,7 +1828,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (res.context_revision < prevRev) {
           return null;
         }
-        const normalizedIndicators = normalizeServerIndicators(res.pane_id, res.indicators);
+        const normalizedIndicators = normalizeServerIndicators(
+          res.pane_id,
+          res.indicators,
+          res.context_revision,
+        );
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
         set((state) => ({
           contextRevision: Math.max(state.contextRevision, res.context_revision),
@@ -1976,9 +2132,27 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           if ((paneScopeGen.get(targetPane.paneId) ?? 0) !== capturedGen) {
             return null;
           }
+          if (
+            (paneTrackMeta.get(targetPane.paneId)?.scopeKey ?? targetScopeKey) !==
+            targetScopeKey
+          ) {
+            return null;
+          }
+          const postLoadState = get();
+          if (
+            postLoadState.previewResult !== preview ||
+            postLoadState.previewDraftFingerprint !== parsed.fingerprint ||
+            computeAgentDraftFingerprint(postLoadState) !== parsed.fingerprint
+          ) {
+            return null;
+          }
           scopeState = useDrawingStore.getState().scopes[scopeKey];
         }
-        expectedRevision = scopeState?.scopeRevision ?? 0;
+        if (!scopeState || !scopeState.initialized) {
+          set({ error: "Failed to initialize drawing scope before commit." });
+          return null;
+        }
+        expectedRevision = scopeState.scopeRevision;
       }
 
       const opId = ++activeApplyOp;
@@ -2058,25 +2232,48 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         }
 
         let appliedProvenance: number | null = null;
+        let seededAppliedAtUtc: number | undefined;
         if (res.tier === "custom_code") {
-          if (targetPane.replayCursorTime === null) {
+          if (
+            targetPane.replayCursorTime !== null &&
+            (preview.replay_cursor_time === null ||
+              preview.replay_cursor_time > targetPane.replayCursorTime)
+          ) {
+            set({
+              applying: false,
+              previewResult: null,
+              previewDraftFingerprint: null,
+              error: "Replay cursor moved during apply; please re-run Preview before Apply.",
+            });
+            return null;
+          }
+          if (
+            targetPane.replayCursorTime === null ||
+            res.replay_cursor_time === null ||
+            res.replay_cursor_time === undefined
+          ) {
             appliedProvenance = null;
           } else {
-            if (
-              preview.replay_cursor_time === null ||
-              preview.replay_cursor_time > targetPane.replayCursorTime
-            ) {
-              set({
-                applying: false,
-                previewResult: null,
-                previewDraftFingerprint: null,
-                error: "Replay cursor moved during apply; please re-run Preview before Apply.",
-              });
-              return null;
-            }
-            appliedProvenance = preview.replay_cursor_time;
+            appliedProvenance = res.replay_cursor_time;
           }
-          customIndicatorProvenance.set(`${res.pane_id}::${res.indicator_id}`, appliedProvenance);
+          const existingAtSameRev =
+            prevRev === res.context_revision
+              ? (get().indicatorsByPane[res.pane_id] ?? []).find(
+                  (item) =>
+                    item.indicator_id === res.indicator_id &&
+                    item.spec_digest === res.spec_digest,
+                )
+              : undefined;
+          seededAppliedAtUtc = existingAtSameRev?.applied_at_utc;
+          customIndicatorProvenance.set(`${res.pane_id}::${res.indicator_id}`, {
+            computedReplayCursorTime: appliedProvenance,
+            specDigest: res.spec_digest,
+            confirmationTiming: parsed.confirmationTiming,
+            repaintAllowed: parsed.repaintAllowed,
+            appliedContextRevision: res.context_revision,
+            ...(seededAppliedAtUtc !== undefined ? { serverAppliedAtUtc: seededAppliedAtUtc } : {}),
+            rawOutputs: res.outputs,
+          });
         }
 
         const nextRecord: AgentActiveIndicator = {
@@ -2086,7 +2283,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           spec_digest: res.spec_digest,
           confirmation_timing: parsed.confirmationTiming,
           repaint_allowed: parsed.repaintAllowed,
-          applied_at_utc: Math.floor(Date.now() / 1000),
+          applied_at_utc: seededAppliedAtUtc ?? Math.floor(Date.now() / 1000),
           ...(res.tier === "custom_code"
             ? { computed_replay_cursor_time: appliedProvenance }
             : {}),
@@ -2207,7 +2404,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           }));
           return true;
         }
-        const normalizedIndicators = normalizeServerIndicators(res.pane_id, res.indicators);
+        const normalizedIndicators = normalizeServerIndicators(
+          res.pane_id,
+          res.indicators,
+          res.context_revision,
+        );
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
         set((state) => ({
           removingId: state.removingId === indicatorId ? null : state.removingId,

@@ -2574,28 +2574,6 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       outputs: { lines: [], markers: [], boxes: [] },
     };
 
-    const previewSnap: AgentPreviewIndicatorResponse = {
-      preview_token: "prev-race-1",
-      spec_digest: "dig-ema",
-      tier: "rule_spec",
-      workspace_id: "default",
-      pane_id: "pane-1",
-      root_symbol: "MES",
-      contract_id: "CON.F.US.MES.H26",
-      timeframe: "5m",
-      bar_count: 20,
-      replay_cursor_time: null,
-      lines: [],
-      markers: [],
-      boxes: [],
-      drawing_candidates: [],
-    };
-    const fp = useAgentStore.getState().previewDraftFingerprint ??
-      JSON.stringify({
-        tier: "rule_spec",
-        ruleSpecText: useAgentStore.getState().ruleSpecText.trim(),
-      });
-
     updateAgentContextMock.mockResolvedValue({
       workspace_id: "default",
       context_revision: 3,
@@ -2644,6 +2622,37 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       ],
     });
 
+    validateAgentIndicatorMock.mockResolvedValue({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      validation_token: "val-race-1",
+      normalized_spec: AGENT_RULE_PRESETS.fvg,
+      warnings: [],
+      errors: [],
+      custom_code_enabled: true,
+      sandbox_available: true,
+    });
+    await useAgentStore.getState().validateDraft();
+
+    previewAgentIndicatorMock.mockResolvedValue({
+      preview_token: "prev-race-1",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 20,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
+
     // 1. Concurrent WS removal at rev 5 while applyCurrentIndicator finishes at rev 4
     let resolveApply!: (value: AgentApplyIndicatorResponse) => void;
     applyAgentIndicatorMock.mockImplementationOnce(
@@ -2658,11 +2667,6 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       context_revision: 5,
       replay_cursor_time: null,
       indicators: [],
-    });
-
-    useAgentStore.setState({
-      previewResult: previewSnap,
-      previewDraftFingerprint: fp,
     });
 
     const applyPromise = useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, null);
@@ -2697,6 +2701,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
 
     // 2. Scope switch (MES -> MNQ) drops both in-flight applyCurrentIndicator and stale WS frames
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
     let resolveApply2!: (value: AgentApplyIndicatorResponse) => void;
     applyAgentIndicatorMock.mockImplementationOnce(
       () =>
@@ -2704,10 +2709,6 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           resolveApply2 = resolve;
         }),
     );
-    useAgentStore.setState({
-      previewResult: previewSnap,
-      previewDraftFingerprint: fp,
-    });
     const apply2Promise = useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, null);
     await Promise.resolve();
     await Promise.resolve();
@@ -2833,35 +2834,44 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     const putAPromise = useAgentStore.getState().syncContextNow(makeSnapReq("5m"));
     await Promise.resolve();
 
+    const callSeq: string[] = [];
     // While PUT A is in flight, schedule B and immediately call runPreview
     useAgentStore.getState().scheduleContextSync(makeSnapReq("15m"));
-    updateAgentContextMock.mockResolvedValueOnce({
-      workspace_id: "default",
-      context_revision: 2,
-      active_pane_id: "pane-1",
-      active_pane: makePaneCtx("15m"),
-      panes: [makePaneCtx("15m")],
-      updated_at_utc: 1700000605,
+    updateAgentContextMock.mockImplementationOnce(async () => {
+      callSeq.push("PUT_B");
+      return {
+        workspace_id: "default",
+        context_revision: 2,
+        active_pane_id: "pane-1",
+        active_pane: makePaneCtx("15m"),
+        panes: [makePaneCtx("15m")],
+        updated_at_utc: 1700000605,
+      };
     });
-    previewAgentIndicatorMock.mockResolvedValueOnce({
-      preview_token: "prev-drain-1",
-      spec_digest: "dig-ema",
-      tier: "rule_spec",
-      workspace_id: "default",
-      pane_id: "pane-1",
-      root_symbol: "MES",
-      contract_id: "CON.F.US.MES.H26",
-      timeframe: "15m",
-      bar_count: 10,
-      replay_cursor_time: null,
-      lines: [],
-      markers: [],
-      boxes: [],
-      drawing_candidates: [],
+    previewAgentIndicatorMock.mockImplementationOnce(async () => {
+      callSeq.push("PREVIEW");
+      return {
+        preview_token: "prev-drain-1",
+        spec_digest: "dig-ema",
+        tier: "rule_spec",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "15m",
+        bar_count: 10,
+        replay_cursor_time: null,
+        lines: [],
+        markers: [],
+        boxes: [],
+        drawing_candidates: [],
+      };
     });
 
     const previewPromise = useAgentStore.getState().runPreview({ ...TARGET_PANE_1, timeframe: "15m" });
     await Promise.resolve();
+    await Promise.resolve();
+    expect(updateAgentContextMock).toHaveBeenCalledTimes(1);
     expect(previewAgentIndicatorMock).not.toHaveBeenCalled();
 
     resolvePutA({
@@ -2876,6 +2886,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     await previewPromise;
     expect(updateAgentContextMock).toHaveBeenCalledTimes(2);
     expect(previewAgentIndicatorMock).toHaveBeenCalledTimes(1);
+    expect(callSeq).toEqual(["PUT_B", "PREVIEW"]);
 
     // 2. Render AgentPanel and verify A -> B -> A revert does NOT resurrect Preview
     previewAgentIndicatorMock.mockResolvedValueOnce({
@@ -3776,5 +3787,372 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     );
     expect(await inFlightUndoPromise).toBe(false);
     expect(useAgentStore.getState().undoingObjects).toBe(false);
+  });
+
+  it("records res.replay_cursor_time from Apply(T2) rather than Preview(T1) so rewinding to T1 hides T2 custom_code outputs", async () => {
+    /**
+     * Contract:
+     * Validate -> Preview(T1=1700000300) -> advance cursor to T2=1700000600 -> Apply(T2) returning
+     * replay_cursor_time: 1700000600 records computed_replay_cursor_time === 1700000600 (not T1=1700000300),
+     * so rewinding back to T1=1700000300 causes filterAgentOutputsByReplayCursor to hide all points (0 points).
+     * Defect caught: P1-01/P2-01 using preview.replay_cursor_time instead of res.replay_cursor_time.
+     */
+    const targetT1: AgentTargetPaneInfo = {
+      ...TARGET_PANE_1,
+      playbackMode: "replay",
+      replayCursorTime: 1700000300,
+    };
+    const targetT2: AgentTargetPaneInfo = {
+      ...TARGET_PANE_1,
+      playbackMode: "replay",
+      replayCursorTime: 1700000600,
+    };
+
+    useAgentStore.getState().setTier("custom_code");
+    validateAgentIndicatorMock.mockResolvedValueOnce({
+      valid: true,
+      tier: "custom_code",
+      spec_digest: "dig-t2",
+      validation_token: "val-t2",
+      normalized_spec: null,
+      warnings: [],
+      errors: [],
+      custom_code_enabled: true,
+      sandbox_available: true,
+    });
+    await useAgentStore.getState().validateDraft();
+
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-t1",
+      spec_digest: "dig-t2",
+      tier: "custom_code",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: 1700000300,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    await useAgentStore.getState().runPreview(targetT1);
+
+    const t2Outputs = {
+      lines: [
+        {
+          id: "custom-sma",
+          name: "Custom SMA",
+          kind: "custom",
+          pane: "main" as const,
+          color: "#38bdf8",
+          points: [{ time: 1700000000, value: 5005 }],
+        },
+      ],
+      markers: [],
+      boxes: [],
+    };
+    applyAgentIndicatorMock.mockResolvedValueOnce({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "custom-t2-ind",
+      name: "Custom Indicator",
+      tier: "custom_code",
+      spec_digest: "dig-t2",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 4,
+      replay_cursor_time: 1700000600,
+      outputs: t2Outputs,
+    });
+    await useAgentStore.getState().applyCurrentIndicator(targetT2, null);
+
+    const applied = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(applied.computed_replay_cursor_time).toBe(1700000600);
+    expect(
+      filterAgentOutputsByReplayCursor(applied.outputs, 1700000300, {
+        tier: applied.tier,
+        computedReplayCursorTime: applied.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(applied.outputs),
+      }).lines,
+    ).toEqual([]);
+  });
+
+  it("aborts one_off_draw applyCurrentIndicator if draft is edited or preview cleared while loadScope is pending", async () => {
+    /**
+     * Contract:
+     * When one_off_draw applyCurrentIndicator awaits useDrawingStore.loadScope(scope), editing the draft
+     * (setRuleSpecText) or calling clearPreview() before loadScope settles prevents applyAgentIndicator from
+     * running (0 calls) and leaves applying === false.
+     * Defect caught: P1-03 stale fingerprint/preview bypass across await loadScope.
+     */
+    const drawingScope = { symbol: "MES" as const, contractId: "CON.F.US.MES.H26", paneId: "pane-1" };
+    useAgentStore.getState().selectPreset("price_threshold");
+    validateAgentIndicatorMock.mockResolvedValue({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-pt",
+      validation_token: "val-pt",
+      normalized_spec: AGENT_RULE_PRESETS.price_threshold,
+      warnings: [],
+      errors: [],
+      custom_code_enabled: true,
+      sandbox_available: true,
+    });
+    previewAgentIndicatorMock.mockResolvedValue({
+      preview_token: "prev-pt-1",
+      spec_digest: "dig-pt",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+
+    // Case 1: edit RuleSpec while loadScope is pending
+    await useAgentStore.getState().validateDraft();
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
+    const deferredScope1 = createDeferred<DrawingScopeResponse>();
+    fetchDrawingsMock.mockReturnValueOnce(deferredScope1.promise);
+
+    const applyPromise1 = useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, drawingScope);
+    await Promise.resolve();
+    const origSpec = useAgentStore.getState().ruleSpecText;
+    useAgentStore.getState().setRuleSpecText(origSpec.replace("5000", "5010"));
+    deferredScope1.resolve(makeScopeResponse([], 2, false, false));
+
+    expect(await applyPromise1).toBeNull();
+    expect(applyAgentIndicatorMock).not.toHaveBeenCalled();
+    expect(useAgentStore.getState().applying).toBe(false);
+
+    // Case 2: clearPreview() while loadScope is pending
+    useDrawingStore.getState().reset();
+    await useAgentStore.getState().validateDraft();
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
+    const deferredScope2 = createDeferred<DrawingScopeResponse>();
+    fetchDrawingsMock.mockReturnValueOnce(deferredScope2.promise);
+
+    const applyPromise2 = useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, drawingScope);
+    await Promise.resolve();
+    useAgentStore.getState().clearPreview();
+    deferredScope2.resolve(makeScopeResponse([], 3, false, false));
+
+    expect(await applyPromise2).toBeNull();
+    expect(applyAgentIndicatorMock).not.toHaveBeenCalled();
+    expect(useAgentStore.getState().applying).toBe(false);
+  });
+
+  it("invalidates customIndicatorProvenance fail-closed when HTTP or WS replaces custom_code indicator metadata or outputs", async () => {
+    /**
+     * Contract:
+     * When HTTP (loadPaneIndicators) or WS (applyWsIndicatorsUpdate) delivers the same custom_code
+     * indicator_id without computed_replay_cursor_time after changing spec_digest, applied_at_utc,
+     * or outputs (e.g. value: 999), customIndicatorProvenance invalidates fail-closed to null so
+     * filterAgentOutputsByReplayCursor hides all points (0 points) in replay.
+     * Defect caught: P2-02 unkeyed provenance leakage across indicator overwrite/mutation.
+     */
+    const replayTarget: AgentTargetPaneInfo = {
+      ...TARGET_PANE_1,
+      playbackMode: "replay",
+      replayCursorTime: 1700000300,
+    };
+    const safeOutputs = {
+      lines: [
+        {
+          id: "custom-sma",
+          name: "Custom SMA",
+          kind: "custom",
+          pane: "main" as const,
+          color: "#38bdf8",
+          points: [{ time: 1700000000, value: 5000 }],
+        },
+      ],
+      markers: [],
+      boxes: [],
+    };
+    const mutatedOutputs = {
+      lines: [
+        {
+          id: "custom-sma",
+          name: "Custom SMA",
+          kind: "custom",
+          pane: "main" as const,
+          color: "#38bdf8",
+          points: [{ time: 1700000000, value: 999 }],
+        },
+      ],
+      markers: [],
+      boxes: [],
+    };
+
+    const setupReplayCustom = async (rev: number) => {
+      useAgentStore.getState().setTier("custom_code");
+      validateAgentIndicatorMock.mockResolvedValueOnce({
+        valid: true,
+        tier: "custom_code",
+        spec_digest: "dig-orig",
+        validation_token: `val-${rev}`,
+        normalized_spec: null,
+        warnings: [],
+        errors: [],
+        custom_code_enabled: true,
+        sandbox_available: true,
+      });
+      await useAgentStore.getState().validateDraft();
+      previewAgentIndicatorMock.mockResolvedValueOnce({
+        preview_token: `prev-${rev}`,
+        spec_digest: "dig-orig",
+        tier: "custom_code",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "5m",
+        bar_count: 10,
+        replay_cursor_time: 1700000300,
+        lines: safeOutputs.lines,
+        markers: [],
+        boxes: [],
+        drawing_candidates: [],
+      });
+      await useAgentStore.getState().runPreview(replayTarget);
+      applyAgentIndicatorMock.mockResolvedValueOnce({
+        applied: true,
+        mode: "live_indicator",
+        indicator_id: "custom-replace-ind",
+        name: "Custom Indicator",
+        tier: "custom_code",
+        spec_digest: "dig-orig",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: rev,
+        replay_cursor_time: 1700000300,
+        outputs: safeOutputs,
+      });
+      await useAgentStore.getState().applyCurrentIndicator(replayTarget, null);
+    };
+
+    // 1. HTTP replacement with new spec_digest
+    await setupReplayCustom(2);
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 3,
+      replay_cursor_time: 1700000300,
+      indicators: [
+        {
+          indicator_id: "custom-replace-ind",
+          name: "Custom Indicator",
+          tier: "custom_code",
+          spec_digest: "dig-new",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700000700,
+          outputs: safeOutputs,
+        },
+      ],
+    });
+    await useAgentStore.getState().loadPaneIndicators("pane-1");
+    let ind = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(ind.computed_replay_cursor_time).toBeNull();
+    expect(
+      filterAgentOutputsByReplayCursor(ind.outputs, 1700000300, {
+        tier: ind.tier,
+        computedReplayCursorTime: ind.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
+      }).lines,
+    ).toEqual([]);
+
+    // 2. HTTP replacement with new applied_at_utc after initial serverAppliedAtUtc capture
+    await setupReplayCustom(4);
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: 1700000300,
+      indicators: [
+        {
+          indicator_id: "custom-replace-ind",
+          name: "Custom Indicator",
+          tier: "custom_code",
+          spec_digest: "dig-orig",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700000701,
+          outputs: safeOutputs,
+        },
+      ],
+    });
+    await useAgentStore.getState().loadPaneIndicators("pane-1");
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.computed_replay_cursor_time).toBe(
+      1700000300,
+    );
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 6,
+      replay_cursor_time: 1700000300,
+      indicators: [
+        {
+          indicator_id: "custom-replace-ind",
+          name: "Custom Indicator",
+          tier: "custom_code",
+          spec_digest: "dig-orig",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700000999,
+          outputs: safeOutputs,
+        },
+      ],
+    });
+    await useAgentStore.getState().loadPaneIndicators("pane-1");
+    ind = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(ind.computed_replay_cursor_time).toBeNull();
+    expect(
+      filterAgentOutputsByReplayCursor(ind.outputs, 1700000300, {
+        tier: ind.tier,
+        computedReplayCursorTime: ind.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
+      }).lines,
+    ).toEqual([]);
+
+    // 3. WS replacement with altered outputs (value: 999)
+    await setupReplayCustom(7);
+    useAgentStore.getState().applyWsIndicatorsUpdate({
+      type: "agent_indicators_update",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 8,
+      indicators: [
+        {
+          indicator_id: "custom-replace-ind",
+          name: "Custom Indicator",
+          tier: "custom_code",
+          spec_digest: "dig-orig",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700000705,
+          outputs: mutatedOutputs,
+        },
+      ],
+    });
+    ind = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(ind.computed_replay_cursor_time).toBeNull();
+    expect(
+      filterAgentOutputsByReplayCursor(ind.outputs, 1700000300, {
+        tier: ind.tier,
+        computedReplayCursorTime: ind.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
+      }).lines,
+    ).toEqual([]);
   });
 });
