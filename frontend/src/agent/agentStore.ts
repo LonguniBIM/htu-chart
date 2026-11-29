@@ -640,6 +640,7 @@ const indicatorRevisionByPane = new Map<string, number>();
 const paneIndicatorsControllers = new Map<string, AbortController>();
 const removeControllersByPane = new Map<string, Map<string, AbortController>>();
 const pendingScopeChangePanes = new Set<string>();
+const customIndicatorProvenance = new Map<string, number | null>();
 
 let contextSyncTimerId: number | null = null;
 let pendingContextRequest: AgentContextUpdateRequest | null = null;
@@ -657,8 +658,86 @@ let previewTargetPaneId: string | null = null;
 let applyController: AbortController | null = null;
 let applyTargetPaneId: string | null = null;
 let captureController: AbortController | null = null;
+let captureTargetPaneId: string | null = null;
 let mcpController: AbortController | null = null;
 let undoRedoController: AbortController | null = null;
+let undoRedoTargetPaneId: string | null = null;
+
+let activeValidateOp = 0;
+let activePreviewOp = 0;
+let activeApplyOp = 0;
+let activeRemoveOp = 0;
+let activeUndoRedoOp = 0;
+let activeCaptureOp = 0;
+let activeMcpOp = 0;
+
+function clearCustomProvenanceForPane(paneId: string): void {
+  const prefix = `${paneId}::`;
+  for (const key of customIndicatorProvenance.keys()) {
+    if (key.startsWith(prefix)) {
+      customIndicatorProvenance.delete(key);
+    }
+  }
+}
+
+function normalizeServerIndicators(
+  paneId: string,
+  indicators: readonly AgentActiveIndicator[],
+): AgentActiveIndicator[] {
+  const prefix = `${paneId}::`;
+  const activeIds = new Set(indicators.map((ind) => ind.indicator_id));
+  for (const key of customIndicatorProvenance.keys()) {
+    if (key.startsWith(prefix) && !activeIds.has(key.slice(prefix.length))) {
+      customIndicatorProvenance.delete(key);
+    }
+  }
+
+  return indicators.map((ind) => {
+    if (ind.tier !== "custom_code") {
+      return ind;
+    }
+    const provKey = `${paneId}::${ind.indicator_id}`;
+    if (ind.computed_replay_cursor_time !== undefined) {
+      customIndicatorProvenance.set(provKey, ind.computed_replay_cursor_time);
+      return ind;
+    }
+    if (customIndicatorProvenance.has(provKey)) {
+      return {
+        ...ind,
+        computed_replay_cursor_time: customIndicatorProvenance.get(provKey) ?? null,
+      };
+    }
+    // Fail-closed for custom_code with unknown/external provenance when replay becomes active
+    return {
+      ...ind,
+      computed_replay_cursor_time: null,
+    };
+  });
+}
+
+function doesTrackedPaneMatchDrawingScope(
+  paneId: string,
+  drawingScope: DrawingScopeTarget,
+  capturedScopeKey?: string,
+): boolean {
+  const trackedScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+  if (capturedScopeKey !== undefined && trackedScopeKey !== capturedScopeKey) {
+    return false;
+  }
+  const activeScopeKey = trackedScopeKey ?? capturedScopeKey;
+  if (activeScopeKey !== undefined) {
+    const parts = activeScopeKey.split("|");
+    const trackedSymbol = parts[0] ?? "";
+    const trackedContractId = parts[1] ?? "";
+    if (
+      trackedSymbol !== drawingScope.symbol ||
+      trackedContractId !== (drawingScope.contractId ?? "").trim().toUpperCase()
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function registerPaneCaptureProvider(
   paneId: string,
@@ -679,27 +758,56 @@ function clearContextSyncTimer(): void {
   }
 }
 
-function abortPaneScopedControllers(paneId: string): void {
+interface AbortedPaneOps {
+  preview: boolean;
+  apply: boolean;
+  undoRedo: boolean;
+  capture: boolean;
+  removeIds: string[];
+}
+
+function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
   paneIndicatorsControllers.get(paneId)?.abort();
   paneIndicatorsControllers.delete(paneId);
+  const removeIds: string[] = [];
   const paneRemoveMap = removeControllersByPane.get(paneId);
   if (paneRemoveMap !== undefined) {
-    for (const controller of paneRemoveMap.values()) {
+    for (const [indicatorId, controller] of paneRemoveMap.entries()) {
+      removeIds.push(indicatorId);
       controller.abort();
     }
     paneRemoveMap.clear();
     removeControllersByPane.delete(paneId);
   }
+  let preview = false;
   if (previewTargetPaneId === paneId) {
     previewController?.abort();
     previewController = null;
     previewTargetPaneId = null;
+    preview = true;
   }
+  let apply = false;
   if (applyTargetPaneId === paneId) {
     applyController?.abort();
     applyController = null;
     applyTargetPaneId = null;
+    apply = true;
   }
+  let undoRedo = false;
+  if (undoRedoTargetPaneId === paneId) {
+    undoRedoController?.abort();
+    undoRedoController = null;
+    undoRedoTargetPaneId = null;
+    undoRedo = true;
+  }
+  let capture = false;
+  if (captureTargetPaneId === paneId) {
+    captureController?.abort();
+    captureController = null;
+    captureTargetPaneId = null;
+    capture = true;
+  }
+  return { preview, apply, undoRedo, capture, removeIds };
 }
 
 function abortAllAgentControllers(): void {
@@ -708,6 +816,7 @@ function abortAllAgentControllers(): void {
   pendingExplicitRefreshPanes.clear();
   pendingCursorRefreshPanes.clear();
   pendingScopeChangePanes.clear();
+  customIndicatorProvenance.clear();
   failedContextRequest = null;
   lastContextSyncFailed = false;
   inFlightContextController?.abort();
@@ -735,10 +844,12 @@ function abortAllAgentControllers(): void {
   removeControllersByPane.clear();
   captureController?.abort();
   captureController = null;
+  captureTargetPaneId = null;
   mcpController?.abort();
   mcpController = null;
   undoRedoController?.abort();
   undoRedoController = null;
+  undoRedoTargetPaneId = null;
 }
 
 export const useAgentStore = create<AgentStoreState>((set, get) => {
@@ -751,10 +862,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
   };
 
   const invalidateDraftWorkflow = (clearValidation: boolean) => {
+    activePreviewOp += 1;
     previewController?.abort();
     previewController = null;
     previewTargetPaneId = null;
     if (clearValidation) {
+      activeValidateOp += 1;
       validateController?.abort();
       validateController = null;
     }
@@ -867,6 +980,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     const clearedPanes: string[] = [];
     const cursorChangedPanes: string[] = [];
     const customPreviewInvalidatedPanes: string[] = [];
+    const abortedOps: AbortedPaneOps = {
+      preview: false,
+      apply: false,
+      undoRedo: false,
+      capture: false,
+      removeIds: [],
+    };
     const preview = get().previewResult;
     for (const pane of panes) {
       const pid = pane.pane_id;
@@ -877,7 +997,28 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (prev !== undefined) {
         if (prev.scopeKey !== nextScopeKey) {
           clearedPanes.push(pid);
-          abortPaneScopedControllers(pid);
+          clearCustomProvenanceForPane(pid);
+          const paneAborted = abortPaneScopedControllers(pid);
+          if (paneAborted.preview) {
+            abortedOps.preview = true;
+            activePreviewOp += 1;
+          }
+          if (paneAborted.apply) {
+            abortedOps.apply = true;
+            activeApplyOp += 1;
+          }
+          if (paneAborted.undoRedo) {
+            abortedOps.undoRedo = true;
+            activeUndoRedoOp += 1;
+          }
+          if (paneAborted.capture) {
+            abortedOps.capture = true;
+            activeCaptureOp += 1;
+          }
+          if (paneAborted.removeIds.length > 0) {
+            abortedOps.removeIds.push(...paneAborted.removeIds);
+            activeRemoveOp += 1;
+          }
           paneScopeGen.set(pid, (paneScopeGen.get(pid) ?? 0) + 1);
           indicatorRevisionByPane.delete(pid);
           if (options?.markPendingScopeChange) {
@@ -906,6 +1047,25 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         playbackMode: nextPlayback,
         replayCursorTime: nextCursor,
       });
+    }
+    if (
+      abortedOps.preview ||
+      abortedOps.apply ||
+      abortedOps.undoRedo ||
+      abortedOps.capture ||
+      abortedOps.removeIds.length > 0
+    ) {
+      set((state) => ({
+        ...(abortedOps.preview ? { previewing: false } : {}),
+        ...(abortedOps.apply ? { applying: false } : {}),
+        ...(abortedOps.undoRedo ? { undoingObjects: false } : {}),
+        ...(abortedOps.capture ? { capturing: false } : {}),
+        ...(abortedOps.removeIds.length > 0 &&
+        state.removingId !== null &&
+        abortedOps.removeIds.includes(state.removingId)
+          ? { removingId: null }
+          : {}),
+      }));
     }
     return { clearedPanes, cursorChangedPanes, customPreviewInvalidatedPanes };
   };
@@ -1174,6 +1334,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     },
 
     clearPreview: () => {
+      activePreviewOp += 1;
       previewController?.abort();
       previewController = null;
       previewTargetPaneId = null;
@@ -1363,15 +1524,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           return;
         }
         const fp = snapshotToFingerprint(detail);
-        const replayCursor =
-          detail.target_pane.playback_mode === "replay"
-            ? detail.target_pane.replay_cursor_time
-            : null;
-        const normalizedIndicators = detail.active_indicators.map((ind) =>
-          ind.computed_replay_cursor_time !== undefined
-            ? ind
-            : { ...ind, computed_replay_cursor_time: replayCursor },
-        );
+        const normalizedIndicators = normalizeServerIndicators(targetPid, detail.active_indicators);
         set((state) => {
           const prevIndRev = indicatorRevisionByPane.get(targetPid) ?? 0;
           const canUpdateContext = detail.context_revision >= state.contextRevision;
@@ -1480,14 +1633,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (msg.context_revision < prevPaneRev || msg.context_revision < state.contextRevision) {
         return;
       }
-      const tracked = paneTrackMeta.get(msg.pane_id);
-      const inferredCursor =
-        tracked?.playbackMode === "replay" ? tracked.replayCursorTime : null;
-      const normalizedIndicators = msg.indicators.map((ind) =>
-        ind.computed_replay_cursor_time !== undefined
-          ? ind
-          : { ...ind, computed_replay_cursor_time: inferredCursor },
-      );
+      const normalizedIndicators = normalizeServerIndicators(msg.pane_id, msg.indicators);
       indicatorRevisionByPane.set(msg.pane_id, msg.context_revision);
       set((prev) => ({
         contextRevision: Math.max(prev.contextRevision, msg.context_revision),
@@ -1530,11 +1676,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (res.context_revision < prevRev) {
           return null;
         }
-        const normalizedIndicators = res.indicators.map((ind) =>
-          ind.computed_replay_cursor_time !== undefined
-            ? ind
-            : { ...ind, computed_replay_cursor_time: res.replay_cursor_time },
-        );
+        const normalizedIndicators = normalizeServerIndicators(res.pane_id, res.indicators);
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
         set((state) => ({
           contextRevision: Math.max(state.contextRevision, res.context_revision),
@@ -1571,6 +1713,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         return null;
       }
 
+      const opId = ++activeValidateOp;
       validateController?.abort();
       const controller = new AbortController();
       validateController = controller;
@@ -1627,6 +1770,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (validateController === controller) {
           validateController = null;
         }
+        if (activeValidateOp === opId && requestEpoch === get().sessionEpoch) {
+          set({ validating: false });
+        }
       }
     },
 
@@ -1670,6 +1816,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         return null;
       }
 
+      const opId = ++activePreviewOp;
       previewController?.abort();
       const controller = new AbortController();
       previewController = controller;
@@ -1750,6 +1897,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           previewController = null;
           previewTargetPaneId = null;
         }
+        if (activePreviewOp === opId && requestEpoch === get().sessionEpoch) {
+          set({ previewing: false });
+        }
       }
     },
 
@@ -1791,6 +1941,19 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         set({ error: "Pane scope changed; please re-run Preview before Apply." });
         return null;
       }
+      if (
+        parsed.tier === "custom_code" &&
+        targetPane.replayCursorTime !== null &&
+        (preview.replay_cursor_time === null ||
+          preview.replay_cursor_time > targetPane.replayCursorTime)
+      ) {
+        set({
+          previewResult: null,
+          previewDraftFingerprint: null,
+          error: "Replay cursor moved for custom indicator; please re-run Preview before Apply.",
+        });
+        return null;
+      }
 
       const isOneOff = parsed.tier === "rule_spec" && parsed.ruleSpec?.mode === "one_off_draw";
       let expectedRevision: number | undefined;
@@ -1818,6 +1981,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         expectedRevision = scopeState?.scopeRevision ?? 0;
       }
 
+      const opId = ++activeApplyOp;
       applyController?.abort();
       const controller = new AbortController();
       applyController = controller;
@@ -1893,6 +2057,28 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           return null;
         }
 
+        let appliedProvenance: number | null = null;
+        if (res.tier === "custom_code") {
+          if (targetPane.replayCursorTime === null) {
+            appliedProvenance = null;
+          } else {
+            if (
+              preview.replay_cursor_time === null ||
+              preview.replay_cursor_time > targetPane.replayCursorTime
+            ) {
+              set({
+                applying: false,
+                previewResult: null,
+                previewDraftFingerprint: null,
+                error: "Replay cursor moved during apply; please re-run Preview before Apply.",
+              });
+              return null;
+            }
+            appliedProvenance = preview.replay_cursor_time;
+          }
+          customIndicatorProvenance.set(`${res.pane_id}::${res.indicator_id}`, appliedProvenance);
+        }
+
         const nextRecord: AgentActiveIndicator = {
           indicator_id: res.indicator_id,
           name: res.name,
@@ -1901,8 +2087,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           confirmation_timing: parsed.confirmationTiming,
           repaint_allowed: parsed.repaintAllowed,
           applied_at_utc: Math.floor(Date.now() / 1000),
-          computed_replay_cursor_time:
-            res.replay_cursor_time ?? preview.replay_cursor_time ?? null,
+          ...(res.tier === "custom_code"
+            ? { computed_replay_cursor_time: appliedProvenance }
+            : {}),
           outputs: res.outputs,
         };
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
@@ -1968,6 +2155,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           applyController = null;
           applyTargetPaneId = null;
         }
+        if (activeApplyOp === opId && requestEpoch === get().sessionEpoch) {
+          set({ applying: false });
+        }
       }
     },
 
@@ -1976,6 +2166,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       const capturedGen = paneScopeGen.get(paneId) ?? 0;
       const capturedScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
 
+      const opId = ++activeRemoveOp;
       let paneMap = removeControllersByPane.get(paneId);
       if (paneMap === undefined) {
         paneMap = new Map();
@@ -2016,14 +2207,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           }));
           return true;
         }
-        const tracked = paneTrackMeta.get(res.pane_id);
-        const inferredCursor =
-          tracked?.playbackMode === "replay" ? tracked.replayCursorTime : null;
-        const normalizedIndicators = res.indicators.map((ind) =>
-          ind.computed_replay_cursor_time !== undefined
-            ? ind
-            : { ...ind, computed_replay_cursor_time: inferredCursor },
-        );
+        const normalizedIndicators = normalizeServerIndicators(res.pane_id, res.indicators);
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
         set((state) => ({
           removingId: state.removingId === indicatorId ? null : state.removingId,
@@ -2061,15 +2245,38 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             removeControllersByPane.delete(paneId);
           }
         }
+        if (activeRemoveOp === opId && requestEpoch === get().sessionEpoch) {
+          set((state) => ({
+            removingId: state.removingId === indicatorId ? null : state.removingId,
+          }));
+        }
       }
     },
 
     undoAgentScope: async (paneId, drawingScope) => {
       const requestEpoch = get().sessionEpoch;
+      const capturedGen = paneScopeGen.get(paneId) ?? 0;
+      const capturedScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+      const isScopeStillValid = () =>
+        requestEpoch === get().sessionEpoch &&
+        (paneScopeGen.get(paneId) ?? 0) === capturedGen &&
+        doesTrackedPaneMatchDrawingScope(paneId, drawingScope, capturedScopeKey);
+
       if (!drawingScope.contractId) {
         set({ error: "No resolved contract scope for Undo." });
         return false;
       }
+      if (!doesTrackedPaneMatchDrawingScope(paneId, drawingScope, capturedScopeKey)) {
+        set({ error: "Pane scope changed before Undo; refresh before retrying." });
+        return false;
+      }
+      if (!(await ensureContextSyncedForAction(requestEpoch))) {
+        return false;
+      }
+      if (!isScopeStillValid()) {
+        return false;
+      }
+
       const scopeKey = buildDrawingScopeKey(
         drawingScope.symbol,
         drawingScope.contractId,
@@ -2078,16 +2285,18 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       let scopeState = useDrawingStore.getState().scopes[scopeKey];
       if (!scopeState || !scopeState.initialized) {
         await useDrawingStore.getState().loadScope(drawingScope);
-        if (requestEpoch !== get().sessionEpoch) {
+        if (!isScopeStillValid()) {
           return false;
         }
         scopeState = useDrawingStore.getState().scopes[scopeKey];
       }
       const expectedRevision = scopeState?.scopeRevision ?? 0;
 
+      const opId = ++activeUndoRedoOp;
       undoRedoController?.abort();
       const controller = new AbortController();
       undoRedoController = controller;
+      undoRedoTargetPaneId = paneId;
       set({ undoingObjects: true, error: null, notice: null });
 
       try {
@@ -2100,11 +2309,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           },
           controller.signal,
         );
-        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+        if (controller.signal.aborted || !isScopeStillValid()) {
           return false;
         }
         await useDrawingStore.getState().loadScope(drawingScope);
-        if (requestEpoch !== get().sessionEpoch) {
+        if (controller.signal.aborted || !isScopeStillValid()) {
           return false;
         }
         set({
@@ -2126,7 +2335,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         }
         if (err instanceof ApiError && err.status === 409 && getApiErrorCode(err) === "revision_conflict") {
           await useDrawingStore.getState().loadScope(drawingScope);
-          if (requestEpoch !== get().sessionEpoch) {
+          if (!isScopeStillValid()) {
             return false;
           }
         }
@@ -2137,16 +2346,38 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       } finally {
         if (undoRedoController === controller) {
           undoRedoController = null;
+          undoRedoTargetPaneId = null;
+        }
+        if (activeUndoRedoOp === opId && requestEpoch === get().sessionEpoch) {
+          set({ undoingObjects: false });
         }
       }
     },
 
     redoAgentScope: async (paneId, drawingScope) => {
       const requestEpoch = get().sessionEpoch;
+      const capturedGen = paneScopeGen.get(paneId) ?? 0;
+      const capturedScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+      const isScopeStillValid = () =>
+        requestEpoch === get().sessionEpoch &&
+        (paneScopeGen.get(paneId) ?? 0) === capturedGen &&
+        doesTrackedPaneMatchDrawingScope(paneId, drawingScope, capturedScopeKey);
+
       if (!drawingScope.contractId) {
         set({ error: "No resolved contract scope for Redo." });
         return false;
       }
+      if (!doesTrackedPaneMatchDrawingScope(paneId, drawingScope, capturedScopeKey)) {
+        set({ error: "Pane scope changed before Redo; refresh before retrying." });
+        return false;
+      }
+      if (!(await ensureContextSyncedForAction(requestEpoch))) {
+        return false;
+      }
+      if (!isScopeStillValid()) {
+        return false;
+      }
+
       const scopeKey = buildDrawingScopeKey(
         drawingScope.symbol,
         drawingScope.contractId,
@@ -2155,16 +2386,18 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       let scopeState = useDrawingStore.getState().scopes[scopeKey];
       if (!scopeState || !scopeState.initialized) {
         await useDrawingStore.getState().loadScope(drawingScope);
-        if (requestEpoch !== get().sessionEpoch) {
+        if (!isScopeStillValid()) {
           return false;
         }
         scopeState = useDrawingStore.getState().scopes[scopeKey];
       }
       const expectedRevision = scopeState?.scopeRevision ?? 0;
 
+      const opId = ++activeUndoRedoOp;
       undoRedoController?.abort();
       const controller = new AbortController();
       undoRedoController = controller;
+      undoRedoTargetPaneId = paneId;
       set({ undoingObjects: true, error: null, notice: null });
 
       try {
@@ -2177,11 +2410,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           },
           controller.signal,
         );
-        if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+        if (controller.signal.aborted || !isScopeStillValid()) {
           return false;
         }
         await useDrawingStore.getState().loadScope(drawingScope);
-        if (requestEpoch !== get().sessionEpoch) {
+        if (controller.signal.aborted || !isScopeStillValid()) {
           return false;
         }
         set({
@@ -2203,7 +2436,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         }
         if (err instanceof ApiError && err.status === 409 && getApiErrorCode(err) === "revision_conflict") {
           await useDrawingStore.getState().loadScope(drawingScope);
-          if (requestEpoch !== get().sessionEpoch) {
+          if (!isScopeStillValid()) {
             return false;
           }
         }
@@ -2214,16 +2447,21 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       } finally {
         if (undoRedoController === controller) {
           undoRedoController = null;
+          undoRedoTargetPaneId = null;
+        }
+        if (activeUndoRedoOp === opId && requestEpoch === get().sessionEpoch) {
+          set({ undoingObjects: false });
         }
       }
     },
 
     capturePaneSnapshot: async (paneId) => {
       const requestEpoch = get().sessionEpoch;
+      const capturedGen = paneScopeGen.get(paneId) ?? 0;
       if (!(await ensureContextSyncedForAction(requestEpoch))) {
         return null;
       }
-      if (requestEpoch !== get().sessionEpoch) {
+      if (requestEpoch !== get().sessionEpoch || (paneScopeGen.get(paneId) ?? 0) !== capturedGen) {
         return null;
       }
       const provider = captureProviders.get(paneId);
@@ -2232,9 +2470,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         return null;
       }
 
+      const opId = ++activeCaptureOp;
       captureController?.abort();
       const controller = new AbortController();
       captureController = controller;
+      captureTargetPaneId = paneId;
       set({ capturing: true, error: null, notice: null });
 
       try {
@@ -2331,12 +2571,17 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       } finally {
         if (captureController === controller) {
           captureController = null;
+          captureTargetPaneId = null;
+        }
+        if (activeCaptureOp === opId && requestEpoch === get().sessionEpoch) {
+          set({ capturing: false });
         }
       }
     },
 
     loadMcpTools: async () => {
       const requestEpoch = get().sessionEpoch;
+      const opId = ++activeMcpOp;
       mcpController?.abort();
       const controller = new AbortController();
       mcpController = controller;
@@ -2372,6 +2617,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       } finally {
         if (mcpController === controller) {
           mcpController = null;
+        }
+        if (activeMcpOp === opId && requestEpoch === get().sessionEpoch) {
+          set({ mcpToolsLoading: false });
         }
       }
     },

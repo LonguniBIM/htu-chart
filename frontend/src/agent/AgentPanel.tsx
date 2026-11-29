@@ -174,6 +174,7 @@ export function AgentPanel({
     customParamsText,
     confirmationTiming,
     repaintAllowed,
+    customName,
   });
   const isCurrentValidated =
     validationResult !== null &&

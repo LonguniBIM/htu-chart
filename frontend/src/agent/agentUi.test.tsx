@@ -47,6 +47,7 @@ import {
   AGENT_CONTEXT_SYNC_DEBOUNCE_MS,
   AGENT_RULE_PRESETS,
   filterAgentOutputsByReplayCursor,
+  getAgentOutputsMaxTime,
   registerPaneCaptureProvider,
   useAgentStore,
   type AgentTargetPaneInfo,
@@ -3138,5 +3139,642 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       { time: 1700000000, value: 5000 },
       { time: 1700000300, value: 5004 },
     ]);
+  });
+
+  it("tracks Tier 2 custom_code provenance end-to-end without setState bypass across live/replay loadPaneIndicators", async () => {
+    /**
+     * Contract:
+     * 1. Applying custom_code in live mode stores null provenance; when entering replay and calling
+     *    loadPaneIndicators (server omits computed_replay_cursor_time while returning query replay_cursor_time),
+     *    the normalized indicator preserves computed_replay_cursor_time === null and fails closed (0 points).
+     * 2. Applying custom_code in replay at T1=1700000300 stores provenance 1700000300; loadPaneIndicators
+     *    preserves computed_replay_cursor_time === 1700000300 (visible at 1700000300, hidden on rewind to 1700000000).
+     * Defect caught: P1-01/P2-01 inferring custom_code provenance from GET replay_cursor_time.
+     */
+    const liveCustomTarget: AgentTargetPaneInfo = {
+      ...TARGET_PANE_1,
+      playbackMode: "live",
+      replayCursorTime: null,
+    };
+    const replayCustomTarget: AgentTargetPaneInfo = {
+      ...TARGET_PANE_1,
+      playbackMode: "replay",
+      replayCursorTime: 1700000300,
+    };
+    const makePaneCtx = (playbackMode: "live" | "replay", cursor: number | null) => ({
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m" as const,
+      live_mode: false,
+      playback_mode: playbackMode,
+      visible_time_range: null,
+      replay_cursor_time: cursor,
+      selected_object_ids: [] as string[],
+    });
+
+    updateAgentContextMock.mockResolvedValue({
+      workspace_id: "default",
+      context_revision: 1,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("live", null),
+      panes: [makePaneCtx("live", null)],
+      updated_at_utc: 1700000600,
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("live", null)],
+    });
+
+    useAgentStore.getState().setTier("custom_code");
+    validateAgentIndicatorMock.mockResolvedValue({
+      valid: true,
+      tier: "custom_code",
+      spec_digest: "dig-custom-prov",
+      validation_token: "val-prov",
+      normalized_spec: null,
+      warnings: [],
+      errors: [],
+      custom_code_enabled: true,
+      sandbox_available: true,
+    });
+    await useAgentStore.getState().validateDraft();
+
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-live-custom",
+      spec_digest: "dig-custom-prov",
+      tier: "custom_code",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    await useAgentStore.getState().runPreview(liveCustomTarget);
+
+    const leakedLine = {
+      id: "custom-sma",
+      name: "Custom SMA",
+      kind: "custom",
+      pane: "main" as const,
+      color: "#38bdf8",
+      points: [{ time: 1700000000, value: 9999 }],
+    };
+    applyAgentIndicatorMock.mockResolvedValueOnce({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "custom-prov-ind",
+      name: "Custom Indicator",
+      tier: "custom_code",
+      spec_digest: "dig-custom-prov",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 2,
+      replay_cursor_time: null,
+      outputs: { lines: [leakedLine], markers: [], boxes: [] },
+    });
+    await useAgentStore.getState().applyCurrentIndicator(liveCustomTarget, null);
+
+    // Enter replay and refresh via loadPaneIndicators (server omits computed_replay_cursor_time)
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 3,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("replay", 1700000300),
+      panes: [makePaneCtx("replay", 1700000300)],
+      updated_at_utc: 1700000605,
+    });
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 4,
+      replay_cursor_time: 1700000300,
+      indicators: [
+        {
+          indicator_id: "custom-prov-ind",
+          name: "Custom Indicator",
+          tier: "custom_code",
+          spec_digest: "dig-custom-prov",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700000600,
+          outputs: { lines: [leakedLine], markers: [], boxes: [] },
+        },
+      ],
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("replay", 1700000300)],
+    });
+    await Promise.resolve();
+    const afterLiveToReplay = await useAgentStore.getState().loadPaneIndicators("pane-1");
+    expect(afterLiveToReplay).toHaveLength(1);
+    const liveInd = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(liveInd.computed_replay_cursor_time).toBeNull();
+    expect(
+      filterAgentOutputsByReplayCursor(liveInd.outputs, 1700000300, {
+        tier: liveInd.tier,
+        computedReplayCursorTime: liveInd.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(liveInd.outputs),
+      }).lines,
+    ).toEqual([]);
+
+    // 2. Now validate -> preview -> apply IN replay at 1700000300
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-replay-custom",
+      spec_digest: "dig-custom-prov",
+      tier: "custom_code",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: 1700000300,
+      lines: [leakedLine],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    await useAgentStore.getState().runPreview(replayCustomTarget);
+    applyAgentIndicatorMock.mockResolvedValueOnce({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "custom-prov-ind",
+      name: "Custom Indicator",
+      tier: "custom_code",
+      spec_digest: "dig-custom-prov",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: 1700000300,
+      outputs: { lines: [leakedLine], markers: [], boxes: [] },
+    });
+    await useAgentStore.getState().applyCurrentIndicator(replayCustomTarget, null);
+
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 6,
+      replay_cursor_time: 1700000300,
+      indicators: [
+        {
+          indicator_id: "custom-prov-ind",
+          name: "Custom Indicator",
+          tier: "custom_code",
+          spec_digest: "dig-custom-prov",
+          confirmation_timing: "on_bar_close",
+          repaint_allowed: false,
+          applied_at_utc: 1700000610,
+          outputs: { lines: [leakedLine], markers: [], boxes: [] },
+        },
+      ],
+    });
+    await useAgentStore.getState().loadPaneIndicators("pane-1");
+    const replayInd = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(replayInd.computed_replay_cursor_time).toBe(1700000300);
+
+    // Visible at 1700000300
+    expect(
+      filterAgentOutputsByReplayCursor(replayInd.outputs, 1700000300, {
+        tier: replayInd.tier,
+        computedReplayCursorTime: replayInd.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(replayInd.outputs),
+      }).lines[0]?.points,
+    ).toEqual([{ time: 1700000000, value: 9999 }]);
+
+    // Rewind to 1700000000 (< computed_replay_cursor_time 1700000300) -> hidden fail-closed
+    expect(
+      filterAgentOutputsByReplayCursor(replayInd.outputs, 1700000000, {
+        tier: replayInd.tier,
+        computedReplayCursorTime: replayInd.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(replayInd.outputs),
+      }).lines,
+    ).toEqual([]);
+  });
+
+  it("resets previewing and applying immediately when scope switch aborts in-flight calls and recovers without reset()", async () => {
+    /**
+     * Contract:
+     * 1. Switching pane scope (MES -> MNQ) synchronously aborts in-flight runPreview and clears previewing=false.
+     * 2. Switching pane scope (MNQ -> MES) synchronously aborts in-flight applyCurrentIndicator and clears applying=false.
+     * 3. Subsequent validateDraft -> runPreview -> applyCurrentIndicator succeeds cleanly without calling reset().
+     * Defect caught: P1-02 stuck previewing/applying busy flags after scope-switch AbortSignal cancellation.
+     */
+    const makePaneCtx = (sym: RootSymbol) => ({
+      pane_id: "pane-1",
+      root_symbol: sym,
+      contract_id: `CON.F.US.${sym}.H26`,
+      timeframe: "5m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    });
+    const makeTarget = (sym: RootSymbol): AgentTargetPaneInfo => ({
+      paneId: "pane-1",
+      rootSymbol: sym,
+      contractId: `CON.F.US.${sym}.H26`,
+      timeframe: "5m",
+      liveMode: false,
+      playbackMode: "live",
+      replayCursorTime: null,
+    });
+
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 1,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("MES"),
+      panes: [makePaneCtx("MES")],
+      updated_at_utc: 1700000600,
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MES")],
+    });
+
+    validateAgentIndicatorMock.mockResolvedValue({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      validation_token: "val-1",
+      normalized_spec: AGENT_RULE_PRESETS.ema,
+      warnings: [],
+      errors: [],
+      custom_code_enabled: true,
+      sandbox_available: true,
+    });
+    await useAgentStore.getState().validateDraft();
+
+    // 1. Scope switch aborts in-flight runPreview and clears previewing=false
+    let previewSignal: AbortSignal | undefined;
+    let resolvePreview1!: (v: AgentPreviewIndicatorResponse) => void;
+    previewAgentIndicatorMock.mockImplementationOnce((_payload, signal) => {
+      previewSignal = signal;
+      return new Promise<AgentPreviewIndicatorResponse>((resolve) => {
+        resolvePreview1 = resolve;
+      });
+    });
+    const preview1Promise = useAgentStore.getState().runPreview(makeTarget("MES"));
+    await Promise.resolve();
+    expect(useAgentStore.getState().previewing).toBe(true);
+    expect(previewSignal?.aborted).toBe(false);
+
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MNQ")],
+    });
+    expect(previewSignal?.aborted).toBe(true);
+    expect(useAgentStore.getState().previewing).toBe(false);
+    resolvePreview1({
+      preview_token: "prev-aborted",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    expect(await preview1Promise).toBeNull();
+    expect(useAgentStore.getState().previewing).toBe(false);
+
+    // 2. Complete MNQ sync, preview on MNQ, then abort in-flight applyCurrentIndicator via MNQ -> MES switch
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 2,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("MNQ"),
+      panes: [makePaneCtx("MNQ")],
+      updated_at_utc: 1700000605,
+    });
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-mnq-1",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MNQ",
+      contract_id: "CON.F.US.MNQ.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    await useAgentStore.getState().runPreview(makeTarget("MNQ"));
+
+    let applySignal: AbortSignal | undefined;
+    let resolveApply1!: (v: AgentApplyIndicatorResponse) => void;
+    applyAgentIndicatorMock.mockImplementationOnce((_payload, signal) => {
+      applySignal = signal;
+      return new Promise<AgentApplyIndicatorResponse>((resolve) => {
+        resolveApply1 = resolve;
+      });
+    });
+    const apply1Promise = useAgentStore.getState().applyCurrentIndicator(makeTarget("MNQ"), null);
+    await Promise.resolve();
+    expect(useAgentStore.getState().applying).toBe(true);
+    expect(applySignal?.aborted).toBe(false);
+
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MES")],
+    });
+    expect(applySignal?.aborted).toBe(true);
+    expect(useAgentStore.getState().applying).toBe(false);
+    resolveApply1({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "agent-fvg",
+      name: "FVG",
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 3,
+      replay_cursor_time: null,
+      outputs: { lines: [], markers: [], boxes: [] },
+    });
+    expect(await apply1Promise).toBeNull();
+    expect(useAgentStore.getState().applying).toBe(false);
+
+    // 3. Subsequent full flow on MES succeeds WITHOUT calling reset()
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 4,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("MES"),
+      panes: [makePaneCtx("MES")],
+      updated_at_utc: 1700000610,
+    });
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-mes-recovered",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    applyAgentIndicatorMock.mockResolvedValueOnce({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "agent-fvg",
+      name: "FVG",
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      outputs: { lines: [], markers: [], boxes: [] },
+    });
+
+    await useAgentStore.getState().validateDraft();
+    const recoveredPreview = await useAgentStore.getState().runPreview(makeTarget("MES"));
+    expect(recoveredPreview?.preview_token).toBe("prev-mes-recovered");
+    const recoveredApply = await useAgentStore.getState().applyCurrentIndicator(makeTarget("MES"), null);
+    expect(recoveredApply).toMatchObject({ applied: true, context_revision: 5 });
+  });
+
+  it("enables Preview and Apply in rendered AgentPanel for Tier 2 custom_code with customName changed to My Custom SMA", async () => {
+    /**
+     * Contract:
+     * Selecting Tier 2 Custom Python, changing Custom Indicator Name to "My Custom SMA", and clicking
+     * 1. Validate -> 2. Preview enables 2. Preview -> 3. Apply Indicator because AgentPanel includes
+     * customName in computeAgentDraftFingerprint.
+     * Defect caught: P1-03 AgentPanel missing customName in fingerprint permanently disabling Preview/Apply.
+     */
+    useAgentStore.setState({ isOpen: true });
+    validateAgentIndicatorMock.mockResolvedValueOnce({
+      valid: true,
+      tier: "custom_code",
+      spec_digest: "dig-my-custom-sma",
+      validation_token: "val-custom",
+      normalized_spec: null,
+      warnings: [],
+      errors: [],
+      custom_code_enabled: true,
+      sandbox_available: true,
+    });
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-my-custom-sma",
+      spec_digest: "dig-my-custom-sma",
+      tier: "custom_code",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    applyAgentIndicatorMock.mockResolvedValueOnce({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "my-custom-sma",
+      name: "My Custom SMA",
+      tier: "custom_code",
+      spec_digest: "dig-my-custom-sma",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 2,
+      replay_cursor_time: null,
+      outputs: { lines: [], markers: [], boxes: [] },
+    });
+
+    render(
+      <AgentPanel
+        activeTarget={TARGET_PANE_1}
+        activeDrawingScope={null}
+        statusData={{ agent: { enabled: true, custom_code_enabled: true, sandbox_available: true } }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Tier 2: Custom Python" }));
+    const nameInput = screen.getByLabelText("Custom Indicator Name") as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "My Custom SMA" } });
+
+    const validateBtn = screen.getByRole("button", { name: "1. Validate" }) as HTMLButtonElement;
+    const previewBtn = screen.getByRole("button", { name: "2. Preview" }) as HTMLButtonElement;
+    const applyBtn = screen.getByRole("button", { name: "3. Apply Indicator" }) as HTMLButtonElement;
+
+    expect(previewBtn.disabled).toBe(true);
+    expect(applyBtn.disabled).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(validateBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(previewBtn.disabled).toBe(false);
+    expect(applyBtn.disabled).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(previewBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(applyBtn.disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(applyBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(applyAgentIndicatorMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tier: "custom_code",
+        name: "My Custom SMA",
+      }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("flushes pending debounced PUT context before undoAgentScope/redoAgentScope and aborts cleanly on mid-flight scope switch", async () => {
+    /**
+     * Contract:
+     * 1. When pane contract switches MES -> MNQ while context sync PUT is pending on debounce,
+     *    undoAgentScope flushes PUT /api/agent/context (MNQ) before calling POST /api/agent/objects/undo,
+     *    and redoAgentScope flushes pending context PUT before calling POST /api/agent/objects/redo.
+     * 2. Mid-flight scope switch during undoAgentObjects aborts the request and resets undoingObjects=false.
+     * Defect caught: P2-02 undo/redo racing ahead of debounced contract context switch or leaving undoingObjects stuck.
+     */
+    vi.useFakeTimers();
+    const callOrder: string[] = [];
+    const makePaneCtx = (sym: RootSymbol) => ({
+      pane_id: "pane-1",
+      root_symbol: sym,
+      contract_id: `CON.F.US.${sym}.H26`,
+      timeframe: "5m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    });
+
+    updateAgentContextMock.mockImplementation(async (payload) => {
+      const sym = payload.panes?.[0]?.root_symbol ?? "MES";
+      callOrder.push(`PUT:${sym}`);
+      return {
+        workspace_id: "default",
+        context_revision: callOrder.length,
+        active_pane_id: "pane-1",
+        active_pane: makePaneCtx(sym),
+        panes: [makePaneCtx(sym)],
+        updated_at_utc: 1700000600,
+      };
+    });
+
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MES")],
+    });
+    callOrder.length = 0;
+
+    const mnqScope = { symbol: "MNQ" as const, contractId: "CON.F.US.MNQ.H26", paneId: "pane-1" };
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 2, true, true));
+    undoAgentObjectsMock.mockImplementationOnce(async () => {
+      callOrder.push("POST:undo");
+      return Object.assign(makeScopeResponse([], 3, false, true), {
+        deduplicated: false,
+        affected_ids: ["agent-1"],
+      });
+    });
+
+    // Switch MES -> MNQ on debounce, then call undoAgentScope immediately
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MNQ")],
+    });
+    const undoOk = await useAgentStore.getState().undoAgentScope("pane-1", mnqScope);
+    expect(undoOk).toBe(true);
+    expect(callOrder).toEqual(["PUT:MNQ", "POST:undo"]);
+
+    // Repeat pending debounce flush check for redoAgentScope (MNQ -> MES)
+    callOrder.length = 0;
+    const mesScope = { symbol: "MES" as const, contractId: "CON.F.US.MES.H26", paneId: "pane-1" };
+    redoAgentObjectsMock.mockImplementationOnce(async () => {
+      callOrder.push("POST:redo");
+      return Object.assign(makeScopeResponse([], 4, true, false), {
+        deduplicated: false,
+        affected_ids: ["agent-1"],
+      });
+    });
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MES")],
+    });
+    const redoOk = await useAgentStore.getState().redoAgentScope("pane-1", mesScope);
+    expect(redoOk).toBe(true);
+    expect(callOrder).toEqual(["PUT:MES", "POST:redo"]);
+
+    // Mid-flight scope switch aborts in-flight undoAgentObjects and resets undoingObjects=false
+    let undoSignal: AbortSignal | undefined;
+    let resolveInFlightUndo!: (v: DrawingCommandResponse) => void;
+    undoAgentObjectsMock.mockImplementationOnce((_payload, signal) => {
+      undoSignal = signal;
+      return new Promise<DrawingCommandResponse>((resolve) => {
+        resolveInFlightUndo = resolve;
+      });
+    });
+    const inFlightUndoPromise = useAgentStore.getState().undoAgentScope("pane-1", mesScope);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useAgentStore.getState().undoingObjects).toBe(true);
+    expect(undoSignal?.aborted).toBe(false);
+
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MNQ")],
+    });
+    expect(undoSignal?.aborted).toBe(true);
+    expect(useAgentStore.getState().undoingObjects).toBe(false);
+    resolveInFlightUndo(
+      Object.assign(makeScopeResponse([], 5, false, true), {
+        deduplicated: false,
+        affected_ids: ["agent-1"],
+      }),
+    );
+    expect(await inFlightUndoPromise).toBe(false);
+    expect(useAgentStore.getState().undoingObjects).toBe(false);
   });
 });
