@@ -531,6 +531,20 @@ class SessionVwapDetectionRule(BaseModel):
         return _validate_optional_color(value)
 
 
+class SessionBreaksDetectionRule(BaseModel):
+    """Tier 1 CME Globex 18:00 ET Session Breaks vertical divider rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["session_breaks"]
+    color: str | None = "#3b82f6"
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _check_color(cls, value: Any) -> str | None:
+        return _validate_optional_color(value)
+
+
 class RsiDetectionRule(BaseModel):
     """Tier 1 Wilder RSI detection rule."""
 
@@ -604,6 +618,7 @@ DetectionRule = Annotated[
     | LiquiditySweepDetectionRule
     | EmaDetectionRule
     | SessionVwapDetectionRule
+    | SessionBreaksDetectionRule
     | RsiDetectionRule
     | EmaCrossoverDetectionRule
     | PriceThresholdDetectionRule,
@@ -1024,6 +1039,34 @@ def evaluate_rule_spec(
                 "points": [{"time": t, "value": v} for t, v in points],
             }
         )
+
+    elif isinstance(rule, SessionBreaksDetectionRule):
+        break_color = rule.color or str(resolved.style.get("color", "#3b82f6"))
+        prev_session_open: int | None = None
+        for idx, bar in enumerate(eval_bars):
+            sess_open = vwap_session_open_utc(bar.time)
+            is_new_session = (
+                idx > 0 and prev_session_open is not None and sess_open != prev_session_open
+            ) or bar.time == sess_open
+            prev_session_open = sess_open
+            if is_new_session:
+                boxes.append(
+                    {
+                        "kind": "session_break",
+                        "direction": "neutral",
+                        "top": float(bar.high),
+                        "bottom": float(bar.low),
+                        "midpoint": None,
+                        "start_time": bar.time,
+                        "end_time": bar.time,
+                        "detected_at_time": bar.time,
+                        "mitigated": False,
+                        "invalidated": False,
+                        "label": resolved.name,
+                        "color": break_color,
+                        "source_bar_refs": [bar.time],
+                    }
+                )
 
     elif isinstance(rule, RsiDetectionRule):
         points = rsi(eval_bars, rule.period)

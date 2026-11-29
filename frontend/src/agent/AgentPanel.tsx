@@ -33,6 +33,7 @@ const PRESET_LABELS: Record<AgentRulePresetKey, string> = {
   liquidity_sweep: "Liquidity Sweeps",
   ema: "EMA (20)",
   session_vwap: "Session VWAP",
+  session_breaks: "Session Breaks (Globex 18:00 ET)",
   rsi: "RSI (14)",
   ema_crossover: "EMA Crossover",
   price_threshold: "Price Threshold (One-Off)",

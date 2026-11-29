@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type FetchBarsParams } from "../api/client";
 import type {
@@ -21,6 +21,7 @@ import { LayoutSyncController } from "../layout/syncController";
 import { useReplayStore } from "../replay/replayStore";
 import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
 import { ChartPane } from "./ChartPane";
+import { useChartSettingsStore } from "./chartSettingsStore";
 import { PaneFetchCoordinator } from "./fetchGuard";
 
 const candleSetData = vi.fn();
@@ -33,6 +34,9 @@ const setMarkersMock = vi.fn();
 const markersDetachMock = vi.fn();
 const fitContentMock = vi.fn();
 const applyOptionsMock = vi.fn();
+const candleApplyOptionsMock = vi.fn();
+const volumeApplyOptionsMock = vi.fn();
+const chartPriceScaleApplyOptionsMock = vi.fn();
 const attachPrimitiveMock = vi.fn();
 const detachPrimitiveMock = vi.fn();
 const priceToCoordinateMock = vi.fn<(price: number) => number | null>((price) => (5050 - price) * 4);
@@ -59,8 +63,8 @@ vi.mock("lightweight-charts", () => {
     CandlestickSeries,
     HistogramSeries,
     LineSeries,
-    ColorType: { Solid: "solid" },
-    CrosshairMode: { Normal: 0 },
+    ColorType: { Solid: "solid", VerticalGradient: "gradient" },
+    CrosshairMode: { Normal: 0, Magnet: 1 },
     createSeriesMarkers: vi.fn((_series: unknown, initialMarkers: unknown[] = []) => {
       setMarkersMock(initialMarkers);
       return {
@@ -113,6 +117,7 @@ vi.mock("lightweight-charts", () => {
               }),
               priceToCoordinate: priceToCoordinateMock,
               coordinateToPrice: coordinateToPriceMock,
+              applyOptions: candleApplyOptionsMock,
               priceScale: () => ({ applyOptions: vi.fn() }),
             };
             return candleSeriesApi;
@@ -126,6 +131,7 @@ vi.mock("lightweight-charts", () => {
           return {
             setData: volumeSetData,
             update: volumeUpdate,
+            applyOptions: volumeApplyOptionsMock,
             priceScale: () => ({ applyOptions: vi.fn() }),
           };
         }),
@@ -145,6 +151,7 @@ vi.mock("lightweight-charts", () => {
         setCrosshairPosition: setCrosshairPositionMock,
         clearCrosshairPosition: clearCrosshairPositionMock,
         applyOptions: applyOptionsMock,
+        priceScale: () => ({ applyOptions: chartPriceScaleApplyOptionsMock }),
         remove: vi.fn(),
         timeScale: () => timeScaleApi,
       };
@@ -336,6 +343,10 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     useBacktestStore.getState().setAuthErrorHandler(null);
     useBacktestStore.getState().reset();
     useReplayStore.getState().reset();
+    useChartSettingsStore.getState().resetSettings();
+    candleApplyOptionsMock.mockReset();
+    volumeApplyOptionsMock.mockReset();
+    chartPriceScaleApplyOptionsMock.mockReset();
     lineSetData.mockReset();
     removeSeriesMock.mockReset();
     setMarkersMock.mockReset();
@@ -355,6 +366,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     vi.useRealTimers();
     cleanup();
     useDrawingStore.getState().reset();
+    useChartSettingsStore.getState().resetSettings();
     vi.unstubAllGlobals();
   });
 
@@ -3860,5 +3872,794 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       { time: 1700000600, close: 4997 },
     ]);
     expect(legendEl?.textContent).toContain("C 4997.00");
+  });
+
+  it("keeps handleScroll/handleScale disabled across click-1 pointerUp during 2-click trendline placement with Magnet OFF", async () => {
+    /**
+     * Contract: During 2-click trendline placement (click-1 < 5px drag, pointerUp, pointerMove, click-2),
+     * chart scroll/scale remain disabled after click-1 pointerUp while the draft is still open and are
+     * restored only when click-2 finalizes the trendline.
+     * Defect caught: Premature restoreChartInteraction on click-1 pointerUp allowing chart pan/scroll mid-draw.
+     */
+    const bars = [
+      { time: 1700000000, open: 5000, high: 5012, low: 4996, close: 5005, volume: 25, is_closed: true },
+      { time: 1700000300, open: 5005, high: 5020, low: 5002, close: 5015, volume: 30, is_closed: true },
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    postDrawingCommandMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 1,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: ["tl-two-click"],
+      drawings: [],
+    });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    useDrawingStore.getState().setMagnetEnabled(false);
+    useDrawingStore.getState().setActiveTool("trendline");
+    applyOptionsMock.mockClear();
+
+    // Click #1 (press + release < 5px) opens trendline draft and keeps scroll/scale disabled
+    act(() => {
+      fireEvent.pointerDown(canvas, { clientX: 115, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerUp(canvas, { clientX: 115, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+    });
+
+    expect(applyOptionsMock).toHaveBeenCalledWith({ handleScroll: false, handleScale: false });
+    expect(applyOptionsMock).not.toHaveBeenCalledWith({ handleScroll: true, handleScale: true });
+
+    // Move pointer to second point and click #2 to finalize -> restores scroll/scale
+    await act(async () => {
+      fireEvent.pointerMove(canvas, { clientX: 145, clientY: 160, button: 0, pointerType: "mouse", pointerId: 2 });
+      fireEvent.pointerDown(canvas, { clientX: 145, clientY: 160, button: 0, pointerType: "mouse", pointerId: 2 });
+      fireEvent.pointerUp(canvas, { clientX: 145, clientY: 160, button: 0, pointerType: "mouse", pointerId: 2 });
+      await Promise.resolve();
+    });
+
+    expect(applyOptionsMock).toHaveBeenCalledWith({ handleScroll: true, handleScale: true });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    const createCmd = postDrawingCommandMock.mock.calls[0]![1];
+    expect(createCmd.action).toBe("create");
+    if (createCmd.action === "create") {
+      expect(createCmd.drawing.type).toBe("trendline");
+      expect(createCmd.drawing.coordinates.anchors).toEqual([
+        { role: "start", time: 1700000150, price: 5000 },
+        { role: "end", time: 1700000450, price: 5010 },
+      ]);
+    }
+  });
+
+  it("shows TradingView-style floating toolbar & context popup menu on selected drawings and blocks dragging locked drawings", async () => {
+    /**
+     * Contract: Clicking a drawing shows the floating DrawingObjectToolbar; right-clicking opens
+     * DrawingContextMenu; locked drawings can be selected to edit/unlock but cannot be dragged;
+     * style changes, Clone, Hide, and Remove dispatch the expected CommandService mutations.
+     * Defect caught: Missing floating toolbar/context menu wiring or locked drawings still draggable.
+     */
+    const bars = [
+      { time: 1700000000, open: 5000, high: 5012, low: 4996, close: 5005, volume: 25, is_closed: true },
+      { time: 1700000300, open: 5005, high: 5020, low: 5002, close: 5015, volume: 30, is_closed: true },
+    ];
+    const trendlineDrawing = {
+      id: "tl-tv-1",
+      revision: 1,
+      type: "trendline" as const,
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user" as const,
+      source_bar_refs: [],
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {},
+      metadata: {},
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 1,
+      can_undo: false,
+      can_redo: false,
+      drawings: [trendlineDrawing],
+    });
+    postDrawingCommandMock.mockImplementation(async (symbol, cmd) => ({
+      symbol,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 2,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: ["tl-tv-1"],
+      drawings: cmd.action === "delete" ? [] : [trendlineDrawing],
+    }));
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Click trendline midpoint (115, 180) -> selects drawing and mounts Floating Object Toolbar
+    act(() => {
+      fireEvent.pointerDown(canvas, { clientX: 115, clientY: 180, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerUp(canvas, { clientX: 115, clientY: 180, button: 0, pointerType: "mouse", pointerId: 1 });
+    });
+
+    expect(screen.getByRole("toolbar", { name: "Selected drawing toolbar" })).toBeTruthy();
+
+    // Update line color via floating toolbar
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Line color" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Line color #22c55e" }));
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "update",
+      drawing_id: "tl-tv-1",
+      drawing: { style: { color: "#22c55e" } },
+    });
+
+    // Right-click trendline -> opens TradingView-style context menu popup
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 115, clientY: 180 });
+    });
+    expect(screen.getByRole("menu", { name: "Drawing actions menu" })).toBeTruthy();
+
+    // Clone via context menu
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: /Clone/ }));
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+    expect(postDrawingCommandMock.mock.calls[1]![1]).toMatchObject({
+      action: "create",
+      drawing: { type: "trendline" },
+    });
+
+    // Mark drawing as locked via WS update -> dragging it must NOT disable scroll/scale or issue update
+    act(() => {
+      useDrawingStore.getState().applyWsDrawingsUpdate({
+        type: "drawings_update",
+        symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        pane_id: "pane-1",
+        scope_revision: 3,
+        command_type: "update",
+        can_undo: true,
+        can_redo: false,
+        drawings: [{ ...trendlineDrawing, revision: 3, metadata: { locked: true } }],
+      });
+    });
+    applyOptionsMock.mockClear();
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 115, clientY: 180, button: 0, pointerType: "mouse", pointerId: 2 });
+      fireEvent.pointerMove(canvas, { clientX: 150, clientY: 140, button: 0, pointerType: "mouse", pointerId: 2 });
+      fireEvent.pointerUp(canvas, { clientX: 150, clientY: 140, button: 0, pointerType: "mouse", pointerId: 2 });
+      await Promise.resolve();
+    });
+    expect(applyOptionsMock).not.toHaveBeenCalledWith({ handleScroll: false, handleScale: false });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("constrains trendlines to 0°/45°/90° when holding Shift and temporarily inverts Magnet Mode when holding Ctrl", async () => {
+    /**
+     * Contract: Holding Shift during trendline placement constrains end anchors to 0° (exact start.price),
+     * ±90° (exact start.time), or ±45°; holding Ctrl temporarily activates Magnet OHLC snap when
+     * magnetEnabled=false and disables Magnet snap when magnetEnabled=true.
+     * Defect caught: Shift angle lock ignored on trendlines or Ctrl failing to invert Magnet Mode.
+     */
+    const bars = [
+      { time: 1700000000, open: 5000, high: 5012, low: 4996, close: 5005, volume: 25, is_closed: true },
+      { time: 1700000300, open: 5005, high: 5020, low: 5002, close: 5015, volume: 30, is_closed: true },
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    postDrawingCommandMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 1,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: ["tl-mod"],
+      drawings: [],
+    });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // 1. Shift + Drag near horizontal (100, 200 -> 160, 205): locks end.price === start.price (5000)
+    useDrawingStore.getState().setMagnetEnabled(false);
+    useDrawingStore.getState().setActiveTool("trendline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerMove(canvas, { clientX: 160, clientY: 205, button: 0, pointerType: "mouse", pointerId: 1, shiftKey: true });
+      fireEvent.pointerUp(canvas, { clientX: 160, clientY: 205, button: 0, pointerType: "mouse", pointerId: 1, shiftKey: true });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "trendline",
+        coordinates: {
+          anchors: [
+            { role: "start", time: 1700000000, price: 5000 },
+            { role: "end", time: 1700000600, price: 5000 },
+          ],
+        },
+      },
+    });
+
+    // 2. Shift + Drag near vertical (100, 200 -> 106, 120): locks end.time === start.time (1700000000)
+    useDrawingStore.getState().setActiveTool("trendline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 2 });
+      fireEvent.pointerMove(canvas, { clientX: 106, clientY: 120, button: 0, pointerType: "mouse", pointerId: 2, shiftKey: true });
+      fireEvent.pointerUp(canvas, { clientX: 106, clientY: 120, button: 0, pointerType: "mouse", pointerId: 2, shiftKey: true });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[1]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "trendline",
+        coordinates: {
+          anchors: [
+            { role: "start", time: 1700000000, price: 5000 },
+            { role: "end", time: 1700000000, price: 5020 },
+          ],
+        },
+      },
+    });
+
+    // 3. Shift + Drag near -45° (100, 200 -> 140, 162 => snapped diagonal dx=39, dy=-39)
+    useDrawingStore.getState().setActiveTool("trendline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 3 });
+      fireEvent.pointerMove(canvas, { clientX: 140, clientY: 162, button: 0, pointerType: "mouse", pointerId: 3, shiftKey: true });
+      fireEvent.pointerUp(canvas, { clientX: 140, clientY: 162, button: 0, pointerType: "mouse", pointerId: 3, shiftKey: true });
+      await Promise.resolve();
+    });
+    const diagCall = postDrawingCommandMock.mock.calls[2]![1];
+    expect(diagCall.action).toBe("create");
+    if (diagCall.action === "create") {
+      const [s, e] = diagCall.drawing.coordinates.anchors;
+      expect(e!.time).toBeGreaterThan(s!.time);
+      expect(e!.price).toBeGreaterThan(s!.price);
+    }
+
+    // 4. Ctrl with Magnet OFF temporarily activates OHLC snap (104, 160 -> bar 1700000000 high=5012)
+    useDrawingStore.getState().setMagnetEnabled(false);
+    useDrawingStore.getState().setActiveTool("hline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 104, clientY: 160, button: 0, pointerType: "mouse", pointerId: 4, ctrlKey: true });
+      fireEvent.pointerUp(canvas, { clientX: 104, clientY: 160, button: 0, pointerType: "mouse", pointerId: 4, ctrlKey: true });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[3]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "hline",
+        coordinates: { anchors: [{ role: "level", time: 1700000000, price: 5012 }] },
+      },
+    });
+
+    // 5. Ctrl with Magnet ON temporarily disables OHLC snap (104, 160 -> raw interpolated time=1700000040, price=5010)
+    useDrawingStore.getState().setMagnetEnabled(true);
+    useDrawingStore.getState().setActiveTool("hline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 104, clientY: 160, button: 0, pointerType: "mouse", pointerId: 5, ctrlKey: true });
+      fireEvent.pointerUp(canvas, { clientX: 104, clientY: 160, button: 0, pointerType: "mouse", pointerId: 5, ctrlKey: true });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[4]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "hline",
+        coordinates: { anchors: [{ role: "level", time: 1700000040, price: 5010 }] },
+      },
+    });
+  });
+
+  it("opens DrawingSettingsDialog on double-click and places Rectangle drawings cleanly", async () => {
+    /**
+     * Contract: Double-clicking a drawing in cursor mode selects it and opens DrawingSettingsDialog;
+     * selecting the rectangle tool and dragging creates a rectangle drawing via CommandService.
+     * Defect caught: Double-click failing to open Settings or rectangle placement broken.
+     */
+    const bars = [
+      { time: 1700000000, open: 5000, high: 5012, low: 4996, close: 5005, volume: 25, is_closed: true },
+      { time: 1700000300, open: 5005, high: 5020, low: 5002, close: 5015, volume: 30, is_closed: true },
+    ];
+    const existingRect = {
+      id: "rect-existing-1",
+      revision: 1,
+      type: "rectangle" as const,
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user" as const,
+      source_bar_refs: [],
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {},
+      metadata: {},
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 1,
+      can_undo: false,
+      can_redo: false,
+      drawings: [existingRect],
+    });
+    postDrawingCommandMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 2,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: ["rect-new-1"],
+      drawings: [existingRect],
+    });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Double-click inside existing rectangle (115, 180) -> opens TradingView Settings Dialog
+    act(() => {
+      fireEvent.dblClick(canvas, { clientX: 115, clientY: 180 });
+    });
+    expect(screen.getByRole("dialog", { name: "Drawing settings" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Style" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Text" })).toBeTruthy();
+
+    // Place a new Rectangle via drag
+    useDrawingStore.getState().setMagnetEnabled(false);
+    useDrawingStore.getState().setActiveTool("rectangle");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerMove(canvas, { clientX: 130, clientY: 160, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerUp(canvas, { clientX: 130, clientY: 160, button: 0, pointerType: "mouse", pointerId: 1 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "rectangle",
+        coordinates: {
+          anchors: [
+            { role: "start", time: 1700000000, price: 5000 },
+            { role: "end", time: 1700000300, price: 5010 },
+          ],
+        },
+      },
+    });
+  });
+
+  it("opens ChartContextMenu on empty chart right-click, resets view, hides marks, and applies 4-tab ChartSettings", async () => {
+    /**
+     * Contract: Right-clicking empty chart canvas in cursor mode opens ChartContextMenu (not DrawingContextMenu),
+     * Reset chart view fits content, Hide marks on bars clears series markers, and ChartSettingsDialog applies
+     * Canvas watermark/colors + Symbol/Status line options cleanly.
+     * Defect caught: Empty right-click being ignored or ChartSettings failing to update Lightweight Charts options.
+     */
+    const bars = [
+      { time: 1700000000, open: 5000, high: 5012, low: 4996, close: 5005, volume: 25, is_closed: true },
+      { time: 1700000300, open: 5005, high: 5020, low: 5002, close: 5015, volume: 30, is_closed: true },
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 0,
+      can_undo: false,
+      can_redo: false,
+      drawings: [],
+    });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    fitContentMock.mockClear();
+
+    // Right-click empty chart area (400, 180 -> coordinateToPrice(180) = 5005.00)
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 400, clientY: 180 });
+    });
+
+    expect(screen.getByRole("menu", { name: "Chart actions menu" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /Copy price 5005\.00/ })).toBeTruthy();
+
+    // Reset chart view
+    act(() => {
+      fireEvent.click(screen.getByRole("menuitem", { name: /Reset chart view/ }));
+    });
+    expect(fitContentMock).toHaveBeenCalledTimes(1);
+
+    // Re-open context menu -> Hide marks on bars
+    setMarkersMock.mockClear();
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 400, clientY: 180 });
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Hide marks on bars" }));
+    });
+    expect(useChartSettingsStore.getState().hideBarMarks).toBe(true);
+    expect(setMarkersMock).toHaveBeenLastCalledWith([]);
+
+    // Re-open context menu -> Settings...
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 400, clientY: 180 });
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Settings..." }));
+    });
+
+    expect(screen.getByRole("dialog", { name: "Chart settings" })).toBeTruthy();
+
+    // Switch to Canvas tab -> toggle Watermark -> click Ok
+    act(() => {
+      fireEvent.click(screen.getByRole("tab", { name: "Canvas" }));
+    });
+    act(() => {
+      fireEvent.click(screen.getByLabelText("Watermark"));
+    });
+    applyOptionsMock.mockClear();
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+    });
+
+    expect(document.querySelector(".chart-pane__watermark")?.textContent).toContain("MES · 5m");
+    expect(applyOptionsMock).toHaveBeenCalled();
+
+    // Bottom-right Auto Fit (A) toggle calls priceScale("right").applyOptions({ autoScale })
+    const autoFitBtn = screen.getByRole("button", { name: "Auto (fits data to screen)" });
+    expect(autoFitBtn.getAttribute("aria-pressed")).toBe("true");
+    chartPriceScaleApplyOptionsMock.mockClear();
+    act(() => {
+      fireEvent.click(autoFitBtn);
+    });
+    expect(autoFitBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(chartPriceScaleApplyOptionsMock).toHaveBeenCalledWith({ autoScale: false });
+
+    // Vertical line (vline) single-click placement
+    useDrawingStore.getState().setActiveTool("vline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 3 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "vline",
+        coordinates: {
+          anchors: [{ role: "level", time: 1700000000, price: 5000 }],
+        },
+      },
+    });
+  });
+
+  it("renders default interval bar (5m, 15m, 45m, 135m, 405m, D), adds custom 7h interval, and places multi-point Path drawing", async () => {
+    /**
+     * Contract: Pane header displays default interval buttons (5m, 15m, 45m, 135m, 405m, D),
+     * allows adding custom intervals (e.g. 7h) via popover, and Path tool creates 3-anchor drawings
+     * across multiple clicks + double-click finalization.
+     * Defect caught: Missing default intervals, broken custom interval parser/store, or Path tool
+     * terminating after 2 points.
+     */
+    const bars = [
+      { time: 1700000000, open: 5000, high: 5012, low: 4996, close: 5005, volume: 25, is_closed: true },
+      { time: 1700000300, open: 5005, high: 5020, low: 5002, close: 5015, volume: 30, is_closed: true },
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 0,
+      can_undo: false,
+      can_redo: false,
+      drawings: [],
+    });
+
+    const onTimeframeChange = vi.fn();
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        onTimeframeChange={onTimeframeChange}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const intervalGroup = screen.getByRole("group", { name: "pane-1 timeframe" });
+    for (const label of ["5m", "15m", "45m", "135m", "405m", "D"]) {
+      expect(within(intervalGroup).getByRole("button", { name: label })).toBeTruthy();
+    }
+
+    fireEvent.click(within(intervalGroup).getByRole("button", { name: "45m" }));
+    expect(onTimeframeChange).toHaveBeenCalledWith("pane-1", "45m");
+
+    // Open Add custom interval popover -> add 7h
+    fireEvent.click(screen.getByRole("button", { name: "pane-1 add custom interval" }));
+    const popover = screen.getByRole("dialog", { name: "Add custom interval" });
+    fireEvent.change(within(popover).getByLabelText("Custom interval value"), { target: { value: "7" } });
+    fireEvent.change(within(popover).getByLabelText("Custom interval unit"), { target: { value: "h" } });
+    fireEvent.click(within(popover).getByRole("button", { name: "Add" }));
+
+    expect(useChartSettingsStore.getState().customTimeframes).toContain("7h");
+    expect(onTimeframeChange).toHaveBeenCalledWith("pane-1", "7h");
+    expect(within(intervalGroup).getByRole("button", { name: "7h" })).toBeTruthy();
+
+    // Multi-click Path placement: click 1 (100,200), click 2 (130,180), click 3 + dblClick detail=2 (150,160)
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    postDrawingCommandMock.mockClear();
+    useDrawingStore.getState().setMagnetEnabled(false);
+    useDrawingStore.getState().setActiveTool("path");
+
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 10 });
+      fireEvent.pointerDown(canvas, { clientX: 130, clientY: 180, button: 0, pointerType: "mouse", pointerId: 10, detail: 1 });
+      fireEvent.pointerDown(canvas, { clientX: 150, clientY: 160, button: 0, pointerType: "mouse", pointerId: 10, detail: 1 });
+      fireEvent.pointerDown(canvas, { clientX: 150, clientY: 160, button: 0, pointerType: "mouse", pointerId: 10, detail: 2 });
+      await Promise.resolve();
+    });
+
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "path",
+        coordinates: {
+          anchors: [
+            { role: "p0" },
+            { role: "p1" },
+            { role: "p2" },
+          ],
+        },
+      },
+    });
   });
 });

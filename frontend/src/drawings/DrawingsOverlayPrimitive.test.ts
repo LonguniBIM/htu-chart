@@ -287,9 +287,10 @@ describe("DrawingsOverlayPrimitive (Phase 4 Part 2)", () => {
     expect(fillTexts).toContain("Bullish FVG · CE 5005.00");
     expect(fillTexts).toContain("Bearish FVG · CE 5015.00");
     expect(fillTexts).toContain("Bull OB");
-    // Both long (20t / $25) and short (40t / $50) R:R 2.00 HUD labels rendered
-    expect(fillTexts.some((t) => t.includes("R:R 2.00") && t.includes("20t ($25.00)"))).toBe(true);
-    expect(fillTexts.some((t) => t.includes("R:R 2.00") && t.includes("40t ($50.00)"))).toBe(true);
+    // Selected short_position (Entry 5020, TP 5000, SL 5030 -> R:R 2.00) renders TradingView Target/Center/Stop HUD
+    expect(fillTexts.some((t) => t.includes("R:R 2.00") && t.includes("Qty"))).toBe(true);
+    expect(fillTexts.some((t) => t.includes("Target:") && t.includes("20.00"))).toBe(true);
+    expect(fillTexts.some((t) => t.includes("Stop:") && t.includes("10.00"))).toBe(true);
     expect(fillTexts.some((t) => t.includes("+5.00") && t.includes("2 bars") && t.includes("10m"))).toBe(true);
     // OB extend_right reaches plotWidth (850 - 100 = 750 width)
     expect(fillRects.some((r) => r[0] === 100 && r[2] === 750)).toBe(true);
@@ -392,5 +393,334 @@ describe("DrawingsOverlayPrimitive (Phase 4 Part 2)", () => {
     } as never);
     expect(fvgCanvas.fillRects.some((r) => r[0] === 100 && r[2] === 50)).toBe(true);
     expect(fvgCanvas.fillRects.some((r) => r[2] === 750)).toBe(false);
+  });
+
+  it("applies custom style, trendline label badge, hidden filtering, and zIndex visual ordering", () => {
+    /**
+     * Contract: DrawingsOverlayPrimitive excludes metadata.hidden drawings from render and hitTest,
+     * sorts visible drawings by metadata.zIndex ascending, applies style.lineStyle dash patterns,
+     * and renders metadata.label badges on trendlines.
+     * Defect caught: Hidden objects remaining clickable, visual order ignored, or trendline style/labels dropped.
+     */
+    const bars = [makeBar(1700000000, 5000), makeBar(1700000300, 5010)];
+    const { chart, series } = makeChartSeriesMocks(bars);
+    const base = {
+      revision: 1,
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user" as const,
+      source_bar_refs: [],
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    const frontTl: DrawingRecord = {
+      ...base,
+      id: "tl-front",
+      type: "trendline",
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: { color: "#22c55e", lineWidth: 3, lineStyle: "dashed", textColor: "#fde047" },
+      metadata: { label: "HH Trend", zIndex: 5 },
+    };
+    const backTl: DrawingRecord = {
+      ...base,
+      id: "tl-back",
+      type: "trendline",
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5002 },
+          { role: "end", time: 1700000300, price: 5008 },
+        ],
+      },
+      style: { lineStyle: "dotted" },
+      metadata: { zIndex: -1 },
+    };
+    const hiddenHl: DrawingRecord = {
+      ...base,
+      id: "hl-hidden",
+      type: "hline",
+      coordinates: { anchors: [{ role: "level", time: 1700000000, price: 5005 }] },
+      style: {},
+      metadata: { hidden: true },
+    };
+
+    const primitive = new DrawingsOverlayPrimitive();
+    primitive.attached({
+      chart,
+      series,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setViewportSize(850, 470);
+    primitive.setData({
+      drawings: [frontTl, hiddenHl, backTl],
+      selectedDrawingId: null,
+      draft: null,
+      bars,
+      timeframeSec: 300,
+      instrumentSpec: INSTRUMENT_SPECS.MES,
+    });
+
+    const snapshot = primitive.getRenderSnapshot();
+    expect(snapshot.projectedDrawings.map((d) => d.drawing.id)).toEqual(["tl-back", "tl-front"]);
+    expect(primitive.priceAxisViews()).toEqual([]);
+    expect(primitive.hitTestAt(200, 180)).toBeNull();
+
+    const { ctx, fillTexts, dashCalls } = makeFakeCanvasContext();
+    primitive.paneViews()[0]!.renderer()!.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void) => {
+        cb({ context: ctx, mediaSize: { width: 900, height: 500 } });
+      },
+    } as never);
+
+    expect(dashCalls).toContainEqual([2, 3]);
+    expect(dashCalls).toContainEqual([6, 4]);
+    expect(fillTexts).toContain("HH Trend");
+  });
+
+  it("renders rectangle (background, border, middle line, extend, styled text) and trendline extend/middlePoint/priceLabels/stats", () => {
+    /**
+     * Contract: rectangle renders background fill, border, optional dashed middle line,
+     * extension modes, and multiline styled text; trendline renders extend modes, middle point,
+     * price axis labels, and stats badge.
+     * Defect caught: Missing rectangle canvas renderer or Trendline Style/Text options ignored.
+     */
+    const bars = [makeBar(1700000000, 5000), makeBar(1700000300, 5010)];
+    const { chart, series } = makeChartSeriesMocks(bars);
+    const base = {
+      revision: 1,
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user" as const,
+      source_bar_refs: [],
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    const rectDrawing: DrawingRecord = {
+      ...base,
+      id: "rect-1",
+      type: "rectangle",
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {
+        color: "#a855f7",
+        borderEnabled: true,
+        fillColor: "#a855f7",
+        fillOpacity: 0.25,
+        showBackground: true,
+        showMiddleLine: true,
+        middleLineColor: "#a855f7",
+        middleLineStyle: "dashed",
+        fontSize: 10,
+        fontBold: true,
+        textVAlign: "middle",
+        textHAlign: "right",
+      },
+      metadata: {
+        extend: "right",
+        label: "Zone A\nH4",
+      },
+    };
+
+    const tlDrawing: DrawingRecord = {
+      ...base,
+      id: "tl-ext",
+      type: "trendline",
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 4990 },
+          { role: "end", time: 1700000300, price: 4995 },
+        ],
+      },
+      style: {
+        color: "#f23645",
+        leftEnd: "normal",
+        rightEnd: "arrow",
+      },
+      metadata: {
+        extend: "right",
+        showMiddlePoint: true,
+        showPriceLabels: true,
+        statsMode: "full",
+        statsPosition: "right",
+        alwaysShowStats: true,
+      },
+    };
+
+    const primitive = new DrawingsOverlayPrimitive();
+    primitive.attached({
+      chart,
+      series,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setViewportSize(850, 470);
+    primitive.setData({
+      drawings: [rectDrawing, tlDrawing],
+      selectedDrawingId: null,
+      draft: null,
+      bars,
+      timeframeSec: 300,
+      instrumentSpec: INSTRUMENT_SPECS.MES,
+    });
+
+    // Trendline price labels emit 2 price axis tags
+    expect(primitive.priceAxisViews().map((v) => v.text())).toEqual(["4990.00", "4995.00"]);
+    // Extended rectangle hit-tests rightward beyond end.x (x=600)
+    expect(primitive.hitTestAt(600, 180)).toEqual({ drawingId: "rect-1", anchorRole: null });
+
+    const { ctx, fillTexts, fillRects, lineSegments, dashCalls } = makeFakeCanvasContext();
+    primitive.paneViews()[0]!.renderer()!.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void) => {
+        cb({ context: ctx, mediaSize: { width: 900, height: 500 } });
+      },
+    } as never);
+
+    // Rectangle extended right width = 850 - 100 = 750, middle line drawn at y=(160+200)/2 = 180
+    expect(fillRects.some((r) => r[0] === 100 && r[2] === 750)).toBe(true);
+    expect(lineSegments).toContainEqual({ x1: 100, y1: 180, x2: 850, y2: 180 });
+    expect(dashCalls).toContainEqual([6, 4]);
+    expect(fillTexts).toContain("Zone A");
+    expect(fillTexts).toContain("H4");
+    // Trendline middle point arc + extended line + full stats badge
+    expect(ctx.arc).toHaveBeenCalled();
+    expect(lineSegments.some((s) => s.x2 > 850)).toBe(true);
+    expect(fillTexts.some((t) => t.includes("+5.00") && t.includes("1 bars"))).toBe(true);
+  });
+
+  it("renders Vertical Line (vline) with hit-testing and opaque transparent-background text labels", () => {
+    /**
+     * Contract: vline draws a full-height vertical line at anchor X, hit-tests within tolerance,
+     * and draws custom labels with no opaque background fillRect behind text.
+     * Defect caught: Missing vline renderer/hitTest or regression adding dark pill behind labels.
+     */
+    const bars = [makeBar(1700000000, 5000), makeBar(1700000300, 5010)];
+    const { chart, series } = makeChartSeriesMocks(bars);
+    const vlineDrawing: DrawingRecord = {
+      id: "vl-1",
+      revision: 1,
+      type: "vline",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: { anchors: [{ role: "level", time: 1700000300, price: 5005 }] },
+      style: { color: "#f59e0b", textColor: "#0f172a" },
+      metadata: { label: "Session Open" },
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    const primitive = new DrawingsOverlayPrimitive();
+    primitive.attached({
+      chart,
+      series,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setViewportSize(850, 470);
+    primitive.setData({
+      drawings: [vlineDrawing],
+      selectedDrawingId: null,
+      draft: null,
+      bars,
+      timeframeSec: 300,
+      instrumentSpec: INSTRUMENT_SPECS.MES,
+    });
+
+    // time 1700000300 => x = 150
+    expect(primitive.hitTestAt(151, 220)).toEqual({ drawingId: "vl-1", anchorRole: null });
+    expect(primitive.hitTestAt(220, 220)).toBeNull();
+
+    const { ctx, fillTexts, fillRects, lineSegments } = makeFakeCanvasContext();
+    primitive.paneViews()[0]!.renderer()!.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void) => {
+        cb({ context: ctx, mediaSize: { width: 900, height: 500 } });
+      },
+    } as never);
+
+    expect(lineSegments).toContainEqual({ x1: 150, y1: 0, x2: 150, y2: 470 });
+    expect(fillTexts).toContain("Session Open");
+    // Transparent background: zero fillRect drawn for vline or its text label
+    expect(fillRects).toHaveLength(0);
+  });
+
+  it("renders Path (path) polyline with default right arrowhead and multi-segment hit-testing", () => {
+    /**
+     * Contract: path renders contiguous segments between p0..pn, draws a default arrowhead at the
+     * final vertex, and hit-tests along intermediate segments.
+     * Defect caught: Missing path segments, missing arrowhead, or broken multi-anchor hit testing.
+     */
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 5010),
+      makeBar(1700000600, 5020),
+    ];
+    const { chart, series } = makeChartSeriesMocks(bars);
+    const pathDrawing: DrawingRecord = {
+      id: "path-1",
+      revision: 1,
+      type: "path",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: {
+        anchors: [
+          { role: "p0", time: 1700000000, price: 5000 },
+          { role: "p1", time: 1700000300, price: 5020 },
+          { role: "p2", time: 1700000600, price: 5000 },
+        ],
+      },
+      style: { color: "#2962ff" },
+      metadata: { label: "Elliott ABC" },
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    const primitive = new DrawingsOverlayPrimitive();
+    primitive.attached({
+      chart,
+      series,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setViewportSize(850, 470);
+    primitive.setData({
+      drawings: [pathDrawing],
+      selectedDrawingId: null,
+      draft: null,
+      bars,
+      timeframeSec: 300,
+      instrumentSpec: INSTRUMENT_SPECS.MES,
+    });
+
+    // p0=(100, 200), p1=(150, 120), p2=(200, 200). Midpoint on p1->p2 is (175, 160)
+    expect(primitive.hitTestAt(175, 160)).toEqual({ drawingId: "path-1", anchorRole: null });
+    expect(primitive.hitTestAt(450, 100)).toBeNull();
+
+    const { ctx, fillTexts, lineSegments } = makeFakeCanvasContext();
+    primitive.paneViews()[0]!.renderer()!.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void) => {
+        cb({ context: ctx, mediaSize: { width: 900, height: 500 } });
+      },
+    } as never);
+
+    // Expect at least 2 main polyline segments + 2 arrowhead wings
+    expect(lineSegments.length).toBeGreaterThanOrEqual(4);
+    expect(fillTexts).toContain("Elliott ABC");
   });
 });

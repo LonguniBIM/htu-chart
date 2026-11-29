@@ -23,6 +23,7 @@ from app.api import (
     routes_agent,
     routes_alerts,
     routes_backtest,
+    routes_chart_settings,
     routes_drawings,
     routes_layout,
     routes_market,
@@ -332,6 +333,7 @@ def create_app(
     application.include_router(routes_agent.router)
     application.include_router(routes_alerts.router)
     application.include_router(routes_backtest.router)
+    application.include_router(routes_chart_settings.router)
     application.include_router(routes_drawings.router)
     application.include_router(routes_layout.router)
     application.include_router(routes_market.router)

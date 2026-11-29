@@ -20,6 +20,7 @@ from app.engine.ohlcv import (
     validate_query_timestamp,
 )
 from app.engine.session_calendar import (
+    TOPSTEP_UNITS,
     bucket_bounds,
     bucket_open_utc,
     first_bucket_open_at_or_after,
@@ -27,6 +28,7 @@ from app.engine.session_calendar import (
     is_bar_closed,
     latest_closed_bucket_end_utc,
     normalize_timeframe,
+    resolve_resample_source,
 )
 from app.security import redact_secrets
 from app.storage.parquet_store import ParquetStore, validate_resample_path
@@ -208,9 +210,12 @@ class HistoryBackfillService:
             raise ValueError(f"start_ts ({start_ts}) must be strictly less than end_ts ({end_ts})")
 
         tf = normalize_timeframe(timeframe)
-        source_tf = normalize_timeframe(resample_from) if resample_from else tf
-        is_resampled = bool(resample_from and source_tf != tf)
-        if resample_from:
+        eff_resample_from = resample_from
+        if not eff_resample_from and tf not in TOPSTEP_UNITS:
+            eff_resample_from = resolve_resample_source(tf)
+        source_tf = normalize_timeframe(eff_resample_from) if eff_resample_from else tf
+        is_resampled = bool(eff_resample_from and source_tf != tf)
+        if eff_resample_from:
             validate_resample_path(source_tf, tf)
 
         source_key = StorageDatasetKey("topstepx", bool(live), contract_id, source_tf)

@@ -1,6 +1,8 @@
 export type RootSymbol = "MES" | "MNQ" | "MYM" | "MGC";
 
-export type Timeframe = "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
+export type CanonicalTimeframe = "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
+
+export type Timeframe = string;
 
 export type PlaybackMode = "live" | "replay";
 
@@ -40,7 +42,16 @@ export const TIMEFRAMES: readonly Timeframe[] = [
   "1d",
 ];
 
-export const LIVE_WS_TIMEFRAMES: readonly Timeframe[] = [
+export const DEFAULT_DISPLAY_TIMEFRAMES: readonly string[] = [
+  "5m",
+  "15m",
+  "45m",
+  "135m",
+  "405m",
+  "1d",
+];
+
+export const LIVE_WS_TIMEFRAMES: readonly string[] = [
   "1m",
   "5m",
   "15m",
@@ -51,6 +62,44 @@ export const LIVE_WS_TIMEFRAMES: readonly Timeframe[] = [
 
 export function isLiveWsTimeframe(tf: Timeframe): boolean {
   return LIVE_WS_TIMEFRAMES.includes(tf);
+}
+
+export function formatTimeframeLabel(tf: string): string {
+  const norm = tf.trim().toLowerCase();
+  if (norm === "1d" || norm === "d") {
+    return "D";
+  }
+  return norm;
+}
+
+export function parseCustomInterval(amount: number, unit: "m" | "h" | "d"): string | null {
+  if (!Number.isFinite(amount)) {
+    return null;
+  }
+  const intVal = Math.round(amount);
+  if (intVal < 1) {
+    return null;
+  }
+  if (unit === "d") {
+    return intVal === 1 ? "1d" : null;
+  }
+  if (unit === "m") {
+    return intVal <= 1440 ? `${intVal}m` : null;
+  }
+  return intVal <= 24 ? `${intVal}h` : null;
+}
+
+export function timeframeToSeconds(tf: string): number {
+  const norm = tf.trim().toLowerCase();
+  if (norm === "1d" || norm === "d") {
+    return 86400;
+  }
+  const match = /^([1-9]\d*)(m|h)$/.exec(norm);
+  if (!match) {
+    return 300;
+  }
+  const amount = Number(match[1]);
+  return match[2] === "h" ? amount * 3600 : amount * 60;
 }
 
 export const LAYOUT_TEMPLATE_PANE_COUNTS: Record<LayoutTemplateId, number> = {
@@ -230,6 +279,9 @@ export type PersistedDrawingType =
   | "trendline"
   | "ray"
   | "hline"
+  | "vline"
+  | "rectangle"
+  | "path"
   | "fvg_box"
   | "order_block"
   | "long_position"
@@ -304,6 +356,23 @@ export interface DrawingUpdateInput {
   type?: PersistedDrawingType;
   coordinates?: DrawingCoordinates;
   source_bar_refs?: number[];
+  style?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}
+
+export interface DrawingTemplateRecord {
+  id: string;
+  name: string;
+  drawing_type: PersistedDrawingType;
+  style: Record<string, unknown>;
+  metadata: Record<string, unknown>;
+  created_at_utc: number;
+  updated_at_utc: number;
+}
+
+export interface DrawingTemplateUpsertInput {
+  name: string;
+  drawing_type: PersistedDrawingType;
   style?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
 }
@@ -721,6 +790,10 @@ export type AgentDetectionRule =
       color?: string | null | undefined;
     }
   | {
+      kind: "session_breaks";
+      color?: string | null | undefined;
+    }
+  | {
       kind: "rsi";
       period?: number | undefined;
       overbought?: number | null | undefined;
@@ -791,8 +864,8 @@ export interface AgentIndicatorMarker {
 }
 
 export interface AgentIndicatorBox {
-  kind: "fvg" | "order_block" | string;
-  direction: "bullish" | "bearish";
+  kind: "fvg" | "order_block" | "session_break" | string;
+  direction: "bullish" | "bearish" | "neutral";
   top: number;
   bottom: number;
   midpoint: number | null;
@@ -803,6 +876,7 @@ export interface AgentIndicatorBox {
   mitigated?: boolean | undefined;
   invalidated?: boolean | undefined;
   label?: string | undefined;
+  color?: string | undefined;
 }
 
 export interface AgentOverlayBox extends AgentIndicatorBox {
@@ -965,4 +1039,34 @@ export interface AgentMcpCallResponse {
   content: Array<{ type: string; text: string }>;
   structuredContent?: Record<string, unknown> | undefined;
   isError: boolean;
+}
+
+export interface ChartSettingTemplateRecord {
+  id: string;
+  name: string;
+  settings: Record<string, unknown>;
+  created_at_utc?: number | undefined;
+  updated_at_utc?: number | undefined;
+}
+
+export interface ChartSettingsPersistedStatePayload {
+  settings: Record<string, unknown>;
+  custom_timeframes: string[];
+  crosshair_magnet_locked: boolean;
+  hide_bar_marks: boolean;
+}
+
+export interface ChartSettingsPersistedStateResponse {
+  settings: Record<string, unknown> | null;
+  custom_timeframes: string[];
+  crosshair_magnet_locked: boolean;
+  hide_bar_marks: boolean;
+  templates: ChartSettingTemplateRecord[];
+}
+
+export interface ChartSettingTemplateMutationResponse {
+  template?: ChartSettingTemplateRecord | undefined;
+  deleted?: boolean | undefined;
+  template_id?: string | undefined;
+  templates: ChartSettingTemplateRecord[];
 }

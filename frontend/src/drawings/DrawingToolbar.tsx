@@ -1,6 +1,7 @@
+import { useEffect, useState } from "react";
 import type { DrawingScopeTarget } from "../store/drawingStore";
 import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
-import type { DrawingToolId, FvgPreset } from "./types";
+import type { DrawingToolId } from "./types";
 
 export interface DrawingToolbarProps {
   activeScope: DrawingScopeTarget | null;
@@ -17,8 +18,9 @@ const TOOL_BUTTONS: readonly ToolButtonDef[] = [
   { id: "trendline", label: "Trendline tool", shortLabel: "TL" },
   { id: "ray", label: "Ray tool", shortLabel: "Ray" },
   { id: "hline", label: "Horizontal line tool", shortLabel: "HL" },
-  { id: "fvg_box", label: "FVG box tool", shortLabel: "FVG" },
-  { id: "order_block", label: "Order block tool", shortLabel: "OB" },
+  { id: "vline", label: "Vertical line tool", shortLabel: "VL" },
+  { id: "rectangle", label: "Rectangle tool", shortLabel: "Rect" },
+  { id: "path", label: "Path tool", shortLabel: "Path" },
   { id: "long_position", label: "Long position tool", shortLabel: "Long" },
   { id: "short_position", label: "Short position tool", shortLabel: "Short" },
   { id: "measure", label: "Measure tool", shortLabel: "Meas" },
@@ -27,12 +29,35 @@ const TOOL_BUTTONS: readonly ToolButtonDef[] = [
 export function DrawingToolbar({ activeScope }: DrawingToolbarProps) {
   const activeTool = useDrawingStore((s) => s.activeTool);
   const magnetEnabled = useDrawingStore((s) => s.magnetEnabled);
-  const fvgPreset = useDrawingStore((s) => s.fvgPreset);
-  const obExtendRight = useDrawingStore((s) => s.obExtendRight);
+  const [ctrlHeld, setCtrlHeld] = useState(false);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Control") {
+        setCtrlHeld(true);
+      }
+    };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Control") {
+        setCtrlHeld(false);
+      }
+    };
+    const handleBlur = () => {
+      setCtrlHeld(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, []);
+
+  const effectiveMagnet = magnetEnabled !== ctrlHeld;
   const setActiveTool = useDrawingStore((s) => s.setActiveTool);
   const toggleMagnet = useDrawingStore((s) => s.toggleMagnet);
-  const setFvgPreset = useDrawingStore((s) => s.setFvgPreset);
-  const toggleObExtendRight = useDrawingStore((s) => s.toggleObExtendRight);
   const undoScope = useDrawingStore((s) => s.undoScope);
   const redoScope = useDrawingStore((s) => s.redoScope);
   const deleteDrawing = useDrawingStore((s) => s.deleteDrawing);
@@ -88,43 +113,16 @@ export function DrawingToolbar({ activeScope }: DrawingToolbarProps) {
         <button
           type="button"
           className={
-            magnetEnabled
+            effectiveMagnet
               ? "drawing-toolbar__btn drawing-toolbar__btn--active"
               : "drawing-toolbar__btn"
           }
           aria-label="Magnet Mode"
-          aria-pressed={magnetEnabled}
-          title="Magnet Mode (OHLC snap)"
+          aria-pressed={effectiveMagnet}
+          title="Magnet Mode (Hold Ctrl to temporarily invert)"
           onClick={() => toggleMagnet()}
         >
           Mag
-        </button>
-
-        <select
-          aria-label="FVG Preset"
-          className="drawing-toolbar__select"
-          value={fvgPreset}
-          title="FVG Direction Preset"
-          onChange={(e) => setFvgPreset(e.target.value as FvgPreset)}
-        >
-          <option value="auto">Auto</option>
-          <option value="bullish">Bull</option>
-          <option value="bearish">Bear</option>
-        </select>
-
-        <button
-          type="button"
-          className={
-            obExtendRight
-              ? "drawing-toolbar__btn drawing-toolbar__btn--active"
-              : "drawing-toolbar__btn"
-          }
-          aria-label="OB Extend Right"
-          aria-pressed={obExtendRight}
-          title="Order Block Extend Right"
-          onClick={() => toggleObExtendRight()}
-        >
-          Ext
         </button>
       </div>
 

@@ -24,13 +24,19 @@ import type {
   BacktestStrategiesResponse,
   BacktestSubmitRequest,
   BarsResponse,
+  ChartSettingTemplateMutationResponse,
+  ChartSettingsPersistedStatePayload,
+  ChartSettingsPersistedStateResponse,
   ContractsResponse,
   DrawingBatchOperation,
   DrawingCommandRequest,
   DrawingCommandResponse,
   DrawingScopeResponse,
+  DrawingTemplateRecord,
+  DrawingTemplateUpsertInput,
   LayoutPayload,
   LayoutRecord,
+  PersistedDrawingType,
   RootSymbol,
   StatusResponse,
   Timeframe,
@@ -496,6 +502,48 @@ export async function clearDrawings(
   );
 }
 
+export async function fetchDrawingTemplates(
+  drawingType?: PersistedDrawingType,
+  signal?: AbortSignal,
+): Promise<{ templates: DrawingTemplateRecord[] }> {
+  const url = drawingType
+    ? `/api/drawings/templates?drawing_type=${encodeURIComponent(drawingType)}`
+    : "/api/drawings/templates";
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<{ templates: DrawingTemplateRecord[] }>(url, opts);
+}
+
+export async function saveDrawingTemplate(
+  input: DrawingTemplateUpsertInput,
+  signal?: AbortSignal,
+): Promise<{ template: DrawingTemplateRecord }> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: input,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<{ template: DrawingTemplateRecord }>("/api/drawings/templates", opts);
+}
+
+export async function deleteDrawingTemplate(
+  templateId: string,
+  signal?: AbortSignal,
+): Promise<{ deleted: boolean; template_id: string }> {
+  const opts: RequestOptions = { method: "DELETE" };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<{ deleted: boolean; template_id: string }>(
+    `/api/drawings/templates/${encodeURIComponent(templateId)}`,
+    opts,
+  );
+}
+
 export async function fetchBacktestStrategies(
   signal?: AbortSignal,
 ): Promise<BacktestStrategiesResponse> {
@@ -796,4 +844,58 @@ export async function callAgentMcpTool(
     opts.signal = signal;
   }
   return apiRequest<AgentMcpCallResponse>("/api/agent/mcp/call", opts);
+}
+
+export async function fetchChartSettings(
+  signal?: AbortSignal,
+): Promise<ChartSettingsPersistedStateResponse> {
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<ChartSettingsPersistedStateResponse>("/api/chart-settings", opts);
+}
+
+export async function saveChartSettingsState(
+  payload: ChartSettingsPersistedStatePayload,
+  signal?: AbortSignal,
+): Promise<ChartSettingsPersistedStateResponse> {
+  const opts: RequestOptions = {
+    method: "PUT",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<ChartSettingsPersistedStateResponse>("/api/chart-settings", opts);
+}
+
+export async function upsertChartSettingTemplate(
+  payload: { name: string; settings: Record<string, unknown> },
+  signal?: AbortSignal,
+): Promise<ChartSettingTemplateMutationResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: payload,
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<ChartSettingTemplateMutationResponse>("/api/chart-settings/templates", opts);
+}
+
+export async function deleteChartSettingTemplate(
+  templateId: string,
+  signal?: AbortSignal,
+): Promise<ChartSettingTemplateMutationResponse> {
+  const opts: RequestOptions = {
+    method: "DELETE",
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<ChartSettingTemplateMutationResponse>(
+    `/api/chart-settings/templates/${encodeURIComponent(templateId)}`,
+    opts,
+  );
 }

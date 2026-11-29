@@ -2,15 +2,20 @@ import { create } from "zustand";
 import {
   ApiError,
   clearDrawings,
+  deleteDrawingTemplate,
   fetchDrawings,
+  fetchDrawingTemplates,
   postDrawingCommand,
   redoDrawingCommand,
+  saveDrawingTemplate,
   undoDrawingCommand,
 } from "../api/client";
 import type {
   DrawingCommandResponse,
   DrawingCreateInput,
   DrawingRecord,
+  DrawingTemplateRecord,
+  DrawingTemplateUpsertInput,
   DrawingUpdateInput,
   RootSymbol,
   WsDrawingsUpdateMessage,
@@ -46,6 +51,8 @@ export interface DrawingStoreState {
   obExtendRight: boolean;
   selectedByScope: Record<string, string | null>;
   scopes: Record<string, DrawingScopeState>;
+  templates: DrawingTemplateRecord[];
+  templatesLoaded: boolean;
   sessionEpoch: number;
   authErrorHandler: AuthErrorHandler | null;
 
@@ -58,6 +65,10 @@ export interface DrawingStoreState {
   setObExtendRight: (extendRight: boolean) => void;
   setSelectedDrawing: (target: DrawingScopeTarget, drawingId: string | null) => void;
   clearError: (target: DrawingScopeTarget) => void;
+
+  loadTemplates: () => Promise<DrawingTemplateRecord[]>;
+  saveTemplate: (input: DrawingTemplateUpsertInput) => Promise<DrawingTemplateRecord | null>;
+  removeTemplate: (templateId: string) => Promise<boolean>;
 
   loadScope: (target: DrawingScopeTarget) => Promise<DrawingScopeState | null>;
   createDrawing: (
@@ -411,6 +422,8 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
     obExtendRight: true,
     selectedByScope: {},
     scopes: {},
+    templates: [],
+    templatesLoaded: false,
     sessionEpoch: 0,
     authErrorHandler: null,
 
@@ -455,6 +468,78 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
     clearError: (target) => {
       const key = buildDrawingScopeKey(target.symbol, target.contractId, target.paneId);
       updateScope(key, target, (prev) => ({ ...prev, error: null }));
+    },
+
+    loadTemplates: async () => {
+      const requestEpoch = get().sessionEpoch;
+      try {
+        const response = await fetchDrawingTemplates();
+        if (get().sessionEpoch !== requestEpoch) {
+          return [];
+        }
+        const templates = Array.isArray(response.templates) ? response.templates : [];
+        set({ templates, templatesLoaded: true });
+        return templates;
+      } catch (err) {
+        if (get().sessionEpoch !== requestEpoch) {
+          return [];
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          get().authErrorHandler?.(err.status, err.detail);
+        }
+        return get().templates;
+      }
+    },
+
+    saveTemplate: async (input) => {
+      const requestEpoch = get().sessionEpoch;
+      try {
+        const response = await saveDrawingTemplate(input);
+        if (get().sessionEpoch !== requestEpoch) {
+          return null;
+        }
+        const saved = response.template;
+        set((state) => {
+          const filtered = state.templates.filter(
+            (t) =>
+              t.id !== saved.id &&
+              !(t.drawing_type === saved.drawing_type && t.name === saved.name),
+          );
+          const next = [...filtered, saved].sort((a, b) => a.name.localeCompare(b.name));
+          return { templates: next, templatesLoaded: true };
+        });
+        return saved;
+      } catch (err) {
+        if (get().sessionEpoch !== requestEpoch) {
+          return null;
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          get().authErrorHandler?.(err.status, err.detail);
+        }
+        return null;
+      }
+    },
+
+    removeTemplate: async (templateId) => {
+      const requestEpoch = get().sessionEpoch;
+      try {
+        await deleteDrawingTemplate(templateId);
+        if (get().sessionEpoch !== requestEpoch) {
+          return false;
+        }
+        set((state) => ({
+          templates: state.templates.filter((t) => t.id !== templateId),
+        }));
+        return true;
+      } catch (err) {
+        if (get().sessionEpoch !== requestEpoch) {
+          return false;
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          get().authErrorHandler?.(err.status, err.detail);
+        }
+        return false;
+      }
     },
 
     loadScope: async (target) => {
@@ -653,6 +738,8 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
         obExtendRight: true,
         selectedByScope: {},
         scopes: {},
+        templates: [],
+        templatesLoaded: false,
         sessionEpoch: state.sessionEpoch + 1,
       }));
     },

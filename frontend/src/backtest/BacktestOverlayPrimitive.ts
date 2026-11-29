@@ -318,6 +318,19 @@ class BacktestOverlayRenderer implements IPrimitivePaneRenderer {
       if (snap.showAgentBoxes) {
         for (const item of snap.projectedAgentBoxes) {
           const { box, x1, x2, yTop, yBottom, yMid } = item;
+          if (box.kind === "session_break") {
+            context.save();
+            context.globalAlpha = box.isPreview ? 0.45 : 0.72;
+            context.setLineDash([4, 4]);
+            context.strokeStyle = box.color ?? "#3b82f6";
+            context.lineWidth = 1;
+            context.beginPath();
+            context.moveTo(x1, 0);
+            context.lineTo(x1, clipH);
+            context.stroke();
+            context.restore();
+            continue;
+          }
           const minX = Math.min(x1, x2);
           const width = Math.max(4, Math.abs(x2 - x1));
           const minY = Math.min(yTop, yBottom);
@@ -581,6 +594,19 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
     if (this._showAgentBoxes) {
       for (const box of this._agentBoxes) {
         const x1 = projectTimeToX(box.start_time, timeScale, this._bars, this._timeframeSec);
+        if (box.kind === "session_break") {
+          if (x1 !== null) {
+            nextAgentBoxes.push({
+              box,
+              x1,
+              x2: x1,
+              yTop: 0,
+              yBottom: 0,
+              yMid: null,
+            });
+          }
+          continue;
+        }
         const x2 = projectTimeToX(box.end_time, timeScale, this._bars, this._timeframeSec);
         const yTop = series.priceToCoordinate(box.top);
         const yBottom = series.priceToCoordinate(box.bottom);

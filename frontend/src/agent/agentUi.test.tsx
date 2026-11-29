@@ -468,9 +468,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("provides all 8 Tier 1 RuleSpec presets and filters outputs strictly by replayCursorTime", () => {
+  it("provides all 9 Tier 1 RuleSpec presets and filters outputs strictly by replayCursorTime", () => {
     /**
-     * Contract: AGENT_RULE_PRESETS covers all 8 backend RuleSpec detection_rule.kind values with
+     * Contract: AGENT_RULE_PRESETS covers all 9 backend RuleSpec detection_rule.kind values with
      * spec_version='1.0', and filterAgentOutputsByReplayCursor clamps lines, markers, and boxes
      * strictly at cursorTime without future leakage.
      * Defect caught: Missing preset rule kinds or future FVG/OB/RSI points leaking into replay view.
@@ -482,6 +482,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       "liquidity_sweep",
       "ema",
       "session_vwap",
+      "session_breaks",
       "rsi",
       "ema_crossover",
       "price_threshold",

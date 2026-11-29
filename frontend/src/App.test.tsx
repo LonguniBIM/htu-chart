@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api/client";
 import type {
@@ -297,6 +297,24 @@ vi.mock("./api/client", async (importOriginal) => {
       redoDrawingCommandMock(symbol, request, signal),
     clearDrawings: (symbol: RootSymbol, params: unknown, signal?: AbortSignal) =>
       clearDrawingsMock(symbol, params, signal),
+    fetchChartSettings: () =>
+      Promise.resolve({
+        settings: null,
+        custom_timeframes: [],
+        crosshair_magnet_locked: false,
+        hide_bar_marks: false,
+        templates: [],
+      }),
+    saveChartSettingsState: () =>
+      Promise.resolve({
+        settings: null,
+        custom_timeframes: [],
+        crosshair_magnet_locked: false,
+        hide_bar_marks: false,
+        templates: [],
+      }),
+    upsertChartSettingTemplate: () => Promise.resolve({ templates: [] }),
+    deleteChartSettingTemplate: () => Promise.resolve({ deleted: true, templates: [] }),
   };
 });
 
@@ -2419,11 +2437,21 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     expect(grid.getAttribute("data-pane-count")).toBe("4");
 
     // Interval sync is ON by default -> changing pane-1 timeframe updates all 4 panes
-    fireEvent.change(screen.getByLabelText("pane-1 timeframe"), {
-      target: { value: "15m" },
-    });
-    expect((screen.getByLabelText("pane-2 timeframe") as HTMLSelectElement).value).toBe("15m");
-    expect((screen.getByLabelText("pane-4 timeframe") as HTMLSelectElement).value).toBe("15m");
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "pane-1 timeframe" })).getByRole("button", {
+        name: "15m",
+      }),
+    );
+    expect(
+      within(screen.getByRole("group", { name: "pane-2 timeframe" }))
+        .getByRole("button", { name: "15m" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      within(screen.getByRole("group", { name: "pane-4 timeframe" }))
+        .getByRole("button", { name: "15m" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
 
     // Enable Symbol sync -> changing pane-1 symbol updates all panes
     fireEvent.click(screen.getByRole("switch", { name: "Sync Symbol" }));

@@ -30,6 +30,8 @@ _PANE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _VALID_DRAWING_ACTORS = frozenset({"user", "agent"})
 MAX_DRAWINGS_PER_SCOPE = 500
+MAX_DRAWING_TEMPLATES = 200
+MAX_CHART_SETTING_TEMPLATES = 200
 MAX_UNDO_HISTORY = 100
 MAX_IDEMPOTENCY_ENTRIES_PER_SCOPE = 500
 DEFAULT_LAYOUT_ID = "layout-4-future"
@@ -243,6 +245,31 @@ class ScopeLimitError(DrawingStoreError):
         super().__init__(
             f"Drawing scope limit exceeded ({resulting_count} > {limit})"
         )
+
+
+@dataclass(frozen=True)
+class DrawingTemplateRecord:
+    """Persisted named drawing style/metadata template record."""
+
+    id: str
+    name: str
+    drawing_type: str
+    style: dict[str, Any]
+    metadata: dict[str, Any]
+    created_at_utc: int
+    updated_at_utc: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize template record to API dictionary shape."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "drawing_type": self.drawing_type,
+            "style": dict(self.style),
+            "metadata": dict(self.metadata),
+            "created_at_utc": self.created_at_utc,
+            "updated_at_utc": self.updated_at_utc,
+        }
 
 
 @dataclass(frozen=True)
@@ -526,6 +553,59 @@ class SqliteStore:
                 created_at_utc INTEGER NOT NULL,
                 PRIMARY KEY (symbol, contract_id, pane_id, idempotency_key)
             );
+
+            CREATE TABLE IF NOT EXISTS drawing_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                drawing_type TEXT NOT NULL,
+                style_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at_utc INTEGER NOT NULL,
+                updated_at_utc INTEGER NOT NULL,
+                UNIQUE(drawing_type, name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_drawing_templates_type_name
+                ON drawing_templates (drawing_type ASC, name ASC);
+
+            CREATE TABLE IF NOT EXISTS user_preferences (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at_utc INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chart_setting_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                settings_json TEXT NOT NULL,
+                created_at_utc INTEGER NOT NULL,
+                updated_at_utc INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chart_setting_templates_name
+                ON chart_setting_templates (name ASC);
+
+            CREATE TABLE IF NOT EXISTS agent_indicators (
+                workspace_id TEXT NOT NULL,
+                pane_id TEXT NOT NULL,
+                indicator_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                spec_digest TEXT NOT NULL,
+                confirmation_timing TEXT NOT NULL,
+                repaint_allowed INTEGER NOT NULL,
+                rule_spec_json TEXT,
+                code TEXT,
+                params_json TEXT NOT NULL,
+                cached_outputs_json TEXT NOT NULL,
+                scope_json TEXT NOT NULL,
+                resolved_contract_id TEXT,
+                applied_at_utc INTEGER NOT NULL,
+                PRIMARY KEY (workspace_id, pane_id, indicator_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_indicators_ws
+                ON agent_indicators (workspace_id ASC, pane_id ASC, applied_at_utc ASC);
             """
         )
         conn.commit()
@@ -3132,4 +3212,472 @@ class SqliteStore:
             actor=actor,
             request_fingerprint=request_fingerprint,
             idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _row_to_drawing_template(row: sqlite3.Row) -> DrawingTemplateRecord:
+        return DrawingTemplateRecord(
+            id=str(row["id"]),
+            name=str(row["name"]),
+            drawing_type=str(row["drawing_type"]),
+            style=json.loads(str(row["style_json"])),
+            metadata=json.loads(str(row["metadata_json"])),
+            created_at_utc=int(row["created_at_utc"]),
+            updated_at_utc=int(row["updated_at_utc"]),
+        )
+
+    def _list_drawing_templates_sync(
+        self, drawing_type: str | None = None
+    ) -> list[DrawingTemplateRecord]:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            if drawing_type is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, name, drawing_type, style_json, metadata_json, created_at_utc, updated_at_utc
+                    FROM drawing_templates
+                    WHERE drawing_type = ?
+                    ORDER BY name ASC, id ASC
+                    """,
+                    (drawing_type,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, name, drawing_type, style_json, metadata_json, created_at_utc, updated_at_utc
+                    FROM drawing_templates
+                    ORDER BY drawing_type ASC, name ASC, id ASC
+                    """
+                ).fetchall()
+            return [self._row_to_drawing_template(row) for row in rows]
+
+    async def list_drawing_templates(
+        self, drawing_type: str | None = None
+    ) -> list[DrawingTemplateRecord]:
+        """List saved drawing style/metadata templates, optionally filtered by drawing_type."""
+        return await asyncio.to_thread(self._list_drawing_templates_sync, drawing_type)
+
+    def _upsert_drawing_template_sync(
+        self,
+        *,
+        name: str,
+        drawing_type: str,
+        style: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> DrawingTemplateRecord:
+        clean_name = _validate_non_empty_str(name, "template.name")
+        clean_type = _validate_non_empty_str(drawing_type, "template.drawing_type")
+        style_json = json.dumps(style, allow_nan=False, separators=(",", ":"))
+        metadata_json = json.dumps(metadata, allow_nan=False, separators=(",", ":"))
+        now_ts = int(datetime.now(UTC).timestamp())
+
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                existing = conn.execute(
+                    """
+                    SELECT id, created_at_utc
+                    FROM drawing_templates
+                    WHERE drawing_type = ? AND name = ?
+                    """,
+                    (clean_type, clean_name),
+                ).fetchone()
+                if existing is not None:
+                    template_id = str(existing["id"])
+                    created_at_utc = int(existing["created_at_utc"])
+                    conn.execute(
+                        """
+                        UPDATE drawing_templates
+                        SET style_json = ?, metadata_json = ?, updated_at_utc = ?
+                        WHERE id = ?
+                        """,
+                        (style_json, metadata_json, now_ts, template_id),
+                    )
+                else:
+                    count_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM drawing_templates"
+                    ).fetchone()
+                    current_count = int(count_row["cnt"]) if count_row else 0
+                    if current_count >= MAX_DRAWING_TEMPLATES:
+                        raise ScopeLimitError(MAX_DRAWING_TEMPLATES, current_count + 1)
+                    template_id = f"tpl-{uuid.uuid4().hex[:16]}"
+                    created_at_utc = now_ts
+                    conn.execute(
+                        """
+                        INSERT INTO drawing_templates (
+                            id, name, drawing_type, style_json, metadata_json,
+                            created_at_utc, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            template_id,
+                            clean_name,
+                            clean_type,
+                            style_json,
+                            metadata_json,
+                            created_at_utc,
+                            now_ts,
+                        ),
+                    )
+                conn.commit()
+                return DrawingTemplateRecord(
+                    id=template_id,
+                    name=clean_name,
+                    drawing_type=clean_type,
+                    style=dict(style),
+                    metadata=dict(metadata),
+                    created_at_utc=created_at_utc,
+                    updated_at_utc=now_ts,
+                )
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def upsert_drawing_template(
+        self,
+        *,
+        name: str,
+        drawing_type: str,
+        style: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> DrawingTemplateRecord:
+        """Create or update a named drawing template keyed by (drawing_type, name)."""
+        return await asyncio.to_thread(
+            self._upsert_drawing_template_sync,
+            name=name,
+            drawing_type=drawing_type,
+            style=style,
+            metadata=metadata,
+        )
+
+    def _delete_drawing_template_sync(self, template_id: str) -> bool:
+        clean_id = _validate_non_empty_str(template_id, "template_id")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            cur = conn.execute(
+                "DELETE FROM drawing_templates WHERE id = ?",
+                (clean_id,),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    async def delete_drawing_template(self, template_id: str) -> bool:
+        """Delete a saved drawing template by ID."""
+        return await asyncio.to_thread(self._delete_drawing_template_sync, template_id)
+
+    def _get_user_preference_sync(self, key: str) -> dict[str, Any] | None:
+        clean_key = _validate_non_empty_str(key, "key")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            row = conn.execute(
+                "SELECT value_json FROM user_preferences WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        parsed = json.loads(str(row["value_json"]))
+        return dict(parsed) if isinstance(parsed, dict) else None
+
+    async def get_user_preference(self, key: str) -> dict[str, Any] | None:
+        """Read a JSON preference object by key."""
+        return await asyncio.to_thread(self._get_user_preference_sync, key)
+
+    def _upsert_user_preference_sync(
+        self, key: str, value: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        clean_key = _validate_non_empty_str(key, "key")
+        clean_val = dict(value)
+        value_json = json.dumps(clean_val, allow_nan=False, separators=(",", ":"))
+        now_ts = self._now_utc()
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO user_preferences (key, value_json, updated_at_utc)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (clean_key, value_json, now_ts),
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        return clean_val
+
+    async def upsert_user_preference(
+        self, key: str, value: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Persist a JSON preference object keyed by name."""
+        return await asyncio.to_thread(self._upsert_user_preference_sync, key, value)
+
+    @staticmethod
+    def _row_to_chart_setting_template(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "settings": json.loads(str(row["settings_json"])),
+            "created_at_utc": int(row["created_at_utc"]),
+            "updated_at_utc": int(row["updated_at_utc"]),
+        }
+
+    def _list_chart_setting_templates_sync(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT id, name, settings_json, created_at_utc, updated_at_utc
+                FROM chart_setting_templates
+                ORDER BY LOWER(name) ASC, created_at_utc ASC
+                """
+            ).fetchall()
+        return [self._row_to_chart_setting_template(r) for r in rows]
+
+    async def list_chart_setting_templates(self) -> list[dict[str, Any]]:
+        """List saved Chart Settings templates ordered by name."""
+        return await asyncio.to_thread(self._list_chart_setting_templates_sync)
+
+    def _upsert_chart_setting_template_sync(
+        self, name: str, settings: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        clean_name = _validate_non_empty_str(name, "name")
+        if len(clean_name) > 64:
+            raise ValueError("Template name must be at most 64 characters")
+        clean_settings = dict(settings)
+        settings_json = json.dumps(clean_settings, allow_nan=False, separators=(",", ":"))
+        now_ts = self._now_utc()
+
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                existing = conn.execute(
+                    """
+                    SELECT id, created_at_utc
+                    FROM chart_setting_templates
+                    WHERE LOWER(name) = LOWER(?)
+                    """,
+                    (clean_name,),
+                ).fetchone()
+                if existing is not None:
+                    template_id = str(existing["id"])
+                    created_at_utc = int(existing["created_at_utc"])
+                    conn.execute(
+                        """
+                        UPDATE chart_setting_templates
+                        SET name = ?, settings_json = ?, updated_at_utc = ?
+                        WHERE id = ?
+                        """,
+                        (clean_name, settings_json, now_ts, template_id),
+                    )
+                else:
+                    count_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM chart_setting_templates"
+                    ).fetchone()
+                    current_count = int(count_row["cnt"]) if count_row else 0
+                    if current_count >= MAX_CHART_SETTING_TEMPLATES:
+                        raise ScopeLimitError(MAX_CHART_SETTING_TEMPLATES, current_count + 1)
+                    template_id = f"chart-tpl-{uuid.uuid4().hex[:16]}"
+                    created_at_utc = now_ts
+                    conn.execute(
+                        """
+                        INSERT INTO chart_setting_templates (
+                            id, name, settings_json, created_at_utc, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (template_id, clean_name, settings_json, created_at_utc, now_ts),
+                    )
+                conn.commit()
+                return {
+                    "id": template_id,
+                    "name": clean_name,
+                    "settings": clean_settings,
+                    "created_at_utc": created_at_utc,
+                    "updated_at_utc": now_ts,
+                }
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def upsert_chart_setting_template(
+        self, name: str, settings: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Create or update a named Chart Settings template (case-insensitive name match)."""
+        return await asyncio.to_thread(
+            self._upsert_chart_setting_template_sync, name, settings
+        )
+
+    def _delete_chart_setting_template_sync(self, template_id: str) -> bool:
+        clean_id = _validate_non_empty_str(template_id, "template_id")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            cur = conn.execute(
+                "DELETE FROM chart_setting_templates WHERE id = ?",
+                (clean_id,),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    async def delete_chart_setting_template(self, template_id: str) -> bool:
+        """Delete a saved Chart Settings template by ID."""
+        return await asyncio.to_thread(self._delete_chart_setting_template_sync, template_id)
+
+    def _list_agent_indicators_sync(self, workspace_id: str) -> list[dict[str, Any]]:
+        clean_ws = _validate_non_empty_str(workspace_id, "workspace_id")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT workspace_id, pane_id, indicator_id, name, tier, spec_digest,
+                       confirmation_timing, repaint_allowed, rule_spec_json, code,
+                       params_json, cached_outputs_json, scope_json,
+                       resolved_contract_id, applied_at_utc
+                FROM agent_indicators
+                WHERE workspace_id = ?
+                ORDER BY applied_at_utc ASC, indicator_id ASC
+                """,
+                (clean_ws,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            rule_raw = row["rule_spec_json"]
+            out.append(
+                {
+                    "workspace_id": str(row["workspace_id"]),
+                    "pane_id": str(row["pane_id"]),
+                    "indicator_id": str(row["indicator_id"]),
+                    "name": str(row["name"]),
+                    "tier": str(row["tier"]),
+                    "spec_digest": str(row["spec_digest"]),
+                    "confirmation_timing": str(row["confirmation_timing"]),
+                    "repaint_allowed": bool(int(row["repaint_allowed"])),
+                    "rule_spec": json.loads(str(rule_raw)) if rule_raw is not None else None,
+                    "code": str(row["code"]) if row["code"] is not None else None,
+                    "params": json.loads(str(row["params_json"])),
+                    "cached_outputs": json.loads(str(row["cached_outputs_json"])),
+                    "scope": json.loads(str(row["scope_json"])),
+                    "resolved_contract_id": (
+                        str(row["resolved_contract_id"])
+                        if row["resolved_contract_id"] is not None
+                        else None
+                    ),
+                    "applied_at_utc": int(row["applied_at_utc"]),
+                }
+            )
+        return out
+
+    async def list_agent_indicators(self, workspace_id: str) -> list[dict[str, Any]]:
+        """List persisted active Agent indicators for a workspace."""
+        return await asyncio.to_thread(self._list_agent_indicators_sync, workspace_id)
+
+    def _upsert_agent_indicator_sync(
+        self, workspace_id: str, pane_id: str, record: Mapping[str, Any]
+    ) -> None:
+        clean_ws = _validate_non_empty_str(workspace_id, "workspace_id")
+        clean_pane = _validate_non_empty_str(pane_id, "pane_id")
+        clean_id = _validate_non_empty_str(str(record["indicator_id"]), "indicator_id")
+        rule_spec = record.get("rule_spec")
+        rule_spec_json = (
+            json.dumps(rule_spec, allow_nan=False, separators=(",", ":"))
+            if rule_spec is not None
+            else None
+        )
+        params_json = json.dumps(
+            dict(record.get("params") or {}), allow_nan=False, separators=(",", ":")
+        )
+        cached_outputs_json = json.dumps(
+            dict(record.get("cached_outputs") or {"lines": [], "markers": [], "boxes": []}),
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        scope_json = json.dumps(
+            list(record.get("scope") or []), allow_nan=False, separators=(",", ":")
+        )
+        resolved_cid = record.get("resolved_contract_id")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO agent_indicators (
+                        workspace_id, pane_id, indicator_id, name, tier, spec_digest,
+                        confirmation_timing, repaint_allowed, rule_spec_json, code,
+                        params_json, cached_outputs_json, scope_json,
+                        resolved_contract_id, applied_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(workspace_id, pane_id, indicator_id) DO UPDATE SET
+                        name = excluded.name,
+                        tier = excluded.tier,
+                        spec_digest = excluded.spec_digest,
+                        confirmation_timing = excluded.confirmation_timing,
+                        repaint_allowed = excluded.repaint_allowed,
+                        rule_spec_json = excluded.rule_spec_json,
+                        code = excluded.code,
+                        params_json = excluded.params_json,
+                        cached_outputs_json = excluded.cached_outputs_json,
+                        scope_json = excluded.scope_json,
+                        resolved_contract_id = excluded.resolved_contract_id,
+                        applied_at_utc = excluded.applied_at_utc
+                    """,
+                    (
+                        clean_ws,
+                        clean_pane,
+                        clean_id,
+                        str(record["name"]),
+                        str(record["tier"]),
+                        str(record["spec_digest"]),
+                        str(record["confirmation_timing"]),
+                        int(bool(record.get("repaint_allowed", False))),
+                        rule_spec_json,
+                        str(record["code"]) if record.get("code") is not None else None,
+                        params_json,
+                        cached_outputs_json,
+                        scope_json,
+                        str(resolved_cid) if resolved_cid is not None else None,
+                        int(record["applied_at_utc"]),
+                    ),
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def upsert_agent_indicator(
+        self, workspace_id: str, pane_id: str, record: Mapping[str, Any]
+    ) -> None:
+        """Persist or update an active Agent indicator for a workspace pane."""
+        await asyncio.to_thread(
+            self._upsert_agent_indicator_sync, workspace_id, pane_id, record
+        )
+
+    def _delete_agent_indicator_sync(
+        self, workspace_id: str, pane_id: str, indicator_id: str
+    ) -> bool:
+        clean_ws = _validate_non_empty_str(workspace_id, "workspace_id")
+        clean_pane = _validate_non_empty_str(pane_id, "pane_id")
+        clean_id = _validate_non_empty_str(indicator_id, "indicator_id")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            cur = conn.execute(
+                """
+                DELETE FROM agent_indicators
+                WHERE workspace_id = ? AND pane_id = ? AND indicator_id = ?
+                """,
+                (clean_ws, clean_pane, clean_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    async def delete_agent_indicator(
+        self, workspace_id: str, pane_id: str, indicator_id: str
+    ) -> bool:
+        """Remove a persisted Agent indicator for a workspace pane."""
+        return await asyncio.to_thread(
+            self._delete_agent_indicator_sync, workspace_id, pane_id, indicator_id
         )

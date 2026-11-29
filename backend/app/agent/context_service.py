@@ -7,6 +7,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import math
 import re
 import uuid
@@ -29,12 +30,14 @@ from app.engine.ohlcv import (
     validate_query_timestamp,
 )
 from app.engine.session_calendar import (
-    TIMEFRAME_SECONDS,
+    TOPSTEP_UNITS,
     assign_bucket_open_utc,
     bucket_bounds,
     bucket_open_utc,
     is_bar_closed,
     normalize_timeframe,
+    resolve_resample_source,
+    timeframe_seconds,
 )
 from app.services.command_service import BatchOperation, CommandService, DrawingCommandRequest
 from app.services.ws_broadcaster import WsBroadcaster
@@ -43,6 +46,8 @@ from app.storage.sqlite_store import DEFAULT_LAYOUT_PANES, CoverageInterval, Sql
 
 _WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _PANE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+logger = logging.getLogger(__name__)
+_MAX_PERSISTED_CUSTOM_OUTPUT_BYTES = 262_144
 _OBJECT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _INDICATOR_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _PNG_DATA_URL_PREFIX = "data:image/png;base64,"
@@ -416,7 +421,7 @@ def _resample_source_bars(
     for b_open, bar in zip(buckets, ordered, strict=True):
         grouped.setdefault(b_open, []).append(bar)
 
-    src_sec = TIMEFRAME_SECONDS.get(source_tf, 60)
+    src_sec = timeframe_seconds(source_tf)
     eff_now = effective_cursor + src_sec
     out: list[OHLCVBar] = []
     for b_open, items in grouped.items():
@@ -545,6 +550,64 @@ class ChartContextService:
             context_revision=1,
             updated_at_utc=self._now_utc(),
         )
+        persisted_indicators = await self._sqlite_store.list_agent_indicators(norm_ws)
+        for row in persisted_indicators:
+            try:
+                tier_val: Literal["rule_spec", "custom_code"] = (
+                    "custom_code" if row.get("tier") == "custom_code" else "rule_spec"
+                )
+                restored_rule: RuleSpec | None = None
+                if tier_val == "rule_spec" and row.get("rule_spec") is not None:
+                    restored_rule = RuleSpec.model_validate(row["rule_spec"])
+                scope_raw = row.get("scope") or []
+                if isinstance(scope_raw, list) and len(scope_raw) == 4:
+                    restored_scope: tuple[str, str | None, str, bool] = (
+                        str(scope_raw[0]),
+                        str(scope_raw[1]) if scope_raw[1] is not None else None,
+                        str(scope_raw[2]),
+                        bool(scope_raw[3]),
+                    )
+                else:
+                    p_state = ws.panes.get(str(row["pane_id"]))
+                    restored_scope = (
+                        p_state.scope_key() if p_state is not None else ("MES", None, "5m", False)
+                    )
+                timing_val: Literal["on_bar_close", "intrabar"] = (
+                    "intrabar"
+                    if row.get("confirmation_timing") == "intrabar"
+                    else "on_bar_close"
+                )
+                rec = ActiveIndicatorRecord(
+                    indicator_id=str(row["indicator_id"]),
+                    name=str(row["name"]),
+                    tier=tier_val,
+                    spec_digest=str(row["spec_digest"]),
+                    confirmation_timing=timing_val,
+                    repaint_allowed=bool(row.get("repaint_allowed", False)),
+                    rule_spec=restored_rule,
+                    code=row.get("code"),
+                    params=dict(row.get("params") or {}),
+                    cached_outputs=(
+                        dict(
+                            row.get("cached_outputs")
+                            or {"lines": [], "markers": [], "boxes": []}
+                        )
+                        if tier_val == "custom_code"
+                        else {"lines": [], "markers": [], "boxes": []}
+                    ),
+                    applied_at_utc=int(row["applied_at_utc"]),
+                    scope_key=restored_scope,
+                    resolved_contract_id=row.get("resolved_contract_id"),
+                )
+                ws.active_indicators.setdefault(str(row["pane_id"]), {})[
+                    rec.indicator_id
+                ] = rec
+            except Exception as exc:
+                logger.warning(
+                    "Skipping invalid persisted agent indicator %s: %s",
+                    row.get("indicator_id"),
+                    exc,
+                )
         self._workspaces[norm_ws] = ws
         return ws
 
@@ -650,8 +713,11 @@ class ChartContextService:
         effective_cursor: int | None,
     ) -> tuple[list[OHLCVBar], dict[str, Any]]:
         norm_tf = normalize_timeframe(timeframe)
-        source_tf = normalize_timeframe(resample_from) if resample_from else norm_tf
-        is_resampled = bool(resample_from and source_tf != norm_tf)
+        eff_resample_from = resample_from
+        if not eff_resample_from and norm_tf not in TOPSTEP_UNITS:
+            eff_resample_from = resolve_resample_source(norm_tf)
+        source_tf = normalize_timeframe(eff_resample_from) if eff_resample_from else norm_tf
+        is_resampled = bool(eff_resample_from and source_tf != norm_tf)
         if is_resampled:
             validate_resample_path(source_tf, norm_tf)
 
@@ -764,8 +830,8 @@ class ChartContextService:
                 )
         elif effective_cursor is not None:
             aligned_start = bucket_open_utc(start_time, norm_tf) if start_time is not None else None
-            src_sec = max(1, TIMEFRAME_SECONDS.get(source_tf, 60))
-            dst_sec = max(1, TIMEFRAME_SECONDS[norm_tf])
+            src_sec = max(1, timeframe_seconds(source_tf))
+            dst_sec = max(1, timeframe_seconds(norm_tf))
             source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
             source_limit = max(
                 limit,
@@ -1132,8 +1198,18 @@ class ChartContextService:
                 pane_inds = ws.active_indicators.get(pid)
                 if pane_inds:
                     for ind_id in list(pane_inds.keys()):
-                        if pane_inds[ind_id].scope_key != new_scope:
+                        rec = pane_inds[ind_id]
+                        if rec.scope_key != new_scope:
+                            if new_scope[1] is None and (
+                                rec.scope_key[0],
+                                rec.scope_key[2],
+                                rec.scope_key[3],
+                            ) == (new_scope[0], new_scope[2], new_scope[3]):
+                                continue
                             pane_inds.pop(ind_id, None)
+                            await self._sqlite_store.delete_agent_indicator(
+                                ws.workspace_id, pid, ind_id
+                            )
 
             ws.context_revision += 1
             ws.updated_at_utc = self._now_utc()
@@ -2336,6 +2412,35 @@ class ChartContextService:
                 resolved_contract_id=eff_contract,
             )
             ws.active_indicators.setdefault(pane.pane_id, {})[eff_ind_id] = record
+            persisted_outputs: dict[str, Any] = {"lines": [], "markers": [], "boxes": []}
+            if tier == "custom_code":
+                try:
+                    encoded_outputs = json.dumps(
+                        filtered, allow_nan=False, separators=(",", ":")
+                    )
+                    if len(encoded_outputs.encode("utf-8")) <= _MAX_PERSISTED_CUSTOM_OUTPUT_BYTES:
+                        persisted_outputs = filtered
+                except (TypeError, ValueError):
+                    persisted_outputs = {"lines": [], "markers": [], "boxes": []}
+            await self._sqlite_store.upsert_agent_indicator(
+                norm_ws,
+                pane.pane_id,
+                {
+                    "indicator_id": eff_ind_id,
+                    "name": eff_name,
+                    "tier": tier,
+                    "spec_digest": computed_digest,
+                    "confirmation_timing": eff_timing,
+                    "repaint_allowed": eff_repaint,
+                    "rule_spec": parsed.model_dump(mode="json") if parsed is not None else None,
+                    "code": norm_code,
+                    "params": clean_params,
+                    "cached_outputs": persisted_outputs,
+                    "scope": list(record.scope_key),
+                    "resolved_contract_id": eff_contract,
+                    "applied_at_utc": applied_ts,
+                },
+            )
             ws.context_revision += 1
             ws.updated_at_utc = applied_ts
             context_rev = ws.context_revision
@@ -2389,6 +2494,9 @@ class ChartContextService:
                     f"Indicator {eff_ind_id!r} not found on pane {pane.pane_id!r}"
                 )
             pane_inds.pop(eff_ind_id)
+            await self._sqlite_store.delete_agent_indicator(
+                norm_ws, pane.pane_id, eff_ind_id
+            )
             ws.context_revision += 1
             ws.updated_at_utc = self._now_utc()
             context_rev = ws.context_revision

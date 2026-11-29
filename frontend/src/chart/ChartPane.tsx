@@ -27,12 +27,17 @@ import {
 import { ApiError, fetchBars } from "../api/client";
 import { scheduleRetry } from "../api/retryTimer";
 import {
+  DEFAULT_DISPLAY_TIMEFRAMES,
   ROOT_SYMBOLS,
-  TIMEFRAMES,
+  formatTimeframeLabel,
   isLiveWsTimeframe,
+  parseCustomInterval,
+  type AgentActiveIndicator,
   type AgentOverlayBox,
   type AgentVisibleTimeRange,
   type BarsQuality,
+  type DrawingTemplateRecord,
+  type DrawingUpdateInput,
   type OhlcvBar,
   type PaneConfig,
   type RootSymbol,
@@ -41,20 +46,27 @@ import {
 import type { MarketWsClient } from "../api/wsClient";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { useBacktestStore } from "../backtest/backtestStore";
+import { DrawingContextMenu, DrawingSettingsDialog } from "../drawings/DrawingContextMenu";
+import { DrawingObjectToolbar } from "../drawings/DrawingObjectToolbar";
 import { DrawingsOverlayPrimitive } from "../drawings/DrawingsOverlayPrimitive";
 import {
   MIN_DRAWING_TIMESTAMP_SEC,
-  TIMEFRAME_SECONDS,
   clampPositionAnchors,
+  constrainPointTo45Deg,
+  getTimeframeSeconds,
   snapPriceToTick,
   snapToNearestOhlc,
+  timeToX,
   xToTime,
 } from "../drawings/geometry";
 import {
   INSTRUMENT_SPECS,
+  extractTemplateMetadata,
   type DrawingAnchor,
   type DrawingDraft,
+  type DrawingMetadataConfig,
   type DrawingRecord,
+  type DrawingStyleConfig,
 } from "../drawings/types";
 import type { ChartPaneSyncHandle, LayoutSyncController } from "../layout/syncController";
 import {
@@ -71,6 +83,18 @@ import {
   useDrawingStore,
   type DrawingScopeTarget,
 } from "../store/drawingStore";
+import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
+import { ChartSettingsDialog } from "./ChartSettingsDialog";
+import {
+  DEFAULT_CHART_SETTINGS,
+  formatChartTimestamp,
+  formatTickMarkTimestamp,
+  resolvePrecisionFormat,
+  useChartSettingsStore,
+  type ChartCrosshairStyle,
+  type ChartScaleMode,
+  type ChartSettings,
+} from "./chartSettingsStore";
 import {
   PaneFetchCoordinator,
   appendBoundedWsBar,
@@ -97,7 +121,41 @@ export interface ChartPaneProps {
 
 const SNAPSHOT_RETRY_BACKOFF_MS = [1500, 3000, 6000] as const;
 
-function toCandleDatum(bar: OhlcvBar): CandlestickData<UTCTimestamp> {
+const LWC_SCALE_MODE_MAP: Record<ChartScaleMode, number> = {
+  normal: 0,
+  logarithmic: 1,
+  percentage: 2,
+  indexed_to_100: 3,
+};
+
+const LWC_LINE_STYLE_MAP: Record<ChartCrosshairStyle, number> = {
+  solid: 0,
+  dotted: 1,
+  dashed: 2,
+};
+
+function toCandleDatum(
+  bar: OhlcvBar,
+  prevClose: number | null = null,
+  settings: ChartSettings = DEFAULT_CHART_SETTINGS,
+): CandlestickData<UTCTimestamp> {
+  if (settings.symbol.colorBarsOnPrevClose && prevClose !== null) {
+    const isUp = bar.close >= prevClose;
+    return {
+      time: bar.time as UTCTimestamp,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      color: settings.symbol.bodyVisible
+        ? isUp
+          ? settings.symbol.bodyUpColor
+          : settings.symbol.bodyDownColor
+        : "transparent",
+      borderColor: isUp ? settings.symbol.borderUpColor : settings.symbol.borderDownColor,
+      wickColor: isUp ? settings.symbol.wickUpColor : settings.symbol.wickDownColor,
+    };
+  }
   return {
     time: bar.time as UTCTimestamp,
     open: bar.open,
@@ -105,6 +163,15 @@ function toCandleDatum(bar: OhlcvBar): CandlestickData<UTCTimestamp> {
     low: bar.low,
     close: bar.close,
   };
+}
+
+function buildCandleSeriesData(
+  bars: readonly OhlcvBar[],
+  settings: ChartSettings,
+): CandlestickData<UTCTimestamp>[] {
+  return bars.map((bar, index) =>
+    toCandleDatum(bar, index > 0 ? bars[index - 1]!.close : null, settings),
+  );
 }
 
 function toVolumeDatum(bar: OhlcvBar): HistogramData<UTCTimestamp> {
@@ -115,20 +182,79 @@ function toVolumeDatum(bar: OhlcvBar): HistogramData<UTCTimestamp> {
   };
 }
 
+interface FormatLegendOptions {
+  contractId?: string | null | undefined;
+  prevClose?: number | null | undefined;
+  settings?: ChartSettings | undefined;
+  indicators?: readonly AgentActiveIndicator[] | undefined;
+  precisionDigits?: number | undefined;
+}
+
 function formatLegendText(
   symbol: RootSymbol,
   timeframe: Timeframe,
   bar: { open: number; high: number; low: number; close: number; volume?: number } | null,
+  options?: FormatLegendOptions,
 ): string {
-  if (bar === null) {
-    return `${symbol} · ${timeframe} · --`;
+  const settings = options?.settings ?? DEFAULT_CHART_SETTINGS;
+  const statusLine = settings.statusLine;
+  const digits = options?.precisionDigits ?? 2;
+  const titleText = statusLine.showTitle
+    ? statusLine.titleMode === "symbol_contract" && options?.contractId
+      ? `${symbol} (${options.contractId}) · ${timeframe}`
+      : `${symbol} · ${timeframe}`
+    : "";
+
+  const indicatorParts: string[] = [];
+  if (
+    (statusLine.showIndicatorTitles || statusLine.showIndicatorValues) &&
+    options?.indicators !== undefined
+  ) {
+    for (const ind of options.indicators) {
+      let indLabel = statusLine.showIndicatorTitles ? ind.name : "";
+      if (statusLine.showIndicatorValues) {
+        const lastLine = ind.outputs.lines[0];
+        const lastPt = lastLine?.points[lastLine.points.length - 1];
+        if (lastPt !== undefined && Number.isFinite(lastPt.value)) {
+          indLabel = indLabel ? `${indLabel}: ${lastPt.value.toFixed(digits)}` : lastPt.value.toFixed(digits);
+        }
+      }
+      if (indLabel) {
+        indicatorParts.push(indLabel);
+      }
+    }
   }
-  const volText = bar.volume !== undefined ? ` V ${bar.volume}` : "";
-  return (
-    `${symbol} · ${timeframe}  ` +
-    `O ${bar.open.toFixed(2)}  H ${bar.high.toFixed(2)}  ` +
-    `L ${bar.low.toFixed(2)}  C ${bar.close.toFixed(2)}${volText}`
-  );
+  const indicatorSuffix = indicatorParts.length > 0 ? `  |  ${indicatorParts.join(", ")}` : "";
+
+  if (bar === null) {
+    return titleText ? `${titleText} · --${indicatorSuffix}` : `--${indicatorSuffix}`;
+  }
+
+  const parts: string[] = [];
+  if (titleText) {
+    parts.push(titleText);
+  }
+  if (statusLine.showOhlc) {
+    parts.push(
+      `O ${bar.open.toFixed(digits)}  H ${bar.high.toFixed(digits)}  ` +
+        `L ${bar.low.toFixed(digits)}  C ${bar.close.toFixed(digits)}`,
+    );
+  }
+  if (statusLine.showBarChange) {
+    const baseline =
+      options?.prevClose !== undefined && options.prevClose !== null && options.prevClose !== 0
+        ? options.prevClose
+        : bar.open;
+    const delta = bar.close - baseline;
+    const pct = baseline !== 0 ? (delta / baseline) * 100 : 0;
+    const sign = delta >= 0 ? "+" : "";
+    parts.push(`${sign}${delta.toFixed(digits)} (${sign}${pct.toFixed(2)}%)`);
+  }
+  if (statusLine.showVolume && bar.volume !== undefined) {
+    parts.push(`V ${bar.volume}`);
+  }
+  const baseText = parts.join("  ") || `${symbol} · ${timeframe}`;
+  return `${baseText}${indicatorSuffix}`;
 }
 
 function formatQualityWarning(quality: BarsQuality | null): string | null {
@@ -255,6 +381,7 @@ export function ChartPane({
   const wasReplayActiveRef = useRef<boolean>(false);
   const suppressTimeClickRef = useRef(false);
   const draftRef = useRef<DrawingDraft | null>(null);
+  const finalizePathRef = useRef<(() => void) | null>(null);
   const placementStartPxRef = useRef<{ px: number; py: number } | null>(null);
   const draftGestureStartedInPlotRef = useRef(false);
   const draftPlacementPointerIdRef = useRef<number | null>(null);
@@ -274,6 +401,40 @@ export function ChartPane({
     hasMoved: boolean;
   } | null>(null);
   const [draftState, setDraftState] = useState<DrawingDraft | null>(null);
+  const [contextMenuState, setContextMenuState] = useState<{
+    x: number;
+    y: number;
+    drawingId: string;
+  } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [chartContextMenu, setChartContextMenu] = useState<{
+    x: number;
+    y: number;
+    price: number | null;
+  } | null>(null);
+  const [chartSettingsOpen, setChartSettingsOpen] = useState(false);
+  const [objectTreeOpen, setObjectTreeOpen] = useState(false);
+  const [autoFitEnabled, setAutoFitEnabled] = useState(true);
+  const [customTfPopoverOpen, setCustomTfPopoverOpen] = useState(false);
+  const [customTfValue, setCustomTfValue] = useState("7");
+  const [customTfUnit, setCustomTfUnit] = useState<"m" | "h" | "d">("h");
+  const [customTfError, setCustomTfError] = useState<string | null>(null);
+  const [paneBounds, setPaneBounds] = useState<{ width: number; height: number }>({
+    width: 600,
+    height: 400,
+  });
+
+  const chartSettings = useChartSettingsStore((s) => s.settings);
+  const crosshairMagnetLocked = useChartSettingsStore((s) => s.crosshairMagnetLocked);
+  const hideBarMarks = useChartSettingsStore((s) => s.hideBarMarks);
+  const chartTemplates = useChartSettingsStore((s) => s.templates);
+  const customTimeframes = useChartSettingsStore((s) => s.customTimeframes);
+  const chartSettingsRef = useRef<ChartSettings>(chartSettings);
+  chartSettingsRef.current = chartSettings;
+  const crosshairMagnetLockedRef = useRef(crosshairMagnetLocked);
+  crosshairMagnetLockedRef.current = crosshairMagnetLocked;
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
 
   const cancelPendingRangeSuppressionRaf = useCallback(() => {
     if (suppressRangeRafRef.current !== null) {
@@ -377,11 +538,44 @@ export function ChartPane({
   const paneScopeKey = `${pane.root_symbol}|${resolvedContractIdForScope}|${pane.timeframe}|${pane.live_mode ? 1 : 0}`;
   const agentIndicatorsForPane = useAgentStore((s) => s.indicatorsByPane[pane.pane_id]);
   const indicatorScopeForPane = useAgentStore((s) => s.indicatorScopeByPane[pane.pane_id]);
+  const activeAgentIndicators = useMemo(
+    () =>
+      indicatorScopeForPane !== undefined && indicatorScopeForPane !== paneScopeKey
+        ? []
+        : (agentIndicatorsForPane ?? []),
+    [agentIndicatorsForPane, indicatorScopeForPane, paneScopeKey],
+  );
+  const activeAgentIndicatorsRef = useRef<readonly AgentActiveIndicator[]>(activeAgentIndicators);
+  activeAgentIndicatorsRef.current = activeAgentIndicators;
   const agentPreviewResult = useAgentStore((s) => s.previewResult);
   const agentShowLines = useAgentStore((s) => s.showLines);
   const agentShowBoxes = useAgentStore((s) => s.showBoxes);
   const agentShowMarkers = useAgentStore((s) => s.showMarkers);
   const agentShowPreview = useAgentStore((s) => s.showPreview);
+
+  const renderLegendForBar = useCallback(
+    (
+      bar: { open: number; high: number; low: number; close: number; volume?: number } | null,
+      prevClose?: number | null,
+    ) => {
+      const legendEl = legendRef.current;
+      if (legendEl === null) {
+        return;
+      }
+      const precision = resolvePrecisionFormat(
+        chartSettingsRef.current.symbol.precision,
+        INSTRUMENT_SPECS[symbolRef.current].tickSize,
+      ).precision;
+      legendEl.textContent = formatLegendText(symbolRef.current, timeframeRef.current, bar, {
+        contractId: resolvedContractIdRef.current || null,
+        prevClose,
+        settings: chartSettingsRef.current,
+        indicators: activeAgentIndicatorsRef.current,
+        precisionDigits: precision,
+      });
+    },
+    [],
+  );
 
   const matchingAgentPreview = useMemo(() => {
     if (agentPreviewResult === null || !agentShowPreview) {
@@ -432,19 +626,25 @@ export function ChartPane({
     pane.timeframe,
     resolvedContractIdForScope,
   ]);
-  const drawingScope: DrawingScopeTarget | null = resolvedContractIdForScope
-    ? {
-        symbol: pane.root_symbol,
-        contractId: resolvedContractIdForScope,
-        paneId: pane.pane_id,
-      }
-    : null;
+  const drawingScope = useMemo<DrawingScopeTarget | null>(
+    () =>
+      resolvedContractIdForScope
+        ? {
+            symbol: pane.root_symbol,
+            contractId: resolvedContractIdForScope,
+            paneId: pane.pane_id,
+          }
+        : null,
+    [pane.pane_id, pane.root_symbol, resolvedContractIdForScope],
+  );
   const drawingScopeKey =
     drawingScope !== null
       ? buildDrawingScopeKey(drawingScope.symbol, drawingScope.contractId, drawingScope.paneId)
       : "";
 
   const activeTool = useDrawingStore((s) => s.activeTool);
+  const drawingTemplates = useDrawingStore((s) => s.templates);
+  const templatesLoaded = useDrawingStore((s) => s.templatesLoaded);
   const scopeDrawingState = useDrawingStore((s) =>
     drawingScopeKey ? s.scopes[drawingScopeKey] : undefined,
   );
@@ -500,7 +700,7 @@ export function ChartPane({
       draft: nextDraft !== undefined ? nextDraft : draftRef.current,
       overrideDrawing,
       bars: barsRef.current,
-      timeframeSec: TIMEFRAME_SECONDS[timeframeRef.current],
+      timeframeSec: getTimeframeSeconds(timeframeRef.current),
       instrumentSpec: INSTRUMENT_SPECS[symbolRef.current],
     });
   }, []);
@@ -536,14 +736,20 @@ export function ChartPane({
       return;
     }
 
-    candleSeriesRef.current?.update(toCandleDatum(bar));
+    const existingBars = barsRef.current;
+    const isReplacingLast =
+      existingBars.length > 0 && existingBars[existingBars.length - 1]!.time === bar.time;
+    const prevClose = isReplacingLast
+      ? existingBars.length >= 2
+        ? existingBars[existingBars.length - 2]!.close
+        : null
+      : existingBars.length >= 1
+        ? existingBars[existingBars.length - 1]!.close
+        : null;
+    candleSeriesRef.current?.update(toCandleDatum(bar, prevClose, chartSettingsRef.current));
     volumeSeriesRef.current?.update(toVolumeDatum(bar));
     barCloseByTimeRef.current.set(bar.time, bar.close);
-    const existingBars = barsRef.current;
-    if (
-      existingBars.length > 0 &&
-      existingBars[existingBars.length - 1]!.time === bar.time
-    ) {
+    if (isReplacingLast) {
       existingBars[existingBars.length - 1] = bar;
     } else {
       existingBars.push(bar);
@@ -551,13 +757,7 @@ export function ChartPane({
     latestBarRef.current = bar;
     lastBarTimeRef.current = bar.time;
     syncOverlayPrimitive();
-    if (legendRef.current !== null) {
-      legendRef.current.textContent = formatLegendText(
-        symbolRef.current,
-        timeframeRef.current,
-        bar,
-      );
-    }
+    renderLegendForBar(bar, prevClose);
     const paneIndicators = useAgentStore.getState().indicatorsByPane[paneIdRef.current];
     if (
       paneIndicators !== undefined &&
@@ -566,7 +766,7 @@ export function ChartPane({
     ) {
       void useAgentStore.getState().loadPaneIndicators(paneIdRef.current);
     }
-  }, [syncOverlayPrimitive]);
+  }, [renderLegendForBar, syncOverlayPrimitive]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -653,28 +853,35 @@ export function ChartPane({
         : null;
 
     const handleCrosshair = (param: MouseEventParams<Time>) => {
-      const legendEl = legendRef.current;
-      if (legendEl !== null) {
-        if (param.time === undefined) {
-          legendEl.textContent = formatLegendText(
-            symbolRef.current,
-            timeframeRef.current,
-            latestBarRef.current,
-          );
-        } else {
-          const candlePoint = param.seriesData.get(candleSeries);
-          if (candlePoint !== undefined && "open" in candlePoint) {
-            const volPoint = param.seriesData.get(volumeSeries);
-            const volValue =
-              volPoint !== undefined && "value" in volPoint ? volPoint.value : undefined;
-            legendEl.textContent = formatLegendText(symbolRef.current, timeframeRef.current, {
+      if (param.time === undefined) {
+        const lastBar = latestBarRef.current;
+        const bars = barsRef.current;
+        const prevClose = bars.length >= 2 ? bars[bars.length - 2]!.close : null;
+        renderLegendForBar(lastBar, prevClose);
+      } else {
+        const candlePoint = param.seriesData.get(candleSeries);
+        if (candlePoint !== undefined && "open" in candlePoint) {
+          const volPoint = param.seriesData.get(volumeSeries);
+          const volValue =
+            volPoint !== undefined && "value" in volPoint ? volPoint.value : undefined;
+          const timeNum = typeof param.time === "number" ? param.time : null;
+          let prevClose: number | null = null;
+          if (timeNum !== null) {
+            const idx = barsRef.current.findIndex((b) => b.time === timeNum);
+            if (idx > 0) {
+              prevClose = barsRef.current[idx - 1]!.close;
+            }
+          }
+          renderLegendForBar(
+            {
               open: candlePoint.open,
               high: candlePoint.high,
               low: candlePoint.low,
               close: candlePoint.close,
               ...(volValue !== undefined ? { volume: volValue } : {}),
-            });
-          }
+            },
+            prevClose,
+          );
         }
       }
 
@@ -715,11 +922,31 @@ export function ChartPane({
     };
     chart.subscribeClick(handleClick);
 
+    const getAnglePivot = (
+      anchor: DrawingAnchor,
+    ): { px: number; py: number; time: number; price: number } | null => {
+      if (typeof candleSeries.priceToCoordinate !== "function") {
+        return null;
+      }
+      const tfSec = getTimeframeSeconds(timeframeRef.current);
+      const px = timeToX(anchor.time, chart.timeScale(), barsRef.current, tfSec);
+      const py = candleSeries.priceToCoordinate(anchor.price);
+      if (px === null || py === null || !Number.isFinite(px) || !Number.isFinite(py)) {
+        return null;
+      }
+      return { px, py: Number(py), time: anchor.time, price: anchor.price };
+    };
+
     const resolveChartPoint = (
       clientX: number,
       clientY: number,
-      clampToPlot = false,
+      options?: {
+        clampToPlot?: boolean;
+        invertMagnet?: boolean;
+        anglePivot?: { px: number; py: number; time: number; price: number } | null;
+      },
     ): { px: number; py: number; time: number; price: number; plotWidth: number; plotHeight: number } | null => {
+      const clampToPlot = options?.clampToPlot ?? false;
       const rect = container.getBoundingClientRect();
       const rawPx = clientX - rect.left;
       const rawPy = clientY - rect.top;
@@ -727,8 +954,20 @@ export function ChartPane({
         return null;
       }
       const { plotWidth, plotHeight } = getPlotBounds(rect.width, rect.height);
-      const px = clampToPlot ? Math.min(Math.max(rawPx, 0), Math.max(0, plotWidth - 1)) : rawPx;
-      const py = clampToPlot ? Math.min(Math.max(rawPy, 0), Math.max(0, plotHeight - 1)) : rawPy;
+      let px = clampToPlot ? Math.min(Math.max(rawPx, 0), Math.max(0, plotWidth - 1)) : rawPx;
+      let py = clampToPlot ? Math.min(Math.max(rawPy, 0), Math.max(0, plotHeight - 1)) : rawPy;
+      let snapAxis: "horizontal" | "vertical" | "diagonal" | null = null;
+      const pivot = options?.anglePivot ?? null;
+      if (pivot !== null) {
+        const constrained = constrainPointTo45Deg(pivot.px, pivot.py, px, py);
+        px = clampToPlot
+          ? Math.min(Math.max(constrained.px, 0), Math.max(0, plotWidth - 1))
+          : constrained.px;
+        py = clampToPlot
+          ? Math.min(Math.max(constrained.py, 0), Math.max(0, plotHeight - 1))
+          : constrained.py;
+        snapAxis = constrained.snapAxis;
+      }
       if (typeof candleSeries.coordinateToPrice !== "function") {
         return null;
       }
@@ -736,26 +975,39 @@ export function ChartPane({
       if (rawPrice === null || !Number.isFinite(rawPrice) || rawPrice <= 0) {
         return null;
       }
-      const tfSec = TIMEFRAME_SECONDS[timeframeRef.current];
+      const tfSec = getTimeframeSeconds(timeframeRef.current);
       const rawTime = xToTime(px, chart.timeScale(), barsRef.current, tfSec);
       if (rawTime === null) {
         return null;
       }
       const tickSize = INSTRUMENT_SPECS[symbolRef.current].tickSize;
-      const snapped = useDrawingStore.getState().magnetEnabled
+      const effectiveMagnet =
+        useDrawingStore.getState().magnetEnabled !== Boolean(options?.invertMagnet);
+      const snapped = effectiveMagnet
         ? snapToNearestOhlc(rawTime, Number(rawPrice), barsRef.current, tickSize)
         : {
             time: Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(rawTime)),
             price: snapPriceToTick(Number(rawPrice), tickSize),
           };
+      let finalTime = Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(snapped.time));
+      let finalPrice = Math.max(tickSize, snapped.price);
+      if (pivot !== null && snapAxis === "horizontal") {
+        finalPrice = pivot.price;
+      } else if (pivot !== null && snapAxis === "vertical") {
+        finalTime = pivot.time;
+      }
       return {
         px,
         py,
-        time: Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(snapped.time)),
-        price: Math.max(tickSize, snapped.price),
+        time: finalTime,
+        price: finalPrice,
         plotWidth,
         plotHeight,
       };
+    };
+
+    const restoreChartInteraction = () => {
+      chart.applyOptions({ handleScroll: true, handleScale: true });
     };
 
     const finalizeTwoPointTool = (
@@ -766,7 +1018,7 @@ export function ChartPane({
       const start = draft.anchors[0]!;
       let endTime = endPoint.time;
       const endPrice = endPoint.price;
-      const tfSec = TIMEFRAME_SECONDS[timeframeRef.current];
+      const tfSec = getTimeframeSeconds(timeframeRef.current);
       if (draft.tool === "ray" && start.time === endTime && start.price === endPrice) {
         endTime = start.time + Math.max(1, tfSec);
       }
@@ -788,6 +1040,7 @@ export function ChartPane({
       placementStartPxRef.current = null;
       draftGestureStartedInPlotRef.current = false;
       draftPlacementPointerIdRef.current = null;
+      restoreChartInteraction();
       setDraftState(null);
       useDrawingStore.getState().setActiveTool("cursor");
       void useDrawingStore.getState().createDrawing(scope, {
@@ -802,8 +1055,29 @@ export function ChartPane({
       });
     };
 
-    const restoreChartInteraction = () => {
-      chart.applyOptions({ handleScroll: true, handleScale: true });
+    const finalizePathTool = (scope: DrawingScopeTarget, draft: DrawingDraft) => {
+      const confirmed =
+        draft.anchors.length >= 3 ? draft.anchors.slice(0, -1) : draft.anchors;
+      const normalized = confirmed.map((anchor, idx) => ({
+        role: `p${idx}`,
+        time: anchor.time,
+        price: anchor.price,
+      }));
+      draftRef.current = null;
+      placementStartPxRef.current = null;
+      draftGestureStartedInPlotRef.current = false;
+      draftPlacementPointerIdRef.current = null;
+      restoreChartInteraction();
+      setDraftState(null);
+      useDrawingStore.getState().setActiveTool("cursor");
+      if (normalized.length < 2) {
+        syncOverlayPrimitive(null);
+        return;
+      }
+      void useDrawingStore.getState().createDrawing(scope, {
+        type: "path",
+        coordinates: { anchors: normalized },
+      });
     };
 
     const releasePointerSafely = (pointerId: number) => {
@@ -823,6 +1097,8 @@ export function ChartPane({
       if (event.pointerType === "mouse" && event.button !== 0) {
         return;
       }
+      setChartContextMenu(null);
+      setObjectTreeOpen(false);
       if (dragRef.current !== null || draftPlacementPointerIdRef.current !== null) {
         return;
       }
@@ -846,7 +1122,23 @@ export function ChartPane({
       }
       primitive.setViewportSize(plotWidth, plotHeight);
 
-      const pt = resolveChartPoint(event.clientX, event.clientY);
+      const activeDraftPivot =
+        draftRef.current !== null &&
+        event.shiftKey &&
+        ((draftRef.current.tool === "trendline" || draftRef.current.tool === "ray") &&
+        draftRef.current.anchors[0] !== undefined
+          ? true
+          : draftRef.current.tool === "path" && draftRef.current.anchors.length >= 2)
+          ? getAnglePivot(
+              draftRef.current.tool === "path"
+                ? draftRef.current.anchors[draftRef.current.anchors.length - 2]!
+                : draftRef.current.anchors[0]!,
+            )
+          : null;
+      const pt = resolveChartPoint(event.clientX, event.clientY, {
+        invertMagnet: event.ctrlKey,
+        anglePivot: activeDraftPivot,
+      });
       const storeState = useDrawingStore.getState();
       const tool = storeState.activeTool;
       const scopeKey = buildDrawingScopeKey(scope.symbol, scope.contractId, scope.paneId);
@@ -857,15 +1149,18 @@ export function ChartPane({
         const hit = primitive.hitTestAt(px, py);
         if (hit === null) {
           suppressTimeClickRef.current = false;
+          setContextMenuState(null);
+          setSettingsOpen(false);
           if (liveSelectedId !== null) {
             storeState.setSelectedDrawing(scope, null);
           }
           return;
         }
         suppressTimeClickRef.current = true;
+        setContextMenuState(null);
         storeState.setSelectedDrawing(scope, hit.drawingId);
         const targetDrawing = liveDrawings.find((d) => d.id === hit.drawingId);
-        if (targetDrawing === undefined || pt === null) {
+        if (targetDrawing === undefined || pt === null || targetDrawing.metadata?.locked === true) {
           return;
         }
         dragRef.current = {
@@ -899,12 +1194,12 @@ export function ChartPane({
       }
       suppressTimeClickRef.current = true;
       const tickSize = INSTRUMENT_SPECS[symbolRef.current].tickSize;
-      const tfSec = TIMEFRAME_SECONDS[timeframeRef.current];
+      const tfSec = getTimeframeSeconds(timeframeRef.current);
 
-      if (tool === "hline") {
+      if (tool === "hline" || tool === "vline") {
         storeState.setActiveTool("cursor");
         void storeState.createDrawing(scope, {
-          type: "hline",
+          type: tool,
           coordinates: {
             anchors: [{ role: "level", time: pt.time, price: pt.price }],
           },
@@ -940,6 +1235,57 @@ export function ChartPane({
           type: tool,
           coordinates: { anchors: clampedAnchors },
         });
+        return;
+      }
+
+      if (tool === "path") {
+        if (draftRef.current === null || draftRef.current.tool !== "path") {
+          const nextDraft: DrawingDraft = {
+            tool: "path",
+            anchors: [
+              { role: "p0", time: pt.time, price: pt.price },
+              { role: "p1", time: pt.time, price: pt.price },
+            ],
+          };
+          draftRef.current = nextDraft;
+          placementStartPxRef.current = { px: pt.px, py: pt.py };
+          draftGestureStartedInPlotRef.current = false;
+          draftPlacementPointerIdRef.current = null;
+          setDraftState(nextDraft);
+          syncOverlayPrimitive(nextDraft);
+          chart.applyOptions({ handleScroll: false, handleScale: false });
+          return;
+        }
+        if (event.detail >= 2) {
+          finalizePathTool(scope, draftRef.current);
+          return;
+        }
+        const existing = draftRef.current.anchors;
+        const commitIdx = Math.max(0, existing.length - 1);
+        const committedAnchors: DrawingAnchor[] = [
+          ...existing.slice(0, commitIdx),
+          { role: `p${commitIdx}`, time: pt.time, price: pt.price },
+        ];
+        if (committedAnchors.length >= 64) {
+          finalizePathTool(scope, {
+            tool: "path",
+            anchors: [
+              ...committedAnchors,
+              { role: `p${committedAnchors.length}`, time: pt.time, price: pt.price },
+            ],
+          });
+          return;
+        }
+        const nextDraft: DrawingDraft = {
+          tool: "path",
+          anchors: [
+            ...committedAnchors,
+            { role: `p${commitIdx + 1}`, time: pt.time, price: pt.price },
+          ],
+        };
+        draftRef.current = nextDraft;
+        setDraftState(nextDraft);
+        syncOverlayPrimitive(nextDraft);
         return;
       }
 
@@ -990,12 +1336,30 @@ export function ChartPane({
         if (!activeDrag.hasMoved && Math.hypot(rawPx - activeDrag.startPx, rawPy - activeDrag.startPy) < 5) {
           return;
         }
-        const pt = resolveChartPoint(event.clientX, event.clientY, true);
+        let dragAnglePivot: { px: number; py: number; time: number; price: number } | null = null;
+        if (
+          event.shiftKey &&
+          activeDrag.anchorRole !== null &&
+          (activeDrag.originalDrawing.type === "trendline" ||
+            activeDrag.originalDrawing.type === "ray")
+        ) {
+          const opposite = activeDrag.originalDrawing.coordinates.anchors.find(
+            (a) => a.role !== activeDrag.anchorRole,
+          );
+          if (opposite !== undefined) {
+            dragAnglePivot = getAnglePivot(opposite);
+          }
+        }
+        const pt = resolveChartPoint(event.clientX, event.clientY, {
+          clampToPlot: true,
+          invertMagnet: event.ctrlKey,
+          anglePivot: dragAnglePivot,
+        });
         if (pt === null) {
           return;
         }
         const tickSize = INSTRUMENT_SPECS[symbolRef.current].tickSize;
-        const tfSec = TIMEFRAME_SECONDS[timeframeRef.current];
+        const tfSec = getTimeframeSeconds(timeframeRef.current);
         let nextAnchors: DrawingAnchor[];
 
         if (activeDrag.anchorRole !== null) {
@@ -1045,13 +1409,48 @@ export function ChartPane({
       }
 
       if (draftRef.current !== null) {
+        if (draftRef.current.tool === "path") {
+          const anchors = draftRef.current.anchors;
+          const prevAnchor = anchors.length >= 2 ? anchors[anchors.length - 2] : anchors[0];
+          const pathPivot =
+            event.shiftKey && prevAnchor !== undefined ? getAnglePivot(prevAnchor) : null;
+          const pt = resolveChartPoint(event.clientX, event.clientY, {
+            clampToPlot: true,
+            invertMagnet: event.ctrlKey,
+            anglePivot: pathPivot,
+          });
+          if (pt === null) {
+            return;
+          }
+          const updatedDraft: DrawingDraft = {
+            ...draftRef.current,
+            anchors: [
+              ...anchors.slice(0, -1),
+              { role: `p${anchors.length - 1}`, time: pt.time, price: pt.price },
+            ],
+          };
+          draftRef.current = updatedDraft;
+          setDraftState(updatedDraft);
+          syncOverlayPrimitive(updatedDraft);
+          return;
+        }
         if (
           draftPlacementPointerIdRef.current !== null &&
           event.pointerId !== draftPlacementPointerIdRef.current
         ) {
           return;
         }
-        const pt = resolveChartPoint(event.clientX, event.clientY, true);
+        const draftAnglePivot =
+          event.shiftKey &&
+          (draftRef.current.tool === "trendline" || draftRef.current.tool === "ray") &&
+          draftRef.current.anchors[0] !== undefined
+            ? getAnglePivot(draftRef.current.anchors[0])
+            : null;
+        const pt = resolveChartPoint(event.clientX, event.clientY, {
+          clampToPlot: true,
+          invertMagnet: event.ctrlKey,
+          anglePivot: draftAnglePivot,
+        });
         if (pt === null) {
           return;
         }
@@ -1115,7 +1514,6 @@ export function ChartPane({
       const wasDraftGesture = draftGestureStartedInPlotRef.current;
       draftGestureStartedInPlotRef.current = false;
       draftPlacementPointerIdRef.current = null;
-      restoreChartInteraction();
       releasePointerSafely(event.pointerId);
 
       if (draftRef.current !== null && placementStartPxRef.current !== null && wasDraftGesture) {
@@ -1127,11 +1525,24 @@ export function ChartPane({
           py - placementStartPxRef.current.py,
         );
         if (dist >= 5 && drawingScopeRef.current !== null) {
-          const pt = resolveChartPoint(event.clientX, event.clientY, true);
+          const draftAnglePivot =
+            event.shiftKey &&
+            (draftRef.current.tool === "trendline" || draftRef.current.tool === "ray") &&
+            draftRef.current.anchors[0] !== undefined
+              ? getAnglePivot(draftRef.current.anchors[0])
+              : null;
+          const pt = resolveChartPoint(event.clientX, event.clientY, {
+            clampToPlot: true,
+            invertMagnet: event.ctrlKey,
+            anglePivot: draftAnglePivot,
+          });
           if (pt !== null) {
             finalizeTwoPointTool(drawingScopeRef.current, draftRef.current, pt);
           }
         }
+      }
+      if (draftRef.current === null) {
+        restoreChartInteraction();
       }
     };
 
@@ -1159,10 +1570,127 @@ export function ChartPane({
       syncOverlayPrimitive(null);
     };
 
+    const handleContextMenu = (event: MouseEvent) => {
+      const scope = drawingScopeRef.current;
+      const storeState = useDrawingStore.getState();
+      if (
+        scope !== null &&
+        storeState.activeTool === "path" &&
+        draftRef.current !== null &&
+        draftRef.current.tool === "path"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        finalizePathTool(scope, draftRef.current);
+        return;
+      }
+      if (storeState.activeTool !== "cursor") {
+        setContextMenuState(null);
+        setChartContextMenu(null);
+        return;
+      }
+      const rect = container.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      const { plotWidth, plotHeight } = getPlotBounds(rect.width, rect.height);
+      if (
+        !Number.isFinite(px) ||
+        !Number.isFinite(py) ||
+        px < 0 ||
+        py < 0 ||
+        px >= plotWidth ||
+        py >= plotHeight
+      ) {
+        setContextMenuState(null);
+        setChartContextMenu(null);
+        return;
+      }
+      primitive.setViewportSize(plotWidth, plotHeight);
+      const hit = scope !== null ? primitive.hitTestAt(px, py) : null;
+      event.preventDefault();
+      event.stopPropagation();
+      setPaneBounds({ width: rect.width, height: rect.height });
+      if (hit !== null && scope !== null) {
+        storeState.setSelectedDrawing(scope, hit.drawingId);
+        setChartContextMenu(null);
+        setObjectTreeOpen(false);
+        setChartSettingsOpen(false);
+        setContextMenuState({ x: px, y: py, drawingId: hit.drawingId });
+        setSettingsOpen(false);
+        return;
+      }
+      const rawPrice =
+        typeof candleSeries.coordinateToPrice === "function"
+          ? candleSeries.coordinateToPrice(py)
+          : null;
+      const clickedPrice =
+        rawPrice !== null && Number.isFinite(rawPrice) && Number(rawPrice) > 0
+          ? Number(rawPrice)
+          : null;
+      setContextMenuState(null);
+      setSettingsOpen(false);
+      setObjectTreeOpen(false);
+      setChartSettingsOpen(false);
+      setChartContextMenu({ x: px, y: py, price: clickedPrice });
+    };
+
+    const handleDoubleClick = (event: MouseEvent) => {
+      const scope = drawingScopeRef.current;
+      const storeState = useDrawingStore.getState();
+      if (
+        scope !== null &&
+        storeState.activeTool === "path" &&
+        draftRef.current !== null &&
+        draftRef.current.tool === "path"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        finalizePathTool(scope, draftRef.current);
+        return;
+      }
+      if (scope === null || storeState.activeTool !== "cursor") {
+        return;
+      }
+      const rect = container.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      const { plotWidth, plotHeight } = getPlotBounds(rect.width, rect.height);
+      if (
+        !Number.isFinite(px) ||
+        !Number.isFinite(py) ||
+        px < 0 ||
+        py < 0 ||
+        px >= plotWidth ||
+        py >= plotHeight
+      ) {
+        return;
+      }
+      primitive.setViewportSize(plotWidth, plotHeight);
+      const hit = primitive.hitTestAt(px, py);
+      if (hit === null) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      storeState.setSelectedDrawing(scope, hit.drawingId);
+      setContextMenuState(null);
+      setSettingsOpen(true);
+    };
+
+    finalizePathRef.current = () => {
+      const scope = drawingScopeRef.current;
+      const activeDraft = draftRef.current;
+      if (scope !== null && activeDraft !== null && activeDraft.tool === "path") {
+        finalizePathTool(scope, activeDraft);
+      }
+    };
+
     container.addEventListener("pointerdown", handlePointerDown);
     container.addEventListener("pointermove", handlePointerMove);
     container.addEventListener("pointerup", handlePointerUp);
     container.addEventListener("pointercancel", handlePointerCancel);
+    container.addEventListener("contextmenu", handleContextMenu);
+    container.addEventListener("dblclick", handleDoubleClick);
 
     const unsubscribeDrawingStore = useDrawingStore.subscribe((state) => {
       const activeDrag = dragRef.current;
@@ -1243,6 +1771,7 @@ export function ChartPane({
         const nextBounds = getPlotBounds(nextWidth, nextHeight);
         primitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
         backtestPrimitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
+        setPaneBounds({ width: nextWidth, height: nextHeight });
       }
     });
     resizeObserver.observe(container);
@@ -1265,6 +1794,9 @@ export function ChartPane({
       container.removeEventListener("pointermove", handlePointerMove);
       container.removeEventListener("pointerup", handlePointerUp);
       container.removeEventListener("pointercancel", handlePointerCancel);
+      container.removeEventListener("contextmenu", handleContextMenu);
+      container.removeEventListener("dblclick", handleDoubleClick);
+      finalizePathRef.current = null;
       resizeObserver.disconnect();
       chart.unsubscribeCrosshairMove(handleCrosshair);
       chart.unsubscribeClick(handleClick);
@@ -1291,7 +1823,7 @@ export function ChartPane({
       latestBarRef.current = null;
       lastBarTimeRef.current = null;
     };
-  }, [cancelPendingRangeSuppressionRaf, syncOverlayPrimitive]);
+  }, [cancelPendingRangeSuppressionRaf, renderLegendForBar, syncOverlayPrimitive]);
 
   useEffect(() => {
     if (draftRef.current !== null && activeTool !== draftRef.current.tool) {
@@ -1303,6 +1835,12 @@ export function ChartPane({
       syncOverlayPrimitive(null);
       chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
     }
+    if (activeTool !== "cursor") {
+      setContextMenuState(null);
+      setSettingsOpen(false);
+      setChartContextMenu(null);
+      setObjectTreeOpen(false);
+    }
   }, [activeTool, syncOverlayPrimitive]);
 
   useEffect(() => {
@@ -1313,9 +1851,221 @@ export function ChartPane({
     draftPlacementPointerIdRef.current = null;
     suppressTimeClickRef.current = false;
     setDraftState(null);
+    setContextMenuState(null);
+    setSettingsOpen(false);
+    setChartContextMenu(null);
+    setChartSettingsOpen(false);
+    setObjectTreeOpen(false);
     syncOverlayPrimitive(null);
     chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
   }, [drawingScopeKey, pane.root_symbol, pane.pane_id, syncOverlayPrimitive]);
+
+  useEffect(() => {
+    if (selectedDrawingId === null) {
+      setContextMenuState(null);
+      setSettingsOpen(false);
+    }
+  }, [selectedDrawingId]);
+
+  useEffect(() => {
+    if (drawingScope !== null && !templatesLoaded) {
+      void useDrawingStore.getState().loadTemplates();
+    }
+  }, [drawingScope, templatesLoaded]);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const volumeSeries = volumeSeriesRef.current;
+    if (chart === null || candleSeries === null) {
+      return;
+    }
+    const { symbol, scales, canvas, statusLine } = chartSettings;
+    const gradientType =
+      (ColorType as unknown as { VerticalGradient?: ColorType }).VerticalGradient ??
+      ("gradient" as ColorType);
+    const background =
+      canvas.backgroundType === "gradient"
+        ? {
+            type: gradientType,
+            topColor: canvas.backgroundColor1,
+            bottomColor: canvas.backgroundColor2,
+          }
+        : {
+            type: ColorType.Solid,
+            color: canvas.backgroundColor1,
+          };
+    const magnetMode = (CrosshairMode as unknown as { Magnet?: number }).Magnet ?? 1;
+    const normalMode = CrosshairMode.Normal ?? 0;
+    const crosshairStyleValue = LWC_LINE_STYLE_MAP[canvas.crosshairStyle];
+    const scaleModeValue = LWC_SCALE_MODE_MAP[scales.scaleMode];
+    const scaleMargins = {
+      top: Math.max(0, Math.min(0.45, canvas.marginTop / 100)),
+      bottom: Math.max(0, Math.min(0.45, canvas.marginBottom / 100)),
+    };
+    const rightVisible =
+      scales.scalesPlacement === "right" || scales.scalesPlacement === "both";
+    const leftVisible = scales.scalesPlacement === "left" || scales.scalesPlacement === "both";
+
+    if (typeof chart.applyOptions === "function") {
+      chart.applyOptions({
+        layout: {
+          background,
+          textColor: canvas.scalesTextColor,
+          fontSize: canvas.scalesFontSize,
+        },
+        grid: {
+          vertLines: {
+            visible: canvas.vertGridVisible,
+            color: canvas.vertGridColor,
+          },
+          horzLines: {
+            visible: canvas.horzGridVisible,
+            color: canvas.horzGridColor,
+          },
+        },
+        crosshair: {
+          mode: (crosshairMagnetLocked ? magnetMode : normalMode) as CrosshairMode,
+          vertLine: {
+            color: canvas.crosshairColor,
+            style: crosshairStyleValue,
+          },
+          horzLine: {
+            color: canvas.crosshairColor,
+            style: crosshairStyleValue,
+          },
+        },
+        rightPriceScale: {
+          visible: rightVisible,
+          mode: scaleModeValue,
+          invertScale: scales.invertScale,
+          borderColor: canvas.scalesLineColor,
+          scaleMargins,
+        },
+        leftPriceScale: {
+          visible: leftVisible,
+          mode: scaleModeValue,
+          invertScale: scales.invertScale,
+          borderColor: canvas.scalesLineColor,
+          scaleMargins,
+        },
+        timeScale: {
+          borderColor: canvas.scalesLineColor,
+          timeVisible: scales.showTime,
+          secondsVisible: scales.showSeconds,
+          rightOffset: canvas.marginRightBars,
+          tickMarkFormatter: (time: Time, tickMarkType: number) =>
+            formatTickMarkTimestamp(time, tickMarkType, chartSettings),
+        },
+        localization: {
+          timeFormatter: (time: Time) => formatChartTimestamp(time, chartSettings),
+        },
+      });
+    }
+
+    if (typeof candleSeries.applyOptions === "function") {
+      const tickSize = INSTRUMENT_SPECS[pane.root_symbol].tickSize;
+      candleSeries.applyOptions({
+        upColor: symbol.bodyVisible ? symbol.bodyUpColor : "transparent",
+        downColor: symbol.bodyVisible ? symbol.bodyDownColor : "transparent",
+        borderVisible: symbol.borderVisible,
+        borderUpColor: symbol.borderUpColor,
+        borderDownColor: symbol.borderDownColor,
+        wickVisible: symbol.wickVisible,
+        wickUpColor: symbol.wickUpColor,
+        wickDownColor: symbol.wickDownColor,
+        priceLineVisible: scales.lastPriceLineVisible,
+        lastValueVisible: scales.lastPriceLabelVisible,
+        priceFormat: resolvePrecisionFormat(symbol.precision, tickSize),
+      });
+    }
+
+    if (volumeSeries !== null && typeof volumeSeries.applyOptions === "function") {
+      volumeSeries.applyOptions({
+        visible: statusLine.showVolume,
+      });
+    }
+
+    if (barsRef.current.length > 0) {
+      candleSeries.setData(buildCandleSeriesData(barsRef.current, chartSettings));
+    }
+    const bars = barsRef.current;
+    const prevClose = bars.length >= 2 ? bars[bars.length - 2]!.close : null;
+    renderLegendForBar(latestBarRef.current, prevClose);
+  }, [
+    activeAgentIndicators,
+    chartSettings,
+    crosshairMagnetLocked,
+    pane.root_symbol,
+    renderLegendForBar,
+  ]);
+
+  const applyPriceScaleAutoFit = useCallback((enabled: boolean) => {
+    const chart = chartRef.current;
+    if (chart === null || typeof chart.priceScale !== "function") {
+      return;
+    }
+    try {
+      chart.priceScale("right").applyOptions({ autoScale: enabled });
+    } catch {
+      // Ignore mocks or disabled right scale
+    }
+    try {
+      chart.priceScale("left").applyOptions({ autoScale: enabled });
+    } catch {
+      // Ignore disabled left scale
+    }
+  }, []);
+
+  const handleToggleAutoFit = useCallback(() => {
+    setAutoFitEnabled((prev) => {
+      const next = !prev;
+      applyPriceScaleAutoFit(next);
+      return next;
+    });
+  }, [applyPriceScaleAutoFit]);
+
+  const handleResetChartView = useCallback(() => {
+    const chart = chartRef.current;
+    if (chart === null) {
+      return;
+    }
+    chart.timeScale().fitContent();
+    setAutoFitEnabled(true);
+    applyPriceScaleAutoFit(true);
+  }, [applyPriceScaleAutoFit]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setContextMenuState(null);
+        setSettingsOpen(false);
+        setChartContextMenu(null);
+        setChartSettingsOpen(false);
+        setObjectTreeOpen(false);
+        setCustomTfPopoverOpen(false);
+        return;
+      }
+      if (event.key === "Enter" && draftRef.current?.tool === "path") {
+        event.preventDefault();
+        finalizePathRef.current?.();
+        return;
+      }
+      if (event.altKey && (event.key === "r" || event.key === "R") && isActiveRef.current) {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName?.toUpperCase() ?? "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+          return;
+        }
+        event.preventDefault();
+        handleResetChartView();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [handleResetChartView]);
 
   useEffect(() => {
     syncOverlayPrimitive(draftState);
@@ -1467,9 +2217,7 @@ export function ChartPane({
         .getState()
         .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
       setBarsQuality(null);
-      if (legendRef.current !== null) {
-        legendRef.current.textContent = formatLegendText(pane.root_symbol, pane.timeframe, null);
-      }
+      renderLegendForBar(null, null);
     }
 
     if (!resolvedContractId) {
@@ -1490,9 +2238,7 @@ export function ChartPane({
         .getState()
         .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
       setBarsQuality(null);
-      if (legendRef.current !== null) {
-        legendRef.current.textContent = formatLegendText(pane.root_symbol, pane.timeframe, null);
-      }
+      renderLegendForBar(null, null);
       setLoadStatus("no-contract");
       return;
     }
@@ -1546,7 +2292,7 @@ export function ChartPane({
           liveReplayMatchesPane && liveCursorTime !== null
             ? filterBarsByReplayCursor(liveReplay.session!.bars, liveCursorTime)
             : mergedBars;
-        const candles = visibleBars.map(toCandleDatum);
+        const candles = buildCandleSeriesData(visibleBars, chartSettingsRef.current);
         const volumes = visibleBars.map(toVolumeDatum);
         candleSeriesRef.current?.setData(candles);
         volumeSeriesRef.current?.setData(volumes);
@@ -1568,13 +2314,8 @@ export function ChartPane({
         const lastBar = visibleBars[visibleBars.length - 1] ?? null;
         latestBarRef.current = lastBar;
         lastBarTimeRef.current = lastBar?.time ?? null;
-        if (legendRef.current !== null) {
-          legendRef.current.textContent = formatLegendText(
-            pane.root_symbol,
-            pane.timeframe,
-            lastBar,
-          );
-        }
+        const prevClose = visibleBars.length >= 2 ? visibleBars[visibleBars.length - 2]!.close : null;
+        renderLegendForBar(lastBar, prevClose);
         if (liveCursorTime === null) {
           chartRef.current?.timeScale().fitContent();
         }
@@ -1626,9 +2367,7 @@ export function ChartPane({
           useReplayStore
             .getState()
             .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
-          if (legendRef.current !== null) {
-            legendRef.current.textContent = formatLegendText(pane.root_symbol, pane.timeframe, null);
-          }
+          renderLegendForBar(null, null);
           setBarsQuality(null);
           retryCancelRef.current?.();
           retryCancelRef.current = null;
@@ -1677,6 +2416,7 @@ export function ChartPane({
     pane.playback_mode,
     pane.root_symbol,
     pane.timeframe,
+    renderLegendForBar,
     resyncNonce,
     syncOverlayPrimitive,
   ]);
@@ -1739,7 +2479,7 @@ export function ChartPane({
       isReplayNow
         ? filterBarsByReplayCursor(replaySessionBars, replayCursorTime)
         : [...fullBarsRef.current];
-    candleSeriesRef.current?.setData(visibleBars.map(toCandleDatum));
+    candleSeriesRef.current?.setData(buildCandleSeriesData(visibleBars, chartSettingsRef.current));
     volumeSeriesRef.current?.setData(visibleBars.map(toVolumeDatum));
     barsRef.current = visibleBars;
     const closeMap = new Map<number, number>();
@@ -1750,13 +2490,8 @@ export function ChartPane({
     const lastBar = visibleBars[visibleBars.length - 1] ?? null;
     latestBarRef.current = lastBar;
     lastBarTimeRef.current = lastBar?.time ?? null;
-    if (legendRef.current !== null) {
-      legendRef.current.textContent = formatLegendText(
-        pane.root_symbol,
-        pane.timeframe,
-        lastBar,
-      );
-    }
+    const prevClose = visibleBars.length >= 2 ? visibleBars[visibleBars.length - 2]!.close : null;
+    renderLegendForBar(lastBar, prevClose);
     const currentScaleRange =
       chartRef.current !== null &&
       typeof chartRef.current.timeScale().getVisibleRange === "function"
@@ -1795,7 +2530,15 @@ export function ChartPane({
       useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, null);
     }
     syncOverlayPrimitive();
-  }, [pane.pane_id, pane.root_symbol, pane.timeframe, replayCursorTime, replaySessionBars, syncOverlayPrimitive]);
+  }, [
+    pane.pane_id,
+    pane.root_symbol,
+    pane.timeframe,
+    renderLegendForBar,
+    replayCursorTime,
+    replaySessionBars,
+    syncOverlayPrimitive,
+  ]);
 
   useEffect(() => {
     const btPrimitive = backtestPrimitiveRef.current;
@@ -1872,7 +2615,7 @@ export function ChartPane({
       showAgentBoxes: agentShowBoxes,
       replayPosition: replayOpenPosition,
       bars: barsRef.current,
-      timeframeSec: TIMEFRAME_SECONDS[pane.timeframe],
+      timeframeSec: getTimeframeSeconds(pane.timeframe),
       tickSize: INSTRUMENT_SPECS[pane.root_symbol].tickSize,
     });
 
@@ -1918,7 +2661,7 @@ export function ChartPane({
           }
         }
       }
-      if (mergedMarkers.length > 0) {
+      if (!hideBarMarks && mergedMarkers.length > 0) {
         mergedMarkers.sort((a, b) => Number(a.time) - Number(b.time));
         markersPlugin.setMarkers(mergedMarkers);
       } else {
@@ -2063,6 +2806,7 @@ export function ChartPane({
     agentShowBoxes,
     agentShowLines,
     agentShowMarkers,
+    hideBarMarks,
     indicatorScopeForPane,
     loadStatus,
     matchingAgentPreview,
@@ -2144,6 +2888,296 @@ export function ChartPane({
   const showRetryButton =
     loadStatus.startsWith("error:") || loadStatus.startsWith("resync error:");
 
+  const selectedDrawing = useMemo(
+    () =>
+      selectedDrawingId !== null
+        ? (persistedDrawings.find((d) => d.id === selectedDrawingId) ?? null)
+        : null,
+    [persistedDrawings, selectedDrawingId],
+  );
+  const contextMenuDrawing = useMemo(
+    () =>
+      contextMenuState !== null
+        ? (persistedDrawings.find((d) => d.id === contextMenuState.drawingId) ?? selectedDrawing)
+        : null,
+    [contextMenuState, persistedDrawings, selectedDrawing],
+  );
+  const drawingMutating = scopeDrawingState?.mutating ?? false;
+  const tickSizeForScope = INSTRUMENT_SPECS[pane.root_symbol].tickSize;
+
+  const handleUpdateSelectedStyle = useCallback(
+    (patch: Partial<DrawingStyleConfig>) => {
+      if (drawingScope === null || selectedDrawing === null) {
+        return;
+      }
+      void useDrawingStore.getState().updateDrawing(
+        drawingScope,
+        selectedDrawing.id,
+        { style: { ...selectedDrawing.style, ...patch } },
+        { expectedDrawingRevision: selectedDrawing.revision },
+      );
+    },
+    [drawingScope, selectedDrawing],
+  );
+
+  const handleUpdateSelectedMetadata = useCallback(
+    (patch: Partial<DrawingMetadataConfig>) => {
+      if (drawingScope === null || selectedDrawing === null) {
+        return;
+      }
+      void useDrawingStore.getState().updateDrawing(
+        drawingScope,
+        selectedDrawing.id,
+        { metadata: { ...selectedDrawing.metadata, ...patch } },
+        { expectedDrawingRevision: selectedDrawing.revision },
+      );
+    },
+    [drawingScope, selectedDrawing],
+  );
+
+  const handleBringToFront = useCallback(() => {
+    const target = contextMenuDrawing ?? selectedDrawing;
+    if (drawingScope === null || target === null) {
+      return;
+    }
+    const maxZ = persistedDrawings.reduce((acc, item) => {
+      const z = typeof item.metadata?.zIndex === "number" && Number.isFinite(item.metadata.zIndex)
+        ? item.metadata.zIndex
+        : 0;
+      return Math.max(acc, z);
+    }, 0);
+    void useDrawingStore.getState().updateDrawing(
+      drawingScope,
+      target.id,
+      { metadata: { ...target.metadata, zIndex: maxZ + 1 } },
+      { expectedDrawingRevision: target.revision },
+    );
+  }, [contextMenuDrawing, drawingScope, persistedDrawings, selectedDrawing]);
+
+  const handleSendToBack = useCallback(() => {
+    const target = contextMenuDrawing ?? selectedDrawing;
+    if (drawingScope === null || target === null) {
+      return;
+    }
+    const minZ = persistedDrawings.reduce((acc, item) => {
+      const z = typeof item.metadata?.zIndex === "number" && Number.isFinite(item.metadata.zIndex)
+        ? item.metadata.zIndex
+        : 0;
+      return Math.min(acc, z);
+    }, 0);
+    void useDrawingStore.getState().updateDrawing(
+      drawingScope,
+      target.id,
+      { metadata: { ...target.metadata, zIndex: minZ - 1 } },
+      { expectedDrawingRevision: target.revision },
+    );
+  }, [contextMenuDrawing, drawingScope, persistedDrawings, selectedDrawing]);
+
+  const handleCloneSelected = useCallback(() => {
+    const target = contextMenuDrawing ?? selectedDrawing;
+    if (drawingScope === null || target === null) {
+      return;
+    }
+    const clonedAnchors = target.coordinates.anchors.map((anchor) => ({
+      ...anchor,
+      price: snapPriceToTick(anchor.price + tickSizeForScope * 4, tickSizeForScope),
+    }));
+    void useDrawingStore.getState().createDrawing(drawingScope, {
+      type: target.type,
+      coordinates: { anchors: clonedAnchors },
+      style: { ...target.style },
+      metadata: { ...target.metadata, locked: false, hidden: false },
+    });
+  }, [contextMenuDrawing, drawingScope, selectedDrawing, tickSizeForScope]);
+
+  const handleToggleLockSelected = useCallback(() => {
+    const target = contextMenuDrawing ?? selectedDrawing;
+    if (drawingScope === null || target === null) {
+      return;
+    }
+    void useDrawingStore.getState().updateDrawing(
+      drawingScope,
+      target.id,
+      { metadata: { ...target.metadata, locked: !(target.metadata?.locked === true) } },
+      { expectedDrawingRevision: target.revision },
+    );
+  }, [contextMenuDrawing, drawingScope, selectedDrawing]);
+
+  const handleToggleHideDrawing = useCallback(
+    (target: DrawingRecord) => {
+      if (drawingScope === null) {
+        return;
+      }
+      const nextHidden = !(target.metadata?.hidden === true);
+      if (nextHidden && selectedDrawing?.id === target.id) {
+        setContextMenuState(null);
+        setSettingsOpen(false);
+      }
+      void useDrawingStore.getState().updateDrawing(
+        drawingScope,
+        target.id,
+        { metadata: { ...target.metadata, hidden: nextHidden } },
+        { expectedDrawingRevision: target.revision },
+      );
+    },
+    [drawingScope, selectedDrawing?.id],
+  );
+
+  const handleDeleteSelected = useCallback(() => {
+    const target = contextMenuDrawing ?? selectedDrawing;
+    if (drawingScope === null || target === null) {
+      return;
+    }
+    setContextMenuState(null);
+    setSettingsOpen(false);
+    void useDrawingStore.getState().deleteDrawing(drawingScope, target.id);
+  }, [contextMenuDrawing, drawingScope, selectedDrawing]);
+
+  const handleSaveSettings = useCallback(
+    (payload: DrawingUpdateInput) => {
+      if (drawingScope === null || selectedDrawing === null) {
+        return;
+      }
+      setSettingsOpen(false);
+      void useDrawingStore.getState().updateDrawing(
+        drawingScope,
+        selectedDrawing.id,
+        payload,
+        { expectedDrawingRevision: selectedDrawing.revision },
+      );
+    },
+    [drawingScope, selectedDrawing],
+  );
+
+  const handleSaveTemplateFromDrawing = useCallback(
+    (name: string) => {
+      const target = contextMenuDrawing ?? selectedDrawing;
+      if (target === null) {
+        return;
+      }
+      void useDrawingStore.getState().saveTemplate({
+        name,
+        drawing_type: target.type,
+        style: { ...target.style },
+        metadata: extractTemplateMetadata(target.metadata),
+      });
+    },
+    [contextMenuDrawing, selectedDrawing],
+  );
+
+  const handleSaveTemplatePayload = useCallback(
+    (name: string, style: Record<string, unknown>, metadata: Record<string, unknown>) => {
+      if (selectedDrawing === null) {
+        return;
+      }
+      void useDrawingStore.getState().saveTemplate({
+        name,
+        drawing_type: selectedDrawing.type,
+        style,
+        metadata,
+      });
+    },
+    [selectedDrawing],
+  );
+
+  const handleApplyTemplate = useCallback(
+    (template: DrawingTemplateRecord) => {
+      const target = contextMenuDrawing ?? selectedDrawing;
+      if (drawingScope === null || target === null) {
+        return;
+      }
+      const nextMetadata: Record<string, unknown> = { ...template.metadata };
+      if (target.metadata?.locked !== undefined) {
+        nextMetadata.locked = target.metadata.locked;
+      }
+      if (target.metadata?.hidden !== undefined) {
+        nextMetadata.hidden = target.metadata.hidden;
+      }
+      if (target.metadata?.zIndex !== undefined) {
+        nextMetadata.zIndex = target.metadata.zIndex;
+      }
+      void useDrawingStore.getState().updateDrawing(
+        drawingScope,
+        target.id,
+        { style: { ...template.style }, metadata: nextMetadata },
+        { expectedDrawingRevision: target.revision },
+      );
+    },
+    [contextMenuDrawing, drawingScope, selectedDrawing],
+  );
+
+  const handleApplyDefaultTemplate = useCallback(() => {
+    const target = contextMenuDrawing ?? selectedDrawing;
+    if (drawingScope === null || target === null) {
+      return;
+    }
+    const nextMetadata: Record<string, unknown> = {};
+    if (target.type === "order_block") {
+      nextMetadata.extend_right = true;
+      nextMetadata.label = "OB";
+    }
+    if (target.metadata?.locked !== undefined) {
+      nextMetadata.locked = target.metadata.locked;
+    }
+    if (target.metadata?.hidden !== undefined) {
+      nextMetadata.hidden = target.metadata.hidden;
+    }
+    if (target.metadata?.zIndex !== undefined) {
+      nextMetadata.zIndex = target.metadata.zIndex;
+    }
+    void useDrawingStore.getState().updateDrawing(
+      drawingScope,
+      target.id,
+      { style: {}, metadata: nextMetadata },
+      { expectedDrawingRevision: target.revision },
+    );
+  }, [contextMenuDrawing, drawingScope, selectedDrawing]);
+
+  const handleDeleteTemplate = useCallback((templateId: string) => {
+    void useDrawingStore.getState().removeTemplate(templateId);
+  }, []);
+
+  const pricePrecisionDigits = resolvePrecisionFormat(
+    chartSettings.symbol.precision,
+    tickSizeForScope,
+  ).precision;
+
+  const handleCopyChartPrice = useCallback(
+    (price: number) => {
+      const formatted = price.toFixed(pricePrecisionDigits);
+      try {
+        void navigator.clipboard?.writeText(formatted);
+      } catch {
+        // Ignore clipboard errors in non-secure / headless contexts
+      }
+    },
+    [pricePrecisionDigits],
+  );
+
+  const handleRemoveAllDrawings = useCallback(() => {
+    if (drawingScope === null) {
+      return;
+    }
+    setContextMenuState(null);
+    setSettingsOpen(false);
+    void useDrawingStore.getState().clearScopeDrawings(drawingScope);
+  }, [drawingScope]);
+
+  const handleRemoveAllIndicators = useCallback(() => {
+    for (const ind of activeAgentIndicators) {
+      void useAgentStore.getState().removeActiveIndicator(pane.pane_id, ind.indicator_id);
+    }
+  }, [activeAgentIndicators, pane.pane_id]);
+
+  const legendStyle = useMemo<CSSProperties>(
+    () => ({
+      backgroundColor: chartSettings.statusLine.showBackground
+        ? `rgba(15, 23, 42, ${Math.max(0, Math.min(100, chartSettings.statusLine.backgroundOpacity)) / 100})`
+        : "transparent",
+    }),
+    [chartSettings.statusLine.backgroundOpacity, chartSettings.statusLine.showBackground],
+  );
+
   return (
     <section
       className={isActive ? "chart-pane chart-pane--active" : "chart-pane"}
@@ -2165,17 +3199,125 @@ export function ChartPane({
               </option>
             ))}
           </select>
-          <select
+          <div
+            className="chart-pane__intervals"
+            role="group"
             aria-label={`${pane.pane_id} timeframe`}
-            value={pane.timeframe}
-            onChange={(e) => onTimeframeChange?.(pane.pane_id, e.target.value as Timeframe)}
           >
-            {TIMEFRAMES.map((tf) => (
-              <option key={tf} value={tf}>
-                {tf}
-              </option>
+            {DEFAULT_DISPLAY_TIMEFRAMES.map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                aria-pressed={pane.timeframe === tf}
+                className={`chart-pane__tf-btn${pane.timeframe === tf ? " chart-pane__tf-btn--active" : ""}`}
+                onClick={() => onTimeframeChange?.(pane.pane_id, tf)}
+              >
+                {formatTimeframeLabel(tf)}
+              </button>
             ))}
-          </select>
+            {customTimeframes
+              .filter((tf) => !DEFAULT_DISPLAY_TIMEFRAMES.includes(tf))
+              .map((tf) => (
+                <span key={tf} className="chart-pane__tf-custom-wrap">
+                  <button
+                    type="button"
+                    aria-pressed={pane.timeframe === tf}
+                    className={`chart-pane__tf-btn chart-pane__tf-btn--custom${pane.timeframe === tf ? " chart-pane__tf-btn--active" : ""}`}
+                    onClick={() => onTimeframeChange?.(pane.pane_id, tf)}
+                  >
+                    {formatTimeframeLabel(tf)}
+                  </button>
+                  <button
+                    type="button"
+                    className="chart-pane__tf-remove"
+                    aria-label={`Remove custom interval ${formatTimeframeLabel(tf)}`}
+                    title={`Remove ${formatTimeframeLabel(tf)}`}
+                    onClick={() => useChartSettingsStore.getState().removeCustomTimeframe(tf)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            {!DEFAULT_DISPLAY_TIMEFRAMES.includes(pane.timeframe) &&
+              !customTimeframes.includes(pane.timeframe) && (
+                <button
+                  type="button"
+                  aria-pressed={true}
+                  className="chart-pane__tf-btn chart-pane__tf-btn--active"
+                  onClick={() => onTimeframeChange?.(pane.pane_id, pane.timeframe)}
+                >
+                  {formatTimeframeLabel(pane.timeframe)}
+                </button>
+              )}
+            <div className="chart-pane__tf-add-wrap">
+              <button
+                type="button"
+                className="chart-pane__tf-btn chart-pane__tf-add"
+                aria-label={`${pane.pane_id} add custom interval`}
+                title="Add custom interval..."
+                aria-expanded={customTfPopoverOpen}
+                onClick={() => {
+                  setCustomTfError(null);
+                  setCustomTfPopoverOpen((prev) => !prev);
+                }}
+              >
+                +
+              </button>
+              {customTfPopoverOpen && (
+                <form
+                  className="chart-pane__custom-tf-popover"
+                  role="dialog"
+                  aria-label="Add custom interval"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = parseCustomInterval(Number(customTfValue), customTfUnit);
+                    if (parsed === null) {
+                      setCustomTfError("Enter 1-1440m or 1-24h");
+                      return;
+                    }
+                    useChartSettingsStore.getState().addCustomTimeframe(parsed);
+                    onTimeframeChange?.(pane.pane_id, parsed);
+                    setCustomTfError(null);
+                    setCustomTfPopoverOpen(false);
+                  }}
+                >
+                  <div className="chart-pane__custom-tf-row">
+                    <input
+                      type="number"
+                      min={1}
+                      max={customTfUnit === "m" ? 1440 : customTfUnit === "h" ? 24 : 1}
+                      aria-label="Custom interval value"
+                      value={customTfValue}
+                      onChange={(e) => {
+                        setCustomTfValue(e.target.value);
+                        setCustomTfError(null);
+                      }}
+                    />
+                    <select
+                      aria-label="Custom interval unit"
+                      value={customTfUnit}
+                      onChange={(e) => {
+                        setCustomTfUnit(e.target.value as "m" | "h" | "d");
+                        setCustomTfError(null);
+                      }}
+                    >
+                      <option value="m">minutes</option>
+                      <option value="h">hours</option>
+                      <option value="d">days</option>
+                    </select>
+                    <button type="submit" className="terminal-button">
+                      Add
+                    </button>
+                  </div>
+                  {customTfError !== null && (
+                    <div className="chart-pane__custom-tf-error" role="alert">
+                      {customTfError}
+                    </div>
+                  )}
+                </form>
+              )}
+            </div>
+          </div>
           <span className="chart-pane__contract">{contractId ?? "Unresolved"}</span>
         </div>
         <div className="chart-pane__controls">
@@ -2202,10 +3344,180 @@ export function ChartPane({
         </div>
       </header>
       <div className="chart-pane__canvas-wrap">
-        <div ref={legendRef} className="chart-pane__legend">
-          {formatLegendText(pane.root_symbol, pane.timeframe, null)}
+        <div ref={legendRef} className="chart-pane__legend" style={legendStyle}>
+          {formatLegendText(pane.root_symbol, pane.timeframe, null, {
+            contractId: resolvedContractIdForScope || null,
+            settings: chartSettings,
+            indicators: activeAgentIndicators,
+            precisionDigits: pricePrecisionDigits,
+          })}
         </div>
+        {chartSettings.canvas.watermarkVisible && (
+          <div
+            className="chart-pane__watermark"
+            aria-hidden="true"
+            style={{ color: chartSettings.canvas.watermarkColor }}
+          >
+            {`${pane.root_symbol} · ${pane.timeframe}`}
+          </div>
+        )}
+        {drawingScope !== null &&
+          selectedDrawing !== null &&
+          selectedDrawing.metadata?.hidden !== true &&
+          activeTool === "cursor" && (
+            <DrawingObjectToolbar
+              drawing={selectedDrawing}
+              scope={drawingScope}
+              mutating={drawingMutating}
+              templates={drawingTemplates}
+              onSaveTemplate={handleSaveTemplateFromDrawing}
+              onApplyTemplate={handleApplyTemplate}
+              onApplyDefaultTemplate={handleApplyDefaultTemplate}
+              onDeleteTemplate={handleDeleteTemplate}
+              onUpdateStyle={handleUpdateSelectedStyle}
+              onUpdateMetadata={handleUpdateSelectedMetadata}
+              onToggleLock={handleToggleLockSelected}
+              onDelete={handleDeleteSelected}
+              onOpenSettings={() => {
+                setContextMenuState(null);
+                setSettingsOpen(true);
+              }}
+              onToggleMoreMenu={(anchor) => {
+                const rect = containerRef.current?.getBoundingClientRect();
+                if (rect) {
+                  setPaneBounds({ width: rect.width, height: rect.height });
+                }
+                setSettingsOpen(false);
+                setContextMenuState((prev) =>
+                  prev !== null
+                    ? null
+                    : { x: anchor.x, y: anchor.y, drawingId: selectedDrawing.id },
+                );
+              }}
+            />
+          )}
+        {drawingScope !== null &&
+          contextMenuState !== null &&
+          contextMenuDrawing !== null &&
+          activeTool === "cursor" && (
+            <DrawingContextMenu
+              drawing={contextMenuDrawing}
+              allDrawings={persistedDrawings}
+              templates={drawingTemplates}
+              position={{ x: contextMenuState.x, y: contextMenuState.y }}
+              containerSize={paneBounds}
+              mutating={drawingMutating}
+              onBringToFront={handleBringToFront}
+              onSendToBack={handleSendToBack}
+              onClone={handleCloneSelected}
+              onToggleLock={handleToggleLockSelected}
+              onToggleHide={handleToggleHideDrawing}
+              onSelectDrawing={(drawingId) => {
+                useDrawingStore.getState().setSelectedDrawing(drawingScope, drawingId);
+                setContextMenuState((prev) => (prev ? { ...prev, drawingId } : null));
+              }}
+              onSaveTemplate={handleSaveTemplateFromDrawing}
+              onApplyTemplate={handleApplyTemplate}
+              onApplyDefaultTemplate={handleApplyDefaultTemplate}
+              onDeleteTemplate={handleDeleteTemplate}
+              onRemove={handleDeleteSelected}
+              onOpenSettings={() => {
+                setContextMenuState(null);
+                setSettingsOpen(true);
+              }}
+              onClose={() => setContextMenuState(null)}
+            />
+          )}
+        {drawingScope !== null &&
+          settingsOpen &&
+          selectedDrawing !== null &&
+          activeTool === "cursor" && (
+            <DrawingSettingsDialog
+              drawing={selectedDrawing}
+              tickSize={tickSizeForScope}
+              mutating={drawingMutating}
+              templates={drawingTemplates}
+              onSaveTemplatePayload={handleSaveTemplatePayload}
+              onDeleteTemplate={handleDeleteTemplate}
+              onSave={handleSaveSettings}
+              onClose={() => setSettingsOpen(false)}
+            />
+          )}
+        {chartContextMenu !== null && activeTool === "cursor" && (
+          <ChartContextMenu
+            position={{ x: chartContextMenu.x, y: chartContextMenu.y }}
+            containerSize={paneBounds}
+            clickedPrice={chartContextMenu.price}
+            pricePrecision={pricePrecisionDigits}
+            drawingsCount={persistedDrawings.length}
+            indicatorsCount={activeAgentIndicators.length}
+            crosshairMagnetLocked={crosshairMagnetLocked}
+            hideBarMarks={hideBarMarks}
+            onResetChartView={handleResetChartView}
+            onCopyPrice={handleCopyChartPrice}
+            onToggleLockCursor={() => useChartSettingsStore.getState().toggleCrosshairMagnetLocked()}
+            onOpenObjectTree={() => setObjectTreeOpen(true)}
+            onRemoveAllDrawings={handleRemoveAllDrawings}
+            onRemoveAllIndicators={handleRemoveAllIndicators}
+            onToggleHideBarMarks={() => useChartSettingsStore.getState().toggleHideBarMarks()}
+            onOpenSettings={() => setChartSettingsOpen(true)}
+            onClose={() => setChartContextMenu(null)}
+          />
+        )}
+        {objectTreeOpen && activeTool === "cursor" && (
+          <ChartObjectTreePopover
+            drawings={persistedDrawings}
+            selectedDrawingId={selectedDrawingId}
+            indicators={activeAgentIndicators}
+            mutating={drawingMutating}
+            onSelectDrawing={(drawingId) => {
+              if (drawingScope !== null) {
+                useDrawingStore.getState().setSelectedDrawing(drawingScope, drawingId);
+              }
+            }}
+            onToggleHideDrawing={handleToggleHideDrawing}
+            onDeleteDrawing={(drawingId) => {
+              if (drawingScope !== null) {
+                void useDrawingStore.getState().deleteDrawing(drawingScope, drawingId);
+              }
+            }}
+            onRemoveIndicator={(indicatorId) => {
+              void useAgentStore.getState().removeActiveIndicator(pane.pane_id, indicatorId);
+            }}
+            onClose={() => setObjectTreeOpen(false)}
+          />
+        )}
+        {chartSettingsOpen && (
+          <ChartSettingsDialog
+            settings={chartSettings}
+            templates={chartTemplates}
+            onSave={(next) => useChartSettingsStore.getState().updateSettings(next)}
+            onSaveTemplate={(name, tplSettings) => {
+              useChartSettingsStore.getState().saveTemplate(name, tplSettings);
+            }}
+            onDeleteTemplate={(templateId) => {
+              useChartSettingsStore.getState().deleteTemplate(templateId);
+            }}
+            onClose={() => setChartSettingsOpen(false)}
+          />
+        )}
         <div ref={containerRef} className="chart-pane__canvas" />
+        <button
+          type="button"
+          className={
+            autoFitEnabled
+              ? "chart-pane__auto-fit-btn chart-pane__auto-fit-btn--active"
+              : "chart-pane__auto-fit-btn"
+          }
+          aria-label="Auto (fits data to screen)"
+          aria-pressed={autoFitEnabled}
+          title="Auto (fits data to screen)"
+          onPointerDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={handleToggleAutoFit}
+        >
+          A
+        </button>
       </div>
     </section>
   );

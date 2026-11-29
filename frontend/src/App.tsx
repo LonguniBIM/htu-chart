@@ -24,6 +24,7 @@ import type {
 import { MarketWsClient, type WsConnectionState } from "./api/wsClient";
 import { BacktestPanel, type BacktestPaneTarget } from "./backtest/BacktestPanel";
 import { useBacktestStore } from "./backtest/backtestStore";
+import { useChartSettingsStore } from "./chart/chartSettingsStore";
 import { PaneFetchCoordinator } from "./chart/fetchGuard";
 import { DrawingToolbar } from "./drawings/DrawingToolbar";
 import { LayoutSyncController } from "./layout/syncController";
@@ -188,6 +189,7 @@ export function App() {
       useAgentStore.getState().setAuthErrorHandler(null);
       useAgentStore.getState().reset();
       useReplayStore.getState().reset();
+      useChartSettingsStore.getState().reset();
     };
   }, [abortAllLayoutControllers, abortAndClearController, coordinator, wsClient]);
 
@@ -218,6 +220,7 @@ export function App() {
       useBacktestStore.getState().reset();
       useAgentStore.getState().reset();
       useReplayStore.getState().reset();
+      useChartSettingsStore.getState().reset();
       loadedAgentIndicatorsKeyRef.current = "";
       activeLayoutRef.current = null;
       prevActiveLayoutIdRef.current = null;
@@ -599,6 +602,7 @@ export function App() {
         return;
       }
       useLayoutStore.getState().hydrateLayouts(loadedLayouts);
+      void useChartSettingsStore.getState().hydrateFromServer(statusOpts);
       const defaultLayout = useLayoutStore.getState().activeLayout;
       activeLayoutRef.current = defaultLayout;
       prevActiveLayoutIdRef.current = defaultLayout?.id ?? null;

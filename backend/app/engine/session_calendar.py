@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -9,6 +10,9 @@ from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 NY_TZ = ZoneInfo("America/New_York")
+
+_CUSTOM_TF_RE = re.compile(r"^([1-9]\d*)(m|h)$")
+_RESAMPLE_SOURCES: tuple[str, ...] = ("1h", "15m", "5m", "3m", "1m")
 
 TIMEFRAME_SECONDS: dict[str, int] = {
     "1m": 60,
@@ -60,18 +64,56 @@ class SessionSchedule:
 
 
 def normalize_timeframe(tf: str) -> str:
-    """Normalize a timeframe string and reject unsupported intervals."""
+    """Normalize canonical or custom minute/hour timeframe strings and reject unsupported intervals."""
     if not isinstance(tf, str):
         raise ValueError(f"Timeframe must be a string, got {type(tf).__name__}")
     normalized = tf.strip().lower()
-    if normalized not in TOPSTEP_UNITS:
+    if normalized == "d":
+        return "1d"
+    if normalized in TOPSTEP_UNITS:
+        return normalized
+    match = _CUSTOM_TF_RE.fullmatch(normalized)
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2)
+        if unit == "m" and 1 <= amount <= 1440:
+            return f"{amount}m"
+        if unit == "h" and 1 <= amount <= 24:
+            return f"{amount}h"
+    raise ValueError(f"Unsupported timeframe: {tf!r}")
+
+
+def timeframe_seconds(tf: str) -> int:
+    """Return duration in seconds for a canonical or custom timeframe string."""
+    normalized = normalize_timeframe(tf)
+    if normalized in TIMEFRAME_SECONDS:
+        return TIMEFRAME_SECONDS[normalized]
+    match = _CUSTOM_TF_RE.fullmatch(normalized)
+    if not match:
         raise ValueError(f"Unsupported timeframe: {tf!r}")
-    return normalized
+    amount = int(match.group(1))
+    unit = match.group(2)
+    return amount * 60 if unit == "m" else amount * 3600
+
+
+def resolve_resample_source(tf: str) -> str | None:
+    """Return coarsest native TopstepX source timeframe that divides custom tf, or None if native."""
+    normalized = normalize_timeframe(tf)
+    if normalized in TOPSTEP_UNITS:
+        return None
+    target_sec = timeframe_seconds(normalized)
+    for cand in _RESAMPLE_SOURCES:
+        cand_sec = TIMEFRAME_SECONDS[cand]
+        if target_sec >= cand_sec and target_sec % cand_sec == 0:
+            return cand
+    return "1m"
 
 
 def timeframe_to_topstep_unit(tf: str) -> tuple[int, int]:
     """Convert canonical timeframe string into TopstepX (unit, unitNumber) pair."""
     normalized = normalize_timeframe(tf)
+    if normalized not in TOPSTEP_UNITS:
+        raise ValueError(f"Unsupported native TopstepX timeframe: {tf!r}")
     return TOPSTEP_UNITS[normalized]
 
 
@@ -364,7 +406,7 @@ def bucket_open_utc(ts: int, timeframe: str) -> int:
     session_open = globex_day_open_utc(ts)
     if tf == "1d":
         return session_open
-    step = TIMEFRAME_SECONDS[tf]
+    step = timeframe_seconds(tf)
     return session_open + ((ts - session_open) // step) * step
 
 
@@ -378,7 +420,7 @@ def first_bucket_open_at_or_after(ts: int, timeframe: str) -> int:
     next_day_open = _next_globex_day_open_utc(anchor)
     if tf == "1d":
         return next_day_open
-    step = TIMEFRAME_SECONDS[tf]
+    step = timeframe_seconds(tf)
     return min(b_start + step, next_day_open)
 
 
@@ -389,7 +431,7 @@ def assign_bucket_open_utc(timestamps: Sequence[int], timeframe: str) -> list[in
         return []
 
     is_daily = tf == "1d"
-    step = TIMEFRAME_SECONDS[tf]
+    step = timeframe_seconds(tf)
     out: list[int] = []
     cur_open = 0
     cur_next_open = 0
@@ -431,7 +473,7 @@ def bucket_bounds(
             return start, schedule.close_utc
         return start, next_open
 
-    step = TIMEFRAME_SECONDS[tf]
+    step = timeframe_seconds(tf)
     nominal_end = min(start + step, next_open)
     if (
         schedule.close_utc is not None

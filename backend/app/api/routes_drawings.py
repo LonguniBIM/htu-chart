@@ -5,12 +5,15 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.security import SessionData, require_csrf, require_session
 from app.services.command_service import (
     CommandService,
     DrawingCommandRequest,
+    DrawingType,
     UndoRedoRequest,
+    _validate_json_dict,
 )
 from app.storage.sqlite_store import (
     DrawingConflictError,
@@ -21,6 +24,7 @@ from app.storage.sqlite_store import (
     NothingToUndoError,
     RevisionConflictError,
     ScopeLimitError,
+    SqliteStore,
 )
 
 router = APIRouter(prefix="/api/drawings", tags=["drawings"])
@@ -28,6 +32,39 @@ router = APIRouter(prefix="/api/drawings", tags=["drawings"])
 
 def _get_command_service(request: Request) -> CommandService:
     return request.app.state.command_service
+
+
+def _get_sqlite_store(request: Request) -> SqliteStore:
+    return request.app.state.sqlite_store
+
+
+class DrawingTemplateUpsertRequest(BaseModel):
+    """Validated request body for creating or updating a named drawing template."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    drawing_type: DrawingType
+    style: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 64:
+            raise ValueError("Template name must be 1..64 non-whitespace characters")
+        return cleaned
+
+    @field_validator("style")
+    @classmethod
+    def _validate_style(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_json_dict(value, "style")
+
+    @field_validator("metadata")
+    @classmethod
+    def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_json_dict(value, "metadata")
 
 
 def _translate_domain_error(exc: Exception) -> HTTPException:
@@ -101,6 +138,58 @@ def _translate_domain_error(exc: Exception) -> HTTPException:
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail="Unexpected drawing command failure",
     )
+
+
+@router.get("/templates")
+async def list_drawing_templates(
+    _session: Annotated[SessionData, Depends(require_session)],
+    sqlite_store: Annotated[SqliteStore, Depends(_get_sqlite_store)],
+    drawing_type: Annotated[DrawingType | None, Query()] = None,
+) -> dict[str, Any]:
+    """List saved named drawing templates, optionally filtered by drawing_type."""
+    templates = await sqlite_store.list_drawing_templates(drawing_type=drawing_type)
+    return {"templates": [item.to_dict() for item in templates]}
+
+
+@router.post("/templates")
+async def upsert_drawing_template(
+    body: DrawingTemplateUpsertRequest,
+    _session: Annotated[SessionData, Depends(require_session)],
+    _csrf: Annotated[SessionData, Depends(require_csrf)],
+    sqlite_store: Annotated[SqliteStore, Depends(_get_sqlite_store)],
+) -> dict[str, Any]:
+    """Create or overwrite a named drawing template for a drawing type."""
+    try:
+        record = await sqlite_store.upsert_drawing_template(
+            name=body.name,
+            drawing_type=body.drawing_type,
+            style=body.style,
+            metadata=body.metadata,
+        )
+        return {"template": record.to_dict()}
+    except (ValueError, DrawingStoreError) as exc:
+        raise _translate_domain_error(exc) from exc
+
+
+@router.delete("/templates/{template_id}")
+async def delete_drawing_template(
+    template_id: str,
+    _session: Annotated[SessionData, Depends(require_session)],
+    _csrf: Annotated[SessionData, Depends(require_csrf)],
+    sqlite_store: Annotated[SqliteStore, Depends(_get_sqlite_store)],
+) -> dict[str, Any]:
+    """Delete a saved named drawing template by ID."""
+    deleted = await sqlite_store.delete_drawing_template(template_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "template_not_found",
+                "message": f"Drawing template {template_id!r} not found",
+                "template_id": template_id,
+            },
+        )
+    return {"deleted": True, "template_id": template_id}
 
 
 @router.get("/{symbol}")

@@ -18,15 +18,23 @@ import {
   computeMeasureMetrics,
   computePositionMetrics,
   hitTestDrawing,
+  resolveDrawingExtendMode,
   timeToX,
   type ProjectedDrawingGeometry,
 } from "./geometry";
-import type {
-  DrawingDraft,
-  DrawingHitResult,
-  DrawingRecord,
-  InstrumentDrawingSpec,
-  ProjectedAnchor,
+import {
+  hexToRgba,
+  type DrawingDraft,
+  type DrawingEndpointStyle,
+  type DrawingExtendMode,
+  type DrawingHitResult,
+  type DrawingLineStyle,
+  type DrawingRecord,
+  type DrawingStyleConfig,
+  type DrawingTextHAlign,
+  type DrawingTextVAlign,
+  type InstrumentDrawingSpec,
+  type ProjectedAnchor,
 } from "./types";
 
 export interface DrawingsOverlayInput {
@@ -122,6 +130,256 @@ function drawAnchorHandles(
   }
 }
 
+interface ResolvedDrawingStyle {
+  color: string | null;
+  opacity: number | null;
+  borderEnabled: boolean;
+  fillColor: string | null;
+  fillOpacity: number | null;
+  stopColor: string | null;
+  stopOpacity: number | null;
+  targetColor: string | null;
+  targetOpacity: number | null;
+  showBackground: boolean;
+  showMiddleLine: boolean;
+  middleLineColor: string;
+  middleLineOpacity: number;
+  middleLineWidth: number;
+  middleLineStyle: DrawingLineStyle;
+  leftEnd: DrawingEndpointStyle;
+  rightEnd: DrawingEndpointStyle;
+  textColor: string;
+  fontSize: number;
+  fontBold: boolean;
+  fontItalic: boolean;
+  textVAlign: DrawingTextVAlign;
+  textHAlign: DrawingTextHAlign;
+  lineWidth: number | null;
+  lineStyle: DrawingLineStyle;
+}
+
+function clampUnit(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return null;
+  }
+  return Math.min(1, Math.max(0, value));
+}
+
+function resolveDrawingStyle(raw: Record<string, unknown> | undefined): ResolvedDrawingStyle {
+  const style = (raw ?? {}) as DrawingStyleConfig;
+  const color = typeof style.color === "string" && style.color.trim() ? style.color.trim() : null;
+  const opacity = clampUnit(style.opacity);
+  const borderEnabled = style.borderEnabled !== false;
+  const fillColor =
+    typeof style.fillColor === "string" && style.fillColor.trim() ? style.fillColor.trim() : null;
+  const fillOpacity = clampUnit(style.fillOpacity);
+  const stopColor =
+    typeof style.stopColor === "string" && style.stopColor.trim() ? style.stopColor.trim() : null;
+  const stopOpacity = clampUnit(style.stopOpacity);
+  const targetColor =
+    typeof style.targetColor === "string" && style.targetColor.trim()
+      ? style.targetColor.trim()
+      : null;
+  const targetOpacity = clampUnit(style.targetOpacity);
+  const showBackground = style.showBackground !== false;
+  const showMiddleLine = style.showMiddleLine === true;
+  const middleLineColor =
+    typeof style.middleLineColor === "string" && style.middleLineColor.trim()
+      ? style.middleLineColor.trim()
+      : "#a855f7";
+  const middleLineOpacity = clampUnit(style.middleLineOpacity) ?? 1;
+  const middleLineWidth =
+    typeof style.middleLineWidth === "number" &&
+    Number.isFinite(style.middleLineWidth) &&
+    style.middleLineWidth > 0
+      ? Math.min(8, Math.max(0.5, style.middleLineWidth))
+      : 1;
+  const middleLineStyle: DrawingLineStyle =
+    style.middleLineStyle === "solid" || style.middleLineStyle === "dotted"
+      ? style.middleLineStyle
+      : "dashed";
+  const leftEnd: DrawingEndpointStyle = style.leftEnd === "arrow" ? "arrow" : "normal";
+  const rightEnd: DrawingEndpointStyle = style.rightEnd === "arrow" ? "arrow" : "normal";
+  const textColor =
+    typeof style.textColor === "string" && style.textColor.trim()
+      ? style.textColor.trim()
+      : "#f8fafc";
+  const fontSize =
+    typeof style.fontSize === "number" && Number.isFinite(style.fontSize) && style.fontSize >= 8
+      ? Math.min(36, Math.round(style.fontSize))
+      : 11;
+  const fontBold = style.fontBold === true;
+  const fontItalic = style.fontItalic === true;
+  const textVAlign: DrawingTextVAlign =
+    style.textVAlign === "top" || style.textVAlign === "bottom" ? style.textVAlign : "middle";
+  const textHAlign: DrawingTextHAlign =
+    style.textHAlign === "left" || style.textHAlign === "right" ? style.textHAlign : "center";
+  const lineWidth =
+    typeof style.lineWidth === "number" && Number.isFinite(style.lineWidth) && style.lineWidth > 0
+      ? Math.min(8, Math.max(0.5, style.lineWidth))
+      : null;
+  const lineStyle: DrawingLineStyle =
+    style.lineStyle === "dashed" || style.lineStyle === "dotted" ? style.lineStyle : "solid";
+  return {
+    color,
+    opacity,
+    borderEnabled,
+    fillColor,
+    fillOpacity,
+    stopColor,
+    stopOpacity,
+    targetColor,
+    targetOpacity,
+    showBackground,
+    showMiddleLine,
+    middleLineColor,
+    middleLineOpacity,
+    middleLineWidth,
+    middleLineStyle,
+    leftEnd,
+    rightEnd,
+    textColor,
+    fontSize,
+    fontBold,
+    fontItalic,
+    textVAlign,
+    textHAlign,
+    lineWidth,
+    lineStyle,
+  };
+}
+
+function applyLineDash(context: CanvasRenderingContext2D, lineStyle: DrawingLineStyle): void {
+  if (typeof context.setLineDash !== "function") {
+    return;
+  }
+  if (lineStyle === "dashed") {
+    context.setLineDash([6, 4]);
+  } else if (lineStyle === "dotted") {
+    context.setLineDash([2, 3]);
+  } else {
+    context.setLineDash([]);
+  }
+}
+
+function drawArrowHead(
+  context: CanvasRenderingContext2D,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  color: string,
+  lineWidth: number,
+): void {
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  if (Math.hypot(dx, dy) < 1e-3) {
+    return;
+  }
+  const angle = Math.atan2(dy, dx);
+  const headLen = Math.max(8, lineWidth * 3.5);
+  const spread = 0.42;
+  context.save();
+  context.strokeStyle = color;
+  context.lineWidth = lineWidth;
+  context.beginPath();
+  context.moveTo(toX, toY);
+  context.lineTo(
+    toX - headLen * Math.cos(angle - spread),
+    toY - headLen * Math.sin(angle - spread),
+  );
+  context.moveTo(toX, toY);
+  context.lineTo(
+    toX - headLen * Math.cos(angle + spread),
+    toY - headLen * Math.sin(angle + spread),
+  );
+  context.stroke();
+  context.restore();
+}
+
+function drawStyledText(
+  context: CanvasRenderingContext2D,
+  text: string,
+  anchorX: number,
+  anchorY: number,
+  style: ResolvedDrawingStyle,
+  backColor: string | null,
+): void {
+  context.save();
+  context.globalAlpha = 1;
+  const lines = text.split("\n");
+  const prefix = `${style.fontItalic ? "italic " : ""}${style.fontBold ? "bold " : ""}`;
+  context.font = `${prefix}${style.fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+  let maxW = 0;
+  for (const line of lines) {
+    const w = context.measureText(line).width;
+    if (w > maxW) {
+      maxW = w;
+    }
+  }
+  const padX = 6;
+  const padY = 4;
+  const lineH = Math.max(14, style.fontSize + 4);
+  const boxW = maxW + padX * 2;
+  const boxH = lines.length * lineH + padY * 2;
+  let boxX = anchorX;
+  if (style.textHAlign === "center") {
+    boxX = anchorX - boxW / 2;
+  } else if (style.textHAlign === "right") {
+    boxX = anchorX - boxW;
+  }
+  const clampedX = Math.max(2, boxX);
+  const clampedY = Math.max(2, anchorY);
+  if (backColor !== null) {
+    context.fillStyle = backColor;
+    context.fillRect(clampedX, clampedY, boxW, boxH);
+  }
+  context.fillStyle = style.textColor;
+  context.textBaseline = "middle";
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineText = lines[i]!;
+    const lineWidth = context.measureText(lineText).width;
+    let textX = clampedX + padX;
+    if (style.textHAlign === "center") {
+      textX = clampedX + (boxW - lineWidth) / 2;
+    } else if (style.textHAlign === "right") {
+      textX = clampedX + boxW - padX - lineWidth;
+    }
+    context.fillText(lineText, textX, clampedY + padY + lineH * (i + 0.5));
+  }
+  context.restore();
+}
+
+function resolveExtendedSegment(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  extendMode: DrawingExtendMode,
+  mediaWidth: number,
+  mediaHeight: number,
+): { x1: number; y1: number; x2: number; y2: number } {
+  if (extendMode === "none") {
+    return { x1: startX, y1: startY, x2: endX, y2: endY };
+  }
+  const leftPt = startX <= endX ? { x: startX, y: startY } : { x: endX, y: endY };
+  const rightPt = startX <= endX ? { x: endX, y: endY } : { x: startX, y: startY };
+  const dx = rightPt.x - leftPt.x;
+  const dy = rightPt.y - leftPt.y;
+  const mag = Math.hypot(dx, dy);
+  if (mag <= 0.001) {
+    return { x1: startX, y1: startY, x2: endX, y2: endY };
+  }
+  const farDist = Math.max(mediaWidth, mediaHeight, 2000) * 2 + Math.abs(leftPt.x) + Math.abs(leftPt.y);
+  const ux = dx / mag;
+  const uy = dy / mag;
+  const x1 = extendMode === "left" || extendMode === "both" ? leftPt.x - ux * farDist : leftPt.x;
+  const y1 = extendMode === "left" || extendMode === "both" ? leftPt.y - uy * farDist : leftPt.y;
+  const x2 = extendMode === "right" || extendMode === "both" ? rightPt.x + ux * farDist : rightPt.x;
+  const y2 = extendMode === "right" || extendMode === "both" ? rightPt.y + uy * farDist : rightPt.y;
+  return { x1, y1, x2, y2 };
+}
+
 function renderProjectedItem(
   context: CanvasRenderingContext2D,
   mediaWidth: number,
@@ -139,7 +397,16 @@ function renderProjectedItem(
   const { drawing, anchors } = item;
   const { selected, isDraft, bars, timeframeSec, instrumentSpec, series } = options;
   const decimals = priceDecimals(instrumentSpec.tickSize);
-  const accentStroke = selected ? "#facc15" : "#38bdf8";
+  const style = resolveDrawingStyle(drawing.style);
+  const baseStroke = style.color ?? (selected ? "#facc15" : "#38bdf8");
+  const accentStroke = style.opacity !== null ? hexToRgba(baseStroke, style.opacity) : baseStroke;
+  const lineStrokeWidth = (style.lineWidth ?? 1.5) + (selected ? 0.5 : 0);
+  const boxStrokeWidth =
+    style.lineWidth !== null ? style.lineWidth + (selected ? 0.5 : 0) : selected ? 2 : 1.25;
+  const customLabel =
+    typeof drawing.metadata?.label === "string" && drawing.metadata.label.trim()
+      ? drawing.metadata.label.trim()
+      : null;
 
   context.save();
   if (isDraft) {
@@ -148,25 +415,125 @@ function renderProjectedItem(
 
   if (drawing.type === "hline" && anchors[0] !== undefined) {
     const level = anchors[0];
+    const hStrokeBase = style.color ?? (selected ? "#facc15" : "#38bdf8");
+    const hStroke = style.opacity !== null ? hexToRgba(hStrokeBase, style.opacity) : hStrokeBase;
+    context.save();
+    applyLineDash(context, style.lineStyle);
     context.beginPath();
-    context.strokeStyle = selected ? "#facc15" : "#38bdf8";
-    context.lineWidth = selected ? 2 : 1.5;
+    context.strokeStyle = hStroke;
+    context.lineWidth = lineStrokeWidth;
     context.moveTo(0, level.y);
     context.lineTo(mediaWidth, level.y);
     context.stroke();
-    const label =
-      typeof drawing.metadata?.label === "string" && drawing.metadata.label.trim()
-        ? drawing.metadata.label.trim()
-        : level.price.toFixed(decimals);
-    drawBadge(context, label, 8, Math.max(4, level.y - 20), "rgba(15, 23, 42, 0.88)");
+    context.restore();
+    const label = customLabel ?? level.price.toFixed(decimals);
+    drawStyledText(
+      context,
+      label,
+      8,
+      Math.max(4, level.y - style.fontSize - 8),
+      { ...style, textHAlign: "left" },
+      null,
+    );
+  } else if (drawing.type === "vline" && anchors[0] !== undefined) {
+    const level = anchors[0];
+    const vStrokeBase = style.color ?? (selected ? "#facc15" : "#38bdf8");
+    const vStroke = style.opacity !== null ? hexToRgba(vStrokeBase, style.opacity) : vStrokeBase;
+    context.save();
+    applyLineDash(context, style.lineStyle);
+    context.beginPath();
+    context.strokeStyle = vStroke;
+    context.lineWidth = lineStrokeWidth;
+    context.moveTo(level.x, 0);
+    context.lineTo(level.x, mediaHeight);
+    context.stroke();
+    context.restore();
+    if (customLabel !== null) {
+      drawStyledText(
+        context,
+        customLabel,
+        Math.min(Math.max(4, level.x + 6), Math.max(4, mediaWidth - 40)),
+        12,
+        { ...style, textHAlign: "left" },
+        null,
+      );
+    }
   } else if (drawing.type === "trendline" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;
+    const extendMode = resolveDrawingExtendMode(drawing);
+    const seg = resolveExtendedSegment(
+      start.x,
+      start.y,
+      end.x,
+      end.y,
+      extendMode,
+      mediaWidth,
+      mediaHeight,
+    );
+    context.save();
+    applyLineDash(context, style.lineStyle);
     context.beginPath();
     context.strokeStyle = accentStroke;
-    context.lineWidth = selected ? 2 : 1.5;
-    context.moveTo(start.x, start.y);
-    context.lineTo(end.x, end.y);
+    context.lineWidth = lineStrokeWidth;
+    context.moveTo(seg.x1, seg.y1);
+    context.lineTo(seg.x2, seg.y2);
     context.stroke();
+    context.restore();
+
+    if (style.leftEnd === "arrow") {
+      drawArrowHead(context, end.x, end.y, start.x, start.y, accentStroke, lineStrokeWidth);
+    }
+    if (style.rightEnd === "arrow") {
+      drawArrowHead(context, start.x, start.y, end.x, end.y, accentStroke, lineStrokeWidth);
+    }
+    if (drawing.metadata?.showMiddlePoint === true) {
+      context.beginPath();
+      context.arc((start.x + end.x) / 2, (start.y + end.y) / 2, 4, 0, Math.PI * 2);
+      context.fillStyle = accentStroke;
+      context.fill();
+    }
+    if (customLabel !== null) {
+      const anchorX =
+        style.textHAlign === "left"
+          ? Math.min(start.x, end.x) + 4
+          : style.textHAlign === "right"
+            ? Math.max(start.x, end.x) - 4
+            : (start.x + end.x) / 2;
+      const baseMidY = (start.y + end.y) / 2;
+      const anchorY =
+        style.textVAlign === "top"
+          ? Math.max(4, baseMidY - style.fontSize - 14)
+          : style.textVAlign === "bottom"
+            ? baseMidY + 8
+            : Math.max(4, baseMidY - 12);
+      drawStyledText(context, customLabel, anchorX, anchorY, style, null);
+    }
+    const statsMode = drawing.metadata?.statsMode;
+    const showStats =
+      (statsMode === "compact" || statsMode === "full") &&
+      (drawing.metadata?.alwaysShowStats === true || selected);
+    if (showStats) {
+      const metrics = computeMeasureMetrics(start, end, bars, timeframeSec, instrumentSpec);
+      const sign = metrics.priceDelta >= 0 ? "+" : "";
+      const statsText =
+        statsMode === "compact"
+          ? `${sign}${metrics.priceDelta.toFixed(decimals)} (${sign}${metrics.pctChange.toFixed(2)}%)`
+          : `${sign}${metrics.priceDelta.toFixed(decimals)} (${sign}${metrics.pctChange.toFixed(2)}%) | ${sign}${metrics.ticks.toFixed(0)}t | ${metrics.barCount} bars | ${metrics.durationLabel}`;
+      const statsPos = drawing.metadata?.statsPosition;
+      const statsX =
+        statsPos === "left"
+          ? Math.min(start.x, end.x)
+          : statsPos === "center"
+            ? (start.x + end.x) / 2 - 48
+            : Math.max(start.x, end.x) + 6;
+      const statsY =
+        statsPos === "left"
+          ? Math.min(start.y, end.y) - 22
+          : statsPos === "center"
+            ? (start.y + end.y) / 2 + 12
+            : end.y - 10;
+      drawBadge(context, statsText, statsX, statsY, "rgba(15, 23, 42, 0.90)", style.textColor);
+    }
   } else if (drawing.type === "ray" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;
     const dx = end.x - start.x;
@@ -175,12 +542,128 @@ function renderProjectedItem(
     const farDist = Math.max(mediaWidth, mediaHeight, 2000) * 2 + Math.abs(start.x) + Math.abs(start.y);
     const rayEndX = mag > 0.001 ? start.x + (dx / mag) * farDist : end.x;
     const rayEndY = mag > 0.001 ? start.y + (dy / mag) * farDist : end.y;
+    context.save();
+    applyLineDash(context, style.lineStyle);
     context.beginPath();
     context.strokeStyle = accentStroke;
-    context.lineWidth = selected ? 2 : 1.5;
+    context.lineWidth = lineStrokeWidth;
     context.moveTo(start.x, start.y);
     context.lineTo(rayEndX, rayEndY);
     context.stroke();
+    context.restore();
+    if (style.leftEnd === "arrow") {
+      drawArrowHead(context, end.x, end.y, start.x, start.y, accentStroke, lineStrokeWidth);
+    }
+    if (style.rightEnd === "arrow") {
+      drawArrowHead(context, start.x, start.y, end.x, end.y, accentStroke, lineStrokeWidth);
+    }
+    if (customLabel !== null) {
+      drawStyledText(
+        context,
+        customLabel,
+        start.x + 8,
+        Math.max(4, start.y - 20),
+        { ...style, textHAlign: "left" },
+        null,
+      );
+    }
+  } else if (drawing.type === "path" && anchors.length >= 2) {
+    context.save();
+    applyLineDash(context, style.lineStyle);
+    context.beginPath();
+    context.strokeStyle = accentStroke;
+    context.lineWidth = lineStrokeWidth;
+    context.moveTo(anchors[0]!.x, anchors[0]!.y);
+    for (let i = 1; i < anchors.length; i += 1) {
+      context.lineTo(anchors[i]!.x, anchors[i]!.y);
+    }
+    context.stroke();
+    context.restore();
+    if (style.leftEnd === "arrow") {
+      drawArrowHead(
+        context,
+        anchors[1]!.x,
+        anchors[1]!.y,
+        anchors[0]!.x,
+        anchors[0]!.y,
+        accentStroke,
+        lineStrokeWidth,
+      );
+    }
+    const rawRightEnd = (drawing.style as DrawingStyleConfig | undefined)?.rightEnd;
+    const effectiveRightEnd = rawRightEnd === "normal" ? "normal" : "arrow";
+    if (effectiveRightEnd === "arrow") {
+      const prev = anchors[anchors.length - 2]!;
+      const last = anchors[anchors.length - 1]!;
+      drawArrowHead(context, prev.x, prev.y, last.x, last.y, accentStroke, lineStrokeWidth);
+    }
+    if (customLabel !== null) {
+      drawStyledText(
+        context,
+        customLabel,
+        (anchors[0]!.x + anchors[1]!.x) / 2,
+        Math.max(4, (anchors[0]!.y + anchors[1]!.y) / 2 - style.fontSize - 10),
+        style,
+        null,
+      );
+    }
+  } else if (drawing.type === "rectangle" && anchors[0] && anchors[1]) {
+    const [start, end] = anchors;
+    const extendMode = resolveDrawingExtendMode(drawing);
+    const minX =
+      extendMode === "left" || extendMode === "both" ? 0 : Math.min(start.x, end.x);
+    const maxX =
+      extendMode === "right" || extendMode === "both"
+        ? Math.max(mediaWidth, start.x, end.x)
+        : Math.max(start.x, end.x);
+    const minY = Math.min(start.y, end.y);
+    const maxY = Math.max(start.y, end.y);
+    const width = Math.max(2, maxX - minX);
+    const height = Math.max(2, maxY - minY);
+
+    if (style.showBackground) {
+      context.fillStyle = hexToRgba(style.fillColor ?? "#a855f7", style.fillOpacity ?? 0.20);
+      context.fillRect(minX, minY, width, height);
+    }
+    if (style.borderEnabled) {
+      const borderBase = style.color ?? (selected ? "#facc15" : "#a855f7");
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.strokeStyle =
+        style.opacity !== null ? hexToRgba(borderBase, style.opacity) : borderBase;
+      context.lineWidth = boxStrokeWidth;
+      context.strokeRect(minX, minY, width, height);
+      context.restore();
+    }
+    if (style.showMiddleLine) {
+      const midY = (minY + maxY) / 2;
+      context.save();
+      applyLineDash(context, style.middleLineStyle);
+      context.beginPath();
+      context.strokeStyle = hexToRgba(style.middleLineColor, style.middleLineOpacity);
+      context.lineWidth = style.middleLineWidth;
+      context.moveTo(minX, midY);
+      context.lineTo(minX + width, midY);
+      context.stroke();
+      context.restore();
+    }
+    if (customLabel !== null) {
+      const textX =
+        style.textHAlign === "left"
+          ? minX + 6
+          : style.textHAlign === "right"
+            ? minX + width - 6
+            : minX + width / 2;
+      const lineCount = customLabel.split("\n").length;
+      const blockH = lineCount * Math.max(14, style.fontSize + 4) + 8;
+      const textY =
+        style.textVAlign === "top"
+          ? minY + 4
+          : style.textVAlign === "bottom"
+            ? Math.max(minY + 4, maxY - blockH - 4)
+            : minY + Math.max(4, (height - blockH) / 2);
+      drawStyledText(context, customLabel, textX, textY, style, null);
+    }
   } else if (drawing.type === "fvg_box" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;
     const preset =
@@ -191,19 +674,40 @@ function renderProjectedItem(
           : "auto";
     const isBullish =
       preset === "bullish" ? true : preset === "bearish" ? false : end.price >= start.price;
-    const extendRight = drawing.metadata?.extend_right === true;
-    const minX = Math.min(start.x, end.x);
-    const maxX = extendRight ? Math.max(mediaWidth, start.x, end.x) : Math.max(start.x, end.x);
+    const extendMode = resolveDrawingExtendMode(drawing);
+    const minX =
+      extendMode === "left" || extendMode === "both" ? 0 : Math.min(start.x, end.x);
+    const maxX =
+      extendMode === "right" || extendMode === "both"
+        ? Math.max(mediaWidth, start.x, end.x)
+        : Math.max(start.x, end.x);
     const minY = Math.min(start.y, end.y);
     const maxY = Math.max(start.y, end.y);
     const width = Math.max(2, maxX - minX);
     const height = Math.max(2, maxY - minY);
 
-    context.fillStyle = isBullish ? "rgba(34, 197, 94, 0.22)" : "rgba(239, 68, 68, 0.22)";
-    context.fillRect(minX, minY, width, height);
-    context.strokeStyle = selected ? "#facc15" : isBullish ? "#22c55e" : "#ef4444";
-    context.lineWidth = selected ? 2 : 1.25;
-    context.strokeRect(minX, minY, width, height);
+    if (style.showBackground) {
+      context.fillStyle =
+        style.fillColor !== null || style.fillOpacity !== null
+          ? hexToRgba(
+              style.fillColor ?? (isBullish ? "#22c55e" : "#ef4444"),
+              style.fillOpacity ?? 0.22,
+            )
+          : isBullish
+            ? "rgba(34, 197, 94, 0.22)"
+            : "rgba(239, 68, 68, 0.22)";
+      context.fillRect(minX, minY, width, height);
+    }
+    if (style.borderEnabled) {
+      const fvgBorderBase = style.color ?? (selected ? "#facc15" : isBullish ? "#22c55e" : "#ef4444");
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.strokeStyle =
+        style.opacity !== null ? hexToRgba(fvgBorderBase, style.opacity) : fvgBorderBase;
+      context.lineWidth = boxStrokeWidth;
+      context.strokeRect(minX, minY, width, height);
+      context.restore();
+    }
 
     const midPrice = computeFvgMidpoint(start.price, end.price);
     const midCoord = series.priceToCoordinate(midPrice);
@@ -211,42 +715,77 @@ function renderProjectedItem(
     context.save();
     context.setLineDash([5, 4]);
     context.beginPath();
-    context.strokeStyle = isBullish ? "#4ade80" : "#f87171";
+    context.strokeStyle = style.color ?? (isBullish ? "#4ade80" : "#f87171");
     context.lineWidth = 1;
     context.moveTo(minX, midY);
     context.lineTo(minX + width, midY);
     context.stroke();
     context.restore();
 
-    const ceLabel = `${isBullish ? "Bullish" : "Bearish"} FVG · CE ${midPrice.toFixed(Math.max(2, decimals))}`;
+    const ceLabel =
+      customLabel !== null
+        ? `${customLabel} · CE ${midPrice.toFixed(Math.max(2, decimals))}`
+        : `${isBullish ? "Bullish" : "Bearish"} FVG · CE ${midPrice.toFixed(Math.max(2, decimals))}`;
     drawBadge(
       context,
       ceLabel,
       minX + 4,
       Math.max(2, midY - 18),
       isBullish ? "rgba(21, 128, 61, 0.85)" : "rgba(185, 28, 28, 0.85)",
+      style.textColor,
     );
   } else if (drawing.type === "order_block" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;
-    const extendRight = drawing.metadata?.extend_right !== false;
-    const minX = Math.min(start.x, end.x);
-    const maxX = extendRight ? Math.max(mediaWidth, start.x, end.x) : Math.max(start.x, end.x);
+    const extendMode = resolveDrawingExtendMode(drawing);
+    const minX =
+      extendMode === "left" || extendMode === "both" ? 0 : Math.min(start.x, end.x);
+    const maxX =
+      extendMode === "right" || extendMode === "both"
+        ? Math.max(mediaWidth, start.x, end.x)
+        : Math.max(start.x, end.x);
     const minY = Math.min(start.y, end.y);
     const maxY = Math.max(start.y, end.y);
     const width = Math.max(2, maxX - minX);
     const height = Math.max(2, maxY - minY);
 
-    context.fillStyle = "rgba(168, 85, 247, 0.20)";
-    context.fillRect(minX, minY, width, height);
-    context.strokeStyle = selected ? "#facc15" : "#a855f7";
-    context.lineWidth = selected ? 2 : 1.25;
-    context.strokeRect(minX, minY, width, height);
+    if (style.showBackground) {
+      context.fillStyle =
+        style.fillColor !== null || style.fillOpacity !== null
+          ? hexToRgba(style.fillColor ?? "#a855f7", style.fillOpacity ?? 0.20)
+          : "rgba(168, 85, 247, 0.20)";
+      context.fillRect(minX, minY, width, height);
+    }
+    if (style.borderEnabled) {
+      const obBorderBase = style.color ?? (selected ? "#facc15" : "#a855f7");
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.strokeStyle =
+        style.opacity !== null ? hexToRgba(obBorderBase, style.opacity) : obBorderBase;
+      context.lineWidth = boxStrokeWidth;
+      context.strokeRect(minX, minY, width, height);
+      context.restore();
+    }
+    if (style.showMiddleLine) {
+      const midY = (minY + maxY) / 2;
+      context.save();
+      applyLineDash(context, style.middleLineStyle);
+      context.beginPath();
+      context.strokeStyle = hexToRgba(style.middleLineColor, style.middleLineOpacity);
+      context.lineWidth = style.middleLineWidth;
+      context.moveTo(minX, midY);
+      context.lineTo(minX + width, midY);
+      context.stroke();
+      context.restore();
+    }
 
-    const customLabel =
-      typeof drawing.metadata?.label === "string" && drawing.metadata.label.trim()
-        ? drawing.metadata.label.trim()
-        : "OB";
-    drawBadge(context, customLabel, minX + 4, minY + 4, "rgba(126, 34, 206, 0.88)");
+    drawBadge(
+      context,
+      customLabel ?? "OB",
+      minX + 4,
+      minY + 4,
+      "rgba(126, 34, 206, 0.88)",
+      style.textColor,
+    );
   } else if (
     (drawing.type === "long_position" || drawing.type === "short_position") &&
     anchors.length >= 3
@@ -259,31 +798,59 @@ function renderProjectedItem(
     const maxX = rawMaxX - minX < 24 ? minX + 80 : rawMaxX;
     const width = maxX - minX;
 
+    const targetBase = style.targetColor ?? "#22c55e";
+    const targetAlpha = style.targetOpacity ?? 0.22;
+    const stopBase = style.stopColor ?? "#ef4444";
+    const stopAlpha = style.stopOpacity ?? 0.22;
+    const dividerColor = style.color ?? (selected ? "#facc15" : "#94a3b8");
+
     // Reward (TP) box
     const tpTop = Math.min(entry.y, target.y);
     const tpHeight = Math.max(2, Math.abs(target.y - entry.y));
-    context.fillStyle = "rgba(34, 197, 94, 0.22)";
+    context.fillStyle = hexToRgba(targetBase, targetAlpha);
     context.fillRect(minX, tpTop, width, tpHeight);
-    context.strokeStyle = selected ? "#facc15" : "#22c55e";
-    context.lineWidth = selected ? 1.75 : 1;
+    context.strokeStyle = selected ? "#facc15" : targetBase;
+    context.lineWidth = style.lineWidth !== null ? style.lineWidth : selected ? 1.75 : 1;
     context.strokeRect(minX, tpTop, width, tpHeight);
 
     // Risk (SL) box
     const slTop = Math.min(entry.y, stop.y);
     const slHeight = Math.max(2, Math.abs(stop.y - entry.y));
-    context.fillStyle = "rgba(239, 68, 68, 0.22)";
+    context.fillStyle = hexToRgba(stopBase, stopAlpha);
     context.fillRect(minX, slTop, width, slHeight);
-    context.strokeStyle = selected ? "#facc15" : "#ef4444";
-    context.lineWidth = selected ? 1.75 : 1;
+    context.strokeStyle = selected ? "#facc15" : stopBase;
+    context.lineWidth = style.lineWidth !== null ? style.lineWidth : selected ? 1.75 : 1;
     context.strokeRect(minX, slTop, width, slHeight);
 
     // Entry divider line
+    context.save();
+    applyLineDash(context, style.lineStyle);
     context.beginPath();
-    context.strokeStyle = "#e2e8f0";
-    context.lineWidth = 1.5;
+    context.strokeStyle = style.opacity !== null ? hexToRgba(dividerColor, style.opacity) : dividerColor;
+    context.lineWidth = style.lineWidth ?? 1.5;
     context.moveTo(minX, entry.y);
     context.lineTo(maxX, entry.y);
     context.stroke();
+    context.restore();
+
+    const meta = drawing.metadata ?? {};
+    const accountSize =
+      typeof meta.accountSize === "number" && Number.isFinite(meta.accountSize) && meta.accountSize > 0
+        ? meta.accountSize
+        : 1000;
+    const lotSize =
+      typeof meta.lotSize === "number" && Number.isFinite(meta.lotSize) && meta.lotSize > 0
+        ? meta.lotSize
+        : 1;
+    const riskAmount =
+      typeof meta.riskAmount === "number" && Number.isFinite(meta.riskAmount) && meta.riskAmount > 0
+        ? meta.riskAmount
+        : 25;
+    const riskType = meta.riskType === "currency" ? "currency" : "percent";
+    const statsMode =
+      meta.statsMode === "hidden" || meta.statsMode === "compact" ? meta.statsMode : "full";
+    const compactStats = meta.compactStatsMode !== false;
+    const alwaysShowStats = meta.alwaysShowStats === true;
 
     const posMetrics = computePositionMetrics(
       drawing.type,
@@ -293,17 +860,52 @@ function renderProjectedItem(
       instrumentSpec,
       1,
     );
-    const hudText =
-      `R:R ${posMetrics.rrRatio.toFixed(2)} | ` +
-      `Risk ${posMetrics.riskTicks.toFixed(0)}t ($${posMetrics.dollarRisk.toFixed(2)}) | ` +
-      `Rew ${posMetrics.rewardTicks.toFixed(0)}t ($${posMetrics.dollarReward.toFixed(2)})`;
-    drawBadge(
-      context,
-      hudText,
-      minX,
-      Math.max(4, Math.min(tpTop, slTop) - 22),
-      "rgba(15, 23, 42, 0.90)",
-    );
+    const riskDollarsBudget =
+      riskType === "percent" ? (accountSize * riskAmount) / 100 : riskAmount;
+    const oneContractRisk = Math.max(posMetrics.dollarRisk * lotSize, 1e-6);
+    const qty = riskDollarsBudget / oneContractRisk;
+    const qtyPrec =
+      meta.qtyPrecision === "0"
+        ? 0
+        : meta.qtyPrecision === "1"
+          ? 1
+          : meta.qtyPrecision === "2"
+            ? 2
+            : 2;
+    const tpPct = entry.price > 0 ? (posMetrics.rewardPrice / entry.price) * 100 : 0;
+    const slPct = entry.price > 0 ? (posMetrics.riskPrice / entry.price) * 100 : 0;
+    const rewardTotalUsd = qty * posMetrics.dollarReward * lotSize;
+    const riskTotalUsd = qty * posMetrics.dollarRisk * lotSize;
+
+    const showPositionBadges = statsMode !== "hidden" && (selected || alwaysShowStats);
+    if (showPositionBadges) {
+      const centerX = minX + width / 2;
+      const isLong = drawing.type === "long_position";
+      const tpBadgeY = isLong ? Math.max(4, target.y - 22) : Math.min(mediaHeight - 24, target.y + 4);
+      const slBadgeY = isLong ? Math.min(mediaHeight - 24, stop.y + 4) : Math.max(4, stop.y - 22);
+
+      const tpText = compactStats
+        ? `Target: ${posMetrics.rewardPrice.toFixed(decimals)} (${tpPct.toFixed(2)}%) ${posMetrics.rewardTicks.toFixed(0)}t | $${(accountSize + rewardTotalUsd).toFixed(2)}`
+        : `Target: +${posMetrics.rewardPrice.toFixed(decimals)} (+${tpPct.toFixed(2)}%) · ${posMetrics.rewardTicks.toFixed(0)} ticks · Amount: $${(accountSize + rewardTotalUsd).toFixed(2)}`;
+      const slText = compactStats
+        ? `Stop: ${posMetrics.riskPrice.toFixed(decimals)} (${slPct.toFixed(2)}%) ${posMetrics.riskTicks.toFixed(0)}t | $${(accountSize - riskTotalUsd).toFixed(2)}`
+        : `Stop: -${posMetrics.riskPrice.toFixed(decimals)} (-${slPct.toFixed(2)}%) · ${posMetrics.riskTicks.toFixed(0)} ticks · Amount: $${(accountSize - riskTotalUsd).toFixed(2)}`;
+      const prefix = customLabel !== null ? `${customLabel} | ` : "";
+      const centerText = compactStats
+        ? `${prefix}R:R ${posMetrics.rrRatio.toFixed(2)} · Qty ${qty.toFixed(qtyPrec)}`
+        : `${prefix}R:R ${posMetrics.rrRatio.toFixed(2)} · Qty ${qty.toFixed(qtyPrec)} · Risk $${riskTotalUsd.toFixed(2)}`;
+
+      drawBadge(context, tpText, minX, tpBadgeY, hexToRgba(targetBase, 0.92), style.textColor);
+      drawBadge(context, slText, minX, slBadgeY, hexToRgba(stopBase, 0.92), style.textColor);
+      drawBadge(
+        context,
+        centerText,
+        Math.max(minX, centerX - 64),
+        Math.max(4, entry.y - 11),
+        "rgba(15, 23, 42, 0.92)",
+        style.textColor,
+      );
+    }
   } else if (drawing.type === "measure" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;
     const minX = Math.min(start.x, end.x);
@@ -313,11 +915,17 @@ function renderProjectedItem(
     const width = Math.max(2, maxX - minX);
     const height = Math.max(2, maxY - minY);
 
-    context.fillStyle = "rgba(59, 130, 246, 0.16)";
+    context.fillStyle =
+      style.fillColor !== null || style.fillOpacity !== null
+        ? hexToRgba(style.fillColor ?? "#3b82f6", style.fillOpacity ?? 0.16)
+        : "rgba(59, 130, 246, 0.16)";
     context.fillRect(minX, minY, width, height);
-    context.strokeStyle = selected ? "#facc15" : "#60a5fa";
-    context.lineWidth = selected ? 2 : 1.25;
+    context.save();
+    applyLineDash(context, style.lineStyle);
+    context.strokeStyle = style.color ?? (selected ? "#facc15" : "#60a5fa");
+    context.lineWidth = boxStrokeWidth;
     context.strokeRect(minX, minY, width, height);
+    context.restore();
 
     context.save();
     context.setLineDash([4, 3]);
@@ -329,8 +937,9 @@ function renderProjectedItem(
 
     const metrics = computeMeasureMetrics(start, end, bars, timeframeSec, instrumentSpec);
     const sign = metrics.priceDelta >= 0 ? "+" : "";
+    const prefix = customLabel !== null ? `${customLabel} | ` : "";
     const hudText =
-      `${sign}${metrics.priceDelta.toFixed(decimals)} (${sign}${metrics.pctChange.toFixed(2)}%) | ` +
+      `${prefix}${sign}${metrics.priceDelta.toFixed(decimals)} (${sign}${metrics.pctChange.toFixed(2)}%) | ` +
       `${sign}${metrics.ticks.toFixed(0)}t | ${metrics.barCount} bars | ${metrics.durationLabel}`;
     drawBadge(
       context,
@@ -338,6 +947,7 @@ function renderProjectedItem(
       minX,
       Math.max(4, minY - 22),
       metrics.priceDelta >= 0 ? "rgba(21, 128, 61, 0.90)" : "rgba(185, 28, 28, 0.90)",
+      style.textColor,
     );
   }
 
@@ -531,11 +1141,18 @@ export class DrawingsOverlayPrimitive implements ISeriesPrimitive<Time> {
       return;
     }
 
-    const effectiveDrawings = this._drawings.map((d) =>
-      this._overrideDrawing !== null && this._overrideDrawing.id === d.id
-        ? this._overrideDrawing
-        : d,
-    );
+    const effectiveDrawings = this._drawings
+      .map((d) =>
+        this._overrideDrawing !== null && this._overrideDrawing.id === d.id
+          ? this._overrideDrawing
+          : d,
+      )
+      .filter((d) => d.metadata?.hidden !== true)
+      .sort((a, b) => {
+        const za = typeof a.metadata?.zIndex === "number" && Number.isFinite(a.metadata.zIndex) ? a.metadata.zIndex : 0;
+        const zb = typeof b.metadata?.zIndex === "number" && Number.isFinite(b.metadata.zIndex) ? b.metadata.zIndex : 0;
+        return za - zb;
+      });
 
     const nextProjected: ProjectedDrawingGeometry[] = [];
     const nextAxisViews: ISeriesPrimitiveAxisView[] = [];
@@ -560,8 +1177,26 @@ export class DrawingsOverlayPrimitive implements ISeriesPrimitive<Time> {
       }
 
       if (
+        (drawing.type === "trendline" || drawing.type === "ray") &&
+        drawing.metadata?.showPriceLabels === true
+      ) {
+        const lineStyle = resolveDrawingStyle(drawing.style);
+        const tagBg = lineStyle.color ?? (drawing.id === this._selectedDrawingId ? "#ca8a04" : "#0284c7");
+        for (const anchor of drawing.coordinates.anchors) {
+          const coord = this._series.priceToCoordinate(anchor.price);
+          nextAxisViews.push(
+            new DrawingPriceAxisView(
+              coord !== null ? Number(coord) : null,
+              anchor.price.toFixed(decimals),
+              tagBg,
+            ),
+          );
+        }
+      }
+
+      if (
         (drawing.type === "long_position" || drawing.type === "short_position") &&
-        drawing.id === this._selectedDrawingId
+        (drawing.id === this._selectedDrawingId || drawing.metadata?.showPriceLabels === true)
       ) {
         const entry = drawing.coordinates.anchors.find((a) => a.role === "entry");
         const target = drawing.coordinates.anchors.find((a) => a.role === "target");

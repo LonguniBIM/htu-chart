@@ -200,7 +200,7 @@ async def test_drawings_auth_csrf_and_hard_readonly_guard(tmp_path: Path) -> Non
 
 
 async def test_drawings_all_types_domain_validation_and_pixel_rejection(tmp_path: Path) -> None:
-    """Contract: All 8 drawing types validate strictly in (time, price) and reject pixels.
+    """Contract: All 10 drawing types validate strictly in (time, price) and reject pixels.
 
     Defect caught: Accepting pixel coordinates, invalid anchors, NaN values, or bad scopes.
     """
@@ -215,6 +215,16 @@ async def test_drawings_all_types_domain_validation_and_pixel_rejection(tmp_path
                     "type": "hline",
                     "coordinates": {
                         "anchors": [{"role": "level", "time": BASE_TIME, "price": 5010}]
+                    },
+                },
+            ),
+            (
+                "vline",
+                {
+                    "id": "d-vline",
+                    "type": "vline",
+                    "coordinates": {
+                        "anchors": [{"role": "level", "time": BASE_TIME, "price": 5005}]
                     },
                 },
             ),
@@ -299,6 +309,20 @@ async def test_drawings_all_types_domain_validation_and_pixel_rejection(tmp_path
                     },
                 },
             ),
+            (
+                "path",
+                {
+                    "id": "d-path",
+                    "type": "path",
+                    "coordinates": {
+                        "anchors": [
+                            {"role": "p0", "time": BASE_TIME, "price": 5000.0},
+                            {"role": "p1", "time": BASE_TIME + 300, "price": 4995.0},
+                            {"role": "p2", "time": BASE_TIME + 600, "price": 5008.0},
+                        ]
+                    },
+                },
+            ),
         ]
 
         rev = 0
@@ -325,7 +349,7 @@ async def test_drawings_all_types_domain_validation_and_pixel_rejection(tmp_path
         listed = await client.get(
             "/api/drawings/MES?contract_id=CON.F.US.MES.Z26&pane_id=pane-1"
         )
-        assert len(listed.json()["drawings"]) == 8
+        assert len(listed.json()["drawings"]) == 10
 
         # Reject mismatched contract_id vs symbol
         mismatch = await client.post(

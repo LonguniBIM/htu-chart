@@ -27,13 +27,13 @@ from app.engine.ohlcv import (
     validate_ohlcv_bar,
 )
 from app.engine.session_calendar import (
-    TIMEFRAME_SECONDS,
     HolidaySpec,
     assign_bucket_open_utc,
     bucket_bounds,
     bucket_open_utc,
     is_bar_closed,
     normalize_timeframe,
+    timeframe_seconds,
 )
 
 if TYPE_CHECKING:
@@ -112,8 +112,8 @@ def validate_resample_path(source_tf: str, target_tf: str) -> tuple[str, str]:
         return src, dst
     if src == "1d":
         raise ValueError(f"Cannot resample from {src!r} to finer timeframe {dst!r}")
-    src_sec = TIMEFRAME_SECONDS[src]
-    dst_sec = TIMEFRAME_SECONDS[dst]
+    src_sec = timeframe_seconds(src)
+    dst_sec = timeframe_seconds(dst)
     if dst_sec < src_sec or dst_sec % src_sec != 0:
         raise ValueError(f"Cannot resample from {src!r} ({src_sec}s) to {dst!r} ({dst_sec}s)")
     return src, dst

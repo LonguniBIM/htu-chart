@@ -144,8 +144,9 @@ describe("DrawingToolbar (Phase 4 Part 2)", () => {
       "Trendline tool",
       "Ray tool",
       "Horizontal line tool",
-      "FVG box tool",
-      "Order block tool",
+      "Vertical line tool",
+      "Rectangle tool",
+      "Path tool",
       "Long position tool",
       "Short position tool",
       "Measure tool",
@@ -155,11 +156,29 @@ describe("DrawingToolbar (Phase 4 Part 2)", () => {
       expect(btn.getAttribute("aria-pressed")).toBe(label === "Cursor tool" ? "true" : "false");
     }
 
+    // OB and FVG tools + options are temporarily hidden on the toolbar
+    expect(screen.queryByRole("button", { name: "FVG box tool" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Order block tool" })).toBeNull();
+    expect(screen.queryByLabelText("FVG Preset")).toBeNull();
+    expect(screen.queryByRole("button", { name: "OB Extend Right" })).toBeNull();
+
+    // Vertical line sits directly below Horizontal line
+    const toolButtons = Array.from(
+      screen.getByRole("group", { name: "Drawing tools" }).querySelectorAll("button"),
+    ).map((b) => b.getAttribute("aria-label"));
+    expect(toolButtons.indexOf("Vertical line tool")).toBe(
+      toolButtons.indexOf("Horizontal line tool") + 1,
+    );
+
+    const pathBtn = screen.getByRole("button", { name: "Path tool" });
+    fireEvent.click(pathBtn);
+    expect(useDrawingStore.getState().activeTool).toBe("path");
+
     const cursorBtn = screen.getByRole("button", { name: "Cursor tool" });
-    const fvgBtn = screen.getByRole("button", { name: "FVG box tool" });
-    fireEvent.click(fvgBtn);
-    expect(useDrawingStore.getState().activeTool).toBe("fvg_box");
-    expect(fvgBtn.getAttribute("aria-pressed")).toBe("true");
+    const vlineBtn = screen.getByRole("button", { name: "Vertical line tool" });
+    fireEvent.click(vlineBtn);
+    expect(useDrawingStore.getState().activeTool).toBe("vline");
+    expect(vlineBtn.getAttribute("aria-pressed")).toBe("true");
     expect(cursorBtn.getAttribute("aria-pressed")).toBe("false");
 
     const magnetBtn = screen.getByRole("button", { name: "Magnet Mode" });
@@ -167,16 +186,6 @@ describe("DrawingToolbar (Phase 4 Part 2)", () => {
     fireEvent.click(magnetBtn);
     expect(useDrawingStore.getState().magnetEnabled).toBe(true);
     expect(magnetBtn.getAttribute("aria-pressed")).toBe("true");
-
-    const obExtBtn = screen.getByRole("button", { name: "OB Extend Right" });
-    expect(obExtBtn.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(obExtBtn);
-    expect(useDrawingStore.getState().obExtendRight).toBe(false);
-    expect(obExtBtn.getAttribute("aria-pressed")).toBe("false");
-
-    const presetSelect = screen.getByLabelText("FVG Preset") as HTMLSelectElement;
-    fireEvent.change(presetSelect, { target: { value: "bullish" } });
-    expect(useDrawingStore.getState().fvgPreset).toBe("bullish");
 
     const undoBtn = screen.getByRole("button", { name: "Undo drawing" }) as HTMLButtonElement;
     const redoBtn = screen.getByRole("button", { name: "Redo drawing" }) as HTMLButtonElement;
@@ -229,5 +238,33 @@ describe("DrawingToolbar (Phase 4 Part 2)", () => {
     expect(requests[3]).toMatchObject({ method: "DELETE" });
     expect(requests[3]!.url).toContain("/api/drawings/MES?expected_revision=5");
     expect(clearBtn.disabled).toBe(true);
+  });
+
+  it("reflects temporary Ctrl Magnet Mode inversion live on the Mag button", () => {
+    /**
+     * Contract: Holding Control temporarily flips the Mag button's aria-pressed state
+     * without mutating the stored magnetEnabled toggle.
+     * Defect caught: Mag button failing to show live Ctrl override feedback.
+     */
+    render(<DrawingToolbar activeScope={scope} />);
+    const magBtn = screen.getByRole("button", { name: "Magnet Mode" });
+    expect(magBtn.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.keyDown(window, { key: "Control" });
+    expect(magBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(useDrawingStore.getState().magnetEnabled).toBe(false);
+
+    fireEvent.keyUp(window, { key: "Control" });
+    expect(magBtn.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(magBtn);
+    expect(magBtn.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.keyDown(window, { key: "Control" });
+    expect(magBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(useDrawingStore.getState().magnetEnabled).toBe(true);
+
+    fireEvent.blur(window);
+    expect(magBtn.getAttribute("aria-pressed")).toBe("true");
   });
 });

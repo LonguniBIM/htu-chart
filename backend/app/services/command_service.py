@@ -34,6 +34,9 @@ DrawingType = Literal[
     "trendline",
     "ray",
     "hline",
+    "vline",
+    "rectangle",
+    "path",
     "fvg_box",
     "order_block",
     "long_position",
@@ -64,7 +67,7 @@ _FORBIDDEN_PIXEL_KEYS = frozenset(
 )
 _MAX_SOURCE_BAR_REFS = 64
 _MAX_JSON_FIELD_CHARS = 8192
-_TWO_ANCHOR_TYPES = frozenset({"trendline", "ray", "fvg_box", "order_block", "measure"})
+_TWO_ANCHOR_TYPES = frozenset({"trendline", "ray", "rectangle", "fvg_box", "order_block", "measure"})
 
 
 def _assert_no_pixel_keys(value: Any, path: str = "coordinates") -> None:
@@ -220,9 +223,16 @@ def validate_type_and_anchors(
     anchors = coordinates.anchors
     roles = [anchor.role for anchor in anchors]
 
-    if drawing_type == "hline":
+    if drawing_type in {"hline", "vline"}:
         if roles != ["level"]:
-            raise ValueError("hline requires exactly 1 anchor with role 'level'")
+            raise ValueError(f"{drawing_type} requires exactly 1 anchor with role 'level'")
+        return
+
+    if drawing_type == "path":
+        if not (2 <= len(anchors) <= 64):
+            raise ValueError("path requires between 2 and 64 anchors")
+        if len(set(roles)) != len(roles):
+            raise ValueError("path anchor roles must be unique")
         return
 
     if drawing_type in _TWO_ANCHOR_TYPES:

@@ -6,6 +6,7 @@ import {
   computeFvgMidpoint,
   computeMeasureMetrics,
   computePositionMetrics,
+  constrainPointTo45Deg,
   hitTestAnchorHandle,
   hitTestDrawing,
   snapPriceToTick,
@@ -324,5 +325,74 @@ describe("drawing geometry and domain math (Phase 4 Part 2)", () => {
       drawingId: "ob-1",
       anchorRole: null,
     });
+  });
+
+  it("projects fractional timestamps via integer logicalToCoordinate interpolation (LWC v5 returns 0 for non-integers)", () => {
+    /**
+     * Contract: timeToX never passes fractional logical indices to logicalToCoordinate,
+     * interpolating between adjacent integer logical coordinates instead so LWC v5's
+     * !isInteger(index) => 0 guard cannot collapse non-magnet drawings to the left edge (x=0).
+     * Defect caught: Trendline/Ray/FVG/OB/Measure anchors snapping to x=0 when Magnet Mode is off.
+     */
+    const bars1h = [
+      makeBar(1700000000, 5000, 5010, 4995, 5005),
+      makeBar(1700003600, 5005, 5015, 5000, 5012),
+    ];
+    const originX = 100;
+    const pxPerBar = 40;
+    const baseScale = makeFakeTimeScale(bars1h, pxPerBar, originX);
+    const strictLwcTimeScale: TimeScaleCoordinateApi = {
+      ...baseScale,
+      logicalToCoordinate: (logical) =>
+        (Number.isInteger(Number(logical)) ? originX + Number(logical) * pxPerBar : 0) as Coordinate,
+    };
+
+    // 1. Between two 1h bars (1700000900 -> logical 0.25 -> expected 110, NOT 0)
+    expect(timeToX(1700000900, strictLwcTimeScale, bars1h, 3600)).toBe(110);
+    // 2. Right future margin (1700011700 -> logical 3.25 -> expected 230, NOT 0)
+    expect(timeToX(1700011700, strictLwcTimeScale, bars1h, 3600)).toBe(230);
+    // 3. Left whitespace margin (1699999100 -> logical -0.25 -> expected 90, NOT 0)
+    expect(timeToX(1699999100, strictLwcTimeScale, bars1h, 3600)).toBe(90);
+    // 4. Exact integer logical in future margin (1700010800 -> logical 3 -> expected 220)
+    expect(timeToX(1700010800, strictLwcTimeScale, bars1h, 3600)).toBe(220);
+  });
+
+  it("constrains target coordinates to 0°, ±45°, and ±90° increments relative to pivot", () => {
+    /**
+     * Contract: constrainPointTo45Deg locks pointer coordinates to horizontal (0°/180°),
+     * vertical (±90°), or diagonal (±45°/±135°) relative to the pivot point.
+     * Defect caught: Shift-constrained trendlines drifting off exact 0°/45°/90° angles.
+     */
+    // Near 0° horizontal
+    expect(constrainPointTo45Deg(100, 200, 180, 206)).toEqual({
+      px: 180,
+      py: 200,
+      snapAxis: "horizontal",
+    });
+    // Near 180° horizontal
+    expect(constrainPointTo45Deg(100, 200, 20, 194)).toEqual({
+      px: 20,
+      py: 200,
+      snapAxis: "horizontal",
+    });
+    // Near +90° / -90° vertical
+    expect(constrainPointTo45Deg(100, 200, 105, 120)).toEqual({
+      px: 100,
+      py: 120,
+      snapAxis: "vertical",
+    });
+    expect(constrainPointTo45Deg(100, 200, 95, 290)).toEqual({
+      px: 100,
+      py: 290,
+      snapAxis: "vertical",
+    });
+    // Near -45° (up-right in screen coordinates)
+    const diagUp = constrainPointTo45Deg(100, 200, 150, 146);
+    expect(diagUp.snapAxis).toBe("diagonal");
+    expect(diagUp.px - 100).toBeCloseTo(200 - diagUp.py, 6);
+    // Near +45° (down-right in screen coordinates)
+    const diagDown = constrainPointTo45Deg(100, 200, 150, 254);
+    expect(diagDown.snapAxis).toBe("diagonal");
+    expect(diagDown.px - 100).toBeCloseTo(diagDown.py - 200, 6);
   });
 });

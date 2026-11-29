@@ -52,6 +52,7 @@ export type AgentRulePresetKey =
   | "liquidity_sweep"
   | "ema"
   | "session_vwap"
+  | "session_breaks"
   | "rsi"
   | "ema_crossover"
   | "price_threshold";
@@ -137,6 +138,18 @@ export const AGENT_RULE_PRESETS: Record<AgentRulePresetKey, AgentRuleSpec> = {
     detection_rule: {
       kind: "session_vwap",
       color: "#ff9800",
+    },
+  },
+  session_breaks: {
+    spec_version: "1.0",
+    indicator_id: "agent-session-breaks",
+    name: "Session Breaks (Globex 18:00 ET)",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "session_breaks",
+      color: "#3b82f6",
     },
   },
   rsi: {

@@ -1,7 +1,8 @@
 import type { Coordinate, ITimeScaleApi, Logical, Time } from "lightweight-charts";
-import type { OhlcvBar, Timeframe } from "../api/types";
+import { timeframeToSeconds, type OhlcvBar, type Timeframe } from "../api/types";
 import type {
   DrawingAnchor,
+  DrawingExtendMode,
   DrawingHitResult,
   DrawingRecord,
   InstrumentDrawingSpec,
@@ -12,16 +13,23 @@ import type {
 
 export const MIN_DRAWING_TIMESTAMP_SEC = 946684800;
 
-export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
+export const TIMEFRAME_SECONDS: Record<string, number> = {
   "1m": 60,
   "3m": 180,
   "5m": 300,
   "15m": 900,
   "30m": 1800,
+  "45m": 2700,
   "1h": 3600,
+  "135m": 8100,
   "4h": 14400,
+  "405m": 24300,
   "1d": 86400,
 };
+
+export function getTimeframeSeconds(tf: Timeframe): number {
+  return TIMEFRAME_SECONDS[tf] ?? timeframeToSeconds(tf);
+}
 
 export type TimeScaleCoordinateApi = Pick<
   ITimeScaleApi<Time>,
@@ -173,7 +181,8 @@ export function timeToLogicalIndex(
 /**
  * Project domain timestamp (seconds) to chart CSS pixel X coordinate.
  * Uses direct timeToCoordinate for exact bar matches, and seamlessly interpolates/extrapolates
- * via logicalToCoordinate when the anchor lies between higher-TF bars or in future margin.
+ * via integer logicalToCoordinate pairs when the anchor lies between bars or in margins
+ * (Lightweight Charts v5 returns 0 for non-integer logical indices).
  */
 export function timeToX(
   timeSec: number,
@@ -197,8 +206,30 @@ export function timeToX(
   if (logical === null || !Number.isFinite(logical)) {
     return null;
   }
-  const coord: Coordinate | null = timeScale.logicalToCoordinate(logical as Logical);
-  return coord !== null && Number.isFinite(coord) ? Number(coord) : null;
+  const k = Math.floor(logical);
+  const frac = logical - k;
+  if (Math.abs(frac) <= 1e-6) {
+    const coord: Coordinate | null = timeScale.logicalToCoordinate(k as Logical);
+    return coord !== null && Number.isFinite(coord) ? Number(coord) : null;
+  }
+  if (Math.abs(1 - frac) <= 1e-6) {
+    const coord: Coordinate | null = timeScale.logicalToCoordinate((k + 1) as Logical);
+    return coord !== null && Number.isFinite(coord) ? Number(coord) : null;
+  }
+  const leftCoord: Coordinate | null = timeScale.logicalToCoordinate(k as Logical);
+  const rightCoord: Coordinate | null = timeScale.logicalToCoordinate((k + 1) as Logical);
+  const hasLeft = leftCoord !== null && Number.isFinite(leftCoord);
+  const hasRight = rightCoord !== null && Number.isFinite(rightCoord);
+  if (hasLeft && hasRight) {
+    return Number(leftCoord) + frac * (Number(rightCoord) - Number(leftCoord));
+  }
+  if (hasLeft) {
+    return Number(leftCoord);
+  }
+  if (hasRight) {
+    return Number(rightCoord);
+  }
+  return null;
 }
 
 /**
@@ -530,6 +561,43 @@ function pointToRayDistance(
   return Math.hypot(px - projX, py - projY);
 }
 
+function pointToLineDistance(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-6) {
+    return Math.hypot(px - x1, py - y1);
+  }
+  const t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+  const projX = x1 + t * dx;
+  const projY = y1 + t * dy;
+  return Math.hypot(px - projX, py - projY);
+}
+
+/**
+ * Resolve normalized extension mode ("none" | "left" | "right" | "both") for a drawing.
+ */
+export function resolveDrawingExtendMode(drawing: DrawingRecord): DrawingExtendMode {
+  const raw = drawing.metadata?.extend;
+  if (raw === "none" || raw === "left" || raw === "right" || raw === "both") {
+    return raw;
+  }
+  if (drawing.type === "order_block") {
+    return drawing.metadata?.extend_right === false ? "none" : "right";
+  }
+  if (drawing.type === "fvg_box" && drawing.metadata?.extend_right === true) {
+    return "right";
+  }
+  return "none";
+}
+
 export function hitTestAnchorHandle(
   px: number,
   py: number,
@@ -570,11 +638,27 @@ function hitTestDrawingBody(
     return px >= 0 && px < viewportWidth && Math.abs(py - level.y) <= tolerancePx;
   }
 
+  if (drawing.type === "vline") {
+    const level = anchors[0]!;
+    return py >= 0 && px >= 0 && px < viewportWidth && Math.abs(px - level.x) <= tolerancePx;
+  }
+
   if (drawing.type === "trendline") {
     const start = anchors[0];
     const end = anchors[1];
     if (start === undefined || end === undefined) {
       return false;
+    }
+    const extendMode = resolveDrawingExtendMode(drawing);
+    if (extendMode === "both") {
+      return pointToLineDistance(px, py, start.x, start.y, end.x, end.y) <= tolerancePx;
+    }
+    if (extendMode === "left" || extendMode === "right") {
+      const leftPt = start.x <= end.x ? start : end;
+      const rightPt = start.x <= end.x ? end : start;
+      return extendMode === "left"
+        ? pointToRayDistance(px, py, rightPt.x, rightPt.y, leftPt.x, leftPt.y) <= tolerancePx
+        : pointToRayDistance(px, py, leftPt.x, leftPt.y, rightPt.x, rightPt.y) <= tolerancePx;
     }
     return pointToSegmentDistance(px, py, start.x, start.y, end.x, end.y) <= tolerancePx;
   }
@@ -588,17 +672,38 @@ function hitTestDrawingBody(
     return pointToRayDistance(px, py, start.x, start.y, end.x, end.y) <= tolerancePx;
   }
 
-  if (drawing.type === "fvg_box" || drawing.type === "order_block" || drawing.type === "measure") {
+  if (drawing.type === "path") {
+    if (anchors.length < 2) {
+      return false;
+    }
+    for (let i = 0; i < anchors.length - 1; i += 1) {
+      const a = anchors[i]!;
+      const b = anchors[i + 1]!;
+      if (pointToSegmentDistance(px, py, a.x, a.y, b.x, b.y) <= tolerancePx) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (
+    drawing.type === "rectangle" ||
+    drawing.type === "fvg_box" ||
+    drawing.type === "order_block" ||
+    drawing.type === "measure"
+  ) {
     const start = anchors[0];
     const end = anchors[1];
     if (start === undefined || end === undefined) {
       return false;
     }
-    const extendRight =
-      (drawing.type === "order_block" && drawing.metadata?.extend_right !== false) ||
-      (drawing.type === "fvg_box" && drawing.metadata?.extend_right === true);
-    const minX = Math.min(start.x, end.x);
-    const maxX = extendRight ? viewportWidth : Math.max(start.x, end.x);
+    const extendMode = drawing.type === "measure" ? "none" : resolveDrawingExtendMode(drawing);
+    const minX =
+      extendMode === "left" || extendMode === "both" ? 0 : Math.min(start.x, end.x);
+    const maxX =
+      extendMode === "right" || extendMode === "both"
+        ? viewportWidth
+        : Math.max(start.x, end.x);
     const minY = Math.min(start.y, end.y);
     const maxY = Math.max(start.y, end.y);
     return (
@@ -680,4 +785,38 @@ export function hitTestDrawing(
   }
 
   return null;
+}
+
+/**
+ * Constrain a target CSS pixel coordinate relative to a pivot point to 0°, ±45°, or ±90°
+ * increments (TradingView Shift-drag behavior for Trendline and Ray tools).
+ */
+export function constrainPointTo45Deg(
+  pivotPx: number,
+  pivotPy: number,
+  targetPx: number,
+  targetPy: number,
+): { px: number; py: number; snapAxis: "horizontal" | "vertical" | "diagonal" } {
+  const dx = targetPx - pivotPx;
+  const dy = targetPy - pivotPy;
+  if (Math.hypot(dx, dy) < 1e-6) {
+    return { px: pivotPx, py: pivotPy, snapAxis: "horizontal" };
+  }
+  const step = Math.round(Math.atan2(dy, dx) / (Math.PI / 4));
+  const mod = ((step % 4) + 4) % 4;
+  if (mod === 0) {
+    return { px: targetPx, py: pivotPy, snapAxis: "horizontal" };
+  }
+  if (mod === 2) {
+    return { px: pivotPx, py: targetPy, snapAxis: "vertical" };
+  }
+  const angle = step * (Math.PI / 4);
+  const ux = Math.cos(angle);
+  const uy = Math.sin(angle);
+  const proj = dx * ux + dy * uy;
+  return {
+    px: pivotPx + proj * ux,
+    py: pivotPy + proj * uy,
+    snapAxis: "diagonal",
+  };
 }
