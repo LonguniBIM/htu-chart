@@ -4258,8 +4258,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     for (const status of [401, 403] as const) {
       useAgentStore.getState().reset();
       updateAgentContextMock.mockReset();
-      const authHandler = vi.fn();
+      validateAgentIndicatorMock.mockReset();
+      previewAgentIndicatorMock.mockReset();
+      const authHandler = vi.fn(() => {
+        useAgentStore.getState().reset();
+      });
       useAgentStore.getState().setAuthErrorHandler(authHandler);
+      const preResetEpoch = useAgentStore.getState().sessionEpoch;
 
       const deferredPutA = createDeferred<AgentWorkspaceSnapshot>();
       updateAgentContextMock.mockReturnValueOnce(deferredPutA.promise);
@@ -4275,6 +4280,40 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect(authHandler).toHaveBeenCalledWith(status, expect.any(String));
       expect(updateAgentContextMock).toHaveBeenCalledTimes(1);
       expect(useAgentStore.getState().syncingContext).toBe(false);
+      expect(useAgentStore.getState().sessionEpoch).toBe(preResetEpoch + 1);
+
+      // Re-login in the new sessionEpoch: validateDraft -> runPreview must NOT be blocked by stale lastContextSyncFailed
+      validateAgentIndicatorMock.mockResolvedValueOnce({
+        valid: true,
+        tier: "rule_spec",
+        spec_digest: "dig-relogin",
+        validation_token: "val-relogin",
+        normalized_spec: AGENT_RULE_PRESETS.fvg,
+        warnings: [],
+        errors: [],
+        custom_code_enabled: true,
+        sandbox_available: true,
+      });
+      previewAgentIndicatorMock.mockResolvedValueOnce({
+        preview_token: "prev-relogin",
+        spec_digest: "dig-relogin",
+        tier: "rule_spec",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "5m",
+        bar_count: 10,
+        replay_cursor_time: null,
+        lines: [],
+        markers: [],
+        boxes: [],
+        drawing_candidates: [],
+      });
+      const val = await useAgentStore.getState().validateDraft();
+      expect(val?.valid).toBe(true);
+      const prev = await useAgentStore.getState().runPreview(TARGET_PANE_1);
+      expect(prev?.preview_token).toBe("prev-relogin");
     }
   });
 
@@ -4546,5 +4585,269 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(lineSetData).not.toHaveBeenCalledWith(
       expect.arrayContaining([{ time: 1700000300, value: 21500 }]),
     );
+  });
+
+  it("captures mounted ChartPane in Bar Replay when getVisibleRange returns null and blocks F02 contract mismatch", async () => {
+    /**
+     * Contract:
+     * 1. Mounted ChartPane entering Bar Replay when getVisibleRange() returns null clears/clamps
+     *    any stale live visibleRangesByPane entry and lets capturePaneSnapshot succeed with
+     *    playback_mode="replay" and matching replay_cursor_time.
+     * 2. If workspaceContext holds a rolled contract CON.F.US.MES.Z26 while ChartPane renders
+     *    CON.F.US.MES.H26, capturePaneSnapshot fails closed (null, 0 uploads).
+     * Defect caught: P1-02/P2-03 stale live visibleTimeRange blocking Bar Replay capture and F02 contract drift.
+     */
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 5004),
+      makeBar(1700000600, 5008),
+    ];
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000600,
+      count: 3,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars,
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+    getVisibleRangeMock.mockReturnValue(null);
+
+    // Seed stale live visible range before mounting & entering replay
+    useAgentStore.getState().reportPaneVisibleTimeRange("pane-1", {
+      from: 1700000000,
+      to: 1700000900,
+    });
+
+    const interactiveWs = createInteractiveFakeWsClient();
+    const livePane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={livePane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={interactiveWs.client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const replayPaneCtx = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m" as const,
+      live_mode: false,
+      playback_mode: "replay" as const,
+      visible_time_range: null,
+      replay_cursor_time: 1700000300,
+      selected_object_ids: [] as string[],
+    };
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 2,
+      active_pane_id: "pane-1",
+      active_pane: replayPaneCtx,
+      panes: [replayPaneCtx],
+      updated_at_utc: 1700000600,
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [replayPaneCtx],
+    });
+
+    act(() => {
+      useReplayStore.getState().startReplayAtBar(
+        {
+          paneId: "pane-1",
+          contractId: "CON.F.US.MES.H26",
+          rootSymbol: "MES",
+          timeframe: "5m",
+          liveMode: false,
+        },
+        bars,
+        1,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    uploadAgentCaptureMock.mockResolvedValueOnce({
+      stored: true,
+      workspace_id: "default",
+      pane_id: "pane-1",
+      width: 640,
+      height: 360,
+      playback_mode: "replay",
+      replay_cursor_time: 1700000300,
+      captured_at_utc: 1700000601,
+    });
+
+    const okCap = await useAgentStore.getState().capturePaneSnapshot("pane-1");
+    expect(okCap).not.toBeNull();
+    expect(uploadAgentCaptureMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pane_id: "pane-1",
+        playback_mode: "replay",
+        replay_cursor_time: 1700000300,
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 2. F02 rollover contract mismatch: workspaceContext has CON.F.US.MES.Z26 while ChartPane renders H26
+    uploadAgentCaptureMock.mockClear();
+    useAgentStore.setState((s) => ({
+      workspaceContext:
+        s.workspaceContext !== null
+          ? {
+              ...s.workspaceContext,
+              active_pane: { ...replayPaneCtx, contract_id: "CON.F.US.MES.Z26" },
+              panes: [{ ...replayPaneCtx, contract_id: "CON.F.US.MES.Z26" }],
+            }
+          : null,
+    }));
+    const mismatchCap = await useAgentStore.getState().capturePaneSnapshot("pane-1");
+    expect(mismatchCap).toBeNull();
+    expect(uploadAgentCaptureMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks foreign WS and loadPaneIndicators MNQ writes while Tab A has a debounced local MES restore pending", async () => {
+    /**
+     * Contract:
+     * When Tab A is on MES, receives foreign WS applyWsContextUpdate(MNQ), and schedules a
+     * debounced local MES scheduleContextSync (pending 150ms), BOTH applyWsIndicatorsUpdate(MNQ)
+     * and loadPaneIndicators("pane-1") are blocked until Tab A's PUT /api/agent/context(MES)
+     * commits and restores the local MES scope.
+     * Defect caught: P2-01/P1-01 premature foreignWsScope clear before PUT /context commits.
+     */
+    vi.useFakeTimers();
+    const makePaneCtx = (sym: RootSymbol) => ({
+      pane_id: "pane-1",
+      root_symbol: sym,
+      contract_id: `CON.F.US.${sym}.H26`,
+      timeframe: "5m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    });
+
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 1,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("MES"),
+      panes: [makePaneCtx("MES")],
+      updated_at_utc: 1700000600,
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MES")],
+    });
+
+    // Tab B switches pane-1 to MNQ via WS
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 5,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("MNQ"),
+      panes: [makePaneCtx("MNQ")],
+      updated_at_utc: 1700000610,
+    });
+
+    // Tab A schedules local MES restore on 150ms debounce (NOT committed yet)
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx("MES")],
+    });
+
+    const mnqIndicator: AgentActiveIndicator = {
+      indicator_id: "mnq-leak",
+      name: "MNQ Leak",
+      tier: "rule_spec",
+      spec_digest: "dig-mnq",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000615,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+
+    // During the 150ms debounce window, BOTH WS indicators and loadPaneIndicators must reject MNQ
+    useAgentStore.getState().applyWsIndicatorsUpdate({
+      type: "agent_indicators_update",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 6,
+      indicators: [mnqIndicator],
+    });
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 6,
+      replay_cursor_time: null,
+      indicators: [mnqIndicator],
+    });
+    const blockedLoad = await useAgentStore.getState().loadPaneIndicators("pane-1");
+    expect(blockedLoad).toBeNull();
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toBeUndefined();
+
+    // Once Tab A's debounced PUT (MES) commits, foreignWsScope clears and MES indicators load cleanly
+    const mesIndicator: AgentActiveIndicator = {
+      indicator_id: "mes-ok",
+      name: "MES OK",
+      tier: "rule_spec",
+      spec_digest: "dig-mes",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000620,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 7,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("MES"),
+      panes: [makePaneCtx("MES")],
+      updated_at_utc: 1700000620,
+    });
+    fetchAgentIndicatorsMock.mockReset();
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 7,
+      replay_cursor_time: null,
+      indicators: [mesIndicator],
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]?.map((i) => i.indicator_id)).toEqual([
+      "mes-ok",
+    ]);
   });
 });

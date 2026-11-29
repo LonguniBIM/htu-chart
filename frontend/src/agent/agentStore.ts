@@ -1146,20 +1146,32 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             .getState()
             .activeLayout?.panes.find((p) => p.pane_id === pid);
           if (layoutPane !== undefined) {
+            const knownContractId =
+              paneTrackMeta.get(pid)?.scopeKey.split("|")[1] ||
+              get().workspaceContext?.panes.find((p) => p.pane_id === pid)?.contract_id ||
+              "";
             const matchesLayoutTuple =
               layoutPane.root_symbol === pane.root_symbol &&
               layoutPane.timeframe === pane.timeframe &&
-              layoutPane.live_mode === pane.live_mode;
+              layoutPane.live_mode === pane.live_mode &&
+              (!knownContractId ||
+                knownContractId.trim().toUpperCase() ===
+                  (pane.contract_id ?? "").trim().toUpperCase());
             localScopeKey = matchesLayoutTuple
               ? nextScopeKey
               : buildPaneScopeKey({
                   root_symbol: layoutPane.root_symbol,
-                  contract_id: pane.contract_id,
+                  contract_id: knownContractId || pane.contract_id,
                   timeframe: layoutPane.timeframe,
                   live_mode: layoutPane.live_mode,
                 });
           }
         }
+        const nextMeta: PaneTrackMeta = {
+          scopeKey: nextScopeKey,
+          playbackMode: nextPlayback,
+          replayCursorTime: nextCursor,
+        };
         if (localScopeKey !== undefined && localScopeKey !== nextScopeKey) {
           foreignWsScopePanes.add(pid);
           clearedPanes.push(pid);
@@ -1167,11 +1179,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           recordAbortedPaneOps(abortPaneScopedControllers(pid));
           paneScopeGen.set(pid, (paneScopeGen.get(pid) ?? 0) + 1);
           indicatorRevisionByPane.delete(pid);
+          paneTrackMeta.set(pid, nextMeta);
           continue;
         }
         foreignWsScopePanes.delete(pid);
-      } else {
-        foreignWsScopePanes.delete(pid);
+      } else if (foreignWsScopePanes.has(pid) && options.markPendingScopeChange) {
+        pendingScopeChangePanes.add(pid);
       }
 
       const prev = paneTrackMeta.get(pid);
@@ -1287,8 +1300,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               continue;
             }
 
+            const restoredFromForeignPanes: string[] = [];
             for (const pane of snapshot.panes) {
               pendingScopeChangePanes.delete(pane.pane_id);
+              if (foreignWsScopePanes.delete(pane.pane_id)) {
+                restoredFromForeignPanes.push(pane.pane_id);
+              }
             }
             const fp = snapshotToFingerprint(snapshot);
             set((state) => ({
@@ -1302,6 +1319,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             for (const pid of explicitRefreshPanes) {
               triggered.add(pid);
               void get().loadPaneIndicators(pid);
+            }
+            for (const pid of restoredFromForeignPanes) {
+              if (!triggered.has(pid)) {
+                triggered.add(pid);
+                void get().loadPaneIndicators(pid);
+              }
             }
             for (const pid of cursorRefreshPanes) {
               if (!triggered.has(pid) && (get().indicatorsByPane[pid]?.length ?? 0) > 0) {
@@ -1317,13 +1340,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             ) {
               return null;
             }
-            if (handlePossibleAuthError(err, requestEpoch)) {
+            if (isAuthStatusError(err) && requestEpoch === get().sessionEpoch) {
               pendingContextRequest = null;
               pendingExplicitRefreshPanes.clear();
               pendingCursorRefreshPanes.clear();
               lastContextSyncFailed = true;
               failedContextRequest = null;
               set({ syncingContext: false });
+              handlePossibleAuthError(err, requestEpoch);
               return null;
             }
             const hasQueuedFollowup = pendingContextRequest !== null;
@@ -1618,8 +1642,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         pendingCursorRefreshPanes.add(pid);
       }
 
+      const hasForeignPane = (canonical.panes ?? []).some((pane) =>
+        foreignWsScopePanes.has(pane.pane_id),
+      );
       const fp = contextFingerprint(canonical);
       if (
+        !hasForeignPane &&
         fp === get().lastSyncedFingerprint &&
         inFlightContextController === null &&
         inFlightContextPromise === null
@@ -1902,6 +1930,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     },
 
     loadPaneIndicators: async (paneId) => {
+      if (pendingScopeChangePanes.has(paneId) || foreignWsScopePanes.has(paneId)) {
+        return null;
+      }
       const existingInFlight = paneIndicatorsInFlight.get(paneId);
       if (existingInFlight !== undefined) {
         paneIndicatorsPendingReload.add(paneId);
@@ -1912,6 +1943,28 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       const capturedGen = paneScopeGen.get(paneId) ?? 0;
       const capturedScopeKey =
         paneTrackMeta.get(paneId)?.scopeKey ?? localRenderedPaneMeta.get(paneId)?.scopeKey;
+      const isPaneScopeReady = (): boolean => {
+        if (pendingScopeChangePanes.has(paneId) || foreignWsScopePanes.has(paneId)) {
+          return false;
+        }
+        const localScopeKey = localRenderedPaneMeta.get(paneId)?.scopeKey;
+        const trackedScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+        if (
+          localScopeKey !== undefined &&
+          trackedScopeKey !== undefined &&
+          localScopeKey !== trackedScopeKey
+        ) {
+          return false;
+        }
+        const wsPane = get().workspaceContext?.panes.find((p) => p.pane_id === paneId);
+        if (localScopeKey !== undefined && wsPane !== undefined && buildPaneScopeKey(wsPane) !== localScopeKey) {
+          return false;
+        }
+        return true;
+      };
+      if (!isPaneScopeReady()) {
+        return null;
+      }
 
       let runPromise: Promise<AgentActiveIndicator[] | null> | null = null;
       runPromise = (async (): Promise<AgentActiveIndicator[] | null> => {
@@ -1925,7 +1978,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           }
           if (
             requestEpoch !== get().sessionEpoch ||
-            (paneScopeGen.get(paneId) ?? 0) !== capturedGen
+            (paneScopeGen.get(paneId) ?? 0) !== capturedGen ||
+            !isPaneScopeReady()
           ) {
             return null;
           }
@@ -1941,7 +1995,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
               return null;
             }
-            if ((paneScopeGen.get(paneId) ?? 0) !== capturedGen) {
+            if ((paneScopeGen.get(paneId) ?? 0) !== capturedGen || !isPaneScopeReady()) {
               return null;
             }
             const currentScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
@@ -2089,7 +2143,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (!(await ensureContextSyncedForAction(requestEpoch))) {
         return null;
       }
-      if (requestEpoch !== get().sessionEpoch) {
+      if (
+        requestEpoch !== get().sessionEpoch ||
+        foreignWsScopePanes.has(targetPane.paneId) ||
+        pendingScopeChangePanes.has(targetPane.paneId)
+      ) {
         return null;
       }
       const parsed = parseDraftPayload();
@@ -2216,7 +2274,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (!(await ensureContextSyncedForAction(requestEpoch))) {
         return null;
       }
-      if (requestEpoch !== get().sessionEpoch) {
+      if (
+        requestEpoch !== get().sessionEpoch ||
+        foreignWsScopePanes.has(targetPane.paneId) ||
+        pendingScopeChangePanes.has(targetPane.paneId)
+      ) {
         return null;
       }
       const parsed = parseDraftPayload();
@@ -2650,7 +2712,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (!(await ensureContextSyncedForAction(requestEpoch))) {
         return false;
       }
-      if (!isScopeStillValid()) {
+      if (
+        !isScopeStillValid() ||
+        foreignWsScopePanes.has(paneId) ||
+        pendingScopeChangePanes.has(paneId)
+      ) {
         return false;
       }
 
@@ -2751,7 +2817,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (!(await ensureContextSyncedForAction(requestEpoch))) {
         return false;
       }
-      if (!isScopeStillValid()) {
+      if (
+        !isScopeStillValid() ||
+        foreignWsScopePanes.has(paneId) ||
+        pendingScopeChangePanes.has(paneId)
+      ) {
         return false;
       }
 
@@ -2897,21 +2967,37 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
         const localMeta = localRenderedPaneMeta.get(paneId);
         const paneCtx = get().workspaceContext?.panes.find((p) => p.pane_id === paneId);
+        const paneCtxScopeKey = paneCtx !== undefined ? buildPaneScopeKey(paneCtx) : undefined;
         const canvasMode: PlaybackMode =
           payload.renderedPlaybackMode ?? localMeta?.playbackMode ?? "live";
         const canvasCursor: number | null =
           canvasMode === "replay"
             ? (payload.renderedReplayCursorTime ?? localMeta?.replayCursorTime ?? null)
             : null;
-        const visibleRange = normalizeAgentVisibleTimeRange(
-          payload.visibleTimeRange ?? get().visibleRangesByPane[paneId] ?? paneCtx?.visible_time_range,
-        );
+        const rawVisibleRange =
+          payload.visibleTimeRange !== undefined
+            ? payload.visibleTimeRange
+            : canvasMode === "replay"
+              ? (() => {
+                  const cached = get().visibleRangesByPane[paneId];
+                  if (cached !== undefined && canvasCursor !== null && cached.to > canvasCursor) {
+                    return null;
+                  }
+                  return cached ?? paneCtx?.visible_time_range;
+                })()
+              : (get().visibleRangesByPane[paneId] ?? paneCtx?.visible_time_range);
+        const visibleRange = normalizeAgentVisibleTimeRange(rawVisibleRange);
 
         const isForeignScope = foreignWsScopePanes.has(paneId);
         const isRenderedScopeMismatch =
           payload.renderedScopeKey !== undefined &&
           localMeta !== undefined &&
           payload.renderedScopeKey !== localMeta.scopeKey;
+        const isWorkspaceScopeMismatch =
+          paneCtxScopeKey !== undefined &&
+          ((payload.renderedScopeKey !== undefined &&
+            payload.renderedScopeKey !== paneCtxScopeKey) ||
+            (localMeta !== undefined && localMeta.scopeKey !== paneCtxScopeKey));
         const isWorkspaceReplayMismatch =
           paneCtx !== undefined &&
           (paneCtx.playback_mode !== canvasMode ||
@@ -2927,6 +3013,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (
           isForeignScope ||
           isRenderedScopeMismatch ||
+          isWorkspaceScopeMismatch ||
           isWorkspaceReplayMismatch ||
           isReplayBoundsInvalid
         ) {

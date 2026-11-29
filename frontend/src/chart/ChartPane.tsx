@@ -1195,10 +1195,23 @@ export function ChartPane({
         typeof range.from === "number" &&
         typeof range.to === "number"
       ) {
-        useAgentStore.getState().reportPaneVisibleTimeRange(paneIdRef.current, {
-          from: range.from,
-          to: range.to,
-        });
+        const activeCursor =
+          wasReplayActiveRef.current ? replayCursorTimeRef.current : null;
+        if (activeCursor !== null) {
+          const clampedTo = Math.min(range.to, activeCursor);
+          const clampedFrom = Math.min(range.from, clampedTo);
+          useAgentStore.getState().reportPaneVisibleTimeRange(paneIdRef.current, {
+            from: clampedFrom,
+            to: clampedTo,
+          });
+        } else {
+          useAgentStore.getState().reportPaneVisibleTimeRange(paneIdRef.current, {
+            from: range.from,
+            to: range.to,
+          });
+        }
+      } else if (range === null && wasReplayActiveRef.current) {
+        useAgentStore.getState().reportPaneVisibleTimeRange(paneIdRef.current, null);
       }
       if (suppressRangeEchoRef.current) {
         suppressRangeEchoRef.current = false;
@@ -1744,8 +1757,45 @@ export function ChartPane({
         lastBar,
       );
     }
+    const currentScaleRange =
+      chartRef.current !== null &&
+      typeof chartRef.current.timeScale().getVisibleRange === "function"
+        ? chartRef.current.timeScale().getVisibleRange()
+        : null;
+    if (isReplayNow && replayCursorTime !== null) {
+      if (
+        currentScaleRange !== null &&
+        typeof currentScaleRange.from === "number" &&
+        typeof currentScaleRange.to === "number"
+      ) {
+        const clampedTo = Math.min(currentScaleRange.to, replayCursorTime);
+        const clampedFrom = Math.min(currentScaleRange.from, clampedTo);
+        useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, {
+          from: clampedFrom,
+          to: clampedTo,
+        });
+      } else if (visibleBars.length > 0) {
+        useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, {
+          from: visibleBars[0]!.time,
+          to: Math.min(visibleBars[visibleBars.length - 1]!.time, replayCursorTime),
+        });
+      } else {
+        useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, null);
+      }
+    } else if (
+      currentScaleRange !== null &&
+      typeof currentScaleRange.from === "number" &&
+      typeof currentScaleRange.to === "number"
+    ) {
+      useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, {
+        from: currentScaleRange.from,
+        to: currentScaleRange.to,
+      });
+    } else {
+      useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, null);
+    }
     syncOverlayPrimitive();
-  }, [pane.root_symbol, pane.timeframe, replayCursorTime, replaySessionBars, syncOverlayPrimitive]);
+  }, [pane.pane_id, pane.root_symbol, pane.timeframe, replayCursorTime, replaySessionBars, syncOverlayPrimitive]);
 
   useEffect(() => {
     const btPrimitive = backtestPrimitiveRef.current;
