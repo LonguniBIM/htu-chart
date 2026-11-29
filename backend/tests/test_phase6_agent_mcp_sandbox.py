@@ -20,12 +20,12 @@ import httpx
 import pytest
 from argon2 import PasswordHasher
 
+from app.agent.context_service import IndicatorWorkflowOrderError
 from app.agent.sandbox import (
     ContainerExecutionResult,
     SandboxDisabledError,
     SandboxExecutionError,
     SandboxRunner,
-    SandboxTimeoutError,
     SandboxUnavailableError,
     SandboxValidationError,
     SubprocessContainerExecutor,
@@ -35,7 +35,7 @@ from app.engine.indicators import evaluate_rule_spec, validate_rule_spec
 from app.engine.instruments import INSTRUMENTS, StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
 from app.main import create_app
-from app.mcp.server import ALLOWED_MCP_TOOLS, McpServer
+from app.mcp.server import BRIDGE_FILENAME, McpServer, _run_stdio_cli
 
 TEST_PASSWORD = "phase6-agent-mcp-test-password-123"
 TEST_PASSWORD_HASH = PasswordHasher().hash(TEST_PASSWORD)
@@ -79,7 +79,7 @@ def _sample_5m_bars(start_ts: int = BASE_TS, count: int = 12) -> list[OHLCVBar]:
         ts = start_ts + idx * 300
         if idx == 2:
             # Strong bullish displacement creating an FVG between bar 0 high and bar 2 low.
-            bars.append(_make_bar(ts, price, price + 8.0, price + 3.0, price + 7.5, 250.0))
+            bars.append(_make_bar(ts, price + 3.5, price + 8.0, price + 3.0, price + 7.5, 250.0))
             price += 7.5
         elif idx == 4:
             # Wick touches midpoint of FVG without invalidating bottom.
@@ -154,7 +154,6 @@ class _PythonIsolatedContainerExecutor:
         self.delay_sec = delay_sec
         self.recorded_argv: list[list[str]] = []
         self.recorded_envs: list[dict[str, str]] = []
-        self.removed_containers: list[str] = []
         self.started_event = threading.Event()
         self._delegate = SubprocessContainerExecutor()
 
@@ -184,20 +183,16 @@ class _PythonIsolatedContainerExecutor:
         else:
             code = script
         isolated_argv = [sys.executable, "-I", "-S", "-c", code]
-        try:
-            return self._delegate.run(
-                isolated_argv,
-                stdin_bytes=stdin_bytes,
-                env=env,
-                timeout_sec=timeout_sec,
-                max_output_bytes=max_output_bytes,
-                container_name=container_name,
-                runtime_bin=runtime_bin,
-                cancel_event=cancel_event,
-            )
-        except (SandboxTimeoutError, SandboxExecutionError):
-            self.removed_containers.append(container_name)
-            raise
+        return self._delegate.run(
+            isolated_argv,
+            stdin_bytes=stdin_bytes,
+            env=env,
+            timeout_sec=timeout_sec,
+            max_output_bytes=max_output_bytes,
+            container_name=container_name,
+            runtime_bin=runtime_bin,
+            cancel_event=cancel_event,
+        )
 
 
 def test_config_phase6_settings_defaults_and_validators() -> None:
@@ -364,7 +359,8 @@ def test_tier1_rule_spec_dsl_validation_and_all_kinds() -> None:
     assert len(sweep_res["markers"]) == 1
     assert sweep_res["markers"][0]["direction"] == "bullish"
 
-    osc_bars = [
+    # Monotonic uptrend -> exact Wilder RSI = 100.0; oscillating series -> overbought/oversold.
+    uptrend_bars = [
         _make_bar(
             BASE_TS + i * 300,
             5000.0 + i * 2.0,
@@ -372,17 +368,36 @@ def test_tier1_rule_spec_dsl_validation_and_all_kinds() -> None:
             4999.0 + i * 2.0,
             5002.0 + i * 2.0,
         )
-        for i in range(25)
+        for i in range(10)
+    ]
+    rsi_up = evaluate_rule_spec(
+        {
+            "name": "RSI Up",
+            "detection_rule": {"kind": "rsi", "period": 3, "overbought": 70.0, "oversold": 30.0},
+        },
+        uptrend_bars,
+    )
+    assert rsi_up["lines"][0]["kind"] == "rsi"
+    assert len(rsi_up["lines"][0]["points"]) == 7
+    assert rsi_up["lines"][0]["points"][0]["value"] == pytest.approx(100.0)
+
+    osc_closes = [
+        5000.0, 5004.0, 5001.0, 4997.0, 4993.0, 4990.0,
+        4995.0, 5001.0, 5008.0, 5015.0, 5010.0, 5003.0, 4994.0,
+    ]
+    osc_bars = [
+        _make_bar(BASE_TS + i * 300, c, c + 1.0, c - 1.0, c)
+        for i, c in enumerate(osc_closes)
     ]
     rsi_res = evaluate_rule_spec(
         {
-            "name": "RSI",
+            "name": "RSI Osc",
             "detection_rule": {"kind": "rsi", "period": 3, "overbought": 70.0, "oversold": 30.0},
         },
         osc_bars,
     )
-    assert rsi_res["lines"][0]["kind"] == "rsi"
-    assert len(rsi_res["lines"][0]["points"]) > 0
+    thresholds = {m["threshold"] for m in rsi_res["markers"]}
+    assert thresholds == {"overbought", "oversold"}
 
     cross_bars = [
         _make_bar(BASE_TS + i * 300, 5010.0 - i, 5011.0 - i, 5009.0 - i, 5010.0 - i)
@@ -1088,6 +1103,19 @@ async def test_tier2_sandbox_isolation_flags_env_timeout_overflow_causality_and_
     monkeypatch.setenv("APP_PASSWORD_HASH", "argon2-secret-hash")
     monkeypatch.setenv("APP_SESSION_SECRET", "session-secret-value")
 
+    import subprocess
+
+    real_subprocess_run = subprocess.run
+    rm_invocations: list[list[str]] = []
+
+    def _spy_subprocess_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, (list, tuple)) and len(cmd) >= 3 and cmd[1:3] == ["rm", "-f"]:
+            rm_invocations.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return real_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("app.agent.sandbox.subprocess.run", _spy_subprocess_run)
+
     bars = _sample_5m_bars(BASE_TS, 5)
     inst = INSTRUMENTS["MES"]
     executor = _PythonIsolatedContainerExecutor()
@@ -1219,7 +1247,12 @@ async def test_tier2_sandbox_isolation_flags_env_timeout_overflow_causality_and_
         prev_resp = await preview_task
         assert prev_resp.status_code == 504
         assert prev_resp.json()["detail"]["code"] == "sandbox_timeout"
-        assert len(slow_executor.removed_containers) == 1
+        assert any(
+            cmd[0] == "/usr/bin/docker"
+            and cmd[1:3] == ["rm", "-f"]
+            and cmd[3].startswith("topstep-sbx-")
+            for cmd in rm_invocations
+        )
 
 
 async def test_mcp_jsonrpc_stdio_http_auth_csrf_status_and_redaction(tmp_path: Path) -> None:
@@ -1249,7 +1282,21 @@ async def test_mcp_jsonrpc_stdio_http_auth_csrf_status_and_redaction(tmp_path: P
         mcp: McpServer = app.state.mcp_server
         tools = mcp.list_tools()
         tool_names = [t["name"] for t in tools]
-        assert tool_names == list(ALLOWED_MCP_TOOLS)
+        expected_tool_names = [
+            "get_chart_context",
+            "get_bars",
+            "list_chart_objects",
+            "get_selected_objects",
+            "create_chart_objects",
+            "update_chart_objects",
+            "delete_chart_objects",
+            "capture_chart",
+            "validate_indicator",
+            "run_indicator_preview",
+            "apply_indicator",
+            "remove_indicator",
+        ]
+        assert tool_names == expected_tool_names
         assert len(tool_names) == 12
         for tool in tools:
             assert tool["inputSchema"].get("additionalProperties") is False
@@ -1413,3 +1460,513 @@ async def test_ws_broadcasts_and_agent_disabled_kill_switch(tmp_path: Path) -> N
         mcp_res = await app2.state.mcp_server.call_tool("get_chart_context", {})
         assert mcp_res["isError"] is True
         assert mcp_res["structuredContent"]["code"] == "agent_disabled"
+
+
+async def test_p2_001_005_006_cached_midbucket_coverage_and_bounded_resample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Mid-bucket replay hides/reconstructs 5m cache, checks gaps, bounds resample.
+
+    Defect caught: Cached 5m bar leaking future 1m ticks, partial coverage marked complete,
+    or unbounded 1m history read blocking event loop.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        sqlite_store = app.state.sqlite_store
+        m1_key = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+        m5_key = StorageDatasetKey("topstepx", False, CID_MES, "5m")
+
+        # 1) P2-001 with 1m source bars: cached 5m bar at BASE_TS has high=5999 (from minute 4),
+        #    while 1m bars 0..2 have high=5903.0, volume=300.0.
+        cached_5m = [_make_bar(BASE_TS, 5900.0, 5999.0, 5899.0, 5950.0, 900.0)]
+        one_min = [
+            _make_bar(BASE_TS + i * 60, 5900.0 + i, 5901.0 + i, 5899.0 + i, 5900.5 + i, 100.0)
+            for i in range(5)
+        ]
+        await parquet_store.upsert_bars(m5_key, cached_5m, root_symbol="MES")
+        await parquet_store.upsert_bars(m1_key, one_min, root_symbol="MES")
+
+        cursor_t = BASE_TS + 120
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "5m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": cursor_t,
+                    }
+                ]
+            },
+        )
+        mcp: McpServer = app.state.mcp_server
+        # Calling get_bars WITHOUT resample_from must reconstruct strictly from 1m 0..2.
+        direct_res = await mcp.call_tool(
+            "get_bars",
+            {"pane_id": "pane-1", "include_partial": True},
+        )
+        assert direct_res["isError"] is False
+        bars_out = direct_res["structuredContent"]["bars"]
+        assert len(bars_out) == 1
+        assert bars_out[0]["time"] == BASE_TS
+        assert bars_out[0]["high"] == pytest.approx(5903.0)
+        assert bars_out[0]["volume"] == pytest.approx(300.0)
+        assert bars_out[0]["is_closed"] is False
+
+        # 2) P2-001 without 1m bars for a different contract (MNQ): straddling cached 5m excluded.
+        mnq_5m_key = StorageDatasetKey("topstepx", False, CID_MNQ, "5m")
+        await parquet_store.upsert_bars(
+            mnq_5m_key,
+            [_make_bar(BASE_TS, 20000.0, 20100.0, 19950.0, 20080.0, 500.0)],
+            root_symbol="MNQ",
+        )
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-2",
+                        "root_symbol": "MNQ",
+                        "contract_id": CID_MNQ,
+                        "timeframe": "5m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": cursor_t,
+                    }
+                ]
+            },
+        )
+        mnq_res = await mcp.call_tool(
+            "get_bars",
+            {"pane_id": "pane-2", "include_partial": True},
+        )
+        assert mnq_res["isError"] is False
+        assert mnq_res["structuredContent"]["bars"] == []
+
+        # 3) P2-005: gapped COMPLETE intervals -> is_complete=False; contiguous -> True.
+        await sqlite_store.record_coverage(m1_key, BASE_TS, BASE_TS + 60, status="COMPLETE")
+        await sqlite_store.record_coverage(m1_key, BASE_TS + 180, BASE_TS + 240, status="COMPLETE")
+        q_gapped = await mcp.call_tool(
+            "get_bars",
+            {
+                "pane_id": "pane-1",
+                "timeframe": "5m",
+                "resample_from": "1m",
+                "start_time": BASE_TS,
+                "end_time": BASE_TS + 240,
+                "include_partial": True,
+            },
+        )
+        assert q_gapped["structuredContent"]["quality"]["is_complete"] is False
+
+        await sqlite_store.record_coverage(m1_key, BASE_TS, BASE_TS + 300, status="COMPLETE")
+        await sqlite_store.record_coverage(m5_key, BASE_TS, BASE_TS + 300, status="COMPLETE")
+        q_full = await mcp.call_tool(
+            "get_bars",
+            {
+                "pane_id": "pane-1",
+                "timeframe": "5m",
+                "resample_from": "1m",
+                "start_time": BASE_TS,
+                "end_time": BASE_TS + 240,
+                "include_partial": True,
+            },
+        )
+        assert q_full["structuredContent"]["quality"]["is_complete"] is True
+
+        # 4) P2-006: bounded source_limit on large 1m history + non-blocking concurrent /api/health.
+        large_1m = [
+            _make_bar(BASE_TS + 600 + i * 60, 5910.0, 5912.0, 5909.0, 5911.0, 50.0)
+            for i in range(60)
+        ]
+        await parquet_store.upsert_bars(m1_key, large_1m, root_symbol="MES")
+        end_large = BASE_TS + 600 + 59 * 60
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "5m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": end_large,
+                    }
+                ]
+            },
+        )
+        recorded_limits: list[int | None] = []
+        orig_read_bars = parquet_store.read_bars
+
+        async def _spy_read_bars(*args: Any, **kwargs: Any) -> list[OHLCVBar]:
+            recorded_limits.append(kwargs.get("limit"))
+            return await orig_read_bars(*args, **kwargs)
+
+        monkeypatch.setattr(parquet_store, "read_bars", _spy_read_bars)
+        bars_task = asyncio.create_task(
+            mcp.call_tool(
+                "get_bars",
+                {"pane_id": "pane-1", "timeframe": "5m", "resample_from": "1m", "limit": 2},
+            )
+        )
+        t0 = time.monotonic()
+        health = await client.get("/api/health")
+        assert health.status_code == 200
+        assert (time.monotonic() - t0) < 0.5
+        bounded_res = await bars_task
+        assert bounded_res["isError"] is False
+        assert len(bounded_res["structuredContent"]["bars"]) == 2
+        assert len(recorded_limits) == 1
+        assert recorded_limits[0] is not None
+        assert recorded_limits[0] <= app.state.settings.agent_sandbox_max_bars
+
+
+async def test_concurrency_toctou_atomic_context_resolved_contract_and_stop_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Context/sandbox guards prevent TOCTOU, partial updates, lost contracts, stop race.
+
+    Defect caught: Stale indicator committed after pane symbol switch, partial update_context
+    mutation on error, lost explicit contract_id, or container launched after SandboxRunner.stop().
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        bars = _sample_5m_bars(BASE_TS, 6)
+        await app.state.parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "5m"),
+            bars,
+            root_symbol="MES",
+        )
+        # P1-003 / P2-004: atomic rollback of update_context on invalid 2nd pane / active_pane_id.
+        before_ctx = (await client.get("/api/agent/context")).json()
+        bad_multi = await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {"pane_id": "pane-1", "root_symbol": "MNQ"},
+                    {"pane_id": "pane-2", "root_symbol": "BAD_SYM"},
+                ]
+            },
+        )
+        assert bad_multi.status_code == 422
+        after_bad = (await client.get("/api/agent/context")).json()
+        assert after_bad["context_revision"] == before_ctx["context_revision"]
+        assert after_bad["panes"][0]["root_symbol"] == "MES"
+
+        bad_active = await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-missing",
+                "panes": [{"pane_id": "pane-1", "root_symbol": "MNQ"}],
+            },
+        )
+        assert bad_active.status_code == 404
+        after_active = (await client.get("/api/agent/context")).json()
+        assert after_active["context_revision"] == before_ctx["context_revision"]
+        assert after_active["panes"][0]["root_symbol"] == "MES"
+
+        # P1-005: pane with contract_id=None + explicit contract_id in preview/apply retains output.
+        spec = {
+            "indicator_id": "ema-explicit-cid",
+            "name": "EMA Explicit CID",
+            "detection_rule": {"kind": "ema", "period": 3},
+        }
+        assert (
+            await client.post(
+                "/api/agent/indicators/validate",
+                headers=csrf,
+                json={"tier": "rule_spec", "rule_spec": spec},
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/api/agent/indicators/preview",
+                headers=csrf,
+                json={
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": spec,
+                    "contract_id": CID_MES,
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/api/agent/indicators/apply",
+                headers=csrf,
+                json={
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": spec,
+                    "contract_id": CID_MES,
+                },
+            )
+        ).status_code == 200
+        inds = (await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})).json()
+        assert len(inds["indicators"]) == 1
+        assert len(inds["indicators"][0]["outputs"]["lines"][0]["points"]) == 4
+
+        # P2-002 / P1-001: TOCTOU race between apply_indicator and update_context symbol switch.
+        ctx_svc = app.state.chart_context_service
+        eval_entered = asyncio.Event()
+        release_eval = asyncio.Event()
+        from app.engine.indicators import evaluate_rule_spec as real_eval
+
+        def _slow_eval(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            eval_entered.set()
+            while not release_eval.is_set():
+                time.sleep(0.01)
+            return real_eval(*args, **kwargs)
+
+        monkeypatch.setattr("app.agent.context_service.evaluate_rule_spec", _slow_eval)
+        apply_task = asyncio.create_task(
+            ctx_svc.apply_indicator(
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                contract_id=CID_MES,
+                indicator_id="ema-toctou",
+            )
+        )
+        await eval_entered.wait()
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={"panes": [{"pane_id": "pane-1", "root_symbol": "MNQ"}]},
+        )
+        release_eval.set()
+        with pytest.raises(IndicatorWorkflowOrderError):
+            await apply_task
+        mnq_inds = (await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})).json()
+        assert mnq_inds["indicators"] == []
+
+    # P1-004: SandboxRunner.stop() racing with probe_runtime fails closed and skips executor.run.
+    monkeypatch.setattr("app.agent.sandbox.shutil.which", lambda name: f"/usr/bin/{name}")
+    probe_entered = threading.Event()
+    release_probe = threading.Event()
+    run_calls: list[list[str]] = []
+
+    class _RacingExecutor:
+        def probe(self, runtime_bin: str, *, env: dict[str, str], timeout_sec: float) -> bool:
+            _ = (runtime_bin, env, timeout_sec)
+            probe_entered.set()
+            release_probe.wait(timeout=2.0)
+            return True
+
+        def run(self, argv: list[str], **kwargs: Any) -> ContainerExecutionResult:
+            _ = kwargs
+            run_calls.append(list(argv))
+            return ContainerExecutionResult(0, b'{"lines":[],"markers":[],"boxes":[]}', b"")
+
+    race_runner = SandboxRunner(
+        Settings(agent_custom_code_enabled=True, agent_sandbox_runtime="docker"),
+        container_executor=_RacingExecutor(),
+    )
+    code = (
+        "def compute_indicator(bars, params=None):\n"
+        "    return {'lines':[],'markers':[],'boxes':[]}\n"
+    )
+    run_task = asyncio.create_task(
+        race_runner.run_custom_indicator(code, _sample_5m_bars(BASE_TS, 3), {}, INSTRUMENTS["MES"])
+    )
+    await asyncio.to_thread(probe_entered.wait, 2.0)
+    stop_task = asyncio.create_task(race_runner.stop())
+    await asyncio.sleep(0.05)
+    release_probe.set()
+    await stop_task
+    with pytest.raises(SandboxUnavailableError, match="stopped"):
+        await run_task
+    assert run_calls == []
+
+
+async def test_live_mcp_loopback_bridge_and_stdio_cli_fail_closed(tmp_path: Path) -> None:
+    """Contract: _run_stdio_cli shares live replay/indicators/WS via bridge and fails closed.
+
+    Defect caught: Stdio CLI creating isolated workspace bypassing replay cursor or missing WS sync.
+    """
+    data_dir = tmp_path / "data"
+    bridge_path = data_dir / BRIDGE_FILENAME
+
+    # 1) Offline without --standalone -> fail closed on tools/call (-32002).
+    offline_in = io.StringIO(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "get_chart_context", "arguments": {}},
+            }
+        )
+        + "\n"
+    )
+    offline_out = io.StringIO()
+    await _run_stdio_cli(["--data-dir", str(data_dir)], stdin=offline_in, stdout=offline_out)
+    offline_resp = json.loads(offline_out.getvalue().strip())
+    assert offline_resp["error"]["code"] == -32002
+    assert "Live backend MCP bridge unavailable" in offline_resp["error"]["message"]
+
+    # 2) Live app lifespan starts bridge, shares replay_cursor_time, indicators, and WS broadcasts.
+    async with _async_client(tmp_path) as (client, app):
+        assert bridge_path.is_file()
+        bridge_data = json.loads(bridge_path.read_text(encoding="utf-8"))
+        assert bridge_data["host"] == "127.0.0.1"
+
+        # Bad auth token on bridge is rejected (-32001).
+        reader, writer = await asyncio.open_connection(bridge_data["host"], bridge_data["port"])
+        try:
+            bad_frame = json.dumps(
+                {
+                    "auth_token": "wrong-token",
+                    "request": {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+                }
+            )
+            writer.write((bad_frame + "\n").encode("utf-8"))
+            await writer.drain()
+            raw_err = await reader.readline()
+            err_frame = json.loads(raw_err.decode("utf-8"))
+            assert err_frame["response"]["error"]["code"] == -32001
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        csrf = await _login(client)
+        bars = _sample_5m_bars(BASE_TS, 6)
+        await app.state.parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "5m"),
+            bars,
+            root_symbol="MES",
+        )
+        cursor_t = bars[3].time
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "5m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": cursor_t,
+                    }
+                ],
+            },
+        )
+        spec = {
+            "indicator_id": "ema-bridge-1",
+            "name": "EMA Bridge",
+            "detection_rule": {"kind": "ema", "period": 2},
+        }
+        await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={"pane_id": "pane-1", "tier": "rule_spec", "rule_spec": spec},
+        )
+        await client.post(
+            "/api/agent/indicators/apply",
+            headers=csrf,
+            json={"pane_id": "pane-1", "tier": "rule_spec", "rule_spec": spec},
+        )
+        await client.post(
+            "/api/agent/capture",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "image_data_url": TINY_PNG_DATA_URL,
+                "width": 640,
+                "height": 480,
+                "playback_mode": "replay",
+                "replay_cursor_time": cursor_t,
+            },
+        )
+
+        transport = _DummyWsTransport()
+        ws_session = app.state.ws_broadcaster.register(transport)
+        try:
+            stdio_reqs = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "get_chart_context", "arguments": {"pane_id": "pane-1"}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_bars", "arguments": {"pane_id": "pane-1"}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_chart_objects",
+                        "arguments": {
+                            "pane_id": "pane-1",
+                            "expected_revision": 0,
+                            "objects": [
+                                {
+                                    "id": "stdio-hline-1",
+                                    "type": "hline",
+                                    "source_bar_refs": [bars[0].time],
+                                    "coordinates": {
+                                        "anchors": [
+                                            {
+                                                "role": "level",
+                                                "time": bars[0].time,
+                                                "price": 5905.0,
+                                            }
+                                        ]
+                                    },
+                                }
+                            ],
+                        },
+                    },
+                },
+            ]
+            live_in = io.StringIO("\n".join(json.dumps(r) for r in stdio_reqs) + "\n")
+            live_out = io.StringIO()
+            await _run_stdio_cli(["--data-dir", str(data_dir)], stdin=live_in, stdout=live_out)
+            resps = [json.loads(line) for line in live_out.getvalue().splitlines() if line.strip()]
+            assert len(resps) == 3
+
+            ctx_sc = resps[0]["result"]["structuredContent"]
+            assert ctx_sc["has_capture"] is True
+            assert [i["indicator_id"] for i in ctx_sc["active_indicators"]] == ["ema-bridge-1"]
+
+            bars_sc = resps[1]["result"]["structuredContent"]
+            assert bars_sc["replay_cursor_time"] == cursor_t
+            assert all(b["time"] <= cursor_t for b in bars_sc["bars"])
+            assert len(bars_sc["bars"]) == 4
+
+            assert resps[2]["result"]["isError"] is False
+            await asyncio.sleep(0.05)
+            assert any(
+                msg["type"] == "drawings_update"
+                and msg["drawings"][0]["id"] == "stdio-hline-1"
+                for msg in transport.sent
+            )
+        finally:
+            await app.state.ws_broadcaster.unregister(ws_session.client_id)
+
+    # Bridge file must be unlinked cleanly after app lifespan exits.
+    assert not bridge_path.exists()

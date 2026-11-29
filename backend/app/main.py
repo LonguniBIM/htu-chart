@@ -31,7 +31,7 @@ from app.api import (
 from app.config import Settings, load_settings
 from app.engine.alert_engine import AlertEngine
 from app.engine.bar_aggregator import BarAggregator
-from app.mcp.server import McpServer
+from app.mcp.server import McpLocalBridge, McpServer
 from app.notify.telegram import TelegramClient, build_telegram_httpx_timeout
 from app.security import (
     HostOriginMiddleware,
@@ -226,6 +226,9 @@ def create_app(
             clock=clock,
         )
         mcp_server = McpServer(resolved_settings, chart_context_service)
+        mcp_bridge = McpLocalBridge(mcp_server, resolved_settings.data_dir)
+        install_global_log_redaction(extra_secrets=(mcp_bridge._token,))
+        await mcp_bridge.start()
 
         app_instance.state.settings = resolved_settings
         app_instance.state.http_client = client
@@ -251,6 +254,7 @@ def create_app(
         app_instance.state.sandbox_runner = sandbox_runner
         app_instance.state.chart_context_service = chart_context_service
         app_instance.state.mcp_server = mcp_server
+        app_instance.state.mcp_bridge = mcp_bridge
 
         await alert_service.start()
         await live_feed_service.start()
@@ -274,6 +278,7 @@ def create_app(
                 auth_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await auth_task
+            await mcp_bridge.stop()
             await sandbox_runner.stop()
             await backtest_service.stop()
             await live_feed_service.stop()

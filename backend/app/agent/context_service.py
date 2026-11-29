@@ -160,6 +160,7 @@ class ActiveIndicatorRecord:
     cached_outputs: dict[str, Any]
     applied_at_utc: int
     scope_key: tuple[str, str | None, str, bool]
+    resolved_contract_id: str | None = None
 
 
 @dataclass
@@ -679,25 +680,115 @@ class ChartContextService:
 
         source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
         target_key = StorageDatasetKey("topstepx", live_mode, contract_id, norm_tf)
+        m1_used_for_straddle = False
+        straddling_open_ts: int | None = None
 
         if not is_resampled:
-            bars = await self._parquet_store.read_bars(
-                target_key,
-                start_ts=start_time,
-                end_ts=eff_end,
-                include_provisional=include_partial,
-                limit=limit,
-            )
+            if effective_cursor is not None and norm_tf != "1m":
+                straddling_open = bucket_open_utc(effective_cursor, norm_tf)
+                _, straddling_end = bucket_bounds(
+                    straddling_open,
+                    norm_tf,
+                    root_symbol=root_symbol,
+                )
+                m1_key = StorageDatasetKey("topstepx", live_mode, contract_id, "1m")
+                m1_straddling = await self._parquet_store.read_bars(
+                    m1_key,
+                    start_ts=straddling_open,
+                    end_ts=effective_cursor,
+                    include_provisional=include_partial,
+                    limit=None,
+                )
+                if m1_straddling:
+                    m1_used_for_straddle = True
+                    straddling_open_ts = straddling_open
+                    pre_bars: list[OHLCVBar] = []
+                    if straddling_open > 0 and (
+                        start_time is None or start_time < straddling_open
+                    ):
+                        pre_end = (
+                            min(eff_end, straddling_open - 1)
+                            if eff_end is not None
+                            else straddling_open - 1
+                        )
+                        if start_time is None or start_time <= pre_end:
+                            pre_bars = await self._parquet_store.read_bars(
+                                target_key,
+                                start_ts=start_time,
+                                end_ts=pre_end,
+                                include_provisional=include_partial,
+                                limit=limit,
+                            )
+                    reconstructed = await asyncio.to_thread(
+                        _resample_source_bars,
+                        m1_straddling,
+                        source_tf="1m",
+                        target_tf=norm_tf,
+                        root_symbol=root_symbol,
+                        include_provisional=include_partial,
+                        effective_cursor=effective_cursor,
+                    )
+                    filtered_straddle: list[OHLCVBar] = []
+                    for bar in reconstructed:
+                        if bar.time > effective_cursor:
+                            continue
+                        if eff_end is not None and bar.time > eff_end:
+                            continue
+                        if start_time is not None:
+                            _, b_end = bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)
+                            if b_end <= start_time:
+                                continue
+                        filtered_straddle.append(bar)
+                    combined = {b.time: b for b in pre_bars}
+                    for b in filtered_straddle:
+                        combined[b.time] = b
+                    sorted_bars = [combined[t] for t in sorted(combined)]
+                    bars = sorted_bars[-limit:] if limit > 0 else []
+                else:
+                    bars = await self._parquet_store.read_bars(
+                        target_key,
+                        start_ts=start_time,
+                        end_ts=eff_end,
+                        include_provisional=include_partial,
+                        limit=limit,
+                    )
+                    if straddling_open < effective_cursor < straddling_end:
+                        bars = [b for b in bars if b.time != straddling_open]
+            else:
+                bars = await self._parquet_store.read_bars(
+                    target_key,
+                    start_ts=start_time,
+                    end_ts=eff_end,
+                    include_provisional=include_partial,
+                    limit=limit,
+                )
         elif effective_cursor is not None:
             aligned_start = bucket_open_utc(start_time, norm_tf) if start_time is not None else None
+            src_sec = max(1, TIMEFRAME_SECONDS.get(source_tf, 60))
+            dst_sec = max(1, TIMEFRAME_SECONDS[norm_tf])
+            source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
+            source_limit = max(
+                limit,
+                min(
+                    self._settings.agent_sandbox_max_bars,
+                    limit * source_per_target + source_per_target,
+                ),
+            )
             raw_source = await self._parquet_store.read_bars(
                 source_key,
                 start_ts=aligned_start,
                 end_ts=effective_cursor,
                 include_provisional=include_partial,
-                limit=None,
+                limit=source_limit,
             )
-            resampled = _resample_source_bars(
+            if len(raw_source) == source_limit and start_time is None and raw_source:
+                first_open = bucket_open_utc(raw_source[0].time, norm_tf)
+                if raw_source[0].time > first_open:
+                    raw_source = [
+                        b for b in raw_source if bucket_open_utc(b.time, norm_tf) != first_open
+                    ]
+            resampled = await asyncio.to_thread(
+                _resample_source_bars,
                 raw_source,
                 source_tf=source_tf,
                 target_tf=norm_tf,
@@ -732,11 +823,30 @@ class ChartContextService:
         if effective_cursor is not None:
             bars = [b for b in bars if b.time <= effective_cursor]
 
+        q_start = start_time if start_time is not None else (bars[0].time if bars else None)
+        q_end = eff_end if eff_end is not None else (bars[-1].time if bars else None)
         quality = await self._compute_quality_metadata(
             key=source_key if is_resampled else target_key,
-            start_ts=start_time if start_time is not None else (bars[0].time if bars else None),
-            end_ts=eff_end if eff_end is not None else (bars[-1].time if bars else None),
+            start_ts=q_start,
+            end_ts=q_end,
         )
+        if m1_used_for_straddle and straddling_open_ts is not None and effective_cursor is not None:
+            m1_key = StorageDatasetKey("topstepx", live_mode, contract_id, "1m")
+            m1_quality = await self._compute_quality_metadata(
+                key=m1_key,
+                start_ts=straddling_open_ts,
+                end_ts=effective_cursor,
+            )
+            quality = {
+                "is_complete": bool(quality["is_complete"] and m1_quality["is_complete"]),
+                "truncated": bool(quality["truncated"] or m1_quality["truncated"]),
+                "provider_gap": bool(quality["provider_gap"] or m1_quality["provider_gap"]),
+                "quarantined_count": int(quality["quarantined_count"])
+                + int(m1_quality["quarantined_count"]),
+                "has_corrupted_coverage": bool(
+                    quality["has_corrupted_coverage"] or m1_quality["has_corrupted_coverage"]
+                ),
+            }
         return bars, quality
 
     async def _compute_quality_metadata(
@@ -767,13 +877,22 @@ class ChartContextService:
         has_corrupted = any(
             iv.status == "CORRUPTED" or iv.quarantined_count > 0 for iv in overlapping
         )
-        is_complete = bool(overlapping) and all(
+        all_clean = bool(overlapping) and all(
             iv.status == "COMPLETE"
             and not iv.truncated
             and not iv.provider_gap
             and iv.quarantined_count == 0
             for iv in overlapping
         )
+        if start_ts is None or end_ts is None or not all_clean:
+            is_complete = False
+        elif start_ts == end_ts:
+            is_complete = any(
+                iv.status == "COMPLETE" and iv.start_ts <= start_ts <= iv.end_ts
+                for iv in overlapping
+            )
+        else:
+            is_complete = await self._sqlite_store.is_interval_complete(key, start_ts, end_ts)
         return {
             "is_complete": is_complete,
             "truncated": truncated,
@@ -793,7 +912,7 @@ class ChartContextService:
         if not records:
             return []
         result: list[dict[str, Any]] = []
-        bars_cache: dict[bool, list[OHLCVBar]] = {}
+        bars_cache: dict[tuple[str, bool], list[OHLCVBar]] = {}
         inst = get_instrument_spec(pane.root_symbol)
 
         for rec in records:
@@ -801,13 +920,15 @@ class ChartContextService:
                 continue
             outputs: dict[str, Any]
             if rec.tier == "rule_spec" and rec.rule_spec is not None:
-                if pane.contract_id is None:
+                eff_cid = pane.contract_id or rec.resolved_contract_id
+                if eff_cid is None:
                     outputs = {"lines": [], "markers": [], "boxes": []}
                 else:
                     need_partial = rec.confirmation_timing == "intrabar"
-                    if need_partial not in bars_cache:
+                    cache_key = (eff_cid, need_partial)
+                    if cache_key not in bars_cache:
                         loaded, quality = await self._load_pane_bars(
-                            contract_id=pane.contract_id,
+                            contract_id=eff_cid,
                             root_symbol=pane.root_symbol,
                             live_mode=pane.live_mode,
                             timeframe=pane.timeframe,
@@ -823,11 +944,11 @@ class ChartContextService:
                                 "Cannot evaluate active indicator over CORRUPTED "
                                 "or quarantined coverage"
                             )
-                        bars_cache[need_partial] = loaded
+                        bars_cache[cache_key] = loaded
                     raw_eval = await asyncio.to_thread(
                         evaluate_rule_spec,
                         rec.rule_spec,
-                        bars_cache[need_partial],
+                        bars_cache[cache_key],
                         tick_size=inst.tick_size,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
@@ -871,9 +992,14 @@ class ChartContextService:
         norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
         async with self._workspace_lock(norm_ws):
             ws = await self._ensure_workspace(norm_ws)
+            staged_panes = dict(ws.panes)
+            cleared_capture_pids: set[str] = set()
+            cleared_indicator_scopes: dict[str, tuple[str, str | None, str, bool]] = {}
+
             if panes is not None:
                 if len(panes) > 8:
                     raise ValueError("Workspace cannot exceed 8 panes")
+                seen_update_pids: set[str] = set()
                 for raw_pane in panes:
                     if not isinstance(raw_pane, Mapping):
                         raise ValueError("Each pane entry must be an object")
@@ -895,7 +1021,10 @@ class ChartContextService:
                     if raw_pid is None:
                         raise ValueError("pane_id is required in pane updates")
                     pid = _validate_identifier(str(raw_pid), _PANE_ID_RE, "pane_id")
-                    existing = ws.panes.get(pid)
+                    if pid in seen_update_pids:
+                        raise ValueError(f"Duplicate pane_id {pid!r} in context update")
+                    seen_update_pids.add(pid)
+                    existing = staged_panes.get(pid)
 
                     root_sym = (
                         get_instrument_spec(str(raw_pane["root_symbol"])).root_symbol
@@ -978,21 +1107,33 @@ class ChartContextService:
                         selected_object_ids=selected_object_ids,
                     )
                     if existing is not None and existing.scope_key() != updated_pane.scope_key():
-                        ws.captures.pop(pid, None)
-                        pane_inds = ws.active_indicators.get(pid)
-                        if pane_inds:
-                            for ind_id in list(pane_inds.keys()):
-                                if pane_inds[ind_id].scope_key != updated_pane.scope_key():
-                                    pane_inds.pop(ind_id, None)
-                    ws.panes[pid] = updated_pane
+                        cleared_capture_pids.add(pid)
+                        cleared_indicator_scopes[pid] = updated_pane.scope_key()
+                    staged_panes[pid] = updated_pane
 
+            if len(staged_panes) > 8:
+                raise ValueError("Workspace cannot exceed 8 panes")
+
+            next_active = ws.active_pane_id
             if active_pane_id is not None:
                 norm_active = _validate_identifier(active_pane_id, _PANE_ID_RE, "active_pane_id")
-                if norm_active not in ws.panes:
+                if norm_active not in staged_panes:
                     raise PaneNotFoundError(
                         f"active_pane_id {norm_active!r} not found in workspace {ws.workspace_id!r}"
                     )
-                ws.active_pane_id = norm_active
+                next_active = norm_active
+
+            # Commit staged changes atomically only after every validation succeeds.
+            ws.panes = staged_panes
+            ws.active_pane_id = next_active
+            for pid in cleared_capture_pids:
+                ws.captures.pop(pid, None)
+            for pid, new_scope in cleared_indicator_scopes.items():
+                pane_inds = ws.active_indicators.get(pid)
+                if pane_inds:
+                    for ind_id in list(pane_inds.keys()):
+                        if pane_inds[ind_id].scope_key != new_scope:
+                            pane_inds.pop(ind_id, None)
 
             ws.context_revision += 1
             ws.updated_at_utc = self._now_utc()
@@ -1898,6 +2039,7 @@ class ChartContextService:
             )
             pane_snapshot = pane.to_dict()
             scope_key = self._pane_scope_key(norm_ws, pane, eff_contract)
+            initial_state = (pane.scope_key(), pane.playback_mode, pane.replay_cursor_time)
 
         if eff_contract is None:
             raise ValueError(
@@ -1938,16 +2080,28 @@ class ChartContextService:
 
         filtered = _filter_outputs_at_cursor(raw_outputs, eff_cursor)
         preview_token = f"prev-{uuid.uuid4().hex[:16]}"
-        self._record_previewed_spec(
-            scope_key,
-            computed_digest,
-            {
-                "preview_token": preview_token,
-                "spec_digest": computed_digest,
-                "tier": tier,
-                "created_at_utc": self._now_utc(),
-            },
-        )
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            cur_pane = ws.panes.get(pane_snapshot["pane_id"])
+            if cur_pane is None or (
+                cur_pane.scope_key(),
+                cur_pane.playback_mode,
+                cur_pane.replay_cursor_time,
+            ) != initial_state:
+                raise IndicatorWorkflowOrderError(
+                    "Pane context or replay cursor changed while computing indicator; "
+                    "re-run preview"
+                )
+            self._record_previewed_spec(
+                scope_key,
+                computed_digest,
+                {
+                    "preview_token": preview_token,
+                    "spec_digest": computed_digest,
+                    "tier": tier,
+                    "created_at_utc": self._now_utc(),
+                },
+            )
         return {
             "preview_token": preview_token,
             "spec_digest": computed_digest,
@@ -2019,6 +2173,7 @@ class ChartContextService:
             )
             pane_snapshot = pane.to_dict()
             scope_key = self._pane_scope_key(norm_ws, pane, eff_contract)
+            initial_state = (pane.scope_key(), pane.playback_mode, pane.replay_cursor_time)
 
         preview_entry = self._previewed_specs.get((scope_key, computed_digest))
         if preview_entry is None:
@@ -2059,6 +2214,18 @@ class ChartContextService:
                     raise ValueError(
                         "expected_revision is required when applying mode='one_off_draw'"
                     )
+                async with self._workspace_lock(norm_ws):
+                    ws = await self._ensure_workspace(norm_ws)
+                    cur_pane = ws.panes.get(pane_snapshot["pane_id"])
+                    if cur_pane is None or (
+                        cur_pane.scope_key(),
+                        cur_pane.playback_mode,
+                        cur_pane.replay_cursor_time,
+                    ) != initial_state:
+                        raise IndicatorWorkflowOrderError(
+                            "Pane context or replay cursor changed while computing indicator; "
+                            "re-run preview"
+                        )
                 candidates = list(raw_outputs.get("drawing_candidates", []))
                 if not candidates:
                     scope = await self._command_service.list_scope_drawings(
@@ -2148,6 +2315,11 @@ class ChartContextService:
                 raise PaneNotFoundError(
                     f"Pane {pane_snapshot['pane_id']!r} no longer exists"
                 )
+            if (pane.scope_key(), pane.playback_mode, pane.replay_cursor_time) != initial_state:
+                raise IndicatorWorkflowOrderError(
+                    "Pane context or replay cursor changed while computing indicator; "
+                    "re-run preview"
+                )
             record = ActiveIndicatorRecord(
                 indicator_id=eff_ind_id,
                 name=eff_name,
@@ -2161,6 +2333,7 @@ class ChartContextService:
                 cached_outputs=filtered,
                 applied_at_utc=applied_ts,
                 scope_key=pane.scope_key(),
+                resolved_contract_id=eff_contract,
             )
             ws.active_indicators.setdefault(pane.pane_id, {})[eff_ind_id] = record
             ws.context_revision += 1

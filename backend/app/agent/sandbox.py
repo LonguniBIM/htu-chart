@@ -613,6 +613,7 @@ class SandboxRunner:
         self._semaphore = asyncio.Semaphore(1)
         self._active_lock = threading.Lock()
         self._active_cancels: dict[str, tuple[threading.Event, str, str]] = {}
+        self._active_threads: dict[str, threading.Thread] = {}
         self._stopped = False
 
     def _redact(self, text: str) -> str:
@@ -754,6 +755,8 @@ class SandboxRunner:
             ) from exc
 
         async with self._semaphore:
+            if self._stopped:
+                raise SandboxUnavailableError("SandboxRunner is stopped")
             status_info = await asyncio.to_thread(self.probe_runtime)
             if not status_info.available or not status_info.executable:
                 raise SandboxUnavailableError(
@@ -765,14 +768,6 @@ class SandboxRunner:
             argv = self.build_container_argv(runtime_bin, container_name)
             sanitized_env = build_sanitized_sandbox_env()
             cancel_event = threading.Event()
-
-            with self._active_lock:
-                self._active_cancels[container_name] = (
-                    cancel_event,
-                    runtime_bin,
-                    container_name,
-                )
-
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[ContainerExecutionResult] = loop.create_future()
 
@@ -806,7 +801,16 @@ class SandboxRunner:
                 daemon=True,
                 name=f"sandbox-{container_name}",
             )
-            thread.start()
+            with self._active_lock:
+                if self._stopped:
+                    raise SandboxUnavailableError("SandboxRunner is stopped")
+                self._active_cancels[container_name] = (
+                    cancel_event,
+                    runtime_bin,
+                    container_name,
+                )
+                self._active_threads[container_name] = thread
+                thread.start()
 
             try:
                 exec_result = await fut
@@ -823,6 +827,7 @@ class SandboxRunner:
             finally:
                 with self._active_lock:
                     self._active_cancels.pop(container_name, None)
+                    self._active_threads.pop(container_name, None)
 
         if exec_result.returncode != 0:
             err_msg = exec_result.stderr.decode("utf-8", errors="replace").strip()
@@ -844,9 +849,10 @@ class SandboxRunner:
 
     async def stop(self) -> None:
         """Terminate any active sandbox container execution cleanly on shutdown."""
-        self._stopped = True
         with self._active_lock:
+            self._stopped = True
             active = list(self._active_cancels.values())
+            threads = list(self._active_threads.values())
         sanitized_env = build_sanitized_sandbox_env()
         for cancel_event, runtime_bin, container_name in active:
             cancel_event.set()
@@ -856,3 +862,6 @@ class SandboxRunner:
                 container_name,
                 sanitized_env,
             )
+        for thread in threads:
+            if thread.is_alive():
+                await asyncio.to_thread(thread.join, 1.5)

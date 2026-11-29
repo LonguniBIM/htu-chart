@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
+import hmac
 import json
+import os
+import secrets
 import sys
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
@@ -707,9 +713,292 @@ class McpServer:
                 out_stream.flush()
 
 
-async def _run_stdio_cli() -> None:
+BRIDGE_FILENAME = "agent_mcp_bridge.json"
+BRIDGE_UNAVAILABLE_MSG = (
+    "Live backend MCP bridge unavailable; start the backend or pass --standalone"
+)
+
+
+class McpLocalBridge:
+    """Authenticated loopback-only IPC bridge sharing live McpServer with stdio CLI."""
+
+    def __init__(self, mcp_server: McpServer, data_dir: Path) -> None:
+        self._mcp_server = mcp_server
+        self._bridge_path = Path(data_dir) / BRIDGE_FILENAME
+        self._token = secrets.token_hex(32)
+        self._server: asyncio.AbstractServer | None = None
+        self._port: int | None = None
+        self._active_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def bridge_path(self) -> Path:
+        """Return path to the loopback bridge metadata file."""
+        return self._bridge_path
+
+    @property
+    def port(self) -> int | None:
+        """Return bound loopback TCP port when running."""
+        return self._port
+
+    async def start(self) -> int:
+        """Bind strictly to 127.0.0.1:0 (SEC-003) and atomically write bridge metadata."""
+        if self._server is not None and self._port is not None:
+            return self._port
+        self._bridge_path.parent.mkdir(parents=True, exist_ok=True)
+        self._server = await asyncio.start_server(
+            self._handle_connection,
+            host="127.0.0.1",
+            port=0,
+            limit=16 * 1024 * 1024,
+        )
+        sockets = self._server.sockets
+        if not sockets:
+            raise RuntimeError("Failed to bind loopback MCP bridge socket")
+        self._port = int(sockets[0].getsockname()[1])
+        payload = json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": self._port,
+                "token": self._token,
+                "pid": os.getpid(),
+            },
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        tmp_file = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=self._bridge_path.parent,
+            prefix=".agent_mcp_bridge.",
+            suffix=".tmp",
+            delete=False,
+        )
+        tmp_path = Path(tmp_file.name)
+        try:
+            tmp_file.write(payload)
+            tmp_file.flush()
+            tmp_file.close()
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self._bridge_path)
+        finally:
+            if not tmp_file.closed:
+                tmp_file.close()
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        return self._port
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._active_tasks.add(task)
+        try:
+            while True:
+                raw_line = await reader.readline()
+                if not raw_line:
+                    break
+                try:
+                    frame = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    err = _jsonrpc_error(None, -32700, "Parse error")
+                    payload_err = json.dumps({"ok": False, "response": err}) + "\n"
+                    writer.write(payload_err.encode("utf-8"))
+                    await writer.drain()
+                    break
+
+                if not isinstance(frame, Mapping):
+                    err = _jsonrpc_error(None, -32600, "Invalid bridge frame")
+                    payload_err = json.dumps({"ok": False, "response": err}) + "\n"
+                    writer.write(payload_err.encode("utf-8"))
+                    await writer.drain()
+                    break
+
+                auth_token = frame.get("auth_token")
+                if not isinstance(auth_token, str) or not hmac.compare_digest(
+                    auth_token, self._token
+                ):
+                    req = frame.get("request")
+                    req_id = req.get("id") if isinstance(req, Mapping) else None
+                    err = _jsonrpc_error(req_id, -32001, "Unauthorized MCP bridge token")
+                    payload_err = json.dumps({"ok": False, "response": err}) + "\n"
+                    writer.write(payload_err.encode("utf-8"))
+                    await writer.drain()
+                    break
+
+                response = await self._mcp_server.handle_jsonrpc(frame.get("request"))
+                out_frame = json.dumps(
+                    {"ok": True, "response": response},
+                    allow_nan=False,
+                )
+                writer.write((out_frame + "\n").encode("utf-8"))
+                await writer.drain()
+        except asyncio.CancelledError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            return
+        finally:
+            if task is not None:
+                self._active_tasks.discard(task)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def stop(self) -> None:
+        """Remove bridge metadata file and close loopback server cleanly."""
+        with contextlib.suppress(OSError):
+            self._bridge_path.unlink(missing_ok=True)
+        if self._server is not None:
+            self._server.close()
+            with contextlib.suppress(Exception):
+                await self._server.wait_closed()
+            self._server = None
+        self._port = None
+        pending = list(self._active_tasks)
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _read_bridge_metadata(bridge_path: Path) -> tuple[str, int, str] | None:
+    if not bridge_path.is_file():
+        return None
+    try:
+        raw = json.loads(bridge_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    host = raw.get("host")
+    port = raw.get("port")
+    token = raw.get("token")
+    if (
+        host != "127.0.0.1"
+        or isinstance(port, bool)
+        or not isinstance(port, int)
+        or not (1 <= port <= 65535)
+        or not isinstance(token, str)
+        or not token
+    ):
+        return None
+    return host, port, token
+
+
+async def _proxy_jsonrpc_over_bridge(
+    bridge_path: Path,
+    rpc_message: Any,
+    *,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any] | list[dict[str, Any]] | None:
+    info = _read_bridge_metadata(bridge_path)
+    if info is None:
+        raise ConnectionError(BRIDGE_UNAVAILABLE_MSG)
+    host, port, token = info
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, limit=16 * 1024 * 1024),
+            timeout=2.0,
+        )
+    except (OSError, TimeoutError) as exc:
+        raise ConnectionError(BRIDGE_UNAVAILABLE_MSG) from exc
+    try:
+        frame = json.dumps(
+            {"auth_token": token, "request": rpc_message},
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        writer.write((frame + "\n").encode("utf-8"))
+        await asyncio.wait_for(writer.drain(), timeout=2.0)
+        raw_resp = await asyncio.wait_for(reader.readline(), timeout=timeout_sec)
+        if not raw_resp:
+            raise ConnectionError(BRIDGE_UNAVAILABLE_MSG)
+        decoded = json.loads(raw_resp.decode("utf-8"))
+        if not isinstance(decoded, dict) or "response" not in decoded:
+            raise ConnectionError(BRIDGE_UNAVAILABLE_MSG)
+        return decoded["response"]
+    except (OSError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConnectionError(BRIDGE_UNAVAILABLE_MSG) from exc
+    finally:
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+
+
+async def _serve_stdio_via_bridge(
+    bridge_path: Path,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> None:
+    in_stream = stdin or sys.stdin
+    out_stream = stdout or sys.stdout
+    while True:
+        line = await asyncio.to_thread(in_stream.readline)
+        if line == "":
+            break
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            err = _jsonrpc_error(None, -32700, "Parse error")
+            out_stream.write(json.dumps(err, allow_nan=False) + "\n")
+            out_stream.flush()
+            continue
+
+        try:
+            response = await _proxy_jsonrpc_over_bridge(bridge_path, parsed)
+        except ConnectionError:
+            if isinstance(parsed, Mapping):
+                if "id" not in parsed:
+                    continue
+                response = _jsonrpc_error(parsed.get("id"), -32002, BRIDGE_UNAVAILABLE_MSG)
+            elif isinstance(parsed, list):
+                errs = [
+                    _jsonrpc_error(item.get("id"), -32002, BRIDGE_UNAVAILABLE_MSG)
+                    for item in parsed
+                    if isinstance(item, Mapping) and "id" in item
+                ]
+                response = errs or None
+            else:
+                response = _jsonrpc_error(None, -32002, BRIDGE_UNAVAILABLE_MSG)
+
+        if response is not None:
+            out_stream.write(json.dumps(response, allow_nan=False) + "\n")
+            out_stream.flush()
+
+
+async def _run_stdio_cli(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> None:
+    parser = argparse.ArgumentParser(description="TopstepX Chart MCP stdio server")
+    parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Run an isolated standalone MCP context instead of bridging to the live backend",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
     settings = load_settings()
-    data_dir = Path(settings.data_dir)
+    data_dir = Path(args.data_dir) if args.data_dir is not None else Path(settings.data_dir)
+
+    if not args.standalone:
+        await _serve_stdio_via_bridge(
+            data_dir / BRIDGE_FILENAME,
+            stdin=stdin,
+            stdout=stdout,
+        )
+        return
+
     sqlite_store = SqliteStore(data_dir / "metadata.db")
     sqlite_store.initialize()
     parquet_store = ParquetStore(data_dir, sqlite_store=sqlite_store)
@@ -722,7 +1011,7 @@ async def _run_stdio_cli() -> None:
     )
     server = McpServer(settings, context_service)
     try:
-        await server.serve_stdio()
+        await server.serve_stdio(stdin=stdin, stdout=stdout)
     finally:
         await context_service._sandbox_runner.stop()
         sqlite_store.close()
