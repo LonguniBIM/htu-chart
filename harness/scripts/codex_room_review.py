@@ -1613,13 +1613,74 @@ def _load_explicit_prior_reviews(
     return loaded, errs
 
 
+def _record_hinted_attempt_keys(child: Path, hinted_keys: set[str]) -> None:
+    """Record normalized path keys for a tracker-hinted attempt dir without resolving symlinks."""
+    hinted_keys.add(os.path.normcase(os.path.abspath(child)))
+    rev_path = child / "consolidated-review.json"
+    hinted_keys.add(os.path.normcase(os.path.abspath(rev_path)))
+    if is_reparse_or_symlink(child):
+        return
+    try:
+        resolved_child = child.resolve(strict=False)
+    except OSError:
+        resolved_child = None
+    if resolved_child is not None:
+        hinted_keys.add(os.path.normcase(str(resolved_child)))
+    if not is_reparse_or_symlink(rev_path) and rev_path.exists():
+        try:
+            resolved_rev = rev_path.resolve()
+        except OSError:
+            resolved_rev = None
+        if resolved_rev is not None:
+            hinted_keys.add(os.path.normcase(str(resolved_rev)))
+
+
+def _classify_prior_attempt_dir(
+    child: Path,
+    *,
+    hinted_keys: set[str],
+    norm_prior_shas: set[str],
+    target_sha12s: set[str],
+) -> tuple[bool, bool]:
+    """Return ``(matches_target_sha, has_unrelated_sha)`` honoring tracker hints before dir suffix."""
+    if (
+        os.path.normcase(os.path.abspath(child)) in hinted_keys
+        or os.path.normcase(os.path.abspath(child / "consolidated-review.json")) in hinted_keys
+    ):
+        return True, False
+    if not is_reparse_or_symlink(child):
+        try:
+            resolved_child = child.resolve(strict=False)
+        except OSError:
+            resolved_child = None
+        if resolved_child is not None and os.path.normcase(str(resolved_child)) in hinted_keys:
+            return True, False
+        rev_path = child / "consolidated-review.json"
+        if not is_reparse_or_symlink(rev_path) and rev_path.exists():
+            try:
+                resolved_rev = rev_path.resolve()
+            except OSError:
+                resolved_rev = None
+            if resolved_rev is not None and os.path.normcase(str(resolved_rev)) in hinted_keys:
+                return True, False
+    dir_match = ATTEMPT_DIR_SHA_SUFFIX_RE.search(child.name)
+    dir_suffix = dir_match.group(1).lower() if dir_match else None
+    if dir_suffix is None:
+        return False, False
+    if len(dir_suffix) == 40:
+        matches_target_sha = dir_suffix in norm_prior_shas
+        return matches_target_sha, not matches_target_sha
+    matches_target_sha = dir_suffix in target_sha12s
+    return matches_target_sha, not matches_target_sha
+
+
 def _inspect_prior_attempt_dir(
     child: Path,
     *,
     matches_target_sha: bool,
     has_unrelated_sha: bool,
     norm_prior_shas: set[str],
-    seen_files: set[Path],
+    seen_files: set[str],
     discovered: list[dict[str, Any]],
     found_shas: set[str],
     targeted_errs: list[str],
@@ -1650,10 +1711,10 @@ def _inspect_prior_attempt_dir(
                 f"Prior consolidated-review.json path is not a regular file: {rev_path}"
             )
         return
-    resolved = rev_path.resolve()
-    if resolved in seen_files:
+    resolved_key = os.path.normcase(str(rev_path.resolve()))
+    if resolved_key in seen_files:
         return
-    seen_files.add(resolved)
+    seen_files.add(resolved_key)
     try:
         obj = json.loads(rev_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1703,11 +1764,67 @@ def _discover_packet_prior_reviews(
         if isinstance(s, str) and HEX_SHA40_RE.fullmatch(str(s).strip())
     }
 
+    hinted_attempt_dirs: list[Path] = []
+    unhinted_attempt_dirs: list[Path] = []
+    hinted_keys: set[str] = set()
+    for item in attempt_dirs:
+        if isinstance(item, tuple):
+            child, sha_hint = item
+        elif isinstance(item, Path):
+            child, sha_hint = item, None
+        else:
+            continue
+        if not isinstance(child, Path):
+            continue
+        if isinstance(sha_hint, str) and HEX_SHA40_RE.fullmatch(sha_hint.strip()):
+            norm_hint = sha_hint.strip().lower()
+            if norm_hint not in norm_prior_shas:
+                continue
+            _record_hinted_attempt_keys(child, hinted_keys)
+            hinted_attempt_dirs.append(child)
+        else:
+            unhinted_attempt_dirs.append(child)
+
     discovered: list[dict[str, Any]] = []
     found_shas: set[str] = set()
     targeted_errs: list[str] = []
     unattributed_errs: list[str] = []
-    seen_files: set[Path] = set()
+    seen_files: set[str] = set()
+
+    # Scan tracker-hinted attempt_dirs first so authoritative sha_hint classification
+    # cannot be suppressed by a mismatched directory suffix during attempt_roots scan.
+    for child in hinted_attempt_dirs:
+        _inspect_prior_attempt_dir(
+            child,
+            matches_target_sha=True,
+            has_unrelated_sha=False,
+            norm_prior_shas=norm_prior_shas,
+            seen_files=seen_files,
+            discovered=discovered,
+            found_shas=found_shas,
+            targeted_errs=targeted_errs,
+            unattributed_errs=unattributed_errs,
+        )
+
+    for child in unhinted_attempt_dirs:
+        matches_target_sha, has_unrelated_sha = _classify_prior_attempt_dir(
+            child,
+            hinted_keys=hinted_keys,
+            norm_prior_shas=norm_prior_shas,
+            target_sha12s=target_sha12s,
+        )
+        _inspect_prior_attempt_dir(
+            child,
+            matches_target_sha=matches_target_sha,
+            has_unrelated_sha=has_unrelated_sha,
+            norm_prior_shas=norm_prior_shas,
+            seen_files=seen_files,
+            discovered=discovered,
+            found_shas=found_shas,
+            targeted_errs=targeted_errs,
+            unattributed_errs=unattributed_errs,
+        )
+
     for root_dir in attempt_roots or ():
         if not isinstance(root_dir, Path):
             continue
@@ -1725,17 +1842,12 @@ def _discover_packet_prior_reviews(
             targeted_errs.append(f"Failed listing prior attempt root {root_dir}: {exc}")
             continue
         for child in children:
-            dir_match = ATTEMPT_DIR_SHA_SUFFIX_RE.search(child.name)
-            dir_suffix = dir_match.group(1).lower() if dir_match else None
-            if dir_suffix is None:
-                matches_target_sha = False
-                has_unrelated_sha = False
-            elif len(dir_suffix) == 40:
-                matches_target_sha = dir_suffix in norm_prior_shas
-                has_unrelated_sha = not matches_target_sha
-            else:
-                matches_target_sha = dir_suffix in target_sha12s
-                has_unrelated_sha = not matches_target_sha
+            matches_target_sha, has_unrelated_sha = _classify_prior_attempt_dir(
+                child,
+                hinted_keys=hinted_keys,
+                norm_prior_shas=norm_prior_shas,
+                target_sha12s=target_sha12s,
+            )
             _inspect_prior_attempt_dir(
                 child,
                 matches_target_sha=matches_target_sha,
@@ -1747,45 +1859,6 @@ def _discover_packet_prior_reviews(
                 targeted_errs=targeted_errs,
                 unattributed_errs=unattributed_errs,
             )
-
-    for item in attempt_dirs:
-        if isinstance(item, tuple):
-            child, sha_hint = item
-        elif isinstance(item, Path):
-            child, sha_hint = item, None
-        else:
-            continue
-        if not isinstance(child, Path):
-            continue
-        if isinstance(sha_hint, str) and HEX_SHA40_RE.fullmatch(sha_hint.strip()):
-            norm_hint = sha_hint.strip().lower()
-            if norm_hint not in norm_prior_shas:
-                continue
-            matches_target_sha = True
-            has_unrelated_sha = False
-        else:
-            dir_match = ATTEMPT_DIR_SHA_SUFFIX_RE.search(child.name)
-            dir_suffix = dir_match.group(1).lower() if dir_match else None
-            if dir_suffix is None:
-                matches_target_sha = False
-                has_unrelated_sha = False
-            elif len(dir_suffix) == 40:
-                matches_target_sha = dir_suffix in norm_prior_shas
-                has_unrelated_sha = not matches_target_sha
-            else:
-                matches_target_sha = dir_suffix in target_sha12s
-                has_unrelated_sha = not matches_target_sha
-        _inspect_prior_attempt_dir(
-            child,
-            matches_target_sha=matches_target_sha,
-            has_unrelated_sha=has_unrelated_sha,
-            norm_prior_shas=norm_prior_shas,
-            seen_files=seen_files,
-            discovered=discovered,
-            found_shas=found_shas,
-            targeted_errs=targeted_errs,
-            unattributed_errs=unattributed_errs,
-        )
 
     errs = list(targeted_errs)
     if unattributed_errs and not norm_prior_shas.issubset(found_shas | norm_covered):

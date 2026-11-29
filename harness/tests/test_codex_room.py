@@ -12197,6 +12197,236 @@ def test_h2b_backlog_out_allows_ancestor_dir_named_attempts(tmp_path: Path) -> N
     assert (in_repo_run / "backlog-findings.json").is_file()
 
 
+def test_h2c_discover_prior_reviews_tracker_hint_precedes_mismatched_suffix_in_roots(
+    tmp_path: Path,
+) -> None:
+    """P1-H2B-A3-001: Corrupt/symlink attempt dir in attempt_roots attributed via attempt_dirs fails closed BLOCKED even if SHA is otherwise covered."""
+    from harness.scripts import task_runner
+    from harness.scripts.schema_utils import detach_reparse_or_symlink
+
+    # 1. Unit negative control with prior_sha = "a"*40 and mismatched-suffix corrupt dir in both attempt_roots and attempt_dirs.
+    prior_sha = "a" * 40
+    unit_attempts = tmp_path / "unit_attempts"
+    unit_corrupt = unit_attempts / "a1-deadbeef1234"
+    unit_corrupt.mkdir(parents=True)
+    (unit_corrupt / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    unit_valid = unit_attempts / f"a2-{prior_sha[:12]}"
+    unit_valid.mkdir(parents=True)
+    (unit_valid / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": prior_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    discovered_u, found_u, errs_u = codex_room_review._discover_packet_prior_reviews(
+        [unit_attempts],
+        {prior_sha},
+        already_covered_shas={prior_sha},
+        attempt_dirs=[(unit_corrupt, prior_sha)],
+    )
+    assert errs_u, "Expected targeted error for tracker-hinted corrupt attempt even when SHA is covered"
+    assert any("a1-deadbeef1234" in e for e in errs_u)
+    assert prior_sha in found_u
+    assert len(discovered_u) == 1
+
+    # Even if an unhinted entry for the same dir precedes the hinted entry in attempt_dirs, hint still wins.
+    _, _, errs_unhinted_first = codex_room_review._discover_packet_prior_reviews(
+        [unit_attempts],
+        {prior_sha},
+        already_covered_shas={prior_sha},
+        attempt_dirs=[(unit_corrupt, None), (unit_corrupt, prior_sha)],
+    )
+    assert errs_unhinted_first
+    assert any("a1-deadbeef1234" in e for e in errs_unhinted_first)
+
+    # 2. Full consolidate_reviews + CLI negative control (second valid report + explicit prior_reviews both cover r1_sha).
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_hint_order_neg")
+    r1_sha = _git_commit_file(repo_dir, "backend/app/a.py", "a = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/b.py", "b = 2\n", "r2")
+
+    runs_dir = tmp_path / "runs" / "T-HINT-ORDER-NEG"
+    attempts_dir = runs_dir / "attempts"
+    corrupt_dir = attempts_dir / "a1-deadbeef1234"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    valid_dir = attempts_dir / f"a2-{r1_sha[:12]}"
+    valid_dir.mkdir(parents=True)
+    (valid_dir / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-HINT-ORDER-NEG", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].append({"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}})
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    explicit_prior = {"revision_sha": r1_sha, "consolidated_findings": []}
+    rep_direct = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        prior_reviews=[explicit_prior],
+        attempt_roots=[attempts_dir],
+        attempt_dirs=[(corrupt_dir, r1_sha)],
+        out_dir=attempts_dir / f"a3-{r2_sha[:12]}",
+        root_run_dir=runs_dir,
+    )
+    assert rep_direct["review_gate_status"] == "BLOCKED"
+    assert rep_direct["scope_freeze_applied"] is False
+    assert any("a1-deadbeef1234" in e for e in rep_direct["errors"])
+
+    # CLI path loading attempt_dirs from g4-tracker.json alongside explicit --prior-review also fails closed BLOCKED.
+    tracker_path = runs_dir / "g4-tracker.json"
+    tracker_obj = task_runner.load_g4_tracker(tracker_path, task_id="T-HINT-ORDER-NEG")
+    tracker_obj["completed_attempts"][str(corrupt_dir)] = {
+        "candidate_sha": r1_sha,
+        "status": "CHANGES_REQUESTED",
+    }
+    task_runner.save_g4_tracker(tracker_path, tracker_obj)
+
+    p1_path = tmp_path / "p1_neg.json"
+    p2_path = tmp_path / "p2_neg.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "APPROVE", [])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+    prior_file = tmp_path / "explicit_r1.json"
+    prior_file.write_text(json.dumps(explicit_prior), encoding="utf-8")
+    out_cli = attempts_dir / f"a4-{r2_sha[:12]}"
+    rc_cli = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-HINT-ORDER-NEG",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_cli),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--prior-review",
+            str(prior_file),
+        ]
+    )
+    assert rc_cli == 2
+    rep_cli = json.loads((out_cli / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_cli["review_gate_status"] == "BLOCKED"
+    assert rep_cli["scope_freeze_applied"] is False
+    assert any("a1-deadbeef1234" in e for e in rep_cli["errors"])
+
+    # 3. Symlink/reparse check before .resolve(): hinted symlinked dir in attempt_roots still fails closed BLOCKED.
+    link_dir = attempts_dir / "a1-beef00001111"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(valid_dir.resolve()), str(link_dir))
+    else:
+        os.symlink(str(valid_dir.resolve()), str(link_dir), target_is_directory=True)
+    try:
+        _, _, errs_sym = codex_room_review._discover_packet_prior_reviews(
+            [attempts_dir],
+            {r1_sha},
+            already_covered_shas={r1_sha},
+            attempt_dirs=[(link_dir, r1_sha)],
+        )
+        assert errs_sym
+        assert any("Refused symlink/reparse" in e for e in errs_sym)
+    finally:
+        detach_reparse_or_symlink(link_dir)
+
+
+def test_h2c_discover_prior_reviews_custom_tracker_dir_positive_control(
+    tmp_path: Path,
+) -> None:
+    """P2-H2B-A3-001: Valid custom-named attempt_dirs report with sha_hint succeeds alongside unrelated corrupt dir in attempt_roots."""
+    from harness.scripts import task_runner
+
+    prior_sha = "a" * 40
+    unit_attempts = tmp_path / "unit_pos_attempts"
+    unrelated_corrupt = unit_attempts / "a0-cafebabe9999"
+    unrelated_corrupt.mkdir(parents=True)
+    (unrelated_corrupt / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    # Custom-named attempt dir inside attempt_roots (exercises both discovery and seen_files deduplication).
+    custom_in_root = unit_attempts / "custom-tracker-attempt"
+    custom_in_root.mkdir(parents=True)
+    (custom_in_root / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": prior_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    discovered, found_shas, errs = codex_room_review._discover_packet_prior_reviews(
+        [unit_attempts],
+        {prior_sha},
+        attempt_dirs=[(custom_in_root, prior_sha)],
+    )
+    assert errs == []
+    assert found_shas == {prior_sha}
+    assert len(discovered) == 1
+    assert discovered[0]["revision_sha"] == prior_sha
+
+    # Integration positive control with consolidate_reviews + external custom-named attempt_dirs.
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_hint_order_pos")
+    r1_sha = _git_commit_file(repo_dir, "backend/app/a.py", "a = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/b.py", "b = 2\n", "r2")
+
+    runs_dir = tmp_path / "runs" / "T-HINT-ORDER-POS"
+    attempts_dir = runs_dir / "attempts"
+    bad_unrelated = attempts_dir / "a0-cafebabe9999"
+    bad_unrelated.mkdir(parents=True)
+    (bad_unrelated / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    custom_ext = tmp_path / "custom_tracker_dir_r1"
+    custom_ext.mkdir(parents=True)
+    (custom_ext / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-HINT-ORDER-POS", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].append({"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}})
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    rep = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        attempt_roots=[attempts_dir],
+        attempt_dirs=[(custom_ext, r1_sha)],
+        out_dir=attempts_dir / f"a2-{r2_sha[:12]}",
+        root_run_dir=runs_dir,
+    )
+    assert rep["review_gate_status"] == "PASSED"
+    assert rep["scope_freeze_applied"] is True
+    assert rep["scope_freeze_base_sha"] == r1_sha
+    assert rep["errors"] == []
+
+
 
 
 
