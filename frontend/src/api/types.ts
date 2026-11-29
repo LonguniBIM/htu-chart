@@ -925,6 +925,7 @@ export interface AgentActiveIndicator {
   confirmation_timing: AgentConfirmationTiming;
   repaint_allowed: boolean;
   applied_at_utc: number;
+  computed_replay_cursor_time?: number | null | undefined;
   outputs: AgentIndicatorOutputs;
 }
 

@@ -968,6 +968,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       }),
     );
     fetchDrawingsMock.mockResolvedValueOnce(makeScopeResponse([], 4, false, true));
+    redoAgentObjectsMock.mockResolvedValue(
+      Object.assign(makeScopeResponse([agentDrawing], 5, true, false), {
+        deduplicated: false,
+        affected_ids: ["agent-hline-1"],
+      }),
+    );
+    fetchDrawingsMock.mockResolvedValueOnce(makeScopeResponse([agentDrawing], 5, true, false));
 
     useAgentStore.getState().setOpen(true);
     useAgentStore.getState().selectPreset("price_threshold");
@@ -1055,6 +1062,21 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect.any(AbortSignal),
     );
     expect(useDrawingStore.getState().scopes[scopeKey]?.scopeRevision).toBe(4);
+
+    // Agent Redo uses expected_revision=4 and reloads drawingStore to rev 5
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Agent Redo" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(redoAgentObjectsMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pane_id: "pane-1",
+        expected_revision: 4,
+      }),
+      expect.any(AbortSignal),
+    );
+    expect(useDrawingStore.getState().scopes[scopeKey]?.scopeRevision).toBe(5);
   });
 
   it("handles 409 revision_conflict, 409 indicator_workflow_order, Tier 2 403 fail-closed, and PNG capture validation", async () => {
@@ -1862,6 +1884,10 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(mesLoadRes).toBeNull();
     expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toBeUndefined();
 
+    // Complete MNQ context sync so pane-1 leaves pendingScopeChangePanes before testing rev 8 WS vs rev 7 HTTP
+    updateAgentContextMock.mockResolvedValueOnce(makeSnap("MNQ", 3));
+    await useAgentStore.getState().flushContextSync();
+
     // 3. Older HTTP revision (rev 7) resolving after WS rev 8 must be ignored
     const deferredOlderInd = createDeferred<AgentIndicatorsListResponse>();
     fetchAgentIndicatorsMock.mockReturnValueOnce(deferredOlderInd.promise);
@@ -2523,5 +2549,594 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect((call.init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-token-xyz");
     }
     actualClient.clearCsrfToken();
+  });
+
+  it("guards applyCurrentIndicator and removeActiveIndicator against higher WS rev and scope switch races", async () => {
+    /**
+     * Contract:
+     * 1. applyCurrentIndicator receiving context_revision < state.contextRevision preserves newer WS state
+     *    and calls loadPaneIndicators rather than overwriting indicatorsByPane with stale apply response.
+     * 2. Switching pane scope (MES -> MNQ) discards in-flight applyCurrentIndicator writes and marks
+     *    pendingScopeChangePanes so stale MES applyWsIndicatorsUpdate frames cannot pollute MNQ.
+     * 3. reset() aborts in-flight removeActiveIndicator requests via AbortSignal.
+     * Defect caught: P1-01/P2-01 stale apply/WS indicator race across removal or scope switch; P1-03 un-aborted remove.
+     */
+    const activeInd: AgentActiveIndicator = {
+      indicator_id: "agent-ema-20",
+      name: "EMA (20)",
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000600,
+      computed_replay_cursor_time: null,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+
+    const previewSnap: AgentPreviewIndicatorResponse = {
+      preview_token: "prev-race-1",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "5m",
+      bar_count: 20,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    };
+    const fp = useAgentStore.getState().previewDraftFingerprint ??
+      JSON.stringify({
+        tier: "rule_spec",
+        ruleSpecText: useAgentStore.getState().ruleSpecText.trim(),
+      });
+
+    updateAgentContextMock.mockResolvedValue({
+      workspace_id: "default",
+      context_revision: 3,
+      active_pane_id: "pane-1",
+      active_pane: {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "5m",
+        live_mode: false,
+        playback_mode: "live",
+        visible_time_range: null,
+        replay_cursor_time: null,
+        selected_object_ids: [],
+      },
+      panes: [
+        {
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+      ],
+      updated_at_utc: 1700000600,
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [
+        {
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+      ],
+    });
+
+    // 1. Concurrent WS removal at rev 5 while applyCurrentIndicator finishes at rev 4
+    let resolveApply!: (value: AgentApplyIndicatorResponse) => void;
+    applyAgentIndicatorMock.mockImplementationOnce(
+      () =>
+        new Promise<AgentApplyIndicatorResponse>((resolve) => {
+          resolveApply = resolve;
+        }),
+    );
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      indicators: [],
+    });
+
+    useAgentStore.setState({
+      previewResult: previewSnap,
+      previewDraftFingerprint: fp,
+    });
+
+    const applyPromise = useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, null);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    useAgentStore.getState().applyWsIndicatorsUpdate({
+      type: "agent_indicators_update",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      indicators: [],
+    });
+
+    resolveApply({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: activeInd.indicator_id,
+      name: activeInd.name,
+      tier: activeInd.tier,
+      spec_digest: activeInd.spec_digest,
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 4,
+      replay_cursor_time: null,
+      outputs: activeInd.outputs,
+    });
+    const staleRes = await applyPromise;
+    expect(staleRes).toBeNull();
+    expect(useAgentStore.getState().contextRevision).toBe(5);
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toEqual([]);
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+
+    // 2. Scope switch (MES -> MNQ) drops both in-flight applyCurrentIndicator and stale WS frames
+    let resolveApply2!: (value: AgentApplyIndicatorResponse) => void;
+    applyAgentIndicatorMock.mockImplementationOnce(
+      () =>
+        new Promise<AgentApplyIndicatorResponse>((resolve) => {
+          resolveApply2 = resolve;
+        }),
+    );
+    useAgentStore.setState({
+      previewResult: previewSnap,
+      previewDraftFingerprint: fp,
+    });
+    const apply2Promise = useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, null);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [
+        {
+          pane_id: "pane-1",
+          root_symbol: "MNQ",
+          contract_id: "CON.F.US.MNQ.H26",
+          timeframe: "5m",
+          live_mode: false,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+      ],
+    });
+
+    // Stale WS frame while MNQ context sync is still pending must be ignored
+    useAgentStore.getState().applyWsIndicatorsUpdate({
+      type: "agent_indicators_update",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 9,
+      indicators: [activeInd],
+    });
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toBeUndefined();
+
+    resolveApply2({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: activeInd.indicator_id,
+      name: activeInd.name,
+      tier: activeInd.tier,
+      spec_digest: activeInd.spec_digest,
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 10,
+      replay_cursor_time: null,
+      outputs: activeInd.outputs,
+    });
+    expect(await apply2Promise).toBeNull();
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toBeUndefined();
+
+    // 3. reset() aborts in-flight removeActiveIndicator signal
+    let capturedRemoveSignal: AbortSignal | undefined;
+    let resolveRemove!: (value: AgentRemoveIndicatorResponse) => void;
+    removeAgentIndicatorMock.mockImplementationOnce(
+      (_id: string, _params?: unknown, signal?: AbortSignal) => {
+        capturedRemoveSignal = signal;
+        return new Promise<AgentRemoveIndicatorResponse>((resolve) => {
+          resolveRemove = resolve;
+        });
+      },
+    );
+    const removePromise = useAgentStore.getState().removeActiveIndicator("pane-1", "agent-ema-20");
+    await Promise.resolve();
+    expect(capturedRemoveSignal?.aborted).toBe(false);
+    useAgentStore.getState().reset();
+    expect(capturedRemoveSignal?.aborted).toBe(true);
+    resolveRemove({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      indicator_id: "agent-ema-20",
+      removed: true,
+      context_revision: 11,
+      indicators: [],
+    });
+    expect(await removePromise).toBe(false);
+  });
+
+  it("drains context sync B scheduled during in-flight PUT A, blocks A->B->A draft revert until re-Preview, and handles null canvas capture", async () => {
+    /**
+     * Contract:
+     * 1. When scheduleContextSync(B) occurs while PUT(A) is in-flight, validateDraft waits until
+     *    both PUT(A) and PUT(B) drain before calling validateAgentIndicator.
+     * 2. Editing draft clears previewResult immediately, and reverting A -> B -> A keeps Apply
+     *    disabled and applyCurrentIndicator blocked until re-Preview completes.
+     * 3. capturePaneSnapshot returns null and sets an error when the canvas capture returns null.
+     * Defect caught: P1-02 un-drained context race, P1-04 A->B->A stale preview reuse, silent null screenshot failure.
+     */
+    let resolvePutA!: (value: AgentWorkspaceSnapshot) => void;
+    updateAgentContextMock.mockImplementationOnce(
+      () =>
+        new Promise<AgentWorkspaceSnapshot>((resolve) => {
+          resolvePutA = resolve;
+        }),
+    );
+
+    const makePaneCtx = (timeframe: "5m" | "15m") => ({
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    });
+    const makeSnapReq = (timeframe: "5m" | "15m"): AgentContextUpdateRequest => ({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [makePaneCtx(timeframe)],
+    });
+    validateAgentIndicatorMock.mockResolvedValue({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      validation_token: "val-1",
+      normalized_spec: AGENT_RULE_PRESETS.ema,
+      warnings: [],
+      errors: [],
+      custom_code_enabled: true,
+      sandbox_available: true,
+    });
+    await useAgentStore.getState().validateDraft();
+
+    const putAPromise = useAgentStore.getState().syncContextNow(makeSnapReq("5m"));
+    await Promise.resolve();
+
+    // While PUT A is in flight, schedule B and immediately call runPreview
+    useAgentStore.getState().scheduleContextSync(makeSnapReq("15m"));
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 2,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("15m"),
+      panes: [makePaneCtx("15m")],
+      updated_at_utc: 1700000605,
+    });
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-drain-1",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "15m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+
+    const previewPromise = useAgentStore.getState().runPreview({ ...TARGET_PANE_1, timeframe: "15m" });
+    await Promise.resolve();
+    expect(previewAgentIndicatorMock).not.toHaveBeenCalled();
+
+    resolvePutA({
+      workspace_id: "default",
+      context_revision: 1,
+      active_pane_id: "pane-1",
+      active_pane: makePaneCtx("5m"),
+      panes: [makePaneCtx("5m")],
+      updated_at_utc: 1700000600,
+    });
+    await putAPromise;
+    await previewPromise;
+    expect(updateAgentContextMock).toHaveBeenCalledTimes(2);
+    expect(previewAgentIndicatorMock).toHaveBeenCalledTimes(1);
+
+    // 2. Render AgentPanel and verify A -> B -> A revert does NOT resurrect Preview
+    previewAgentIndicatorMock.mockResolvedValueOnce({
+      preview_token: "prev-aba-1",
+      spec_digest: "dig-ema",
+      tier: "rule_spec",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "15m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    useAgentStore.setState({ isOpen: true });
+    render(
+      <AgentPanel
+        activeTarget={{ ...TARGET_PANE_1, timeframe: "15m" }}
+        activeDrawingScope={null}
+        statusData={{ agent: { enabled: true, custom_code_enabled: true, sandbox_available: true } }}
+      />,
+    );
+
+    const previewBtn = screen.getByRole("button", { name: "2. Preview" }) as HTMLButtonElement;
+    const applyBtn = screen.getByRole("button", { name: "3. Apply Indicator" }) as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(previewBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(applyBtn.disabled).toBe(false);
+    expect(useAgentStore.getState().previewResult?.preview_token).toBe("prev-aba-1");
+
+    const originalText = useAgentStore.getState().ruleSpecText;
+    const editedText = originalText.replace('"min_gap_ticks": 1', '"min_gap_ticks": 3');
+    expect(editedText).not.toBe(originalText);
+    const specTextarea = screen.getByLabelText("RuleSpec JSON") as HTMLTextAreaElement;
+    fireEvent.change(specTextarea, {
+      target: { value: editedText },
+    });
+    expect(useAgentStore.getState().previewResult).toBeNull();
+    expect(applyBtn.disabled).toBe(true);
+
+    // Revert back to A -> Preview must stay cleared and Apply blocked
+    fireEvent.change(specTextarea, { target: { value: originalText } });
+    expect(useAgentStore.getState().previewResult).toBeNull();
+    expect(applyBtn.disabled).toBe(true);
+    expect(
+      await useAgentStore.getState().applyCurrentIndicator({ ...TARGET_PANE_1, timeframe: "15m" }, null),
+    ).toBeNull();
+    expect(applyAgentIndicatorMock).not.toHaveBeenCalled();
+
+    // 3. capturePaneSnapshot falls back cleanly when capture provider returns null
+    const unsubNullCap = registerPaneCaptureProvider("pane-1", () => null);
+    const nullCapRes = await useAgentStore.getState().capturePaneSnapshot("pane-1");
+    expect(nullCapRes).toBeNull();
+    expect(uploadAgentCaptureMock).not.toHaveBeenCalled();
+    expect(useAgentStore.getState().error).toMatch(/unavailable|not ready/i);
+    unsubNullCap();
+  });
+
+  it("hides Tier 2 custom_code outputs computed without replay cutoff or beyond current replay cursor in store and ChartPane", async () => {
+    /**
+     * Contract:
+     * 1. filterAgentOutputsByReplayCursor fails closed for Tier 2 custom_code during replay when
+     *    computed_replay_cursor_time is null/non-finite or > replayCursorTime, or outputs exceed replayCursorTime.
+     * 2. ChartPane renders live custom_code line/markers when playback_mode="live", clears them when
+     *    switching to replay at T1 if computed_replay_cursor_time is null or T2 > T1, and restores once T1 matches.
+     * Defect caught: P2-02 Tier 2 custom_code look-ahead leakage from live bars[-1] into historical replay.
+     */
+    const customOutputs = {
+      lines: [
+        {
+          id: "custom-sma",
+          name: "Custom SMA",
+          kind: "custom",
+          pane: "main" as const,
+          color: "#38bdf8",
+          points: [
+            { time: 1700000000, value: 5000 },
+            { time: 1700000300, value: 5004 },
+            { time: 1700000600, value: 5008 },
+          ],
+        },
+      ],
+      markers: [
+        {
+          time: 1700000000,
+          direction: "bullish" as const,
+          position: "belowBar" as const,
+          shape: "arrowUp" as const,
+          color: "#22c55e",
+          text: "Signal",
+          detected_at_time: 1700000600,
+        },
+      ],
+      boxes: [],
+    };
+
+    // Fail-closed in pure helper
+    expect(
+      filterAgentOutputsByReplayCursor(customOutputs, 1700000300, {
+        tier: "custom_code",
+        computedReplayCursorTime: null,
+        evaluatedMaxTime: 1700000600,
+      }),
+    ).toEqual({ lines: [], markers: [], boxes: [] });
+    expect(
+      filterAgentOutputsByReplayCursor(customOutputs, 1700000300, {
+        tier: "custom_code",
+        computedReplayCursorTime: 1700000600,
+        evaluatedMaxTime: 1700000600,
+      }),
+    ).toEqual({ lines: [], markers: [], boxes: [] });
+
+    const safeAt300 = filterAgentOutputsByReplayCursor(
+      {
+        lines: [
+          {
+            ...customOutputs.lines[0]!,
+            points: customOutputs.lines[0]!.points.slice(0, 2),
+          },
+        ],
+        markers: [],
+        boxes: [],
+      },
+      1700000300,
+      {
+        tier: "custom_code",
+        computedReplayCursorTime: 1700000300,
+        evaluatedMaxTime: 1700000300,
+      },
+    );
+    expect(safeAt300.lines[0]?.points).toEqual([
+      { time: 1700000000, value: 5000 },
+      { time: 1700000300, value: 5004 },
+    ]);
+
+    // ChartPane verification
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 5004),
+      makeBar(1700000600, 5008),
+    ];
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000600,
+      count: 3,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars,
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+    const liveCustomInd: AgentActiveIndicator = {
+      indicator_id: "custom-lookahead",
+      name: "Custom Lookahead",
+      tier: "custom_code",
+      spec_digest: "dig-custom",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000600,
+      computed_replay_cursor_time: null,
+      outputs: customOutputs,
+    };
+
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [liveCustomInd] },
+    });
+
+    const interactiveWs = createInteractiveFakeWsClient();
+    const livePane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={livePane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={interactiveWs.client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(lineSetData).toHaveBeenLastCalledWith([
+      { time: 1700000000, value: 5000 },
+      { time: 1700000300, value: 5004 },
+      { time: 1700000600, value: 5008 },
+    ]);
+
+    // Enter replay at T1=1700000300 while custom indicator still only has live output (computed_replay_cursor_time: null)
+    lineSetData.mockClear();
+    setMarkersMock.mockClear();
+    act(() => {
+      useReplayStore.getState().startReplayAtBar(
+        {
+          paneId: "pane-1",
+          contractId: "CON.F.US.MES.H26",
+          rootSymbol: "MES",
+          timeframe: "5m",
+          liveMode: false,
+        },
+        bars,
+        1,
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(lineSetData).not.toHaveBeenCalledWith(
+      expect.arrayContaining([{ time: 1700000300, value: 5004 }]),
+    );
+
+    // Once backend refreshes with computed_replay_cursor_time = 1700000300, safe points render
+    act(() => {
+      useAgentStore.setState({
+        indicatorsByPane: {
+          "pane-1": [
+            {
+              ...liveCustomInd,
+              computed_replay_cursor_time: 1700000300,
+              outputs: {
+                lines: [
+                  {
+                    ...customOutputs.lines[0]!,
+                    points: customOutputs.lines[0]!.points.slice(0, 2),
+                  },
+                ],
+                markers: [],
+                boxes: [],
+              },
+            },
+          ],
+        },
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(lineSetData).toHaveBeenLastCalledWith([
+      { time: 1700000000, value: 5000 },
+      { time: 1700000300, value: 5004 },
+    ]);
   });
 });

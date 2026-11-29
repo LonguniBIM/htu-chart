@@ -20,6 +20,7 @@ import {
 } from "lightweight-charts";
 import {
   filterAgentOutputsByReplayCursor,
+  getAgentOutputsMaxTime,
   registerPaneCaptureProvider,
   useAgentStore,
 } from "../agent/agentStore";
@@ -1757,18 +1758,27 @@ export function ChartPane({
     const activeIndicators = agentIndicatorsForPane ?? [];
     const filteredActiveAgentOutputs = activeIndicators.map((ind) => ({
       indicator: ind,
-      outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime),
+      outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime, {
+        tier: ind.tier,
+        computedReplayCursorTime: ind.computed_replay_cursor_time,
+        evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
+      }),
     }));
-    const filteredPreviewOutputs =
+    const previewOutputsRaw =
       matchingAgentPreview !== null
-        ? filterAgentOutputsByReplayCursor(
-            {
-              lines: matchingAgentPreview.lines,
-              markers: matchingAgentPreview.markers,
-              boxes: matchingAgentPreview.boxes,
-            },
-            replayCursorTime,
-          )
+        ? {
+            lines: matchingAgentPreview.lines,
+            markers: matchingAgentPreview.markers,
+            boxes: matchingAgentPreview.boxes,
+          }
+        : null;
+    const filteredPreviewOutputs =
+      matchingAgentPreview !== null && previewOutputsRaw !== null
+        ? filterAgentOutputsByReplayCursor(previewOutputsRaw, replayCursorTime, {
+            tier: matchingAgentPreview.tier,
+            computedReplayCursorTime: matchingAgentPreview.replay_cursor_time,
+            evaluatedMaxTime: getAgentOutputsMaxTime(previewOutputsRaw),
+          })
         : null;
 
     const agentBoxes: AgentOverlayBox[] = [];
