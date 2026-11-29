@@ -374,7 +374,9 @@ export function ChartPane({
   const showMarkers = useBacktestStore((s) => s.showMarkers);
   const showIndicators = useBacktestStore((s) => s.showIndicators);
 
+  const paneScopeKey = `${pane.root_symbol}|${resolvedContractIdForScope}|${pane.timeframe}|${pane.live_mode ? 1 : 0}`;
   const agentIndicatorsForPane = useAgentStore((s) => s.indicatorsByPane[pane.pane_id]);
+  const indicatorScopeForPane = useAgentStore((s) => s.indicatorScopeByPane[pane.pane_id]);
   const agentPreviewResult = useAgentStore((s) => s.previewResult);
   const agentShowLines = useAgentStore((s) => s.showLines);
   const agentShowBoxes = useAgentStore((s) => s.showBoxes);
@@ -1698,11 +1700,16 @@ export function ChartPane({
         typeof rawRange.to === "number"
           ? { from: rawRange.from, to: rawRange.to }
           : null;
+      const isReplayRendered = wasReplayActiveRef.current;
       return {
         imageDataUrl,
         width: Math.max(1, Math.round(canvas.width || containerRef.current?.clientWidth || 1)),
         height: Math.max(1, Math.round(canvas.height || containerRef.current?.clientHeight || 1)),
         visibleTimeRange,
+        renderedPlaybackMode: isReplayRendered ? "replay" : "live",
+        renderedReplayCursorTime: isReplayRendered ? replayCursorTimeRef.current : null,
+        maxRenderedBarTime: lastBarTimeRef.current,
+        renderedScopeKey: `${symbolRef.current}|${resolvedContractIdRef.current}|${timeframeRef.current}|${paneLiveModeRef.current ? 1 : 0}`,
       };
     });
   }, [pane.pane_id]);
@@ -1755,7 +1762,10 @@ export function ChartPane({
           : matchingBacktestResult.trade_lines
         : [];
 
-    const activeIndicators = agentIndicatorsForPane ?? [];
+    const activeIndicators =
+      indicatorScopeForPane !== undefined && indicatorScopeForPane !== paneScopeKey
+        ? []
+        : (agentIndicatorsForPane ?? []);
     const filteredActiveAgentOutputs = activeIndicators.map((ind) => ({
       indicator: ind,
       outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime, {
@@ -2003,11 +2013,13 @@ export function ChartPane({
     agentShowBoxes,
     agentShowLines,
     agentShowMarkers,
+    indicatorScopeForPane,
     loadStatus,
     matchingAgentPreview,
     matchingBacktestResult,
     pane.root_symbol,
     pane.timeframe,
+    paneScopeKey,
     replayCursorTime,
     replayOpenPosition,
     showIndicators,
