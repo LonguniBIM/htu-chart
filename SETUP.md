@@ -200,10 +200,10 @@ Because `0600` restricts bridge token access to the owning OS UID and `.env.exam
 
 - **Option A — Host Native Backend (Recommended for host `mcp_config.json`)**:
   1. Run the FastAPI backend natively (`--workers 1`) under the **same OS user account** as Antigravity so the MCP stdio process shares UID ownership of `0600` `agent_mcp_bridge.json`.
-  2. Set an **absolute** `DATA_DIR=/path/to/topstep-chart-app/data` in `topstep-chart-app/.env` **before** starting the native backend, and pass the exact same path via `--data-dir` in `mcp_config.json` (so both processes read/write the identical `agent_mcp_bridge.json`).
+  2. Set an **absolute** `DATA_DIR=/path/to/topstep-chart-app/data` in `topstep-chart-app/.env` **before** starting the native backend, and configure `"command"`, `"args"` (`--data-dir`), and `"env"` (`PYTHONPATH` pointing to `topstep-chart-app/backend` plus matching `DATA_DIR`) in `mcp_config.json` (required because `uv sync --no-install-project` does not install `app` globally into site-packages).
 - **Option B — Docker Compose Live Bridge (`topstep-chart-app` service, UID `10001`)**:
   - The container (`Dockerfile`) runs as `appuser` (UID `10001`) with `DATA_DIR=/app/data`, so a different host UID (e.g., UID `1000`) cannot read `0600` `agent_mcp_bridge.json` even across a host bind mount.
-  - Keep `0600` intact and launch the MCP stdio server **inside** the running `topstep-chart-app` container via `docker compose -f /path/to/topstep-chart-app/docker-compose.yml exec -T topstep-chart-app /app/backend/.venv/bin/python -m app.mcp.server --data-dir /app/data`.
+  - Keep `0600` intact and launch the MCP stdio server **inside** the running `topstep-chart-app` container via `docker compose -f /path/to/topstep-chart-app/docker-compose.yml exec -T -w /app/backend topstep-chart-app /app/backend/.venv/bin/python -m app.mcp.server --data-dir /app/data`.
 - **Option C — `--standalone` Offline Mode**:
   - `python -m app.mcp.server --data-dir /path/to/topstep-chart-app/data --standalone` starts an isolated local `SqliteStore`/`ParquetStore`/`ChartContextService` against a readable local `DATA_DIR` when the backend server is offline (no live browser/WebSocket sync).
 
@@ -222,13 +222,16 @@ Because `0600` restricts bridge token access to the owning OS UID and `.env.exam
         "--data-dir",
         "/path/to/topstep-chart-app/data"
       ],
-      "cwd": "/path/to/topstep-chart-app/backend"
+      "env": {
+        "PYTHONPATH": "/path/to/topstep-chart-app/backend",
+        "DATA_DIR": "/path/to/topstep-chart-app/data"
+      }
     }
   }
 }
 ```
 
-*(On Windows, set `DATA_DIR=C:\path\to\topstep-chart-app\data` in `.env`, set `"command"` to `C:\\path\\to\\topstep-chart-app\\backend\\.venv\\Scripts\\python.exe`, and use matching Windows paths for `"cwd"` and `--data-dir`; append `"--standalone"` to `"args"` only when intentionally running offline without the live FastAPI server.)*
+*(On Windows, use forward slashes in `.env` — e.g. `DATA_DIR=C:/path/to/topstep-chart-app/data` — to avoid `python-dotenv` backslash escape issues, set `"command"` to `C:\\path\\to\\topstep-chart-app\\backend\\.venv\\Scripts\\python.exe`, pass `C:\\path\\to\\topstep-chart-app\\data` to `--data-dir`, and set `"PYTHONPATH": "C:\\path\\to\\topstep-chart-app\\backend"` and `"DATA_DIR": "C:\\path\\to\\topstep-chart-app\\data"` in `"env"`; append `"--standalone"` to `"args"` only when intentionally running offline without the live FastAPI server.)*
 
 #### Docker Compose Backend (`topstep-chart-app` service, UID `10001`)
 
@@ -243,6 +246,8 @@ Because `0600` restricts bridge token access to the owning OS UID and `.env.exam
         "/path/to/topstep-chart-app/docker-compose.yml",
         "exec",
         "-T",
+        "-w",
+        "/app/backend",
         "topstep-chart-app",
         "/app/backend/.venv/bin/python",
         "-m",
