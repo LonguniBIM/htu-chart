@@ -507,6 +507,16 @@ class WsBroadcaster:
         clean_payload = {k: v for k, v in payload.items() if k != "type"}
         self._broadcast_all({"type": "drawings_update", **clean_payload})
 
+    def publish_agent_context_update(self, payload: dict[str, Any]) -> None:
+        """Broadcast an agent_context_update snapshot non-blockingly to all connected clients."""
+        clean_payload = {k: v for k, v in payload.items() if k != "type"}
+        self._broadcast_all({"type": "agent_context_update", **clean_payload})
+
+    def publish_agent_indicators_update(self, payload: dict[str, Any]) -> None:
+        """Broadcast an agent_indicators_update snapshot non-blockingly to all connected clients."""
+        clean_payload = {k: v for k, v in payload.items() if k != "type"}
+        self._broadcast_all({"type": "agent_indicators_update", **clean_payload})
+
     async def close_all(self) -> None:
         """Cleanly disconnect all clients and await background teardown tasks."""
         for cid in list(self._clients):

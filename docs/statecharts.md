@@ -261,3 +261,27 @@ stateDiagram-v2
 - **No Future Leakage in Bar Replay (`F08`)**: `ChartPane.tsx` filters bars, drawings, and Backtest overlays (`zones`, `markers`, `trade_lines`, `indicators`) against `replayCursorTime` (`detected_at_time <= replayCursorTime` and `time <= replayCursorTime`) whenever replay is active.
 - **Read-Only Paper Orders (`SEC-001`)**: Replay Long/Short Market/SL/TP simulation executes 100% locally in `replayEngine.ts` with deterministic checkpoint rewind (`CHECKPOINT_INTERVAL = 25`), never calling `/api/Order/*` or `/api/Position/*`.
 
+---
+
+## 9. Chart Agent Context, Indicator Gate & Tier-2 OS Sandbox (`R01`, `F08`, Phase 6)
+
+```mermaid
+stateDiagram-v2
+    [*] --> UNVALIDATED: "Candidate RuleSpec JSON (Tier 1) or custom Python (Tier 2)"
+    UNVALIDATED --> VALIDATED: "validate_indicator passes schema/AST & records spec_digest"
+    UNVALIDATED --> UNVALIDATED: "Validation error (valid=false; spec_digest not recorded)"
+    VALIDATED --> PREVIEWED: "run_indicator_preview passes causal bars, quality & Tier-2 gate -> preview_token"
+    VALIDATED --> VALIDATED: "Tier 2 disabled (403) / runtime missing (503) / timeout (504) / F08 violation"
+    PREVIEWED --> ONE_OFF_COMMITTED: "apply_indicator (mode='one_off_draw') -> CommandService OCC batch"
+    PREVIEWED --> APPLIED: "apply_indicator (mode='live_indicator' / Tier 2) -> active pane + WS broadcast"
+    PREVIEWED --> VALIDATED: "Pane scope changed or spec modified post-preview (409 indicator_workflow_order)"
+    APPLIED --> REMOVED: "remove_indicator or pane scope reset -> WS agent_indicators_update"
+    ONE_OFF_COMMITTED --> [*]
+    REMOVED --> [*]
+```
+
+**Invariants**:
+- **Mandatory Gate Ordering (`R01`, §7.4)**: `apply_indicator` requires prior `validate_indicator` AND `run_indicator_preview` on the exact `(pane_scope_key, spec_digest)` (and matching `preview_token` when supplied); modifying the spec or switching pane symbol/contract/timeframe/mode invalidates the preview (`409 indicator_workflow_order`).
+- **Fail-Closed Tier-2 OS Container Sandbox (`R01`, `R02`)**: `AGENT_CUSTOM_CODE_ENABLED` defaults to `false`; AST inspection validates syntax/signature only and is never a security boundary. Missing `docker`/`podman` runtime fails closed (`503 SandboxUnavailableError`) with zero local `python` fallback. Active container runs serialize behind `asyncio.Semaphore(1)`, strip all broker/auth secrets from host `env`, enforce `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534` with zero host mounts, and kill the process tree + `rm -f <container_name>` on timeout, output cap overflow, or cancellation.
+- **No Future Leakage in Replay (`F08`)**: When `playback_mode == "replay"`, `replay_cursor_time` is mandatory and all `get_bars` (including pre-resample `resample_from` filtering), `list_chart_objects`, `get_selected_objects`, `create/update/delete_chart_objects`, `capture_chart`, and `run_indicator_preview` / `apply_indicator` enforce strict `<= effective_cursor` causality. Live/post-cursor captures and post-cursor drawing mutations are rejected or suppressed.
+

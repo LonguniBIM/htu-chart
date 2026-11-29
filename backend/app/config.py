@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import re
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
@@ -211,8 +212,56 @@ class Settings(BaseSettings):
     backtest_max_result_bytes: int = Field(default=5_000_000, ge=1024, le=50_000_000)
     backtest_max_jobs_retained: int = Field(default=64, ge=1, le=500)
 
+    agent_enabled: bool = True
+    agent_custom_code_enabled: bool = False
+    agent_sandbox_runtime: Literal["auto", "docker", "podman", "disabled"] = "auto"
+    agent_sandbox_image: str = "python:3.12-slim"
+    agent_sandbox_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
+    agent_sandbox_memory_limit: str = "256m"
+    agent_sandbox_cpus: float = Field(default=0.5, gt=0.0, le=4.0)
+    agent_sandbox_pids_limit: int = Field(default=32, ge=4, le=256)
+    agent_sandbox_max_bars: int = Field(default=10000, ge=10, le=100000)
+    agent_sandbox_max_output_bytes: int = Field(default=2_000_000, ge=1024, le=20_000_000)
+    agent_capture_max_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
+
     frontend_dist_dir: Path | None = None
     data_dir: Path = Path("data")
+
+    @field_validator("agent_sandbox_runtime", mode="before")
+    @classmethod
+    def _validate_agent_sandbox_runtime(cls, value: object) -> str:
+        normalized = str(value).strip().lower()
+        if normalized not in {"auto", "docker", "podman", "disabled"}:
+            raise ValueError(
+                "AGENT_SANDBOX_RUNTIME must be 'auto', 'docker', 'podman', or 'disabled'"
+            )
+        return normalized
+
+    @field_validator("agent_sandbox_image")
+    @classmethod
+    def _validate_agent_sandbox_image(cls, value: str) -> str:
+        cleaned = value.strip()
+        if (
+            not cleaned
+            or cleaned.startswith("-")
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        ):
+            raise ValueError(
+                "AGENT_SANDBOX_IMAGE must be a non-empty image reference without "
+                "whitespace or control characters"
+            )
+        return cleaned
+
+    @field_validator("agent_sandbox_memory_limit")
+    @classmethod
+    def _validate_agent_sandbox_memory_limit(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not re.fullmatch(r"\d+[mMgG]", cleaned) or int(cleaned[:-1]) <= 0:
+            raise ValueError(
+                "AGENT_SANDBOX_MEMORY_LIMIT must match ^\\d+[mMgG]$ "
+                "with a positive value (e.g. 256m)"
+            )
+        return cleaned.lower()
 
     @field_validator("frontend_dist_dir", mode="before")
     @classmethod

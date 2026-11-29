@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
+from app.agent.context_service import ChartContextService
 from app.config import Settings
 from app.security import (
     SESSION_COOKIE_NAME,
@@ -73,6 +75,10 @@ def _get_alert_service(request: Request) -> AlertService:
 
 def _get_backtest_service(request: Request) -> BacktestService:
     return request.app.state.backtest_service
+
+
+def _get_chart_context_service(request: Request) -> ChartContextService:
+    return request.app.state.chart_context_service
 
 
 @router.get("/health")
@@ -162,6 +168,7 @@ async def get_status(
     live_feed_service: Annotated[LiveFeedService, Depends(_get_live_feed_service)],
     alert_service: Annotated[AlertService, Depends(_get_alert_service)],
     backtest_service: Annotated[BacktestService, Depends(_get_backtest_service)],
+    chart_context_service: Annotated[ChartContextService, Depends(_get_chart_context_service)],
 ) -> dict[str, Any]:
     """Return strictly redacted TopstepX connection, rotation, feed, and alert status."""
     payload = topstep_auth.get_status()
@@ -169,6 +176,7 @@ async def get_status(
     payload.update(live_feed_service.get_status_snapshot())
     payload["alerts"] = await alert_service.get_status_snapshot()
     payload["backtest"] = backtest_service.get_status_snapshot()
+    payload["agent"] = await asyncio.to_thread(chart_context_service.get_status_snapshot)
     return payload
 
 

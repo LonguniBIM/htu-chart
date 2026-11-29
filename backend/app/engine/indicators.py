@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import vwap_session_open_utc
@@ -403,3 +416,785 @@ def detect_liquidity_sweeps(
             detect_liquidity_sweeps_at_index(bars, idx, swing_lookback=lb)
         )
     return events
+
+
+_INDICATOR_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_MAX_RULE_STYLE_CHARS = 4096
+
+
+def _coerce_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    exclusive_min: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} overflowed float range") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite (no NaN/Infinity)")
+    if min_value is not None and fval < min_value:
+        raise ValueError(f"{field_name} must be >= {min_value}")
+    if exclusive_min is not None and fval <= exclusive_min:
+        raise ValueError(f"{field_name} must be > {exclusive_min}")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"{field_name} must be <= {max_value}")
+    return fval
+
+
+def _validate_optional_color(value: Any, field_name: str = "color") -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 64:
+        raise ValueError(f"{field_name} must be 1..64 non-whitespace characters")
+    return cleaned
+
+
+class FvgDetectionRule(BaseModel):
+    """Tier 1 FVG detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["fvg"]
+    direction: Literal["bullish", "bearish", "both"] = "both"
+    min_gap_ticks: float = 1.0
+
+    @field_validator("min_gap_ticks", mode="before")
+    @classmethod
+    def _check_min_gap_ticks(cls, value: Any) -> float:
+        return _coerce_finite_float(value, "min_gap_ticks", min_value=0.0, max_value=1000.0)
+
+
+class OrderBlockDetectionRule(BaseModel):
+    """Tier 1 Order Block detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["order_block"]
+    direction: Literal["bullish", "bearish", "both"] = "both"
+    lookback: StrictInt = Field(default=3, ge=1, le=100)
+
+
+class LiquiditySweepDetectionRule(BaseModel):
+    """Tier 1 Liquidity Sweep detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["liquidity_sweep"]
+    direction: Literal["bullish", "bearish", "both"] = "both"
+    swing_lookback: StrictInt = Field(default=5, ge=1, le=100)
+
+
+class EmaDetectionRule(BaseModel):
+    """Tier 1 EMA detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["ema"]
+    period: StrictInt = Field(default=20, ge=1, le=500)
+    color: str | None = None
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _check_color(cls, value: Any) -> str | None:
+        return _validate_optional_color(value)
+
+
+class SessionVwapDetectionRule(BaseModel):
+    """Tier 1 CME Globex 18:00 ET Session VWAP detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["session_vwap"]
+    color: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_vwap_alias(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and data.get("kind") == "vwap":
+            copied = dict(data)
+            copied["kind"] = "session_vwap"
+            return copied
+        return data
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _check_color(cls, value: Any) -> str | None:
+        return _validate_optional_color(value)
+
+
+class RsiDetectionRule(BaseModel):
+    """Tier 1 Wilder RSI detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["rsi"]
+    period: StrictInt = Field(default=14, ge=1, le=500)
+    overbought: float | None = 70.0
+    oversold: float | None = 30.0
+
+    @field_validator("overbought", mode="before")
+    @classmethod
+    def _check_overbought(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        return _coerce_finite_float(value, "overbought", min_value=0.0, max_value=100.0)
+
+    @field_validator("oversold", mode="before")
+    @classmethod
+    def _check_oversold(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        return _coerce_finite_float(value, "oversold", min_value=0.0, max_value=100.0)
+
+    @model_validator(mode="after")
+    def _check_thresholds(self) -> RsiDetectionRule:
+        if (
+            self.oversold is not None
+            and self.overbought is not None
+            and self.oversold >= self.overbought
+        ):
+            raise ValueError("oversold must be strictly less than overbought")
+        return self
+
+
+class EmaCrossoverDetectionRule(BaseModel):
+    """Tier 1 EMA crossover detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["ema_crossover"]
+    fast_period: StrictInt = Field(default=9, ge=1, le=499)
+    slow_period: StrictInt = Field(default=21, ge=2, le=500)
+
+    @model_validator(mode="after")
+    def _check_periods(self) -> EmaCrossoverDetectionRule:
+        if self.fast_period >= self.slow_period:
+            raise ValueError("fast_period must be strictly less than slow_period")
+        return self
+
+
+class PriceThresholdDetectionRule(BaseModel):
+    """Tier 1 price threshold detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["price_threshold"]
+    field: Literal["open", "high", "low", "close"] = "close"
+    op: Literal["gt", "gte", "lt", "lte", "crosses_above", "crosses_below"]
+    level: float
+
+    @field_validator("level", mode="before")
+    @classmethod
+    def _check_level(cls, value: Any) -> float:
+        return _coerce_finite_float(value, "level", exclusive_min=0.0)
+
+
+DetectionRule = Annotated[
+    FvgDetectionRule
+    | OrderBlockDetectionRule
+    | LiquiditySweepDetectionRule
+    | EmaDetectionRule
+    | SessionVwapDetectionRule
+    | RsiDetectionRule
+    | EmaCrossoverDetectionRule
+    | PriceThresholdDetectionRule,
+    Field(discriminator="kind"),
+]
+
+
+class ZoneCoordinatesSpec(BaseModel):
+    """Zone price anchor and midpoint display policy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    price_anchors: Literal["high_low", "open_close"] = "high_low"
+    include_midpoint: StrictBool = True
+
+
+class ExtensionPolicySpec(BaseModel):
+    """Causal zone extension horizon policy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["fixed_bars", "until_50pct_touch", "until_invalidation"] = "fixed_bars"
+    max_bars: StrictInt = Field(default=20, ge=1, le=500)
+
+
+class RuleSpec(BaseModel):
+    """Strict Tier 1 declarative Rule Spec DSL model (R01, F08, R05)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec_version: Literal["1.0"] = "1.0"
+    indicator_id: str | None = None
+    name: str
+    mode: Literal["one_off_draw", "live_indicator"] = "live_indicator"
+    confirmation_timing: Literal["on_bar_close", "intrabar"] = "on_bar_close"
+    repaint_allowed: StrictBool = False
+    detection_rule: DetectionRule
+    zone_coordinates: ZoneCoordinatesSpec = Field(default_factory=ZoneCoordinatesSpec)
+    extension_policy: ExtensionPolicySpec = Field(default_factory=ExtensionPolicySpec)
+    touch_invalidation_rule: Literal["none", "wick_cross", "close_through"] = "none"
+    style: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_inputs(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            raise ValueError("RuleSpec must be a mapping")
+        copied = dict(data)
+        raw_rule = copied.get("detection_rule")
+        if isinstance(raw_rule, Mapping) and raw_rule.get("kind") == "vwap":
+            norm_rule = dict(raw_rule)
+            norm_rule["kind"] = "session_vwap"
+            copied["detection_rule"] = norm_rule
+        if "touch_invalidation_rule" not in copied:
+            ext = copied.get("extension_policy")
+            ext_mode = ext.get("mode") if isinstance(ext, Mapping) else None
+            copied["touch_invalidation_rule"] = (
+                "wick_cross" if ext_mode == "until_invalidation" else "none"
+            )
+        return copied
+
+    @field_validator("indicator_id")
+    @classmethod
+    def _check_indicator_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or cleaned in {".", ".."} or not _INDICATOR_ID_RE.fullmatch(cleaned):
+            raise ValueError(
+                "indicator_id must match ^[A-Za-z0-9._-]{1,80}$ and not be '.' or '..'"
+            )
+        return cleaned
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not (1 <= len(cleaned) <= 120):
+            raise ValueError("name must be 1..120 non-whitespace characters")
+        return cleaned
+
+    @field_validator("style")
+    @classmethod
+    def _check_style(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            serialized = json.dumps(value, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"style must be finite JSON without NaN/Infinity: {exc}") from exc
+        if len(serialized) > _MAX_RULE_STYLE_CHARS:
+            raise ValueError(
+                f"style serialized JSON length ({len(serialized)}) exceeds "
+                f"{_MAX_RULE_STYLE_CHARS} characters"
+            )
+        return dict(value)
+
+    @model_validator(mode="after")
+    def _check_repaint_invariant(self) -> RuleSpec:
+        if self.confirmation_timing == "intrabar" and self.repaint_allowed is False:
+            raise ValueError(
+                "confirmation_timing='intrabar' requires explicit repaint_allowed=True"
+            )
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize validated RuleSpec to a JSON-safe dictionary."""
+        return self.model_dump(mode="json")
+
+
+def validate_rule_spec(raw: Mapping[str, Any]) -> RuleSpec:
+    """Validate and normalize a raw Tier 1 Rule Spec mapping."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("Rule spec must be a JSON object")
+    try:
+        return RuleSpec.model_validate(raw)
+    except ValidationError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _validate_eval_bars(bars: Sequence[OHLCVBar]) -> None:
+    prev_time: int | None = None
+    for idx, bar in enumerate(bars):
+        if not isinstance(bar, OHLCVBar):
+            raise ValueError(f"bars[{idx}] must be an OHLCVBar")
+        if isinstance(bar.time, bool) or not isinstance(bar.time, int):
+            raise ValueError(f"bars[{idx}].time must be an int")
+        if prev_time is not None and bar.time <= prev_time:
+            raise ValueError(
+                f"bars timestamps must be strictly increasing at index {idx}: "
+                f"{bar.time} <= {prev_time}"
+            )
+        prev_time = bar.time
+        for fname in ("open", "high", "low", "close"):
+            val = getattr(bar, fname)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"bars[{idx}].{fname} must be numeric")
+            fval = float(val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                raise ValueError(f"bars[{idx}].{fname} must be finite and > 0")
+        vol = bar.volume
+        if isinstance(vol, bool) or not isinstance(vol, (int, float)):
+            raise ValueError(f"bars[{idx}].volume must be numeric")
+        fvol = float(vol)
+        if not math.isfinite(fvol) or fvol < 0.0:
+            raise ValueError(f"bars[{idx}].volume must be finite and >= 0")
+        if float(bar.low) > float(bar.high):
+            raise ValueError(f"bars[{idx}] has low > high")
+
+
+def _extend_zone_causally(
+    eval_bars: Sequence[OHLCVBar],
+    *,
+    d_idx: int,
+    direction: Literal["bullish", "bearish"],
+    top: float,
+    bottom: float,
+    midpoint: float,
+    extension_policy: ExtensionPolicySpec,
+    touch_rule: Literal["none", "wick_cross", "close_through"],
+) -> tuple[int, bool, bool]:
+    horizon_idx = min(len(eval_bars) - 1, d_idx + extension_policy.max_bars)
+    end_time = eval_bars[horizon_idx].time
+    mitigated = False
+    invalidated = False
+    mode = extension_policy.mode
+
+    if mode == "until_50pct_touch":
+        for j in range(d_idx + 1, horizon_idx + 1):
+            bar = eval_bars[j]
+            if direction == "bullish" and float(bar.low) <= midpoint:
+                end_time = bar.time
+                mitigated = True
+                break
+            if direction == "bearish" and float(bar.high) >= midpoint:
+                end_time = bar.time
+                mitigated = True
+                break
+    elif mode == "until_invalidation" and touch_rule != "none":
+        for j in range(d_idx + 1, horizon_idx + 1):
+            bar = eval_bars[j]
+            if touch_rule == "wick_cross":
+                violated = (
+                    float(bar.low) <= bottom
+                    if direction == "bullish"
+                    else float(bar.high) >= top
+                )
+            else:
+                violated = (
+                    float(bar.close) < bottom
+                    if direction == "bullish"
+                    else float(bar.close) > top
+                )
+            if violated:
+                end_time = bar.time
+                invalidated = True
+                break
+
+    return end_time, mitigated, invalidated
+
+
+def evaluate_rule_spec(
+    spec: RuleSpec | Mapping[str, Any],
+    bars: Sequence[OHLCVBar],
+    *,
+    tick_size: float = 0.25,
+) -> dict[str, Any]:
+    """Deterministically evaluate a Tier 1 RuleSpec over causal OHLCV bars (F08, R05)."""
+    resolved = spec if isinstance(spec, RuleSpec) else validate_rule_spec(spec)
+    eff_tick = _coerce_finite_float(tick_size, "tick_size", exclusive_min=0.0)
+    _validate_eval_bars(bars)
+
+    eval_bars = (
+        [b for b in bars if b.is_closed]
+        if resolved.confirmation_timing == "on_bar_close"
+        else list(bars)
+    )
+    if not eval_bars:
+        return {"lines": [], "markers": [], "boxes": [], "drawing_candidates": []}
+
+    rule = resolved.detection_rule
+    lines: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
+    boxes: list[dict[str, Any]] = []
+    drawing_candidates: list[dict[str, Any]] = []
+    bar_by_time = {b.time: b for b in eval_bars}
+
+    if isinstance(rule, FvgDetectionRule):
+        zones = detect_fvg_zones(
+            eval_bars,
+            min_gap_ticks=rule.min_gap_ticks,
+            tick_size=eff_tick,
+        )
+        for zone in zones:
+            if rule.direction != "both" and zone.direction != rule.direction:
+                continue
+            end_time, mitigated, invalidated = _extend_zone_causally(
+                eval_bars,
+                d_idx=zone.bar_index,
+                direction=zone.direction,
+                top=zone.top,
+                bottom=zone.bottom,
+                midpoint=zone.midpoint,
+                extension_policy=resolved.extension_policy,
+                touch_rule=resolved.touch_invalidation_rule,
+            )
+            boxes.append(
+                {
+                    "kind": "fvg",
+                    "direction": zone.direction,
+                    "top": zone.top,
+                    "bottom": zone.bottom,
+                    "midpoint": (
+                        zone.midpoint if resolved.zone_coordinates.include_midpoint else None
+                    ),
+                    "start_time": zone.start_time,
+                    "end_time": end_time,
+                    "detected_at_time": zone.detected_at_time,
+                    "mitigated": mitigated,
+                    "invalidated": invalidated,
+                }
+            )
+            drawing_candidates.append(
+                {
+                    "type": "fvg_box",
+                    "created_by": "agent",
+                    "source_bar_refs": [zone.start_time, zone.detected_at_time],
+                    "coordinates": {
+                        "anchors": [
+                            {"role": "start", "time": zone.start_time, "price": zone.top},
+                            {"role": "end", "time": end_time, "price": zone.bottom},
+                        ]
+                    },
+                    "style": dict(resolved.style),
+                    "metadata": {
+                        "detected_at_time": zone.detected_at_time,
+                        "rule_kind": "fvg",
+                        "indicator_id": resolved.indicator_id,
+                        "direction": zone.direction,
+                        "mitigated": mitigated,
+                        "invalidated": invalidated,
+                    },
+                }
+            )
+
+    elif isinstance(rule, OrderBlockDetectionRule):
+        ob_zones = detect_order_blocks(eval_bars, lookback=rule.lookback)
+        for ob in ob_zones:
+            if rule.direction != "both" and ob.direction != rule.direction:
+                continue
+            cand = bar_by_time.get(ob.start_time)
+            if resolved.zone_coordinates.price_anchors == "open_close" and cand is not None:
+                top = max(float(cand.open), float(cand.close))
+                bottom = min(float(cand.open), float(cand.close))
+            else:
+                top = ob.top
+                bottom = ob.bottom
+            midpoint = float((Decimal(str(bottom)) + Decimal(str(top))) / Decimal("2"))
+            end_time, mitigated, invalidated = _extend_zone_causally(
+                eval_bars,
+                d_idx=ob.bar_index,
+                direction=ob.direction,
+                top=top,
+                bottom=bottom,
+                midpoint=midpoint,
+                extension_policy=resolved.extension_policy,
+                touch_rule=resolved.touch_invalidation_rule,
+            )
+            boxes.append(
+                {
+                    "kind": "order_block",
+                    "direction": ob.direction,
+                    "top": top,
+                    "bottom": bottom,
+                    "midpoint": midpoint if resolved.zone_coordinates.include_midpoint else None,
+                    "start_time": ob.start_time,
+                    "end_time": end_time,
+                    "detected_at_time": ob.detected_at_time,
+                    "mitigated": mitigated,
+                    "invalidated": invalidated,
+                }
+            )
+            drawing_candidates.append(
+                {
+                    "type": "order_block",
+                    "created_by": "agent",
+                    "source_bar_refs": [ob.start_time, ob.detected_at_time],
+                    "coordinates": {
+                        "anchors": [
+                            {"role": "start", "time": ob.start_time, "price": top},
+                            {"role": "end", "time": end_time, "price": bottom},
+                        ]
+                    },
+                    "style": dict(resolved.style),
+                    "metadata": {
+                        "detected_at_time": ob.detected_at_time,
+                        "rule_kind": "order_block",
+                        "indicator_id": resolved.indicator_id,
+                        "direction": ob.direction,
+                        "mitigated": mitigated,
+                        "invalidated": invalidated,
+                    },
+                }
+            )
+
+    elif isinstance(rule, LiquiditySweepDetectionRule):
+        sweeps = detect_liquidity_sweeps(eval_bars, swing_lookback=rule.swing_lookback)
+        for ev in sweeps:
+            if rule.direction != "both" and ev.direction != rule.direction:
+                continue
+            markers.append(
+                {
+                    "time": ev.detected_at_time,
+                    "detected_at_time": ev.detected_at_time,
+                    "direction": ev.direction,
+                    "position": "belowBar" if ev.direction == "bullish" else "aboveBar",
+                    "shape": "arrowUp" if ev.direction == "bullish" else "arrowDown",
+                    "color": str(
+                        resolved.style.get(
+                            "color",
+                            "#26a69a" if ev.direction == "bullish" else "#ef5350",
+                        )
+                    ),
+                    "text": f"Sweep {ev.direction} @ {ev.level_price}",
+                    "price": ev.level_price,
+                    "level_time": ev.level_time,
+                    "sweep_extreme": ev.sweep_extreme,
+                }
+            )
+            drawing_candidates.append(
+                {
+                    "type": "trendline",
+                    "created_by": "agent",
+                    "source_bar_refs": [ev.level_time, ev.detected_at_time],
+                    "coordinates": {
+                        "anchors": [
+                            {"role": "start", "time": ev.level_time, "price": ev.level_price},
+                            {
+                                "role": "end",
+                                "time": ev.detected_at_time,
+                                "price": ev.level_price,
+                            },
+                        ]
+                    },
+                    "style": dict(resolved.style),
+                    "metadata": {
+                        "detected_at_time": ev.detected_at_time,
+                        "rule_kind": "liquidity_sweep",
+                        "indicator_id": resolved.indicator_id,
+                        "direction": ev.direction,
+                        "sweep_extreme": ev.sweep_extreme,
+                    },
+                }
+            )
+
+    elif isinstance(rule, EmaDetectionRule):
+        points = ema(eval_bars, rule.period)
+        line_color = rule.color or str(resolved.style.get("color", "#2962ff"))
+        lines.append(
+            {
+                "id": resolved.indicator_id or f"ema-{rule.period}",
+                "name": resolved.name,
+                "kind": "ema",
+                "pane": "main",
+                "color": line_color,
+                "points": [{"time": t, "value": v} for t, v in points],
+            }
+        )
+
+    elif isinstance(rule, SessionVwapDetectionRule):
+        points = session_vwap(eval_bars)
+        line_color = rule.color or str(resolved.style.get("color", "#ff9800"))
+        lines.append(
+            {
+                "id": resolved.indicator_id or "session-vwap",
+                "name": resolved.name,
+                "kind": "session_vwap",
+                "pane": "main",
+                "color": line_color,
+                "points": [{"time": t, "value": v} for t, v in points],
+            }
+        )
+
+    elif isinstance(rule, RsiDetectionRule):
+        points = rsi(eval_bars, rule.period)
+        lines.append(
+            {
+                "id": resolved.indicator_id or f"rsi-{rule.period}",
+                "name": resolved.name,
+                "kind": "rsi",
+                "pane": "oscillator",
+                "color": str(resolved.style.get("color", "#ab47bc")),
+                "points": [{"time": t, "value": v} for t, v in points],
+            }
+        )
+        for idx in range(1, len(points)):
+            _, prev_val = points[idx - 1]
+            cur_t, cur_val = points[idx]
+            if rule.overbought is not None and prev_val < rule.overbought <= cur_val:
+                markers.append(
+                    {
+                        "time": cur_t,
+                        "detected_at_time": cur_t,
+                        "direction": "bearish",
+                        "position": "aboveBar",
+                        "shape": "arrowDown",
+                        "color": "#ef5350",
+                        "text": f"RSI >= {rule.overbought}",
+                        "value": cur_val,
+                        "threshold": "overbought",
+                    }
+                )
+            if rule.oversold is not None and prev_val > rule.oversold >= cur_val:
+                markers.append(
+                    {
+                        "time": cur_t,
+                        "detected_at_time": cur_t,
+                        "direction": "bullish",
+                        "position": "belowBar",
+                        "shape": "arrowUp",
+                        "color": "#26a69a",
+                        "text": f"RSI <= {rule.oversold}",
+                        "value": cur_val,
+                        "threshold": "oversold",
+                    }
+                )
+
+    elif isinstance(rule, EmaCrossoverDetectionRule):
+        fast_pts = ema(eval_bars, rule.fast_period)
+        slow_pts = ema(eval_bars, rule.slow_period)
+        base_id = resolved.indicator_id or f"ema-cross-{rule.fast_period}-{rule.slow_period}"
+        lines.append(
+            {
+                "id": f"{base_id}-fast",
+                "name": f"{resolved.name} (EMA {rule.fast_period})",
+                "kind": "ema",
+                "pane": "main",
+                "color": str(resolved.style.get("fast_color", "#26a69a")),
+                "points": [{"time": t, "value": v} for t, v in fast_pts],
+            }
+        )
+        lines.append(
+            {
+                "id": f"{base_id}-slow",
+                "name": f"{resolved.name} (EMA {rule.slow_period})",
+                "kind": "ema",
+                "pane": "main",
+                "color": str(resolved.style.get("slow_color", "#ef5350")),
+                "points": [{"time": t, "value": v} for t, v in slow_pts],
+            }
+        )
+        fast_by_time = dict(fast_pts)
+        aligned = [(t, fast_by_time[t], sv) for t, sv in slow_pts if t in fast_by_time]
+        for idx in range(1, len(aligned)):
+            _, pf, ps = aligned[idx - 1]
+            cur_t, cf, cs = aligned[idx]
+            if pf <= ps and cf > cs:
+                markers.append(
+                    {
+                        "time": cur_t,
+                        "detected_at_time": cur_t,
+                        "direction": "bullish",
+                        "position": "belowBar",
+                        "shape": "arrowUp",
+                        "color": "#26a69a",
+                        "text": f"EMA {rule.fast_period}/{rule.slow_period} Bull",
+                        "fast": cf,
+                        "slow": cs,
+                    }
+                )
+            elif pf >= ps and cf < cs:
+                markers.append(
+                    {
+                        "time": cur_t,
+                        "detected_at_time": cur_t,
+                        "direction": "bearish",
+                        "position": "aboveBar",
+                        "shape": "arrowDown",
+                        "color": "#ef5350",
+                        "text": f"EMA {rule.fast_period}/{rule.slow_period} Bear",
+                        "fast": cf,
+                        "slow": cs,
+                    }
+                )
+
+    elif isinstance(rule, PriceThresholdDetectionRule):
+        lines.append(
+            {
+                "id": resolved.indicator_id or "price-threshold",
+                "name": resolved.name,
+                "kind": "price_threshold",
+                "pane": "main",
+                "color": str(resolved.style.get("color", "#42a5f5")),
+                "points": [{"time": b.time, "value": rule.level} for b in eval_bars],
+            }
+        )
+        for idx, bar in enumerate(eval_bars):
+            cur_val = float(getattr(bar, rule.field))
+            matched = False
+            if rule.op == "gt":
+                matched = cur_val > rule.level
+            elif rule.op == "gte":
+                matched = cur_val >= rule.level
+            elif rule.op == "lt":
+                matched = cur_val < rule.level
+            elif rule.op == "lte":
+                matched = cur_val <= rule.level
+            elif rule.op == "crosses_above" and idx >= 1:
+                prev_val = float(getattr(eval_bars[idx - 1], rule.field))
+                matched = prev_val <= rule.level < cur_val
+            elif rule.op == "crosses_below" and idx >= 1:
+                prev_val = float(getattr(eval_bars[idx - 1], rule.field))
+                matched = prev_val >= rule.level > cur_val
+            if matched:
+                is_bull = rule.op in {"gt", "gte", "crosses_above"}
+                markers.append(
+                    {
+                        "time": bar.time,
+                        "detected_at_time": bar.time,
+                        "direction": "bullish" if is_bull else "bearish",
+                        "position": "belowBar" if is_bull else "aboveBar",
+                        "shape": "arrowUp" if is_bull else "arrowDown",
+                        "color": str(
+                            resolved.style.get("color", "#26a69a" if is_bull else "#ef5350")
+                        ),
+                        "text": f"{rule.field} {rule.op} {rule.level}",
+                        "value": cur_val,
+                        "level": rule.level,
+                    }
+                )
+        ref_time = markers[-1]["time"] if markers else eval_bars[-1].time
+        drawing_candidates.append(
+            {
+                "type": "hline",
+                "created_by": "agent",
+                "source_bar_refs": [ref_time],
+                "coordinates": {
+                    "anchors": [{"role": "level", "time": ref_time, "price": rule.level}]
+                },
+                "style": dict(resolved.style),
+                "metadata": {
+                    "detected_at_time": ref_time,
+                    "rule_kind": "price_threshold",
+                    "indicator_id": resolved.indicator_id,
+                    "field": rule.field,
+                    "op": rule.op,
+                },
+            }
+        )
+
+    return {
+        "lines": lines,
+        "markers": markers,
+        "boxes": boxes,
+        "drawing_candidates": drawing_candidates,
+    }

@@ -1,0 +1,2287 @@
+"""Shared ChartContextService coordinating pane state, F08 replay isolation, and R01 gates."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import json
+import math
+import re
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from app.agent.sandbox import SandboxRunner, SandboxValidationError, validate_custom_code_static
+from app.config import Settings
+from app.engine.indicators import RuleSpec, evaluate_rule_spec, validate_rule_spec
+from app.engine.instruments import (
+    StorageDatasetKey,
+    get_instrument_spec,
+    validate_root_symbol,
+)
+from app.engine.ohlcv import (
+    OHLCVBar,
+    validate_query_timestamp,
+)
+from app.engine.session_calendar import (
+    TIMEFRAME_SECONDS,
+    assign_bucket_open_utc,
+    bucket_bounds,
+    bucket_open_utc,
+    is_bar_closed,
+    normalize_timeframe,
+)
+from app.services.command_service import BatchOperation, CommandService, DrawingCommandRequest
+from app.services.ws_broadcaster import WsBroadcaster
+from app.storage.parquet_store import ParquetStore, validate_resample_path
+from app.storage.sqlite_store import DEFAULT_LAYOUT_PANES, CoverageInterval, SqliteStore
+
+_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_PANE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_OBJECT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_INDICATOR_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_PNG_DATA_URL_PREFIX = "data:image/png;base64,"
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_MAX_GATE_REGISTRY = 256
+_DEFAULT_BAR_LIMIT = 500
+
+
+class ChartContextError(Exception):
+    """Base error raised by ChartContextService."""
+
+
+class AgentDisabledError(ChartContextError):
+    """Raised when AGENT_ENABLED=false disables Agent API and MCP calls."""
+
+
+class PaneNotFoundError(ChartContextError):
+    """Raised when a requested pane_id does not exist in the workspace."""
+
+
+class IndicatorWorkflowOrderError(ChartContextError):
+    """Raised when validate -> preview -> apply gate ordering is violated."""
+
+
+class IndicatorNotFoundError(ChartContextError):
+    """Raised when remove_indicator targets an absent indicator_id."""
+
+
+class DataQualityError(ChartContextError):
+    """Raised when overlapping bar coverage contains CORRUPTED or quarantined data."""
+
+
+@dataclass
+class PaneState:
+    """Mutable per-pane state tracked by ChartContextService."""
+
+    pane_id: str
+    root_symbol: str
+    contract_id: str | None = None
+    timeframe: str = "5m"
+    live_mode: bool = False
+    playback_mode: Literal["live", "replay"] = "live"
+    visible_time_range: dict[str, int] | None = None
+    replay_cursor_time: int | None = None
+    selected_object_ids: list[str] = field(default_factory=list)
+
+    def scope_key(self) -> tuple[str, str | None, str, bool]:
+        return (self.root_symbol, self.contract_id, self.timeframe, self.live_mode)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pane_id": self.pane_id,
+            "root_symbol": self.root_symbol,
+            "contract_id": self.contract_id,
+            "timeframe": self.timeframe,
+            "live_mode": self.live_mode,
+            "playback_mode": self.playback_mode,
+            "visible_time_range": (
+                dict(self.visible_time_range) if self.visible_time_range is not None else None
+            ),
+            "replay_cursor_time": self.replay_cursor_time,
+            "selected_object_ids": list(self.selected_object_ids),
+        }
+
+
+@dataclass(frozen=True)
+class CaptureRecord:
+    """Validated supplementary PNG canvas capture scoped to pane & cursor state."""
+
+    pane_id: str
+    root_symbol: str
+    contract_id: str | None
+    timeframe: str
+    live_mode: bool
+    playback_mode: Literal["live", "replay"]
+    replay_cursor_time: int | None
+    visible_time_range: dict[str, int] | None
+    width: int
+    height: int
+    image_data_url: str
+    captured_at_utc: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pane_id": self.pane_id,
+            "root_symbol": self.root_symbol,
+            "contract_id": self.contract_id,
+            "timeframe": self.timeframe,
+            "live_mode": self.live_mode,
+            "playback_mode": self.playback_mode,
+            "replay_cursor_time": self.replay_cursor_time,
+            "visible_time_range": (
+                dict(self.visible_time_range) if self.visible_time_range is not None else None
+            ),
+            "width": self.width,
+            "height": self.height,
+            "image_data_url": self.image_data_url,
+            "captured_at_utc": self.captured_at_utc,
+        }
+
+
+@dataclass
+class ActiveIndicatorRecord:
+    """Persisted in-memory active indicator applied to a pane."""
+
+    indicator_id: str
+    name: str
+    tier: Literal["rule_spec", "custom_code"]
+    spec_digest: str
+    confirmation_timing: Literal["on_bar_close", "intrabar"]
+    repaint_allowed: bool
+    rule_spec: RuleSpec | None
+    code: str | None
+    params: dict[str, Any]
+    cached_outputs: dict[str, Any]
+    applied_at_utc: int
+    scope_key: tuple[str, str | None, str, bool]
+
+
+@dataclass
+class WorkspaceState:
+    """In-memory workspace context containing panes, captures, and active indicators."""
+
+    workspace_id: str
+    active_pane_id: str
+    panes: dict[str, PaneState]
+    captures: dict[str, CaptureRecord] = field(default_factory=dict)
+    active_indicators: dict[str, dict[str, ActiveIndicatorRecord]] = field(default_factory=dict)
+    context_revision: int = 1
+    updated_at_utc: int = 0
+
+
+def _validate_identifier(value: str, pattern: re.Pattern[str], field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    cleaned = value.strip()
+    if not cleaned or cleaned in {".", ".."} or not pattern.fullmatch(cleaned):
+        raise ValueError(f"{field_name} {value!r} has invalid format")
+    return cleaned
+
+
+def _normalize_live_mode(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "live":
+            return True
+        if low == "sim":
+            return False
+    raise ValueError("live_mode must be a boolean or 'live'/'sim'")
+
+
+def _normalize_visible_range(raw: Any) -> dict[str, int] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("visible_time_range must be an object with 'from' and 'to'")
+    extra_keys = set(raw.keys()) - {"from", "to"}
+    if extra_keys:
+        raise ValueError(f"visible_time_range has unsupported keys: {sorted(extra_keys)}")
+    start_ts = validate_query_timestamp(raw.get("from"), "visible_time_range.from")
+    end_ts = validate_query_timestamp(raw.get("to"), "visible_time_range.to")
+    if start_ts > end_ts:
+        raise ValueError("visible_time_range.from must be <= visible_time_range.to")
+    return {"from": start_ts, "to": end_ts}
+
+
+def _normalize_contract_id(
+    contract_id: str | None,
+    root_symbol: str,
+) -> str | None:
+    if contract_id is None:
+        return None
+    if not isinstance(contract_id, str):
+        raise ValueError("contract_id must be a string or null")
+    cleaned = contract_id.strip().upper()
+    if not cleaned:
+        return None
+    StorageDatasetKey("topstepx", False, cleaned, "1m")
+    validate_root_symbol(cleaned, root_symbol)
+    return cleaned
+
+
+def _normalize_selected_ids(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError("selected_object_ids must be a list of drawing IDs")
+    if len(raw) > 500:
+        raise ValueError("selected_object_ids cannot exceed 500 items")
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        cleaned = _validate_identifier(item, _OBJECT_ID_RE, "selected_object_ids[]")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _is_object_visible_at_cursor(drawing: Mapping[str, Any], cursor: int) -> bool:
+    """Enforce strict F08 replay visibility for drawing objects."""
+    metadata = drawing.get("metadata")
+    if isinstance(metadata, Mapping) and "detected_at_time" in metadata:
+        det = metadata["detected_at_time"]
+        if (
+            isinstance(det, bool)
+            or not isinstance(det, (int, float))
+            or not math.isfinite(float(det))
+            or float(det) > cursor
+        ):
+            return False
+
+    refs = drawing.get("source_bar_refs") or []
+    for ref in refs:
+        if isinstance(ref, bool) or not isinstance(ref, (int, float)) or float(ref) > cursor:
+            return False
+
+    coords = drawing.get("coordinates")
+    anchors = coords.get("anchors") if isinstance(coords, Mapping) else None
+    if not isinstance(anchors, list) or not anchors:
+        return False
+    for anchor in anchors:
+        if not isinstance(anchor, Mapping):
+            return False
+        a_time = anchor.get("time")
+        if (
+            isinstance(a_time, bool)
+            or not isinstance(a_time, (int, float))
+            or float(a_time) > cursor
+        ):
+            return False
+    return True
+
+
+def _validate_mutation_payload_cursor(
+    payload: Mapping[str, Any],
+    cursor: int,
+    *,
+    require_anchors: bool,
+) -> None:
+    """Reject any create/update drawing payload referencing timestamps > replay_cursor_time."""
+    metadata = payload.get("metadata")
+    if isinstance(metadata, Mapping) and "detected_at_time" in metadata:
+        det = metadata["detected_at_time"]
+        if (
+            isinstance(det, bool)
+            or not isinstance(det, (int, float))
+            or not math.isfinite(float(det))
+            or float(det) > cursor
+        ):
+            raise ValueError(
+                f"F08 replay violation: metadata.detected_at_time ({det!r}) exceeds "
+                f"replay_cursor_time ({cursor})"
+            )
+
+    refs = payload.get("source_bar_refs")
+    if refs is not None:
+        for ref in refs:
+            if isinstance(ref, bool) or not isinstance(ref, int) or ref > cursor:
+                raise ValueError(
+                    f"F08 replay violation: source_bar_ref ({ref!r}) exceeds "
+                    f"replay_cursor_time ({cursor})"
+                )
+
+    coords = payload.get("coordinates")
+    if coords is None:
+        if require_anchors:
+            raise ValueError("coordinates.anchors is required")
+        return
+    anchors = coords.get("anchors") if isinstance(coords, Mapping) else None
+    if not isinstance(anchors, list) or not anchors:
+        raise ValueError("coordinates.anchors must be a non-empty list")
+    for anchor in anchors:
+        if not isinstance(anchor, Mapping):
+            raise ValueError("Each anchor must be a mapping")
+        a_time = anchor.get("time")
+        if isinstance(a_time, bool) or not isinstance(a_time, int) or a_time > cursor:
+            raise ValueError(
+                f"F08 replay violation: anchor.time ({a_time!r}) exceeds "
+                f"replay_cursor_time ({cursor})"
+            )
+
+
+def _compute_spec_digest(
+    *,
+    tier: Literal["rule_spec", "custom_code"],
+    rule_spec_dict: dict[str, Any] | None,
+    code: str | None,
+    params: Mapping[str, Any] | None,
+    confirmation_timing: str,
+    repaint_allowed: bool,
+) -> str:
+    payload = {
+        "tier": tier,
+        "rule_spec": rule_spec_dict,
+        "code": code,
+        "params": dict(params or {}),
+        "confirmation_timing": confirmation_timing,
+        "repaint_allowed": bool(repaint_allowed),
+    }
+    try:
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Indicator parameters must be finite JSON: {exc}") from exc
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _filter_outputs_at_cursor(
+    outputs: Mapping[str, Any],
+    cursor: int | None,
+) -> dict[str, Any]:
+    if cursor is None:
+        return {
+            "lines": list(outputs.get("lines", [])),
+            "markers": list(outputs.get("markers", [])),
+            "boxes": list(outputs.get("boxes", [])),
+        }
+
+    filtered_lines: list[dict[str, Any]] = []
+    for line in outputs.get("lines", []):
+        pts = [pt for pt in line.get("points", []) if int(pt["time"]) <= cursor]
+        line_copy = dict(line)
+        line_copy["points"] = pts
+        filtered_lines.append(line_copy)
+
+    filtered_markers = [
+        dict(marker)
+        for marker in outputs.get("markers", [])
+        if int(marker["time"]) <= cursor
+        and int(marker.get("detected_at_time", marker["time"])) <= cursor
+    ]
+
+    filtered_boxes: list[dict[str, Any]] = []
+    for box in outputs.get("boxes", []):
+        if int(box["start_time"]) > cursor:
+            continue
+        if int(box.get("detected_at_time", box["end_time"])) > cursor:
+            continue
+        box_copy = dict(box)
+        if int(box_copy["end_time"]) > cursor:
+            box_copy["end_time"] = cursor
+        filtered_boxes.append(box_copy)
+
+    return {
+        "lines": filtered_lines,
+        "markers": filtered_markers,
+        "boxes": filtered_boxes,
+    }
+
+
+def _resample_source_bars(
+    source_bars: Sequence[OHLCVBar],
+    *,
+    source_tf: str,
+    target_tf: str,
+    root_symbol: str,
+    include_provisional: bool,
+    effective_cursor: int,
+) -> list[OHLCVBar]:
+    """Resample pre-filtered source bars (time <= effective_cursor) without future leaks."""
+    if not source_bars:
+        return []
+    ordered = sorted(source_bars, key=lambda b: b.time)
+    times = [b.time for b in ordered]
+    buckets = assign_bucket_open_utc(times, target_tf)
+
+    grouped: OrderedDict[int, list[OHLCVBar]] = OrderedDict()
+    for b_open, bar in zip(buckets, ordered, strict=True):
+        grouped.setdefault(b_open, []).append(bar)
+
+    src_sec = TIMEFRAME_SECONDS.get(source_tf, 60)
+    eff_now = effective_cursor + src_sec
+    out: list[OHLCVBar] = []
+    for b_open, items in grouped.items():
+        if b_open > effective_cursor:
+            continue
+        all_closed = all(item.is_closed for item in items)
+        bar_closed = all_closed and is_bar_closed(
+            b_open,
+            target_tf,
+            eff_now,
+            root_symbol=root_symbol,
+        )
+        if not include_provisional and not bar_closed:
+            continue
+        out.append(
+            OHLCVBar(
+                time=b_open,
+                open=float(items[0].open),
+                high=max(float(item.high) for item in items),
+                low=min(float(item.low) for item in items),
+                close=float(items[-1].close),
+                volume=sum(float(item.volume) for item in items),
+                is_closed=bar_closed,
+            )
+        )
+    return out
+
+
+def _serialize_bar(bar: OHLCVBar) -> dict[str, Any]:
+    return {
+        "time": bar.time,
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "volume": bar.volume,
+        "is_closed": bar.is_closed,
+    }
+
+
+class ChartContextService:
+    """Shared workspace/pane state, F08 replay isolation, and R01 indicator lifecycle manager."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        parquet_store: ParquetStore,
+        sqlite_store: SqliteStore | None,
+        command_service: CommandService,
+        sandbox_runner: SandboxRunner | None = None,
+        broadcaster: WsBroadcaster | None = None,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
+        self._settings = settings
+        self._parquet_store = parquet_store
+        self._sqlite_store = sqlite_store
+        self._command_service = command_service
+        self._sandbox_runner = sandbox_runner or SandboxRunner(settings)
+        self._broadcaster = broadcaster
+        self._clock = clock or (lambda: int(datetime.now(UTC).timestamp()))
+        self._workspaces: dict[str, WorkspaceState] = {}
+        self._workspace_locks: dict[str, asyncio.Lock] = {}
+        self._validated_digests: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._previewed_specs: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+
+    def _now_utc(self) -> int:
+        return int(self._clock())
+
+    def _require_enabled(self) -> None:
+        if not self._settings.agent_enabled:
+            raise AgentDisabledError("Chart Agent is disabled (AGENT_ENABLED=false)")
+
+    def _workspace_lock(self, workspace_id: str) -> asyncio.Lock:
+        lock = self._workspace_locks.get(workspace_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._workspace_locks[workspace_id] = lock
+        return lock
+
+    async def _ensure_workspace(self, workspace_id: str) -> WorkspaceState:
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        existing = self._workspaces.get(norm_ws)
+        if existing is not None:
+            return existing
+
+        raw_panes: list[dict[str, Any]]
+        if self._sqlite_store is not None:
+            layout = await self._sqlite_store.ensure_default_layout()
+            raw_panes = list(layout.panes)
+        else:
+            raw_panes = [dict(p) for p in DEFAULT_LAYOUT_PANES]
+
+        panes: dict[str, PaneState] = {}
+        for idx, item in enumerate(raw_panes, start=1):
+            pid = _validate_identifier(
+                str(item.get("pane_id") or f"pane-{idx}"),
+                _PANE_ID_RE,
+                "pane_id",
+            )
+            root = get_instrument_spec(str(item["root_symbol"])).root_symbol
+            tf = normalize_timeframe(str(item.get("timeframe") or "5m"))
+            live_mode = bool(item.get("live_mode", False))
+            playback_mode_raw = str(item.get("playback_mode") or "live").strip().lower()
+            playback_mode: Literal["live", "replay"] = (
+                "replay" if playback_mode_raw == "replay" else "live"
+            )
+            panes[pid] = PaneState(
+                pane_id=pid,
+                root_symbol=root,
+                contract_id=_normalize_contract_id(item.get("contract_id"), root),
+                timeframe=tf,
+                live_mode=live_mode,
+                playback_mode=playback_mode,
+                visible_time_range=None,
+                replay_cursor_time=None,
+                selected_object_ids=[],
+            )
+        if not panes:
+            panes["pane-1"] = PaneState(pane_id="pane-1", root_symbol="MES")
+        first_pane = next(iter(panes.keys()))
+        ws = WorkspaceState(
+            workspace_id=norm_ws,
+            active_pane_id=first_pane,
+            panes=panes,
+            context_revision=1,
+            updated_at_utc=self._now_utc(),
+        )
+        self._workspaces[norm_ws] = ws
+        return ws
+
+    def _resolve_target_pane(
+        self,
+        ws: WorkspaceState,
+        *,
+        pane_id: str | None = None,
+        root_symbol: str | None = None,
+        symbol: str | None = None,
+        contract_id: str | None = None,
+        replay_cursor_time: int | None = None,
+    ) -> tuple[PaneState, str | None, int | None]:
+        target_id = (
+            _validate_identifier(pane_id, _PANE_ID_RE, "pane_id")
+            if pane_id is not None
+            else ws.active_pane_id
+        )
+        pane = ws.panes.get(target_id)
+        if pane is None:
+            raise PaneNotFoundError(
+                f"Pane {target_id!r} not found in workspace {ws.workspace_id!r}"
+            )
+
+        supplied_symbol = symbol if symbol is not None else root_symbol
+        if supplied_symbol is not None and supplied_symbol.strip():
+            norm_sym = get_instrument_spec(supplied_symbol).root_symbol
+            if norm_sym != pane.root_symbol:
+                raise ValueError(
+                    f"Symbol mismatch for pane {pane.pane_id!r}: pane is configured for "
+                    f"{pane.root_symbol!r}, got {norm_sym!r}"
+                )
+
+        eff_contract = pane.contract_id
+        if contract_id is not None and contract_id.strip():
+            norm_cid = _normalize_contract_id(contract_id, pane.root_symbol)
+            if pane.contract_id is not None and norm_cid != pane.contract_id:
+                raise ValueError(
+                    f"contract_id mismatch for pane {pane.pane_id!r}: pane is configured for "
+                    f"{pane.contract_id!r}, got {norm_cid!r}"
+                )
+            eff_contract = norm_cid
+
+        caller_cursor: int | None = None
+        if replay_cursor_time is not None:
+            caller_cursor = validate_query_timestamp(replay_cursor_time, "replay_cursor_time")
+
+        if pane.playback_mode == "replay":
+            if pane.replay_cursor_time is None:
+                raise ValueError(
+                    f"Pane {pane.pane_id!r} is in replay mode without replay_cursor_time"
+                )
+            eff_cursor: int | None = (
+                pane.replay_cursor_time
+                if caller_cursor is None
+                else min(pane.replay_cursor_time, caller_cursor)
+            )
+        else:
+            eff_cursor = caller_cursor
+
+        return pane, eff_contract, eff_cursor
+
+    def _record_validated_digest(self, entry: dict[str, Any]) -> None:
+        digest = entry["spec_digest"]
+        if digest in self._validated_digests:
+            self._validated_digests.move_to_end(digest)
+        self._validated_digests[digest] = entry
+        while len(self._validated_digests) > _MAX_GATE_REGISTRY:
+            self._validated_digests.popitem(last=False)
+
+    def _record_previewed_spec(
+        self,
+        pane_scope_key: str,
+        spec_digest: str,
+        entry: dict[str, Any],
+    ) -> None:
+        key = (pane_scope_key, spec_digest)
+        if key in self._previewed_specs:
+            self._previewed_specs.move_to_end(key)
+        self._previewed_specs[key] = entry
+        while len(self._previewed_specs) > _MAX_GATE_REGISTRY:
+            self._previewed_specs.popitem(last=False)
+
+    @staticmethod
+    def _pane_scope_key(workspace_id: str, pane: PaneState, contract_id: str | None) -> str:
+        return (
+            f"{workspace_id}:{pane.pane_id}:{pane.root_symbol}:"
+            f"{contract_id or ''}:{pane.timeframe}:{int(pane.live_mode)}"
+        )
+
+    async def _load_pane_bars(
+        self,
+        *,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        timeframe: str,
+        start_time: int | None,
+        end_time: int | None,
+        include_partial: bool,
+        limit: int,
+        resample_from: str | None,
+        effective_cursor: int | None,
+    ) -> tuple[list[OHLCVBar], dict[str, Any]]:
+        norm_tf = normalize_timeframe(timeframe)
+        source_tf = normalize_timeframe(resample_from) if resample_from else norm_tf
+        is_resampled = bool(resample_from and source_tf != norm_tf)
+        if is_resampled:
+            validate_resample_path(source_tf, norm_tf)
+
+        eff_end = end_time
+        if effective_cursor is not None:
+            eff_end = effective_cursor if eff_end is None else min(eff_end, effective_cursor)
+            if start_time is not None and start_time > effective_cursor:
+                empty_quality = {
+                    "is_complete": False,
+                    "truncated": False,
+                    "provider_gap": False,
+                    "quarantined_count": 0,
+                    "has_corrupted_coverage": False,
+                }
+                return [], empty_quality
+
+        if start_time is not None and eff_end is not None and start_time > eff_end:
+            empty_quality = {
+                "is_complete": False,
+                "truncated": False,
+                "provider_gap": False,
+                "quarantined_count": 0,
+                "has_corrupted_coverage": False,
+            }
+            return [], empty_quality
+
+        source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
+        target_key = StorageDatasetKey("topstepx", live_mode, contract_id, norm_tf)
+
+        if not is_resampled:
+            bars = await self._parquet_store.read_bars(
+                target_key,
+                start_ts=start_time,
+                end_ts=eff_end,
+                include_provisional=include_partial,
+                limit=limit,
+            )
+        elif effective_cursor is not None:
+            aligned_start = bucket_open_utc(start_time, norm_tf) if start_time is not None else None
+            raw_source = await self._parquet_store.read_bars(
+                source_key,
+                start_ts=aligned_start,
+                end_ts=effective_cursor,
+                include_provisional=include_partial,
+                limit=None,
+            )
+            resampled = _resample_source_bars(
+                raw_source,
+                source_tf=source_tf,
+                target_tf=norm_tf,
+                root_symbol=root_symbol,
+                include_provisional=include_partial,
+                effective_cursor=effective_cursor,
+            )
+            filtered: list[OHLCVBar] = []
+            for bar in resampled:
+                if bar.time > effective_cursor:
+                    continue
+                if start_time is not None:
+                    _, b_end = bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)
+                    if b_end <= start_time:
+                        continue
+                if eff_end is not None and bar.time > eff_end:
+                    continue
+                filtered.append(bar)
+            bars = filtered[-limit:] if limit > 0 else []
+        else:
+            res = await self._parquet_store.resample_with_issues(
+                source_key,
+                norm_tf,
+                start_ts=start_time,
+                end_ts=eff_end,
+                include_provisional=include_partial,
+                root_symbol=root_symbol,
+                limit=limit,
+            )
+            bars = res.bars
+
+        if effective_cursor is not None:
+            bars = [b for b in bars if b.time <= effective_cursor]
+
+        quality = await self._compute_quality_metadata(
+            key=source_key if is_resampled else target_key,
+            start_ts=start_time if start_time is not None else (bars[0].time if bars else None),
+            end_ts=eff_end if eff_end is not None else (bars[-1].time if bars else None),
+        )
+        return bars, quality
+
+    async def _compute_quality_metadata(
+        self,
+        *,
+        key: StorageDatasetKey,
+        start_ts: int | None,
+        end_ts: int | None,
+    ) -> dict[str, Any]:
+        if self._sqlite_store is None:
+            return {
+                "is_complete": False,
+                "truncated": False,
+                "provider_gap": False,
+                "quarantined_count": 0,
+                "has_corrupted_coverage": False,
+            }
+        intervals: list[CoverageInterval] = await self._sqlite_store.get_coverage_intervals(key)
+        if start_ts is not None and end_ts is not None:
+            overlapping = [
+                iv for iv in intervals if iv.start_ts <= end_ts and iv.end_ts >= start_ts
+            ]
+        else:
+            overlapping = intervals
+        truncated = any(iv.truncated for iv in overlapping)
+        provider_gap = any(iv.provider_gap for iv in overlapping)
+        quarantined_count = sum(iv.quarantined_count for iv in overlapping)
+        has_corrupted = any(
+            iv.status == "CORRUPTED" or iv.quarantined_count > 0 for iv in overlapping
+        )
+        is_complete = bool(overlapping) and all(
+            iv.status == "COMPLETE"
+            and not iv.truncated
+            and not iv.provider_gap
+            and iv.quarantined_count == 0
+            for iv in overlapping
+        )
+        return {
+            "is_complete": is_complete,
+            "truncated": truncated,
+            "provider_gap": provider_gap,
+            "quarantined_count": quarantined_count,
+            "has_corrupted_coverage": has_corrupted,
+        }
+
+    async def _evaluate_active_indicators_for_pane(
+        self,
+        ws: WorkspaceState,
+        pane: PaneState,
+        *,
+        effective_cursor: int | None,
+    ) -> list[dict[str, Any]]:
+        records = list(ws.active_indicators.get(pane.pane_id, {}).values())
+        if not records:
+            return []
+        result: list[dict[str, Any]] = []
+        bars_cache: dict[bool, list[OHLCVBar]] = {}
+        inst = get_instrument_spec(pane.root_symbol)
+
+        for rec in records:
+            if rec.scope_key != pane.scope_key():
+                continue
+            outputs: dict[str, Any]
+            if rec.tier == "rule_spec" and rec.rule_spec is not None:
+                if pane.contract_id is None:
+                    outputs = {"lines": [], "markers": [], "boxes": []}
+                else:
+                    need_partial = rec.confirmation_timing == "intrabar"
+                    if need_partial not in bars_cache:
+                        loaded, quality = await self._load_pane_bars(
+                            contract_id=pane.contract_id,
+                            root_symbol=pane.root_symbol,
+                            live_mode=pane.live_mode,
+                            timeframe=pane.timeframe,
+                            start_time=None,
+                            end_time=effective_cursor,
+                            include_partial=need_partial,
+                            limit=min(_DEFAULT_BAR_LIMIT, self._settings.agent_sandbox_max_bars),
+                            resample_from=None,
+                            effective_cursor=effective_cursor,
+                        )
+                        if quality["has_corrupted_coverage"]:
+                            raise DataQualityError(
+                                "Cannot evaluate active indicator over CORRUPTED "
+                                "or quarantined coverage"
+                            )
+                        bars_cache[need_partial] = loaded
+                    raw_eval = await asyncio.to_thread(
+                        evaluate_rule_spec,
+                        rec.rule_spec,
+                        bars_cache[need_partial],
+                        tick_size=inst.tick_size,
+                    )
+                    outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
+            else:
+                outputs = _filter_outputs_at_cursor(rec.cached_outputs, effective_cursor)
+
+            result.append(
+                {
+                    "indicator_id": rec.indicator_id,
+                    "name": rec.name,
+                    "tier": rec.tier,
+                    "spec_digest": rec.spec_digest,
+                    "confirmation_timing": rec.confirmation_timing,
+                    "repaint_allowed": rec.repaint_allowed,
+                    "applied_at_utc": rec.applied_at_utc,
+                    "outputs": outputs,
+                }
+            )
+        return result
+
+    def _serialize_workspace_snapshot(self, ws: WorkspaceState) -> dict[str, Any]:
+        active = ws.panes[ws.active_pane_id]
+        return {
+            "workspace_id": ws.workspace_id,
+            "context_revision": ws.context_revision,
+            "active_pane_id": ws.active_pane_id,
+            "active_pane": active.to_dict(),
+            "panes": [pane.to_dict() for pane in ws.panes.values()],
+            "updated_at_utc": ws.updated_at_utc,
+        }
+
+    async def update_context(
+        self,
+        *,
+        workspace_id: str = "default",
+        active_pane_id: str | None = None,
+        panes: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Validate and atomically update workspace/pane state and broadcast WS context update."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            if panes is not None:
+                if len(panes) > 8:
+                    raise ValueError("Workspace cannot exceed 8 panes")
+                for raw_pane in panes:
+                    if not isinstance(raw_pane, Mapping):
+                        raise ValueError("Each pane entry must be an object")
+                    allowed_pane_keys = {
+                        "pane_id",
+                        "root_symbol",
+                        "contract_id",
+                        "timeframe",
+                        "live_mode",
+                        "playback_mode",
+                        "visible_time_range",
+                        "replay_cursor_time",
+                        "selected_object_ids",
+                    }
+                    extra = set(raw_pane.keys()) - allowed_pane_keys
+                    if extra:
+                        raise ValueError(f"Unsupported pane fields: {sorted(extra)}")
+                    raw_pid = raw_pane.get("pane_id")
+                    if raw_pid is None:
+                        raise ValueError("pane_id is required in pane updates")
+                    pid = _validate_identifier(str(raw_pid), _PANE_ID_RE, "pane_id")
+                    existing = ws.panes.get(pid)
+
+                    root_sym = (
+                        get_instrument_spec(str(raw_pane["root_symbol"])).root_symbol
+                        if "root_symbol" in raw_pane and raw_pane["root_symbol"] is not None
+                        else (existing.root_symbol if existing is not None else "MES")
+                    )
+                    if "contract_id" in raw_pane:
+                        contract_id = _normalize_contract_id(raw_pane["contract_id"], root_sym)
+                    elif existing is not None:
+                        if "root_symbol" in raw_pane and existing.contract_id is not None:
+                            try:
+                                contract_id = _normalize_contract_id(existing.contract_id, root_sym)
+                            except ValueError:
+                                contract_id = None
+                        else:
+                            contract_id = existing.contract_id
+                    else:
+                        contract_id = None
+
+                    timeframe = (
+                        normalize_timeframe(str(raw_pane["timeframe"]))
+                        if "timeframe" in raw_pane and raw_pane["timeframe"] is not None
+                        else (existing.timeframe if existing is not None else "5m")
+                    )
+                    live_mode = (
+                        _normalize_live_mode(raw_pane["live_mode"])
+                        if "live_mode" in raw_pane
+                        else (existing.live_mode if existing is not None else False)
+                    )
+                    raw_pb = (
+                        raw_pane["playback_mode"]
+                        if "playback_mode" in raw_pane
+                        else (existing.playback_mode if existing is not None else "live")
+                    )
+                    if raw_pb not in {"live", "replay"}:
+                        raise ValueError(
+                            f"playback_mode must be 'live' or 'replay', got {raw_pb!r}"
+                        )
+                    playback_mode: Literal["live", "replay"] = raw_pb
+
+                    if playback_mode == "replay":
+                        raw_cursor = (
+                            raw_pane["replay_cursor_time"]
+                            if "replay_cursor_time" in raw_pane
+                            else (existing.replay_cursor_time if existing is not None else None)
+                        )
+                        if raw_cursor is None:
+                            raise ValueError(
+                                "replay_cursor_time is required when playback_mode='replay'"
+                            )
+                        replay_cursor_time: int | None = validate_query_timestamp(
+                            raw_cursor,
+                            "replay_cursor_time",
+                        )
+                    else:
+                        replay_cursor_time = None
+
+                    visible_time_range = (
+                        _normalize_visible_range(raw_pane["visible_time_range"])
+                        if "visible_time_range" in raw_pane
+                        else (existing.visible_time_range if existing is not None else None)
+                    )
+                    selected_object_ids = (
+                        _normalize_selected_ids(raw_pane["selected_object_ids"])
+                        if "selected_object_ids" in raw_pane
+                        else (
+                            list(existing.selected_object_ids) if existing is not None else []
+                        )
+                    )
+
+                    updated_pane = PaneState(
+                        pane_id=pid,
+                        root_symbol=root_sym,
+                        contract_id=contract_id,
+                        timeframe=timeframe,
+                        live_mode=live_mode,
+                        playback_mode=playback_mode,
+                        visible_time_range=visible_time_range,
+                        replay_cursor_time=replay_cursor_time,
+                        selected_object_ids=selected_object_ids,
+                    )
+                    if existing is not None and existing.scope_key() != updated_pane.scope_key():
+                        ws.captures.pop(pid, None)
+                        pane_inds = ws.active_indicators.get(pid)
+                        if pane_inds:
+                            for ind_id in list(pane_inds.keys()):
+                                if pane_inds[ind_id].scope_key != updated_pane.scope_key():
+                                    pane_inds.pop(ind_id, None)
+                    ws.panes[pid] = updated_pane
+
+            if active_pane_id is not None:
+                norm_active = _validate_identifier(active_pane_id, _PANE_ID_RE, "active_pane_id")
+                if norm_active not in ws.panes:
+                    raise PaneNotFoundError(
+                        f"active_pane_id {norm_active!r} not found in workspace {ws.workspace_id!r}"
+                    )
+                ws.active_pane_id = norm_active
+
+            ws.context_revision += 1
+            ws.updated_at_utc = self._now_utc()
+            snapshot = self._serialize_workspace_snapshot(ws)
+
+        if self._broadcaster is not None:
+            self._broadcaster.publish_agent_context_update(snapshot)
+        return snapshot
+
+    async def get_chart_context(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return active workspace/pane context, active indicators, and sandbox readiness."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, _, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+            snapshot = self._serialize_workspace_snapshot(ws)
+            indicators = await self._evaluate_active_indicators_for_pane(
+                ws,
+                pane,
+                effective_cursor=eff_cursor,
+            )
+            capture_rec = ws.captures.get(pane.pane_id)
+            has_valid_capture = bool(
+                capture_rec is not None
+                and (
+                    capture_rec.root_symbol,
+                    capture_rec.contract_id,
+                    capture_rec.timeframe,
+                    capture_rec.live_mode,
+                )
+                == pane.scope_key()
+                and (
+                    eff_cursor is None
+                    or (
+                        capture_rec.playback_mode == "replay"
+                        and capture_rec.replay_cursor_time is not None
+                        and capture_rec.replay_cursor_time <= eff_cursor
+                    )
+                )
+            )
+        runtime_status = await asyncio.to_thread(self._sandbox_runner.probe_runtime)
+        snapshot["target_pane"] = pane.to_dict()
+        snapshot["active_indicators"] = indicators
+        snapshot["has_capture"] = has_valid_capture
+        snapshot["custom_code_enabled"] = self._settings.agent_custom_code_enabled
+        snapshot["sandbox_available"] = runtime_status.available
+        return snapshot
+
+    async def get_bars(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        symbol: str | None = None,
+        root_symbol: str | None = None,
+        contract_id: str | None = None,
+        timeframe: str | None = None,
+        start_time: int | None = None,
+        end_time: int | None = None,
+        limit: int | None = None,
+        include_partial: bool = False,
+        resample_from: str | None = None,
+        replay_cursor_time: int | None = None,
+    ) -> dict[str, Any]:
+        """Read OHLCV bars for target pane clamped strictly to effective replay_cursor_time."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(
+                ws,
+                pane_id=pane_id,
+                root_symbol=root_symbol,
+                symbol=symbol,
+                contract_id=contract_id,
+                replay_cursor_time=replay_cursor_time,
+            )
+            pane_snapshot = pane.to_dict()
+
+        if eff_contract is None:
+            raise ValueError(
+                f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id; "
+                "provide contract_id or configure it on the pane"
+            )
+        eff_tf = (
+            normalize_timeframe(timeframe)
+            if timeframe is not None
+            else pane_snapshot["timeframe"]
+        )
+        if start_time is not None:
+            validate_query_timestamp(start_time, "start_time")
+        if end_time is not None:
+            validate_query_timestamp(end_time, "end_time")
+
+        eff_limit = _DEFAULT_BAR_LIMIT if limit is None else limit
+        if isinstance(eff_limit, bool) or not isinstance(eff_limit, int) or eff_limit < 1:
+            raise ValueError("limit must be a positive integer")
+        if eff_limit > self._settings.agent_sandbox_max_bars:
+            raise ValueError(
+                f"limit ({eff_limit}) exceeds agent_sandbox_max_bars "
+                f"({self._settings.agent_sandbox_max_bars})"
+            )
+
+        bars, quality = await self._load_pane_bars(
+            contract_id=eff_contract,
+            root_symbol=pane_snapshot["root_symbol"],
+            live_mode=bool(pane_snapshot["live_mode"]),
+            timeframe=eff_tf,
+            start_time=start_time,
+            end_time=end_time,
+            include_partial=bool(include_partial),
+            limit=eff_limit,
+            resample_from=resample_from,
+            effective_cursor=eff_cursor,
+        )
+        return {
+            "workspace_id": norm_ws,
+            "pane_id": pane_snapshot["pane_id"],
+            "root_symbol": pane_snapshot["root_symbol"],
+            "contract_id": eff_contract,
+            "timeframe": eff_tf,
+            "live_mode": bool(pane_snapshot["live_mode"]),
+            "playback_mode": pane_snapshot["playback_mode"],
+            "replay_cursor_time": eff_cursor,
+            "count": len(bars),
+            "quality": quality,
+            "bars": [_serialize_bar(bar) for bar in bars],
+        }
+
+    async def list_chart_objects(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        symbol: str | None = None,
+        root_symbol: str | None = None,
+        contract_id: str | None = None,
+        replay_cursor_time: int | None = None,
+    ) -> dict[str, Any]:
+        """List drawing objects in pane scope strictly filtered by replay_cursor_time (F08)."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(
+                ws,
+                pane_id=pane_id,
+                root_symbol=root_symbol,
+                symbol=symbol,
+                contract_id=contract_id,
+                replay_cursor_time=replay_cursor_time,
+            )
+            pane_snapshot = pane.to_dict()
+
+        scope = await self._command_service.list_scope_drawings(
+            pane_snapshot["root_symbol"],
+            contract_id=eff_contract,
+            pane_id=pane_snapshot["pane_id"],
+        )
+        drawings = scope["drawings"]
+        if eff_cursor is not None:
+            drawings = [d for d in drawings if _is_object_visible_at_cursor(d, eff_cursor)]
+
+        return {
+            "workspace_id": norm_ws,
+            "pane_id": pane_snapshot["pane_id"],
+            "symbol": scope["symbol"],
+            "contract_id": scope["contract_id"],
+            "scope_revision": scope["scope_revision"],
+            "can_undo": scope["can_undo"],
+            "can_redo": scope["can_redo"],
+            "replay_cursor_time": eff_cursor,
+            "drawings": drawings,
+        }
+
+    async def get_selected_objects(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return currently selected objects intersected with visible pane drawings."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+            selected_order = list(pane.selected_object_ids)
+            pane_snapshot = pane.to_dict()
+
+        scope = await self._command_service.list_scope_drawings(
+            pane_snapshot["root_symbol"],
+            contract_id=eff_contract,
+            pane_id=pane_snapshot["pane_id"],
+        )
+        visible_drawings = scope["drawings"]
+        if eff_cursor is not None:
+            visible_drawings = [
+                d for d in visible_drawings if _is_object_visible_at_cursor(d, eff_cursor)
+            ]
+        by_id = {d["id"]: d for d in visible_drawings}
+        selected_objects = [by_id[oid] for oid in selected_order if oid in by_id]
+        return {
+            "workspace_id": norm_ws,
+            "pane_id": pane_snapshot["pane_id"],
+            "symbol": scope["symbol"],
+            "contract_id": scope["contract_id"],
+            "scope_revision": scope["scope_revision"],
+            "selected_object_ids": [obj["id"] for obj in selected_objects],
+            "objects": selected_objects,
+        }
+
+    async def create_chart_objects(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        expected_revision: int,
+        objects: Sequence[Mapping[str, Any]],
+        idempotency_key: str | None = None,
+        symbol: str | None = None,
+        root_symbol: str | None = None,
+        contract_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically create drawing objects via CommandService with OCC and replay guards."""
+        self._require_enabled()
+        if not objects or len(objects) > 500:
+            raise ValueError("objects must contain 1..500 drawing payloads")
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(
+                ws,
+                pane_id=pane_id,
+                root_symbol=root_symbol,
+                symbol=symbol,
+                contract_id=contract_id,
+            )
+            pane_snapshot = pane.to_dict()
+
+        ops: list[BatchOperation] = []
+        for raw_obj in objects:
+            if not isinstance(raw_obj, Mapping):
+                raise ValueError("Each object entry must be a JSON object")
+            obj_dict = dict(raw_obj)
+            obj_dict["created_by"] = "agent"
+            if eff_cursor is not None:
+                _validate_mutation_payload_cursor(obj_dict, eff_cursor, require_anchors=True)
+            ops.append(BatchOperation(action="create", drawing=obj_dict, created_by="agent"))
+
+        cmd = DrawingCommandRequest(
+            action="batch",
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            contract_id=eff_contract,
+            pane_id=pane_snapshot["pane_id"],
+            created_by="agent",
+            operations=ops,
+        )
+        res = await self._command_service.execute_command(pane_snapshot["root_symbol"], cmd)
+        if eff_cursor is not None:
+            res["drawings"] = [
+                d for d in res["drawings"] if _is_object_visible_at_cursor(d, eff_cursor)
+            ]
+        return res
+
+    async def update_chart_objects(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        expected_revision: int,
+        updates: Sequence[Mapping[str, Any]],
+        idempotency_key: str | None = None,
+        symbol: str | None = None,
+        root_symbol: str | None = None,
+        contract_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update drawing objects via CommandService with OCC and replay guards."""
+        self._require_enabled()
+        if not updates or len(updates) > 500:
+            raise ValueError("updates must contain 1..500 update entries")
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(
+                ws,
+                pane_id=pane_id,
+                root_symbol=root_symbol,
+                symbol=symbol,
+                contract_id=contract_id,
+            )
+            pane_snapshot = pane.to_dict()
+
+        existing_by_id: dict[str, dict[str, Any]] = {}
+        if eff_cursor is not None:
+            scope = await self._command_service.list_scope_drawings(
+                pane_snapshot["root_symbol"],
+                contract_id=eff_contract,
+                pane_id=pane_snapshot["pane_id"],
+            )
+            existing_by_id = {d["id"]: d for d in scope["drawings"]}
+
+        ops: list[BatchOperation] = []
+        for raw_entry in updates:
+            if not isinstance(raw_entry, Mapping):
+                raise ValueError("Each update entry must be a JSON object")
+            entry = dict(raw_entry)
+            drawing_id = entry.get("drawing_id") or entry.get("id")
+            if "drawing" in entry and isinstance(entry["drawing"], Mapping):
+                patch = dict(entry["drawing"])
+            else:
+                patch = {k: v for k, v in entry.items() if k != "drawing_id"}
+            target_id = drawing_id or patch.get("id")
+            if not isinstance(target_id, str) or not target_id.strip():
+                raise ValueError("Each update requires drawing_id or id")
+            clean_id = _validate_identifier(target_id, _OBJECT_ID_RE, "drawing_id")
+
+            if eff_cursor is not None:
+                existing_obj = existing_by_id.get(clean_id)
+                if existing_obj is not None and not _is_object_visible_at_cursor(
+                    existing_obj, eff_cursor
+                ):
+                    raise ValueError(
+                        f"F08 replay violation: drawing {clean_id!r} lies beyond "
+                        f"replay_cursor_time ({eff_cursor})"
+                    )
+                _validate_mutation_payload_cursor(patch, eff_cursor, require_anchors=False)
+
+            ops.append(
+                BatchOperation(
+                    action="update",
+                    drawing_id=clean_id,
+                    drawing=patch,
+                    created_by="agent",
+                )
+            )
+
+        cmd = DrawingCommandRequest(
+            action="batch",
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            contract_id=eff_contract,
+            pane_id=pane_snapshot["pane_id"],
+            created_by="agent",
+            operations=ops,
+        )
+        res = await self._command_service.execute_command(pane_snapshot["root_symbol"], cmd)
+        if eff_cursor is not None:
+            res["drawings"] = [
+                d for d in res["drawings"] if _is_object_visible_at_cursor(d, eff_cursor)
+            ]
+        return res
+
+    async def delete_chart_objects(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        expected_revision: int,
+        object_ids: Sequence[str],
+        idempotency_key: str | None = None,
+        symbol: str | None = None,
+        root_symbol: str | None = None,
+        contract_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically delete drawing objects via CommandService with OCC and replay guards."""
+        self._require_enabled()
+        if not object_ids or len(object_ids) > 500:
+            raise ValueError("object_ids must contain 1..500 IDs")
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(
+                ws,
+                pane_id=pane_id,
+                root_symbol=root_symbol,
+                symbol=symbol,
+                contract_id=contract_id,
+            )
+            pane_snapshot = pane.to_dict()
+
+        existing_by_id: dict[str, dict[str, Any]] = {}
+        if eff_cursor is not None:
+            scope = await self._command_service.list_scope_drawings(
+                pane_snapshot["root_symbol"],
+                contract_id=eff_contract,
+                pane_id=pane_snapshot["pane_id"],
+            )
+            existing_by_id = {d["id"]: d for d in scope["drawings"]}
+
+        ops: list[BatchOperation] = []
+        seen_ids: set[str] = set()
+        for raw_id in object_ids:
+            clean_id = _validate_identifier(raw_id, _OBJECT_ID_RE, "object_ids[]")
+            if clean_id in seen_ids:
+                continue
+            seen_ids.add(clean_id)
+            if eff_cursor is not None:
+                existing_obj = existing_by_id.get(clean_id)
+                if existing_obj is not None and not _is_object_visible_at_cursor(
+                    existing_obj, eff_cursor
+                ):
+                    raise ValueError(
+                        f"F08 replay violation: drawing {clean_id!r} lies beyond "
+                        f"replay_cursor_time ({eff_cursor})"
+                    )
+            ops.append(BatchOperation(action="delete", drawing_id=clean_id, created_by="agent"))
+
+        cmd = DrawingCommandRequest(
+            action="batch",
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            contract_id=eff_contract,
+            pane_id=pane_snapshot["pane_id"],
+            created_by="agent",
+            operations=ops,
+        )
+        res = await self._command_service.execute_command(pane_snapshot["root_symbol"], cmd)
+        if eff_cursor is not None:
+            res["drawings"] = [
+                d for d in res["drawings"] if _is_object_visible_at_cursor(d, eff_cursor)
+            ]
+        return res
+
+    async def undo_objects(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        expected_revision: int,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Undo latest drawing command in target pane scope via CommandService."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane_snapshot = pane.to_dict()
+
+        res = await self._command_service.undo(
+            pane_snapshot["root_symbol"],
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            contract_id=eff_contract,
+            pane_id=pane_snapshot["pane_id"],
+            actor="agent",
+        )
+        if eff_cursor is not None:
+            res["drawings"] = [
+                d for d in res["drawings"] if _is_object_visible_at_cursor(d, eff_cursor)
+            ]
+        return res
+
+    async def redo_objects(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        expected_revision: int,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Redo most recently undone drawing command in target pane scope via CommandService."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane_snapshot = pane.to_dict()
+
+        res = await self._command_service.redo(
+            pane_snapshot["root_symbol"],
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            contract_id=eff_contract,
+            pane_id=pane_snapshot["pane_id"],
+            actor="agent",
+        )
+        if eff_cursor is not None:
+            res["drawings"] = [
+                d for d in res["drawings"] if _is_object_visible_at_cursor(d, eff_cursor)
+            ]
+        return res
+
+    async def store_chart_capture(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str,
+        image_data_url: str,
+        width: int,
+        height: int,
+        playback_mode: Literal["live", "replay"] | None = None,
+        replay_cursor_time: int | None = None,
+        visible_time_range: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate and store a supplementary PNG canvas snapshot for a pane."""
+        self._require_enabled()
+        if not isinstance(image_data_url, str) or not image_data_url.startswith(
+            _PNG_DATA_URL_PREFIX
+        ):
+            raise ValueError("image_data_url must start with 'data:image/png;base64,'")
+        b64_part = image_data_url[len(_PNG_DATA_URL_PREFIX) :]
+        if not b64_part:
+            raise ValueError("image_data_url base64 payload cannot be empty")
+        try:
+            raw_bytes = base64.b64decode(b64_part, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid PNG base64 encoding: {exc}") from exc
+        if len(raw_bytes) > self._settings.agent_capture_max_bytes:
+            raise ValueError(
+                f"Capture size ({len(raw_bytes)} bytes) exceeds agent_capture_max_bytes "
+                f"({self._settings.agent_capture_max_bytes})"
+            )
+        if not raw_bytes.startswith(_PNG_SIGNATURE):
+            raise ValueError("Capture payload is missing valid PNG signature")
+        if isinstance(width, bool) or not isinstance(width, int) or not (1 <= width <= 16384):
+            raise ValueError("width must be an integer in [1, 16384]")
+        if isinstance(height, bool) or not isinstance(height, int) or not (1 <= height <= 16384):
+            raise ValueError("height must be an integer in [1, 16384]")
+
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, _, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+
+            eff_pb = playback_mode if playback_mode is not None else pane.playback_mode
+            if eff_pb not in {"live", "replay"}:
+                raise ValueError(f"playback_mode must be 'live' or 'replay', got {eff_pb!r}")
+            if eff_pb == "replay":
+                raw_cur = (
+                    replay_cursor_time
+                    if replay_cursor_time is not None
+                    else pane.replay_cursor_time
+                )
+                if raw_cur is None:
+                    raise ValueError("replay_cursor_time is required for replay captures")
+                eff_cursor: int | None = validate_query_timestamp(raw_cur, "replay_cursor_time")
+            else:
+                eff_cursor = None
+
+            eff_range = (
+                _normalize_visible_range(visible_time_range)
+                if visible_time_range is not None
+                else (
+                    dict(pane.visible_time_range)
+                    if pane.visible_time_range is not None
+                    else None
+                )
+            )
+            record = CaptureRecord(
+                pane_id=pane.pane_id,
+                root_symbol=pane.root_symbol,
+                contract_id=pane.contract_id,
+                timeframe=pane.timeframe,
+                live_mode=pane.live_mode,
+                playback_mode=eff_pb,
+                replay_cursor_time=eff_cursor,
+                visible_time_range=eff_range,
+                width=width,
+                height=height,
+                image_data_url=image_data_url,
+                captured_at_utc=self._now_utc(),
+            )
+            ws.captures[pane.pane_id] = record
+        return {
+            "stored": True,
+            "workspace_id": norm_ws,
+            "pane_id": record.pane_id,
+            "width": record.width,
+            "height": record.height,
+            "playback_mode": record.playback_mode,
+            "replay_cursor_time": record.replay_cursor_time,
+            "captured_at_utc": record.captured_at_utc,
+        }
+
+    async def capture_chart(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return structured (time, price) state plus supplementary PNG if cursor-safe."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane_snapshot = pane.to_dict()
+            cap = ws.captures.get(pane.pane_id)
+
+        objs = await self.list_chart_objects(
+            workspace_id=norm_ws,
+            pane_id=pane_snapshot["pane_id"],
+        )
+        visible_ids = {d["id"] for d in objs["drawings"]}
+        selected_visible = [
+            oid for oid in pane_snapshot["selected_object_ids"] if oid in visible_ids
+        ]
+
+        bar_summary: dict[str, Any] = {
+            "count": 0,
+            "earliest_time": None,
+            "latest_time": None,
+            "latest_close": None,
+        }
+        if eff_contract is not None:
+            bars, _ = await self._load_pane_bars(
+                contract_id=eff_contract,
+                root_symbol=pane_snapshot["root_symbol"],
+                live_mode=bool(pane_snapshot["live_mode"]),
+                timeframe=pane_snapshot["timeframe"],
+                start_time=None,
+                end_time=eff_cursor,
+                include_partial=False,
+                limit=min(200, self._settings.agent_sandbox_max_bars),
+                resample_from=None,
+                effective_cursor=eff_cursor,
+            )
+            if bars:
+                bar_summary = {
+                    "count": len(bars),
+                    "earliest_time": bars[0].time,
+                    "latest_time": bars[-1].time,
+                    "latest_close": bars[-1].close,
+                }
+
+        capture_payload: dict[str, Any] | None = None
+        if cap is not None and (
+            cap.root_symbol,
+            cap.contract_id,
+            cap.timeframe,
+            cap.live_mode,
+        ) == (
+            pane_snapshot["root_symbol"],
+            pane_snapshot["contract_id"],
+            pane_snapshot["timeframe"],
+            bool(pane_snapshot["live_mode"]),
+        ):
+            if eff_cursor is None or (
+                cap.playback_mode == "replay"
+                and cap.replay_cursor_time is not None
+                and cap.replay_cursor_time <= eff_cursor
+            ):
+                capture_payload = {
+                    "image_data_url": cap.image_data_url,
+                    "width": cap.width,
+                    "height": cap.height,
+                    "captured_at_utc": cap.captured_at_utc,
+                    "playback_mode": cap.playback_mode,
+                    "replay_cursor_time": cap.replay_cursor_time,
+                    "visible_time_range": (
+                        dict(cap.visible_time_range) if cap.visible_time_range is not None else None
+                    ),
+                }
+
+        return {
+            "workspace_id": norm_ws,
+            "pane": pane_snapshot,
+            "scope_revision": objs["scope_revision"],
+            "object_count": len(objs["drawings"]),
+            "selected_object_ids": selected_visible,
+            "bar_summary": bar_summary,
+            "source_of_truth": "structured_time_price_json",
+            "supplementary_visual_only": True,
+            "capture": capture_payload,
+        }
+
+    def _prepare_indicator_input(
+        self,
+        *,
+        tier: Literal["rule_spec", "custom_code"],
+        rule_spec: Mapping[str, Any] | None,
+        code: str | None,
+        params: Mapping[str, Any] | None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"],
+        repaint_allowed: bool,
+    ) -> tuple[
+        RuleSpec | None,
+        str | None,
+        dict[str, Any],
+        Literal["on_bar_close", "intrabar"],
+        bool,
+        str,
+    ]:
+        if isinstance(repaint_allowed, bool) is False:
+            raise ValueError("repaint_allowed must be a strict boolean")
+        if tier == "rule_spec":
+            if rule_spec is None:
+                raise ValueError("rule_spec is required when tier='rule_spec'")
+            parsed = validate_rule_spec(rule_spec)
+            eff_timing = parsed.confirmation_timing
+            eff_repaint = parsed.repaint_allowed
+            spec_dict = parsed.to_dict()
+            digest = _compute_spec_digest(
+                tier="rule_spec",
+                rule_spec_dict=spec_dict,
+                code=None,
+                params=None,
+                confirmation_timing=eff_timing,
+                repaint_allowed=eff_repaint,
+            )
+            return parsed, None, {}, eff_timing, eff_repaint, digest
+
+        if tier == "custom_code":
+            if code is None:
+                raise ValueError("code is required when tier='custom_code'")
+            if confirmation_timing not in {"on_bar_close", "intrabar"}:
+                raise ValueError("confirmation_timing must be 'on_bar_close' or 'intrabar'")
+            if confirmation_timing == "intrabar" and not repaint_allowed:
+                raise ValueError(
+                    "confirmation_timing='intrabar' requires explicit repaint_allowed=True"
+                )
+            validate_custom_code_static(code)
+            clean_params = dict(params or {})
+            digest = _compute_spec_digest(
+                tier="custom_code",
+                rule_spec_dict=None,
+                code=code,
+                params=clean_params,
+                confirmation_timing=confirmation_timing,
+                repaint_allowed=repaint_allowed,
+            )
+            return None, code, clean_params, confirmation_timing, repaint_allowed, digest
+
+        raise ValueError(f"Unsupported indicator tier: {tier!r}")
+
+    async def validate_indicator(
+        self,
+        *,
+        tier: Literal["rule_spec", "custom_code"] = "rule_spec",
+        rule_spec: Mapping[str, Any] | None = None,
+        code: str | None = None,
+        params: Mapping[str, Any] | None = None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"] = "on_bar_close",
+        repaint_allowed: bool = False,
+    ) -> dict[str, Any]:
+        """Validate Tier 1 Rule Spec or Tier 2 syntax/readiness without executing code."""
+        self._require_enabled()
+        runtime_status = await asyncio.to_thread(self._sandbox_runner.probe_runtime)
+        errors: list[str] = []
+        warnings: list[str] = []
+
+        try:
+            parsed, norm_code, clean_params, eff_timing, eff_repaint, digest = (
+                self._prepare_indicator_input(
+                    tier=tier,
+                    rule_spec=rule_spec,
+                    code=code,
+                    params=params,
+                    confirmation_timing=confirmation_timing,
+                    repaint_allowed=repaint_allowed,
+                )
+            )
+        except (ValueError, SandboxValidationError) as exc:
+            errors.append(str(exc))
+            return {
+                "valid": False,
+                "tier": tier,
+                "spec_digest": None,
+                "validation_token": None,
+                "normalized_spec": None,
+                "errors": errors,
+                "warnings": warnings,
+                "custom_code_enabled": self._settings.agent_custom_code_enabled,
+                "sandbox_available": runtime_status.available,
+            }
+
+        if tier == "custom_code":
+            if not self._settings.agent_custom_code_enabled:
+                warnings.append(
+                    "AGENT_CUSTOM_CODE_ENABLED=false; Tier 2 execution is disabled at preview/apply"
+                )
+            if not runtime_status.available:
+                warnings.append(
+                    f"Container sandbox unavailable ({runtime_status.detail}); "
+                    "execution will fail closed"
+                )
+
+        token = f"val-{uuid.uuid4().hex[:16]}"
+        self._record_validated_digest(
+            {
+                "validation_token": token,
+                "tier": tier,
+                "spec_digest": digest,
+                "normalized_spec": parsed.to_dict() if parsed is not None else None,
+                "code": norm_code,
+                "params": clean_params,
+                "confirmation_timing": eff_timing,
+                "repaint_allowed": eff_repaint,
+                "created_at_utc": self._now_utc(),
+            }
+        )
+        return {
+            "valid": True,
+            "tier": tier,
+            "spec_digest": digest,
+            "validation_token": token,
+            "normalized_spec": parsed.to_dict() if parsed is not None else None,
+            "errors": [],
+            "warnings": warnings,
+            "custom_code_enabled": self._settings.agent_custom_code_enabled,
+            "sandbox_available": runtime_status.available,
+        }
+
+    async def _load_causal_bars_for_indicator(
+        self,
+        *,
+        pane_snapshot: Mapping[str, Any],
+        contract_id: str,
+        effective_cursor: int | None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"],
+        limit: int | None,
+        resample_from: str | None,
+    ) -> list[OHLCVBar]:
+        eff_limit = _DEFAULT_BAR_LIMIT if limit is None else limit
+        if isinstance(eff_limit, bool) or not isinstance(eff_limit, int) or eff_limit < 1:
+            raise ValueError("limit must be a positive integer")
+        if eff_limit > self._settings.agent_sandbox_max_bars:
+            raise ValueError(
+                f"limit ({eff_limit}) exceeds agent_sandbox_max_bars "
+                f"({self._settings.agent_sandbox_max_bars})"
+            )
+        include_partial = confirmation_timing == "intrabar"
+        bars, quality = await self._load_pane_bars(
+            contract_id=contract_id,
+            root_symbol=pane_snapshot["root_symbol"],
+            live_mode=bool(pane_snapshot["live_mode"]),
+            timeframe=pane_snapshot["timeframe"],
+            start_time=None,
+            end_time=effective_cursor,
+            include_partial=include_partial,
+            limit=eff_limit,
+            resample_from=resample_from,
+            effective_cursor=effective_cursor,
+        )
+        if quality["has_corrupted_coverage"]:
+            raise DataQualityError(
+                "Indicator evaluation refused: overlapping coverage is CORRUPTED "
+                "or has quarantined bars"
+            )
+        if confirmation_timing == "on_bar_close":
+            bars = [b for b in bars if b.is_closed]
+        return bars
+
+    async def run_indicator_preview(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        tier: Literal["rule_spec", "custom_code"] = "rule_spec",
+        rule_spec: Mapping[str, Any] | None = None,
+        code: str | None = None,
+        params: Mapping[str, Any] | None = None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"] = "on_bar_close",
+        repaint_allowed: bool = False,
+        spec_digest: str | None = None,
+        contract_id: str | None = None,
+        limit: int | None = None,
+        resample_from: str | None = None,
+        replay_cursor_time: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute validated Tier 1 or Tier 2 indicator over causal bars (mandatory gate)."""
+        self._require_enabled()
+        try:
+            parsed, norm_code, clean_params, eff_timing, _, computed_digest = (
+                self._prepare_indicator_input(
+                    tier=tier,
+                    rule_spec=rule_spec,
+                    code=code,
+                    params=params,
+                    confirmation_timing=confirmation_timing,
+                    repaint_allowed=repaint_allowed,
+                )
+            )
+        except SandboxValidationError as exc:
+            raise ValueError(str(exc)) from exc
+
+        if spec_digest is not None and spec_digest != computed_digest:
+            raise IndicatorWorkflowOrderError(
+                "Supplied spec_digest does not match indicator specification"
+            )
+        if computed_digest not in self._validated_digests:
+            raise IndicatorWorkflowOrderError(
+                "Indicator must pass validate_indicator before run_indicator_preview"
+            )
+
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(
+                ws,
+                pane_id=pane_id,
+                contract_id=contract_id,
+                replay_cursor_time=replay_cursor_time,
+            )
+            pane_snapshot = pane.to_dict()
+            scope_key = self._pane_scope_key(norm_ws, pane, eff_contract)
+
+        if eff_contract is None:
+            raise ValueError(
+                f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id "
+                "for indicator preview"
+            )
+
+        bars = await self._load_causal_bars_for_indicator(
+            pane_snapshot=pane_snapshot,
+            contract_id=eff_contract,
+            effective_cursor=eff_cursor,
+            confirmation_timing=eff_timing,
+            limit=limit,
+            resample_from=resample_from,
+        )
+        inst = get_instrument_spec(pane_snapshot["root_symbol"])
+
+        if tier == "rule_spec":
+            if parsed is None:
+                raise ValueError("rule_spec is required when tier='rule_spec'")
+            raw_outputs = await asyncio.to_thread(
+                evaluate_rule_spec,
+                parsed,
+                bars,
+                tick_size=inst.tick_size,
+            )
+        else:
+            if norm_code is None:
+                raise ValueError("code is required when tier='custom_code'")
+            raw_outputs = await self._sandbox_runner.run_custom_indicator(
+                norm_code,
+                bars,
+                clean_params,
+                inst,
+                max_allowed_time=eff_cursor,
+            )
+            raw_outputs["drawing_candidates"] = []
+
+        filtered = _filter_outputs_at_cursor(raw_outputs, eff_cursor)
+        preview_token = f"prev-{uuid.uuid4().hex[:16]}"
+        self._record_previewed_spec(
+            scope_key,
+            computed_digest,
+            {
+                "preview_token": preview_token,
+                "spec_digest": computed_digest,
+                "tier": tier,
+                "created_at_utc": self._now_utc(),
+            },
+        )
+        return {
+            "preview_token": preview_token,
+            "spec_digest": computed_digest,
+            "tier": tier,
+            "workspace_id": norm_ws,
+            "pane_id": pane_snapshot["pane_id"],
+            "root_symbol": pane_snapshot["root_symbol"],
+            "contract_id": eff_contract,
+            "timeframe": pane_snapshot["timeframe"],
+            "bar_count": len(bars),
+            "replay_cursor_time": eff_cursor,
+            "lines": filtered["lines"],
+            "markers": filtered["markers"],
+            "boxes": filtered["boxes"],
+            "drawing_candidates": list(raw_outputs.get("drawing_candidates", [])),
+        }
+
+    async def apply_indicator(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        tier: Literal["rule_spec", "custom_code"] = "rule_spec",
+        rule_spec: Mapping[str, Any] | None = None,
+        code: str | None = None,
+        params: Mapping[str, Any] | None = None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"] = "on_bar_close",
+        repaint_allowed: bool = False,
+        spec_digest: str | None = None,
+        preview_token: str | None = None,
+        indicator_id: str | None = None,
+        name: str | None = None,
+        expected_revision: int | None = None,
+        idempotency_key: str | None = None,
+        contract_id: str | None = None,
+        limit: int | None = None,
+        resample_from: str | None = None,
+        replay_cursor_time: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply a previously validated and previewed indicator onto target pane."""
+        self._require_enabled()
+        try:
+            parsed, norm_code, clean_params, eff_timing, eff_repaint, computed_digest = (
+                self._prepare_indicator_input(
+                    tier=tier,
+                    rule_spec=rule_spec,
+                    code=code,
+                    params=params,
+                    confirmation_timing=confirmation_timing,
+                    repaint_allowed=repaint_allowed,
+                )
+            )
+        except SandboxValidationError as exc:
+            raise ValueError(str(exc)) from exc
+
+        if spec_digest is not None and spec_digest != computed_digest:
+            raise IndicatorWorkflowOrderError(
+                "Supplied spec_digest does not match indicator specification"
+            )
+
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, eff_contract, eff_cursor = self._resolve_target_pane(
+                ws,
+                pane_id=pane_id,
+                contract_id=contract_id,
+                replay_cursor_time=replay_cursor_time,
+            )
+            pane_snapshot = pane.to_dict()
+            scope_key = self._pane_scope_key(norm_ws, pane, eff_contract)
+
+        preview_entry = self._previewed_specs.get((scope_key, computed_digest))
+        if preview_entry is None:
+            raise IndicatorWorkflowOrderError(
+                "Indicator must pass run_indicator_preview on the target pane "
+                "before apply_indicator"
+            )
+        if preview_token is not None and preview_token != preview_entry["preview_token"]:
+            raise IndicatorWorkflowOrderError(
+                "preview_token does not match latest preview for this specification"
+            )
+        if eff_contract is None:
+            raise ValueError(
+                f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id for apply_indicator"
+            )
+
+        bars = await self._load_causal_bars_for_indicator(
+            pane_snapshot=pane_snapshot,
+            contract_id=eff_contract,
+            effective_cursor=eff_cursor,
+            confirmation_timing=eff_timing,
+            limit=limit,
+            resample_from=resample_from,
+        )
+        inst = get_instrument_spec(pane_snapshot["root_symbol"])
+
+        if tier == "rule_spec":
+            if parsed is None:
+                raise ValueError("rule_spec is required when tier='rule_spec'")
+            raw_outputs = await asyncio.to_thread(
+                evaluate_rule_spec,
+                parsed,
+                bars,
+                tick_size=inst.tick_size,
+            )
+            if parsed.mode == "one_off_draw":
+                if expected_revision is None:
+                    raise ValueError(
+                        "expected_revision is required when applying mode='one_off_draw'"
+                    )
+                candidates = list(raw_outputs.get("drawing_candidates", []))
+                if not candidates:
+                    scope = await self._command_service.list_scope_drawings(
+                        pane_snapshot["root_symbol"],
+                        contract_id=eff_contract,
+                        pane_id=pane_snapshot["pane_id"],
+                    )
+                    drawings = scope["drawings"]
+                    if eff_cursor is not None:
+                        drawings = [
+                            d for d in drawings if _is_object_visible_at_cursor(d, eff_cursor)
+                        ]
+                    return {
+                        "applied": True,
+                        "mode": "one_off_draw",
+                        "tier": tier,
+                        "spec_digest": computed_digest,
+                        "pane_id": pane_snapshot["pane_id"],
+                        "affected_ids": [],
+                        "scope_revision": scope["scope_revision"],
+                        "drawings": drawings,
+                    }
+
+                ops = [
+                    BatchOperation(action="create", drawing=dict(cand), created_by="agent")
+                    for cand in candidates
+                ]
+                cmd = DrawingCommandRequest(
+                    action="batch",
+                    expected_revision=expected_revision,
+                    idempotency_key=idempotency_key,
+                    contract_id=eff_contract,
+                    pane_id=pane_snapshot["pane_id"],
+                    created_by="agent",
+                    operations=ops,
+                )
+                cmd_res = await self._command_service.execute_command(
+                    pane_snapshot["root_symbol"],
+                    cmd,
+                )
+                if eff_cursor is not None:
+                    cmd_res["drawings"] = [
+                        d
+                        for d in cmd_res["drawings"]
+                        if _is_object_visible_at_cursor(d, eff_cursor)
+                    ]
+                return {
+                    "applied": True,
+                    "mode": "one_off_draw",
+                    "tier": tier,
+                    "spec_digest": computed_digest,
+                    "pane_id": pane_snapshot["pane_id"],
+                    "affected_ids": cmd_res["affected_ids"],
+                    "scope_revision": cmd_res["scope_revision"],
+                    "deduplicated": cmd_res["deduplicated"],
+                    "drawings": cmd_res["drawings"],
+                }
+        else:
+            if norm_code is None:
+                raise ValueError("code is required when tier='custom_code'")
+            raw_outputs = await self._sandbox_runner.run_custom_indicator(
+                norm_code,
+                bars,
+                clean_params,
+                inst,
+                max_allowed_time=eff_cursor,
+            )
+
+        filtered = _filter_outputs_at_cursor(raw_outputs, eff_cursor)
+        raw_ind_id = (
+            indicator_id
+            or (parsed.indicator_id if parsed is not None else None)
+            or f"ind-{computed_digest[:12]}"
+        )
+        eff_ind_id = _validate_identifier(raw_ind_id, _INDICATOR_ID_RE, "indicator_id")
+        eff_name = (
+            name.strip()
+            if isinstance(name, str) and name.strip()
+            else (parsed.name if parsed is not None else f"Custom Indicator ({eff_ind_id})")
+        )
+        applied_ts = self._now_utc()
+
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane = ws.panes.get(pane_snapshot["pane_id"])
+            if pane is None:
+                raise PaneNotFoundError(
+                    f"Pane {pane_snapshot['pane_id']!r} no longer exists"
+                )
+            record = ActiveIndicatorRecord(
+                indicator_id=eff_ind_id,
+                name=eff_name,
+                tier=tier,
+                spec_digest=computed_digest,
+                confirmation_timing=eff_timing,
+                repaint_allowed=eff_repaint,
+                rule_spec=parsed,
+                code=norm_code,
+                params=clean_params,
+                cached_outputs=filtered,
+                applied_at_utc=applied_ts,
+                scope_key=pane.scope_key(),
+            )
+            ws.active_indicators.setdefault(pane.pane_id, {})[eff_ind_id] = record
+            ws.context_revision += 1
+            ws.updated_at_utc = applied_ts
+            context_rev = ws.context_revision
+            active_list = await self._evaluate_active_indicators_for_pane(
+                ws,
+                pane,
+                effective_cursor=eff_cursor,
+            )
+
+        broadcast_payload = {
+            "workspace_id": norm_ws,
+            "pane_id": pane_snapshot["pane_id"],
+            "context_revision": context_rev,
+            "indicators": active_list,
+        }
+        if self._broadcaster is not None:
+            self._broadcaster.publish_agent_indicators_update(broadcast_payload)
+
+        return {
+            "applied": True,
+            "mode": "live_indicator",
+            "indicator_id": eff_ind_id,
+            "name": eff_name,
+            "tier": tier,
+            "spec_digest": computed_digest,
+            "workspace_id": norm_ws,
+            "pane_id": pane_snapshot["pane_id"],
+            "context_revision": context_rev,
+            "replay_cursor_time": eff_cursor,
+            "outputs": filtered,
+        }
+
+    async def remove_indicator(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        indicator_id: str,
+    ) -> dict[str, Any]:
+        """Remove an active indicator from a pane and broadcast updated indicator list."""
+        self._require_enabled()
+        eff_ind_id = _validate_identifier(indicator_id, _INDICATOR_ID_RE, "indicator_id")
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, _, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane_inds = ws.active_indicators.get(pane.pane_id, {})
+            if eff_ind_id not in pane_inds:
+                raise IndicatorNotFoundError(
+                    f"Indicator {eff_ind_id!r} not found on pane {pane.pane_id!r}"
+                )
+            pane_inds.pop(eff_ind_id)
+            ws.context_revision += 1
+            ws.updated_at_utc = self._now_utc()
+            context_rev = ws.context_revision
+            active_list = await self._evaluate_active_indicators_for_pane(
+                ws,
+                pane,
+                effective_cursor=eff_cursor,
+            )
+
+        broadcast_payload = {
+            "workspace_id": norm_ws,
+            "pane_id": pane.pane_id,
+            "context_revision": context_rev,
+            "indicators": active_list,
+        }
+        if self._broadcaster is not None:
+            self._broadcaster.publish_agent_indicators_update(broadcast_payload)
+
+        return {
+            "removed": True,
+            "indicator_id": eff_ind_id,
+            "workspace_id": norm_ws,
+            "pane_id": pane.pane_id,
+            "context_revision": context_rev,
+            "indicators": active_list,
+        }
+
+    async def list_indicators(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+    ) -> dict[str, Any]:
+        """List active indicators on target pane evaluated causally against replay cursor."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, _, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+            indicators = await self._evaluate_active_indicators_for_pane(
+                ws,
+                pane,
+                effective_cursor=eff_cursor,
+            )
+            return {
+                "workspace_id": norm_ws,
+                "pane_id": pane.pane_id,
+                "context_revision": ws.context_revision,
+                "replay_cursor_time": eff_cursor,
+                "indicators": indicators,
+            }
+
+    def get_status_snapshot(self) -> dict[str, Any]:
+        """Return strictly redacted agent and sandbox readiness status for /api/status."""
+        runtime_status = self._sandbox_runner.probe_runtime()
+        total_active_indicators = sum(
+            len(inds)
+            for ws in self._workspaces.values()
+            for inds in ws.active_indicators.values()
+        )
+        return {
+            "enabled": self._settings.agent_enabled,
+            "custom_code_enabled": self._settings.agent_custom_code_enabled,
+            "sandbox_runtime": self._settings.agent_sandbox_runtime,
+            "sandbox_available": runtime_status.available,
+            "active_runtime": runtime_status.runtime,
+            "workspaces_count": len(self._workspaces),
+            "active_indicators_count": total_active_indicators,
+        }

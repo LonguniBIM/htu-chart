@@ -17,7 +17,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.agent.context_service import ChartContextService
+from app.agent.sandbox import ContainerExecutor, SandboxRunner
 from app.api import (
+    routes_agent,
     routes_alerts,
     routes_backtest,
     routes_drawings,
@@ -28,6 +31,7 @@ from app.api import (
 from app.config import Settings, load_settings
 from app.engine.alert_engine import AlertEngine
 from app.engine.bar_aggregator import BarAggregator
+from app.mcp.server import McpServer
 from app.notify.telegram import TelegramClient, build_telegram_httpx_timeout
 from app.security import (
     HostOriginMiddleware,
@@ -108,6 +112,7 @@ def create_app(
     clock: Callable[[], int] | None = None,
     telegram_http_client: httpx.AsyncClient | None = None,
     backtest_worker_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    sandbox_container_executor: ContainerExecutor | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or load_settings()
@@ -207,6 +212,20 @@ def create_app(
             clock=clock,
             worker_fn=backtest_worker_fn,
         )
+        sandbox_runner = SandboxRunner(
+            resolved_settings,
+            container_executor=sandbox_container_executor,
+        )
+        chart_context_service = ChartContextService(
+            resolved_settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            command_service=command_service,
+            sandbox_runner=sandbox_runner,
+            broadcaster=ws_broadcaster,
+            clock=clock,
+        )
+        mcp_server = McpServer(resolved_settings, chart_context_service)
 
         app_instance.state.settings = resolved_settings
         app_instance.state.http_client = client
@@ -229,6 +248,9 @@ def create_app(
         app_instance.state.alert_service = alert_service
         app_instance.state.live_feed_service = live_feed_service
         app_instance.state.backtest_service = backtest_service
+        app_instance.state.sandbox_runner = sandbox_runner
+        app_instance.state.chart_context_service = chart_context_service
+        app_instance.state.mcp_server = mcp_server
 
         await alert_service.start()
         await live_feed_service.start()
@@ -252,6 +274,7 @@ def create_app(
                 auth_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await auth_task
+            await sandbox_runner.stop()
             await backtest_service.stop()
             await live_feed_service.stop()
             await alert_service.stop()
@@ -301,6 +324,7 @@ def create_app(
         return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
     application.include_router(routes_status.router)
+    application.include_router(routes_agent.router)
     application.include_router(routes_alerts.router)
     application.include_router(routes_backtest.router)
     application.include_router(routes_drawings.router)
