@@ -12587,6 +12587,292 @@ def test_h2c_targeted_or_hinted_prior_review_missing_or_mismatched_sha_fails_clo
     assert any(f"a2-{r1_sha[:12]}" in e for e in rep_suffix["errors"])
 
 
+def test_h2c_unhinted_dotdot_alias_fails_closed_blocked(tmp_path: Path) -> None:
+    """P1-H2C-001: Unhinted .. alias in attempt_dirs cannot mask corrupt targeted report or symlinked segment."""
+    from harness.scripts import task_runner
+    from harness.scripts.schema_utils import detach_reparse_or_symlink
+
+    # 1. Exact unit negative control: prior_sha = "a"*40, a1-aaaaaaaaaaaa/nested/.. (corrupt JSON)
+    #    alongside attempt_roots containing a1-aaaaaaaaaaaa and valid a2-aaaaaaaaaaaa.
+    prior_sha = "a" * 40
+    unit_attempts = tmp_path / "unit_dotdot_attempts"
+    unit_corrupt = unit_attempts / "a1-aaaaaaaaaaaa"
+    (unit_corrupt / "nested").mkdir(parents=True)
+    (unit_corrupt / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    unit_valid = unit_attempts / "a2-aaaaaaaaaaaa"
+    (unit_valid / "nested_ok").mkdir(parents=True)
+    (unit_valid / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": prior_sha,
+                "consolidated_findings": [
+                    {
+                        "id": "P1-PRIOR-1",
+                        "severity": "high",
+                        "blocking": True,
+                        "status": "OPEN",
+                        "file": "backend/app/a.py",
+                        "line_start": 1,
+                        "line_end": 1,
+                        "title": "Prior issue",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dotdot_alias = unit_corrupt / "nested" / ".."
+    discovered_u, found_u, errs_u = codex_room_review._discover_packet_prior_reviews(
+        [unit_attempts],
+        {prior_sha},
+        already_covered_shas={prior_sha},
+        attempt_dirs=[(dotdot_alias, None)],
+    )
+    assert errs_u, "Expected targeted error for corrupt a1-aaaaaaaaaaaa/nested/.. alias"
+    assert any("a1-aaaaaaaaaaaa" in e for e in errs_u)
+    assert prior_sha in found_u
+    assert len(discovered_u) == 1
+
+    # Also fails closed when attempt_roots is omitted (os.path.normpath reveals a1-aaaaaaaaaaaa).
+    _, _, errs_no_roots = codex_room_review._discover_packet_prior_reviews(
+        [],
+        {prior_sha},
+        already_covered_shas={prior_sha},
+        attempt_dirs=[(dotdot_alias, None)],
+    )
+    assert errs_no_roots
+    assert any("a1-aaaaaaaaaaaa" in e for e in errs_no_roots)
+
+    # Duplicate valid report across attempt_roots + normalized/hinted attempt_dirs is deduplicated cleanly.
+    disc_dup, found_dup, errs_dup = codex_room_review._discover_packet_prior_reviews(
+        [unit_valid.parent],
+        {prior_sha},
+        attempt_dirs=[
+            (unit_valid / "nested_ok" / "..", None),
+            (unit_valid, prior_sha),
+        ],
+    )
+    # unit_valid.parent still has unit_corrupt, so test deduplication on an isolated valid-only root:
+    assert prior_sha in found_dup
+    assert len(disc_dup) == 1
+    assert any("a1-aaaaaaaaaaaa" in e for e in errs_dup)
+
+    clean_root = tmp_path / "clean_dup_root"
+    clean_valid = clean_root / "a2-aaaaaaaaaaaa"
+    (clean_valid / "nested_ok").mkdir(parents=True)
+    (clean_valid / "consolidated-review.json").write_text(
+        (unit_valid / "consolidated-review.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    disc_clean, found_clean, errs_clean = codex_room_review._discover_packet_prior_reviews(
+        [clean_root],
+        {prior_sha},
+        attempt_dirs=[
+            (clean_valid / "nested_ok" / "..", None),
+            (clean_valid, prior_sha),
+        ],
+    )
+    assert errs_clean == []
+    assert found_clean == {prior_sha}
+    assert len(disc_clean) == 1
+
+    # 2. Full consolidate_reviews + CLI negative control with unhinted .. alias in g4-tracker.json.
+    repo_dir, base_sha = _init_mini_git_repo(tmp_path / "repo_dotdot_neg")
+    r1_sha = _git_commit_file(repo_dir, "backend/app/a.py", "a = 1\n", "r1")
+    r2_sha = _git_commit_file(repo_dir, "backend/app/b.py", "b = 2\n", "r2")
+
+    runs_dir = tmp_path / "runs" / "T-DOTDOT-NEG"
+    attempts_dir = runs_dir / "attempts"
+    corrupt_dir = attempts_dir / f"a1-{r1_sha[:12]}"
+    (corrupt_dir / "nested").mkdir(parents=True)
+    (corrupt_dir / "consolidated-review.json").write_text("{corrupt-json", encoding="utf-8")
+
+    valid_dir = attempts_dir / f"a2-{r1_sha[:12]}"
+    valid_dir.mkdir(parents=True)
+    (valid_dir / "consolidated-review.json").write_text(
+        json.dumps({"revision_sha": r1_sha, "consolidated_findings": []}),
+        encoding="utf-8",
+    )
+
+    ledger_path = runs_dir / "ledger.json"
+    ledger_obj = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-DOTDOT-NEG", base_sha=base_sha, budget_usd=6.0
+    )
+    ledger_obj["packet_version"] = 1
+    ledger_obj["g4_rounds_in_packet"] = 1
+    ledger_obj["events"].append({"kind": "G4_CHANGES_REQUESTED", "detail": {"candidate_sha": r1_sha}})
+    task_runner.save_ledger(ledger_path, ledger_obj)
+
+    explicit_prior = {"revision_sha": r1_sha, "consolidated_findings": []}
+    rep_direct = consolidate_reviews(
+        _sample_pass(r2_sha, "correctness_and_tests", "APPROVE", []),
+        _sample_pass(r2_sha, "security_and_invariants", "APPROVE", []),
+        expected_sha=r2_sha,
+        frozen_tree=repo_dir,
+        repo_root=repo_dir,
+        ledger_data=ledger_obj,
+        prior_reviews=[explicit_prior],
+        attempt_roots=[attempts_dir],
+        attempt_dirs=[(corrupt_dir / "nested" / "..", None)],
+        out_dir=attempts_dir / f"a3-{r2_sha[:12]}",
+        root_run_dir=runs_dir,
+    )
+    assert rep_direct["review_gate_status"] == "BLOCKED"
+    assert rep_direct["scope_freeze_applied"] is False
+    assert any(f"a1-{r1_sha[:12]}" in e for e in rep_direct["errors"])
+
+    tracker_path = runs_dir / "g4-tracker.json"
+    tracker_obj = task_runner.load_g4_tracker(tracker_path, task_id="T-DOTDOT-NEG")
+    tracker_obj["completed_attempts"][str(corrupt_dir / "nested" / "..")] = {
+        "candidate_sha": None,
+        "status": "CHANGES_REQUESTED",
+    }
+    task_runner.save_g4_tracker(tracker_path, tracker_obj)
+
+    p1_path = tmp_path / "p1_dotdot.json"
+    p2_path = tmp_path / "p2_dotdot.json"
+    p1_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "correctness_and_tests", "APPROVE", [])),
+        encoding="utf-8",
+    )
+    p2_path.write_text(
+        json.dumps(_sample_pass(r2_sha, "security_and_invariants", "APPROVE", [])),
+        encoding="utf-8",
+    )
+    prior_file = tmp_path / "explicit_dotdot_r1.json"
+    prior_file.write_text(json.dumps(explicit_prior), encoding="utf-8")
+    out_cli = attempts_dir / f"a4-{r2_sha[:12]}"
+    rc_cli = codex_room_review.main(
+        [
+            "--commit",
+            r2_sha,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-DOTDOT-NEG",
+            "--ledger",
+            str(ledger_path),
+            "--out-dir",
+            str(out_cli),
+            "--consolidate-only",
+            str(p1_path),
+            str(p2_path),
+            "--prior-review",
+            str(prior_file),
+        ]
+    )
+    assert rc_cli == 2
+    rep_cli = json.loads((out_cli / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_cli["review_gate_status"] == "BLOCKED"
+    assert rep_cli["scope_freeze_applied"] is False
+    assert any(f"a1-{r1_sha[:12]}" in e for e in rep_cli["errors"])
+
+    # 3. Symlink/junction intermediate segment in .. alias still fails closed even after normpath change.
+    real_target = tmp_path / "real_symlink_target"
+    real_target.mkdir(parents=True)
+    sym_nested = valid_dir / "symlink_nested"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(real_target.resolve()), str(sym_nested))
+    else:
+        os.symlink(str(real_target.resolve()), str(sym_nested), target_is_directory=True)
+    try:
+        sym_alias = sym_nested / ".."
+        _, _, errs_sym = codex_room_review._discover_packet_prior_reviews(
+            [attempts_dir],
+            {r1_sha},
+            already_covered_shas={r1_sha},
+            attempt_dirs=[(sym_alias, None)],
+        )
+        assert errs_sym
+        assert any("Refused symlink/reparse" in e for e in errs_sym)
+
+        tracker_obj["completed_attempts"] = {
+            str(sym_alias): {
+                "candidate_sha": None,
+                "status": "CHANGES_REQUESTED",
+            }
+        }
+        task_runner.save_g4_tracker(tracker_path, tracker_obj)
+        out_sym_cli = attempts_dir / f"a5-{r2_sha[:12]}"
+        rc_sym_cli = codex_room_review.main(
+            [
+                "--commit",
+                r2_sha,
+                "--repo-root",
+                str(repo_dir),
+                "--task-id",
+                "T-DOTDOT-NEG",
+                "--ledger",
+                str(ledger_path),
+                "--out-dir",
+                str(out_sym_cli),
+                "--consolidate-only",
+                str(p1_path),
+                str(p2_path),
+                "--prior-review",
+                str(prior_file),
+            ]
+        )
+        assert rc_sym_cli == 2
+        rep_sym_cli = json.loads(
+            (out_sym_cli / "consolidated-review.json").read_text(encoding="utf-8")
+        )
+        assert rep_sym_cli["review_gate_status"] == "BLOCKED"
+        assert any("Refused symlink/reparse" in e for e in rep_sym_cli["errors"])
+    finally:
+        detach_reparse_or_symlink(sym_nested)
+
+    # 4. Direct per-resolved cached error promotion: unattributed/unrelated error is promoted
+    #    to targeted_errs when a subsequent pass encounters the same resolved file with stronger attribution.
+    for first_unrelated in (False, True):
+        seen_state: dict[str, dict[str, Any]] = {}
+        disc_p: list[dict[str, Any]] = []
+        found_p: set[str] = set()
+        targeted_p: list[str] = []
+        unattr_p: list[str] = []
+        unattr_map_p: dict[str, str] = {}
+        codex_room_review._inspect_prior_attempt_dir(
+            unit_corrupt,
+            matches_target_sha=False,
+            has_unrelated_sha=first_unrelated,
+            norm_prior_shas={prior_sha},
+            seen_files=seen_state,
+            discovered=disc_p,
+            found_shas=found_p,
+            targeted_errs=targeted_p,
+            unattributed_errs=unattr_p,
+            unattributed_errs_by_key=unattr_map_p,
+        )
+        assert targeted_p == []
+        if first_unrelated:
+            assert unattr_map_p == {}
+        else:
+            assert len(unattr_map_p) == 1
+
+        codex_room_review._inspect_prior_attempt_dir(
+            unit_corrupt,
+            matches_target_sha=True,
+            has_unrelated_sha=False,
+            norm_prior_shas={prior_sha},
+            seen_files=seen_state,
+            discovered=disc_p,
+            found_shas=found_p,
+            targeted_errs=targeted_p,
+            unattributed_errs=unattr_p,
+            unattributed_errs_by_key=unattr_map_p,
+            matched_dir_suffix=prior_sha[:12],
+        )
+        assert len(targeted_p) == 1
+        assert "a1-aaaaaaaaaaaa" in targeted_p[0]
+        assert unattr_map_p == {}
+
+
+
+
 
 
 

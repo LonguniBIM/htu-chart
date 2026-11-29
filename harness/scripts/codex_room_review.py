@@ -1613,12 +1613,45 @@ def _load_explicit_prior_reviews(
     return loaded, errs
 
 
+def _find_reparse_or_symlink_component(path: Path) -> Path | None:
+    """Return the first symlink/reparse component along ``path`` without collapsing ``..``."""
+    parts = path.parts
+    if not parts:
+        return path if is_reparse_or_symlink(path) else None
+    if path.is_absolute():
+        cur = Path(parts[0])
+        rest = parts[1:]
+    else:
+        cur = Path()
+        rest = parts
+    if is_reparse_or_symlink(cur):
+        return cur
+    for part in rest:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return cur
+    return None
+
+
+def _normalize_attempt_dir_path(raw_path: Path) -> tuple[Path, Path | None]:
+    """Normalize ``raw_path`` with ``os.path.normpath`` only when no segment is a symlink/reparse point."""
+    reparse_comp = _find_reparse_or_symlink_component(raw_path)
+    if reparse_comp is not None:
+        return raw_path, reparse_comp
+    norm_path = Path(os.path.normpath(raw_path))
+    if is_reparse_or_symlink(norm_path):
+        return raw_path, norm_path
+    return norm_path, None
+
+
 def _record_hinted_attempt_keys(child: Path, hinted_keys: set[str]) -> None:
     """Record normalized path keys for a tracker-hinted attempt dir without resolving symlinks."""
     hinted_keys.add(os.path.normcase(os.path.abspath(child)))
     rev_path = child / "consolidated-review.json"
     hinted_keys.add(os.path.normcase(os.path.abspath(rev_path)))
-    if is_reparse_or_symlink(child):
+    if _find_reparse_or_symlink_component(child) is not None or is_reparse_or_symlink(child):
         return
     try:
         resolved_child = child.resolve(strict=False)
@@ -1648,7 +1681,7 @@ def _classify_prior_attempt_dir(
         or os.path.normcase(os.path.abspath(child / "consolidated-review.json")) in hinted_keys
     ):
         return True, False, None
-    if not is_reparse_or_symlink(child):
+    if _find_reparse_or_symlink_component(child) is None and not is_reparse_or_symlink(child):
         try:
             resolved_child = child.resolve(strict=False)
         except OSError:
@@ -1673,37 +1706,84 @@ def _classify_prior_attempt_dir(
     return matches_target_sha, not matches_target_sha, dir_suffix if matches_target_sha else None
 
 
+def _parse_prior_review_file_state(rev_path: Path) -> dict[str, Any]:
+    """Read and parse a prior ``consolidated-review.json`` once per resolved path."""
+    try:
+        obj = json.loads(rev_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            "parse_error_kind": "read_json",
+            "parse_error_detail": str(exc),
+            "targeted_error_recorded": False,
+            "emitted_discovered": False,
+            "checked_hints": set(),
+        }
+    if not isinstance(obj, dict):
+        return {
+            "parse_error_kind": "not_dict",
+            "parse_error_detail": "",
+            "targeted_error_recorded": False,
+            "emitted_discovered": False,
+            "checked_hints": set(),
+        }
+    rev_sha = obj.get("revision_sha")
+    norm_rev_sha = rev_sha.strip().lower() if isinstance(rev_sha, str) else ""
+    valid_rev_sha = bool(HEX_SHA40_RE.fullmatch(norm_rev_sha))
+    has_findings_list = isinstance(obj.get("consolidated_findings"), list)
+    return {
+        "obj": obj,
+        "norm_rev_sha": norm_rev_sha,
+        "valid_rev_sha": valid_rev_sha,
+        "has_findings_list": has_findings_list,
+        "targeted_error_recorded": False,
+        "emitted_discovered": False,
+        "checked_hints": set(),
+    }
+
+
 def _inspect_prior_attempt_dir(
     child: Path,
     *,
     matches_target_sha: bool,
     has_unrelated_sha: bool,
     norm_prior_shas: set[str],
-    seen_files: set[str],
-    seen_rev_shas: dict[str, str],
+    seen_files: dict[str, dict[str, Any]],
     discovered: list[dict[str, Any]],
     found_shas: set[str],
     targeted_errs: list[str],
     unattributed_errs: list[str],
+    unattributed_errs_by_key: dict[str, str],
     expected_sha_hint: str | None = None,
     matched_dir_suffix: str | None = None,
+    reparse_comp: Path | None = None,
+    from_attempt_dirs: bool = False,
 ) -> None:
     """Validate and collect ``consolidated-review.json`` from a single candidate attempt directory."""
+    is_targeted = bool(matches_target_sha or expected_sha_hint is not None)
     dest_errs = (
         targeted_errs
-        if matches_target_sha
+        if is_targeted
         else (None if has_unrelated_sha else unattributed_errs)
     )
-    if is_reparse_or_symlink(child):
-        if dest_errs is not None:
-            dest_errs.append(f"Refused symlink/reparse prior attempt dir: {child}")
+    bad_comp = reparse_comp or _find_reparse_or_symlink_component(child)
+    if bad_comp is None and is_reparse_or_symlink(child):
+        bad_comp = child
+    if bad_comp is not None:
+        msg = f"Refused symlink/reparse prior attempt dir: {bad_comp}"
+        if is_targeted or from_attempt_dirs:
+            targeted_errs.append(msg)
+        elif dest_errs is not None:
+            dest_errs.append(msg)
         return
     if not child.is_dir():
         return
     rev_path = child / "consolidated-review.json"
     if is_reparse_or_symlink(rev_path):
-        if dest_errs is not None:
-            dest_errs.append(f"Refused symlink/reparse prior review file: {rev_path}")
+        msg = f"Refused symlink/reparse prior review file: {rev_path}"
+        if is_targeted or from_attempt_dirs:
+            targeted_errs.append(msg)
+        elif dest_errs is not None:
+            dest_errs.append(msg)
         return
     if not rev_path.exists():
         return
@@ -1713,53 +1793,67 @@ def _inspect_prior_attempt_dir(
                 f"Prior consolidated-review.json path is not a regular file: {rev_path}"
             )
         return
+
     resolved_key = os.path.normcase(str(rev_path.resolve()))
-    if resolved_key in seen_files:
-        if expected_sha_hint is not None:
-            prev_rev_sha = seen_rev_shas.get(resolved_key)
-            if prev_rev_sha is not None and prev_rev_sha != expected_sha_hint:
-                targeted_errs.append(
-                    f"Mismatched revision_sha in prior consolidated-review.json at {rev_path}: "
-                    f"expected {expected_sha_hint}, got {prev_rev_sha}."
-                )
-        return
-    seen_files.add(resolved_key)
-    try:
-        obj = json.loads(rev_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        if dest_errs is not None:
-            dest_errs.append(
-                f"Failed reading/parsing prior consolidated-review.json at {rev_path}: {exc}"
+    state = seen_files.get(resolved_key)
+    if state is None:
+        state = _parse_prior_review_file_state(rev_path)
+        seen_files[resolved_key] = state
+
+    if "parse_error_kind" in state:
+        if state["parse_error_kind"] == "read_json":
+            err_msg = (
+                f"Failed reading/parsing prior consolidated-review.json at {rev_path}: "
+                f"{state['parse_error_detail']}"
             )
-        return
-    if not isinstance(obj, dict):
-        if dest_errs is not None:
-            dest_errs.append(
+        else:
+            err_msg = (
                 f"Invalid prior consolidated-review.json at {rev_path}: expected JSON object."
             )
+        if is_targeted:
+            if not state["targeted_error_recorded"]:
+                targeted_errs.append(err_msg)
+                state["targeted_error_recorded"] = True
+                unattributed_errs_by_key.pop(resolved_key, None)
+        elif not has_unrelated_sha and not state["targeted_error_recorded"]:
+            unattributed_errs_by_key.setdefault(resolved_key, err_msg)
         return
-    rev_sha = obj.get("revision_sha")
-    norm_rev_sha = rev_sha.strip().lower() if isinstance(rev_sha, str) else ""
-    valid_rev_sha = bool(HEX_SHA40_RE.fullmatch(norm_rev_sha))
+
+    norm_rev_sha = state["norm_rev_sha"]
+    valid_rev_sha = state["valid_rev_sha"]
+    has_findings_list = state["has_findings_list"]
+
     if expected_sha_hint is not None:
+        checked_hints: set[str] = state["checked_hints"]
         if not valid_rev_sha:
-            targeted_errs.append(
-                f"Invalid prior consolidated-review.json at {rev_path}: "
-                f"missing or invalid 'revision_sha' (expected {expected_sha_hint})."
-            )
+            if expected_sha_hint not in checked_hints:
+                checked_hints.add(expected_sha_hint)
+                targeted_errs.append(
+                    f"Invalid prior consolidated-review.json at {rev_path}: "
+                    f"missing or invalid 'revision_sha' (expected {expected_sha_hint})."
+                )
+            state["targeted_error_recorded"] = True
+            unattributed_errs_by_key.pop(resolved_key, None)
             return
         if norm_rev_sha != expected_sha_hint:
-            targeted_errs.append(
-                f"Mismatched revision_sha in prior consolidated-review.json at {rev_path}: "
-                f"expected {expected_sha_hint}, got {norm_rev_sha}."
-            )
+            if expected_sha_hint not in checked_hints:
+                checked_hints.add(expected_sha_hint)
+                targeted_errs.append(
+                    f"Mismatched revision_sha in prior consolidated-review.json at {rev_path}: "
+                    f"expected {expected_sha_hint}, got {norm_rev_sha}."
+                )
+            state["targeted_error_recorded"] = True
+            unattributed_errs_by_key.pop(resolved_key, None)
             return
     elif matches_target_sha:
         if not valid_rev_sha or norm_rev_sha not in norm_prior_shas:
-            targeted_errs.append(
-                f"Invalid prior consolidated-review.json at {rev_path}: "
-                f"missing, invalid, or non-matching 'revision_sha' ({norm_rev_sha!r})."
-            )
+            if not state["targeted_error_recorded"]:
+                targeted_errs.append(
+                    f"Invalid prior consolidated-review.json at {rev_path}: "
+                    f"missing, invalid, or non-matching 'revision_sha' ({norm_rev_sha!r})."
+                )
+                state["targeted_error_recorded"] = True
+                unattributed_errs_by_key.pop(resolved_key, None)
             return
         if matched_dir_suffix is not None:
             suffix_matches = (
@@ -1768,25 +1862,34 @@ def _inspect_prior_attempt_dir(
                 else norm_rev_sha.startswith(matched_dir_suffix)
             )
             if not suffix_matches:
-                targeted_errs.append(
-                    f"Mismatched revision_sha in prior consolidated-review.json at {rev_path}: "
-                    f"directory suffix {matched_dir_suffix} disagrees with {norm_rev_sha}."
-                )
+                if not state["targeted_error_recorded"]:
+                    targeted_errs.append(
+                        f"Mismatched revision_sha in prior consolidated-review.json at {rev_path}: "
+                        f"directory suffix {matched_dir_suffix} disagrees with {norm_rev_sha}."
+                    )
+                    state["targeted_error_recorded"] = True
+                    unattributed_errs_by_key.pop(resolved_key, None)
                 return
+
     if norm_rev_sha in norm_prior_shas:
-        if not isinstance(obj.get("consolidated_findings"), list):
-            targeted_errs.append(
-                f"Invalid prior consolidated-review.json at {rev_path}: "
-                f"missing 'consolidated_findings' list for {norm_rev_sha}."
-            )
+        if not has_findings_list:
+            if not state["targeted_error_recorded"]:
+                targeted_errs.append(
+                    f"Invalid prior consolidated-review.json at {rev_path}: "
+                    f"missing 'consolidated_findings' list for {norm_rev_sha}."
+                )
+                state["targeted_error_recorded"] = True
+                unattributed_errs_by_key.pop(resolved_key, None)
             return
-        seen_rev_shas[resolved_key] = norm_rev_sha
-        discovered.append(obj)
-        found_shas.add(norm_rev_sha)
-    elif not has_unrelated_sha and not valid_rev_sha:
-        unattributed_errs.append(
+        if not state["emitted_discovered"] and not state["targeted_error_recorded"]:
+            state["emitted_discovered"] = True
+            discovered.append(state["obj"])
+            found_shas.add(norm_rev_sha)
+    elif not has_unrelated_sha and not valid_rev_sha and not state["targeted_error_recorded"]:
+        unattributed_errs_by_key.setdefault(
+            resolved_key,
             f"Invalid prior consolidated-review.json at {rev_path}: "
-            f"missing or invalid 'revision_sha'."
+            f"missing or invalid 'revision_sha'.",
         )
 
 
@@ -1812,8 +1915,8 @@ def _discover_packet_prior_reviews(
         if isinstance(s, str) and HEX_SHA40_RE.fullmatch(str(s).strip())
     }
 
-    hinted_attempt_dirs: list[tuple[Path, str]] = []
-    unhinted_attempt_dirs: list[Path] = []
+    hinted_attempt_dirs: list[tuple[Path, str, Path | None]] = []
+    unhinted_attempt_dirs: list[tuple[Path, Path | None]] = []
     hinted_keys: set[str] = set()
     for item in attempt_dirs:
         if isinstance(item, tuple):
@@ -1824,58 +1927,42 @@ def _discover_packet_prior_reviews(
             continue
         if not isinstance(child, Path):
             continue
+        norm_child, reparse_comp = _normalize_attempt_dir_path(child)
         if isinstance(sha_hint, str) and HEX_SHA40_RE.fullmatch(sha_hint.strip()):
             norm_hint = sha_hint.strip().lower()
             if norm_hint not in norm_prior_shas:
                 continue
-            _record_hinted_attempt_keys(child, hinted_keys)
-            hinted_attempt_dirs.append((child, norm_hint))
+            _record_hinted_attempt_keys(norm_child, hinted_keys)
+            hinted_attempt_dirs.append((norm_child, norm_hint, reparse_comp))
         else:
-            unhinted_attempt_dirs.append(child)
+            unhinted_attempt_dirs.append((norm_child, reparse_comp))
 
     discovered: list[dict[str, Any]] = []
     found_shas: set[str] = set()
     targeted_errs: list[str] = []
     unattributed_errs: list[str] = []
-    seen_files: set[str] = set()
-    seen_rev_shas: dict[str, str] = {}
+    unattributed_errs_by_key: dict[str, str] = {}
+    seen_files: dict[str, dict[str, Any]] = {}
 
-    # Scan tracker-hinted attempt_dirs first so authoritative sha_hint classification
-    # cannot be suppressed by a mismatched directory suffix during attempt_roots scan.
-    for child, sha_hint_norm in hinted_attempt_dirs:
+    # Scan in strict attribution-strength order:
+    # 1. Hinted attempt_dirs (sha_hint is not None)
+    # 2. attempt_roots directories
+    # 3. Unhinted attempt_dirs (sha_hint is None)
+    for child, sha_hint_norm, reparse_comp in hinted_attempt_dirs:
         _inspect_prior_attempt_dir(
             child,
             matches_target_sha=True,
             has_unrelated_sha=False,
             norm_prior_shas=norm_prior_shas,
             seen_files=seen_files,
-            seen_rev_shas=seen_rev_shas,
             discovered=discovered,
             found_shas=found_shas,
             targeted_errs=targeted_errs,
             unattributed_errs=unattributed_errs,
+            unattributed_errs_by_key=unattributed_errs_by_key,
             expected_sha_hint=sha_hint_norm,
-        )
-
-    for child in unhinted_attempt_dirs:
-        matches_target_sha, has_unrelated_sha, matched_dir_suffix = _classify_prior_attempt_dir(
-            child,
-            hinted_keys=hinted_keys,
-            norm_prior_shas=norm_prior_shas,
-            target_sha12s=target_sha12s,
-        )
-        _inspect_prior_attempt_dir(
-            child,
-            matches_target_sha=matches_target_sha,
-            has_unrelated_sha=has_unrelated_sha,
-            norm_prior_shas=norm_prior_shas,
-            seen_files=seen_files,
-            seen_rev_shas=seen_rev_shas,
-            discovered=discovered,
-            found_shas=found_shas,
-            targeted_errs=targeted_errs,
-            unattributed_errs=unattributed_errs,
-            matched_dir_suffix=matched_dir_suffix,
+            reparse_comp=reparse_comp,
+            from_attempt_dirs=True,
         )
 
     for root_dir in attempt_roots or ():
@@ -1907,17 +1994,41 @@ def _discover_packet_prior_reviews(
                 has_unrelated_sha=has_unrelated_sha,
                 norm_prior_shas=norm_prior_shas,
                 seen_files=seen_files,
-                seen_rev_shas=seen_rev_shas,
                 discovered=discovered,
                 found_shas=found_shas,
                 targeted_errs=targeted_errs,
                 unattributed_errs=unattributed_errs,
+                unattributed_errs_by_key=unattributed_errs_by_key,
                 matched_dir_suffix=matched_dir_suffix,
             )
 
+    for child, reparse_comp in unhinted_attempt_dirs:
+        matches_target_sha, has_unrelated_sha, matched_dir_suffix = _classify_prior_attempt_dir(
+            child,
+            hinted_keys=hinted_keys,
+            norm_prior_shas=norm_prior_shas,
+            target_sha12s=target_sha12s,
+        )
+        _inspect_prior_attempt_dir(
+            child,
+            matches_target_sha=matches_target_sha,
+            has_unrelated_sha=has_unrelated_sha,
+            norm_prior_shas=norm_prior_shas,
+            seen_files=seen_files,
+            discovered=discovered,
+            found_shas=found_shas,
+            targeted_errs=targeted_errs,
+            unattributed_errs=unattributed_errs,
+            unattributed_errs_by_key=unattributed_errs_by_key,
+            matched_dir_suffix=matched_dir_suffix,
+            reparse_comp=reparse_comp,
+            from_attempt_dirs=True,
+        )
+
     errs = list(targeted_errs)
-    if unattributed_errs and not norm_prior_shas.issubset(found_shas | norm_covered):
+    if not norm_prior_shas.issubset(found_shas | norm_covered):
         errs.extend(unattributed_errs)
+        errs.extend(unattributed_errs_by_key.values())
     return discovered, found_shas, errs
 
 
@@ -4191,39 +4302,38 @@ def _resolve_scope_freeze_context(
         trk_obj = task_runner._read_optional_json_dict(trk_p)
         if not isinstance(trk_obj, dict):
             continue
+        tracker_entries: list[tuple[str, dict[str, Any]]] = []
         comp_map = trk_obj.get("completed_attempts")
         if isinstance(comp_map, dict):
             for raw_out, ent in comp_map.items():
-                if not isinstance(ent, dict) or not isinstance(raw_out, str):
-                    continue
-                if raw_out.startswith(("attempt:", "in-flight:")):
-                    continue
-                cand = ent.get("candidate_sha")
-                norm_c = (
-                    cand.strip().lower()
-                    if isinstance(cand, str) and HEX_SHA40_RE.fullmatch(cand.strip())
-                    else None
-                )
-                d_key = (os.path.abspath(raw_out), norm_c)
-                if d_key not in seen_att_dirs:
-                    seen_att_dirs.add(d_key)
-                    attempt_dirs.append((Path(raw_out), norm_c))
+                if (
+                    isinstance(raw_out, str)
+                    and isinstance(ent, dict)
+                    and not raw_out.startswith(("attempt:", "in-flight:"))
+                ):
+                    tracker_entries.append((raw_out, ent))
         att_map = trk_obj.get("attempts")
         if isinstance(att_map, dict):
             for ent in att_map.values():
-                if not isinstance(ent, dict) or not isinstance(ent.get("out_dir"), str):
-                    continue
-                raw_out = ent["out_dir"]
-                cand = ent.get("candidate_sha")
-                norm_c = (
-                    cand.strip().lower()
-                    if isinstance(cand, str) and HEX_SHA40_RE.fullmatch(cand.strip())
-                    else None
-                )
-                d_key = (os.path.abspath(raw_out), norm_c)
-                if d_key not in seen_att_dirs:
-                    seen_att_dirs.add(d_key)
-                    attempt_dirs.append((Path(raw_out), norm_c))
+                if isinstance(ent, dict) and isinstance(ent.get("out_dir"), str):
+                    tracker_entries.append((ent["out_dir"], ent))
+        for raw_out, ent in tracker_entries:
+            cand = ent.get("candidate_sha")
+            norm_c = (
+                cand.strip().lower()
+                if isinstance(cand, str) and HEX_SHA40_RE.fullmatch(cand.strip())
+                else None
+            )
+            norm_out_path, reparse_comp = _normalize_attempt_dir_path(Path(raw_out))
+            d_key = (
+                os.path.normcase(os.path.abspath(norm_out_path))
+                if reparse_comp is None
+                else str(norm_out_path),
+                norm_c,
+            )
+            if d_key not in seen_att_dirs:
+                seen_att_dirs.add(d_key)
+                attempt_dirs.append((norm_out_path, norm_c))
 
     return ledger_data, root_run_dir, attempt_roots, attempt_dirs, None
 
