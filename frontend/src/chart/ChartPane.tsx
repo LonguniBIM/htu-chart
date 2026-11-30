@@ -1637,12 +1637,25 @@ export function ChartPane({
       const px = event.clientX - rect.left;
       const py = event.clientY - rect.top;
       const { plotWidth, plotHeight } = getPlotBounds(rect.width, rect.height);
+      let leftScaleWidth = 0;
+      if (typeof chart.priceScale === "function") {
+        try {
+          const leftScale = chart.priceScale("left") as { width?: () => number } | undefined;
+          const rawWidth = typeof leftScale?.width === "function" ? leftScale.width() : 0;
+          if (Number.isFinite(rawWidth) && rawWidth > 0) {
+            leftScaleWidth = rawWidth;
+          }
+        } catch {
+          leftScaleWidth = 0;
+        }
+      }
+      const plotX = px - leftScaleWidth;
       if (
         !Number.isFinite(px) ||
         !Number.isFinite(py) ||
-        px < 0 ||
+        plotX < 0 ||
         py < 0 ||
-        px >= plotWidth ||
+        plotX >= plotWidth ||
         py >= plotHeight
       ) {
         setContextMenuState(null);
@@ -1650,7 +1663,7 @@ export function ChartPane({
         return;
       }
       primitive.setViewportSize(plotWidth, plotHeight);
-      const hit = scope !== null ? primitive.hitTestAt(px, py) : null;
+      const hit = scope !== null ? primitive.hitTestAt(plotX, py) : null;
       event.preventDefault();
       event.stopPropagation();
       setPaneBounds({ width: rect.width, height: rect.height });
@@ -1672,7 +1685,7 @@ export function ChartPane({
           ? Number(rawPrice)
           : null;
       const rawClickedTime = xToTime(
-        px,
+        plotX,
         chart.timeScale(),
         barsRef.current,
         getTimeframeSeconds(timeframeRef.current),

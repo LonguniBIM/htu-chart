@@ -43,6 +43,7 @@ const applyOptionsMock = vi.fn();
 const candleApplyOptionsMock = vi.fn();
 const volumeApplyOptionsMock = vi.fn();
 const chartPriceScaleApplyOptionsMock = vi.fn();
+const leftPriceScaleWidthMock = vi.fn<() => number>(() => 0);
 const attachPrimitiveMock = vi.fn();
 const detachPrimitiveMock = vi.fn();
 const priceToCoordinateMock = vi.fn<(price: number) => number | null>((price) => (5050 - price) * 4);
@@ -157,7 +158,13 @@ vi.mock("lightweight-charts", () => {
         setCrosshairPosition: setCrosshairPositionMock,
         clearCrosshairPosition: clearCrosshairPositionMock,
         applyOptions: applyOptionsMock,
-        priceScale: () => ({ applyOptions: chartPriceScaleApplyOptionsMock }),
+        priceScale: (priceScaleId?: string) =>
+          priceScaleId === "left"
+            ? {
+                applyOptions: chartPriceScaleApplyOptionsMock,
+                width: leftPriceScaleWidthMock,
+              }
+            : { applyOptions: chartPriceScaleApplyOptionsMock },
         remove: vi.fn(),
         timeScale: () => timeScaleApi,
       };
@@ -354,6 +361,8 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     candleApplyOptionsMock.mockReset();
     volumeApplyOptionsMock.mockReset();
     chartPriceScaleApplyOptionsMock.mockReset();
+    leftPriceScaleWidthMock.mockReset();
+    leftPriceScaleWidthMock.mockReturnValue(0);
     lineSetData.mockReset();
     removeSeriesMock.mockReset();
     setMarkersMock.mockReset();
@@ -5177,5 +5186,108 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       op: "fillText",
       args: ["2023-11-14 17:25", expect.any(Number), expect.any(Number)],
     });
+  });
+
+  it("subtracts left price scale width before resolving context-menu timestamp while keeping menu container-relative (P1-003)", async () => {
+    /**
+     * Contract: handleContextMenu converts container-relative px to plot-relative plotX by
+     * subtracting chart.priceScale("left").width() before checking plot bounds, hit-testing
+     * drawings, and projecting xToTime, while keeping menu positioning container-relative (px, py).
+     * Defect caught: Locking vertical cursor or opening chart menu shifted right by left price
+     * scale width, projecting bar 4 (x=190) instead of bar 2 (plotX=130) when left scale width=60.
+     */
+    leftPriceScaleWidthMock.mockReturnValue(60);
+    const bars = [
+      makeBar(1700000000, 5005, true, 25),
+      makeBar(1700000300, 5015, true, 30),
+      makeBar(1700000600, 5025, true, 35),
+      makeBar(1700000900, 5035, true, 40),
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+
+    const peerApplyLocked = vi.fn();
+    const syncController = new LayoutSyncController({
+      symbol: false,
+      interval: false,
+      crosshair: true,
+      time: false,
+      dateRange: false,
+    });
+    syncController.registerPane({
+      paneId: "pane-2",
+      applyCrosshairTime: vi.fn(),
+      applyVisibleTimeRange: vi.fn(),
+      centerOnTime: vi.fn(),
+      applyLockedVerticalTime: peerApplyLocked,
+    });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Right-click at clientX=190 -> px=190, plotX = 190 - 60 = 130 -> coordinateToLogical(130) = 1 -> bars[1].time = 1700000300
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 190, clientY: 180 });
+    });
+
+    const menu = screen.getByRole("menu", { name: "Chart actions menu" });
+    expect(menu.style.left).toBe("190px");
+
+    const lockItem = screen.getByRole("menuitemcheckbox", {
+      name: /Lock vertical cursor line by time/,
+    });
+    act(() => {
+      fireEvent.click(lockItem);
+    });
+
+    const lockPrimitive = attachPrimitiveMock.mock.calls
+      .map(([prim]) => prim as { getLockedTime?: () => number | null })
+      .find((prim) => typeof prim?.getLockedTime === "function");
+    expect(lockPrimitive).toBeDefined();
+    expect(lockPrimitive?.getLockedTime?.()).toBe(1700000300);
+    expect(lockPrimitive?.getLockedTime?.()).not.toBe(1700000900);
+    expect(peerApplyLocked).toHaveBeenCalledWith(1700000300);
+
+    // Right-click inside the left price scale (px=40, plotX=-20 < 0) must not open chart menu
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 40, clientY: 180 });
+    });
+    expect(screen.queryByRole("menu", { name: "Chart actions menu" })).toBeNull();
   });
 });
