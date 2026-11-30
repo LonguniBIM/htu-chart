@@ -193,6 +193,7 @@ interface FormatLegendOptions {
   prevClose?: number | null | undefined;
   settings?: ChartSettings | undefined;
   indicators?: readonly AgentActiveIndicator[] | undefined;
+  replayCursorTime?: number | null | undefined;
   precisionDigits?: number | undefined;
 }
 
@@ -216,12 +217,16 @@ function formatLegendText(
     (statusLine.showIndicatorTitles || statusLine.showIndicatorValues) &&
     options?.indicators !== undefined
   ) {
+    const replayCursorTime = options.replayCursorTime ?? null;
     for (const ind of options.indicators) {
       let indLabel = statusLine.showIndicatorTitles ? ind.name : "";
       if (statusLine.showIndicatorValues) {
         let activePt: { time: number; value: number } | null = null;
         for (const line of ind.outputs.lines) {
           for (const pt of line.points) {
+            if (replayCursorTime !== null && pt.time > replayCursorTime) {
+              continue;
+            }
             if (typeof pt.value === "number" && Number.isFinite(pt.value)) {
               if (activePt === null || pt.time >= activePt.time) {
                 activePt = { time: pt.time, value: pt.value };
@@ -706,8 +711,24 @@ export function ChartPane({
         : (agentIndicatorsForPane ?? []),
     [agentIndicatorsForPane, indicatorScopeForPane, paneScopeKey],
   );
-  const activeAgentIndicatorsRef = useRef<readonly AgentActiveIndicator[]>(activeAgentIndicators);
-  activeAgentIndicatorsRef.current = activeAgentIndicators;
+  const replayFilteredAgentIndicators = useMemo(
+    () =>
+      replayCursorTime === null
+        ? activeAgentIndicators
+        : activeAgentIndicators.map((ind) => ({
+            ...ind,
+            outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime, {
+              tier: ind.tier,
+              computedReplayCursorTime: ind.computed_replay_cursor_time,
+              evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
+            }),
+          })),
+    [activeAgentIndicators, replayCursorTime],
+  );
+  const activeAgentIndicatorsRef = useRef<readonly AgentActiveIndicator[]>(
+    replayFilteredAgentIndicators,
+  );
+  activeAgentIndicatorsRef.current = replayFilteredAgentIndicators;
   const agentPreviewResult = useAgentStore((s) => s.previewResult);
   const agentShowLines = useAgentStore((s) => s.showLines);
   const agentShowBoxes = useAgentStore((s) => s.showBoxes);
@@ -732,6 +753,7 @@ export function ChartPane({
         prevClose,
         settings: chartSettingsRef.current,
         indicators: activeAgentIndicatorsRef.current,
+        replayCursorTime: replayCursorTimeRef.current,
         precisionDigits: precision,
       });
     },
@@ -2252,7 +2274,7 @@ export function ChartPane({
     const bars = barsRef.current;
     const prevClose = bars.length >= 2 ? bars[bars.length - 2]!.close : null;
     renderLegendForBar(latestBarRef.current, prevClose);
-  }, [activeAgentIndicators, renderLegendForBar]);
+  }, [replayFilteredAgentIndicators, renderLegendForBar]);
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -2898,17 +2920,9 @@ export function ChartPane({
           : matchingBacktestResult.trade_lines
         : [];
 
-    const activeIndicators =
-      indicatorScopeForPane !== undefined && indicatorScopeForPane !== paneScopeKey
-        ? []
-        : (agentIndicatorsForPane ?? []);
-    const filteredActiveAgentOutputs = activeIndicators.map((ind) => ({
+    const filteredActiveAgentOutputs = replayFilteredAgentIndicators.map((ind) => ({
       indicator: ind,
-      outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime, {
-        tier: ind.tier,
-        computedReplayCursorTime: ind.computed_replay_cursor_time,
-        evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
-      }),
+      outputs: ind.outputs,
     }));
     const previewOutputsRaw =
       matchingAgentPreview !== null
@@ -3159,19 +3173,17 @@ export function ChartPane({
       lineSeries.setData(seriesData);
     }
   }, [
-    agentIndicatorsForPane,
     agentShowBoxes,
     agentShowLines,
     agentShowMarkers,
     hideBarMarks,
-    indicatorScopeForPane,
     loadStatus,
     matchingAgentPreview,
     matchingBacktestResult,
     pane.root_symbol,
     pane.timeframe,
-    paneScopeKey,
     replayCursorTime,
+    replayFilteredAgentIndicators,
     replayOpenPosition,
     showIndicators,
     showMarkers,
@@ -3734,7 +3746,8 @@ export function ChartPane({
           {formatLegendText(pane.root_symbol, pane.timeframe, null, {
             contractId: resolvedContractIdForScope || null,
             settings: chartSettings,
-            indicators: activeAgentIndicators,
+            indicators: replayFilteredAgentIndicators,
+            replayCursorTime,
             precisionDigits: pricePrecisionDigits,
           })}
         </div>

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -132,10 +134,37 @@ def test_trend_magic_rma_typical_price_zero_md_and_param_validation() -> None:
     assert pts[0].atr == pytest.approx(14.0 / 3.0, rel=1e-12)
     assert pts[0].cci == pytest.approx(100.0, rel=1e-12)
     assert pts[0].value == pytest.approx(95.0, rel=1e-12)
-    # Bar 3: RMA = ((14/3)*2 + 5)/3 = 43/9
+    # Bar 3 (2nd valid bar): RMA = ((14/3)*2 + 5)/3 = 43/9
+    # Typical price (HLC3) CCI = 400/11 must differ from close CCI = 80.0
+    close_pts = trend_magic(
+        bars,
+        cci_period=3,
+        atr_period=3,
+        atr_multiplier=1.5,
+        use_typical_price=False,
+        atr_smoothing="rma",
+    )
     assert pts[1].atr == pytest.approx(43.0 / 9.0, rel=1e-12)
+    assert pts[1].cci == pytest.approx(400.0 / 11.0, rel=1e-12)
+    assert close_pts[1].cci == pytest.approx(80.0, rel=1e-12)
+    assert pts[1].cci != pytest.approx(close_pts[1].cci, abs=1.0)
     # Bar 4: RMA = ((43/9)*2 + 4)/3 = 122/27
     assert pts[2].atr == pytest.approx(122.0 / 27.0, rel=1e-12)
+
+    # Gap-up (low > prev_close) and gap-down (high < prev_close) bars where TR > (high - low)
+    gap_bars = [
+        _make_bar(BASE_TS, 100.0, 102.0, 99.0, 100.0),  # tr=3.0
+        # Gap up: H-L=2.0, |H-prevC|=8.0 -> tr=8.0
+        _make_bar(BASE_TS + 300, 106.0, 108.0, 106.0, 107.0),
+        # Gap down: H-L=3.0, |L-prevC|=12.0 -> tr=12.0
+        _make_bar(BASE_TS + 600, 97.0, 98.0, 95.0, 96.0),
+    ]
+    gap_sma = trend_magic(gap_bars, cci_period=2, atr_period=2, atr_smoothing="sma")
+    gap_rma = trend_magic(gap_bars, cci_period=2, atr_period=2, atr_smoothing="rma")
+    assert gap_sma[0].atr == pytest.approx(5.5, rel=1e-12)   # (3.0 + 8.0) / 2 > (3.0 + 2.0) / 2
+    assert gap_sma[1].atr == pytest.approx(10.0, rel=1e-12)  # (8.0 + 12.0) / 2 > (2.0 + 3.0) / 2
+    assert gap_rma[0].atr == pytest.approx(5.5, rel=1e-12)
+    assert gap_rma[1].atr == pytest.approx(8.75, rel=1e-12)  # (5.5 * 1 + 12.0) / 2
 
     # Zero-MD flat bars must yield cci=0.0, is_bull=True without ZeroDivisionError
     flat_bars = [
@@ -177,7 +206,8 @@ def test_step_trend_magic_forming_bar_purity_and_timestamp_guard() -> None:
             atr_multiplier=1.0,
         )
     assert committed_state is not None
-    snapshot_before = committed_state
+    snapshot_before = dataclasses.asdict(committed_state)
+    deepcopy_before = copy.deepcopy(committed_state)
 
     # Non-increasing timestamp must fail
     with pytest.raises(ValueError, match="strictly increasing"):
@@ -188,36 +218,57 @@ def test_step_trend_magic_forming_bar_purity_and_timestamp_guard() -> None:
             atr_period=3,
         )
 
-    # Extreme intrabar spike recomputes forming bar without mutating committed_state
-    forming_spike = _make_bar(
+    # Forming tick whose low rises enough to push up_t > prev_trend (temporarily lifting magic)
+    # before retracing lower on close: committed_state stays unmutated without locking ratchet.
+    assert committed_state.prev_trend == pytest.approx(292.0 / 3.0, rel=1e-12)
+    forming_lift = _make_bar(
         bars[4].time,
         105.0,
-        130.0,
-        104.0,
-        125.0,
+        110.0,
+        108.0,
+        109.0,
         is_closed=False,
     )
-    _, spike_pt = step_trend_magic(
+    _, lift_pt = step_trend_magic(
         committed_state,
-        forming_spike,
+        forming_lift,
         cci_period=3,
         atr_period=3,
         atr_multiplier=1.0,
     )
-    assert spike_pt is not None
-    assert committed_state == snapshot_before
+    assert lift_pt is not None
+    assert lift_pt.up_t == pytest.approx(103.0, rel=1e-12)
+    assert lift_pt.value == pytest.approx(103.0, rel=1e-12)
+    assert lift_pt.value > committed_state.prev_trend
+    assert dataclasses.asdict(committed_state) == snapshot_before
+    assert committed_state == deepcopy_before
 
-    # Final closed bar evaluated from committed_state matches batch trend_magic exactly
+    # Closed bar retraces lower (up_t = 100 - 20/3 = 280/3 < 292/3): must hold 292/3, not 103.0
+    retrace_close = _make_bar(
+        bars[4].time,
+        105.0,
+        110.0,
+        100.0,
+        104.5,
+        is_closed=True,
+    )
     next_state, final_pt = step_trend_magic(
         committed_state,
-        bars[4],
+        retrace_close,
         cci_period=3,
         atr_period=3,
         atr_multiplier=1.0,
     )
-    batch_pts = trend_magic(bars[:5], cci_period=3, atr_period=3, atr_multiplier=1.0)
+    batch_pts = trend_magic(
+        [*bars[:4], retrace_close],
+        cci_period=3,
+        atr_period=3,
+        atr_multiplier=1.0,
+    )
+    assert final_pt is not None
     assert final_pt == batch_pts[-1]
-    assert next_state.last_bar_time == bars[4].time
+    assert final_pt.value == pytest.approx(292.0 / 3.0, rel=1e-12)
+    assert next_state.last_bar_time == retrace_close.time
 
 
 def test_trend_magic_rule_spec_validation_aliases_and_both_lwc_modes() -> None:

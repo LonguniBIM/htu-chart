@@ -5099,4 +5099,292 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().resetSettings();
     }
   });
+
+  it("filters Trend Magic 2-series legend values strictly by replayCursorTime on Bar Replay rewind (F08)", async () => {
+    /**
+     * Contract:
+     * When Bar Replay is active or rewound while useAgentStore retains cached Trend Magic
+     * 2-series outputs past replayCursorTime, ChartPane's legend must display only the value
+     * at/before replayCursorTime (4997.50) and never leak future regime values (5003.25).
+     * Defect caught: P1-001 / P2-F08-001 — renderLegendForBar, legend refresh effect, and JSX
+     * formatLegendText reading unfiltered activeAgentIndicators instead of replay-filtered outputs.
+     */
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000600, 4996),
+    ];
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000600,
+      count: 2,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars,
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|5m|0" },
+      indicatorsByPane: {
+        "pane-1": [
+          {
+            indicator_id: "agent-trend-magic-replay",
+            name: "Trend Magic Replay",
+            tier: "rule_spec",
+            spec_digest: "dig-tm-replay",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: 1700000600,
+            outputs: {
+              lines: [
+                {
+                  id: "tm-bull",
+                  name: "Trend Magic Replay (Bull)",
+                  kind: "trend_magic",
+                  pane: "main",
+                  color: "#2962ff",
+                  points: [
+                    { time: 1700000000, value: 4997.5 },
+                    { time: 1700000600, value: null },
+                  ],
+                },
+                {
+                  id: "tm-bear",
+                  name: "Trend Magic Replay (Bear)",
+                  kind: "trend_magic",
+                  pane: "main",
+                  color: "#ef5350",
+                  points: [
+                    { time: 1700000000, value: null },
+                    { time: 1700000600, value: 5003.25 },
+                  ],
+                },
+              ],
+              markers: [],
+              boxes: [],
+            },
+          },
+        ],
+      },
+    });
+    useChartSettingsStore.getState().patchSettings({
+      statusLine: {
+        ...useChartSettingsStore.getState().settings.statusLine,
+        showIndicatorValues: true,
+      },
+    });
+
+    try {
+      const { container } = render(
+        <ChartPane
+          pane={paneConfig}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={makeFakeWsClient()}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const legendEl = container.querySelector(".chart-pane__legend");
+      expect(legendEl?.textContent).toContain("5003.25");
+
+      // Enter Bar Replay at bar 0 (1700000000): legend must immediately drop future 5003.25 and show 4997.50
+      act(() => {
+        useReplayStore.getState().startReplayAtBar(
+          {
+            paneId: "pane-1",
+            contractId: "CON.F.US.MES.H26",
+            rootSymbol: "MES",
+            timeframe: "5m",
+            liveMode: false,
+          },
+          bars,
+          0,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(
+        useReplayStore.getState().session?.bars[useReplayStore.getState().session!.cursorIndex]?.time,
+      ).toBe(1700000000);
+      expect(legendEl?.textContent).toContain("4997.50");
+      expect(legendEl?.textContent).not.toContain("5003.25");
+
+      // Step forward to bar 1 (1700000600), then step back (rewind) to bar 0 (1700000000)
+      act(() => {
+        useReplayStore.getState().stepForward();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(legendEl?.textContent).toContain("5003.25");
+
+      act(() => {
+        useReplayStore.getState().stepBack();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(
+        useReplayStore.getState().session?.bars[useReplayStore.getState().session!.cursorIndex]?.time,
+      ).toBe(1700000000);
+      expect(legendEl?.textContent).toContain("4997.50");
+      expect(legendEl?.textContent).not.toContain("5003.25");
+    } finally {
+      useReplayStore.getState().reset();
+      useChartSettingsStore.getState().resetSettings();
+    }
+  });
+
+  it("alternates bullSeries and bearSeries values and { time } WhitespaceData gaps across multi-flip bull -> bear -> bull", async () => {
+    /**
+     * Contract:
+     * In disconnect_on_flip=true mode across multiple regime changes (bull -> bear -> bull),
+     * ChartPane emits alternating finite values and `{ time }` WhitespaceData gaps (without `value`
+     * property) on bullSeries and bearSeries, and renders the final bull regime value in the legend.
+     * Defect caught: WhitespaceData gaps retaining `value` or failing to alternate across bull->bear->bull flips.
+     */
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 4995),
+      makeBar(1700000600, 4994),
+      makeBar(1700000900, 5002),
+    ];
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000900,
+      count: 4,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars,
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|5m|0" },
+      indicatorsByPane: {
+        "pane-1": [
+          {
+            indicator_id: "agent-trend-magic-multiflip",
+            name: "Trend Magic MultiFlip",
+            tier: "rule_spec",
+            spec_digest: "dig-tm-multiflip",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: 1700000900,
+            outputs: {
+              lines: [
+                {
+                  id: "tm-bull",
+                  name: "Trend Magic MultiFlip (Bull)",
+                  kind: "trend_magic",
+                  pane: "main",
+                  color: "#2962ff",
+                  points: [
+                    { time: 1700000000, value: 4997.5 },
+                    { time: 1700000300, value: null },
+                    { time: 1700000600, value: null },
+                    { time: 1700000900, value: 4998.75 },
+                  ],
+                },
+                {
+                  id: "tm-bear",
+                  name: "Trend Magic MultiFlip (Bear)",
+                  kind: "trend_magic",
+                  pane: "main",
+                  color: "#ef5350",
+                  points: [
+                    { time: 1700000000, value: null },
+                    { time: 1700000300, value: 5003.25 },
+                    { time: 1700000600, value: 5002.0 },
+                    { time: 1700000900, value: null },
+                  ],
+                },
+              ],
+              markers: [],
+              boxes: [],
+            },
+          },
+        ],
+      },
+    });
+    useChartSettingsStore.getState().patchSettings({
+      statusLine: {
+        ...useChartSettingsStore.getState().settings.statusLine,
+        showIndicatorValues: true,
+      },
+    });
+
+    try {
+      const { container } = render(
+        <ChartPane
+          pane={paneConfig}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={makeFakeWsClient()}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const bullCall = lineSetData.mock.calls[0]![0] as Array<Record<string, unknown>>;
+      const bearCall = lineSetData.mock.calls[1]![0] as Array<Record<string, unknown>>;
+      expect(bullCall).toEqual([
+        { time: 1700000000, value: 4997.5 },
+        { time: 1700000300 },
+        { time: 1700000600 },
+        { time: 1700000900, value: 4998.75 },
+      ]);
+      expect("value" in bullCall[1]!).toBe(false);
+      expect("value" in bullCall[2]!).toBe(false);
+
+      expect(bearCall).toEqual([
+        { time: 1700000000 },
+        { time: 1700000300, value: 5003.25 },
+        { time: 1700000600, value: 5002.0 },
+        { time: 1700000900 },
+      ]);
+      expect("value" in bearCall[0]!).toBe(false);
+      expect("value" in bearCall[3]!).toBe(false);
+
+      const legendEl = container.querySelector(".chart-pane__legend");
+      expect(legendEl?.textContent).toContain("Trend Magic MultiFlip: 4998.75");
+    } finally {
+      useChartSettingsStore.getState().resetSettings();
+    }
+  });
 });
