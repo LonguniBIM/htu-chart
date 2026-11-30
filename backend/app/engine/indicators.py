@@ -100,6 +100,47 @@ class LiquiditySweepEvent:
         }
 
 
+@dataclass(frozen=True)
+class TrendMagicPoint:
+    """Strictly causal Trend Magic output point for bar i."""
+
+    time: int
+    value: float
+    is_bull: bool
+    cci: float
+    atr: float
+    up_t: float
+    down_t: float
+    flipped: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize TrendMagicPoint to a JSON-safe dictionary."""
+        return {
+            "time": self.time,
+            "value": self.value,
+            "is_bull": self.is_bull,
+            "cci": self.cci,
+            "atr": self.atr,
+            "up_t": self.up_t,
+            "down_t": self.down_t,
+            "flipped": self.flipped,
+        }
+
+
+@dataclass(frozen=True)
+class TrendMagicState:
+    """Immutable committed Trend Magic state snapshot after bar i - 1."""
+
+    prev_close: float | None = None
+    prev_atr: float | None = None
+    tr_window: tuple[float, ...] = ()
+    src_window: tuple[float, ...] = ()
+    bars_seen: int = 0
+    prev_trend: float | None = None
+    prev_is_bull: bool | None = None
+    last_bar_time: int | None = None
+
+
 def _validate_positive_int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
@@ -197,6 +238,163 @@ def session_vwap(bars: Sequence[OHLCVBar]) -> list[tuple[int, float]]:
         result.append((bar.time, vwap_val))
 
     return result
+
+
+def _validate_trend_magic_params(
+    *,
+    cci_period: int,
+    atr_period: int,
+    atr_multiplier: float,
+    use_typical_price: bool,
+    atr_smoothing: Literal["sma", "rma"],
+) -> tuple[int, int, float]:
+    cci_p = _validate_positive_int(cci_period, "cci_period")
+    atr_p = _validate_positive_int(atr_period, "atr_period")
+    mult = _coerce_finite_float(atr_multiplier, "atr_multiplier", exclusive_min=0.0)
+    if not isinstance(use_typical_price, bool):
+        raise ValueError(f"use_typical_price must be a bool, got {use_typical_price!r}")
+    if atr_smoothing not in {"sma", "rma"}:
+        raise ValueError(f"atr_smoothing must be 'sma' or 'rma', got {atr_smoothing!r}")
+    return cci_p, atr_p, mult
+
+
+def step_trend_magic(
+    state: TrendMagicState | None,
+    bar: OHLCVBar,
+    *,
+    cci_period: int = 20,
+    atr_period: int = 5,
+    atr_multiplier: float = 1.0,
+    use_typical_price: bool = False,
+    atr_smoothing: Literal["sma", "rma"] = "sma",
+) -> tuple[TrendMagicState, TrendMagicPoint | None]:
+    """Advance Trend Magic state purely by one bar without mutating prior state."""
+    cci_p, atr_p, mult = _validate_trend_magic_params(
+        cci_period=cci_period,
+        atr_period=atr_period,
+        atr_multiplier=atr_multiplier,
+        use_typical_price=use_typical_price,
+        atr_smoothing=atr_smoothing,
+    )
+    cur = TrendMagicState() if state is None else state
+    if not isinstance(cur, TrendMagicState):
+        raise ValueError("state must be TrendMagicState or None")
+    _validate_eval_bar(bar, label="bar", prev_time=cur.last_bar_time)
+
+    high = float(bar.high)
+    low = float(bar.low)
+    close = float(bar.close)
+
+    tr_t = (
+        (high - low)
+        if cur.prev_close is None
+        else max(high - low, abs(high - cur.prev_close), abs(low - cur.prev_close))
+    )
+    next_bars_seen = cur.bars_seen + 1
+    next_tr_window = (cur.tr_window + (tr_t,))[-atr_p:]
+
+    atr_t: float | None = None
+    if atr_smoothing == "sma":
+        if len(next_tr_window) == atr_p:
+            atr_t = sum(next_tr_window) / float(atr_p)
+    else:
+        if next_bars_seen == atr_p:
+            atr_t = sum(next_tr_window) / float(atr_p)
+        elif next_bars_seen > atr_p:
+            if cur.prev_atr is None:
+                raise ValueError("Invalid TrendMagicState: prev_atr is required for rma after seed")
+            atr_t = (cur.prev_atr * float(atr_p - 1) + tr_t) / float(atr_p)
+
+    src_t = (high + low + close) / 3.0 if use_typical_price else close
+    next_src_window = (cur.src_window + (src_t,))[-cci_p:]
+    cci_t: float | None = None
+    if len(next_src_window) == cci_p:
+        mean = sum(next_src_window) / float(cci_p)
+        md = sum(abs(x - mean) for x in next_src_window) / float(cci_p)
+        cci_t = 0.0 if md == 0.0 else (src_t - mean) / (0.015 * md)
+
+    point: TrendMagicPoint | None = None
+    next_trend = cur.prev_trend
+    next_is_bull = cur.prev_is_bull
+
+    if atr_t is not None and cci_t is not None:
+        up_t = low - atr_t * mult
+        down_t = high + atr_t * mult
+        is_bull = cci_t >= 0.0
+
+        if cur.prev_trend is None or cur.prev_is_bull is None:
+            magic = up_t if is_bull else down_t
+            flipped = False
+        elif is_bull != cur.prev_is_bull:
+            magic = up_t if is_bull else down_t
+            flipped = True
+        elif is_bull:
+            magic = max(up_t, cur.prev_trend)
+            flipped = False
+        else:
+            magic = min(down_t, cur.prev_trend)
+            flipped = False
+
+        point = TrendMagicPoint(
+            time=bar.time,
+            value=magic,
+            is_bull=is_bull,
+            cci=cci_t,
+            atr=atr_t,
+            up_t=up_t,
+            down_t=down_t,
+            flipped=flipped,
+        )
+        next_trend = magic
+        next_is_bull = is_bull
+
+    next_state = TrendMagicState(
+        prev_close=close,
+        prev_atr=atr_t,
+        tr_window=next_tr_window,
+        src_window=next_src_window,
+        bars_seen=next_bars_seen,
+        prev_trend=next_trend,
+        prev_is_bull=next_is_bull,
+        last_bar_time=bar.time,
+    )
+    return next_state, point
+
+
+def trend_magic(
+    bars: Sequence[OHLCVBar],
+    *,
+    cci_period: int = 20,
+    atr_period: int = 5,
+    atr_multiplier: float = 1.0,
+    use_typical_price: bool = False,
+    atr_smoothing: Literal["sma", "rma"] = "sma",
+) -> list[TrendMagicPoint]:
+    """Compute strictly causal TopstepX / LuxAlgo Trend Magic points across `bars`."""
+    _validate_trend_magic_params(
+        cci_period=cci_period,
+        atr_period=atr_period,
+        atr_multiplier=atr_multiplier,
+        use_typical_price=use_typical_price,
+        atr_smoothing=atr_smoothing,
+    )
+    _validate_eval_bars(bars)
+
+    state: TrendMagicState | None = None
+    points: list[TrendMagicPoint] = []
+    for bar in bars:
+        state, point = step_trend_magic(
+            state,
+            bar,
+            cci_period=cci_period,
+            atr_period=atr_period,
+            atr_multiplier=atr_multiplier,
+            use_typical_price=use_typical_price,
+            atr_smoothing=atr_smoothing,
+        )
+        if point is not None:
+            points.append(point)
+    return points
 
 
 def _validate_fvg_thresholds(min_gap_ticks: float, tick_size: float) -> float:
@@ -612,6 +810,70 @@ class PriceThresholdDetectionRule(BaseModel):
         return _coerce_finite_float(value, "level", exclusive_min=0.0)
 
 
+_TREND_MAGIC_CAMEL_ALIASES: tuple[tuple[str, str], ...] = (
+    ("cciPeriod", "cci_period"),
+    ("atrPeriod", "atr_period"),
+    ("atrMultiplier", "atr_multiplier"),
+    ("useTypicalPrice", "use_typical_price"),
+    ("atrSmoothing", "atr_smoothing"),
+    ("disconnectOnFlip", "disconnect_on_flip"),
+    ("bullColor", "bull_color"),
+    ("bearColor", "bear_color"),
+)
+
+
+class TrendMagicDetectionRule(BaseModel):
+    """Tier 1 TopstepX / LuxAlgo Trend Magic detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["trend_magic"]
+    cci_period: StrictInt = Field(default=20, ge=1, le=500)
+    atr_period: StrictInt = Field(default=5, ge=1, le=500)
+    atr_multiplier: float = 1.0
+    use_typical_price: StrictBool = False
+    atr_smoothing: Literal["sma", "rma"] = "sma"
+    disconnect_on_flip: StrictBool = False
+    bull_color: str | None = "#2962ff"
+    bear_color: str | None = "#ef5350"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_camel_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        copied = dict(data)
+        for camel, snake in _TREND_MAGIC_CAMEL_ALIASES:
+            if camel in copied:
+                if snake in copied:
+                    raise ValueError(
+                        f"Ambiguous TrendMagicDetectionRule field: specify either "
+                        f"{snake!r} or {camel!r}, not both"
+                    )
+                copied[snake] = copied.pop(camel)
+        return copied
+
+    @field_validator("atr_multiplier", mode="before")
+    @classmethod
+    def _check_atr_multiplier(cls, value: Any) -> float:
+        return _coerce_finite_float(
+            value,
+            "atr_multiplier",
+            exclusive_min=0.0,
+            max_value=100.0,
+        )
+
+    @field_validator("bull_color", mode="before")
+    @classmethod
+    def _check_bull_color(cls, value: Any) -> str | None:
+        return _validate_optional_color(value, "bull_color")
+
+    @field_validator("bear_color", mode="before")
+    @classmethod
+    def _check_bear_color(cls, value: Any) -> str | None:
+        return _validate_optional_color(value, "bear_color")
+
+
 DetectionRule = Annotated[
     FvgDetectionRule
     | OrderBlockDetectionRule
@@ -621,7 +883,8 @@ DetectionRule = Annotated[
     | SessionBreaksDetectionRule
     | RsiDetectionRule
     | EmaCrossoverDetectionRule
-    | PriceThresholdDetectionRule,
+    | PriceThresholdDetectionRule
+    | TrendMagicDetectionRule,
     Field(discriminator="kind"),
 ]
 
@@ -737,34 +1000,42 @@ def validate_rule_spec(raw: Mapping[str, Any]) -> RuleSpec:
         raise ValueError(str(exc)) from exc
 
 
+def _validate_eval_bar(
+    bar: OHLCVBar,
+    *,
+    label: str = "bar",
+    prev_time: int | None = None,
+) -> int:
+    if not isinstance(bar, OHLCVBar):
+        raise ValueError(f"{label} must be an OHLCVBar")
+    if isinstance(bar.time, bool) or not isinstance(bar.time, int):
+        raise ValueError(f"{label}.time must be an int")
+    if prev_time is not None and bar.time <= prev_time:
+        raise ValueError(
+            f"{label} timestamps must be strictly increasing: {bar.time} <= {prev_time}"
+        )
+    for fname in ("open", "high", "low", "close"):
+        val = getattr(bar, fname)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{label}.{fname} must be numeric")
+        fval = float(val)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ValueError(f"{label}.{fname} must be finite and > 0")
+    vol = bar.volume
+    if isinstance(vol, bool) or not isinstance(vol, (int, float)):
+        raise ValueError(f"{label}.volume must be numeric")
+    fvol = float(vol)
+    if not math.isfinite(fvol) or fvol < 0.0:
+        raise ValueError(f"{label}.volume must be finite and >= 0")
+    if float(bar.low) > float(bar.high):
+        raise ValueError(f"{label} has low > high")
+    return bar.time
+
+
 def _validate_eval_bars(bars: Sequence[OHLCVBar]) -> None:
     prev_time: int | None = None
     for idx, bar in enumerate(bars):
-        if not isinstance(bar, OHLCVBar):
-            raise ValueError(f"bars[{idx}] must be an OHLCVBar")
-        if isinstance(bar.time, bool) or not isinstance(bar.time, int):
-            raise ValueError(f"bars[{idx}].time must be an int")
-        if prev_time is not None and bar.time <= prev_time:
-            raise ValueError(
-                f"bars timestamps must be strictly increasing at index {idx}: "
-                f"{bar.time} <= {prev_time}"
-            )
-        prev_time = bar.time
-        for fname in ("open", "high", "low", "close"):
-            val = getattr(bar, fname)
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                raise ValueError(f"bars[{idx}].{fname} must be numeric")
-            fval = float(val)
-            if not math.isfinite(fval) or fval <= 0.0:
-                raise ValueError(f"bars[{idx}].{fname} must be finite and > 0")
-        vol = bar.volume
-        if isinstance(vol, bool) or not isinstance(vol, (int, float)):
-            raise ValueError(f"bars[{idx}].volume must be numeric")
-        fvol = float(vol)
-        if not math.isfinite(fvol) or fvol < 0.0:
-            raise ValueError(f"bars[{idx}].volume must be finite and >= 0")
-        if float(bar.low) > float(bar.high):
-            raise ValueError(f"bars[{idx}] has low > high")
+        prev_time = _validate_eval_bar(bar, label=f"bars[{idx}]", prev_time=prev_time)
 
 
 def _extend_zone_causally(
@@ -1234,6 +1505,68 @@ def evaluate_rule_spec(
                 },
             }
         )
+
+    elif isinstance(rule, TrendMagicDetectionRule):
+        tm_points = trend_magic(
+            eval_bars,
+            cci_period=rule.cci_period,
+            atr_period=rule.atr_period,
+            atr_multiplier=rule.atr_multiplier,
+            use_typical_price=rule.use_typical_price,
+            atr_smoothing=rule.atr_smoothing,
+        )
+        bull_color = rule.bull_color or str(resolved.style.get("bull_color") or "#2962ff")
+        bear_color = rule.bear_color or str(resolved.style.get("bear_color") or "#ef5350")
+        base_id = resolved.indicator_id or f"trend-magic-{rule.cci_period}-{rule.atr_period}"
+        if not rule.disconnect_on_flip:
+            lines.append(
+                {
+                    "id": base_id,
+                    "name": resolved.name,
+                    "kind": "trend_magic",
+                    "pane": "main",
+                    "color": bull_color,
+                    "points": [
+                        {
+                            "time": pt.time,
+                            "value": pt.value,
+                            "color": bull_color if pt.is_bull else bear_color,
+                        }
+                        for pt in tm_points
+                    ],
+                }
+            )
+        else:
+            lines.append(
+                {
+                    "id": f"{base_id}-bull",
+                    "name": f"{resolved.name} (Bull)",
+                    "kind": "trend_magic",
+                    "pane": "main",
+                    "color": bull_color,
+                    "points": [
+                        {"time": pt.time, "value": pt.value}
+                        if pt.is_bull
+                        else {"time": pt.time, "value": None}
+                        for pt in tm_points
+                    ],
+                }
+            )
+            lines.append(
+                {
+                    "id": f"{base_id}-bear",
+                    "name": f"{resolved.name} (Bear)",
+                    "kind": "trend_magic",
+                    "pane": "main",
+                    "color": bear_color,
+                    "points": [
+                        {"time": pt.time, "value": pt.value}
+                        if not pt.is_bull
+                        else {"time": pt.time, "value": None}
+                        for pt in tm_points
+                    ],
+                }
+            )
 
     return {
         "lines": lines,

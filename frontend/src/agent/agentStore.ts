@@ -53,6 +53,7 @@ export type AgentRulePresetKey =
   | "ema"
   | "session_vwap"
   | "session_breaks"
+  | "trend_magic"
   | "rsi"
   | "ema_crossover"
   | "price_threshold";
@@ -150,6 +151,25 @@ export const AGENT_RULE_PRESETS: Record<AgentRulePresetKey, AgentRuleSpec> = {
     detection_rule: {
       kind: "session_breaks",
       color: "#3b82f6",
+    },
+  },
+  trend_magic: {
+    spec_version: "1.0",
+    indicator_id: "agent-trend-magic-20-5",
+    name: "Trend Magic (20, 5, 1.0)",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "trend_magic",
+      cci_period: 20,
+      atr_period: 5,
+      atr_multiplier: 1.0,
+      use_typical_price: false,
+      atr_smoothing: "sma",
+      disconnect_on_flip: false,
+      bull_color: "#2962ff",
+      bear_color: "#ef5350",
     },
   },
   rsi: {

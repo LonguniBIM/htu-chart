@@ -13,10 +13,12 @@ import {
   type IRange,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
+  type LineData,
   type MouseEventParams,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
+  type WhitespaceData,
 } from "lightweight-charts";
 import {
   filterAgentOutputsByReplayCursor,
@@ -33,6 +35,7 @@ import {
   isLiveWsTimeframe,
   parseCustomInterval,
   type AgentActiveIndicator,
+  type AgentIndicatorLinePoint,
   type AgentOverlayBox,
   type AgentVisibleTimeRange,
   type BarsQuality,
@@ -216,10 +219,19 @@ function formatLegendText(
     for (const ind of options.indicators) {
       let indLabel = statusLine.showIndicatorTitles ? ind.name : "";
       if (statusLine.showIndicatorValues) {
-        const lastLine = ind.outputs.lines[0];
-        const lastPt = lastLine?.points[lastLine.points.length - 1];
-        if (lastPt !== undefined && Number.isFinite(lastPt.value)) {
-          indLabel = indLabel ? `${indLabel}: ${lastPt.value.toFixed(digits)}` : lastPt.value.toFixed(digits);
+        let activePt: { time: number; value: number } | null = null;
+        for (const line of ind.outputs.lines) {
+          for (const pt of line.points) {
+            if (typeof pt.value === "number" && Number.isFinite(pt.value)) {
+              if (activePt === null || pt.time >= activePt.time) {
+                activePt = { time: pt.time, value: pt.value };
+              }
+            }
+          }
+        }
+        if (activePt !== null) {
+          const formattedVal = activePt.value.toFixed(digits);
+          indLabel = indLabel ? `${indLabel}: ${formattedVal}` : formattedVal;
         }
       }
       if (indLabel) {
@@ -3068,7 +3080,7 @@ export function ChartPane({
       color: string;
       pane: string;
       isPreview: boolean;
-      points: readonly { time: number; value: number }[];
+      points: readonly AgentIndicatorLinePoint[];
     }> = [];
     for (const { indicator, outputs } of filteredActiveAgentOutputs) {
       for (const line of outputs.lines) {
@@ -3124,13 +3136,27 @@ export function ChartPane({
           });
         }
         agentSeriesMap.set(item.key, lineSeries);
+      } else if (typeof lineSeries.applyOptions === "function") {
+        lineSeries.applyOptions({
+          color: item.color,
+          title: item.title,
+        });
       }
-      lineSeries.setData(
-        item.points.map((pt) => ({
-          time: pt.time as UTCTimestamp,
-          value: pt.value,
-        })),
-      );
+      const seriesData: Array<LineData<Time> | WhitespaceData<Time>> = item.points.map((pt) => {
+        if (
+          pt.value === null ||
+          pt.value === undefined ||
+          typeof pt.value !== "number" ||
+          !Number.isFinite(pt.value)
+        ) {
+          return { time: pt.time as UTCTimestamp };
+        }
+        const trimmedColor = typeof pt.color === "string" ? pt.color.trim() : "";
+        return trimmedColor
+          ? { time: pt.time as UTCTimestamp, value: pt.value, color: trimmedColor }
+          : { time: pt.time as UTCTimestamp, value: pt.value };
+      });
+      lineSeries.setData(seriesData);
     }
   }, [
     agentIndicatorsForPane,

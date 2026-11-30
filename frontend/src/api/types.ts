@@ -809,6 +809,17 @@ export type AgentDetectionRule =
       field?: "open" | "high" | "low" | "close" | undefined;
       op: "gt" | "gte" | "lt" | "lte" | "crosses_above" | "crosses_below";
       level: number;
+    }
+  | {
+      kind: "trend_magic";
+      cci_period?: number | undefined;
+      atr_period?: number | undefined;
+      atr_multiplier?: number | undefined;
+      use_typical_price?: boolean | undefined;
+      atr_smoothing?: "sma" | "rma" | undefined;
+      disconnect_on_flip?: boolean | undefined;
+      bull_color?: string | null | undefined;
+      bear_color?: string | null | undefined;
     };
 
 export interface AgentZoneCoordinatesSpec {
@@ -837,7 +848,8 @@ export interface AgentRuleSpec {
 
 export interface AgentIndicatorLinePoint {
   time: number;
-  value: number;
+  value: number | null;
+  color?: string | undefined;
 }
 
 export interface AgentIndicatorLine {

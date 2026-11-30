@@ -464,11 +464,12 @@ def _validate_timestamp(
     return value
 
 
-def _validate_sandbox_output(
+def validate_and_normalize_sandbox_output(
     raw_stdout: bytes,
     *,
     max_allowed_time: int | None,
 ) -> dict[str, Any]:
+    """Validate and normalize Tier-2 sandbox JSON output with F08 causality and LWC point parity."""
     try:
         text = raw_stdout.decode("utf-8").strip()
     except UnicodeDecodeError as exc:
@@ -512,11 +513,30 @@ def _validate_sandbox_output(
                 f"lines[{idx}].points[{pidx}].time",
                 max_allowed_time=max_allowed_time,
             )
+            raw_val = pt.get("value")
+            if raw_val is None:
+                clean_pts.append({"time": pt_time, "value": None})
+                continue
+
             pt_val = _validate_finite_float(
-                pt.get("value"),
+                raw_val,
                 f"lines[{idx}].points[{pidx}].value",
             )
-            clean_pts.append({"time": pt_time, "value": pt_val})
+            clean_pt: dict[str, Any] = {"time": pt_time, "value": pt_val}
+            if "color" in pt and pt.get("color") is not None:
+                raw_color = pt.get("color")
+                if not isinstance(raw_color, str):
+                    raise SandboxValidationError(
+                        f"lines[{idx}].points[{pidx}].color must be a string"
+                    )
+                cleaned_color = raw_color.strip()
+                if not cleaned_color or len(cleaned_color) > 64:
+                    raise SandboxValidationError(
+                        f"lines[{idx}].points[{pidx}].color must be "
+                        "1..64 non-whitespace characters"
+                    )
+                clean_pt["color"] = cleaned_color
+            clean_pts.append(clean_pt)
         line_out: dict[str, Any] = {
             "id": str(line.get("id") or f"custom-line-{idx}"),
             "name": str(line.get("name") or f"Custom Line {idx + 1}"),
@@ -597,6 +617,9 @@ def _validate_sandbox_output(
             f"Sandbox output contains non-JSON-serializable values: {exc}"
         ) from exc
     return normalized
+
+
+_validate_sandbox_output = validate_and_normalize_sandbox_output
 
 
 class SandboxRunner:
@@ -842,7 +865,7 @@ class SandboxRunner:
         if effective_max_time is None and bars:
             effective_max_time = max(b.time for b in bars)
 
-        return _validate_sandbox_output(
+        return validate_and_normalize_sandbox_output(
             exec_result.stdout,
             max_allowed_time=effective_max_time,
         )

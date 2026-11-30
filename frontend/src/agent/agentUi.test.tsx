@@ -37,6 +37,7 @@ import { App } from "../App";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { useBacktestStore } from "../backtest/backtestStore";
 import { ChartPane } from "../chart/ChartPane";
+import { useChartSettingsStore } from "../chart/chartSettingsStore";
 import { PaneFetchCoordinator } from "../chart/fetchGuard";
 import { TopToolbar } from "../layout/TopToolbar";
 import { useReplayStore } from "../replay/replayStore";
@@ -57,6 +58,7 @@ const candleSetData = vi.fn();
 const volumeSetData = vi.fn();
 const lineSetData = vi.fn();
 const lineApplyOptions = vi.fn();
+const lineSeriesApplyOptions = vi.fn();
 const lineAddSeriesMock = vi.fn();
 const removeSeriesMock = vi.fn();
 const setMarkersMock = vi.fn();
@@ -139,6 +141,7 @@ vi.mock("lightweight-charts", () => {
             lineAddSeriesMock(options);
             return {
               setData: lineSetData,
+              applyOptions: lineSeriesApplyOptions,
               priceScale: () => ({ applyOptions: lineApplyOptions }),
             };
           }
@@ -468,9 +471,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("provides all 9 Tier 1 RuleSpec presets and filters outputs strictly by replayCursorTime", () => {
+  it("provides all 10 Tier 1 RuleSpec presets and filters outputs strictly by replayCursorTime", () => {
     /**
-     * Contract: AGENT_RULE_PRESETS covers all 9 backend RuleSpec detection_rule.kind values with
+     * Contract: AGENT_RULE_PRESETS covers all 10 backend RuleSpec detection_rule.kind values with
      * spec_version='1.0', and filterAgentOutputsByReplayCursor clamps lines, markers, and boxes
      * strictly at cursorTime without future leakage.
      * Defect caught: Missing preset rule kinds or future FVG/OB/RSI points leaking into replay view.
@@ -483,10 +486,22 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       "ema",
       "session_vwap",
       "session_breaks",
+      "trend_magic",
       "rsi",
       "ema_crossover",
       "price_threshold",
     ]);
+    expect(AGENT_RULE_PRESETS.trend_magic.detection_rule).toEqual({
+      kind: "trend_magic",
+      cci_period: 20,
+      atr_period: 5,
+      atr_multiplier: 1.0,
+      use_typical_price: false,
+      atr_smoothing: "sma",
+      disconnect_on_flip: false,
+      bull_color: "#2962ff",
+      bear_color: "#ef5350",
+    });
     for (const spec of Object.values(AGENT_RULE_PRESETS)) {
       expect(spec.spec_version).toBe("1.0");
     }
@@ -4850,5 +4865,238 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(useAgentStore.getState().indicatorsByPane["pane-1"]?.map((i) => i.indicator_id)).toEqual([
       "mes-ok",
     ]);
+  });
+
+  it("renders Trend Magic preset in AgentPanel and LWC per-point colors, WhitespaceData gaps, and legend values in ChartPane", async () => {
+    /**
+     * Contract:
+     * 1. AgentPanel exposes the Trend Magic (20, 5, 1.0) Rule Spec preset.
+     * 2. ChartPane preserves per-point `color` on LineData, updates existing series options via
+     *    applyOptions, emits `{ time }` WhitespaceData (no `value` property) when `value === null`,
+     *    and formatLegendText displays the active finite value across lines even when lines[0] ends
+     *    on `value: null`.
+     * Defect caught: Stripped per-point colors, `value: null` passed to LWC instead of WhitespaceData,
+     * stale series options on reuse, or blank legend text in disconnect_on_flip=true mode.
+     */
+    useAgentStore.setState({ isOpen: true });
+    render(
+      <AgentPanel
+        activeTarget={TARGET_PANE_1}
+        activeDrawingScope={{
+          symbol: "MES",
+          contractId: "CON.F.US.MES.H26",
+          paneId: "pane-1",
+        }}
+        statusData={{ connected: true, live: false, agent: { enabled: true, custom_code_enabled: false } }}
+      />,
+    );
+
+    const presetSelect = screen.getByLabelText("Rule Spec Preset") as HTMLSelectElement;
+    expect(screen.getByRole("option", { name: "Trend Magic (20, 5, 1.0)" })).toBeTruthy();
+    fireEvent.change(presetSelect, { target: { value: "trend_magic" } });
+    expect(useAgentStore.getState().selectedPreset).toBe("trend_magic");
+    expect(JSON.parse(useAgentStore.getState().ruleSpecText).detection_rule.kind).toBe("trend_magic");
+    cleanup();
+
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 5004),
+      makeBar(1700000600, 4996),
+    ];
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000600,
+      count: 3,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars,
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|5m|0" },
+      indicatorsByPane: {
+        "pane-1": [
+          {
+            indicator_id: "agent-trend-magic-20-5",
+            name: "Trend Magic",
+            tier: "rule_spec",
+            spec_digest: "dig-tm-1",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: 1700000600,
+            outputs: {
+              lines: [
+                {
+                  id: "tm-single",
+                  name: "Trend Magic",
+                  kind: "trend_magic",
+                  pane: "main",
+                  color: "#2962ff",
+                  points: [
+                    { time: 1700000000, value: 4997.5, color: "#2962ff" },
+                    { time: 1700000300, value: 4999.0, color: "#2962ff" },
+                    { time: 1700000600, value: 5003.25, color: "#ef5350" },
+                  ],
+                },
+              ],
+              markers: [],
+              boxes: [],
+            },
+          },
+        ],
+      },
+    });
+    useChartSettingsStore.getState().patchSettings({
+      statusLine: {
+        ...useChartSettingsStore.getState().settings.statusLine,
+        showIndicatorValues: true,
+      },
+    });
+
+    try {
+      const { container } = render(
+        <ChartPane
+          pane={paneConfig}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={makeFakeWsClient()}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(lineSetData).toHaveBeenLastCalledWith([
+        { time: 1700000000, value: 4997.5, color: "#2962ff" },
+        { time: 1700000300, value: 4999.0, color: "#2962ff" },
+        { time: 1700000600, value: 5003.25, color: "#ef5350" },
+      ]);
+
+      // Update the same single-series line in place -> applyOptions updates color & title
+      lineSetData.mockClear();
+      lineSeriesApplyOptions.mockClear();
+      act(() => {
+        useAgentStore.setState({
+          indicatorsByPane: {
+            "pane-1": [
+              {
+                indicator_id: "agent-trend-magic-20-5",
+                name: "Trend Magic Updated",
+                tier: "rule_spec",
+                spec_digest: "dig-tm-1b",
+                confirmation_timing: "on_bar_close",
+                repaint_allowed: false,
+                applied_at_utc: 1700000610,
+                outputs: {
+                  lines: [
+                    {
+                      id: "tm-single",
+                      name: "Trend Magic Updated",
+                      kind: "trend_magic",
+                      pane: "main",
+                      color: "#00aa88",
+                      points: [{ time: 1700000600, value: 5004.0, color: "#00aa88" }],
+                    },
+                  ],
+                  markers: [],
+                  boxes: [],
+                },
+              },
+            ],
+          },
+        });
+      });
+      expect(lineSeriesApplyOptions).toHaveBeenCalledWith({
+        color: "#00aa88",
+        title: "Trend Magic Updated",
+      });
+
+      // Switch to disconnect_on_flip=true 2-series with WhitespaceData (`value: null`) gaps
+      lineSetData.mockClear();
+      act(() => {
+        useAgentStore.setState({
+          indicatorsByPane: {
+            "pane-1": [
+              {
+                indicator_id: "agent-trend-magic-split",
+                name: "Trend Magic Split",
+                tier: "rule_spec",
+                spec_digest: "dig-tm-2",
+                confirmation_timing: "on_bar_close",
+                repaint_allowed: false,
+                applied_at_utc: 1700000620,
+                outputs: {
+                  lines: [
+                    {
+                      id: "tm-bull",
+                      name: "Trend Magic Split (Bull)",
+                      kind: "trend_magic",
+                      pane: "main",
+                      color: "#2962ff",
+                      points: [
+                        { time: 1700000000, value: 4997.5 },
+                        { time: 1700000300, value: 4999.0 },
+                        { time: 1700000600, value: null },
+                      ],
+                    },
+                    {
+                      id: "tm-bear",
+                      name: "Trend Magic Split (Bear)",
+                      kind: "trend_magic",
+                      pane: "main",
+                      color: "#ef5350",
+                      points: [
+                        { time: 1700000000, value: null },
+                        { time: 1700000300, value: null },
+                        { time: 1700000600, value: 5003.25 },
+                      ],
+                    },
+                  ],
+                  markers: [],
+                  boxes: [],
+                },
+              },
+            ],
+          },
+        });
+      });
+
+      const bullCall = lineSetData.mock.calls[0]![0] as Array<Record<string, unknown>>;
+      const bearCall = lineSetData.mock.calls[1]![0] as Array<Record<string, unknown>>;
+      expect(bullCall).toEqual([
+        { time: 1700000000, value: 4997.5 },
+        { time: 1700000300, value: 4999.0 },
+        { time: 1700000600 },
+      ]);
+      expect("value" in bullCall[2]!).toBe(false);
+      expect(bearCall).toEqual([
+        { time: 1700000000 },
+        { time: 1700000300 },
+        { time: 1700000600, value: 5003.25 },
+      ]);
+      expect("value" in bearCall[0]!).toBe(false);
+
+      // Legend must display active finite value from lines[1] even though lines[0] ends on null
+      const legendEl = container.querySelector(".chart-pane__legend");
+      expect(legendEl?.textContent).toContain("Trend Magic Split: 5003.25");
+    } finally {
+      useChartSettingsStore.getState().resetSettings();
+    }
   });
 });
