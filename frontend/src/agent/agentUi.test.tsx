@@ -496,9 +496,10 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       cci_period: 20,
       atr_period: 5,
       atr_multiplier: 1.0,
-      use_typical_price: false,
+      use_typical_price: true,
       atr_smoothing: "sma",
       disconnect_on_flip: false,
+      reset_on_flip: false,
       bull_color: "#2962ff",
       bear_color: "#ef5350",
     });
@@ -1374,9 +1375,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(snap.projectedAgentBoxes[1]!.box.isPreview).toBe(true);
     expect(snap.projectedAgentBoxes[1]!.yMid).toBeNull();
 
-    // Oscillator line uses dedicated 'agent-oscillator' priceScaleId + margins
+    // Oscillator line uses dedicated 'agent-oscillator' priceScaleId + margins, no title banner or right-axis pill
     expect(lineAddSeriesMock).toHaveBeenCalledWith(
-      expect.objectContaining({ priceScaleId: "agent-oscillator" }),
+      expect.objectContaining({
+        priceScaleId: "agent-oscillator",
+        title: "",
+        lastValueVisible: false,
+      }),
     );
     expect(lineApplyOptions).toHaveBeenCalledWith({
       scaleMargins: { top: 0.72, bottom: 0.04 },
@@ -4982,13 +4987,20 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         await Promise.resolve();
       });
 
+      expect(lineAddSeriesMock).toHaveBeenCalledWith({
+        color: "#ef5350",
+        lineWidth: 2,
+        title: "",
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
       expect(lineSetData).toHaveBeenLastCalledWith([
         { time: 1700000000, value: 4997.5, color: "#2962ff" },
         { time: 1700000300, value: 4999.0, color: "#2962ff" },
         { time: 1700000600, value: 5003.25, color: "#ef5350" },
       ]);
 
-      // Update the same single-series line in place -> applyOptions updates color & title
+      // Update the same single-series line in place -> applyOptions updates active color, empty title, and lastValueVisible
       lineSetData.mockClear();
       lineSeriesApplyOptions.mockClear();
       act(() => {
@@ -5024,11 +5036,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       });
       expect(lineSeriesApplyOptions).toHaveBeenCalledWith({
         color: "#00aa88",
-        title: "Trend Magic Updated",
+        title: "",
+        lastValueVisible: true,
       });
 
       // Switch to disconnect_on_flip=true 2-series with WhitespaceData (`value: null`) gaps
       lineSetData.mockClear();
+      lineAddSeriesMock.mockClear();
       act(() => {
         useAgentStore.setState({
           indicatorsByPane: {
@@ -5077,6 +5091,21 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         });
       });
 
+      expect(lineAddSeriesMock).toHaveBeenNthCalledWith(1, {
+        color: "#2962ff",
+        lineWidth: 2,
+        title: "",
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      expect(lineAddSeriesMock).toHaveBeenNthCalledWith(2, {
+        color: "#ef5350",
+        lineWidth: 2,
+        title: "",
+        priceLineVisible: false,
+        lastValueVisible: true,
+      });
+
       const bullCall = lineSetData.mock.calls[0]![0] as Array<Record<string, unknown>>;
       const bearCall = lineSetData.mock.calls[1]![0] as Array<Record<string, unknown>>;
       expect(bullCall).toEqual([
@@ -5095,6 +5124,94 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       // Legend must display active finite value from lines[1] even though lines[0] ends on null
       const legendEl = container.querySelector(".chart-pane__legend");
       expect(legendEl?.textContent).toContain("Trend Magic Split: 5003.25");
+
+      // Reusing 2-series across a bear->bull flip toggles lastValueVisible via applyOptions,
+      // and preview lines always stay lastValueVisible=false with title="".
+      lineSeriesApplyOptions.mockClear();
+      lineAddSeriesMock.mockClear();
+      act(() => {
+        useAgentStore.setState({
+          indicatorsByPane: {
+            "pane-1": [
+              {
+                indicator_id: "agent-trend-magic-split",
+                name: "Trend Magic Split",
+                tier: "rule_spec",
+                spec_digest: "dig-tm-3",
+                confirmation_timing: "on_bar_close",
+                repaint_allowed: false,
+                applied_at_utc: 1700000630,
+                outputs: {
+                  lines: [
+                    {
+                      id: "tm-bull",
+                      name: "Trend Magic Split (Bull)",
+                      kind: "trend_magic",
+                      pane: "main",
+                      color: "#2962ff",
+                      points: [{ time: 1700000600, value: 5004.5 }],
+                    },
+                    {
+                      id: "tm-bear",
+                      name: "Trend Magic Split (Bear)",
+                      kind: "trend_magic",
+                      pane: "main",
+                      color: "#ef5350",
+                      points: [{ time: 1700000600, value: null }],
+                    },
+                  ],
+                  markers: [],
+                  boxes: [],
+                },
+              },
+            ],
+          },
+          showPreview: true,
+          previewResult: {
+            preview_token: "prev-tm",
+            spec_digest: "dig-tm-prev",
+            tier: "rule_spec",
+            workspace_id: "default",
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            contract_id: "CON.F.US.MES.H26",
+            timeframe: "5m",
+            bar_count: 3,
+            replay_cursor_time: null,
+            lines: [
+              {
+                id: "tm-preview",
+                name: "TM Preview",
+                kind: "trend_magic",
+                pane: "main",
+                color: "#2962ff",
+                points: [{ time: 1700000600, value: 5001.0, color: "#2962ff" }],
+              },
+            ],
+            markers: [],
+            boxes: [],
+            drawing_candidates: [],
+          },
+        });
+      });
+      expect(lineSeriesApplyOptions).toHaveBeenNthCalledWith(1, {
+        color: "#2962ff",
+        title: "",
+        lastValueVisible: true,
+      });
+      expect(lineSeriesApplyOptions).toHaveBeenNthCalledWith(2, {
+        color: "#ef5350",
+        title: "",
+        lastValueVisible: false,
+      });
+      expect(lineAddSeriesMock).toHaveBeenCalledWith({
+        color: "#2962ff",
+        lineWidth: 1,
+        lineStyle: 2,
+        title: "",
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
     } finally {
       useChartSettingsStore.getState().resetSettings();
     }

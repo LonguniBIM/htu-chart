@@ -15,6 +15,7 @@ from argon2 import PasswordHasher
 from app.agent.sandbox import SandboxValidationError, validate_and_normalize_sandbox_output
 from app.config import Settings
 from app.engine.indicators import (
+    TrendMagicDetectionRule,
     TrendMagicPoint,
     TrendMagicState,
     evaluate_rule_spec,
@@ -70,10 +71,10 @@ def _regime_bars() -> list[OHLCVBar]:
 
 
 def test_trend_magic_sma_close_hand_computed_ratchet_and_flip_parity() -> None:
-    """Contract: trend_magic matches hand-computed SMA ATR, 0.015*MD CCI, ratchets, and flips.
+    """Contract: trend_magic(..., reset_on_flip=True) matches SMA ATR, CCI, and jump flips.
 
     Defect caught: Wrong TR/ATR SMA or CCI scaling, missing ratchet clamp in same regime,
-    or erroneously applying max/min ratchet clamping across a regime flip.
+    or ignoring opt-in reset_on_flip=True jump-on-flip behavior.
     """
     bars = _regime_bars()
     pts = trend_magic(
@@ -83,6 +84,7 @@ def test_trend_magic_sma_close_hand_computed_ratchet_and_flip_parity() -> None:
         atr_multiplier=1.0,
         use_typical_price=False,
         atr_smoothing="sma",
+        reset_on_flip=True,
     )
 
     assert len(pts) == 7  # starts at max(3, 3) - 1 = index 2
@@ -187,6 +189,9 @@ def test_trend_magic_rma_typical_price_zero_md_and_param_validation() -> None:
     bad_smoothing: Any = "ema"
     with pytest.raises(ValueError):
         trend_magic([], atr_smoothing=bad_smoothing)
+    bad_reset: Any = "false"
+    with pytest.raises(ValueError):
+        trend_magic([], reset_on_flip=bad_reset)
 
 
 def test_step_trend_magic_forming_bar_purity_and_timestamp_guard() -> None:
@@ -223,10 +228,10 @@ def test_step_trend_magic_forming_bar_purity_and_timestamp_guard() -> None:
     assert committed_state.prev_trend == pytest.approx(292.0 / 3.0, rel=1e-12)
     forming_lift = _make_bar(
         bars[4].time,
-        105.0,
-        110.0,
+        108.5,
+        116.0,
         108.0,
-        109.0,
+        115.0,
         is_closed=False,
     )
     _, lift_pt = step_trend_magic(
@@ -237,8 +242,8 @@ def test_step_trend_magic_forming_bar_purity_and_timestamp_guard() -> None:
         atr_multiplier=1.0,
     )
     assert lift_pt is not None
-    assert lift_pt.up_t == pytest.approx(103.0, rel=1e-12)
-    assert lift_pt.value == pytest.approx(103.0, rel=1e-12)
+    assert lift_pt.up_t == pytest.approx(101.0, rel=1e-12)
+    assert lift_pt.value == pytest.approx(101.0, rel=1e-12)
     assert lift_pt.value > committed_state.prev_trend
     assert dataclasses.asdict(committed_state) == snapshot_before
     assert committed_state == deepcopy_before
@@ -289,6 +294,7 @@ def test_trend_magic_rule_spec_validation_aliases_and_both_lwc_modes() -> None:
                 "useTypicalPrice": False,
                 "atrSmoothing": "sma",
                 "disconnectOnFlip": False,
+                "resetOnFlip": True,
                 "bullColor": " #00aa88 ",
                 "bearColor": " #ff3355 ",
             },
@@ -297,10 +303,11 @@ def test_trend_magic_rule_spec_validation_aliases_and_both_lwc_modes() -> None:
     dumped = camel_spec.to_dict()["detection_rule"]
     assert dumped["cci_period"] == 3
     assert dumped["atr_period"] == 3
+    assert dumped["reset_on_flip"] is True
     assert dumped["bull_color"] == "#00aa88"
     assert dumped["bear_color"] == "#ff3355"
 
-    # Reject ambiguous dual camelCase + snake_case keys
+    # Reject ambiguous dual camelCase + snake_case keys (including reset_on_flip / resetOnFlip)
     with pytest.raises(ValueError, match="Ambiguous"):
         validate_rule_spec(
             {
@@ -309,6 +316,17 @@ def test_trend_magic_rule_spec_validation_aliases_and_both_lwc_modes() -> None:
                     "kind": "trend_magic",
                     "cci_period": 20,
                     "cciPeriod": 14,
+                },
+            }
+        )
+    with pytest.raises(ValueError, match="Ambiguous"):
+        validate_rule_spec(
+            {
+                "name": "Ambiguous reset",
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "reset_on_flip": False,
+                    "resetOnFlip": True,
                 },
             }
         )
@@ -329,6 +347,10 @@ def test_trend_magic_rule_spec_validation_aliases_and_both_lwc_modes() -> None:
     assert line["kind"] == "trend_magic"
     assert line["pane"] == "main"
     assert line["color"] == "#00aa88"
+    assert [p["value"] for p in line["points"]] == pytest.approx(
+        [292.0 / 3.0, 292.0 / 3.0, 298.0 / 3.0, 113.0, 113.0, 110.0, 259.0 / 3.0],
+        rel=1e-12,
+    )
     assert [p["color"] for p in line["points"]] == [
         "#00aa88",
         "#00aa88",
@@ -515,7 +537,10 @@ async def test_trend_magic_mcp_workflow_respects_bar_replay_causality(tmp_path: 
             split_lines = p2["structuredContent"]["lines"]
             assert len(split_lines) == 2
             assert split_lines[0]["points"][-1] == {"time": cursor_time, "value": None}
-            assert split_lines[1]["points"][-1] == {"time": cursor_time, "value": 113.0}
+            assert split_lines[1]["points"][-1] == {
+                "time": cursor_time,
+                "value": pytest.approx(298.0 / 3.0, rel=1e-12),
+            }
     finally:
         await tg_client.aclose()
         await upstream.aclose()
@@ -584,3 +609,57 @@ def test_sandbox_output_parity_supports_whitespace_and_per_point_color() -> None
             json.dumps(future_ws).encode("utf-8"),
             max_allowed_time=BASE_TS + 600,
         )
+
+
+def test_trend_magic_topstepx_default_parity() -> None:
+    """Contract: Default Trend Magic matches TopstepX hlc3 + unconditional ratchet + tail color.
+
+    Defect caught: Defaulting use_typical_price=False, resetting magic to up_t/down_t on flip
+    instead of holding prev_trend flat across bull<->bear transitions, or leaving single-series
+    top-level line color stuck on bull_color when the terminal bar is bearish.
+    """
+    default_rule = TrendMagicDetectionRule(kind="trend_magic")
+    assert default_rule.use_typical_price is True
+
+    bars = [*_regime_bars(), _make_bar(BASE_TS + 9 * 300, 102.0, 102.0, 93.0, 94.0)]
+    pts = trend_magic(bars, cci_period=3, atr_period=3)
+    assert len(pts) == 8
+
+    # Defaults to hlc3 Typical Price (bar 3 CCI is 400/11 under hlc3 vs 80.0 under close)
+    assert pts[1].cci == pytest.approx(400.0 / 11.0, rel=1e-12)
+    assert pts[6].cci == pytest.approx(200.0 / 13.0, rel=1e-12)
+
+    # Bar 4 establishes prev_trend = 298/3; bars 5..9 flip bull->bear (down_t=113 > 298/3),
+    # bear->bull (up_t=259/3 < 298/3), and bull->bear (down_t=110 > 298/3), holding flat at 298/3.
+    expected_prev_trend = 298.0 / 3.0
+    assert pts[2].value == pytest.approx(expected_prev_trend, rel=1e-12)
+    assert pts[3].is_bull is False
+    assert pts[3].flipped is True
+    assert pts[3].down_t == pytest.approx(113.0, rel=1e-12)
+    assert pts[3].value == pytest.approx(expected_prev_trend, rel=1e-12)
+
+    assert pts[6].is_bull is True
+    assert pts[6].flipped is True
+    assert pts[6].up_t == pytest.approx(259.0 / 3.0, rel=1e-12)
+    assert pts[6].value == pytest.approx(expected_prev_trend, rel=1e-12)
+
+    assert pts[7].is_bull is False
+    assert pts[7].flipped is True
+    assert pts[7].down_t == pytest.approx(110.0, rel=1e-12)
+    assert pts[7].value == pytest.approx(expected_prev_trend, rel=1e-12)
+
+    evaluated = evaluate_rule_spec(
+        {
+            "name": "TopstepX Default Parity",
+            "detection_rule": {
+                "kind": "trend_magic",
+                "cci_period": 3,
+                "atr_period": 3,
+            },
+        },
+        bars,
+    )
+    assert len(evaluated["lines"]) == 1
+    assert evaluated["lines"][0]["color"] == "#ef5350"
+    assert evaluated["lines"][0]["points"][-1]["color"] == "#ef5350"
+

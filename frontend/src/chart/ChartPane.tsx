@@ -3090,7 +3090,6 @@ export function ChartPane({
 
     const desiredAgentLines: Array<{
       key: string;
-      title: string;
       color: string;
       pane: string;
       isPreview: boolean;
@@ -3100,7 +3099,6 @@ export function ChartPane({
       for (const line of outputs.lines) {
         desiredAgentLines.push({
           key: `active:${indicator.indicator_id}:${line.id}:${line.pane}`,
-          title: line.name,
           color: line.color,
           pane: line.pane,
           isPreview: false,
@@ -3112,7 +3110,6 @@ export function ChartPane({
       for (const line of filteredPreviewOutputs.lines) {
         desiredAgentLines.push({
           key: `preview:${line.id}:${line.pane}`,
-          title: `[Preview] ${line.name}`,
           color: line.color,
           pane: line.pane,
           isPreview: true,
@@ -3132,16 +3129,24 @@ export function ChartPane({
     }
 
     for (const item of desiredAgentLines) {
+      const isOscillator = item.pane === "oscillator";
+      const lastPt = item.points[item.points.length - 1];
+      const hasFiniteLastPoint =
+        lastPt !== undefined && typeof lastPt.value === "number" && Number.isFinite(lastPt.value);
+      const activeSeriesColor =
+        hasFiniteLastPoint && typeof lastPt.color === "string" && lastPt.color.trim().length > 0
+          ? lastPt.color.trim()
+          : item.color;
+      const showLastValue = !item.isPreview && !isOscillator && hasFiniteLastPoint;
       let lineSeries = agentSeriesMap.get(item.key);
       if (lineSeries === undefined) {
-        const isOscillator = item.pane === "oscillator";
         lineSeries = chart.addSeries(LineSeries, {
-          color: item.color,
+          color: activeSeriesColor,
           lineWidth: item.isPreview ? 1 : 2,
           ...(item.isPreview ? { lineStyle: 2 } : {}),
-          title: item.title,
+          title: "",
           priceLineVisible: false,
-          lastValueVisible: false,
+          lastValueVisible: showLastValue,
           ...(isOscillator ? { priceScaleId: "agent-oscillator" } : {}),
         });
         if (isOscillator && typeof lineSeries.priceScale === "function") {
@@ -3152,8 +3157,9 @@ export function ChartPane({
         agentSeriesMap.set(item.key, lineSeries);
       } else if (typeof lineSeries.applyOptions === "function") {
         lineSeries.applyOptions({
-          color: item.color,
-          title: item.title,
+          color: activeSeriesColor,
+          title: "",
+          lastValueVisible: showLastValue,
         });
       }
       const seriesData: Array<LineData<Time> | WhitespaceData<Time>> = item.points.map((pt) => {

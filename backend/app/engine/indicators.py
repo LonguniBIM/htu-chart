@@ -247,6 +247,7 @@ def _validate_trend_magic_params(
     atr_multiplier: float,
     use_typical_price: bool,
     atr_smoothing: Literal["sma", "rma"],
+    reset_on_flip: bool = False,
 ) -> tuple[int, int, float]:
     cci_p = _validate_positive_int(cci_period, "cci_period")
     atr_p = _validate_positive_int(atr_period, "atr_period")
@@ -255,6 +256,8 @@ def _validate_trend_magic_params(
         raise ValueError(f"use_typical_price must be a bool, got {use_typical_price!r}")
     if atr_smoothing not in {"sma", "rma"}:
         raise ValueError(f"atr_smoothing must be 'sma' or 'rma', got {atr_smoothing!r}")
+    if not isinstance(reset_on_flip, bool):
+        raise ValueError(f"reset_on_flip must be a bool, got {reset_on_flip!r}")
     return cci_p, atr_p, mult
 
 
@@ -265,8 +268,9 @@ def step_trend_magic(
     cci_period: int = 20,
     atr_period: int = 5,
     atr_multiplier: float = 1.0,
-    use_typical_price: bool = False,
+    use_typical_price: bool = True,
     atr_smoothing: Literal["sma", "rma"] = "sma",
+    reset_on_flip: bool = False,
 ) -> tuple[TrendMagicState, TrendMagicPoint | None]:
     """Advance Trend Magic state purely by one bar without mutating prior state."""
     cci_p, atr_p, mult = _validate_trend_magic_params(
@@ -275,6 +279,7 @@ def step_trend_magic(
         atr_multiplier=atr_multiplier,
         use_typical_price=use_typical_price,
         atr_smoothing=atr_smoothing,
+        reset_on_flip=reset_on_flip,
     )
     cur = TrendMagicState() if state is None else state
     if not isinstance(cur, TrendMagicState):
@@ -325,15 +330,14 @@ def step_trend_magic(
         if cur.prev_trend is None or cur.prev_is_bull is None:
             magic = up_t if is_bull else down_t
             flipped = False
-        elif is_bull != cur.prev_is_bull:
-            magic = up_t if is_bull else down_t
-            flipped = True
-        elif is_bull:
-            magic = max(up_t, cur.prev_trend)
-            flipped = False
         else:
-            magic = min(down_t, cur.prev_trend)
-            flipped = False
+            flipped = is_bull != cur.prev_is_bull
+            if flipped and reset_on_flip:
+                magic = up_t if is_bull else down_t
+            elif is_bull:
+                magic = max(up_t, cur.prev_trend)
+            else:
+                magic = min(down_t, cur.prev_trend)
 
         point = TrendMagicPoint(
             time=bar.time,
@@ -367,8 +371,9 @@ def trend_magic(
     cci_period: int = 20,
     atr_period: int = 5,
     atr_multiplier: float = 1.0,
-    use_typical_price: bool = False,
+    use_typical_price: bool = True,
     atr_smoothing: Literal["sma", "rma"] = "sma",
+    reset_on_flip: bool = False,
 ) -> list[TrendMagicPoint]:
     """Compute strictly causal TopstepX / LuxAlgo Trend Magic points across `bars`."""
     _validate_trend_magic_params(
@@ -377,6 +382,7 @@ def trend_magic(
         atr_multiplier=atr_multiplier,
         use_typical_price=use_typical_price,
         atr_smoothing=atr_smoothing,
+        reset_on_flip=reset_on_flip,
     )
     _validate_eval_bars(bars)
 
@@ -391,6 +397,7 @@ def trend_magic(
             atr_multiplier=atr_multiplier,
             use_typical_price=use_typical_price,
             atr_smoothing=atr_smoothing,
+            reset_on_flip=reset_on_flip,
         )
         if point is not None:
             points.append(point)
@@ -817,6 +824,7 @@ _TREND_MAGIC_CAMEL_ALIASES: tuple[tuple[str, str], ...] = (
     ("useTypicalPrice", "use_typical_price"),
     ("atrSmoothing", "atr_smoothing"),
     ("disconnectOnFlip", "disconnect_on_flip"),
+    ("resetOnFlip", "reset_on_flip"),
     ("bullColor", "bull_color"),
     ("bearColor", "bear_color"),
 )
@@ -831,9 +839,10 @@ class TrendMagicDetectionRule(BaseModel):
     cci_period: StrictInt = Field(default=20, ge=1, le=500)
     atr_period: StrictInt = Field(default=5, ge=1, le=500)
     atr_multiplier: float = 1.0
-    use_typical_price: StrictBool = False
+    use_typical_price: StrictBool = True
     atr_smoothing: Literal["sma", "rma"] = "sma"
     disconnect_on_flip: StrictBool = False
+    reset_on_flip: StrictBool = False
     bull_color: str | None = "#2962ff"
     bear_color: str | None = "#ef5350"
 
@@ -1514,18 +1523,24 @@ def evaluate_rule_spec(
             atr_multiplier=rule.atr_multiplier,
             use_typical_price=rule.use_typical_price,
             atr_smoothing=rule.atr_smoothing,
+            reset_on_flip=rule.reset_on_flip,
         )
         bull_color = rule.bull_color or str(resolved.style.get("bull_color") or "#2962ff")
         bear_color = rule.bear_color or str(resolved.style.get("bear_color") or "#ef5350")
         base_id = resolved.indicator_id or f"trend-magic-{rule.cci_period}-{rule.atr_period}"
         if not rule.disconnect_on_flip:
+            tail_color = (
+                (bull_color if tm_points[-1].is_bull else bear_color)
+                if tm_points
+                else bull_color
+            )
             lines.append(
                 {
                     "id": base_id,
                     "name": resolved.name,
                     "kind": "trend_magic",
                     "pane": "main",
-                    "color": bull_color,
+                    "color": tail_color,
                     "points": [
                         {
                             "time": pt.time,

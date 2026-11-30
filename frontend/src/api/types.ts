@@ -818,6 +818,7 @@ export type AgentDetectionRule =
       use_typical_price?: boolean | undefined;
       atr_smoothing?: "sma" | "rma" | undefined;
       disconnect_on_flip?: boolean | undefined;
+      reset_on_flip?: boolean | undefined;
       bull_color?: string | null | undefined;
       bear_color?: string | null | undefined;
     };
