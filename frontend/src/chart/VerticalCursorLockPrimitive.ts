@@ -54,8 +54,14 @@ class VerticalCursorLockRenderer implements IPrimitivePaneRenderer {
       return;
     }
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
-      const plotWidth = Math.min(mediaSize.width, this._primitive.getViewportWidth());
-      const plotHeight = Math.min(mediaSize.height, this._primitive.getViewportHeight());
+      const plotWidth =
+        Number.isFinite(mediaSize.width) && mediaSize.width > 0
+          ? mediaSize.width
+          : this._primitive.getViewportWidth();
+      const plotHeight =
+        Number.isFinite(mediaSize.height) && mediaSize.height > 0
+          ? mediaSize.height
+          : this._primitive.getViewportHeight();
       if (plotWidth <= 0 || plotHeight <= 0) {
         return;
       }

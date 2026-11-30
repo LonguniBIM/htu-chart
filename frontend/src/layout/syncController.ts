@@ -31,6 +31,8 @@ export class LayoutSyncController {
   private syncConfig: SyncConfig;
   private readonly panes = new Map<string, ChartPaneSyncHandle>();
   private readonly paneLockedTimes = new Map<string, UTCTimestamp | null>();
+  private readonly paneLockedSeq = new Map<string, number>();
+  private lockSeq = 0;
   private activeCrosshairSource: string | null = null;
   private activeLockSource: string | null = null;
   private activeRangeSource: string | null = null;
@@ -42,12 +44,18 @@ export class LayoutSyncController {
   }
 
   private recomputeLastLockedTime(): UTCTimestamp | null {
-    for (const value of this.paneLockedTimes.values()) {
+    let bestSeq = -1;
+    let bestTime: UTCTimestamp | null = null;
+    for (const [paneId, value] of this.paneLockedTimes) {
       if (value !== null) {
-        return value;
+        const seq = this.paneLockedSeq.get(paneId) ?? 0;
+        if (seq >= bestSeq) {
+          bestSeq = seq;
+          bestTime = value;
+        }
       }
     }
-    return null;
+    return bestTime;
   }
 
   setSyncConfig(config: SyncConfig): void {
@@ -60,11 +68,13 @@ export class LayoutSyncController {
       this.activeLockSource === null
     ) {
       const targetTime = this.lastLockedVerticalTime;
+      const syncSeq = ++this.lockSeq;
       this.activeLockSource = "__sync_config__";
       try {
         for (const [paneId, handle] of this.panes) {
           if (this.paneLockedTimes.get(paneId) !== targetTime) {
             this.paneLockedTimes.set(paneId, targetTime);
+            this.paneLockedSeq.set(paneId, syncSeq);
             handle.applyLockedVerticalTime(targetTime);
           }
         }
@@ -86,20 +96,24 @@ export class LayoutSyncController {
       this.activeLockSource === null
     ) {
       const targetTime = this.lastLockedVerticalTime;
+      const regSeq = ++this.lockSeq;
       this.activeLockSource = "__register__";
       try {
         this.paneLockedTimes.set(handle.paneId, targetTime);
+        this.paneLockedSeq.set(handle.paneId, regSeq);
         handle.applyLockedVerticalTime(targetTime);
       } finally {
         this.activeLockSource = null;
       }
     } else if (!this.paneLockedTimes.has(handle.paneId)) {
       this.paneLockedTimes.set(handle.paneId, null);
+      this.paneLockedSeq.delete(handle.paneId);
     }
     return () => {
       if (this.panes.get(handle.paneId) === handle) {
         this.panes.delete(handle.paneId);
         this.paneLockedTimes.delete(handle.paneId);
+        this.paneLockedSeq.delete(handle.paneId);
         if (this.panes.size === 0) {
           this.lastLockedVerticalTime = null;
         } else {
@@ -114,12 +128,16 @@ export class LayoutSyncController {
       return;
     }
     this.paneLockedTimes.set(sourcePaneId, time);
+    let broadcastSeq: number | null = null;
     if (time !== null) {
+      broadcastSeq = ++this.lockSeq;
+      this.paneLockedSeq.set(sourcePaneId, broadcastSeq);
       this.lastLockedVerticalTime = time;
-    } else if (this.syncConfig.crosshair) {
-      this.lastLockedVerticalTime = null;
     } else {
-      this.lastLockedVerticalTime = this.recomputeLastLockedTime();
+      this.paneLockedSeq.delete(sourcePaneId);
+      this.lastLockedVerticalTime = this.syncConfig.crosshair
+        ? null
+        : this.recomputeLastLockedTime();
     }
     if (!this.syncConfig.crosshair) {
       return;
@@ -129,6 +147,11 @@ export class LayoutSyncController {
       for (const [paneId, handle] of this.panes) {
         if (paneId !== sourcePaneId) {
           this.paneLockedTimes.set(paneId, time);
+          if (broadcastSeq !== null) {
+            this.paneLockedSeq.set(paneId, broadcastSeq);
+          } else {
+            this.paneLockedSeq.delete(paneId);
+          }
           handle.applyLockedVerticalTime(time);
         }
       }

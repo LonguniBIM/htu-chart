@@ -5111,4 +5111,71 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(ctxCalls).toContainEqual({ op: "moveTo", args: [295.5, 0] });
     expect(ctxCalls).toContainEqual({ op: "lineTo", args: [295.5, 360] });
   });
+
+  it("draws locked vertical line and badge using mediaSize when stale viewportWidth is smaller than mediaSize.width (P1-002)", () => {
+    /**
+     * Contract: VerticalCursorLockRenderer.draw() trusts positive finite mediaSize dimensions from
+     * Lightweight Charts rather than clamping down to a stale cached setViewportSize width.
+     * Defect caught: Locked cursor line and badge disappearing near the right edge after pane resize.
+     */
+    const mockChart = {
+      timeScale: () => ({
+        timeToCoordinate: (t: number) => (t === 1700000300 ? 560 : null),
+        coordinateToTime: () => null,
+        logicalToCoordinate: () => null,
+        coordinateToLogical: () => null,
+      }),
+    };
+    const primitive = new VerticalCursorLockPrimitive();
+    primitive.setViewportSize(530, 372);
+    primitive.attached({
+      chart: mockChart as never,
+      series: {} as never,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setData({
+      lockedTime: 1700000300,
+      bars: [makeBar(1700000000, 5000), makeBar(1700000300, 5010)],
+      timeframeSec: 300,
+      color: "#38bdf8",
+      lineStyle: "dashed",
+      labelText: "2023-11-14 17:25",
+    });
+
+    const ctxCalls: Array<{ op: string; args: unknown[] }> = [];
+    const fakeCtx = {
+      save: () => ctxCalls.push({ op: "save", args: [] }),
+      restore: () => ctxCalls.push({ op: "restore", args: [] }),
+      beginPath: () => ctxCalls.push({ op: "beginPath", args: [] }),
+      rect: (...args: unknown[]) => ctxCalls.push({ op: "rect", args }),
+      clip: () => ctxCalls.push({ op: "clip", args: [] }),
+      setLineDash: (dash: number[]) => ctxCalls.push({ op: "setLineDash", args: [dash] }),
+      moveTo: (x: number, y: number) => ctxCalls.push({ op: "moveTo", args: [x, y] }),
+      lineTo: (x: number, y: number) => ctxCalls.push({ op: "lineTo", args: [x, y] }),
+      stroke: () => ctxCalls.push({ op: "stroke", args: [] }),
+      fillRect: (...args: unknown[]) => ctxCalls.push({ op: "fillRect", args }),
+      strokeRect: (...args: unknown[]) => ctxCalls.push({ op: "strokeRect", args }),
+      fillText: (...args: unknown[]) => ctxCalls.push({ op: "fillText", args }),
+      measureText: (text: string) => ({ width: text.length * 6 }),
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+      font: "",
+      textBaseline: "",
+    };
+
+    const renderer = primitive.paneViews()[0]!.renderer()!;
+    renderer.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: unknown; mediaSize: { width: number; height: number } }) => void) =>
+        cb({ context: fakeCtx, mediaSize: { width: 600, height: 372 } }),
+    } as never);
+
+    expect(ctxCalls).toContainEqual({ op: "moveTo", args: [560.5, 0] });
+    expect(ctxCalls).toContainEqual({ op: "lineTo", args: [560.5, 372] });
+    expect(ctxCalls).toContainEqual({
+      op: "fillText",
+      args: ["2023-11-14 17:25", expect.any(Number), expect.any(Number)],
+    });
+  });
 });

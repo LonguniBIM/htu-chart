@@ -250,4 +250,34 @@ describe("LayoutSyncController (Phase 3 Part 2)", () => {
     controller.registerPane(p4);
     expect(p4.applyLockedVerticalTime).not.toHaveBeenCalled();
   });
+
+  it("preserves the most recent lock timestamp when an unrelated unlocked pane unregisters before crosshair sync enables (P1-001)", () => {
+    /**
+     * Contract: When multiple panes lock independently while crosshair sync is false and an
+     * unrelated unlocked pane unregisters, recomputing lastLockedVerticalTime preserves the
+     * most recently locked timestamp (by monotonic lock sequence) rather than Map insertion order.
+     * Defect caught: Older locked pane's timestamp overwriting a newer lock on unrelated pane unmount.
+     */
+    const controller = new LayoutSyncController(makeSyncConfig({ crosshair: false }));
+    const p1 = makeHandle("pane-1");
+    const p2 = makeHandle("pane-2");
+    const p3 = makeHandle("pane-3");
+
+    controller.registerPane(p1);
+    controller.registerPane(p2);
+    const unreg3 = controller.registerPane(p3);
+
+    const t1 = 1700000300 as UTCTimestamp;
+    const t2 = 1700000600 as UTCTimestamp;
+    controller.onVerticalCursorLockChange("pane-1", t1);
+    controller.onVerticalCursorLockChange("pane-2", t2);
+
+    // Unregistering unrelated unlocked pane-3 must keep t2 as the most recent lock
+    unreg3();
+
+    controller.setSyncConfig(makeSyncConfig({ crosshair: true }));
+    expect(p1.applyLockedVerticalTime).toHaveBeenCalledTimes(1);
+    expect(p1.applyLockedVerticalTime).toHaveBeenCalledWith(t2);
+    expect(p2.applyLockedVerticalTime).not.toHaveBeenCalled();
+  });
 });
