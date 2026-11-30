@@ -317,10 +317,10 @@ function resolveNearestClosePrice(
 interface ViewportRangeSnapshot {
   logicalRange: { from: number; to: number } | null;
   visibleRange: { from: number; to: number } | null;
-  anchorTime: number | null;
+  anchors: readonly { index: number; time: number }[];
 }
 
-/** Snapshot logical + time ranges and first-bar anchor time before replacing series data. */
+/** Snapshot logical + time ranges and prioritized bar anchors before replacing series data. */
 function snapshotViewportRange(
   chart: IChartApi | null | undefined,
   bars: readonly OhlcvBar[],
@@ -350,14 +350,33 @@ function snapshotViewportRange(
     Number.isFinite(rawVisible.to)
       ? { from: rawVisible.from, to: rawVisible.to }
       : null;
+  const anchors: { index: number; time: number }[] = [];
+  if (bars.length > 0) {
+    const maxIndex = bars.length - 1;
+    const seenIndices = new Set<number>();
+    const pushAnchor = (rawIndex: number): void => {
+      const index = Math.min(Math.max(rawIndex, 0), maxIndex);
+      if (seenIndices.has(index)) {
+        return;
+      }
+      seenIndices.add(index);
+      anchors.push({ index, time: bars[index]!.time });
+    };
+    if (logicalRange !== null) {
+      pushAnchor(Math.floor(logicalRange.from));
+      pushAnchor(Math.floor(logicalRange.to));
+    }
+    pushAnchor(maxIndex);
+    pushAnchor(0);
+  }
   return {
     logicalRange,
     visibleRange,
-    anchorTime: bars[0]?.time ?? null,
+    anchors,
   };
 }
 
-/** Restore logical range (shifted by anchor delta) or fallback time range inside programmatic guard. */
+/** Restore logical range (shifted by first matching anchor delta) or fallback time range inside programmatic guard. */
 function restoreViewportRange(
   chart: IChartApi | null | undefined,
   snapshot: ViewportRangeSnapshot,
@@ -370,10 +389,11 @@ function restoreViewportRange(
   }
   if (snapshot.logicalRange !== null && typeof timeScale.setVisibleLogicalRange === "function") {
     let indexShift = 0;
-    if (snapshot.anchorTime !== null) {
-      const newAnchorIdx = bars.findIndex((b) => b.time === snapshot.anchorTime);
-      if (newAnchorIdx >= 0) {
-        indexShift = newAnchorIdx;
+    for (const anchor of snapshot.anchors) {
+      const newIdx = bars.findIndex((b) => b.time === anchor.time);
+      if (newIdx >= 0) {
+        indexShift = newIdx - anchor.index;
+        break;
       }
     }
     const { from, to } = snapshot.logicalRange;

@@ -5396,6 +5396,82 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(setVisibleRangeMock).not.toHaveBeenCalled();
   });
 
+  it("shifts logical range backward (indexShift = -1) when resync drops the oldest bar in a sliding window", async () => {
+    /**
+     * Contract: When a resync drops the oldest bar(s) so bars[0] from the snapshot no longer exists,
+     * restoreViewportRange falls back to visible/tail/head anchor candidates (e.g. logicalRange.from
+     * or logicalRange.to) and applies a negative indexShift (-1) to keep the same time window visible.
+     * Defect caught: Anchoring solely on bars[0].time causes findIndex to return -1 when the oldest
+     * bar is evicted by a sliding-window resync, resetting indexShift to 0 and shifting the viewport
+     * forward by one bar.
+     */
+    const t = 1700000000;
+    const initialBars = [
+      makeBar(t, 5000),
+      makeBar(t + 300, 5005),
+      makeBar(t + 600, 5010),
+      makeBar(t + 900, 5015),
+      makeBar(t + 1200, 5020),
+    ];
+    const resyncBars = [
+      makeBar(t + 300, 5005),
+      makeBar(t + 600, 5010),
+      makeBar(t + 900, 5015),
+      makeBar(t + 1200, 5020),
+      makeBar(t + 1500, 5025),
+    ];
+    fetchBarsMock
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", initialBars))
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", resyncBars));
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 1.5, to: 3.5 });
+    getVisibleRangeMock.mockReturnValue({ from: t + 300, to: t + 900 });
+    setVisibleLogicalRangeMock.mockClear();
+    setVisibleRangeMock.mockClear();
+
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "slow_consumer_disconnect",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Anchor at index 1 (t+300) moved to index 0 -> indexShift = -1 -> { from: 0.5, to: 2.5 }
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 0.5, to: 2.5 });
+    expect(setVisibleRangeMock).not.toHaveBeenCalled();
+  });
+
   it("wraps initial fitContent in runProgrammaticVisibleRange to suppress dateRange echo across panes", async () => {
     /**
      * Contract: Initial fetchBars fitContent() runs inside runProgrammaticVisibleRange so any
