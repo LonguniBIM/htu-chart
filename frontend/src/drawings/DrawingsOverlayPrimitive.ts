@@ -297,19 +297,37 @@ function drawArrowHead(
   context.restore();
 }
 
-function drawStyledText(
+export interface StyledTextBox {
+  boxX: number;
+  boxY: number;
+  boxW: number;
+  boxH: number;
+  padX: number;
+  padY: number;
+  lineH: number;
+  lines: readonly string[];
+  font: string;
+}
+
+export interface StyledTextMeasureStyle {
+  fontSize: number;
+  fontBold: boolean;
+  fontItalic: boolean;
+  textHAlign: DrawingTextHAlign;
+}
+
+export function measureStyledTextBox(
   context: CanvasRenderingContext2D,
   text: string,
   anchorX: number,
   anchorY: number,
-  style: ResolvedDrawingStyle,
-  backColor: string | null,
-): void {
-  context.save();
-  context.globalAlpha = 1;
+  style: StyledTextMeasureStyle,
+): StyledTextBox {
   const lines = text.split("\n");
   const prefix = `${style.fontItalic ? "italic " : ""}${style.fontBold ? "bold " : ""}`;
-  context.font = `${prefix}${style.fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+  const font = `${prefix}${style.fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+  context.save();
+  context.font = font;
   let maxW = 0;
   for (const line of lines) {
     const w = context.measureText(line).width;
@@ -317,37 +335,78 @@ function drawStyledText(
       maxW = w;
     }
   }
+  context.restore();
   const padX = 6;
   const padY = 4;
   const lineH = Math.max(14, style.fontSize + 4);
   const boxW = maxW + padX * 2;
   const boxH = lines.length * lineH + padY * 2;
-  let boxX = anchorX;
+  let rawX = anchorX;
   if (style.textHAlign === "center") {
-    boxX = anchorX - boxW / 2;
+    rawX = anchorX - boxW / 2;
   } else if (style.textHAlign === "right") {
-    boxX = anchorX - boxW;
+    rawX = anchorX - boxW;
   }
-  const clampedX = Math.max(2, boxX);
-  const clampedY = Math.max(2, anchorY);
+  const boxX = Math.max(2, rawX);
+  const boxY = Math.max(2, anchorY);
+  return { boxX, boxY, boxW, boxH, padX, padY, lineH, lines, font };
+}
+
+export function withTextGapClip(
+  context: CanvasRenderingContext2D,
+  mediaWidth: number,
+  mediaHeight: number,
+  gapBox: StyledTextBox | null,
+  drawFn: () => void,
+): void {
+  if (gapBox === null) {
+    drawFn();
+    return;
+  }
+  context.save();
+  context.beginPath();
+  context.rect(-4096, -4096, mediaWidth + 8192, mediaHeight + 8192);
+  context.rect(gapBox.boxX, gapBox.boxY, gapBox.boxW, gapBox.boxH);
+  context.clip("evenodd");
+  try {
+    drawFn();
+  } finally {
+    context.restore();
+  }
+}
+
+function drawStyledText(
+  context: CanvasRenderingContext2D,
+  text: string,
+  anchorX: number,
+  anchorY: number,
+  style: ResolvedDrawingStyle,
+  backColor: string | null,
+  measured?: StyledTextBox,
+): StyledTextBox {
+  const box = measured ?? measureStyledTextBox(context, text, anchorX, anchorY, style);
+  context.save();
+  context.globalAlpha = 1;
+  context.font = box.font;
   if (backColor !== null) {
     context.fillStyle = backColor;
-    context.fillRect(clampedX, clampedY, boxW, boxH);
+    context.fillRect(box.boxX, box.boxY, box.boxW, box.boxH);
   }
   context.fillStyle = style.textColor;
   context.textBaseline = "middle";
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineText = lines[i]!;
+  for (let i = 0; i < box.lines.length; i += 1) {
+    const lineText = box.lines[i]!;
     const lineWidth = context.measureText(lineText).width;
-    let textX = clampedX + padX;
+    let textX = box.boxX + box.padX;
     if (style.textHAlign === "center") {
-      textX = clampedX + (boxW - lineWidth) / 2;
+      textX = box.boxX + (box.boxW - lineWidth) / 2;
     } else if (style.textHAlign === "right") {
-      textX = clampedX + boxW - padX - lineWidth;
+      textX = box.boxX + box.boxW - box.padX - lineWidth;
     }
-    context.fillText(lineText, textX, clampedY + padY + lineH * (i + 0.5));
+    context.fillText(lineText, textX, box.boxY + box.padY + box.lineH * (i + 0.5));
   }
   context.restore();
+  return box;
 }
 
 function resolveExtendedSegment(
@@ -417,46 +476,48 @@ function renderProjectedItem(
     const level = anchors[0];
     const hStrokeBase = style.color ?? (selected ? "#facc15" : "#38bdf8");
     const hStroke = style.opacity !== null ? hexToRgba(hStrokeBase, style.opacity) : hStrokeBase;
-    context.save();
-    applyLineDash(context, style.lineStyle);
-    context.beginPath();
-    context.strokeStyle = hStroke;
-    context.lineWidth = lineStrokeWidth;
-    context.moveTo(0, level.y);
-    context.lineTo(mediaWidth, level.y);
-    context.stroke();
-    context.restore();
     const label = customLabel ?? level.price.toFixed(decimals);
-    drawStyledText(
-      context,
-      label,
-      8,
-      Math.max(4, level.y - style.fontSize - 8),
-      { ...style, textHAlign: "left" },
-      null,
-    );
+    const hStyle = { ...style, textHAlign: "left" as const };
+    const labelX = 8;
+    const labelY = Math.max(4, level.y - style.fontSize - 8);
+    const labelBox =
+      customLabel !== null ? measureStyledTextBox(context, label, labelX, labelY, hStyle) : null;
+    withTextGapClip(context, mediaWidth, mediaHeight, labelBox, () => {
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.beginPath();
+      context.strokeStyle = hStroke;
+      context.lineWidth = lineStrokeWidth;
+      context.moveTo(0, level.y);
+      context.lineTo(mediaWidth, level.y);
+      context.stroke();
+      context.restore();
+    });
+    drawStyledText(context, label, labelX, labelY, hStyle, null, labelBox ?? undefined);
   } else if (drawing.type === "vline" && anchors[0] !== undefined) {
     const level = anchors[0];
     const vStrokeBase = style.color ?? (selected ? "#facc15" : "#38bdf8");
     const vStroke = style.opacity !== null ? hexToRgba(vStrokeBase, style.opacity) : vStrokeBase;
-    context.save();
-    applyLineDash(context, style.lineStyle);
-    context.beginPath();
-    context.strokeStyle = vStroke;
-    context.lineWidth = lineStrokeWidth;
-    context.moveTo(level.x, 0);
-    context.lineTo(level.x, mediaHeight);
-    context.stroke();
-    context.restore();
-    if (customLabel !== null) {
-      drawStyledText(
-        context,
-        customLabel,
-        Math.min(Math.max(4, level.x + 6), Math.max(4, mediaWidth - 40)),
-        12,
-        { ...style, textHAlign: "left" },
-        null,
-      );
+    const vStyle = { ...style, textHAlign: "left" as const };
+    const labelX = Math.min(Math.max(4, level.x + 6), Math.max(4, mediaWidth - 40));
+    const labelY = 12;
+    const labelBox =
+      customLabel !== null
+        ? measureStyledTextBox(context, customLabel, labelX, labelY, vStyle)
+        : null;
+    withTextGapClip(context, mediaWidth, mediaHeight, labelBox, () => {
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.beginPath();
+      context.strokeStyle = vStroke;
+      context.lineWidth = lineStrokeWidth;
+      context.moveTo(level.x, 0);
+      context.lineTo(level.x, mediaHeight);
+      context.stroke();
+      context.restore();
+    });
+    if (customLabel !== null && labelBox !== null) {
+      drawStyledText(context, customLabel, labelX, labelY, vStyle, null, labelBox);
     }
   } else if (drawing.type === "trendline" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;
@@ -470,28 +531,8 @@ function renderProjectedItem(
       mediaWidth,
       mediaHeight,
     );
-    context.save();
-    applyLineDash(context, style.lineStyle);
-    context.beginPath();
-    context.strokeStyle = accentStroke;
-    context.lineWidth = lineStrokeWidth;
-    context.moveTo(seg.x1, seg.y1);
-    context.lineTo(seg.x2, seg.y2);
-    context.stroke();
-    context.restore();
-
-    if (style.leftEnd === "arrow") {
-      drawArrowHead(context, end.x, end.y, start.x, start.y, accentStroke, lineStrokeWidth);
-    }
-    if (style.rightEnd === "arrow") {
-      drawArrowHead(context, start.x, start.y, end.x, end.y, accentStroke, lineStrokeWidth);
-    }
-    if (drawing.metadata?.showMiddlePoint === true) {
-      context.beginPath();
-      context.arc((start.x + end.x) / 2, (start.y + end.y) / 2, 4, 0, Math.PI * 2);
-      context.fillStyle = accentStroke;
-      context.fill();
-    }
+    let labelAnchor: { x: number; y: number } | null = null;
+    let labelBox: StyledTextBox | null = null;
     if (customLabel !== null) {
       const anchorX =
         style.textHAlign === "left"
@@ -506,7 +547,37 @@ function renderProjectedItem(
           : style.textVAlign === "bottom"
             ? baseMidY + 8
             : Math.max(4, baseMidY - 12);
-      drawStyledText(context, customLabel, anchorX, anchorY, style, null);
+      labelAnchor = { x: anchorX, y: anchorY };
+      labelBox = measureStyledTextBox(context, customLabel, anchorX, anchorY, style);
+    }
+
+    withTextGapClip(context, mediaWidth, mediaHeight, labelBox, () => {
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.beginPath();
+      context.strokeStyle = accentStroke;
+      context.lineWidth = lineStrokeWidth;
+      context.moveTo(seg.x1, seg.y1);
+      context.lineTo(seg.x2, seg.y2);
+      context.stroke();
+      context.restore();
+
+      if (style.leftEnd === "arrow") {
+        drawArrowHead(context, end.x, end.y, start.x, start.y, accentStroke, lineStrokeWidth);
+      }
+      if (style.rightEnd === "arrow") {
+        drawArrowHead(context, start.x, start.y, end.x, end.y, accentStroke, lineStrokeWidth);
+      }
+    });
+
+    if (drawing.metadata?.showMiddlePoint === true) {
+      context.beginPath();
+      context.arc((start.x + end.x) / 2, (start.y + end.y) / 2, 4, 0, Math.PI * 2);
+      context.fillStyle = accentStroke;
+      context.fill();
+    }
+    if (customLabel !== null && labelAnchor !== null && labelBox !== null) {
+      drawStyledText(context, customLabel, labelAnchor.x, labelAnchor.y, style, null, labelBox);
     }
     const statsMode = drawing.metadata?.statsMode;
     const showStats =
@@ -542,70 +613,73 @@ function renderProjectedItem(
     const farDist = Math.max(mediaWidth, mediaHeight, 2000) * 2 + Math.abs(start.x) + Math.abs(start.y);
     const rayEndX = mag > 0.001 ? start.x + (dx / mag) * farDist : end.x;
     const rayEndY = mag > 0.001 ? start.y + (dy / mag) * farDist : end.y;
-    context.save();
-    applyLineDash(context, style.lineStyle);
-    context.beginPath();
-    context.strokeStyle = accentStroke;
-    context.lineWidth = lineStrokeWidth;
-    context.moveTo(start.x, start.y);
-    context.lineTo(rayEndX, rayEndY);
-    context.stroke();
-    context.restore();
-    if (style.leftEnd === "arrow") {
-      drawArrowHead(context, end.x, end.y, start.x, start.y, accentStroke, lineStrokeWidth);
-    }
-    if (style.rightEnd === "arrow") {
-      drawArrowHead(context, start.x, start.y, end.x, end.y, accentStroke, lineStrokeWidth);
-    }
-    if (customLabel !== null) {
-      drawStyledText(
-        context,
-        customLabel,
-        start.x + 8,
-        Math.max(4, start.y - 20),
-        { ...style, textHAlign: "left" },
-        null,
-      );
+    const rayStyle = { ...style, textHAlign: "left" as const };
+    const labelX = start.x + 8;
+    const labelY = Math.max(4, start.y - 20);
+    const labelBox =
+      customLabel !== null
+        ? measureStyledTextBox(context, customLabel, labelX, labelY, rayStyle)
+        : null;
+    withTextGapClip(context, mediaWidth, mediaHeight, labelBox, () => {
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.beginPath();
+      context.strokeStyle = accentStroke;
+      context.lineWidth = lineStrokeWidth;
+      context.moveTo(start.x, start.y);
+      context.lineTo(rayEndX, rayEndY);
+      context.stroke();
+      context.restore();
+      if (style.leftEnd === "arrow") {
+        drawArrowHead(context, end.x, end.y, start.x, start.y, accentStroke, lineStrokeWidth);
+      }
+      if (style.rightEnd === "arrow") {
+        drawArrowHead(context, start.x, start.y, end.x, end.y, accentStroke, lineStrokeWidth);
+      }
+    });
+    if (customLabel !== null && labelBox !== null) {
+      drawStyledText(context, customLabel, labelX, labelY, rayStyle, null, labelBox);
     }
   } else if (drawing.type === "path" && anchors.length >= 2) {
-    context.save();
-    applyLineDash(context, style.lineStyle);
-    context.beginPath();
-    context.strokeStyle = accentStroke;
-    context.lineWidth = lineStrokeWidth;
-    context.moveTo(anchors[0]!.x, anchors[0]!.y);
-    for (let i = 1; i < anchors.length; i += 1) {
-      context.lineTo(anchors[i]!.x, anchors[i]!.y);
-    }
-    context.stroke();
-    context.restore();
-    if (style.leftEnd === "arrow") {
-      drawArrowHead(
-        context,
-        anchors[1]!.x,
-        anchors[1]!.y,
-        anchors[0]!.x,
-        anchors[0]!.y,
-        accentStroke,
-        lineStrokeWidth,
-      );
-    }
-    const rawRightEnd = (drawing.style as DrawingStyleConfig | undefined)?.rightEnd;
-    const effectiveRightEnd = rawRightEnd === "normal" ? "normal" : "arrow";
-    if (effectiveRightEnd === "arrow") {
-      const prev = anchors[anchors.length - 2]!;
-      const last = anchors[anchors.length - 1]!;
-      drawArrowHead(context, prev.x, prev.y, last.x, last.y, accentStroke, lineStrokeWidth);
-    }
-    if (customLabel !== null) {
-      drawStyledText(
-        context,
-        customLabel,
-        (anchors[0]!.x + anchors[1]!.x) / 2,
-        Math.max(4, (anchors[0]!.y + anchors[1]!.y) / 2 - style.fontSize - 10),
-        style,
-        null,
-      );
+    const labelX = (anchors[0]!.x + anchors[1]!.x) / 2;
+    const labelY = Math.max(4, (anchors[0]!.y + anchors[1]!.y) / 2 - style.fontSize - 10);
+    const labelBox =
+      customLabel !== null
+        ? measureStyledTextBox(context, customLabel, labelX, labelY, style)
+        : null;
+    withTextGapClip(context, mediaWidth, mediaHeight, labelBox, () => {
+      context.save();
+      applyLineDash(context, style.lineStyle);
+      context.beginPath();
+      context.strokeStyle = accentStroke;
+      context.lineWidth = lineStrokeWidth;
+      context.moveTo(anchors[0]!.x, anchors[0]!.y);
+      for (let i = 1; i < anchors.length; i += 1) {
+        context.lineTo(anchors[i]!.x, anchors[i]!.y);
+      }
+      context.stroke();
+      context.restore();
+      if (style.leftEnd === "arrow") {
+        drawArrowHead(
+          context,
+          anchors[1]!.x,
+          anchors[1]!.y,
+          anchors[0]!.x,
+          anchors[0]!.y,
+          accentStroke,
+          lineStrokeWidth,
+        );
+      }
+      const rawRightEnd = (drawing.style as DrawingStyleConfig | undefined)?.rightEnd;
+      const effectiveRightEnd = rawRightEnd === "normal" ? "normal" : "arrow";
+      if (effectiveRightEnd === "arrow") {
+        const prev = anchors[anchors.length - 2]!;
+        const last = anchors[anchors.length - 1]!;
+        drawArrowHead(context, prev.x, prev.y, last.x, last.y, accentStroke, lineStrokeWidth);
+      }
+    });
+    if (customLabel !== null && labelBox !== null) {
+      drawStyledText(context, customLabel, labelX, labelY, style, null, labelBox);
     }
   } else if (drawing.type === "rectangle" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;
@@ -625,28 +699,9 @@ function renderProjectedItem(
       context.fillStyle = hexToRgba(style.fillColor ?? "#a855f7", style.fillOpacity ?? 0.20);
       context.fillRect(minX, minY, width, height);
     }
-    if (style.borderEnabled) {
-      const borderBase = style.color ?? (selected ? "#facc15" : "#a855f7");
-      context.save();
-      applyLineDash(context, style.lineStyle);
-      context.strokeStyle =
-        style.opacity !== null ? hexToRgba(borderBase, style.opacity) : borderBase;
-      context.lineWidth = boxStrokeWidth;
-      context.strokeRect(minX, minY, width, height);
-      context.restore();
-    }
-    if (style.showMiddleLine) {
-      const midY = (minY + maxY) / 2;
-      context.save();
-      applyLineDash(context, style.middleLineStyle);
-      context.beginPath();
-      context.strokeStyle = hexToRgba(style.middleLineColor, style.middleLineOpacity);
-      context.lineWidth = style.middleLineWidth;
-      context.moveTo(minX, midY);
-      context.lineTo(minX + width, midY);
-      context.stroke();
-      context.restore();
-    }
+
+    let labelCoords: { x: number; y: number } | null = null;
+    let labelBox: StyledTextBox | null = null;
     if (customLabel !== null) {
       const textX =
         style.textHAlign === "left"
@@ -662,7 +717,38 @@ function renderProjectedItem(
           : style.textVAlign === "bottom"
             ? Math.max(minY + 4, maxY - blockH - 4)
             : minY + Math.max(4, (height - blockH) / 2);
-      drawStyledText(context, customLabel, textX, textY, style, null);
+      labelCoords = { x: textX, y: textY };
+      labelBox = measureStyledTextBox(context, customLabel, textX, textY, style);
+    }
+
+    if (style.borderEnabled) {
+      const borderBase = style.color ?? (selected ? "#facc15" : "#a855f7");
+      withTextGapClip(context, mediaWidth, mediaHeight, labelBox, () => {
+        context.save();
+        applyLineDash(context, style.lineStyle);
+        context.strokeStyle =
+          style.opacity !== null ? hexToRgba(borderBase, style.opacity) : borderBase;
+        context.lineWidth = boxStrokeWidth;
+        context.strokeRect(minX, minY, width, height);
+        context.restore();
+      });
+    }
+    if (style.showMiddleLine) {
+      const midY = (minY + maxY) / 2;
+      withTextGapClip(context, mediaWidth, mediaHeight, labelBox, () => {
+        context.save();
+        applyLineDash(context, style.middleLineStyle);
+        context.beginPath();
+        context.strokeStyle = hexToRgba(style.middleLineColor, style.middleLineOpacity);
+        context.lineWidth = style.middleLineWidth;
+        context.moveTo(minX, midY);
+        context.lineTo(minX + width, midY);
+        context.stroke();
+        context.restore();
+      });
+    }
+    if (customLabel !== null && labelCoords !== null && labelBox !== null) {
+      drawStyledText(context, customLabel, labelCoords.x, labelCoords.y, style, null, labelBox);
     }
   } else if (drawing.type === "fvg_box" && anchors[0] && anchors[1]) {
     const [start, end] = anchors;

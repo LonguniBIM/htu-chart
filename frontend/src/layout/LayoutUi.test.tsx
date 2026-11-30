@@ -379,6 +379,40 @@ describe("LayoutPicker and SyncControls UI (Phase 3 Part 2)", () => {
     expect(screen.queryByRole("button", { name: "Delete 4 Future" })).toBeNull();
     expect(useLayoutStore.getState().layouts).toHaveLength(1);
   });
+
+  it("closes LayoutPicker dropdown on capture-phase outside pointerdown and mousedown even when targets stop propagation", () => {
+    /**
+     * Contract: LayoutPicker listens on window in capture phase for both pointerdown and mousedown
+     * so clicking outside closes the dropdown even if the target stops bubble propagation.
+     * Defect caught: Layout dropdown remaining open on pointerdown or clicks inside stopPropagation panels.
+     */
+    useLayoutStore.getState().hydrateLayouts([makeDefaultLayout()]);
+    render(
+      <div>
+        <LayoutPicker />
+        <div
+          data-testid="blocker-panel"
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          Blocker
+        </div>
+      </div>,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Layout picker" });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "Layout setup" })).toBeTruthy();
+
+    fireEvent.pointerDown(screen.getByTestId("blocker-panel"));
+    expect(screen.queryByRole("dialog", { name: "Layout setup" })).toBeNull();
+
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "Layout setup" })).toBeTruthy();
+
+    fireEvent.mouseDown(screen.getByTestId("blocker-panel"));
+    expect(screen.queryByRole("dialog", { name: "Layout setup" })).toBeNull();
+  });
 });
 
 function makeMockWsClient(): MarketWsClient {

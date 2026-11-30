@@ -462,4 +462,160 @@ describe("TradingView-style Selected Drawing Toolbar, Context Menu & Settings Di
       }),
     );
   });
+
+  it("portals DrawingSettingsDialog color & template popovers into document.body and closes on capture-phase outside click or Escape", () => {
+    /**
+     * Contract: DrawingSettingsDialog color pickers and Template ▾ popover render via
+     * AnchoredPortalPopover into document.body (outside scrollable dialog panels), auto-close
+     * on capture-phase pointerdown/mousedown anywhere outside (even inside the parent dialog
+     * which calls stopPropagation), and dismiss only the open palette on Escape without closing
+     * the parent settings dialog.
+     * Defect caught: Color/template popovers clipped inside scrollable panels or ignoring outside clicks.
+     */
+    const onClose = vi.fn();
+    const windowEscapeListener = vi.fn((e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    });
+    window.addEventListener("keydown", windowEscapeListener);
+
+    try {
+      render(
+        <DrawingSettingsDialog
+          drawing={makeDrawing({ id: "rect-portal-1", type: "rectangle" })}
+          tickSize={0.25}
+          mutating={false}
+          onSave={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      const dialog = screen.getByRole("dialog", { name: "Drawing settings" });
+      const panel = dialog.querySelector(".drawing-settings-dialog__panel") as HTMLElement;
+
+      // 1. Color picker portals to document.body and closes on click inside parent dialog (stopPropagation)
+      fireEvent.click(screen.getByRole("button", { name: "Settings border style picker" }));
+      const palette = screen.getByRole("dialog", { name: "Settings border style picker palette" });
+      expect(palette.parentElement).toBe(document.body);
+      expect(panel.contains(palette)).toBe(false);
+      expect(dialog.contains(palette)).toBe(false);
+
+      fireEvent.pointerDown(dialog.querySelector(".drawing-settings-dialog__header")!);
+      expect(screen.queryByRole("dialog", { name: "Settings border style picker palette" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // 2. Escape closes active color picker without bubbling to parent Escape handler
+      fireEvent.click(screen.getByRole("button", { name: "Settings background style picker" }));
+      expect(screen.getByRole("dialog", { name: "Settings background style picker palette" })).toBeTruthy();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Settings background style picker palette" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // 3. Footer Template ▾ popover portals to document.body and closes on outside mouseDown
+      fireEvent.click(screen.getByRole("button", { name: "Settings template" }));
+      const tplDialog = screen.getByRole("dialog", { name: "Drawing templates" });
+      expect(tplDialog.parentElement).toBe(document.body);
+      expect(dialog.contains(tplDialog)).toBe(false);
+
+      fireEvent.mouseDown(dialog.querySelector(".drawing-settings-dialog__header")!);
+      expect(screen.queryByRole("dialog", { name: "Drawing templates" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", windowEscapeListener);
+    }
+  });
+
+  it("portals DrawingObjectToolbar popovers into document.body and closes them on outside pointerdown/mousedown", () => {
+    /**
+     * Contract: All DrawingObjectToolbar popovers render into document.body via AnchoredPortalPopover
+     * and auto-close when pointerdown or mousedown occurs outside both the popover and its trigger.
+     * Defect caught: Toolbar popovers left open on outside clicks or clipped by toolbar overflow.
+     */
+    render(
+      <DrawingObjectToolbar
+        drawing={makeDrawing({ id: "rect-tb-1", type: "rectangle" })}
+        scope={scope}
+        mutating={false}
+        onUpdateStyle={vi.fn()}
+        onUpdateMetadata={vi.fn()}
+        onToggleLock={vi.fn()}
+        onDelete={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onToggleMoreMenu={vi.fn()}
+      />,
+    );
+
+    const toolbar = screen.getByRole("toolbar", { name: "Selected drawing toolbar" });
+    const cases: Array<{ btn: string; dialog: string; event: "pointerDown" | "mouseDown" }> = [
+      { btn: "Drawing templates", dialog: "Drawing templates picker", event: "pointerDown" },
+      { btn: "Line color", dialog: "Line color picker", event: "mouseDown" },
+      { btn: "Fill color", dialog: "Fill color picker", event: "pointerDown" },
+      { btn: "Text label", dialog: "Text label editor", event: "mouseDown" },
+      { btn: "Line width", dialog: "Line width picker", event: "pointerDown" },
+      { btn: "Line style", dialog: "Line style picker", event: "mouseDown" },
+    ];
+
+    for (const item of cases) {
+      fireEvent.click(screen.getByRole("button", { name: item.btn }));
+      const pop = screen.getByRole("dialog", { name: item.dialog });
+      expect(pop.parentElement).toBe(document.body);
+      expect(toolbar.contains(pop)).toBe(false);
+
+      fireEvent[item.event](document.body);
+      expect(screen.queryByRole("dialog", { name: item.dialog })).toBeNull();
+    }
+  });
+
+  it("flips AnchoredPortalPopover vertically and clamps within viewport bounds when anchor sits near bottom-right", () => {
+    /**
+     * Contract: AnchoredPortalPopover flips bottom-* to top-* when below-anchor space overflows
+     * and above-anchor space is larger, and clamps top/left within [8, innerSize - size - 8].
+     * Defect caught: Floating palette clipping past bottom or right viewport edge.
+     */
+    const origInnerW = window.innerWidth;
+    const origInnerH = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { value: 400, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 300, configurable: true });
+
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute("aria-label") === "Line color") {
+        return { top: 260, bottom: 288, left: 320, right: 360, width: 40, height: 28, x: 320, y: 260, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.getAttribute("aria-label") === "Line color picker") {
+        return { top: 0, bottom: 120, left: 0, right: 160, width: 160, height: 120, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return origGetRect.call(this);
+    });
+
+    try {
+      render(
+        <DrawingObjectToolbar
+          drawing={makeDrawing()}
+          scope={scope}
+          mutating={false}
+          onUpdateStyle={vi.fn()}
+          onUpdateMetadata={vi.fn()}
+          onToggleLock={vi.fn()}
+          onDelete={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onToggleMoreMenu={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Line color" }));
+      const pop = screen.getByRole("dialog", { name: "Line color picker" }) as HTMLElement;
+      // spaceBelow = 300 - 288 - 6 - 8 = -2; spaceAbove = 260 - 6 - 8 = 246 -> flips top: 260 - 120 - 6 = 134px
+      // rawLeft = 320, maxLeft = 400 - 160 - 8 = 232px -> clamped to 232px
+      expect(pop.style.position).toBe("fixed");
+      expect(pop.style.zIndex).toBe("1200");
+      expect(pop.style.top).toBe("134px");
+      expect(pop.style.left).toBe("232px");
+    } finally {
+      vi.restoreAllMocks();
+      Object.defineProperty(window, "innerWidth", { value: origInnerW, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: origInnerH, configurable: true });
+    }
+  });
 });

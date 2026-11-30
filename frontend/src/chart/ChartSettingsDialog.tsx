@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
 import { TRADINGVIEW_COLOR_GRID } from "../drawings/types";
 import { useDraggableDialog } from "../drawings/useDraggableDialog";
 import {
@@ -45,6 +46,7 @@ interface ChartColorButtonProps {
   disabled?: boolean | undefined;
   activePopoverId: string | null;
   onTogglePopover: (id: string) => void;
+  onClose: () => void;
   onChange: (nextColor: string) => void;
 }
 
@@ -55,12 +57,15 @@ function ChartColorButton({
   disabled = false,
   activePopoverId,
   onTogglePopover,
+  onClose,
   onChange,
 }: ChartColorButtonProps) {
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const isOpen = activePopoverId === id;
   return (
     <div className="drawing-color-picker">
       <button
+        ref={triggerRef}
         type="button"
         className="chart-settings-color-btn"
         aria-label={ariaLabel}
@@ -70,38 +75,44 @@ function ChartColorButton({
       >
         <span className="chart-settings-color-btn__swatch" style={{ backgroundColor: color }} />
       </button>
-      {isOpen && (
-        <div className="drawing-color-popover chart-settings-color-popover" role="dialog" aria-label={ariaLabel}>
-          <div className="drawing-color-grid">
-            {TRADINGVIEW_COLOR_GRID.flat().map((swatch) => (
-              <button
-                key={swatch}
-                type="button"
-                className={
-                  swatch.toLowerCase() === color.toLowerCase()
-                    ? "drawing-color-grid__cell drawing-color-grid__cell--active"
-                    : "drawing-color-grid__cell"
-                }
-                style={{ backgroundColor: swatch }}
-                aria-label={`${ariaLabel} ${swatch}`}
-                onClick={() => {
-                  onChange(swatch);
-                  onTogglePopover(id);
-                }}
-              />
-            ))}
-          </div>
-          <label className="drawing-popover__custom-row">
-            <span>Custom</span>
-            <input
-              type="color"
-              aria-label={`${ariaLabel} custom`}
-              value={color.startsWith("#") && color.length === 7 ? color : "#26a69a"}
-              onChange={(e) => onChange(e.target.value)}
+      <AnchoredPortalPopover
+        open={isOpen}
+        anchorEl={triggerRef.current}
+        onClose={onClose}
+        placement="bottom-end"
+        className="drawing-color-popover chart-settings-color-popover"
+        role="dialog"
+        ariaLabel={ariaLabel}
+      >
+        <div className="drawing-color-grid">
+          {TRADINGVIEW_COLOR_GRID.flat().map((swatch) => (
+            <button
+              key={swatch}
+              type="button"
+              className={
+                swatch.toLowerCase() === color.toLowerCase()
+                  ? "drawing-color-grid__cell drawing-color-grid__cell--active"
+                  : "drawing-color-grid__cell"
+              }
+              style={{ backgroundColor: swatch }}
+              aria-label={`${ariaLabel} ${swatch}`}
+              onClick={() => {
+                onChange(swatch);
+                onClose();
+              }}
             />
-          </label>
+          ))}
         </div>
-      )}
+        <label className="drawing-popover__custom-row">
+          <span>Custom</span>
+          <input
+            type="color"
+            aria-label={`${ariaLabel} custom`}
+            value={color.startsWith("#") && color.length === 7 ? color : "#26a69a"}
+            onChange={(e) => onChange(e.target.value)}
+          />
+        </label>
+      </AnchoredPortalPopover>
     </div>
   );
 }
@@ -120,6 +131,8 @@ export function ChartSettingsDialog({
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [templateName, setTemplateName] = useState("");
+  const templateBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeColorPopover = () => setActiveColorPopover(null);
   const { position, dragging, handleHeaderPointerDown } = useDraggableDialog(520, 480);
 
   useEffect(() => {
@@ -253,6 +266,7 @@ export function ChartSettingsDialog({
                     disabled={!draft.symbol.bodyVisible}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({ ...prev, symbol: { ...prev.symbol, bodyUpColor: color } }))
                     }
@@ -264,6 +278,7 @@ export function ChartSettingsDialog({
                     disabled={!draft.symbol.bodyVisible}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -296,6 +311,7 @@ export function ChartSettingsDialog({
                     disabled={!draft.symbol.borderVisible}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -310,6 +326,7 @@ export function ChartSettingsDialog({
                     disabled={!draft.symbol.borderVisible}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -342,6 +359,7 @@ export function ChartSettingsDialog({
                     disabled={!draft.symbol.wickVisible}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({ ...prev, symbol: { ...prev.symbol, wickUpColor: color } }))
                     }
@@ -353,6 +371,7 @@ export function ChartSettingsDialog({
                     disabled={!draft.symbol.wickVisible}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -779,6 +798,7 @@ export function ChartSettingsDialog({
                     color={draft.canvas.backgroundColor1}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -793,6 +813,7 @@ export function ChartSettingsDialog({
                       color={draft.canvas.backgroundColor2}
                       activePopoverId={activeColorPopover}
                       onTogglePopover={togglePopover}
+                      onClose={closeColorPopover}
                       onChange={(color) =>
                         setDraft((prev) => ({
                           ...prev,
@@ -825,6 +846,7 @@ export function ChartSettingsDialog({
                   disabled={!draft.canvas.vertGridVisible}
                   activePopoverId={activeColorPopover}
                   onTogglePopover={togglePopover}
+                  onClose={closeColorPopover}
                   onChange={(color) =>
                     setDraft((prev) => ({ ...prev, canvas: { ...prev.canvas, vertGridColor: color } }))
                   }
@@ -852,6 +874,7 @@ export function ChartSettingsDialog({
                   disabled={!draft.canvas.horzGridVisible}
                   activePopoverId={activeColorPopover}
                   onTogglePopover={togglePopover}
+                  onClose={closeColorPopover}
                   onChange={(color) =>
                     setDraft((prev) => ({ ...prev, canvas: { ...prev.canvas, horzGridColor: color } }))
                   }
@@ -869,6 +892,7 @@ export function ChartSettingsDialog({
                     color={draft.canvas.crosshairColor}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -918,6 +942,7 @@ export function ChartSettingsDialog({
                   disabled={!draft.canvas.watermarkVisible}
                   activePopoverId={activeColorPopover}
                   onTogglePopover={togglePopover}
+                  onClose={closeColorPopover}
                   onChange={(color) =>
                     setDraft((prev) => ({
                       ...prev,
@@ -940,6 +965,7 @@ export function ChartSettingsDialog({
                     color={draft.canvas.scalesTextColor}
                     activePopoverId={activeColorPopover}
                     onTogglePopover={togglePopover}
+                    onClose={closeColorPopover}
                     onChange={(color) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -975,6 +1001,7 @@ export function ChartSettingsDialog({
                   color={draft.canvas.scalesLineColor}
                   activePopoverId={activeColorPopover}
                   onTogglePopover={togglePopover}
+                  onClose={closeColorPopover}
                   onChange={(color) =>
                     setDraft((prev) => ({
                       ...prev,
@@ -1074,6 +1101,7 @@ export function ChartSettingsDialog({
       <div className="drawing-settings-dialog__actions drawing-settings-dialog__actions--split chart-settings-dialog__footer">
         <div className="drawing-settings-dialog__template-wrap">
           <button
+            ref={templateBtnRef}
             type="button"
             className="terminal-button"
             aria-expanded={templateMenuOpen}
@@ -1084,83 +1112,89 @@ export function ChartSettingsDialog({
           >
             Template ▾
           </button>
-          {templateMenuOpen && (
-            <div className="drawing-popover drawing-popover--up chart-settings-template-popover">
-              <div className="drawing-template-menu">
+          <AnchoredPortalPopover
+            open={templateMenuOpen}
+            anchorEl={templateBtnRef.current}
+            onClose={() => setTemplateMenuOpen(false)}
+            placement="top-start"
+            className="drawing-popover chart-settings-template-popover"
+            role="dialog"
+            ariaLabel="Chart templates"
+          >
+            <div className="drawing-template-menu">
+              <button
+                type="button"
+                className="drawing-popover__option"
+                onClick={() => {
+                  setDraft(cloneChartSettings(DEFAULT_CHART_SETTINGS));
+                  setTemplateMenuOpen(false);
+                }}
+              >
+                Apply Defaults
+              </button>
+              {!savingTemplate ? (
                 <button
                   type="button"
                   className="drawing-popover__option"
-                  onClick={() => {
-                    setDraft(cloneChartSettings(DEFAULT_CHART_SETTINGS));
-                    setTemplateMenuOpen(false);
-                  }}
+                  onClick={() => setSavingTemplate(true)}
                 >
-                  Apply Defaults
+                  Save Template As...
                 </button>
-                {!savingTemplate ? (
+              ) : (
+                <div className="drawing-template-menu__save-row">
+                  <input
+                    type="text"
+                    className="drawing-popover__input"
+                    placeholder="Template name"
+                    aria-label="Chart template name"
+                    value={templateName}
+                    onChange={(e) => setTemplateName(e.target.value)}
+                  />
                   <button
                     type="button"
-                    className="drawing-popover__option"
-                    onClick={() => setSavingTemplate(true)}
+                    className="drawing-popover__apply"
+                    onClick={() => {
+                      const trimmed = templateName.trim();
+                      if (!trimmed) {
+                        return;
+                      }
+                      onSaveTemplate(trimmed, cloneChartSettings(draft));
+                      setTemplateName("");
+                      setSavingTemplate(false);
+                      setTemplateMenuOpen(false);
+                    }}
                   >
-                    Save Template As...
+                    Save
                   </button>
-                ) : (
-                  <div className="drawing-template-menu__save-row">
-                    <input
-                      type="text"
-                      className="drawing-popover__input"
-                      placeholder="Template name"
-                      aria-label="Chart template name"
-                      value={templateName}
-                      onChange={(e) => setTemplateName(e.target.value)}
-                    />
+                </div>
+              )}
+              {templates.length > 0 && <div className="drawing-context-menu__divider" />}
+              <div className="drawing-template-menu__list">
+                {templates.map((tpl) => (
+                  <div key={tpl.id} className="drawing-template-row">
                     <button
                       type="button"
-                      className="drawing-popover__apply"
+                      className="drawing-template-row__apply"
                       onClick={() => {
-                        const trimmed = templateName.trim();
-                        if (!trimmed) {
-                          return;
-                        }
-                        onSaveTemplate(trimmed, cloneChartSettings(draft));
-                        setTemplateName("");
-                        setSavingTemplate(false);
+                        setDraft(cloneChartSettings(tpl.settings));
                         setTemplateMenuOpen(false);
                       }}
                     >
-                      Save
+                      {tpl.name}
+                    </button>
+                    <button
+                      type="button"
+                      className="drawing-template-row__delete"
+                      aria-label={`Delete chart template ${tpl.name}`}
+                      onClick={() => onDeleteTemplate(tpl.id)}
+                    >
+                      ×
                     </button>
                   </div>
-                )}
-                {templates.length > 0 && <div className="drawing-context-menu__divider" />}
-                <div className="drawing-template-menu__list">
-                  {templates.map((tpl) => (
-                    <div key={tpl.id} className="drawing-template-row">
-                      <button
-                        type="button"
-                        className="drawing-template-row__apply"
-                        onClick={() => {
-                          setDraft(cloneChartSettings(tpl.settings));
-                          setTemplateMenuOpen(false);
-                        }}
-                      >
-                        {tpl.name}
-                      </button>
-                      <button
-                        type="button"
-                        className="drawing-template-row__delete"
-                        aria-label={`Delete chart template ${tpl.name}`}
-                        onClick={() => onDeleteTemplate(tpl.id)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                ))}
               </div>
             </div>
-          )}
+          </AnchoredPortalPopover>
         </div>
 
         <div className="drawing-settings-dialog__action-btns">

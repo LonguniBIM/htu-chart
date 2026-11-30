@@ -39,10 +39,11 @@ export function LayoutPicker({ onSelectLayout }: LayoutPickerProps) {
     }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.stopPropagation();
         setIsOpen(false);
       }
     };
-    const handlePointerDown = (event: MouseEvent) => {
+    const handlePointerDown = (event: Event) => {
       if (
         rootRef.current !== null &&
         event.target instanceof Node &&
@@ -51,11 +52,13 @@ export function LayoutPicker({ onSelectLayout }: LayoutPickerProps) {
         setIsOpen(false);
       }
     };
-    document.addEventListener("keydown", handleKeyDown);
-    document.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("mousedown", handlePointerDown, true);
     return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      document.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("mousedown", handlePointerDown, true);
     };
   }, [isOpen]);
 

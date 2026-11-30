@@ -47,6 +47,8 @@ function makeFakeCanvasContext() {
   const lineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
   const rectSpy = vi.fn();
   const clipSpy = vi.fn();
+  const fillTextAlphas: Array<{ text: string; alpha: number }> = [];
+  const strokeClipCallCounts: number[] = [];
   let moveX = 0;
   let moveY = 0;
 
@@ -71,23 +73,38 @@ function makeFakeCanvasContext() {
       moveX = x;
       moveY = y;
     }),
-    stroke: vi.fn(),
+    stroke: vi.fn(() => {
+      strokeClipCallCounts.push(clipSpy.mock.calls.length);
+    }),
     fill: vi.fn(),
     arc: vi.fn(),
     fillRect: vi.fn((x: number, y: number, w: number, h: number) => {
       fillRects.push([x, y, w, h]);
     }),
-    strokeRect: vi.fn(),
+    strokeRect: vi.fn(() => {
+      strokeClipCallCounts.push(clipSpy.mock.calls.length);
+    }),
     setLineDash: vi.fn((segments: number[]) => {
       dashCalls.push(segments);
     }),
     measureText: vi.fn((text: string) => ({ width: text.length * 6 })),
     fillText: vi.fn((text: string) => {
       fillTexts.push(text);
+      fillTextAlphas.push({ text, alpha: ctx.globalAlpha });
     }),
   } as unknown as CanvasRenderingContext2D;
 
-  return { ctx, fillTexts, dashCalls, fillRects, lineSegments, rectSpy, clipSpy };
+  return {
+    ctx,
+    fillTexts,
+    fillTextAlphas,
+    dashCalls,
+    fillRects,
+    lineSegments,
+    rectSpy,
+    clipSpy,
+    strokeClipCallCounts,
+  };
 }
 
 describe("DrawingsOverlayPrimitive (Phase 4 Part 2)", () => {
@@ -722,5 +739,138 @@ describe("DrawingsOverlayPrimitive (Phase 4 Part 2)", () => {
     // Expect at least 2 main polyline segments + 2 arrowhead wings
     expect(lineSegments.length).toBeGreaterThanOrEqual(4);
     expect(fillTexts).toContain("Elliott ABC");
+  });
+
+  it("clips rectangle borders/middleLine, hline, and trendline around transparent-background 100%-opaque text labels via evenodd clip", () => {
+    /**
+     * Contract: rectangle (with border + showMiddleLine), hline, and trendline with custom labels
+     * compute a StyledTextBox and invoke clip("evenodd") before stroking lines so lines do not cut
+     * through text, while rendering text at globalAlpha = 1 with zero solid fillRect behind text.
+     * Defect caught: Middle line or trendline/hline stroking across label text or drawing opaque text pill.
+     */
+    const bars = [makeBar(1700000000, 5000), makeBar(1700000300, 5010)];
+    const { chart, series } = makeChartSeriesMocks(bars);
+    const base = {
+      revision: 1,
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user" as const,
+      source_bar_refs: [],
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    const rectWithLabel: DrawingRecord = {
+      ...base,
+      id: "rect-gap-1",
+      type: "rectangle",
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {
+        borderEnabled: true,
+        showBackground: true,
+        fillOpacity: 0.2,
+        showMiddleLine: true,
+        textVAlign: "middle",
+        textHAlign: "center",
+      },
+      metadata: { label: "BT_2H" },
+    };
+
+    const hlineWithLabel: DrawingRecord = {
+      ...base,
+      id: "hl-gap-1",
+      type: "hline",
+      coordinates: { anchors: [{ role: "level", time: 1700000000, price: 5005 }] },
+      style: {},
+      metadata: { label: "PDH" },
+    };
+
+    const tlWithLabel: DrawingRecord = {
+      ...base,
+      id: "tl-gap-1",
+      type: "trendline",
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 4990 },
+          { role: "end", time: 1700000300, price: 4995 },
+        ],
+      },
+      style: {},
+      metadata: { label: "TL_GAP" },
+    };
+
+    const rayWithLabel: DrawingRecord = {
+      ...base,
+      id: "ray-gap-1",
+      type: "ray",
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 4985 },
+          { role: "end", time: 1700000300, price: 4988 },
+        ],
+      },
+      style: {},
+      metadata: { label: "RAY_GAP" },
+    };
+
+    const pathWithLabel: DrawingRecord = {
+      ...base,
+      id: "path-gap-1",
+      type: "path",
+      coordinates: {
+        anchors: [
+          { role: "p0", time: 1700000000, price: 4970 },
+          { role: "p1", time: 1700000300, price: 4975 },
+        ],
+      },
+      style: {},
+      metadata: { label: "PATH_GAP" },
+    };
+
+    const primitive = new DrawingsOverlayPrimitive();
+    primitive.attached({
+      chart,
+      series,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setViewportSize(850, 470);
+    primitive.setData({
+      drawings: [rectWithLabel, hlineWithLabel, tlWithLabel, rayWithLabel, pathWithLabel],
+      selectedDrawingId: null,
+      draft: null,
+      bars,
+      timeframeSec: 300,
+      instrumentSpec: INSTRUMENT_SPECS.MES,
+    });
+
+    const { ctx, fillTexts, fillTextAlphas, fillRects, clipSpy, strokeClipCallCounts } =
+      makeFakeCanvasContext();
+    primitive.paneViews()[0]!.renderer()!.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void) => {
+        cb({ context: ctx, mediaSize: { width: 900, height: 500 } });
+      },
+    } as never);
+
+    expect(fillTexts).toEqual(["BT_2H", "PDH", "TL_GAP", "RAY_GAP", "PATH_GAP"]);
+    // Only 1 fillRect for rectangle's translucent background; zero opaque text background rects
+    expect(fillRects).toHaveLength(1);
+    expect(fillTextAlphas).toEqual([
+      { text: "BT_2H", alpha: 1 },
+      { text: "PDH", alpha: 1 },
+      { text: "TL_GAP", alpha: 1 },
+      { text: "RAY_GAP", alpha: 1 },
+      { text: "PATH_GAP", alpha: 1 },
+    ]);
+    // Outer plot clip + rectangle border + rectangle middleLine + hline + trendline + ray + path => >= 6 evenodd clips
+    expect(clipSpy.mock.calls.filter((args) => args[0] === "evenodd").length).toBeGreaterThanOrEqual(6);
+    // Every stroke/strokeRect for labeled items occurred AFTER at least one evenodd clip
+    expect(strokeClipCallCounts.every((count) => count >= 2)).toBe(true);
   });
 });

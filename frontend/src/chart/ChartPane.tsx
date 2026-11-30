@@ -83,6 +83,7 @@ import {
   useDrawingStore,
   type DrawingScopeTarget,
 } from "../store/drawingStore";
+import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
 import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
 import { ChartSettingsDialog } from "./ChartSettingsDialog";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
@@ -565,6 +566,7 @@ export function ChartPane({
   const [objectTreeOpen, setObjectTreeOpen] = useState(false);
   const [autoFitEnabled, setAutoFitEnabled] = useState(true);
   const [customTfPopoverOpen, setCustomTfPopoverOpen] = useState(false);
+  const customTfBtnRef = useRef<HTMLButtonElement | null>(null);
   const [customTfValue, setCustomTfValue] = useState("7");
   const [customTfUnit, setCustomTfUnit] = useState<"m" | "h" | "d">("h");
   const [customTfError, setCustomTfError] = useState<string | null>(null);
@@ -3602,6 +3604,7 @@ export function ChartPane({
               )}
             <div className="chart-pane__tf-add-wrap">
               <button
+                ref={customTfBtnRef}
                 type="button"
                 className="chart-pane__tf-btn chart-pane__tf-add"
                 aria-label={`${pane.pane_id} add custom interval`}
@@ -3614,11 +3617,16 @@ export function ChartPane({
               >
                 +
               </button>
-              {customTfPopoverOpen && (
+              <AnchoredPortalPopover
+                open={customTfPopoverOpen}
+                anchorEl={customTfBtnRef.current}
+                onClose={() => setCustomTfPopoverOpen(false)}
+                placement="bottom-end"
+                role="dialog"
+                ariaLabel="Add custom interval"
+              >
                 <form
                   className="chart-pane__custom-tf-popover"
-                  role="dialog"
-                  aria-label="Add custom interval"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const parsed = parseCustomInterval(Number(customTfValue), customTfUnit);
@@ -3666,7 +3674,7 @@ export function ChartPane({
                     </div>
                   )}
                 </form>
-              )}
+              </AnchoredPortalPopover>
             </div>
           </div>
           <span className="chart-pane__contract">{contractId ?? "Unresolved"}</span>

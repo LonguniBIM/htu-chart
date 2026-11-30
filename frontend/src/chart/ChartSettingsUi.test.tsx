@@ -393,4 +393,80 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     expect(useChartSettingsStore.getState().customTimeframes).toEqual([]);
     expect(useChartSettingsStore.getState().templates).toEqual([]);
   });
+
+  it("portals ChartSettingsDialog color & template popovers into document.body and closes on capture-phase outside click or Escape", () => {
+    /**
+     * Contract: ChartSettingsDialog color pickers and Template ▾ menu render into document.body
+     * via AnchoredPortalPopover, auto-close on capture-phase pointerdown/mousedown even inside the
+     * parent dialog (which calls stopPropagation), and dismiss only the palette on Escape without
+     * closing the parent dialog.
+     * Defect caught: Color/template popovers clipped inside .chart-settings-dialog__content or
+     * ignoring outside clicks / closing parent dialog on Escape.
+     */
+    const onClose = vi.fn();
+    const parentWindowEscape = vi.fn((e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    });
+    window.addEventListener("keydown", parentWindowEscape);
+
+    try {
+      render(
+        <ChartSettingsDialog
+          settings={DEFAULT_CHART_SETTINGS}
+          templates={[]}
+          onSave={vi.fn()}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      const dialog = screen.getByRole("dialog", { name: "Chart settings" });
+      const content = dialog.querySelector(".chart-settings-dialog__content") as HTMLElement;
+
+      // Color picker portals to document.body and closes on capture-phase pointerDown inside dialog
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Body up color" }));
+      });
+      const palette = screen.getByRole("dialog", { name: "Body up color" });
+      expect(palette.parentElement).toBe(document.body);
+      expect(content.contains(palette)).toBe(false);
+      expect(dialog.contains(palette)).toBe(false);
+
+      act(() => {
+        fireEvent.pointerDown(screen.getByText("CANDLES"));
+      });
+      expect(screen.queryByRole("dialog", { name: "Body up color" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Escape closes active color palette and stops propagation so parent window listener stays idle
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Body down color" }));
+      });
+      expect(screen.getByRole("dialog", { name: "Body down color" })).toBeTruthy();
+      act(() => {
+        fireEvent.keyDown(window, { key: "Escape" });
+      });
+      expect(screen.queryByRole("dialog", { name: "Body down color" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Footer Template ▾ portals to document.body and closes on outside mouseDown
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: /Template/i }));
+      });
+      const tplDialog = screen.getByRole("dialog", { name: "Chart templates" });
+      expect(tplDialog.parentElement).toBe(document.body);
+      expect(dialog.contains(tplDialog)).toBe(false);
+
+      act(() => {
+        fireEvent.mouseDown(screen.getByText("CANDLES"));
+      });
+      expect(screen.queryByRole("dialog", { name: "Chart templates" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", parentWindowEscape);
+    }
+  });
 });

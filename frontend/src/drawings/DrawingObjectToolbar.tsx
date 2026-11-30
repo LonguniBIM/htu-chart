@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { DrawingTemplateRecord } from "../api/types";
+import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
 import type { DrawingScopeTarget } from "../store/drawingStore";
 import { DrawingTemplateMenu } from "./DrawingTemplateMenu";
 import {
@@ -64,7 +65,14 @@ export function DrawingObjectToolbar({
   onToggleMoreMenu,
 }: DrawingObjectToolbarProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const templatesBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lineColorBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fillColorBtnRef = useRef<HTMLButtonElement | null>(null);
+  const textBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lineWidthBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lineStyleBtnRef = useRef<HTMLButtonElement | null>(null);
   const [openPopover, setOpenPopover] = useState<ActivePopover>(null);
+  const closePopover = () => setOpenPopover(null);
   const [offset, setOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
   const dragStateRef = useRef<{
     pointerId: number;
@@ -169,6 +177,7 @@ export function DrawingObjectToolbar({
 
       <div className="drawing-object-toolbar__item">
         <button
+          ref={templatesBtnRef}
           type="button"
           className="drawing-object-toolbar__btn"
           aria-label="Drawing templates"
@@ -179,24 +188,31 @@ export function DrawingObjectToolbar({
         >
           <span className="drawing-object-toolbar__icon">⊞</span>
         </button>
-        {openPopover === "templates" && (
-          <div className="drawing-popover drawing-popover--wide" role="dialog" aria-label="Drawing templates picker">
-            <DrawingTemplateMenu
-              drawingType={drawing.type}
-              templates={templates}
-              mutating={mutating}
-              onSaveTemplate={(name) => onSaveTemplate?.(name)}
-              onApplyTemplate={(tpl) => onApplyTemplate?.(tpl)}
-              onApplyDefaultTemplate={() => onApplyDefaultTemplate?.()}
-              onDeleteTemplate={onDeleteTemplate}
-              onClose={() => setOpenPopover(null)}
-            />
-          </div>
-        )}
+        <AnchoredPortalPopover
+          open={openPopover === "templates"}
+          anchorEl={templatesBtnRef.current}
+          onClose={closePopover}
+          placement="bottom-start"
+          className="drawing-popover drawing-popover--wide"
+          role="dialog"
+          ariaLabel="Drawing templates picker"
+        >
+          <DrawingTemplateMenu
+            drawingType={drawing.type}
+            templates={templates}
+            mutating={mutating}
+            onSaveTemplate={(name) => onSaveTemplate?.(name)}
+            onApplyTemplate={(tpl) => onApplyTemplate?.(tpl)}
+            onApplyDefaultTemplate={() => onApplyDefaultTemplate?.()}
+            onDeleteTemplate={onDeleteTemplate}
+            onClose={closePopover}
+          />
+        </AnchoredPortalPopover>
       </div>
 
       <div className="drawing-object-toolbar__item">
         <button
+          ref={lineColorBtnRef}
           type="button"
           className="drawing-object-toolbar__btn"
           aria-label="Line color"
@@ -211,43 +227,50 @@ export function DrawingObjectToolbar({
             style={{ backgroundColor: currentLineColor }}
           />
         </button>
-        {openPopover === "lineColor" && (
-          <div className="drawing-popover" role="dialog" aria-label="Line color picker">
-            <div className="drawing-popover__swatches">
-              {DRAWING_COLOR_PALETTE.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  className={
-                    currentLineColor.toLowerCase() === hex.toLowerCase()
-                      ? "drawing-popover__swatch drawing-popover__swatch--active"
-                      : "drawing-popover__swatch"
-                  }
-                  style={{ backgroundColor: hex }}
-                  aria-label={`Line color ${hex}`}
-                  onClick={() => {
-                    onUpdateStyle({ color: hex });
-                    setOpenPopover(null);
-                  }}
-                />
-              ))}
-            </div>
-            <label className="drawing-popover__custom-row">
-              <span>Custom</span>
-              <input
-                type="color"
-                aria-label="Custom line color"
-                value={/^#[0-9a-f]{6}$/i.test(currentLineColor) ? currentLineColor : "#38bdf8"}
-                onChange={(event) => onUpdateStyle({ color: event.target.value })}
+        <AnchoredPortalPopover
+          open={openPopover === "lineColor"}
+          anchorEl={lineColorBtnRef.current}
+          onClose={closePopover}
+          placement="bottom-start"
+          className="drawing-popover"
+          role="dialog"
+          ariaLabel="Line color picker"
+        >
+          <div className="drawing-popover__swatches">
+            {DRAWING_COLOR_PALETTE.map((hex) => (
+              <button
+                key={hex}
+                type="button"
+                className={
+                  currentLineColor.toLowerCase() === hex.toLowerCase()
+                    ? "drawing-popover__swatch drawing-popover__swatch--active"
+                    : "drawing-popover__swatch"
+                }
+                style={{ backgroundColor: hex }}
+                aria-label={`Line color ${hex}`}
+                onClick={() => {
+                  onUpdateStyle({ color: hex });
+                  closePopover();
+                }}
               />
-            </label>
+            ))}
           </div>
-        )}
+          <label className="drawing-popover__custom-row">
+            <span>Custom</span>
+            <input
+              type="color"
+              aria-label="Custom line color"
+              value={/^#[0-9a-f]{6}$/i.test(currentLineColor) ? currentLineColor : "#38bdf8"}
+              onChange={(event) => onUpdateStyle({ color: event.target.value })}
+            />
+          </label>
+        </AnchoredPortalPopover>
       </div>
 
       {showFillControl && (
         <div className="drawing-object-toolbar__item">
           <button
+            ref={fillColorBtnRef}
             type="button"
             className="drawing-object-toolbar__btn"
             aria-label="Fill color"
@@ -262,51 +285,58 @@ export function DrawingObjectToolbar({
               style={{ backgroundColor: currentFillColor }}
             />
           </button>
-          {openPopover === "fillColor" && (
-            <div className="drawing-popover" role="dialog" aria-label="Fill color picker">
-              <div className="drawing-popover__swatches">
-                {DRAWING_COLOR_PALETTE.map((hex) => (
-                  <button
-                    key={hex}
-                    type="button"
-                    className={
-                      currentFillColor.toLowerCase() === hex.toLowerCase()
-                        ? "drawing-popover__swatch drawing-popover__swatch--active"
-                        : "drawing-popover__swatch"
-                    }
-                    style={{ backgroundColor: hex }}
-                    aria-label={`Fill color ${hex}`}
-                    onClick={() => {
-                      onUpdateStyle({ fillColor: hex, fillOpacity: currentFillOpacity });
-                      setOpenPopover(null);
-                    }}
-                  />
-                ))}
-              </div>
-              <label className="drawing-popover__range-row">
-                <span>Opacity {Math.round(currentFillOpacity * 100)}%</span>
-                <input
-                  type="range"
-                  aria-label="Fill opacity"
-                  min={10}
-                  max={60}
-                  step={5}
-                  value={Math.round(currentFillOpacity * 100)}
-                  onChange={(event) =>
-                    onUpdateStyle({
-                      fillColor: currentFillColor,
-                      fillOpacity: Number(event.target.value) / 100,
-                    })
+          <AnchoredPortalPopover
+            open={openPopover === "fillColor"}
+            anchorEl={fillColorBtnRef.current}
+            onClose={closePopover}
+            placement="bottom-start"
+            className="drawing-popover"
+            role="dialog"
+            ariaLabel="Fill color picker"
+          >
+            <div className="drawing-popover__swatches">
+              {DRAWING_COLOR_PALETTE.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  className={
+                    currentFillColor.toLowerCase() === hex.toLowerCase()
+                      ? "drawing-popover__swatch drawing-popover__swatch--active"
+                      : "drawing-popover__swatch"
                   }
+                  style={{ backgroundColor: hex }}
+                  aria-label={`Fill color ${hex}`}
+                  onClick={() => {
+                    onUpdateStyle({ fillColor: hex, fillOpacity: currentFillOpacity });
+                    closePopover();
+                  }}
                 />
-              </label>
+              ))}
             </div>
-          )}
+            <label className="drawing-popover__range-row">
+              <span>Opacity {Math.round(currentFillOpacity * 100)}%</span>
+              <input
+                type="range"
+                aria-label="Fill opacity"
+                min={10}
+                max={60}
+                step={5}
+                value={Math.round(currentFillOpacity * 100)}
+                onChange={(event) =>
+                  onUpdateStyle({
+                    fillColor: currentFillColor,
+                    fillOpacity: Number(event.target.value) / 100,
+                  })
+                }
+              />
+            </label>
+          </AnchoredPortalPopover>
         </div>
       )}
 
       <div className="drawing-object-toolbar__item">
         <button
+          ref={textBtnRef}
           type="button"
           className="drawing-object-toolbar__btn"
           aria-label="Text label"
@@ -321,56 +351,63 @@ export function DrawingObjectToolbar({
             style={{ backgroundColor: currentTextColor }}
           />
         </button>
-        {openPopover === "text" && (
-          <div className="drawing-popover drawing-popover--wide" role="dialog" aria-label="Text label editor">
-            <div className="drawing-popover__field">
-              <input
-                type="text"
-                className="drawing-popover__input"
-                aria-label="Label text"
-                placeholder="Add label..."
-                value={labelDraft}
-                onChange={(event) => setLabelDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    onUpdateMetadata({ label: labelDraft.trim() });
-                    setOpenPopover(null);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="drawing-popover__apply"
-                onClick={() => {
+        <AnchoredPortalPopover
+          open={openPopover === "text"}
+          anchorEl={textBtnRef.current}
+          onClose={closePopover}
+          placement="bottom-start"
+          className="drawing-popover drawing-popover--wide"
+          role="dialog"
+          ariaLabel="Text label editor"
+        >
+          <div className="drawing-popover__field">
+            <input
+              type="text"
+              className="drawing-popover__input"
+              aria-label="Label text"
+              placeholder="Add label..."
+              value={labelDraft}
+              onChange={(event) => setLabelDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
                   onUpdateMetadata({ label: labelDraft.trim() });
-                  setOpenPopover(null);
-                }}
-              >
-                Apply
-              </button>
-            </div>
-            <div className="drawing-popover__swatches">
-              {DRAWING_COLOR_PALETTE.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  className={
-                    currentTextColor.toLowerCase() === hex.toLowerCase()
-                      ? "drawing-popover__swatch drawing-popover__swatch--active"
-                      : "drawing-popover__swatch"
-                  }
-                  style={{ backgroundColor: hex }}
-                  aria-label={`Text color ${hex}`}
-                  onClick={() => onUpdateStyle({ textColor: hex })}
-                />
-              ))}
-            </div>
+                  closePopover();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="drawing-popover__apply"
+              onClick={() => {
+                onUpdateMetadata({ label: labelDraft.trim() });
+                closePopover();
+              }}
+            >
+              Apply
+            </button>
           </div>
-        )}
+          <div className="drawing-popover__swatches">
+            {DRAWING_COLOR_PALETTE.map((hex) => (
+              <button
+                key={hex}
+                type="button"
+                className={
+                  currentTextColor.toLowerCase() === hex.toLowerCase()
+                    ? "drawing-popover__swatch drawing-popover__swatch--active"
+                    : "drawing-popover__swatch"
+                }
+                style={{ backgroundColor: hex }}
+                aria-label={`Text color ${hex}`}
+                onClick={() => onUpdateStyle({ textColor: hex })}
+              />
+            ))}
+          </div>
+        </AnchoredPortalPopover>
       </div>
 
       <div className="drawing-object-toolbar__item">
         <button
+          ref={lineWidthBtnRef}
           type="button"
           className="drawing-object-toolbar__btn drawing-object-toolbar__btn--text"
           aria-label="Line width"
@@ -381,31 +418,38 @@ export function DrawingObjectToolbar({
         >
           <span>— {currentLineWidth}px</span>
         </button>
-        {openPopover === "lineWidth" && (
-          <div className="drawing-popover" role="dialog" aria-label="Line width picker">
-            {LINE_WIDTH_OPTIONS.map((w) => (
-              <button
-                key={w}
-                type="button"
-                className={
-                  currentLineWidth === w
-                    ? "drawing-popover__option drawing-popover__option--active"
-                    : "drawing-popover__option"
-                }
-                onClick={() => {
-                  onUpdateStyle({ lineWidth: w });
-                  setOpenPopover(null);
-                }}
-              >
-                {w}px
-              </button>
-            ))}
-          </div>
-        )}
+        <AnchoredPortalPopover
+          open={openPopover === "lineWidth"}
+          anchorEl={lineWidthBtnRef.current}
+          onClose={closePopover}
+          placement="bottom-start"
+          className="drawing-popover"
+          role="dialog"
+          ariaLabel="Line width picker"
+        >
+          {LINE_WIDTH_OPTIONS.map((w) => (
+            <button
+              key={w}
+              type="button"
+              className={
+                currentLineWidth === w
+                  ? "drawing-popover__option drawing-popover__option--active"
+                  : "drawing-popover__option"
+              }
+              onClick={() => {
+                onUpdateStyle({ lineWidth: w });
+                closePopover();
+              }}
+            >
+              {w}px
+            </button>
+          ))}
+        </AnchoredPortalPopover>
       </div>
 
       <div className="drawing-object-toolbar__item">
         <button
+          ref={lineStyleBtnRef}
           type="button"
           className="drawing-object-toolbar__btn drawing-object-toolbar__btn--text"
           aria-label="Line style"
@@ -422,27 +466,33 @@ export function DrawingObjectToolbar({
                 : "―"}
           </span>
         </button>
-        {openPopover === "lineStyle" && (
-          <div className="drawing-popover" role="dialog" aria-label="Line style picker">
-            {LINE_STYLE_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={
-                  currentLineStyle === opt.id
-                    ? "drawing-popover__option drawing-popover__option--active"
-                    : "drawing-popover__option"
-                }
-                onClick={() => {
-                  onUpdateStyle({ lineStyle: opt.id });
-                  setOpenPopover(null);
-                }}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
+        <AnchoredPortalPopover
+          open={openPopover === "lineStyle"}
+          anchorEl={lineStyleBtnRef.current}
+          onClose={closePopover}
+          placement="bottom-start"
+          className="drawing-popover"
+          role="dialog"
+          ariaLabel="Line style picker"
+        >
+          {LINE_STYLE_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={
+                currentLineStyle === opt.id
+                  ? "drawing-popover__option drawing-popover__option--active"
+                  : "drawing-popover__option"
+              }
+              onClick={() => {
+                onUpdateStyle({ lineStyle: opt.id });
+                closePopover();
+              }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </AnchoredPortalPopover>
       </div>
 
       <div className="drawing-object-toolbar__divider" />

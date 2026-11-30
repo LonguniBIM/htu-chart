@@ -5747,4 +5747,67 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     syncController.onCrosshairMove("pane-2", 1700000300 as never, null, "MES");
     expect(setCrosshairPositionMock).toHaveBeenCalledWith(5012, 1700000300, expect.any(Object));
   });
+
+  it("portals custom interval '+' popover into document.body without nested dialogs and closes on outside pointerdown/mousedown", async () => {
+    /**
+     * Contract: ChartPane custom interval '+' popover renders into document.body via
+     * AnchoredPortalPopover (no duplicate nested role="dialog") and auto-closes on outside
+     * pointerdown or mousedown.
+     * Defect caught: Custom interval popover clipped or left open when clicking outside.
+     */
+    fetchBarsMock.mockResolvedValue(
+      makeBarsResponse("CON.F.US.MES.H26", [makeBar(1700000000, 5000)]),
+    );
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 0,
+      can_undo: false,
+      can_redo: false,
+      drawings: [],
+    });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const { container } = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "pane-1 add custom interval" }));
+    const dialogs = screen.getAllByRole("dialog", { name: "Add custom interval" });
+    expect(dialogs).toHaveLength(1);
+    const popover = dialogs[0]!;
+    expect(popover.parentElement).toBe(document.body);
+    expect(container.contains(popover)).toBe(false);
+
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("dialog", { name: "Add custom interval" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "pane-1 add custom interval" }));
+    expect(screen.getByRole("dialog", { name: "Add custom interval" })).toBeTruthy();
+    fireEvent.mouseDown(container);
+    expect(screen.queryByRole("dialog", { name: "Add custom interval" })).toBeNull();
+  });
 });

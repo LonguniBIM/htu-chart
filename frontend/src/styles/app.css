@@ -2170,6 +2170,35 @@ body,
   font-size: 11px;
 }
 
+/* Anchored Portal Popovers */
+.anchored-portal-popover {
+  position: fixed;
+  z-index: 1200;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  margin: 0;
+}
+
+.anchored-portal-popover.drawing-color-popover,
+.anchored-portal-popover.chart-settings-color-popover,
+.anchored-portal-popover.drawing-popover {
+  position: fixed;
+  top: auto;
+  bottom: auto;
+  left: auto;
+  right: auto;
+  z-index: 1200;
+}
+
+.anchored-portal-popover .chart-pane__custom-tf-popover {
+  position: static;
+  top: auto;
+  bottom: auto;
+  left: auto;
+  right: auto;
+  z-index: auto;
+}
+
 @media (max-width: 900px) {
   .terminal-body {
     flex-wrap: wrap;

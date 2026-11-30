@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
   DrawingTemplateRecord,
   DrawingUpdateInput,
   PersistedDrawingType,
 } from "../api/types";
+import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
 import { DrawingTemplateMenu } from "./DrawingTemplateMenu";
 import { clampPositionAnchors, resolveDrawingExtendMode, snapPriceToTick } from "./geometry";
 import { useDraggableDialog } from "./useDraggableDialog";
@@ -103,6 +104,7 @@ interface ColorStylePickerProps {
   showLineControls?: boolean;
   isOpen: boolean;
   onToggleOpen: () => void;
+  onClose: () => void;
   onChangeColor: (next: string) => void;
   onChangeOpacity?: (next: number) => void;
   onChangeThickness?: (next: number) => void;
@@ -119,16 +121,19 @@ function ColorStylePicker({
   showLineControls = true,
   isOpen,
   onToggleOpen,
+  onClose,
   onChangeColor,
   onChangeOpacity,
   onChangeThickness,
   onChangeLineStyle,
 }: ColorStylePickerProps) {
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const safeHex = /^#[0-9a-f]{6}$/i.test(color) ? color : "#38bdf8";
 
   return (
     <div className="drawing-color-picker">
       <button
+        ref={triggerRef}
         type="button"
         className="drawing-style-pill"
         aria-label={ariaLabel}
@@ -147,100 +152,106 @@ function ColorStylePicker({
         )}
       </button>
 
-      {isOpen && (
-        <div className="drawing-color-popover" role="dialog" aria-label={`${ariaLabel} palette`}>
-          <div className="drawing-color-grid">
-            {TRADINGVIEW_COLOR_GRID.flat().map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                className={
-                  color.toLowerCase() === hex.toLowerCase()
-                    ? "drawing-color-grid__cell drawing-color-grid__cell--active"
-                    : "drawing-color-grid__cell"
-                }
-                style={{ backgroundColor: hex }}
-                aria-label={`${ariaLabel} ${hex}`}
-                onClick={() => onChangeColor(hex)}
-              />
-            ))}
-          </div>
+      <AnchoredPortalPopover
+        open={isOpen}
+        anchorEl={triggerRef.current}
+        onClose={onClose}
+        placement="bottom-start"
+        className="drawing-color-popover"
+        role="dialog"
+        ariaLabel={`${ariaLabel} palette`}
+      >
+        <div className="drawing-color-grid">
+          {TRADINGVIEW_COLOR_GRID.flat().map((hex) => (
+            <button
+              key={hex}
+              type="button"
+              className={
+                color.toLowerCase() === hex.toLowerCase()
+                  ? "drawing-color-grid__cell drawing-color-grid__cell--active"
+                  : "drawing-color-grid__cell"
+              }
+              style={{ backgroundColor: hex }}
+              aria-label={`${ariaLabel} ${hex}`}
+              onClick={() => onChangeColor(hex)}
+            />
+          ))}
+        </div>
 
-          <label className="drawing-popover__custom-row">
-            <span>Custom</span>
+        <label className="drawing-popover__custom-row">
+          <span>Custom</span>
+          <input
+            type="color"
+            aria-label={`${ariaLabel} custom color`}
+            value={safeHex}
+            onChange={(event) => onChangeColor(event.target.value)}
+          />
+        </label>
+
+        {showOpacity && onChangeOpacity && (
+          <label className="drawing-color-popover__section">
+            <div className="drawing-color-popover__label-row">
+              <span>Opacity</span>
+              <span>{Math.round(opacity * 100)}%</span>
+            </div>
             <input
-              type="color"
-              aria-label={`${ariaLabel} custom color`}
-              value={safeHex}
-              onChange={(event) => onChangeColor(event.target.value)}
+              type="range"
+              aria-label={`${ariaLabel} opacity`}
+              min={0}
+              max={100}
+              step={5}
+              value={Math.round(opacity * 100)}
+              onChange={(event) => onChangeOpacity(Number(event.target.value) / 100)}
             />
           </label>
+        )}
 
-          {showOpacity && onChangeOpacity && (
-            <label className="drawing-color-popover__section">
-              <div className="drawing-color-popover__label-row">
-                <span>Opacity</span>
-                <span>{Math.round(opacity * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                aria-label={`${ariaLabel} opacity`}
-                min={0}
-                max={100}
-                step={5}
-                value={Math.round(opacity * 100)}
-                onChange={(event) => onChangeOpacity(Number(event.target.value) / 100)}
-              />
-            </label>
-          )}
-
-          {showLineControls && onChangeThickness && (
-            <div className="drawing-color-popover__section">
-              <span>Thickness</span>
-              <div className="drawing-segmented">
-                {[1, 2, 3, 4].map((w) => (
-                  <button
-                    key={w}
-                    type="button"
-                    aria-label={`${ariaLabel} ${w}px`}
-                    className={
-                      thickness === w
-                        ? "drawing-segmented__btn drawing-segmented__btn--active"
-                        : "drawing-segmented__btn"
-                    }
-                    onClick={() => onChangeThickness(w)}
-                  >
-                    {w}px
-                  </button>
-                ))}
-              </div>
+        {showLineControls && onChangeThickness && (
+          <div className="drawing-color-popover__section">
+            <span>Thickness</span>
+            <div className="drawing-segmented">
+              {[1, 2, 3, 4].map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  aria-label={`${ariaLabel} ${w}px`}
+                  className={
+                    thickness === w
+                      ? "drawing-segmented__btn drawing-segmented__btn--active"
+                      : "drawing-segmented__btn"
+                  }
+                  onClick={() => onChangeThickness(w)}
+                >
+                  {w}px
+                </button>
+              ))}
             </div>
-          )}
+          </div>
+        )}
 
-          {showLineControls && onChangeLineStyle && (
-            <div className="drawing-color-popover__section">
-              <span>Line style</span>
-              <div className="drawing-segmented">
-                {(["solid", "dashed", "dotted"] as const).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    aria-label={`${ariaLabel} ${st}`}
-                    className={
-                      lineStyle === st
-                        ? "drawing-segmented__btn drawing-segmented__btn--active"
-                        : "drawing-segmented__btn"
-                    }
-                    onClick={() => onChangeLineStyle(st)}
-                  >
-                    {st === "solid" ? "――" : st === "dashed" ? "---" : "···"}
-                  </button>
-                ))}
-              </div>
+        {showLineControls && onChangeLineStyle && (
+          <div className="drawing-color-popover__section">
+            <span>Line style</span>
+            <div className="drawing-segmented">
+              {(["solid", "dashed", "dotted"] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  aria-label={`${ariaLabel} ${st}`}
+                  className={
+                    lineStyle === st
+                      ? "drawing-segmented__btn drawing-segmented__btn--active"
+                      : "drawing-segmented__btn"
+                  }
+                  onClick={() => onChangeLineStyle(st)}
+                >
+                  {st === "solid" ? "――" : st === "dashed" ? "---" : "···"}
+                </button>
+              ))}
             </div>
-          )}
-        </div>
-      )}
+          </div>
+        )}
+      </AnchoredPortalPopover>
     </div>
   );
 }
@@ -263,6 +274,8 @@ export function DrawingSettingsDialog({
     "line" | "middle" | "background" | "text" | "stop" | "target" | null
   >(null);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const templateBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closePicker = () => setOpenPicker(null);
   const { position, dragging, handleHeaderPointerDown } = useDraggableDialog(364, 480);
 
   const defaultColor = defaultLineColorForType(drawing.type);
@@ -766,6 +779,7 @@ export function DrawingSettingsDialog({
 
   const togglePicker = (target: "line" | "middle" | "background" | "text" | "stop" | "target") => {
     setOpenPicker((prev) => (prev === target ? null : target));
+    setTemplateMenuOpen(false);
   };
 
   const tabItems = isPosition
@@ -1016,6 +1030,7 @@ export function DrawingSettingsDialog({
                     lineStyle={lineStyle}
                     isOpen={openPicker === "line"}
                     onToggleOpen={() => togglePicker("line")}
+                    onClose={closePicker}
                     onChangeColor={setColor}
                     onChangeOpacity={setOpacity}
                     onChangeThickness={setLineWidth}
@@ -1031,6 +1046,7 @@ export function DrawingSettingsDialog({
                     showLineControls={false}
                     isOpen={openPicker === "stop"}
                     onToggleOpen={() => togglePicker("stop")}
+                    onClose={closePicker}
                     onChangeColor={setStopColor}
                     onChangeOpacity={setStopOpacity}
                   />
@@ -1044,6 +1060,7 @@ export function DrawingSettingsDialog({
                     showLineControls={false}
                     isOpen={openPicker === "target"}
                     onToggleOpen={() => togglePicker("target")}
+                    onClose={closePicker}
                     onChangeColor={setTargetColor}
                     onChangeOpacity={setTargetOpacity}
                   />
@@ -1059,6 +1076,7 @@ export function DrawingSettingsDialog({
                       showLineControls={false}
                       isOpen={openPicker === "text"}
                       onToggleOpen={() => togglePicker("text")}
+                      onClose={closePicker}
                       onChangeColor={setTextColor}
                     />
                     <select
@@ -1155,6 +1173,7 @@ export function DrawingSettingsDialog({
                     lineStyle={lineStyle}
                     isOpen={openPicker === "line"}
                     onToggleOpen={() => togglePicker("line")}
+                    onClose={closePicker}
                     onChangeColor={setColor}
                     onChangeOpacity={setOpacity}
                     onChangeThickness={setLineWidth}
@@ -1181,6 +1200,7 @@ export function DrawingSettingsDialog({
                       lineStyle={middleLineStyle}
                       isOpen={openPicker === "middle"}
                       onToggleOpen={() => togglePicker("middle")}
+                      onClose={closePicker}
                       onChangeColor={setMiddleLineColor}
                       onChangeOpacity={setMiddleLineOpacity}
                       onChangeThickness={setMiddleLineWidth}
@@ -1206,6 +1226,7 @@ export function DrawingSettingsDialog({
                     showLineControls={false}
                     isOpen={openPicker === "background"}
                     onToggleOpen={() => togglePicker("background")}
+                    onClose={closePicker}
                     onChangeColor={setFillColor}
                     onChangeOpacity={setFillOpacity}
                   />
@@ -1224,6 +1245,7 @@ export function DrawingSettingsDialog({
                       lineStyle={lineStyle}
                       isOpen={openPicker === "line"}
                       onToggleOpen={() => togglePicker("line")}
+                      onClose={closePicker}
                       onChangeColor={setColor}
                       onChangeOpacity={setOpacity}
                       onChangeThickness={setLineWidth}
@@ -1367,6 +1389,7 @@ export function DrawingSettingsDialog({
                 showLineControls={false}
                 isOpen={openPicker === "text"}
                 onToggleOpen={() => togglePicker("text")}
+                onClose={closePicker}
                 onChangeColor={setTextColor}
               />
               <select
@@ -1504,39 +1527,49 @@ export function DrawingSettingsDialog({
         <footer className="drawing-settings-dialog__actions drawing-settings-dialog__actions--split">
           <div className="drawing-settings-dialog__template-wrap">
             <button
+              ref={templateBtnRef}
               type="button"
               className="terminal-button"
               aria-label="Settings template"
               aria-expanded={templateMenuOpen}
               disabled={mutating}
-              onClick={() => setTemplateMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setTemplateMenuOpen((prev) => !prev);
+                setOpenPicker(null);
+              }}
             >
               Template ▾
             </button>
-            {templateMenuOpen && (
-              <div className="drawing-popover drawing-popover--up drawing-popover--wide">
-                <DrawingTemplateMenu
-                  drawingType={drawing.type}
-                  templates={templates}
-                  mutating={mutating}
-                  onSaveTemplate={(name) => {
-                    onSaveTemplatePayload?.(
-                      name,
-                      buildCurrentStylePayload(),
-                      extractTemplateMetadata(buildCurrentMetadataPayload(false)),
-                    );
-                  }}
-                  onApplyTemplate={(tpl) => {
-                    applyFormFromStyleAndMeta(tpl.style ?? {}, tpl.metadata ?? {}, drawing.type);
-                  }}
-                  onApplyDefaultTemplate={() => {
-                    applyFormFromStyleAndMeta({}, {}, drawing.type);
-                  }}
-                  onDeleteTemplate={onDeleteTemplate}
-                  onClose={() => setTemplateMenuOpen(false)}
-                />
-              </div>
-            )}
+            <AnchoredPortalPopover
+              open={templateMenuOpen}
+              anchorEl={templateBtnRef.current}
+              onClose={() => setTemplateMenuOpen(false)}
+              placement="top-start"
+              className="drawing-popover drawing-popover--wide"
+              role="dialog"
+              ariaLabel="Drawing templates"
+            >
+              <DrawingTemplateMenu
+                drawingType={drawing.type}
+                templates={templates}
+                mutating={mutating}
+                onSaveTemplate={(name) => {
+                  onSaveTemplatePayload?.(
+                    name,
+                    buildCurrentStylePayload(),
+                    extractTemplateMetadata(buildCurrentMetadataPayload(false)),
+                  );
+                }}
+                onApplyTemplate={(tpl) => {
+                  applyFormFromStyleAndMeta(tpl.style ?? {}, tpl.metadata ?? {}, drawing.type);
+                }}
+                onApplyDefaultTemplate={() => {
+                  applyFormFromStyleAndMeta({}, {}, drawing.type);
+                }}
+                onDeleteTemplate={onDeleteTemplate}
+                onClose={() => setTemplateMenuOpen(false)}
+              />
+            </AnchoredPortalPopover>
           </div>
           <div className="drawing-settings-dialog__action-btns">
             <button type="button" className="terminal-button" onClick={onClose}>
