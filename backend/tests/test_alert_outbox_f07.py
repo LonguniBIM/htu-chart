@@ -1179,7 +1179,7 @@ async def test_f07_direct_enqueue_candidate_infers_root_symbol_and_validates(
             live_mode=True,
             contract_id=CID_MES,
             root_symbol=None,
-            timeframe="99m",
+            timeframe="2w",
             bar_time=1_762_783_200,
             direction="LONG",
         )

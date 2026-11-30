@@ -35,14 +35,62 @@ def test_session_breaks_indicator_emits_globex_1800_et_transitions() -> None:
     Defect caught: Missing session_breaks evaluation or naive UTC midnight split.
     """
     bars = [
-        OHLCVBar(time=_ts(2026, 3, 10, 17, 50), open=5000.0, high=5002.0, low=4999.0, close=5001.0, volume=10, is_closed=True),
-        OHLCVBar(time=_ts(2026, 3, 10, 17, 55), open=5001.0, high=5003.0, low=5000.0, close=5002.0, volume=12, is_closed=True),
-        OHLCVBar(time=_ts(2026, 3, 10, 18, 0), open=5002.0, high=5005.0, low=5001.0, close=5004.0, volume=20, is_closed=True),
-        OHLCVBar(time=_ts(2026, 3, 10, 18, 5), open=5004.0, high=5006.0, low=5003.0, close=5005.0, volume=15, is_closed=True),
+        OHLCVBar(
+            time=_ts(2026, 3, 10, 17, 50),
+            open=5000.0,
+            high=5002.0,
+            low=4999.0,
+            close=5001.0,
+            volume=10,
+            is_closed=True,
+        ),
+        OHLCVBar(
+            time=_ts(2026, 3, 10, 17, 55),
+            open=5001.0,
+            high=5003.0,
+            low=5000.0,
+            close=5002.0,
+            volume=12,
+            is_closed=True,
+        ),
+        OHLCVBar(
+            time=_ts(2026, 3, 10, 18, 0),
+            open=5002.0,
+            high=5005.0,
+            low=5001.0,
+            close=5004.0,
+            volume=20,
+            is_closed=True,
+        ),
+        OHLCVBar(
+            time=_ts(2026, 3, 10, 18, 5),
+            open=5004.0,
+            high=5006.0,
+            low=5003.0,
+            close=5005.0,
+            volume=15,
+            is_closed=True,
+        ),
         # Midnight NY should NOT emit a session break
-        OHLCVBar(time=_ts(2026, 3, 11, 0, 0), open=5005.0, high=5007.0, low=5004.0, close=5006.0, volume=18, is_closed=True),
+        OHLCVBar(
+            time=_ts(2026, 3, 11, 0, 0),
+            open=5005.0,
+            high=5007.0,
+            low=5004.0,
+            close=5006.0,
+            volume=18,
+            is_closed=True,
+        ),
         # Next Globex session at 18:00 ET next day DOES emit a session break
-        OHLCVBar(time=_ts(2026, 3, 11, 18, 0), open=5006.0, high=5008.0, low=5005.0, close=5007.0, volume=25, is_closed=True),
+        OHLCVBar(
+            time=_ts(2026, 3, 11, 18, 0),
+            open=5006.0,
+            high=5008.0,
+            low=5005.0,
+            close=5007.0,
+            volume=25,
+            is_closed=True,
+        ),
     ]
 
     spec = validate_rule_spec(
@@ -125,7 +173,8 @@ async def test_session_breaks_indicator_auto_resamples_custom_interval(tmp_path:
     )
     try:
         async with app.router.lifespan_context(app):
-            # Build 15m source bars across 2026-03-10 15:45 ET -> 20:15 ET (spans 18:00 ET Globex reset)
+            # Build 15m source bars across 2026-03-10 15:45 ET -> 20:15 ET
+            # (spans 18:00 ET Globex reset)
             start_ts = _ts(2026, 3, 10, 15, 45)
             end_ts = _ts(2026, 3, 10, 20, 15)
             source_bars: list[OHLCVBar] = []

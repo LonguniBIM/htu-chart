@@ -170,7 +170,10 @@ async def upsert_chart_setting_template(
             },
         ) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
     templates = await sqlite_store.list_chart_setting_templates()
     return {"template": record, "templates": templates}
 

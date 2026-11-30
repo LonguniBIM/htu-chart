@@ -57,7 +57,8 @@ async def test_drawing_templates_auth_csrf_crud_and_symbol_route_isolation(
     Contract: /api/drawings/templates requires session + CSRF, supports create/upsert by
     (drawing_type, name), filters by drawing_type, deletes cleanly, and does not collide with
     GET /api/drawings/{symbol}.
-    Defect caught: Missing auth/CSRF guard, /{symbol} shadowing /templates, or duplicate template rows.
+    Defect caught: Missing auth/CSRF guard, /{symbol} shadowing /templates, or duplicate
+    template rows.
     """
     async with _async_client(tmp_path) as client:
         unauth = await client.get("/api/drawings/templates")
@@ -129,7 +130,9 @@ async def test_drawing_templates_auth_csrf_crud_and_symbol_route_isolation(
         assert [t["name"] for t in filtered_resp.json()["templates"]] == ["PSH_D"]
 
         # Verify GET /api/drawings/MES still routes to drawings scope cleanly
-        scope_resp = await client.get("/api/drawings/MES?contract_id=CON.F.US.MES.Z26&pane_id=pane-1")
+        scope_resp = await client.get(
+            "/api/drawings/MES?contract_id=CON.F.US.MES.Z26&pane_id=pane-1"
+        )
         assert scope_resp.status_code == 200
         assert scope_resp.json()["symbol"] == "MES"
 

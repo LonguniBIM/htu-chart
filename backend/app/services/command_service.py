@@ -67,7 +67,9 @@ _FORBIDDEN_PIXEL_KEYS = frozenset(
 )
 _MAX_SOURCE_BAR_REFS = 64
 _MAX_JSON_FIELD_CHARS = 8192
-_TWO_ANCHOR_TYPES = frozenset({"trendline", "ray", "rectangle", "fvg_box", "order_block", "measure"})
+_TWO_ANCHOR_TYPES = frozenset(
+    {"trendline", "ray", "rectangle", "fvg_box", "order_block", "measure"}
+)
 
 
 def _assert_no_pixel_keys(value: Any, path: str = "coordinates") -> None:

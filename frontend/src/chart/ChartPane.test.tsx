@@ -58,6 +58,8 @@ const setCrosshairPositionMock = vi.fn();
 const clearCrosshairPositionMock = vi.fn();
 const getVisibleRangeMock = vi.fn<() => { from: number; to: number } | null>(() => null);
 const setVisibleRangeMock = vi.fn<(range: { from: number; to: number }) => void>();
+const getVisibleLogicalRangeMock = vi.fn<() => { from: number; to: number } | null>(() => null);
+const setVisibleLogicalRangeMock = vi.fn<(range: { from: number; to: number }) => void>();
 let crosshairMoveHandlers: Array<(param: unknown) => void> = [];
 let clickHandlers: Array<(param: unknown) => void> = [];
 let visibleRangeHandlers: Array<(range: { from: number; to: number } | null) => void> = [];
@@ -102,6 +104,8 @@ vi.mock("lightweight-charts", () => {
         ),
         getVisibleRange: getVisibleRangeMock,
         setVisibleRange: setVisibleRangeMock,
+        getVisibleLogicalRange: getVisibleLogicalRangeMock,
+        setVisibleLogicalRange: setVisibleLogicalRangeMock,
       };
       const chartApi = {
         addSeries: vi.fn((seriesType: unknown) => {
@@ -373,6 +377,9 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     getVisibleRangeMock.mockReset();
     getVisibleRangeMock.mockReturnValue(null);
     setVisibleRangeMock.mockReset();
+    getVisibleLogicalRangeMock.mockReset();
+    getVisibleLogicalRangeMock.mockReturnValue(null);
+    setVisibleLogicalRangeMock.mockReset();
     setCrosshairPositionMock.mockReset();
     clearCrosshairPositionMock.mockReset();
     vi.stubGlobal("ResizeObserver", MockResizeObserver);
@@ -1246,6 +1253,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     await act(async () => {
       mesInitial.resolve(makeBarsResponse("CON.F.US.MES.H26", [makeBar(1000, 5000)]));
       await mesInitial.promise;
+      await vi.advanceTimersByTimeAsync(20);
     });
 
     act(() => {
@@ -1522,6 +1530,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
         },
       });
       await initialFetch.promise;
+      await vi.advanceTimersByTimeAsync(20);
     });
     expect(screen.getByRole("status").textContent).toBe("Warning: truncated");
 
@@ -1716,14 +1725,15 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     await act(async () => {
       initialFetch.resolve(makeBarsResponse("CON.F.US.MES.H26", [makeBar(1000, 5000)]));
       await initialFetch.promise;
+      await new Promise((resolve) => requestAnimationFrame(resolve));
     });
 
     const emptySeriesData = new Map();
     crosshairMoveHandlers[0]!({ time: 1000, seriesData: emptySeriesData });
-    expect(peerHandle.applyCrosshairTime).toHaveBeenCalledWith(1000);
+    expect(peerHandle.applyCrosshairTime).toHaveBeenCalledWith(1000, null, "MES");
 
     crosshairMoveHandlers[0]!({ time: undefined, seriesData: emptySeriesData });
-    expect(peerHandle.applyCrosshairTime).toHaveBeenLastCalledWith(null);
+    expect(peerHandle.applyCrosshairTime).toHaveBeenLastCalledWith(null, null, "MES");
 
     clickHandlers[0]!({ time: 1000, seriesData: emptySeriesData });
     expect(peerHandle.centerOnTime).toHaveBeenCalledWith(1000);
@@ -1799,6 +1809,11 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       );
       await initialFetch.promise;
     });
+    for (const [, cb] of Array.from(rafCallbacks.entries())) {
+      cb(16);
+    }
+    rafCallbacks.clear();
+    cafMock.mockClear();
 
     setVisibleRangeMock.mockImplementationOnce((range) => {
       requestAnimationFrame(() => {
@@ -1998,6 +2013,11 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       );
       await initialFetch.promise;
     });
+    for (const [, cb] of Array.from(rafCallbacks.entries())) {
+      cb(16);
+    }
+    rafCallbacks.clear();
+    cafMock.mockClear();
 
     // No-op setVisibleRange: no visibleRangeHandlers callback fired
     syncController.onVisibleTimeRangeChange("pane-2", {
@@ -5031,7 +5051,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
         seriesData: new Map(),
       });
     });
-    expect(peerApplyCrosshair).toHaveBeenCalledWith(1700000000);
+    expect(peerApplyCrosshair).toHaveBeenCalledWith(1700000000, null, "MES");
   });
 
   it("renders VerticalCursorLockPrimitive anchored to lockedTime across pan/zoom with crisp 1px dash and bottom timestamp badge", () => {
@@ -5289,5 +5309,275 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       fireEvent.contextMenu(canvas, { clientX: 40, clientY: 180 });
     });
     expect(screen.queryByRole("menu", { name: "Chart actions menu" })).toBeNull();
+  });
+
+  it("preserves pixel-exact logical range with anchor shift on resync and candleColorChanged without falling back to setVisibleRange", async () => {
+    /**
+     * Contract: When getVisibleLogicalRange/setVisibleLogicalRange are available, resyncing via
+     * WS resync_required restores setVisibleLogicalRange shifted by newAnchorIdx (when earlier bars
+     * are prepended) instead of calling setVisibleRange, and candleColorChanged also restores
+     * savedLogicalRange via setVisibleLogicalRange.
+     * Defect caught: Resync resetting zoom/rightOffset via time-based setVisibleRange or shifting
+     * viewport index when prepended history shifts bar indices.
+     */
+    const initialBars = [
+      makeBar(1700000300, 5005),
+      makeBar(1700000600, 5010),
+      makeBar(1700000900, 5015),
+    ];
+    const resyncBars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 5005),
+      makeBar(1700000600, 5010),
+      makeBar(1700000900, 5015),
+      makeBar(1700001200, 5020),
+    ];
+    fetchBarsMock
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", initialBars))
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", resyncBars));
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 0.5, to: 2.5 });
+    getVisibleRangeMock.mockReturnValue({ from: 1700000300, to: 1700000900 });
+    setVisibleLogicalRangeMock.mockClear();
+    setVisibleRangeMock.mockClear();
+
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "slow_consumer_disconnect",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Anchor 1700000300 moved from index 0 to index 1 -> indexShift = 1
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 1.5, to: 3.5 });
+    expect(setVisibleRangeMock).not.toHaveBeenCalled();
+
+    // candleColorChanged rebuilds candle data and preserves savedLogicalRange via setVisibleLogicalRange
+    setVisibleLogicalRangeMock.mockClear();
+    setVisibleRangeMock.mockClear();
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 1.5, to: 3.5 });
+    act(() => {
+      const next = cloneChartSettings(useChartSettingsStore.getState().settings);
+      next.symbol.colorBarsOnPrevClose = true;
+      useChartSettingsStore.getState().updateSettings(next);
+    });
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 1.5, to: 3.5 });
+    expect(setVisibleRangeMock).not.toHaveBeenCalled();
+  });
+
+  it("wraps initial fitContent in runProgrammaticVisibleRange to suppress dateRange echo across panes", async () => {
+    /**
+     * Contract: Initial fetchBars fitContent() runs inside runProgrammaticVisibleRange so any
+     * synchronous or next-frame visibleTimeRangeChange fired by fitContent is suppressed and does
+     * not propagate to peer panes when dateRange sync is enabled, while later user pan/zoom does.
+     * Defect caught: Initial pane load fitContent echoing a visible-range sync to other panes.
+     */
+    let nextId = 1;
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextId++;
+        rafCallbacks.set(id, cb);
+        return id;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => {
+        rafCallbacks.delete(id);
+      }),
+    );
+
+    fitContentMock.mockImplementationOnce(() => {
+      requestAnimationFrame(() => {
+        for (const handler of visibleRangeHandlers) {
+          handler({ from: 1700000000, to: 1700000900 });
+        }
+      });
+    });
+
+    const initialFetch = createDeferred<BarsResponse>();
+    fetchBarsMock.mockReturnValueOnce(initialFetch.promise);
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const syncController = new LayoutSyncController({
+      symbol: false,
+      interval: false,
+      crosshair: false,
+      time: false,
+      dateRange: true,
+    });
+    const peerPane = {
+      paneId: "pane-2",
+      applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
+      applyVisibleTimeRange: vi.fn(),
+      centerOnTime: vi.fn(),
+    };
+    syncController.registerPane(peerPane);
+
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+
+    await act(async () => {
+      initialFetch.resolve(
+        makeBarsResponse("CON.F.US.MES.H26", [makeBar(1700000000, 5000), makeBar(1700000900, 5020)]),
+      );
+      await initialFetch.promise;
+    });
+
+    // Flush the async fitContent visibleRange event before the suppression RAF clears
+    const entries = Array.from(rafCallbacks.entries());
+    rafCallbacks.clear();
+    for (const [, cb] of entries) {
+      cb(16);
+    }
+
+    expect(fitContentMock).toHaveBeenCalledTimes(1);
+    expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+
+    // Subsequent user pan/zoom propagates normally
+    visibleRangeHandlers[0]!({ from: 1700000100, to: 1700000800 });
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledTimes(1);
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledWith({
+      from: 1700000100,
+      to: 1700000800,
+    });
+  });
+
+  it("propagates free mouse price via coordinateToPrice on crosshair move and honors syncedPrice for same-symbol panes", async () => {
+    /**
+     * Contract: handleCrosshair converts param.point.y via coordinateToPrice and forwards
+     * (time, syncPrice, symbol) to LayoutSyncController; applyCrosshairTime passes syncedPrice
+     * directly to setCrosshairPosition when finite & same-symbol (or sourceSymbol omitted), and
+     * falls back to resolveNearestClosePrice when syncedPrice is null/omitted or cross-symbol.
+     * Defect caught: Horizontal crosshair snapping to candle close on synced same-symbol panes.
+     */
+    const initialFetch = createDeferred<BarsResponse>();
+    fetchBarsMock.mockReturnValueOnce(initialFetch.promise);
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const syncController = new LayoutSyncController({
+      symbol: false,
+      interval: false,
+      crosshair: true,
+      time: false,
+      dateRange: false,
+    });
+    const peerPane = {
+      paneId: "pane-2",
+      applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
+      applyVisibleTimeRange: vi.fn(),
+      centerOnTime: vi.fn(),
+    };
+    syncController.registerPane(peerPane);
+
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+
+    await act(async () => {
+      initialFetch.resolve(
+        makeBarsResponse("CON.F.US.MES.H26", [
+          makeBar(1700000000, 5000),
+          makeBar(1700000300, 5012),
+        ]),
+      );
+      await initialFetch.promise;
+    });
+
+    // Outbound: point.y = 80 -> coordinateToPrice(80) = 5050 - 20 = 5030 (not bar close 5012)
+    crosshairMoveHandlers[0]!({
+      time: 1700000300,
+      point: { x: 130, y: 80 },
+      seriesData: new Map(),
+    });
+    expect(peerPane.applyCrosshairTime).toHaveBeenCalledWith(1700000300, 5030, "MES");
+
+    // Inbound same-symbol free price -> uses 5030 directly without snapping to 5012
+    setCrosshairPositionMock.mockClear();
+    syncController.onCrosshairMove("pane-2", 1700000300 as never, 5030, "MES");
+    expect(setCrosshairPositionMock).toHaveBeenCalledWith(5030, 1700000300, expect.any(Object));
+
+    // Inbound with sourceSymbol omitted -> uses syncedPrice directly
+    setCrosshairPositionMock.mockClear();
+    syncController.onCrosshairMove("pane-2", 1700000300 as never, 5042);
+    expect(setCrosshairPositionMock).toHaveBeenCalledWith(5042, 1700000300, expect.any(Object));
+
+    // Inbound cross-symbol ("MNQ" != "MES") -> falls back to nearest bar close (5012)
+    setCrosshairPositionMock.mockClear();
+    syncController.onCrosshairMove("pane-2", 1700000300 as never, 21000, "MNQ");
+    expect(setCrosshairPositionMock).toHaveBeenCalledWith(5012, 1700000300, expect.any(Object));
+
+    // Inbound with null syncedPrice -> falls back to nearest bar close (5012)
+    setCrosshairPositionMock.mockClear();
+    syncController.onCrosshairMove("pane-2", 1700000300 as never, null, "MES");
+    expect(setCrosshairPositionMock).toHaveBeenCalledWith(5012, 1700000300, expect.any(Object));
   });
 });

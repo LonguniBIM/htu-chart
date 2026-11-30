@@ -3234,7 +3234,9 @@ class SqliteStore:
             if drawing_type is not None:
                 rows = conn.execute(
                     """
-                    SELECT id, name, drawing_type, style_json, metadata_json, created_at_utc, updated_at_utc
+                    SELECT
+                        id, name, drawing_type, style_json, metadata_json,
+                        created_at_utc, updated_at_utc
                     FROM drawing_templates
                     WHERE drawing_type = ?
                     ORDER BY name ASC, id ASC
@@ -3244,7 +3246,9 @@ class SqliteStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT id, name, drawing_type, style_json, metadata_json, created_at_utc, updated_at_utc
+                    SELECT
+                        id, name, drawing_type, style_json, metadata_json,
+                        created_at_utc, updated_at_utc
                     FROM drawing_templates
                     ORDER BY drawing_type ASC, name ASC, id ASC
                     """

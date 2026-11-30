@@ -8,7 +8,7 @@ export interface VisibleTimeRange {
 
 export interface ChartPaneSyncHandle {
   paneId: string;
-  applyCrosshairTime(time: UTCTimestamp | null): void;
+  applyCrosshairTime(time: UTCTimestamp | null, price?: number | null, sourceSymbol?: string): void;
   applyLockedVerticalTime(time: UTCTimestamp | null): void;
   applyVisibleTimeRange(range: VisibleTimeRange): void;
   centerOnTime(time: UTCTimestamp): void;
@@ -160,7 +160,12 @@ export class LayoutSyncController {
     }
   }
 
-  onCrosshairMove(sourcePaneId: string, time: UTCTimestamp | null): void {
+  onCrosshairMove(
+    sourcePaneId: string,
+    time: UTCTimestamp | null,
+    price?: number | null,
+    sourceSymbol?: string,
+  ): void {
     if (!this.syncConfig.crosshair || this.activeCrosshairSource !== null) {
       return;
     }
@@ -168,7 +173,11 @@ export class LayoutSyncController {
     try {
       for (const [paneId, handle] of this.panes) {
         if (paneId !== sourcePaneId) {
-          handle.applyCrosshairTime(time);
+          if (price === undefined && sourceSymbol === undefined) {
+            handle.applyCrosshairTime(time);
+          } else {
+            handle.applyCrosshairTime(time, price, sourceSymbol);
+          }
         }
       }
     } finally {

@@ -561,6 +561,7 @@ describe("WorkspaceGrid UI and ChartPane LayoutSyncController integration (Phase
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
     });
 
     expect(mockChartInstances).toHaveLength(2);
@@ -670,6 +671,7 @@ describe("WorkspaceGrid UI and ChartPane LayoutSyncController integration (Phase
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
     });
 
     expect(mockChartInstances).toHaveLength(2);
@@ -804,5 +806,96 @@ describe("WorkspaceGrid UI and ChartPane LayoutSyncController integration (Phase
     fireEvent.click(backtestBtn);
     expect(onToggleReplay).toHaveBeenCalledTimes(1);
     expect(onToggleBacktest).toHaveBeenCalledTimes(1);
+  });
+
+  it("syncs free mouse price across same-symbol panes instead of snapping to bar close", async () => {
+    /**
+     * Contract: When two mounted ChartPane instances share the same symbol (MES) with crosshair
+     * sync enabled, moving the crosshair over empty space (point.y away from bar close) syncs the
+     * exact coordinateToPrice value to the peer pane instead of snapping to candle close.
+     * Defect caught: Same-symbol 2-pane synced crosshair snapping horizontally to bar close price.
+     */
+    const sameSymbolLayout: LayoutRecord = {
+      ...makeDefaultLayout(),
+      id: "layout-2-mes",
+      name: "2 Cols MES",
+      template_id: "2-cols",
+      panes: [
+        { pane_id: "pane-1", root_symbol: "MES", timeframe: "5m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-2", root_symbol: "MES", timeframe: "15m", live_mode: false, playback_mode: "live" },
+      ],
+      sync_config: {
+        symbol: false,
+        interval: false,
+        crosshair: true,
+        time: false,
+        dateRange: false,
+      },
+    };
+
+    fetchBarsMock.mockImplementation(async (params) => ({
+      provider: "topstepx",
+      live: false,
+      contract_id: params.contract_id,
+      root_symbol: params.root_symbol ?? "MES",
+      timeframe: params.timeframe,
+      start_time: 1700000000,
+      end_time: 1700000600,
+      count: 2,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars: [
+        { time: 1700000000, open: 5000, high: 5005, low: 4995, close: 5002, volume: 10, is_closed: true },
+        { time: 1700000300, open: 5002, high: 5010, low: 5001, close: 5008, volume: 15, is_closed: true },
+      ],
+    }));
+
+    const coordinator = new PaneFetchCoordinator();
+    const syncController = new LayoutSyncController(sameSymbolLayout.sync_config);
+    const wsClient = makeMockWsClient();
+
+    render(
+      <WorkspaceGrid
+        layout={sameSymbolLayout}
+        activePaneId="pane-1"
+        contracts={{
+          "sim:MES": { selected: { id: "CON.F.US.MES.H26" }, error_type: null, error: null },
+        }}
+        activeFeedLive={false}
+        wsClient={wsClient}
+        coordinator={coordinator}
+        syncController={syncController}
+        onSelectPane={vi.fn()}
+        onSymbolChange={vi.fn()}
+        onTimeframeChange={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+
+    expect(mockChartInstances).toHaveLength(2);
+    const chart1 = mockChartInstances[0]!;
+    const chart2 = mockChartInstances[1]!;
+
+    // point.y = 100 -> coordinateToPrice(100) = 5050 - 25 = 5025 (bar close is 5008)
+    act(() => {
+      chart1.crosshairHandlers[0]?.({
+        time: 1700000300,
+        point: { x: 130, y: 100 },
+        seriesData: new Map(),
+      });
+    });
+
+    expect(chart2.setCrosshairPosition).toHaveBeenCalledWith(
+      5025,
+      1700000300,
+      chart2.candleSeries,
+    );
+    expect(chart1.setCrosshairPosition).not.toHaveBeenCalled();
   });
 });

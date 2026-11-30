@@ -1,4 +1,4 @@
-"""Restart durability tests for Chart Settings, Custom Intervals, Templates, and Active Indicators."""
+"""Restart durability tests for Chart Settings, Custom Intervals, Templates, and Indicators."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ async def _login(client: httpx.AsyncClient) -> dict[str, str]:
 async def test_chart_settings_templates_and_custom_intervals_survive_server_restart(
     tmp_path: Path,
 ) -> None:
-    """Contract: Chart Settings, custom intervals, flags, and named templates persist across restarts.
+    """Contract: Chart Settings, custom intervals, flags, and templates persist across restarts.
 
     Defect caught: Settings/templates/custom timeframes lost on page reload or uvicorn restart.
     """

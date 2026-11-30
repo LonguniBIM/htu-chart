@@ -426,7 +426,7 @@ async def test_f04_bars_http_endpoint_auth_validation_offline_and_resample(
                 assert (
                     await client.get(
                         "/api/bars",
-                        params={"contractId": "CON.F.US.MES.Z26", "timeframe": "2m"},
+                        params={"contractId": "CON.F.US.MES.Z26", "timeframe": "2w"},
                     )
                 ).status_code == 400
                 assert (

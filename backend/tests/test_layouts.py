@@ -275,7 +275,7 @@ async def test_layouts_validation_rejects_bad_template_counts_symbols_and_timefr
         bad_tf = _valid_layout_payload(template_id="1-single")
         bad_tf_panes = bad_tf["panes"]
         assert isinstance(bad_tf_panes, list)
-        bad_tf_panes[0]["timeframe"] = "2m"
+        bad_tf_panes[0]["timeframe"] = "2w"
         resp_tf = await client.post("/api/layouts", json=bad_tf, headers=headers)
         assert resp_tf.status_code == 422
 

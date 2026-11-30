@@ -314,6 +314,88 @@ function resolveNearestClosePrice(
     : rightBar.close;
 }
 
+interface ViewportRangeSnapshot {
+  logicalRange: { from: number; to: number } | null;
+  visibleRange: { from: number; to: number } | null;
+  anchorTime: number | null;
+}
+
+/** Snapshot logical + time ranges and first-bar anchor time before replacing series data. */
+function snapshotViewportRange(
+  chart: IChartApi | null | undefined,
+  bars: readonly OhlcvBar[],
+): ViewportRangeSnapshot {
+  const timeScale = chart?.timeScale();
+  const rawLogical =
+    timeScale !== undefined && typeof timeScale.getVisibleLogicalRange === "function"
+      ? timeScale.getVisibleLogicalRange()
+      : null;
+  const logicalRange =
+    rawLogical !== null &&
+    typeof rawLogical.from === "number" &&
+    typeof rawLogical.to === "number" &&
+    Number.isFinite(rawLogical.from) &&
+    Number.isFinite(rawLogical.to)
+      ? { from: rawLogical.from, to: rawLogical.to }
+      : null;
+  const rawVisible =
+    timeScale !== undefined && typeof timeScale.getVisibleRange === "function"
+      ? timeScale.getVisibleRange()
+      : null;
+  const visibleRange =
+    rawVisible !== null &&
+    typeof rawVisible.from === "number" &&
+    typeof rawVisible.to === "number" &&
+    Number.isFinite(rawVisible.from) &&
+    Number.isFinite(rawVisible.to)
+      ? { from: rawVisible.from, to: rawVisible.to }
+      : null;
+  return {
+    logicalRange,
+    visibleRange,
+    anchorTime: bars[0]?.time ?? null,
+  };
+}
+
+/** Restore logical range (shifted by anchor delta) or fallback time range inside programmatic guard. */
+function restoreViewportRange(
+  chart: IChartApi | null | undefined,
+  snapshot: ViewportRangeSnapshot,
+  bars: readonly OhlcvBar[],
+  runProgrammatic: (apply: () => void) => void,
+): void {
+  const timeScale = chart?.timeScale();
+  if (timeScale === undefined) {
+    return;
+  }
+  if (snapshot.logicalRange !== null && typeof timeScale.setVisibleLogicalRange === "function") {
+    let indexShift = 0;
+    if (snapshot.anchorTime !== null) {
+      const newAnchorIdx = bars.findIndex((b) => b.time === snapshot.anchorTime);
+      if (newAnchorIdx >= 0) {
+        indexShift = newAnchorIdx;
+      }
+    }
+    const { from, to } = snapshot.logicalRange;
+    runProgrammatic(() => {
+      timeScale.setVisibleLogicalRange({
+        from: from + indexShift,
+        to: to + indexShift,
+      });
+    });
+    return;
+  }
+  if (snapshot.visibleRange !== null) {
+    const { from, to } = snapshot.visibleRange;
+    runProgrammatic(() => {
+      timeScale.setVisibleRange({
+        from: from as UTCTimestamp,
+        to: to as UTCTimestamp,
+      });
+    });
+  }
+}
+
 function computeFallbackHalfSpan(bars: readonly OhlcvBar[]): number {
   if (bars.length >= 2) {
     const span = bars[bars.length - 1]!.time - bars[0]!.time;
@@ -925,11 +1007,25 @@ export function ChartPane({
       }
 
       const syncTime = typeof param.time === "number" ? (param.time as UTCTimestamp) : null;
+      let syncPrice: number | null = null;
+      if (
+        syncTime !== null &&
+        param.point !== undefined &&
+        typeof candleSeries.coordinateToPrice === "function"
+      ) {
+        const rawPrice = candleSeries.coordinateToPrice(param.point.y);
+        syncPrice = rawPrice !== null && Number.isFinite(rawPrice) ? Number(rawPrice) : null;
+      }
       if (syncTime !== null) {
         lastHoveredTimeRef.current = syncTime;
       }
       if (lockedVerticalTimeRef.current === null) {
-        syncControllerRef.current?.onCrosshairMove(paneIdRef.current, syncTime);
+        syncControllerRef.current?.onCrosshairMove(
+          paneIdRef.current,
+          syncTime,
+          syncPrice,
+          symbolRef.current,
+        );
       }
     };
     chart.subscribeCrosshairMove(handleCrosshair);
@@ -2061,25 +2157,13 @@ export function ChartPane({
     const candleColorChanged = lastCandleColorKeyRef.current !== nextCandleColorKey;
     lastCandleColorKeyRef.current = nextCandleColorKey;
     if (barsRef.current.length > 0 && candleColorChanged) {
-      const savedRange =
-        hasLoadedTargetKeyRef.current !== "" &&
-        typeof chart.timeScale().getVisibleRange === "function"
-          ? chart.timeScale().getVisibleRange()
+      const snapshot =
+        hasLoadedTargetKeyRef.current !== ""
+          ? snapshotViewportRange(chart, barsRef.current)
           : null;
       candleSeries.setData(buildCandleSeriesData(barsRef.current, chartSettings));
-      if (
-        savedRange !== null &&
-        typeof savedRange.from === "number" &&
-        typeof savedRange.to === "number" &&
-        Number.isFinite(savedRange.from) &&
-        Number.isFinite(savedRange.to)
-      ) {
-        runProgrammaticVisibleRange(() => {
-          chart.timeScale().setVisibleRange({
-            from: savedRange.from as UTCTimestamp,
-            to: savedRange.to as UTCTimestamp,
-          });
-        });
+      if (snapshot !== null) {
+        restoreViewportRange(chart, snapshot, barsRef.current, runProgrammaticVisibleRange);
       }
     }
     const bars = barsRef.current;
@@ -2252,7 +2336,7 @@ export function ChartPane({
     }
     const handle: ChartPaneSyncHandle = {
       paneId: pane.pane_id,
-      applyCrosshairTime: (time) => {
+      applyCrosshairTime: (time, syncedPrice, sourceSymbol) => {
         if (lockedVerticalTimeRef.current !== null) {
           return;
         }
@@ -2272,12 +2356,19 @@ export function ChartPane({
         if (series === null || barsRef.current.length === 0) {
           return;
         }
-        const price = resolveNearestClosePrice(
-          barsRef.current,
-          barCloseByTimeRef.current,
-          Number(time),
-          latestBarRef.current?.close,
-        );
+        const canUseSyncedPrice =
+          syncedPrice !== undefined &&
+          syncedPrice !== null &&
+          Number.isFinite(syncedPrice) &&
+          (sourceSymbol === undefined || sourceSymbol === symbolRef.current);
+        const price = canUseSyncedPrice
+          ? syncedPrice
+          : resolveNearestClosePrice(
+              barsRef.current,
+              barCloseByTimeRef.current,
+              Number(time),
+              latestBarRef.current?.close,
+            );
         if (price === undefined) {
           return;
         }
@@ -2453,11 +2544,9 @@ export function ChartPane({
             ? filterBarsByReplayCursor(liveReplay.session!.bars, liveCursorTime)
             : mergedBars;
         const isInitialLoadForTarget = hasLoadedTargetKeyRef.current !== nextTargetKey;
-        const savedVisibleRange =
-          !isInitialLoadForTarget &&
-          liveCursorTime === null &&
-          typeof chartRef.current?.timeScale().getVisibleRange === "function"
-            ? chartRef.current.timeScale().getVisibleRange()
+        const viewportSnapshot =
+          !isInitialLoadForTarget && liveCursorTime === null
+            ? snapshotViewportRange(chartRef.current, barsRef.current)
             : null;
         const candles = buildCandleSeriesData(visibleBars, chartSettingsRef.current);
         const volumes = visibleBars.map(toVolumeDatum);
@@ -2485,22 +2574,16 @@ export function ChartPane({
         const prevClose = visibleBars.length >= 2 ? visibleBars[visibleBars.length - 2]!.close : null;
         renderLegendForBar(lastBar, prevClose);
         if (isInitialLoadForTarget && liveCursorTime === null) {
-          chartRef.current?.timeScale().fitContent();
-        } else if (
-          !isInitialLoadForTarget &&
-          liveCursorTime === null &&
-          savedVisibleRange !== null &&
-          typeof savedVisibleRange.from === "number" &&
-          typeof savedVisibleRange.to === "number" &&
-          Number.isFinite(savedVisibleRange.from) &&
-          Number.isFinite(savedVisibleRange.to)
-        ) {
           runProgrammaticVisibleRange(() => {
-            chartRef.current?.timeScale().setVisibleRange({
-              from: savedVisibleRange.from as UTCTimestamp,
-              to: savedVisibleRange.to as UTCTimestamp,
-            });
+            chartRef.current?.timeScale().fitContent();
           });
+        } else if (viewportSnapshot !== null) {
+          restoreViewportRange(
+            chartRef.current,
+            viewportSnapshot,
+            visibleBars,
+            runProgrammaticVisibleRange,
+          );
         }
         const rawFittedRange =
           typeof chartRef.current?.timeScale().getVisibleRange === "function"

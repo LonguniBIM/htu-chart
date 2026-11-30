@@ -210,7 +210,7 @@ def test_r05_latest_closed_bucket_end_and_timeframe_validation() -> None:
     assert timeframe_to_topstep_unit("15m") == (2, 15)
     assert timeframe_from_topstep_unit(3, 4) == "4h"
 
-    for bad_tf in ("2m", "1w", "", "unknown"):
+    for bad_tf in ("2w", "1w", "", "unknown"):
         with pytest.raises(ValueError):
             normalize_timeframe(bad_tf)
 

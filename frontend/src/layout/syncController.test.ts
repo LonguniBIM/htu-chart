@@ -280,4 +280,24 @@ describe("LayoutSyncController (Phase 3 Part 2)", () => {
     expect(p1.applyLockedVerticalTime).toHaveBeenCalledWith(t2);
     expect(p2.applyLockedVerticalTime).not.toHaveBeenCalled();
   });
+
+  it("forwards optional free price and sourceSymbol on crosshair move and clear", () => {
+    /**
+     * Contract: When price or sourceSymbol are supplied to onCrosshairMove, LayoutSyncController
+     * forwards (time, price, sourceSymbol) to every peer handle's applyCrosshairTime.
+     * Defect caught: Dropping free mouse price or sourceSymbol before peer panes receive crosshair sync.
+     */
+    const controller = new LayoutSyncController(makeSyncConfig({ crosshair: true }));
+    const p1 = makeHandle("pane-1");
+    const p2 = makeHandle("pane-2");
+    controller.registerPane(p1);
+    controller.registerPane(p2);
+
+    controller.onCrosshairMove("pane-1", 1700000300 as UTCTimestamp, 5025.5, "MES");
+    expect(p1.applyCrosshairTime).not.toHaveBeenCalled();
+    expect(p2.applyCrosshairTime).toHaveBeenCalledWith(1700000300, 5025.5, "MES");
+
+    controller.onCrosshairMove("pane-1", null, null, "MES");
+    expect(p2.applyCrosshairTime).toHaveBeenLastCalledWith(null, null, "MES");
+  });
 });

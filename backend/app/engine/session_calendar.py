@@ -64,7 +64,7 @@ class SessionSchedule:
 
 
 def normalize_timeframe(tf: str) -> str:
-    """Normalize canonical or custom minute/hour timeframe strings and reject unsupported intervals."""
+    """Normalize canonical or custom minute/hour timeframes and reject unsupported intervals."""
     if not isinstance(tf, str):
         raise ValueError(f"Timeframe must be a string, got {type(tf).__name__}")
     normalized = tf.strip().lower()
@@ -97,7 +97,7 @@ def timeframe_seconds(tf: str) -> int:
 
 
 def resolve_resample_source(tf: str) -> str | None:
-    """Return coarsest native TopstepX source timeframe that divides custom tf, or None if native."""
+    """Return coarsest native source timeframe dividing custom tf, or None if native."""
     normalized = normalize_timeframe(tf)
     if normalized in TOPSTEP_UNITS:
         return None
