@@ -8,7 +8,7 @@ export interface ChartContextMenuProps {
   pricePrecision?: number | undefined;
   drawingsCount: number;
   indicatorsCount: number;
-  crosshairMagnetLocked: boolean;
+  verticalCursorLocked: boolean;
   hideBarMarks: boolean;
   onResetChartView: () => void;
   onCopyPrice: (price: number) => void;
@@ -56,7 +56,7 @@ export function ChartContextMenu({
   pricePrecision = 2,
   drawingsCount,
   indicatorsCount,
-  crosshairMagnetLocked,
+  verticalCursorLocked,
   hideBarMarks,
   onResetChartView,
   onCopyPrice,
@@ -144,7 +144,7 @@ export function ChartContextMenu({
       <button
         type="button"
         role="menuitemcheckbox"
-        aria-checked={crosshairMagnetLocked}
+        aria-checked={verticalCursorLocked}
         className="drawing-context-menu__item"
         onClick={() => {
           onToggleLockCursor();
@@ -152,7 +152,7 @@ export function ChartContextMenu({
         }}
       >
         <span>Lock vertical cursor line by time</span>
-        <span className="drawing-context-menu__hint">{crosshairMagnetLocked ? "✓" : ""}</span>
+        <span className="drawing-context-menu__hint">{verticalCursorLocked ? "✓" : ""}</span>
       </button>
 
       <button

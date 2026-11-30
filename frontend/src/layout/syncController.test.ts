@@ -21,12 +21,14 @@ function makeHandle(
   applyCrosshairTime: ReturnType<typeof vi.fn>;
   applyVisibleTimeRange: ReturnType<typeof vi.fn>;
   centerOnTime: ReturnType<typeof vi.fn>;
+  applyLockedVerticalTime: ReturnType<typeof vi.fn>;
 } {
   return {
     paneId,
     applyCrosshairTime: vi.fn(hooks?.applyCrosshairTime),
     applyVisibleTimeRange: vi.fn(hooks?.applyVisibleTimeRange),
     centerOnTime: vi.fn(hooks?.centerOnTime),
+    applyLockedVerticalTime: vi.fn(hooks?.applyLockedVerticalTime),
   };
 }
 
@@ -176,5 +178,76 @@ describe("LayoutSyncController (Phase 3 Part 2)", () => {
     unregisterNewP2();
     controller.onCrosshairMove("pane-1", 1700000900 as UTCTimestamp);
     expect(p2Replacement.applyCrosshairTime).toHaveBeenCalledTimes(1);
+  });
+
+  it("synchronizes vertical cursor lock across panes, blocks re-entrancy, and propagates on late crosshair toggle or register", () => {
+    /**
+     * Contract: onVerticalCursorLockChange broadcasts applyLockedVerticalTime to peer panes when
+     * crosshair sync is enabled, suppresses re-entrant feedback loops with try/finally guard recovery,
+     * propagates lastLockedVerticalTime when crosshair sync transitions false -> true or a new pane
+     * registers while locked, and clears lock state when all panes unregister.
+     * Defect caught: Locked vertical cursor staying isolated to one pane, looping on sync, or failing
+     * to sync when crosshair toggle is enabled after locking.
+     */
+    const controller = new LayoutSyncController(makeSyncConfig({ crosshair: false }));
+
+    const p1 = makeHandle("pane-1");
+    const p2 = makeHandle("pane-2", {
+      applyLockedVerticalTime: (time) => {
+        controller.onVerticalCursorLockChange("pane-2", time);
+      },
+    });
+    const unreg1 = controller.registerPane(p1);
+    const unreg2 = controller.registerPane(p2);
+
+    // 1. Crosshair sync disabled: locking on pane-1 must NOT broadcast to pane-2 yet
+    controller.onVerticalCursorLockChange("pane-1", 1700000300 as UTCTimestamp);
+    expect(p2.applyLockedVerticalTime).not.toHaveBeenCalled();
+
+    // 2. Enabling crosshair sync false -> true propagates lastLockedVerticalTime ONLY to panes not already at that timestamp
+    controller.setSyncConfig(makeSyncConfig({ crosshair: true }));
+    expect(p1.applyLockedVerticalTime).not.toHaveBeenCalled();
+    expect(p2.applyLockedVerticalTime).toHaveBeenCalledTimes(1);
+    expect(p2.applyLockedVerticalTime).toHaveBeenCalledWith(1700000300);
+
+    // 3. New pane registering while crosshair sync & lock active receives the locked timestamp immediately
+    const p3 = makeHandle("pane-3");
+    const unreg3 = controller.registerPane(p3);
+    expect(p3.applyLockedVerticalTime).toHaveBeenCalledTimes(1);
+    expect(p3.applyLockedVerticalTime).toHaveBeenCalledWith(1700000300);
+
+    // 4. Unlocking on pane-2 broadcasts null to pane-1 and pane-3 without echoing back
+    p1.applyLockedVerticalTime.mockClear();
+    p2.applyLockedVerticalTime.mockClear();
+    p3.applyLockedVerticalTime.mockClear();
+    controller.onVerticalCursorLockChange("pane-2", null);
+    expect(p1.applyLockedVerticalTime).toHaveBeenCalledWith(null);
+    expect(p3.applyLockedVerticalTime).toHaveBeenCalledWith(null);
+    expect(p2.applyLockedVerticalTime).not.toHaveBeenCalled();
+
+    // 5. Exception during broadcast still resets activeLockSource in finally
+    const p2Throw = makeHandle("pane-2", {
+      applyLockedVerticalTime: () => {
+        throw new Error("Lock sync error");
+      },
+    });
+    unreg2();
+    const unreg2Throw = controller.registerPane(p2Throw);
+    expect(() =>
+      controller.onVerticalCursorLockChange("pane-1", 1700000600 as UTCTimestamp),
+    ).toThrow("Lock sync error");
+
+    unreg2Throw();
+    const p2Recovered = makeHandle("pane-2");
+    const unreg2Recovered = controller.registerPane(p2Recovered);
+    expect(p2Recovered.applyLockedVerticalTime).toHaveBeenCalledWith(1700000600);
+
+    // 6. Unregistering all panes clears lastLockedVerticalTime
+    unreg1();
+    unreg2Recovered();
+    unreg3();
+    const p4 = makeHandle("pane-4");
+    controller.registerPane(p4);
+    expect(p4.applyLockedVerticalTime).not.toHaveBeenCalled();
   });
 });

@@ -85,6 +85,7 @@ import {
 } from "../store/drawingStore";
 import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
 import { ChartSettingsDialog } from "./ChartSettingsDialog";
+import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
 import {
   DEFAULT_CHART_SETTINGS,
   formatChartTimestamp,
@@ -375,6 +376,11 @@ export function ChartPane({
   const suppressRangeRafRef = useRef<number | null>(null);
   const primitiveRef = useRef<DrawingsOverlayPrimitive | null>(null);
   const backtestPrimitiveRef = useRef<BacktestOverlayPrimitive | null>(null);
+  const verticalCursorPrimitiveRef = useRef<VerticalCursorLockPrimitive | null>(null);
+  const verticalCursorAttachedRef = useRef(false);
+  const lastAppliedRightOffsetRef = useRef<number | null>(null);
+  const lastCandleColorKeyRef = useRef<string>("");
+  const lastHoveredTimeRef = useRef<UTCTimestamp | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const indicatorSeriesMapRef = useRef<Map<string, ISeriesApi<"Line">>>(new Map());
   const agentIndicatorSeriesMapRef = useRef<Map<string, ISeriesApi<"Line">>>(new Map());
@@ -411,7 +417,11 @@ export function ChartPane({
     x: number;
     y: number;
     price: number | null;
+    time: UTCTimestamp | null;
   } | null>(null);
+  const [lockedVerticalTime, setLockedVerticalTime] = useState<UTCTimestamp | null>(null);
+  const lockedVerticalTimeRef = useRef<UTCTimestamp | null>(null);
+  lockedVerticalTimeRef.current = lockedVerticalTime;
   const [chartSettingsOpen, setChartSettingsOpen] = useState(false);
   const [objectTreeOpen, setObjectTreeOpen] = useState(false);
   const [autoFitEnabled, setAutoFitEnabled] = useState(true);
@@ -425,14 +435,11 @@ export function ChartPane({
   });
 
   const chartSettings = useChartSettingsStore((s) => s.settings);
-  const crosshairMagnetLocked = useChartSettingsStore((s) => s.crosshairMagnetLocked);
   const hideBarMarks = useChartSettingsStore((s) => s.hideBarMarks);
   const chartTemplates = useChartSettingsStore((s) => s.templates);
   const customTimeframes = useChartSettingsStore((s) => s.customTimeframes);
   const chartSettingsRef = useRef<ChartSettings>(chartSettings);
   chartSettingsRef.current = chartSettings;
-  const crosshairMagnetLockedRef = useRef(crosshairMagnetLocked);
-  crosshairMagnetLockedRef.current = crosshairMagnetLocked;
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
 
@@ -705,6 +712,31 @@ export function ChartPane({
     });
   }, []);
 
+  const syncVerticalCursorPrimitive = useCallback(
+    (overrideLockedTime?: UTCTimestamp | null) => {
+      const verticalPrim = verticalCursorPrimitiveRef.current;
+      if (verticalPrim === null) {
+        return;
+      }
+      const activeLockedTime =
+        overrideLockedTime !== undefined ? overrideLockedTime : lockedVerticalTimeRef.current;
+      const settings = chartSettingsRef.current;
+      const labelText =
+        activeLockedTime !== null
+          ? formatChartTimestamp(activeLockedTime as Time, settings)
+          : "";
+      verticalPrim.setData({
+        lockedTime: activeLockedTime,
+        bars: barsRef.current,
+        timeframeSec: getTimeframeSeconds(timeframeRef.current),
+        color: settings.canvas.crosshairColor,
+        lineStyle: settings.canvas.crosshairStyle,
+        labelText,
+      });
+    },
+    [],
+  );
+
   const applyLiveBarUpdate = useCallback((bar: OhlcvBar) => {
     if (lastFullBarTimeRef.current !== null && bar.time < lastFullBarTimeRef.current) {
       return;
@@ -757,6 +789,7 @@ export function ChartPane({
     latestBarRef.current = bar;
     lastBarTimeRef.current = bar.time;
     syncOverlayPrimitive();
+    syncVerticalCursorPrimitive();
     renderLegendForBar(bar, prevClose);
     const paneIndicators = useAgentStore.getState().indicatorsByPane[paneIdRef.current];
     if (
@@ -766,7 +799,7 @@ export function ChartPane({
     ) {
       void useAgentStore.getState().loadPaneIndicators(paneIdRef.current);
     }
-  }, [renderLegendForBar, syncOverlayPrimitive]);
+  }, [renderLegendForBar, syncOverlayPrimitive, syncVerticalCursorPrimitive]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -847,6 +880,12 @@ export function ChartPane({
     if (typeof candleSeries.attachPrimitive === "function") {
       candleSeries.attachPrimitive(backtestPrimitive);
     }
+    const verticalCursorPrimitive = new VerticalCursorLockPrimitive();
+    verticalCursorPrimitive.setViewportSize(initialBounds.plotWidth, initialBounds.plotHeight);
+    verticalCursorPrimitiveRef.current = verticalCursorPrimitive;
+    verticalCursorAttachedRef.current = false;
+    lastAppliedRightOffsetRef.current = null;
+    lastCandleColorKeyRef.current = "";
     markersPluginRef.current =
       typeof createSeriesMarkers === "function"
         ? createSeriesMarkers(candleSeries, [])
@@ -886,7 +925,12 @@ export function ChartPane({
       }
 
       const syncTime = typeof param.time === "number" ? (param.time as UTCTimestamp) : null;
-      syncControllerRef.current?.onCrosshairMove(paneIdRef.current, syncTime);
+      if (syncTime !== null) {
+        lastHoveredTimeRef.current = syncTime;
+      }
+      if (lockedVerticalTimeRef.current === null) {
+        syncControllerRef.current?.onCrosshairMove(paneIdRef.current, syncTime);
+      }
     };
     chart.subscribeCrosshairMove(handleCrosshair);
 
@@ -1627,11 +1671,24 @@ export function ChartPane({
         rawPrice !== null && Number.isFinite(rawPrice) && Number(rawPrice) > 0
           ? Number(rawPrice)
           : null;
+      const rawClickedTime = xToTime(
+        px,
+        chart.timeScale(),
+        barsRef.current,
+        getTimeframeSeconds(timeframeRef.current),
+      );
+      const clickedTime: UTCTimestamp | null =
+        rawClickedTime !== null && Number.isFinite(rawClickedTime)
+          ? (Math.round(rawClickedTime) as UTCTimestamp)
+          : (lastHoveredTimeRef.current ??
+            (latestBarRef.current !== null
+              ? (Math.round(latestBarRef.current.time) as UTCTimestamp)
+              : null));
       setContextMenuState(null);
       setSettingsOpen(false);
       setObjectTreeOpen(false);
       setChartSettingsOpen(false);
-      setChartContextMenu({ x: px, y: py, price: clickedPrice });
+      setChartContextMenu({ x: px, y: py, price: clickedPrice, time: clickedTime });
     };
 
     const handleDoubleClick = (event: MouseEvent) => {
@@ -1771,6 +1828,7 @@ export function ChartPane({
         const nextBounds = getPlotBounds(nextWidth, nextHeight);
         primitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
         backtestPrimitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
+        verticalCursorPrimitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
         setPaneBounds({ width: nextWidth, height: nextHeight });
       }
     });
@@ -1804,11 +1862,19 @@ export function ChartPane({
       if (typeof candleSeries.detachPrimitive === "function") {
         candleSeries.detachPrimitive(primitive);
         candleSeries.detachPrimitive(backtestPrimitive);
+        if (verticalCursorAttachedRef.current) {
+          candleSeries.detachPrimitive(verticalCursorPrimitive);
+        }
       }
       markersPluginRef.current?.detach();
       markersPluginRef.current = null;
       indicatorSeriesMap.clear();
       agentIndicatorSeriesMap.clear();
+      verticalCursorAttachedRef.current = false;
+      verticalCursorPrimitiveRef.current = null;
+      lastAppliedRightOffsetRef.current = null;
+      lastCandleColorKeyRef.current = "";
+      lastHoveredTimeRef.current = null;
       backtestPrimitiveRef.current = null;
       primitiveRef.current = null;
       chart.remove();
@@ -1895,9 +1961,6 @@ export function ChartPane({
             type: ColorType.Solid,
             color: canvas.backgroundColor1,
           };
-    const magnetMode = (CrosshairMode as unknown as { Magnet?: number }).Magnet ?? 1;
-    const normalMode = CrosshairMode.Normal ?? 0;
-    const crosshairStyleValue = LWC_LINE_STYLE_MAP[canvas.crosshairStyle];
     const scaleModeValue = LWC_SCALE_MODE_MAP[scales.scaleMode];
     const scaleMargins = {
       top: Math.max(0, Math.min(0.45, canvas.marginTop / 100)),
@@ -1906,6 +1969,7 @@ export function ChartPane({
     const rightVisible =
       scales.scalesPlacement === "right" || scales.scalesPlacement === "both";
     const leftVisible = scales.scalesPlacement === "left" || scales.scalesPlacement === "both";
+    const rightOffsetChanged = lastAppliedRightOffsetRef.current !== canvas.marginRightBars;
 
     if (typeof chart.applyOptions === "function") {
       chart.applyOptions({
@@ -1922,17 +1986,6 @@ export function ChartPane({
           horzLines: {
             visible: canvas.horzGridVisible,
             color: canvas.horzGridColor,
-          },
-        },
-        crosshair: {
-          mode: (crosshairMagnetLocked ? magnetMode : normalMode) as CrosshairMode,
-          vertLine: {
-            color: canvas.crosshairColor,
-            style: crosshairStyleValue,
-          },
-          horzLine: {
-            color: canvas.crosshairColor,
-            style: crosshairStyleValue,
           },
         },
         rightPriceScale: {
@@ -1953,7 +2006,7 @@ export function ChartPane({
           borderColor: canvas.scalesLineColor,
           timeVisible: scales.showTime,
           secondsVisible: scales.showSeconds,
-          rightOffset: canvas.marginRightBars,
+          ...(rightOffsetChanged ? { rightOffset: canvas.marginRightBars } : {}),
           tickMarkFormatter: (time: Time, tickMarkType: number) =>
             formatTickMarkTimestamp(time, tickMarkType, chartSettings),
         },
@@ -1961,6 +2014,9 @@ export function ChartPane({
           timeFormatter: (time: Time) => formatChartTimestamp(time, chartSettings),
         },
       });
+    }
+    if (rightOffsetChanged) {
+      lastAppliedRightOffsetRef.current = canvas.marginRightBars;
     }
 
     if (typeof candleSeries.applyOptions === "function") {
@@ -1986,19 +2042,92 @@ export function ChartPane({
       });
     }
 
-    if (barsRef.current.length > 0) {
+    const nextCandleColorKey = symbol.colorBarsOnPrevClose
+      ? `1|${symbol.bodyVisible ? 1 : 0}|${symbol.bodyUpColor}|${symbol.bodyDownColor}|${symbol.borderUpColor}|${symbol.borderDownColor}|${symbol.wickUpColor}|${symbol.wickDownColor}`
+      : "0";
+    const candleColorChanged = lastCandleColorKeyRef.current !== nextCandleColorKey;
+    lastCandleColorKeyRef.current = nextCandleColorKey;
+    if (barsRef.current.length > 0 && candleColorChanged) {
+      const savedRange =
+        hasLoadedTargetKeyRef.current !== "" &&
+        typeof chart.timeScale().getVisibleRange === "function"
+          ? chart.timeScale().getVisibleRange()
+          : null;
       candleSeries.setData(buildCandleSeriesData(barsRef.current, chartSettings));
+      if (
+        savedRange !== null &&
+        typeof savedRange.from === "number" &&
+        typeof savedRange.to === "number" &&
+        Number.isFinite(savedRange.from) &&
+        Number.isFinite(savedRange.to)
+      ) {
+        runProgrammaticVisibleRange(() => {
+          chart.timeScale().setVisibleRange({
+            from: savedRange.from as UTCTimestamp,
+            to: savedRange.to as UTCTimestamp,
+          });
+        });
+      }
     }
     const bars = barsRef.current;
     const prevClose = bars.length >= 2 ? bars[bars.length - 2]!.close : null;
     renderLegendForBar(latestBarRef.current, prevClose);
   }, [
-    activeAgentIndicators,
     chartSettings,
-    crosshairMagnetLocked,
     pane.root_symbol,
     renderLegendForBar,
+    runProgrammaticVisibleRange,
   ]);
+
+  useEffect(() => {
+    const bars = barsRef.current;
+    const prevClose = bars.length >= 2 ? bars[bars.length - 2]!.close : null;
+    renderLegendForBar(latestBarRef.current, prevClose);
+  }, [activeAgentIndicators, renderLegendForBar]);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const verticalPrim = verticalCursorPrimitiveRef.current;
+    if (chart === null) {
+      return;
+    }
+    const { canvas } = chartSettings;
+    const normalMode = CrosshairMode.Normal ?? 0;
+    const crosshairStyleValue = LWC_LINE_STYLE_MAP[canvas.crosshairStyle];
+    if (typeof chart.applyOptions === "function") {
+      chart.applyOptions({
+        crosshair: {
+          mode: normalMode as CrosshairMode,
+          vertLine: {
+            visible: lockedVerticalTime === null,
+            color: canvas.crosshairColor,
+            style: crosshairStyleValue,
+          },
+          horzLine: {
+            visible: true,
+            color: canvas.crosshairColor,
+            style: crosshairStyleValue,
+          },
+        },
+      });
+    }
+    if (candleSeries !== null && verticalPrim !== null) {
+      if (lockedVerticalTime !== null) {
+        if (!verticalCursorAttachedRef.current && typeof candleSeries.attachPrimitive === "function") {
+          candleSeries.attachPrimitive(verticalPrim);
+          verticalCursorAttachedRef.current = true;
+        }
+        syncVerticalCursorPrimitive(lockedVerticalTime);
+      } else {
+        syncVerticalCursorPrimitive(null);
+        if (verticalCursorAttachedRef.current && typeof candleSeries.detachPrimitive === "function") {
+          candleSeries.detachPrimitive(verticalPrim);
+          verticalCursorAttachedRef.current = false;
+        }
+      }
+    }
+  }, [chartSettings, lockedVerticalTime, pane.timeframe, syncVerticalCursorPrimitive]);
 
   const applyPriceScaleAutoFit = useCallback((enabled: boolean) => {
     const chart = chartRef.current;
@@ -2111,6 +2240,9 @@ export function ChartPane({
     const handle: ChartPaneSyncHandle = {
       paneId: pane.pane_id,
       applyCrosshairTime: (time) => {
+        if (lockedVerticalTimeRef.current !== null) {
+          return;
+        }
         const chart = chartRef.current;
         if (chart === null) {
           return;
@@ -2140,6 +2272,17 @@ export function ChartPane({
           chart.setCrosshairPosition(price, time, series);
         } catch {
           // Ignore when synced timestamp is outside current chart bounds
+        }
+      },
+      applyLockedVerticalTime: (time) => {
+        lockedVerticalTimeRef.current = time;
+        setLockedVerticalTime(time);
+        if (time !== null) {
+          try {
+            chartRef.current?.clearCrosshairPosition();
+          } catch {
+            // Ignore chart disposal errors
+          }
         }
       },
       applyVisibleTimeRange: (range) => {
@@ -2213,6 +2356,8 @@ export function ChartPane({
       barCloseByTimeRef.current.clear();
       latestBarRef.current = null;
       lastBarTimeRef.current = null;
+      lastHoveredTimeRef.current = null;
+      syncVerticalCursorPrimitive();
       useReplayStore
         .getState()
         .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
@@ -2234,6 +2379,8 @@ export function ChartPane({
       lastFullBarTimeRef.current = null;
       barsRef.current = [];
       barCloseByTimeRef.current.clear();
+      lastHoveredTimeRef.current = null;
+      syncVerticalCursorPrimitive();
       useReplayStore
         .getState()
         .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
@@ -2292,12 +2439,20 @@ export function ChartPane({
           liveReplayMatchesPane && liveCursorTime !== null
             ? filterBarsByReplayCursor(liveReplay.session!.bars, liveCursorTime)
             : mergedBars;
+        const isInitialLoadForTarget = hasLoadedTargetKeyRef.current !== nextTargetKey;
+        const savedVisibleRange =
+          !isInitialLoadForTarget &&
+          liveCursorTime === null &&
+          typeof chartRef.current?.timeScale().getVisibleRange === "function"
+            ? chartRef.current.timeScale().getVisibleRange()
+            : null;
         const candles = buildCandleSeriesData(visibleBars, chartSettingsRef.current);
         const volumes = visibleBars.map(toVolumeDatum);
         candleSeriesRef.current?.setData(candles);
         volumeSeriesRef.current?.setData(volumes);
         barsRef.current = visibleBars;
         syncOverlayPrimitive();
+        syncVerticalCursorPrimitive();
         const closeMap = new Map<number, number>();
         for (const bar of visibleBars) {
           closeMap.set(bar.time, bar.close);
@@ -2316,8 +2471,23 @@ export function ChartPane({
         lastBarTimeRef.current = lastBar?.time ?? null;
         const prevClose = visibleBars.length >= 2 ? visibleBars[visibleBars.length - 2]!.close : null;
         renderLegendForBar(lastBar, prevClose);
-        if (liveCursorTime === null) {
+        if (isInitialLoadForTarget && liveCursorTime === null) {
           chartRef.current?.timeScale().fitContent();
+        } else if (
+          !isInitialLoadForTarget &&
+          liveCursorTime === null &&
+          savedVisibleRange !== null &&
+          typeof savedVisibleRange.from === "number" &&
+          typeof savedVisibleRange.to === "number" &&
+          Number.isFinite(savedVisibleRange.from) &&
+          Number.isFinite(savedVisibleRange.to)
+        ) {
+          runProgrammaticVisibleRange(() => {
+            chartRef.current?.timeScale().setVisibleRange({
+              from: savedVisibleRange.from as UTCTimestamp,
+              to: savedVisibleRange.to as UTCTimestamp,
+            });
+          });
         }
         const rawFittedRange =
           typeof chartRef.current?.timeScale().getVisibleRange === "function"
@@ -2364,6 +2534,7 @@ export function ChartPane({
           barCloseByTimeRef.current.clear();
           latestBarRef.current = null;
           lastBarTimeRef.current = null;
+          syncVerticalCursorPrimitive();
           useReplayStore
             .getState()
             .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
@@ -2418,7 +2589,9 @@ export function ChartPane({
     pane.timeframe,
     renderLegendForBar,
     resyncNonce,
+    runProgrammaticVisibleRange,
     syncOverlayPrimitive,
+    syncVerticalCursorPrimitive,
   ]);
 
   useEffect(() => {
@@ -2530,6 +2703,7 @@ export function ChartPane({
       useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, null);
     }
     syncOverlayPrimitive();
+    syncVerticalCursorPrimitive();
   }, [
     pane.pane_id,
     pane.root_symbol,
@@ -2538,6 +2712,7 @@ export function ChartPane({
     replayCursorTime,
     replaySessionBars,
     syncOverlayPrimitive,
+    syncVerticalCursorPrimitive,
   ]);
 
   useEffect(() => {
@@ -3154,6 +3329,29 @@ export function ChartPane({
     [pricePrecisionDigits],
   );
 
+  const handleToggleLockCursor = useCallback(() => {
+    if (lockedVerticalTimeRef.current !== null) {
+      lockedVerticalTimeRef.current = null;
+      setLockedVerticalTime(null);
+      syncControllerRef.current?.onVerticalCursorLockChange(paneIdRef.current, null);
+      return;
+    }
+    const targetTime =
+      chartContextMenu?.time ??
+      lastHoveredTimeRef.current ??
+      (latestBarRef.current !== null
+        ? (Math.round(latestBarRef.current.time) as UTCTimestamp)
+        : null);
+    if (targetTime === null || !Number.isFinite(targetTime)) {
+      return;
+    }
+    const normalizedTime = Math.round(targetTime) as UTCTimestamp;
+    lockedVerticalTimeRef.current = normalizedTime;
+    setLockedVerticalTime(normalizedTime);
+    chartRef.current?.clearCrosshairPosition();
+    syncControllerRef.current?.onVerticalCursorLockChange(paneIdRef.current, normalizedTime);
+  }, [chartContextMenu]);
+
   const handleRemoveAllDrawings = useCallback(() => {
     if (drawingScope === null) {
       return;
@@ -3451,11 +3649,11 @@ export function ChartPane({
             pricePrecision={pricePrecisionDigits}
             drawingsCount={persistedDrawings.length}
             indicatorsCount={activeAgentIndicators.length}
-            crosshairMagnetLocked={crosshairMagnetLocked}
+            verticalCursorLocked={lockedVerticalTime !== null}
             hideBarMarks={hideBarMarks}
             onResetChartView={handleResetChartView}
             onCopyPrice={handleCopyChartPrice}
-            onToggleLockCursor={() => useChartSettingsStore.getState().toggleCrosshairMagnetLocked()}
+            onToggleLockCursor={handleToggleLockCursor}
             onOpenObjectTree={() => setObjectTreeOpen(true)}
             onRemoveAllDrawings={handleRemoveAllDrawings}
             onRemoveAllIndicators={handleRemoveAllIndicators}

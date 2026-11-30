@@ -121,7 +121,7 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         pricePrecision={2}
         drawingsCount={3}
         indicatorsCount={0}
-        crosshairMagnetLocked={true}
+        verticalCursorLocked={true}
         hideBarMarks={false}
         onResetChartView={onResetChartView}
         onCopyPrice={onCopyPrice}
@@ -136,6 +136,11 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     );
 
     expect(screen.getByRole("menuitem", { name: /Copy price 5012\.50/ })).toBeTruthy();
+    const lockCursorItem = screen.getByRole("menuitemcheckbox", {
+      name: /Lock vertical cursor line by time/,
+    });
+    expect(lockCursorItem.getAttribute("aria-checked")).toBe("true");
+    expect(lockCursorItem.textContent).toContain("✓");
     const removeIndBtn = screen.getByRole("menuitem", {
       name: "Remove 0 indicators",
     }) as HTMLButtonElement;

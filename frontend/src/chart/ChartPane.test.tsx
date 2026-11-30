@@ -16,12 +16,18 @@ import type {
   WsSubscribedMessage,
 } from "../api/types";
 import type { MarketWsClient, WsConnectionState } from "../api/wsClient";
+import { useAgentStore } from "../agent/agentStore";
 import { useBacktestStore } from "../backtest/backtestStore";
 import { LayoutSyncController } from "../layout/syncController";
 import { useReplayStore } from "../replay/replayStore";
 import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
 import { ChartPane } from "./ChartPane";
-import { useChartSettingsStore } from "./chartSettingsStore";
+import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
+import {
+  DEFAULT_CHART_SETTINGS,
+  cloneChartSettings,
+  useChartSettingsStore,
+} from "./chartSettingsStore";
 import { PaneFetchCoordinator } from "./fetchGuard";
 
 const candleSetData = vi.fn();
@@ -343,6 +349,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     useBacktestStore.getState().setAuthErrorHandler(null);
     useBacktestStore.getState().reset();
     useReplayStore.getState().reset();
+    useAgentStore.getState().reset();
     useChartSettingsStore.getState().resetSettings();
     candleApplyOptionsMock.mockReset();
     volumeApplyOptionsMock.mockReset();
@@ -366,6 +373,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     vi.useRealTimers();
     cleanup();
     useDrawingStore.getState().reset();
+    useAgentStore.getState().reset();
     useChartSettingsStore.getState().resetSettings();
     vi.unstubAllGlobals();
   });
@@ -1671,6 +1679,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const peerHandle = {
       paneId: "pane-2",
       applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
       applyVisibleTimeRange: vi.fn(),
       centerOnTime: vi.fn(),
     };
@@ -1750,6 +1759,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const sourcePane = {
       paneId: "pane-2",
       applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
       applyVisibleTimeRange: vi.fn(),
       centerOnTime: vi.fn(),
     };
@@ -1850,6 +1860,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const sourcePane = {
       paneId: "pane-2",
       applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
       applyVisibleTimeRange: vi.fn(),
       centerOnTime: vi.fn(),
     };
@@ -1947,6 +1958,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const sourcePane = {
       paneId: "pane-2",
       applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
       applyVisibleTimeRange: vi.fn(),
       centerOnTime: vi.fn(),
     };
@@ -2082,6 +2094,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const otherPane = {
       paneId: "pane-2",
       applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
       applyVisibleTimeRange: vi.fn(),
       centerOnTime: vi.fn(),
     };
@@ -2280,6 +2293,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const siblingPane = {
       paneId: "pane-2",
       applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
       applyVisibleTimeRange: vi.fn(),
       centerOnTime: vi.fn(),
     };
@@ -3250,6 +3264,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     syncController.registerPane({
       paneId: "pane-peer",
       applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
       applyVisibleTimeRange: vi.fn(),
       centerOnTime: peerCenterOnTime,
     });
@@ -4661,5 +4676,439 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
         },
       },
     });
+  });
+
+  it("preserves zoomed visibleRange across WS subscribed/resync_required resyncs and avoids rightOffset/setData resets on indicator/unrelated settings updates", async () => {
+    /**
+     * Contract: After initial load, subsequent WS subscribed/resync_required fetches on the same target
+     * snapshot and restore the user's visible time range without calling fitContent(); activeAgentIndicators
+     * and unrelated chartSettings updates update legend/options without re-sending rightOffset or rebuilding
+     * candle data, while colorBarsOnPrevClose changes rebuild candle data while preserving visibleRange.
+     * Defect caught: Live resync snapping chart back to fitContent, or indicator/settings updates resetting
+     * horizontal scroll via rightOffset or candleSeries.setData.
+     */
+    const initialBars = [
+      makeBar(1700000000, 5000, true, 20),
+      makeBar(1700000300, 5005, true, 25),
+      makeBar(1700000600, 5010, false, 30),
+    ];
+    const resyncBars1 = [
+      ...initialBars.slice(0, 2),
+      makeBar(1700000600, 5012, true, 35),
+    ];
+    const resyncBars2 = [
+      ...resyncBars1,
+      makeBar(1700000900, 5015, false, 12),
+    ];
+
+    fetchBarsMock
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", initialBars))
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", resyncBars1))
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", resyncBars2));
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const { container } = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fitContentMock).toHaveBeenCalledTimes(1);
+
+    // Simulate user zooming/panning to a custom range
+    const zoomedRange = { from: 1700000150, to: 1700000450 };
+    getVisibleRangeMock.mockReturnValue(zoomedRange);
+    fitContentMock.mockClear();
+    setVisibleRangeMock.mockClear();
+    applyOptionsMock.mockClear();
+    candleSetData.mockClear();
+
+    // 1. WS subscribed ACK triggers resync on same target -> must restore zoomedRange, NOT fitContent
+    act(() => {
+      fakeWs.emitSubscribed({
+        type: "subscribed",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "5m",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fitContentMock).not.toHaveBeenCalled();
+    expect(setVisibleRangeMock).toHaveBeenCalledWith(zoomedRange);
+
+    // 2. WS resync_required triggers resync on same target -> must restore zoomedRange, NOT fitContent
+    setVisibleRangeMock.mockClear();
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "slow_consumer_disconnect",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fitContentMock).not.toHaveBeenCalled();
+    expect(setVisibleRangeMock).toHaveBeenCalledWith(zoomedRange);
+
+    // 3. Updating activeAgentIndicators on bar close updates legend ONLY (no rightOffset, no candleSetData)
+    applyOptionsMock.mockClear();
+    candleSetData.mockClear();
+    act(() => {
+      useAgentStore.setState({
+        indicatorsByPane: {
+          "pane-1": [
+            {
+              indicator_id: "ind-ema-20",
+              name: "EMA (20)",
+              tier: "rule_spec",
+              spec_digest: "digest-1",
+              confirmation_timing: "on_bar_close",
+              repaint_allowed: false,
+              applied_at_utc: 1700000600,
+              computed_replay_cursor_time: null,
+              outputs: {
+                lines: [
+                  {
+                    id: "ema",
+                    name: "EMA",
+                    kind: "line",
+                    pane: "main",
+                    color: "#38bdf8",
+                    points: [{ time: 1700000600, value: 5011.25 }],
+                  },
+                ],
+                markers: [],
+                boxes: [],
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    expect(container.querySelector(".chart-pane__legend")?.textContent).toContain("EMA (20)");
+    expect(candleSetData).not.toHaveBeenCalled();
+    expect(applyOptionsMock).not.toHaveBeenCalled();
+
+    // 4. Unrelated chartSettings change (watermarkVisible) must NOT re-send rightOffset or call candleSetData
+    act(() => {
+      const next = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+      next.canvas.watermarkVisible = true;
+      useChartSettingsStore.getState().updateSettings(next);
+    });
+    expect(candleSetData).not.toHaveBeenCalled();
+    const sentRightOffset = applyOptionsMock.mock.calls.some(
+      ([opts]) =>
+        opts &&
+        typeof opts === "object" &&
+        "timeScale" in opts &&
+        opts.timeScale !== undefined &&
+        "rightOffset" in (opts.timeScale as Record<string, unknown>),
+    );
+    expect(sentRightOffset).toBe(false);
+
+    // 5. Candle color setting change (colorBarsOnPrevClose) DOES rebuild candle data and preserves visibleRange
+    setVisibleRangeMock.mockClear();
+    act(() => {
+      const next = cloneChartSettings(useChartSettingsStore.getState().settings);
+      next.symbol.colorBarsOnPrevClose = true;
+      useChartSettingsStore.getState().updateSettings(next);
+    });
+    expect(candleSetData).toHaveBeenCalledTimes(1);
+    expect(setVisibleRangeMock).toHaveBeenCalledWith(zoomedRange);
+  });
+
+  it("keeps CrosshairMode.Normal when crosshairMagnetLocked is true and locks/unlocks VerticalCursorLockPrimitive by time", async () => {
+    /**
+     * Contract: ChartPane always uses CrosshairMode.Normal (never CrosshairMode.Magnet) even if
+     * crosshairMagnetLocked is true in chartSettingsStore. Clicking "Lock vertical cursor line by time"
+     * pins VerticalCursorLockPrimitive at the right-clicked bar timestamp, hides moving vertLine while
+     * keeping horzLine visible, suppresses crosshair sync movement while locked, and toggles back cleanly.
+     * Defect caught: Horizontal crosshair snapping to candle close (Magnet mode) or "Lock vertical cursor
+     * line by time" failing to anchor a vertical line by time.
+     */
+    const bars = [
+      makeBar(1700000000, 5005, true, 25),
+      makeBar(1700000300, 5015, true, 30),
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+
+    const peerApplyCrosshair = vi.fn();
+    const peerApplyLocked = vi.fn();
+    const syncController = new LayoutSyncController({
+      symbol: false,
+      interval: false,
+      crosshair: true,
+      time: false,
+      dateRange: false,
+    });
+    syncController.registerPane({
+      paneId: "pane-2",
+      applyCrosshairTime: peerApplyCrosshair,
+      applyVisibleTimeRange: vi.fn(),
+      centerOnTime: vi.fn(),
+      applyLockedVerticalTime: peerApplyLocked,
+    });
+
+    useChartSettingsStore.getState().setCrosshairMagnetLocked(true);
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Even with crosshairMagnetLocked=true, CrosshairMode must always be Normal (0), never Magnet (1)
+    const crosshairCallsBefore = applyOptionsMock.mock.calls
+      .map(([opts]) => opts as { crosshair?: { mode?: number } })
+      .filter((opts) => opts?.crosshair !== undefined);
+    expect(crosshairCallsBefore.length).toBeGreaterThan(0);
+    for (const opts of crosshairCallsBefore) {
+      expect(opts.crosshair?.mode).toBe(0);
+    }
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Right-click at x=130 -> coordinateToLogical(130) = 1 -> bars[1].time = 1700000300
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 130, clientY: 180 });
+    });
+
+    applyOptionsMock.mockClear();
+    clearCrosshairPositionMock.mockClear();
+    setCrosshairPositionMock.mockClear();
+    candleSetData.mockClear();
+
+    const lockItem = screen.getByRole("menuitemcheckbox", {
+      name: /Lock vertical cursor line by time/,
+    });
+    expect(lockItem.getAttribute("aria-checked")).toBe("false");
+
+    act(() => {
+      fireEvent.click(lockItem);
+    });
+
+    // Must configure Normal mode, vertLine.visible=false, horzLine.visible=true, without rightOffset or setData
+    expect(applyOptionsMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        crosshair: expect.objectContaining({
+          mode: 0,
+          vertLine: expect.objectContaining({ visible: false }),
+          horzLine: expect.objectContaining({ visible: true }),
+        }),
+      }),
+    );
+    const lockSentRightOffset = applyOptionsMock.mock.calls.some(
+      ([opts]) =>
+        opts &&
+        typeof opts === "object" &&
+        "timeScale" in opts &&
+        opts.timeScale !== undefined &&
+        "rightOffset" in (opts.timeScale as Record<string, unknown>),
+    );
+    expect(lockSentRightOffset).toBe(false);
+    expect(candleSetData).not.toHaveBeenCalled();
+    expect(clearCrosshairPositionMock).toHaveBeenCalled();
+    expect(peerApplyLocked).toHaveBeenCalledWith(1700000300);
+
+    // Attached VerticalCursorLockPrimitive must hold lockedTime = 1700000300
+    const lockPrimitive = attachPrimitiveMock.mock.calls
+      .map(([prim]) => prim as { getLockedTime?: () => number | null })
+      .find((prim) => typeof prim?.getLockedTime === "function");
+    expect(lockPrimitive).toBeDefined();
+    expect(lockPrimitive?.getLockedTime?.()).toBe(1700000300);
+
+    // While locked: hover must not emit onCrosshairMove, and incoming sync must not move/clear crosshair
+    const clearCallsAfterLock = clearCrosshairPositionMock.mock.calls.length;
+    act(() => {
+      crosshairMoveHandlers[0]?.({
+        time: 1700000000,
+        seriesData: new Map(),
+      });
+      syncController.onCrosshairMove("pane-2", 1700000000 as never);
+    });
+    expect(peerApplyCrosshair).not.toHaveBeenCalled();
+    expect(setCrosshairPositionMock).not.toHaveBeenCalled();
+    expect(clearCrosshairPositionMock).toHaveBeenCalledTimes(clearCallsAfterLock);
+
+    // Re-open context menu -> shows checked state & checkmark, click again to unlock
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 130, clientY: 180 });
+    });
+    const checkedItem = screen.getByRole("menuitemcheckbox", {
+      name: /Lock vertical cursor line by time/,
+    });
+    expect(checkedItem.getAttribute("aria-checked")).toBe("true");
+    expect(checkedItem.textContent).toContain("✓");
+
+    applyOptionsMock.mockClear();
+    act(() => {
+      fireEvent.click(checkedItem);
+    });
+
+    expect(lockPrimitive?.getLockedTime?.()).toBeNull();
+    expect(peerApplyLocked).toHaveBeenLastCalledWith(null);
+    expect(applyOptionsMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        crosshair: expect.objectContaining({
+          mode: 0,
+          vertLine: expect.objectContaining({ visible: true }),
+          horzLine: expect.objectContaining({ visible: true }),
+        }),
+      }),
+    );
+
+    // Unlocked crosshair move resumes broadcasting to peer pane
+    act(() => {
+      crosshairMoveHandlers[0]?.({
+        time: 1700000000,
+        seriesData: new Map(),
+      });
+    });
+    expect(peerApplyCrosshair).toHaveBeenCalledWith(1700000000);
+  });
+
+  it("renders VerticalCursorLockPrimitive anchored to lockedTime across pan/zoom with crisp 1px dash and bottom timestamp badge", () => {
+    /**
+     * Contract: VerticalCursorLockPrimitive projects lockedTime via timeToX on every render frame,
+     * draws a crisp 1px vertical line (Math.round(x) + 0.5) across the plot height with the configured
+     * dash pattern and color plus a bottom timestamp badge, and tracks pan/zoom coordinate changes.
+     * Defect caught: Locked vertical line drifting off its anchored bar timestamp on pan/zoom or
+     * skipping dash/badge rendering.
+     */
+    let shiftX = 0;
+    const mockChart = {
+      timeScale: () => ({
+        timeToCoordinate: (t: number) => (t === 1700000300 ? 220 + shiftX : null),
+        coordinateToTime: () => null,
+        logicalToCoordinate: () => null,
+        coordinateToLogical: () => null,
+      }),
+    };
+    const requestUpdate = vi.fn();
+    const primitive = new VerticalCursorLockPrimitive();
+    primitive.setViewportSize(600, 360);
+    primitive.attached({
+      chart: mockChart as never,
+      series: {} as never,
+      requestUpdate,
+      horzScaleBehavior: {} as never,
+    });
+
+    primitive.setData({
+      lockedTime: 1700000300,
+      bars: [makeBar(1700000000, 5000), makeBar(1700000300, 5010)],
+      timeframeSec: 300,
+      color: "#38bdf8",
+      lineStyle: "dotted",
+      labelText: "2023-11-14 17:25",
+    });
+
+    expect(requestUpdate).toHaveBeenCalledTimes(1);
+    expect(primitive.getLockedTime()).toBe(1700000300);
+    expect(primitive.computeX()).toBe(220);
+
+    const ctxCalls: Array<{ op: string; args: unknown[] }> = [];
+    const fakeCtx = {
+      save: () => ctxCalls.push({ op: "save", args: [] }),
+      restore: () => ctxCalls.push({ op: "restore", args: [] }),
+      beginPath: () => ctxCalls.push({ op: "beginPath", args: [] }),
+      rect: (...args: unknown[]) => ctxCalls.push({ op: "rect", args }),
+      clip: () => ctxCalls.push({ op: "clip", args: [] }),
+      setLineDash: (dash: number[]) => ctxCalls.push({ op: "setLineDash", args: [dash] }),
+      moveTo: (x: number, y: number) => ctxCalls.push({ op: "moveTo", args: [x, y] }),
+      lineTo: (x: number, y: number) => ctxCalls.push({ op: "lineTo", args: [x, y] }),
+      stroke: () => ctxCalls.push({ op: "stroke", args: [] }),
+      fillRect: (...args: unknown[]) => ctxCalls.push({ op: "fillRect", args }),
+      strokeRect: (...args: unknown[]) => ctxCalls.push({ op: "strokeRect", args }),
+      fillText: (...args: unknown[]) => ctxCalls.push({ op: "fillText", args }),
+      measureText: (text: string) => ({ width: text.length * 6 }),
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+      font: "",
+      textBaseline: "",
+    };
+
+    const renderer = primitive.paneViews()[0]!.renderer()!;
+    renderer.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: unknown; mediaSize: { width: number; height: number } }) => void) =>
+        cb({ context: fakeCtx, mediaSize: { width: 600, height: 360 } }),
+    } as never);
+
+    expect(ctxCalls).toContainEqual({ op: "setLineDash", args: [[1, 3]] });
+    expect(ctxCalls).toContainEqual({ op: "moveTo", args: [220.5, 0] });
+    expect(ctxCalls).toContainEqual({ op: "lineTo", args: [220.5, 360] });
+    expect(ctxCalls).toContainEqual({
+      op: "fillText",
+      args: ["2023-11-14 17:25", expect.any(Number), expect.any(Number)],
+    });
+
+    // Simulate chart pan without calling setData() again: draw() recomputes X at new position
+    shiftX = 75;
+    ctxCalls.length = 0;
+    renderer.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: unknown; mediaSize: { width: number; height: number } }) => void) =>
+        cb({ context: fakeCtx, mediaSize: { width: 600, height: 360 } }),
+    } as never);
+    expect(ctxCalls).toContainEqual({ op: "moveTo", args: [295.5, 0] });
+    expect(ctxCalls).toContainEqual({ op: "lineTo", args: [295.5, 360] });
   });
 });

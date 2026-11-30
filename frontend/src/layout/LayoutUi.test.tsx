@@ -16,12 +16,16 @@ interface MockChartInstance {
   candleSeries: {
     setData: ReturnType<typeof vi.fn>;
     update: ReturnType<typeof vi.fn>;
+    attachPrimitive: ReturnType<typeof vi.fn>;
+    detachPrimitive: ReturnType<typeof vi.fn>;
     priceScale: () => { applyOptions: ReturnType<typeof vi.fn> };
   };
+  applyOptions: ReturnType<typeof vi.fn>;
   setCrosshairPosition: ReturnType<typeof vi.fn>;
   clearCrosshairPosition: ReturnType<typeof vi.fn>;
   getVisibleRange: ReturnType<typeof vi.fn<() => { from: number; to: number } | null>>;
   setVisibleRange: ReturnType<typeof vi.fn>;
+  attachedPrimitives: Array<{ getLockedTime?: () => number | null }>;
   crosshairHandlers: Array<(param: unknown) => void>;
   clickHandlers: Array<(param: unknown) => void>;
   visibleRangeHandlers: Array<(range: { from: number; to: number } | null) => void>;
@@ -38,76 +42,121 @@ vi.mock("lightweight-charts", () => {
     HistogramSeries,
     LineSeries,
     ColorType: { Solid: "solid" },
-    CrosshairMode: { Normal: 0 },
+    CrosshairMode: { Normal: 0, Magnet: 1 },
     createSeriesMarkers: vi.fn(() => ({
       setMarkers: vi.fn(),
       markers: () => [],
       detach: vi.fn(),
     })),
     createChart: vi.fn(() => {
+      const setCrosshairPosition = vi.fn();
+      const clearCrosshairPosition = vi.fn();
+      const applyOptions = vi.fn();
+      const getVisibleRange = vi.fn<() => { from: number; to: number } | null>(() => null);
+      const setVisibleRange = vi.fn();
+      const attachedPrimitives: Array<{ getLockedTime?: () => number | null }> = [];
+      const crosshairHandlers: Array<(param: unknown) => void> = [];
+      const clickHandlers: Array<(param: unknown) => void> = [];
+      const visibleRangeHandlers: Array<(range: { from: number; to: number } | null) => void> = [];
+
+      const timeScaleApi = {
+        fitContent: vi.fn(),
+        width: () => 530,
+        height: () => 28,
+        timeToCoordinate: (time: number) => (time - 1700000000) / 10 + 100,
+        coordinateToTime: () => null,
+        logicalToCoordinate: (logical: number) => 100 + logical * 30,
+        coordinateToLogical: (x: number) => (x - 100) / 30,
+        subscribeVisibleTimeRangeChange: vi.fn(
+          (handler: (range: { from: number; to: number } | null) => void) => {
+            visibleRangeHandlers.push(handler);
+          },
+        ),
+        unsubscribeVisibleTimeRangeChange: vi.fn(
+          (handler: (range: { from: number; to: number } | null) => void) => {
+            const idx = visibleRangeHandlers.indexOf(handler);
+            if (idx >= 0) {
+              visibleRangeHandlers.splice(idx, 1);
+            }
+          },
+        ),
+        getVisibleRange,
+        setVisibleRange,
+      };
+
+      const chartApiRef: { current: unknown } = { current: undefined };
       const candleSeries = {
         setData: vi.fn(),
         update: vi.fn(),
+        attachPrimitive: vi.fn((primitive: { attached?: (param: unknown) => void; getLockedTime?: () => number | null }) => {
+          attachedPrimitives.push(primitive);
+          primitive.attached?.({
+            chart: chartApiRef.current,
+            series: candleSeries,
+            requestUpdate: vi.fn(),
+            horzScaleBehavior: {},
+          });
+        }),
+        detachPrimitive: vi.fn((primitive: { detached?: () => void }) => {
+          primitive.detached?.();
+        }),
+        priceToCoordinate: (price: number) => (5050 - price) * 4,
+        coordinateToPrice: (y: number) => 5050 - y / 4,
+        applyOptions: vi.fn(),
         priceScale: () => ({ applyOptions: vi.fn() }),
       };
+
       const volumeSeries = {
         setData: vi.fn(),
         update: vi.fn(),
+        applyOptions: vi.fn(),
         priceScale: () => ({ applyOptions: vi.fn() }),
       };
-      const setCrosshairPosition = vi.fn();
-      const clearCrosshairPosition = vi.fn();
-      const getVisibleRange = vi.fn<() => { from: number; to: number } | null>(() => null);
-      const setVisibleRange = vi.fn();
-      const instance: MockChartInstance = {
-        candleSeries,
-        setCrosshairPosition,
-        clearCrosshairPosition,
-        getVisibleRange,
-        setVisibleRange,
-        crosshairHandlers: [],
-        clickHandlers: [],
-        visibleRangeHandlers: [],
-      };
-      mockChartInstances.push(instance);
-      return {
+
+      const chartApi = {
         addSeries: vi.fn((seriesType: unknown) =>
           seriesType === CandlestickSeries ? candleSeries : volumeSeries,
         ),
         subscribeCrosshairMove: vi.fn((handler: (param: unknown) => void) => {
-          instance.crosshairHandlers.push(handler);
+          crosshairHandlers.push(handler);
         }),
         unsubscribeCrosshairMove: vi.fn((handler: (param: unknown) => void) => {
-          instance.crosshairHandlers = instance.crosshairHandlers.filter((h) => h !== handler);
+          const idx = crosshairHandlers.indexOf(handler);
+          if (idx >= 0) {
+            crosshairHandlers.splice(idx, 1);
+          }
         }),
         subscribeClick: vi.fn((handler: (param: unknown) => void) => {
-          instance.clickHandlers.push(handler);
+          clickHandlers.push(handler);
         }),
         unsubscribeClick: vi.fn((handler: (param: unknown) => void) => {
-          instance.clickHandlers = instance.clickHandlers.filter((h) => h !== handler);
+          const idx = clickHandlers.indexOf(handler);
+          if (idx >= 0) {
+            clickHandlers.splice(idx, 1);
+          }
         }),
         setCrosshairPosition,
         clearCrosshairPosition,
-        applyOptions: vi.fn(),
+        applyOptions,
         remove: vi.fn(),
-        timeScale: () => ({
-          fitContent: vi.fn(),
-          subscribeVisibleTimeRangeChange: vi.fn(
-            (handler: (range: { from: number; to: number } | null) => void) => {
-              instance.visibleRangeHandlers.push(handler);
-            },
-          ),
-          unsubscribeVisibleTimeRangeChange: vi.fn(
-            (handler: (range: { from: number; to: number } | null) => void) => {
-              instance.visibleRangeHandlers = instance.visibleRangeHandlers.filter(
-                (h) => h !== handler,
-              );
-            },
-          ),
-          getVisibleRange,
-          setVisibleRange,
-        }),
+        timeScale: () => timeScaleApi,
       };
+      chartApiRef.current = chartApi;
+
+      const instance: MockChartInstance = {
+        candleSeries,
+        applyOptions,
+        setCrosshairPosition,
+        clearCrosshairPosition,
+        getVisibleRange,
+        setVisibleRange,
+        attachedPrimitives,
+        crosshairHandlers,
+        clickHandlers,
+        visibleRangeHandlers,
+      };
+      mockChartInstances.push(instance);
+      return chartApi;
     }),
   };
 });
@@ -550,6 +599,162 @@ describe("WorkspaceGrid UI and ChartPane LayoutSyncController integration (Phase
       to: 1700000500,
     });
     expect(chart1.setVisibleRange).not.toHaveBeenCalled();
+  });
+
+  it("synchronizes vertical cursor lock across 2 mounted ChartPane instances both immediately and when crosshair sync turns on later", async () => {
+    /**
+     * Contract: Locking "Lock vertical cursor line by time" via context menu on pane-1 locks both
+     * pane-1 and pane-2 at the clicked timestamp when sync_config.crosshair is true, and when
+     * sync_config.crosshair starts false and is later enabled, pane-2 immediately locks to pane-1's
+     * locked timestamp; unlocking on pane-2 unlocks pane-1.
+     * Defect caught: Vertical cursor lock failing to synchronize across panes in WorkspaceGrid.
+     */
+    const twoPaneLayout: LayoutRecord = {
+      ...makeDefaultLayout(),
+      id: "layout-2-cols-lock",
+      name: "2 Cols Lock Sync",
+      template_id: "2-cols",
+      panes: [
+        { pane_id: "pane-1", root_symbol: "MES", timeframe: "5m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-2", root_symbol: "MNQ", timeframe: "5m", live_mode: false, playback_mode: "live" },
+      ],
+      sync_config: {
+        symbol: false,
+        interval: false,
+        crosshair: false,
+        time: false,
+        dateRange: false,
+      },
+    };
+
+    fetchBarsMock.mockImplementation(async (params) => ({
+      provider: "topstepx",
+      live: false,
+      contract_id: params.contract_id,
+      root_symbol: params.root_symbol ?? "MES",
+      timeframe: params.timeframe,
+      start_time: 1700000000,
+      end_time: 1700000600,
+      count: 2,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars: [
+        { time: 1700000000, open: 5000, high: 5005, low: 4995, close: 5002, volume: 10, is_closed: true },
+        { time: 1700000300, open: 5002, high: 5010, low: 5001, close: 5008, volume: 15, is_closed: true },
+      ],
+    }));
+
+    const coordinator = new PaneFetchCoordinator();
+    const syncController = new LayoutSyncController(twoPaneLayout.sync_config);
+    const wsClient = makeMockWsClient();
+
+    render(
+      <WorkspaceGrid
+        layout={twoPaneLayout}
+        activePaneId="pane-1"
+        contracts={{
+          "sim:MES": { selected: { id: "CON.F.US.MES.H26" }, error_type: null, error: null },
+          "sim:MNQ": { selected: { id: "CON.F.US.MNQ.H26" }, error_type: null, error: null },
+        }}
+        activeFeedLive={false}
+        wsClient={wsClient}
+        coordinator={coordinator}
+        syncController={syncController}
+        onSelectPane={vi.fn()}
+        onSymbolChange={vi.fn()}
+        onTimeframeChange={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockChartInstances).toHaveLength(2);
+    const chart1 = mockChartInstances[0]!;
+    const chart2 = mockChartInstances[1]!;
+
+    const canvases = document.querySelectorAll(".chart-pane__canvas");
+    expect(canvases).toHaveLength(2);
+    const canvas1 = canvases[0] as HTMLElement;
+    const canvas2 = canvases[1] as HTMLElement;
+    for (const c of [canvas1, canvas2]) {
+      vi.spyOn(c, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 400,
+        width: 600,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+    }
+
+    // 1. Lock on pane-1 while crosshair sync is OFF -> only pane-1 locks
+    act(() => {
+      fireEvent.contextMenu(canvas1, { clientX: 130, clientY: 180 });
+    });
+    act(() => {
+      fireEvent.click(
+        screen.getByRole("menuitemcheckbox", { name: /Lock vertical cursor line by time/ }),
+      );
+    });
+
+    const lockPrim1 = chart1.attachedPrimitives.find(
+      (p) => typeof p?.getLockedTime === "function",
+    );
+    const lockPrim2BeforeSync = chart2.attachedPrimitives.find(
+      (p) => typeof p?.getLockedTime === "function",
+    );
+    expect(lockPrim1).toBeDefined();
+    expect(lockPrim1?.getLockedTime?.()).toBe(1700000300);
+    expect(lockPrim2BeforeSync).toBeUndefined();
+
+    // 2. Enable crosshair sync -> pane-2 immediately attaches & locks to 1700000300
+    act(() => {
+      syncController.setSyncConfig({ ...twoPaneLayout.sync_config, crosshair: true });
+    });
+    const lockPrim2 = chart2.attachedPrimitives.find(
+      (p) => typeof p?.getLockedTime === "function",
+    );
+    expect(lockPrim2).toBeDefined();
+    expect(lockPrim2?.getLockedTime?.()).toBe(1700000300);
+    expect(chart2.clearCrosshairPosition).toHaveBeenCalled();
+    expect(chart2.applyOptions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        crosshair: expect.objectContaining({
+          mode: 0,
+          vertLine: expect.objectContaining({ visible: false }),
+          horzLine: expect.objectContaining({ visible: true }),
+        }),
+      }),
+    );
+
+    // Moving crosshair on pane-1 does not call setCrosshairPosition on pane-2 while locked
+    chart2.setCrosshairPosition.mockClear();
+    act(() => {
+      chart1.crosshairHandlers[0]?.({
+        time: 1700000000,
+        seriesData: new Map(),
+      });
+    });
+    expect(chart2.setCrosshairPosition).not.toHaveBeenCalled();
+
+    // 3. Unlock on pane-2 -> unlocks both pane-2 and pane-1
+    act(() => {
+      fireEvent.contextMenu(canvas2, { clientX: 130, clientY: 180 });
+    });
+    act(() => {
+      fireEvent.click(
+        screen.getByRole("menuitemcheckbox", { name: /Lock vertical cursor line by time/ }),
+      );
+    });
+    expect(lockPrim2?.getLockedTime?.()).toBeNull();
+    expect(lockPrim1?.getLockedTime?.()).toBeNull();
   });
 
   it("renders TopToolbar with optional Replay and Backtest toggles cleanly", () => {
