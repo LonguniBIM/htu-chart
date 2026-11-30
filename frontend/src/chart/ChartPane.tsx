@@ -318,6 +318,19 @@ interface ViewportRangeSnapshot {
   logicalRange: { from: number; to: number } | null;
   visibleRange: { from: number; to: number } | null;
   anchors: readonly { index: number; time: number }[];
+  usesChartIndex: boolean;
+}
+
+type TimeToIndexFn = (time: Time, findNearest?: boolean) => number | null;
+
+function resolveTimeToIndexFn(
+  timeScale: ReturnType<IChartApi["timeScale"]> | undefined,
+): TimeToIndexFn | null {
+  const candidate = (timeScale as { timeToIndex?: unknown } | undefined)?.timeToIndex;
+  if (typeof candidate !== "function") {
+    return null;
+  }
+  return (candidate as TimeToIndexFn).bind(timeScale);
 }
 
 /** Snapshot logical + time ranges and prioritized bar anchors before replacing series data. */
@@ -350,17 +363,27 @@ function snapshotViewportRange(
     Number.isFinite(rawVisible.to)
       ? { from: rawVisible.from, to: rawVisible.to }
       : null;
+  const timeToIndexFn = resolveTimeToIndexFn(timeScale);
+  const usesChartIndex = timeToIndexFn !== null;
   const anchors: { index: number; time: number }[] = [];
   if (bars.length > 0) {
     const maxIndex = bars.length - 1;
     const seenIndices = new Set<number>();
     const pushAnchor = (rawIndex: number): void => {
-      const index = Math.min(Math.max(rawIndex, 0), maxIndex);
-      if (seenIndices.has(index)) {
+      const clampedIdx = Math.min(Math.max(rawIndex, 0), maxIndex);
+      if (seenIndices.has(clampedIdx)) {
         return;
       }
-      seenIndices.add(index);
-      anchors.push({ index, time: bars[index]!.time });
+      seenIndices.add(clampedIdx);
+      const barTime = bars[clampedIdx]!.time;
+      if (timeToIndexFn !== null) {
+        const chartIdx = timeToIndexFn(barTime as UTCTimestamp, false);
+        if (typeof chartIdx === "number" && Number.isFinite(chartIdx)) {
+          anchors.push({ index: chartIdx, time: barTime });
+        }
+      } else {
+        anchors.push({ index: clampedIdx, time: barTime });
+      }
     };
     if (logicalRange !== null) {
       pushAnchor(Math.floor(logicalRange.from));
@@ -373,6 +396,7 @@ function snapshotViewportRange(
     logicalRange,
     visibleRange,
     anchors,
+    usesChartIndex,
   };
 }
 
@@ -389,11 +413,24 @@ function restoreViewportRange(
   }
   if (snapshot.logicalRange !== null && typeof timeScale.setVisibleLogicalRange === "function") {
     let indexShift = 0;
-    for (const anchor of snapshot.anchors) {
-      const newIdx = bars.findIndex((b) => b.time === anchor.time);
-      if (newIdx >= 0) {
-        indexShift = newIdx - anchor.index;
-        break;
+    if (snapshot.usesChartIndex) {
+      const timeToIndexFn = resolveTimeToIndexFn(timeScale);
+      if (timeToIndexFn !== null) {
+        for (const anchor of snapshot.anchors) {
+          const newIdx = timeToIndexFn(anchor.time as UTCTimestamp, false);
+          if (typeof newIdx === "number" && Number.isFinite(newIdx)) {
+            indexShift = newIdx - anchor.index;
+            break;
+          }
+        }
+      }
+    } else {
+      for (const anchor of snapshot.anchors) {
+        const newIdx = bars.findIndex((b) => b.time === anchor.time);
+        if (newIdx >= 0) {
+          indexShift = newIdx - anchor.index;
+          break;
+        }
       }
     }
     const { from, to } = snapshot.logicalRange;

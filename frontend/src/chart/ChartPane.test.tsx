@@ -60,6 +60,7 @@ const getVisibleRangeMock = vi.fn<() => { from: number; to: number } | null>(() 
 const setVisibleRangeMock = vi.fn<(range: { from: number; to: number }) => void>();
 const getVisibleLogicalRangeMock = vi.fn<() => { from: number; to: number } | null>(() => null);
 const setVisibleLogicalRangeMock = vi.fn<(range: { from: number; to: number }) => void>();
+let timeToIndexImpl: ((time: number, findNearest?: boolean) => number | null) | undefined;
 let crosshairMoveHandlers: Array<(param: unknown) => void> = [];
 let clickHandlers: Array<(param: unknown) => void> = [];
 let visibleRangeHandlers: Array<(range: { from: number; to: number } | null) => void> = [];
@@ -106,6 +107,9 @@ vi.mock("lightweight-charts", () => {
         setVisibleRange: setVisibleRangeMock,
         getVisibleLogicalRange: getVisibleLogicalRangeMock,
         setVisibleLogicalRange: setVisibleLogicalRangeMock,
+        get timeToIndex() {
+          return timeToIndexImpl;
+        },
       };
       const chartApi = {
         addSeries: vi.fn((seriesType: unknown) => {
@@ -380,6 +384,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     getVisibleLogicalRangeMock.mockReset();
     getVisibleLogicalRangeMock.mockReturnValue(null);
     setVisibleLogicalRangeMock.mockReset();
+    timeToIndexImpl = undefined;
     setCrosshairPositionMock.mockReset();
     clearCrosshairPositionMock.mockReset();
     vi.stubGlobal("ResizeObserver", MockResizeObserver);
@@ -391,6 +396,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     useDrawingStore.getState().reset();
     useAgentStore.getState().reset();
     useChartSettingsStore.getState().resetSettings();
+    timeToIndexImpl = undefined;
     vi.unstubAllGlobals();
   });
 
@@ -5469,6 +5475,91 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
 
     // Anchor at index 1 (t+300) moved to index 0 -> indexShift = -1 -> { from: 0.5, to: 2.5 }
     expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 0.5, to: 2.5 });
+    expect(setVisibleRangeMock).not.toHaveBeenCalled();
+  });
+
+  it("uses timeScale.timeToIndex chart indices when an indicator series retains dropped timestamps on resync", async () => {
+    /**
+     * Contract: When timeScale.timeToIndex is available, snapshotViewportRange and
+     * restoreViewportRange resolve anchor indices in shared chart-timeline coordinates rather
+     * than raw candle bars[] array indices, so if another series (e.g. an indicator line series)
+     * retains an evicted timestamp (1700000000 at chart index 0) after candle bars[] drops it,
+     * indexShift stays 0 and the viewport remains at { from: 1.5, to: 3.5 }.
+     * Defect caught: Comparing bar-array indices instead of chart timeScale indices causes
+     * indexShift = -1 ({ from: 0.5, to: 2.5 }) when an overlay/indicator series keeps older
+     * timestamps on the shared timeScale.
+     */
+    const t = 1700000000;
+    const initialBars = [
+      makeBar(t, 5000),
+      makeBar(t + 300, 5005),
+      makeBar(t + 600, 5010),
+      makeBar(t + 900, 5015),
+      makeBar(t + 1200, 5020),
+    ];
+    const resyncBars = [
+      makeBar(t + 300, 5005),
+      makeBar(t + 600, 5010),
+      makeBar(t + 900, 5015),
+      makeBar(t + 1200, 5020),
+      makeBar(t + 1500, 5025),
+    ];
+    const sharedTimeline = [t, t + 300, t + 600, t + 900, t + 1200, t + 1500];
+    timeToIndexImpl = (time: number) => {
+      const idx = sharedTimeline.indexOf(time);
+      return idx >= 0 ? idx : null;
+    };
+
+    fetchBarsMock
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", initialBars))
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", resyncBars));
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 1.5, to: 3.5 });
+    getVisibleRangeMock.mockReturnValue({ from: t + 300, to: t + 900 });
+    setVisibleLogicalRangeMock.mockClear();
+    setVisibleRangeMock.mockClear();
+
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "slow_consumer_disconnect",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Timestamp 1700000300 remains at chart index 1 before & after setData -> indexShift = 0
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 1.5, to: 3.5 });
+    expect(setVisibleLogicalRangeMock).not.toHaveBeenCalledWith({ from: 0.5, to: 2.5 });
     expect(setVisibleRangeMock).not.toHaveBeenCalled();
   });
 
