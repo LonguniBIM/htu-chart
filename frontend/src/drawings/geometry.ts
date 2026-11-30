@@ -13,6 +13,9 @@ import type {
 
 export const MIN_DRAWING_TIMESTAMP_SEC = 946684800;
 
+export const RECTANGLE_CORNER_START_X_END_Y = "corner_start_x_end_y";
+export const RECTANGLE_CORNER_END_X_START_Y = "corner_end_x_start_y";
+
 export const TIMEFRAME_SECONDS: Record<string, number> = {
   "1m": 60,
   "3m": 180,
@@ -621,6 +624,71 @@ export interface ProjectedDrawingGeometry {
   anchors: ProjectedAnchor[];
 }
 
+/**
+ * Return projected interactive handle anchors for a drawing.
+ * Rectangles expose all 4 corners while keeping the persisted 2-anchor schema unchanged.
+ */
+export function getDrawingHandleAnchors(
+  item: ProjectedDrawingGeometry,
+): readonly ProjectedAnchor[] {
+  if (item.drawing.type === "rectangle" && item.anchors.length >= 2) {
+    const start = item.anchors.find((a) => a.role === "start") ?? item.anchors[0]!;
+    const end = item.anchors.find((a) => a.role === "end") ?? item.anchors[1]!;
+    return [
+      start,
+      end,
+      {
+        role: RECTANGLE_CORNER_START_X_END_Y,
+        time: start.time,
+        price: end.price,
+        x: start.x,
+        y: end.y,
+      },
+      {
+        role: RECTANGLE_CORNER_END_X_START_Y,
+        time: end.time,
+        price: start.price,
+        x: end.x,
+        y: start.y,
+      },
+    ];
+  }
+  return item.anchors;
+}
+
+/**
+ * Compute updated drawing anchors when dragging a concrete or virtual handle role.
+ * Virtual rectangle corners update both start/end anchors so the opposite diagonal corner stays pinned.
+ */
+export function applyDrawingHandleDrag(
+  drawing: DrawingRecord,
+  anchorRole: string,
+  pt: { time: number; price: number },
+): DrawingAnchor[] {
+  const anchors = drawing.coordinates.anchors;
+  if (drawing.type === "rectangle" && anchors.length >= 2) {
+    const foundStartIdx = anchors.findIndex((a) => a.role === "start");
+    const startIdx = foundStartIdx >= 0 ? foundStartIdx : 0;
+    const foundEndIdx = anchors.findIndex((a) => a.role === "end");
+    const endIdx = foundEndIdx >= 0 ? foundEndIdx : startIdx === 0 ? 1 : 0;
+    if (anchorRole === RECTANGLE_CORNER_START_X_END_Y) {
+      const next = anchors.map((a) => ({ ...a }));
+      next[startIdx] = { ...next[startIdx]!, time: pt.time };
+      next[endIdx] = { ...next[endIdx]!, price: pt.price };
+      return next;
+    }
+    if (anchorRole === RECTANGLE_CORNER_END_X_START_Y) {
+      const next = anchors.map((a) => ({ ...a }));
+      next[endIdx] = { ...next[endIdx]!, time: pt.time };
+      next[startIdx] = { ...next[startIdx]!, price: pt.price };
+      return next;
+    }
+  }
+  return anchors.map((a) =>
+    a.role === anchorRole ? { ...a, time: pt.time, price: pt.price } : { ...a },
+  );
+}
+
 function hitTestDrawingBody(
   px: number,
   py: number,
@@ -762,7 +830,12 @@ export function hitTestDrawing(
   if (selectedDrawingId !== null) {
     const selectedItem = projectedDrawings.find((d) => d.drawing.id === selectedDrawingId);
     if (selectedItem !== undefined) {
-      const hitHandle = hitTestAnchorHandle(px, py, selectedItem.anchors, handleRadiusPx);
+      const hitHandle = hitTestAnchorHandle(
+        px,
+        py,
+        getDrawingHandleAnchors(selectedItem),
+        handleRadiusPx,
+      );
       if (hitHandle !== null) {
         return { drawingId: selectedItem.drawing.id, anchorRole: hitHandle.role };
       }
@@ -771,7 +844,12 @@ export function hitTestDrawing(
 
   for (let i = projectedDrawings.length - 1; i >= 0; i -= 1) {
     const item = projectedDrawings[i]!;
-    const hitHandle = hitTestAnchorHandle(px, py, item.anchors, handleRadiusPx);
+    const hitHandle = hitTestAnchorHandle(
+      px,
+      py,
+      getDrawingHandleAnchors(item),
+      handleRadiusPx,
+    );
     if (hitHandle !== null) {
       return { drawingId: item.drawing.id, anchorRole: hitHandle.role };
     }

@@ -2,6 +2,7 @@ import type { Coordinate, IChartApiBase, ISeriesApi, Logical, SeriesType, Time }
 import { describe, expect, it, vi } from "vitest";
 import type { OhlcvBar } from "../api/types";
 import { DrawingsOverlayPrimitive } from "./DrawingsOverlayPrimitive";
+import { RECTANGLE_CORNER_END_X_START_Y, RECTANGLE_CORNER_START_X_END_Y } from "./geometry";
 import { INSTRUMENT_SPECS, type DrawingRecord } from "./types";
 
 function makeBar(time: number, close: number): OhlcvBar {
@@ -872,5 +873,92 @@ describe("DrawingsOverlayPrimitive (Phase 4 Part 2)", () => {
     expect(clipSpy.mock.calls.filter((args) => args[0] === "evenodd").length).toBeGreaterThanOrEqual(6);
     // Every stroke/strokeRect for labeled items occurred AFTER at least one evenodd clip
     expect(strokeClipCallCounts.every((count) => count >= 2)).toBe(true);
+  });
+
+  it("renders all 4 corner handles on selected and draft rectangles and hit-tests virtual corners", () => {
+    /**
+     * Contract: Selected and draft rectangle drawings render 4 corner handles via drawAnchorHandles
+     * at (start.x, start.y), (end.x, end.y), (start.x, end.y), and (end.x, start.y), and hitTestAt
+     * resolves both virtual corners to RECTANGLE_CORNER_START_X_END_Y / RECTANGLE_CORNER_END_X_START_Y.
+     * Defect caught: Selected/draft rectangles drawing only 2 handles or failing virtual-corner hit-tests.
+     */
+    const bars = [makeBar(1700000000, 5000), makeBar(1700000300, 5010)];
+    const { chart, series } = makeChartSeriesMocks(bars);
+    const rectDrawing: DrawingRecord = {
+      id: "rect-4h-1",
+      revision: 1,
+      type: "rectangle",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {},
+      metadata: {},
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    const primitive = new DrawingsOverlayPrimitive();
+    primitive.attached({
+      chart,
+      series,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setViewportSize(850, 470);
+    primitive.setData({
+      drawings: [rectDrawing],
+      selectedDrawingId: "rect-4h-1",
+      draft: {
+        tool: "rectangle",
+        anchors: [
+          { role: "start", time: 1700000000, price: 5015 },
+          { role: "end", time: 1700000300, price: 5025 },
+        ],
+      },
+      bars,
+      timeframeSec: 300,
+      instrumentSpec: INSTRUMENT_SPECS.MES,
+    });
+
+    // Selected rect: start=(100, 200), end=(150, 160) -> virtual corners (100, 160) and (150, 200)
+    expect(primitive.hitTestAt(100, 160)).toEqual({
+      drawingId: "rect-4h-1",
+      anchorRole: RECTANGLE_CORNER_START_X_END_Y,
+    });
+    expect(primitive.hitTestAt(150, 200)).toEqual({
+      drawingId: "rect-4h-1",
+      anchorRole: RECTANGLE_CORNER_END_X_START_Y,
+    });
+
+    const { ctx } = makeFakeCanvasContext();
+    primitive.paneViews()[0]!.renderer()!.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: CanvasRenderingContext2D; mediaSize: { width: number; height: number } }) => void) => {
+        cb({ context: ctx, mediaSize: { width: 900, height: 500 } });
+      },
+    } as never);
+
+    const arcPoints = vi.mocked(ctx.arc).mock.calls.map((args) => [args[0], args[1], args[2]]);
+    // 4 handles for selected rectangle + 4 handles for draft rectangle = 8 handle arcs
+    expect(arcPoints).toHaveLength(8);
+    expect(arcPoints).toEqual(
+      expect.arrayContaining([
+        [100, 200, 4.5],
+        [150, 160, 4.5],
+        [100, 160, 4.5],
+        [150, 200, 4.5],
+        [100, 140, 4.5],
+        [150, 100, 4.5],
+        [100, 100, 4.5],
+        [150, 140, 4.5],
+      ]),
+    );
   });
 });

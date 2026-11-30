@@ -2,11 +2,15 @@ import type { Coordinate, Logical } from "lightweight-charts";
 import { describe, expect, it } from "vitest";
 import type { OhlcvBar } from "../api/types";
 import {
+  RECTANGLE_CORNER_END_X_START_Y,
+  RECTANGLE_CORNER_START_X_END_Y,
+  applyDrawingHandleDrag,
   clampPositionAnchors,
   computeFvgMidpoint,
   computeMeasureMetrics,
   computePositionMetrics,
   constrainPointTo45Deg,
+  getDrawingHandleAnchors,
   hitTestAnchorHandle,
   hitTestDrawing,
   snapPriceToTick,
@@ -394,5 +398,120 @@ describe("drawing geometry and domain math (Phase 4 Part 2)", () => {
     const diagDown = constrainPointTo45Deg(100, 200, 150, 254);
     expect(diagDown.snapAxis).toBe("diagonal");
     expect(diagDown.px - 100).toBeCloseTo(diagDown.py - 200, 6);
+  });
+
+  it("projects and hit-tests all 4 corner handles on rectangle drawings while keeping other tools unchanged", () => {
+    /**
+     * Contract: getDrawingHandleAnchors returns 4 corners (start, end, corner_start_x_end_y,
+     * corner_end_x_start_y) for rectangle drawings and leaves non-rectangle anchors untouched;
+     * hitTestDrawing resolves pointer hits on both virtual corners to their respective roles.
+     * Defect caught: Rectangles exposing only 2 diagonal handles or missing virtual-corner hits.
+     */
+    const baseRect: DrawingRecord = {
+      id: "rect-handles",
+      revision: 1,
+      type: "rectangle",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {},
+      metadata: {},
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    const projectedRect: ProjectedDrawingGeometry = {
+      drawing: baseRect,
+      anchors: [
+        { role: "start", time: 1700000000, price: 5000, x: 100, y: 200 },
+        { role: "end", time: 1700000300, price: 5010, x: 200, y: 120 },
+      ],
+    };
+
+    expect(getDrawingHandleAnchors(projectedRect)).toEqual([
+      { role: "start", time: 1700000000, price: 5000, x: 100, y: 200 },
+      { role: "end", time: 1700000300, price: 5010, x: 200, y: 120 },
+      { role: RECTANGLE_CORNER_START_X_END_Y, time: 1700000000, price: 5010, x: 100, y: 120 },
+      { role: RECTANGLE_CORNER_END_X_START_Y, time: 1700000300, price: 5000, x: 200, y: 200 },
+    ]);
+
+    expect(hitTestDrawing(102, 122, [projectedRect], "rect-handles", 800)).toEqual({
+      drawingId: "rect-handles",
+      anchorRole: RECTANGLE_CORNER_START_X_END_Y,
+    });
+    expect(hitTestDrawing(198, 198, [projectedRect], null, 800)).toEqual({
+      drawingId: "rect-handles",
+      anchorRole: RECTANGLE_CORNER_END_X_START_Y,
+    });
+
+    const projectedTrendline: ProjectedDrawingGeometry = {
+      drawing: { ...baseRect, id: "tl-handles", type: "trendline" },
+      anchors: projectedRect.anchors,
+    };
+    expect(getDrawingHandleAnchors(projectedTrendline)).toEqual(projectedRect.anchors);
+  });
+
+  it("resizes rectangle via virtual corner drags while pinning the opposite diagonal corner", () => {
+    /**
+     * Contract: applyDrawingHandleDrag updates start.time + end.price on RECTANGLE_CORNER_START_X_END_Y
+     * (and end.time + start.price on RECTANGLE_CORNER_END_X_START_Y), including cross-over drags
+     * that flip orientation, while preserving the 2-anchor persisted schema.
+     * Defect caught: Opposite diagonal corner shifting or schema mutating beyond [start, end].
+     */
+    const rect: DrawingRecord = {
+      id: "rect-drag",
+      revision: 1,
+      type: "rectangle",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {},
+      metadata: {},
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    // Drag (start.x, end.y) across the opposite corner (end.time=1700000300, start.price=5000)
+    const flippedStartXEndY = applyDrawingHandleDrag(rect, RECTANGLE_CORNER_START_X_END_Y, {
+      time: 1700000600,
+      price: 4990,
+    });
+    expect(flippedStartXEndY).toEqual([
+      { role: "start", time: 1700000600, price: 5000 },
+      { role: "end", time: 1700000300, price: 4990 },
+    ]);
+
+    // Drag (end.x, start.y) while keeping (start.time=1700000000, end.price=5010) pinned
+    const draggedEndXStartY = applyDrawingHandleDrag(rect, RECTANGLE_CORNER_END_X_START_Y, {
+      time: 1700000450,
+      price: 4995,
+    });
+    expect(draggedEndXStartY).toEqual([
+      { role: "start", time: 1700000000, price: 4995 },
+      { role: "end", time: 1700000450, price: 5010 },
+    ]);
+
+    // Concrete anchor drag updates only that anchor
+    expect(
+      applyDrawingHandleDrag(rect, "start", { time: 1699999700, price: 4998 }),
+    ).toEqual([
+      { role: "start", time: 1699999700, price: 4998 },
+      { role: "end", time: 1700000300, price: 5010 },
+    ]);
   });
 });

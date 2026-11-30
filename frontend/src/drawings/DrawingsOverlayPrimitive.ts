@@ -17,6 +17,7 @@ import {
   computeFvgMidpoint,
   computeMeasureMetrics,
   computePositionMetrics,
+  getDrawingHandleAnchors,
   hitTestDrawing,
   resolveDrawingExtendMode,
   timeToX,
@@ -1038,7 +1039,7 @@ function renderProjectedItem(
   }
 
   if (selected || isDraft) {
-    drawAnchorHandles(context, anchors, selected ? "#facc15" : "#38bdf8");
+    drawAnchorHandles(context, getDrawingHandleAnchors(item), selected ? "#facc15" : "#38bdf8");
   }
   context.restore();
 }

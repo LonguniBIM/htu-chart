@@ -51,6 +51,7 @@ import { DrawingObjectToolbar } from "../drawings/DrawingObjectToolbar";
 import { DrawingsOverlayPrimitive } from "../drawings/DrawingsOverlayPrimitive";
 import {
   MIN_DRAWING_TIMESTAMP_SEC,
+  applyDrawingHandleDrag,
   clampPositionAnchors,
   constrainPointTo45Deg,
   getTimeframeSeconds,
@@ -1562,10 +1563,10 @@ export function ChartPane({
         let nextAnchors: DrawingAnchor[];
 
         if (activeDrag.anchorRole !== null) {
-          nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) =>
-            a.role === activeDrag.anchorRole
-              ? { ...a, time: pt.time, price: pt.price }
-              : { ...a },
+          nextAnchors = applyDrawingHandleDrag(
+            activeDrag.originalDrawing,
+            activeDrag.anchorRole,
+            pt,
           );
         } else {
           const deltaTime = pt.time - activeDrag.startTime;

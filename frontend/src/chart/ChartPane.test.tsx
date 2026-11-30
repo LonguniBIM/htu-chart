@@ -5810,4 +5810,135 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     fireEvent.mouseDown(container);
     expect(screen.queryByRole("dialog", { name: "Add custom interval" })).toBeNull();
   });
+
+  it("resizes a rectangle by dragging its virtual (start.x, end.y) corner handle in ChartPane", async () => {
+    /**
+     * Contract: Grabbing and dragging a rectangle's virtual (start.x, end.y) corner updates
+     * start.time and end.price while keeping the opposite diagonal corner (end.time, start.price)
+     * pinned in the persisted updateDrawing payload.
+     * Defect caught: ChartPane ignoring virtual corner handle drags on rectangle drawings.
+     */
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000300, 5010),
+      makeBar(1700000600, 5020),
+    ];
+    const existingRect = {
+      id: "rect-corners-1",
+      revision: 1,
+      type: "rectangle" as const,
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user" as const,
+      source_bar_refs: [],
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5000 },
+          { role: "end", time: 1700000300, price: 5010 },
+        ],
+      },
+      style: {},
+      metadata: {},
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    const updatedRect = {
+      ...existingRect,
+      revision: 2,
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1699999700, price: 5000 },
+          { role: "end", time: 1700000300, price: 5015 },
+        ],
+      },
+    };
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 1,
+      can_undo: false,
+      can_redo: false,
+      drawings: [existingRect],
+    });
+    postDrawingCommandMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 2,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: ["rect-corners-1"],
+      drawings: [updatedRect],
+    });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    useDrawingStore.getState().setMagnetEnabled(false);
+    useDrawingStore.getState().setActiveTool("cursor");
+
+    // Virtual (start.x, end.y) corner is at x=100 (1700000000), y=160 (5010)
+    // Drag to x=70 (logical -1 => 1699999700), y=140 (price 5015)
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 160, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerMove(canvas, { clientX: 70, clientY: 140, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerUp(canvas, { clientX: 70, clientY: 140, button: 0, pointerType: "mouse", pointerId: 1 });
+      await Promise.resolve();
+    });
+
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "update",
+      drawing_id: "rect-corners-1",
+      drawing: {
+        coordinates: {
+          anchors: [
+            { role: "start", time: 1699999700, price: 5000 },
+            { role: "end", time: 1700000300, price: 5015 },
+          ],
+        },
+      },
+    });
+  });
 });
