@@ -2361,3 +2361,355 @@ async def test_bt7h_preserves_full_contract_405m_prefix_beyond_max_bars_and_rewi
         assert close_low["invalidated_at_close_utc"] == t_close_3
 
 
+@pytest.mark.asyncio
+async def test_bt7h_merges_older_1m_5m_prefix_with_newer_15m_and_direct_405m_bars(
+    tmp_path: Path,
+) -> None:
+    """Contract: Canonical 405m loading merges 1m -> 5m -> 15m -> direct 405m without dropping
+    older 1m/5m prefix zones when newer 15m or direct 405m bars arrive.
+
+    Defect caught: Skipping 1m/5m prefix sources whenever 15m or direct 405m has any bars.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m5_key = StorageDatasetKey("topstepx", False, CID_MES, "5m")
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+
+        # Bucket 1 (5m only): [18:00 ET, 00:45 ET) -> Red (5920 -> 5900)
+        # Bucket 2 (5m only): [00:45 ET, 07:30 ET) -> Green (5902 -> 5930) => LOW [5900, 5930]
+        # Bucket 3 (15m): [07:30 ET, 14:15 ET) -> Green above mid=5915 (5925 -> 5932)
+        # Bucket 4 (direct 405m): [14:15 ET, 17:00 ET) -> Green above mid=5915 (5932 -> 5936)
+        t_open_1 = int(datetime(2025, 1, 13, 18, 0, tzinfo=NY_TZ).timestamp())
+        _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+        t_open_2 = t_close_1
+        _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+        t_open_3 = t_close_2
+        _, t_close_3 = bucket_bounds(t_open_3, "405m", root_symbol="MES")
+        t_open_4 = t_close_3
+
+        m5_bars: list[OHLCVBar] = []
+        for idx in range(81):
+            ts = t_open_1 + idx * 300
+            o = 5920.0 if idx == 0 else 5910.0
+            c = 5900.0 if idx == 80 else 5912.0
+            m5_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 20.0))
+        for idx in range(81):
+            ts = t_open_2 + idx * 300
+            o = 5902.0 if idx == 0 else 5916.0
+            c = 5930.0 if idx == 80 else 5918.0
+            m5_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 25.0))
+        await parquet_store.upsert_bars(m5_key, m5_bars, root_symbol="MES")
+
+        m15_bars = [
+            _make_bar(
+                t_open_3 + idx * 900,
+                5925.0 if idx == 0 else 5928.0,
+                5935.0,
+                5922.0,
+                5932.0 if idx == 26 else 5929.0,
+                30.0,
+            )
+            for idx in range(27)
+        ]
+        await parquet_store.upsert_bars(m15_key, m15_bars, root_symbol="MES")
+        await parquet_store.upsert_bars(
+            m405_key,
+            [_make_bar(t_open_4, 5932.0, 5938.0, 5930.0, 5936.0, 40.0)],
+            root_symbol="MES",
+        )
+
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        prev_resp = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert prev_resp.status_code == 200
+        body = prev_resp.json()
+        assert body["bar_count"] == 4
+        low_boxes = [b for b in body["boxes"] if b["kind"] == "bt7h_low"]
+        assert len(low_boxes) == 1
+        assert low_boxes[0]["bottom"] == pytest.approx(5900.0)
+        assert low_boxes[0]["top"] == pytest.approx(5930.0)
+        assert low_boxes[0]["start_time"] == t_open_2
+        assert low_boxes[0]["invalidated"] is False
+
+
+@pytest.mark.asyncio
+async def test_bt7h_bounded_eval_bootstraps_initial_state_across_45_closed_405m_bars(
+    tmp_path: Path,
+) -> None:
+    """Contract: When closed 405m bars exceed agent_sandbox_max_bars=40 (e.g. 45 bars),
+    ChartContextService folds prefix[:-40] into BT7HState, evaluates only the bounded 40-bar
+    tail, preserves early ACTIVE zones, and flags history_truncated=True.
+
+    Defect caught: Unbounded limit=None reads or losing early ACTIVE zones past max_bars.
+    """
+    async with _async_client(
+        tmp_path,
+        extra_settings={"agent_sandbox_max_bars": 40},
+    ) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+
+        # Build 45 consecutive closed 405m Globex bars starting Sun 2025-01-05 18:00 ET.
+        bars_405m: list[OHLCVBar] = []
+        cursor_ts = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        while len(bars_405m) < 45:
+            b_open, b_close = bucket_bounds(cursor_ts, "405m", root_symbol="MES")
+            idx = len(bars_405m)
+            if idx == 0:
+                # Bar 0: Red (5920 -> 5900)
+                bars_405m.append(_make_bar(b_open, 5920.0, 5922.0, 5898.0, 5900.0))
+            elif idx == 1:
+                # Bar 1: Green (5902 -> 5930) => ACTIVE LOW [5900, 5930], mid=5915
+                bars_405m.append(_make_bar(b_open, 5902.0, 5932.0, 5900.0, 5930.0))
+            else:
+                # Bars 2..44: stay strictly above mid=5915 (5925 -> 5935)
+                bars_405m.append(_make_bar(b_open, 5925.0, 5937.0, 5923.0, 5935.0))
+
+            # Advance to next valid Globex 405m bucket open (skip weekend gap).
+            next_ts = b_close
+            ny_dt = datetime.fromtimestamp(next_ts, tz=NY_TZ)
+            if ny_dt.weekday() == 4 and ny_dt.hour >= 17:
+                # Friday 17:00 ET -> Sunday 18:00 ET
+                next_ts = int(
+                    datetime(
+                        ny_dt.year, ny_dt.month, ny_dt.day, 18, 0, tzinfo=NY_TZ
+                    ).timestamp()
+                ) + 2 * 86400
+            elif ny_dt.hour == 17:
+                next_ts = next_ts + 3600
+            cursor_ts = next_ts
+
+        await parquet_store.upsert_bars(m405_key, bars_405m, root_symbol="MES")
+
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "405m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        prev_resp = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert prev_resp.status_code == 200
+        prev_body = prev_resp.json()
+        assert prev_body["bar_count"] == 40
+        assert prev_body["history_truncated"] is True
+        low_boxes = [b for b in prev_body["boxes"] if b["kind"] == "bt7h_low"]
+        assert len(low_boxes) == 1
+        assert low_boxes[0]["bottom"] == pytest.approx(5900.0)
+        assert low_boxes[0]["top"] == pytest.approx(5930.0)
+        assert low_boxes[0]["start_time"] == bars_405m[1].time
+        assert low_boxes[0]["history_truncated"] is True
+
+        app_resp = await client.post(
+            "/api/agent/indicators/apply",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+                "preview_token": prev_body["preview_token"],
+            },
+        )
+        assert app_resp.status_code == 200
+        assert app_resp.json()["outputs"]["history_truncated"] is True
+        assert len(app_resp.json()["outputs"]["boxes"]) == 1
+
+        list_resp = await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        assert list_resp.status_code == 200
+        ind_out = list_resp.json()["indicators"][0]["outputs"]
+        assert ind_out["history_truncated"] is True
+        assert len(ind_out["boxes"]) == 1
+        assert ind_out["boxes"][0]["start_time"] == bars_405m[1].time
+
+
+@pytest.mark.asyncio
+async def test_bt7h_quarantines_corrupted_15m_to_405m_resample_overflow_and_blocks_eval(
+    tmp_path: Path,
+) -> None:
+    """Contract: Post-resample Float64 overflow (1e308 + 1e308 volume) on 15m -> 405m is
+    quarantined to SQLite quality issues / CORRUPTED coverage and fails with DataQualityError.
+
+    Defect caught: Silently discarding ResampleResult.issues when loading 405m bars for BT_7H.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        sqlite_store = app.state.sqlite_store
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+
+        t_open_1 = int(datetime(2025, 1, 13, 18, 0, tzinfo=NY_TZ).timestamp())
+        _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+
+        m15_bars = [
+            _make_bar(t_open_1, 5910.0, 5912.0, 5908.0, 5911.0, 1e308),
+            _make_bar(t_open_1 + 900, 5911.0, 5913.0, 5909.0, 5912.0, 1e308),
+        ]
+        await parquet_store.upsert_bars(m15_key, m15_bars, root_symbol="MES")
+
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        fail_resp = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert fail_resp.status_code == 422
+        assert fail_resp.json()["detail"]["code"] == "DataQualityError"
+
+        issues = await sqlite_store.list_quality_issues(m405_key)
+        assert len(issues) == 1
+        assert issues[0]["bar_time"] == t_open_1
+        cov = await sqlite_store.get_coverage_intervals(m405_key)
+        assert any(iv.status == "CORRUPTED" and iv.start_ts == t_open_1 for iv in cov)
+
+        # Also test replay cursor path when 405m coverage isn't yet corrupted (use CID_MNQ).
+        mnq_15m = StorageDatasetKey("topstepx", False, CID_MNQ, "15m")
+        mnq_405m = StorageDatasetKey("topstepx", False, CID_MNQ, "405m")
+        await parquet_store.upsert_bars(mnq_15m, m15_bars, root_symbol="MNQ")
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MNQ",
+                        "contract_id": CID_MNQ,
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": t_close_1,
+                    }
+                ],
+            },
+        )
+        replay_fail = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert replay_fail.status_code == 422
+        assert replay_fail.json()["detail"]["code"] == "DataQualityError"
+        mnq_issues = await sqlite_store.list_quality_issues(mnq_405m)
+        assert len(mnq_issues) == 1
+
+
+

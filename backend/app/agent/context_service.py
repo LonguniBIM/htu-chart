@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 from app.agent.sandbox import SandboxRunner, SandboxValidationError, validate_custom_code_static
 from app.config import Settings
+from app.engine.bt7h import BT7HState, step_bt7h_state
 from app.engine.indicators import (
     Bt7hDetectionRule,
     RuleSpec,
@@ -31,7 +32,9 @@ from app.engine.instruments import (
     validate_root_symbol,
 )
 from app.engine.ohlcv import (
+    DEFAULT_MAX_FUTURE_SKEW_SEC,
     OHLCVBar,
+    validate_ohlcv_bar,
     validate_query_timestamp,
 )
 from app.engine.session_calendar import (
@@ -46,8 +49,13 @@ from app.engine.session_calendar import (
 )
 from app.services.command_service import BatchOperation, CommandService, DrawingCommandRequest
 from app.services.ws_broadcaster import WsBroadcaster
-from app.storage.parquet_store import ParquetStore, validate_resample_path
-from app.storage.sqlite_store import DEFAULT_LAYOUT_PANES, CoverageInterval, SqliteStore
+from app.storage.parquet_store import ParquetStore, ResampleIssue, validate_resample_path
+from app.storage.sqlite_store import (
+    DEFAULT_LAYOUT_PANES,
+    CoverageInterval,
+    QualityIssueInput,
+    SqliteStore,
+)
 
 _WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _PANE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -419,7 +427,7 @@ def _filter_outputs_at_cursor(
     return out
 
 
-def _resample_source_bars(
+def _resample_source_bars_with_issues(
     source_bars: Sequence[OHLCVBar],
     *,
     source_tf: str,
@@ -427,10 +435,10 @@ def _resample_source_bars(
     root_symbol: str,
     include_provisional: bool,
     effective_cursor: int,
-) -> list[OHLCVBar]:
-    """Resample pre-filtered source bars (time <= effective_cursor) without future leaks."""
+) -> tuple[list[OHLCVBar], list[ResampleIssue]]:
+    """Resample pre-filtered source bars (time <= effective_cursor) and collect issues."""
     if not source_bars:
-        return []
+        return [], []
     ordered = sorted(source_bars, key=lambda b: b.time)
     times = [b.time for b in ordered]
     buckets = assign_bucket_open_utc(times, target_tf)
@@ -442,6 +450,7 @@ def _resample_source_bars(
     src_sec = timeframe_seconds(source_tf)
     eff_now = effective_cursor + src_sec
     out: list[OHLCVBar] = []
+    issues: list[ResampleIssue] = []
     for b_open, items in grouped.items():
         if b_open > effective_cursor:
             continue
@@ -454,18 +463,63 @@ def _resample_source_bars(
         )
         if not include_provisional and not bar_closed:
             continue
-        out.append(
-            OHLCVBar(
-                time=b_open,
-                open=float(items[0].open),
-                high=max(float(item.high) for item in items),
-                low=min(float(item.low) for item in items),
-                close=float(items[-1].close),
-                volume=sum(float(item.volume) for item in items),
-                is_closed=bar_closed,
-            )
+        candidate = {
+            "time": b_open,
+            "open": float(items[0].open),
+            "high": max(float(item.high) for item in items),
+            "low": min(float(item.low) for item in items),
+            "close": float(items[-1].close),
+            "volume": sum(float(item.volume) for item in items),
+            "is_closed": bar_closed,
+        }
+        val = validate_ohlcv_bar(
+            candidate,
+            is_closed=bar_closed,
+            max_timestamp=max(eff_now, b_open) + DEFAULT_MAX_FUTURE_SKEW_SEC,
         )
-    return out
+        if val.is_valid and val.bar is not None:
+            out.append(val.bar)
+        else:
+            _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
+            safe_payload = json.dumps(
+                {
+                    k: (str(v) if isinstance(v, float) and not math.isfinite(v) else v)
+                    for k, v in candidate.items()
+                },
+                allow_nan=False,
+            )
+            issues.append(
+                ResampleIssue(
+                    bar_time=b_open,
+                    interval_start=b_open,
+                    interval_end=b_end,
+                    issue_code=val.issue_code or "invalid_ohlcv",
+                    detail=val.issue_detail or "Post-resample OHLCV validation failed",
+                    raw_payload=safe_payload[:2048],
+                )
+            )
+    return out, issues
+
+
+def _resample_source_bars(
+    source_bars: Sequence[OHLCVBar],
+    *,
+    source_tf: str,
+    target_tf: str,
+    root_symbol: str,
+    include_provisional: bool,
+    effective_cursor: int,
+) -> list[OHLCVBar]:
+    """Resample pre-filtered source bars (time <= effective_cursor) without future leaks."""
+    bars, _ = _resample_source_bars_with_issues(
+        source_bars,
+        source_tf=source_tf,
+        target_tf=target_tf,
+        root_symbol=root_symbol,
+        include_provisional=include_provisional,
+        effective_cursor=effective_cursor,
+    )
+    return bars
 
 
 def _serialize_bar(bar: OHLCVBar) -> dict[str, Any]:
@@ -997,7 +1051,7 @@ class ChartContextService:
             return []
         result: list[dict[str, Any]] = []
         bars_cache: dict[tuple[str, bool], list[OHLCVBar]] = {}
-        bt7h_bars_cache: dict[str, tuple[list[OHLCVBar], bool]] = {}
+        bt7h_eval_cache: dict[str, tuple[list[OHLCVBar], BT7HState | None, bool]] = {}
         right_edge_cache: dict[tuple[str, Literal["on_bar_close", "intrabar"]], int | None] = {}
         inst = get_instrument_spec(pane.root_symbol)
         pane_snapshot = pane.to_dict()
@@ -1011,12 +1065,13 @@ class ChartContextService:
                 if eff_cid is None:
                     outputs = {"lines": [], "markers": [], "boxes": []}
                 elif isinstance(rec.rule_spec.detection_rule, Bt7hDetectionRule):
-                    if eff_cid not in bt7h_bars_cache:
-                        bt7h_bars_cache[eff_cid] = await self._load_canonical_405m_closed_bars(
+                    if eff_cid not in bt7h_eval_cache:
+                        bt7h_eval_cache[eff_cid] = await self._prepare_bt7h_eval_inputs(
                             contract_id=eff_cid,
                             root_symbol=pane.root_symbol,
                             live_mode=pane.live_mode,
                             effective_cursor=effective_cursor,
+                            limit=None,
                         )
                     edge_key = (eff_cid, rec.confirmation_timing)
                     if edge_key not in right_edge_cache:
@@ -1027,23 +1082,25 @@ class ChartContextService:
                             confirmation_timing=rec.confirmation_timing,
                             resample_from=None,
                         )
-                    bars_405m, history_truncated = bt7h_bars_cache[eff_cid]
+                    tail_405m, initial_state, history_truncated = bt7h_eval_cache[eff_cid]
                     right_edge = self._fallback_right_edge_time(
                         right_edge_cache[edge_key],
-                        bars_405m,
+                        tail_405m,
                         effective_cursor,
+                        initial_state=initial_state,
                     )
                     raw_eval = await asyncio.to_thread(
                         evaluate_rule_spec,
                         rec.rule_spec,
-                        bars_405m,
+                        tail_405m,
                         tick_size=inst.tick_size,
-                        htf_bars=bars_405m,
+                        htf_bars=tail_405m,
                         right_edge_time_utc=right_edge,
                         provider="topstepx",
                         live_mode=pane.live_mode,
                         contract_id=eff_cid,
                         root_symbol=pane.root_symbol,
+                        initial_state=initial_state,
                         history_truncated=history_truncated,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
@@ -2080,6 +2137,17 @@ class ChartContextService:
             "sandbox_available": runtime_status.available,
         }
 
+    def _validate_indicator_limit(self, limit: int | None, *, default_limit: int) -> int:
+        eff_limit = default_limit if limit is None else limit
+        if isinstance(eff_limit, bool) or not isinstance(eff_limit, int) or eff_limit < 1:
+            raise ValueError("limit must be a positive integer")
+        if eff_limit > self._settings.agent_sandbox_max_bars:
+            raise ValueError(
+                f"limit ({eff_limit}) exceeds agent_sandbox_max_bars "
+                f"({self._settings.agent_sandbox_max_bars})"
+            )
+        return eff_limit
+
     async def _load_causal_bars_for_indicator(
         self,
         *,
@@ -2090,14 +2158,7 @@ class ChartContextService:
         limit: int | None,
         resample_from: str | None,
     ) -> list[OHLCVBar]:
-        eff_limit = _DEFAULT_BAR_LIMIT if limit is None else limit
-        if isinstance(eff_limit, bool) or not isinstance(eff_limit, int) or eff_limit < 1:
-            raise ValueError("limit must be a positive integer")
-        if eff_limit > self._settings.agent_sandbox_max_bars:
-            raise ValueError(
-                f"limit ({eff_limit}) exceeds agent_sandbox_max_bars "
-                f"({self._settings.agent_sandbox_max_bars})"
-            )
+        eff_limit = self._validate_indicator_limit(limit, default_limit=_DEFAULT_BAR_LIMIT)
         include_partial = confirmation_timing == "intrabar"
         bars, quality = await self._load_pane_bars(
             contract_id=contract_id,
@@ -2120,6 +2181,79 @@ class ChartContextService:
             bars = [b for b in bars if b.is_closed]
         return bars
 
+    async def _quarantine_resample_issues(
+        self,
+        target_key: StorageDatasetKey,
+        issues: Sequence[ResampleIssue],
+        *,
+        source_tf: str,
+        target_tf: str,
+    ) -> None:
+        if self._sqlite_store is not None and issues:
+            await self._sqlite_store.record_quality_issues(
+                target_key,
+                [
+                    QualityIssueInput(
+                        bar_time=issue.bar_time,
+                        interval_start=issue.interval_start,
+                        interval_end=issue.interval_end,
+                        issue_code=issue.issue_code,
+                        detail=issue.detail,
+                        raw_payload=issue.raw_payload[:2048],
+                    )
+                    for issue in issues
+                ],
+                deduplicate=True,
+            )
+            for issue in issues:
+                await self._sqlite_store.record_coverage(
+                    target_key,
+                    issue.interval_start,
+                    issue.interval_end,
+                    status="CORRUPTED",
+                    quarantined_count=1,
+                )
+        raise DataQualityError(
+            f"Indicator evaluation refused: resampling {source_tf}->{target_tf} "
+            f"encountered {len(issues)} corrupted bar(s)"
+        )
+
+    async def _read_bars_paginated_bounded(
+        self,
+        key: StorageDatasetKey,
+        *,
+        end_ts: int | None,
+        chunk_limit: int,
+        max_chunks: int = 64,
+    ) -> tuple[list[OHLCVBar], bool]:
+        collected: dict[int, OHLCVBar] = {}
+        cur_end = end_ts
+        hit_ceiling = False
+        for _ in range(max_chunks):
+            batch = await self._parquet_store.read_bars(
+                key,
+                start_ts=None,
+                end_ts=cur_end,
+                include_provisional=False,
+                limit=chunk_limit,
+            )
+            if not batch:
+                break
+            for bar in batch:
+                collected[bar.time] = bar
+            if len(batch) < chunk_limit:
+                break
+            earliest_ts = batch[0].time
+            if earliest_ts <= 0:
+                break
+            next_end = earliest_ts - 1
+            if cur_end is not None and next_end >= cur_end:
+                break
+            cur_end = next_end
+        else:
+            hit_ceiling = True
+        return [collected[t] for t in sorted(collected)], hit_ceiling
+
     async def _load_resampled_405m_from_source(
         self,
         *,
@@ -2130,6 +2264,7 @@ class ChartContextService:
         effective_cursor: int | None,
     ) -> tuple[list[OHLCVBar], bool]:
         source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
+        target_key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
         q_start = 0 if effective_cursor is not None else None
         q_src = await self._compute_quality_metadata(
             key=source_key,
@@ -2141,16 +2276,25 @@ class ChartContextService:
                 f"Indicator evaluation refused: overlapping {source_tf} coverage is "
                 "CORRUPTED or has quarantined bars"
             )
+
+        max_bars = self._settings.agent_sandbox_max_bars
+        truncated = bool(q_src["truncated"])
+
         if effective_cursor is not None:
-            raw_src = await self._parquet_store.read_bars(
+            src_sec = max(1, timeframe_seconds(source_tf))
+            dst_sec = max(1, timeframe_seconds("405m"))
+            source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
+            raw_chunk_limit = min(max(max_bars, source_per_target) * source_per_target, 50_000)
+            raw_src, hit_ceiling = await self._read_bars_paginated_bounded(
                 source_key,
-                start_ts=None,
                 end_ts=effective_cursor,
-                include_provisional=False,
-                limit=None,
+                chunk_limit=raw_chunk_limit,
             )
-            bars = await asyncio.to_thread(
-                _resample_source_bars,
+            truncated = truncated or hit_ceiling
+            if not raw_src:
+                return [], truncated
+            bars, issues = await asyncio.to_thread(
+                _resample_source_bars_with_issues,
                 raw_src,
                 source_tf=source_tf,
                 target_tf="405m",
@@ -2158,18 +2302,51 @@ class ChartContextService:
                 include_provisional=False,
                 effective_cursor=effective_cursor,
             )
-        else:
+            if issues:
+                await self._quarantine_resample_issues(
+                    target_key_405m,
+                    issues,
+                    source_tf=source_tf,
+                    target_tf="405m",
+                )
+            return bars, truncated
+
+        collected: dict[int, OHLCVBar] = {}
+        cur_end: int | None = None
+        max_chunks = 64
+        for _ in range(max_chunks):
             res = await self._parquet_store.resample_with_issues(
                 source_key,
                 "405m",
                 start_ts=None,
-                end_ts=None,
+                end_ts=cur_end,
                 include_provisional=False,
                 root_symbol=root_symbol,
-                limit=None,
+                limit=max_bars,
             )
-            bars = res.bars
-        return bars, bool(q_src["truncated"])
+            if res.issues:
+                await self._quarantine_resample_issues(
+                    target_key_405m,
+                    res.issues,
+                    source_tf=source_tf,
+                    target_tf="405m",
+                )
+            if not res.bars:
+                break
+            for bar in res.bars:
+                collected[bar.time] = bar
+            if len(res.bars) < max_bars:
+                break
+            earliest_ts = res.bars[0].time
+            if earliest_ts <= 0:
+                break
+            next_end = earliest_ts - 1
+            if cur_end is not None and next_end >= cur_end:
+                break
+            cur_end = next_end
+        else:
+            truncated = True
+        return [collected[t] for t in sorted(collected)], truncated
 
     async def _load_canonical_405m_closed_bars(
         self,
@@ -2192,38 +2369,30 @@ class ChartContextService:
                 "or has quarantined bars"
             )
 
-        direct_405m = await self._parquet_store.read_bars(
+        max_bars = self._settings.agent_sandbox_max_bars
+        history_truncated = bool(q_405m["truncated"])
+        merged: dict[int, OHLCVBar] = {}
+
+        # Merge lowest-to-highest fidelity sources so older 1m/5m prefixes remain intact
+        # while higher-fidelity 15m and direct 405m bars override overlapping buckets.
+        for source_tf in ("1m", "5m", "15m"):
+            src_bars, src_truncated = await self._load_resampled_405m_from_source(
+                source_tf=source_tf,
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+                live_mode=live_mode,
+                effective_cursor=effective_cursor,
+            )
+            history_truncated = history_truncated or src_truncated
+            for bar in src_bars:
+                merged[bar.time] = bar
+
+        direct_405m, direct_hit_ceiling = await self._read_bars_paginated_bounded(
             key_405m,
-            start_ts=None,
             end_ts=effective_cursor,
-            include_provisional=False,
-            limit=None,
+            chunk_limit=max_bars,
         )
-
-        resampled_405m, src_truncated = await self._load_resampled_405m_from_source(
-            source_tf="15m",
-            contract_id=contract_id,
-            root_symbol=root_symbol,
-            live_mode=live_mode,
-            effective_cursor=effective_cursor,
-        )
-        history_truncated = bool(q_405m["truncated"] or src_truncated)
-
-        if not resampled_405m and not direct_405m:
-            for fallback_tf in ("5m", "1m"):
-                fb_bars, fb_truncated = await self._load_resampled_405m_from_source(
-                    source_tf=fallback_tf,
-                    contract_id=contract_id,
-                    root_symbol=root_symbol,
-                    live_mode=live_mode,
-                    effective_cursor=effective_cursor,
-                )
-                history_truncated = history_truncated or fb_truncated
-                if fb_bars:
-                    resampled_405m = fb_bars
-                    break
-
-        merged: dict[int, OHLCVBar] = {b.time: b for b in resampled_405m}
+        history_truncated = history_truncated or direct_hit_ceiling
         for bar in direct_405m:
             merged[bar.time] = bar
 
@@ -2238,6 +2407,41 @@ class ChartContextService:
                     continue
             causal_405m.append(bar)
         return causal_405m, history_truncated
+
+    async def _prepare_bt7h_eval_inputs(
+        self,
+        *,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        effective_cursor: int | None,
+        limit: int | None,
+    ) -> tuple[list[OHLCVBar], BT7HState | None, bool]:
+        max_bars = self._settings.agent_sandbox_max_bars
+        eff_limit = self._validate_indicator_limit(limit, default_limit=max_bars)
+        causal_405m, history_truncated = await self._load_canonical_405m_closed_bars(
+            contract_id=contract_id,
+            root_symbol=root_symbol,
+            live_mode=live_mode,
+            effective_cursor=effective_cursor,
+        )
+        if len(causal_405m) <= eff_limit:
+            return causal_405m, None, history_truncated
+
+        history_truncated = True
+        prefix_bars = causal_405m[:-eff_limit]
+        tail_405m = causal_405m[-eff_limit:]
+        state = BT7HState(history_truncated=True)
+        for p_bar in prefix_bars:
+            state, _ = step_bt7h_state(
+                state,
+                p_bar,
+                provider="topstepx",
+                live_mode=live_mode,
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+            )
+        return tail_405m, state, history_truncated
 
     async def _resolve_pane_right_edge_time(
         self,
@@ -2287,6 +2491,8 @@ class ChartContextService:
         right_edge: int | None,
         bars_405m: Sequence[OHLCVBar],
         effective_cursor: int | None,
+        *,
+        initial_state: BT7HState | None = None,
     ) -> int:
         if right_edge is not None:
             return right_edge
@@ -2295,6 +2501,10 @@ class ChartContextService:
             if effective_cursor is not None:
                 return min(latest_405m, effective_cursor)
             return latest_405m
+        if initial_state is not None and initial_state.last_bar_time_utc is not None:
+            if effective_cursor is not None:
+                return min(initial_state.last_bar_time_utc, effective_cursor)
+            return initial_state.last_bar_time_utc
         return effective_cursor if effective_cursor is not None else 0
 
     async def _evaluate_rule_spec_for_pane(
@@ -2310,11 +2520,12 @@ class ChartContextService:
     ) -> tuple[dict[str, Any], int]:
         inst = get_instrument_spec(pane_snapshot["root_symbol"])
         if isinstance(parsed.detection_rule, Bt7hDetectionRule):
-            bars_405m, history_truncated = await self._load_canonical_405m_closed_bars(
+            tail_405m, initial_state, history_truncated = await self._prepare_bt7h_eval_inputs(
                 contract_id=contract_id,
                 root_symbol=pane_snapshot["root_symbol"],
                 live_mode=bool(pane_snapshot["live_mode"]),
                 effective_cursor=effective_cursor,
+                limit=limit,
             )
             right_edge = await self._resolve_pane_right_edge_time(
                 pane_snapshot=pane_snapshot,
@@ -2325,23 +2536,25 @@ class ChartContextService:
             )
             eff_right_edge = self._fallback_right_edge_time(
                 right_edge,
-                bars_405m,
+                tail_405m,
                 effective_cursor,
+                initial_state=initial_state,
             )
             raw_outputs = await asyncio.to_thread(
                 evaluate_rule_spec,
                 parsed,
-                bars_405m,
+                tail_405m,
                 tick_size=inst.tick_size,
-                htf_bars=bars_405m,
+                htf_bars=tail_405m,
                 right_edge_time_utc=eff_right_edge,
                 provider="topstepx",
                 live_mode=bool(pane_snapshot["live_mode"]),
                 contract_id=contract_id,
                 root_symbol=pane_snapshot["root_symbol"],
+                initial_state=initial_state,
                 history_truncated=history_truncated,
             )
-            return raw_outputs, len(bars_405m)
+            return raw_outputs, len(tail_405m)
 
         bars = await self._load_causal_bars_for_indicator(
             pane_snapshot=pane_snapshot,
