@@ -8,9 +8,8 @@ import inspect
 import logging
 import math
 import secrets
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,10 +33,14 @@ from app.engine.bt7h import (
 )
 from app.engine.bt7h_signals import (
     BT7H_STRATEGY_ID,
+    DEFECTIVE_COVERAGE_STATUSES,
+    bar_intersects_ranges,
     build_mtf_feature_snapshot,
     classify_bt7h_135m_case,
     compute_bt7h_event_id,
+    filter_clean_closed_bars,
     format_bt7h_telegram_message,
+    resample_complete_buckets,
 )
 from app.engine.instruments import (
     INSTRUMENTS,
@@ -45,13 +48,11 @@ from app.engine.instruments import (
     get_instrument_spec,
     infer_root_symbol,
 )
-from app.engine.ohlcv import DEFAULT_MAX_FUTURE_SKEW_SEC, OHLCVBar, validate_ohlcv_bar
+from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import (
-    assign_bucket_open_utc,
     bucket_bounds,
     has_open_session_in_range,
-    is_market_open,
-    timeframe_seconds,
+    latest_closed_bucket_end_utc,
 )
 from app.notify.telegram import TelegramClient
 from app.security import redact_secrets
@@ -247,82 +248,6 @@ class AlertService:
                         self._wakeup.set()
         return results
 
-    @staticmethod
-    def _expected_open_sub_buckets(
-        b_open: int,
-        b_end: int,
-        source_tf: str,
-        *,
-        root_symbol: str,
-    ) -> list[int]:
-        step = timeframe_seconds(source_tf)
-        expected: list[int] = []
-        cur = b_open
-        while cur < b_end:
-            if is_market_open(cur, root_symbol=root_symbol):
-                expected.append(cur)
-            cur += step
-        return expected
-
-    @classmethod
-    def _resample_complete_buckets(
-        cls,
-        source_bars: Sequence[OHLCVBar],
-        *,
-        source_tf: str,
-        target_tf: str,
-        root_symbol: str,
-        trigger_close_utc: int,
-    ) -> list[OHLCVBar]:
-        if not source_bars:
-            return []
-        ordered = sorted(
-            (b for b in source_bars if b.is_closed and b.time < trigger_close_utc),
-            key=lambda b: b.time,
-        )
-        if not ordered:
-            return []
-        times = [b.time for b in ordered]
-        buckets = assign_bucket_open_utc(times, target_tf)
-        grouped: OrderedDict[int, list[OHLCVBar]] = OrderedDict()
-        for b_open, bar in zip(buckets, ordered, strict=True):
-            grouped.setdefault(b_open, []).append(bar)
-
-        out: list[OHLCVBar] = []
-        for b_open, items in grouped.items():
-            _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
-            if b_end > trigger_close_utc:
-                continue
-            expected_opens = cls._expected_open_sub_buckets(
-                b_open,
-                b_end,
-                source_tf,
-                root_symbol=root_symbol,
-            )
-            present_opens = {item.time for item in items if item.is_closed}
-            if not expected_opens or not set(expected_opens).issubset(present_opens):
-                continue
-
-            candidate = {
-                "time": b_open,
-                "open": float(items[0].open),
-                "high": max(float(item.high) for item in items),
-                "low": min(float(item.low) for item in items),
-                "close": float(items[-1].close),
-                "volume": sum(float(item.volume) for item in items),
-                "is_closed": True,
-            }
-            val = validate_ohlcv_bar(
-                candidate,
-                is_closed=True,
-                max_timestamp=max(trigger_close_utc, b_open) + DEFAULT_MAX_FUTURE_SKEW_SEC,
-            )
-            if val.is_valid and val.bar is not None:
-                out.append(val.bar)
-        return out
-
-    _DEFECTIVE_COVERAGE_STATUSES = frozenset({"CORRUPTED", "PROVIDER_GAP", "TRUNCATED"})
-
     async def _bucket_intersects_defective_coverage(
         self,
         *,
@@ -336,7 +261,7 @@ class AlertService:
             key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
             cov_rows = await self._sqlite.get_coverage_intervals(key)
             if any(
-                cov.status in self._DEFECTIVE_COVERAGE_STATUSES
+                cov.status in DEFECTIVE_COVERAGE_STATUSES
                 and cov.start_ts < end_ts
                 and cov.end_ts > start_ts
                 for cov in cov_rows
@@ -364,18 +289,15 @@ class AlertService:
         defective_ranges = [
             (cov.start_ts, cov.end_ts)
             for cov in cov_rows
-            if cov.status in self._DEFECTIVE_COVERAGE_STATUSES
+            if cov.status in DEFECTIVE_COVERAGE_STATUSES
         ]
-        clean: list[OHLCVBar] = []
-        for bar in raw_bars:
-            if not bar.is_closed:
-                continue
-            _, b_end = bucket_bounds(bar.time, key.timeframe, root_symbol=root_symbol)
-            if b_end > trigger_close_utc:
-                continue
-            if any(d_start < b_end and d_end > bar.time for d_start, d_end in defective_ranges):
-                continue
-            clean.append(bar)
+        clean = filter_clean_closed_bars(
+            raw_bars,
+            timeframe=key.timeframe,
+            root_symbol=root_symbol,
+            horizon_close_utc=trigger_close_utc,
+            defective_ranges=defective_ranges,
+        )
         return clean, defective_ranges
 
     async def _load_causal_tf_bars(
@@ -416,19 +338,15 @@ class AlertService:
             if not src_bars:
                 continue
             resampled = await asyncio.to_thread(
-                self._resample_complete_buckets,
+                resample_complete_buckets,
                 src_bars,
                 source_tf=src_tf,
                 target_tf=target_tf,
                 root_symbol=root_symbol,
-                trigger_close_utc=trigger_close_utc,
+                horizon_close_utc=trigger_close_utc,
+                defective_target_ranges=target_defective_ranges,
             )
             for bar in resampled:
-                _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
-                if any(
-                    d_s < b_end and d_e > bar.time for d_s, d_e in target_defective_ranges
-                ):
-                    continue
                 merged[bar.time] = bar
 
         for bar in direct_bars:
@@ -444,8 +362,9 @@ class AlertService:
         contract_id: str,
         root_symbol: str,
         defective_405_ranges: Sequence[tuple[int, int]],
+        horizon_405_end_utc: int | None = None,
     ) -> tuple[list[BT7HZone], bool]:
-        """Step BT_7H across 405m bars while breaking on open-session or defective gaps."""
+        """Step BT_7H across 405m bars, clearing unverified active zones on any gap."""
         closed_zones: list[BT7HZone] = []
         state: BT7HState | None = None
         prev_close_utc: int | None = None
@@ -459,14 +378,13 @@ class AlertService:
                 has_open_gap = has_open_session_in_range(
                     prev_close_utc, bar.time, root_symbol=root_symbol
                 )
-                has_defective_gap = any(
-                    d_s < bar.time and d_e > prev_close_utc
-                    for d_s, d_e in defective_405_ranges
+                has_defective_gap = bar_intersects_ranges(
+                    prev_close_utc, bar.time, defective_405_ranges
                 )
                 if has_open_gap or has_defective_gap:
                     gap_detected = True
-                    if state is not None:
-                        state = replace(state, prev_closed_bar=None, history_truncated=True)
+                    # Cannot know if missing/defective 405m bars invalidated prior active zones.
+                    state = None
 
             state, closed_now = step_bt7h_state(
                 state,
@@ -476,9 +394,25 @@ class AlertService:
                 contract_id=contract_id,
                 root_symbol=root_symbol,
                 calculation_version=BT7H_CALCULATION_VERSION,
+                history_truncated=gap_detected,
             )
             closed_zones.extend(closed_now)
             prev_close_utc = b_end
+
+        if (
+            horizon_405_end_utc is not None
+            and prev_close_utc is not None
+            and prev_close_utc < horizon_405_end_utc
+        ):
+            has_trailing_open = has_open_session_in_range(
+                prev_close_utc, horizon_405_end_utc, root_symbol=root_symbol
+            )
+            has_trailing_defective = bar_intersects_ranges(
+                prev_close_utc, horizon_405_end_utc, defective_405_ranges
+            )
+            if has_trailing_open or has_trailing_defective:
+                gap_detected = True
+                state = None
 
         if state is not None:
             if state.active_high is not None:
@@ -536,12 +470,18 @@ class AlertService:
         if len(bars_405m) < 2:
             return []
 
+        horizon_405_end = latest_closed_bucket_end_utc(
+            trigger_close_utc,
+            "405m",
+            root_symbol=root_symbol,
+        )
         zones, gap_in_405m = self._compute_contiguous_bt7h_zones(
             bars_405m,
             live_mode=live_mode,
             contract_id=contract_id,
             root_symbol=root_symbol,
             defective_405_ranges=defective_405,
+            horizon_405_end_utc=horizon_405_end,
         )
         active_high, active_low = active_bt7h_zones_at(zones, trigger_close_utc)
         candidate_zones = [z for z in (active_low, active_high) if z is not None]

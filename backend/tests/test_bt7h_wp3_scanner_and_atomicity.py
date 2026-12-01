@@ -696,8 +696,8 @@ async def test_wp3_alert_service_complete_405m_validation_and_1st_per_zone_teleg
             assert "Case 1" in sent_texts[0]
             assert "15m:" in sent_texts[0] and "405m:" in sent_texts[0]
 
-            # Event 2 on same zone; t_135_3_end < b3_end so future_405_3 is excluded,
-            # and partial_15m on b2_open is rejected by complete-bucket validation!
+            # Event 2: While b2_open only has partial_15m (missing closed 405m at b2_open),
+            # P2-R04-001 blocks carrying pre-gap LOW zone across missing b2_open -> empty result.
             assert t_135_3_end < b3_end
             clock.now = t_135_3_end + 5
             await parquet_store.upsert_bars(
@@ -707,6 +707,22 @@ async def test_wp3_alert_service_complete_405m_validation_and_1st_per_zone_teleg
                 now_utc=t_135_3_end + 5,
             )
             evt3 = AggregatedBarEvent(cid, True, "135m", bar_135_3, root_symbol="MES")
+            res3_gap = await alert_svc.handle_bar_signal(evt3, tag=None)
+            assert res3_gap == []
+
+            # Complete remaining 25 15m bars in b2_open cleanly (> mid=6000) so b2 forms as a
+            # complete 405m bucket; future_405_3 at b3_open (b3_end > t_135_3_end) stays excluded
+            # causally and Case 3 fires on same zone -> 2nd DB event, still only 1 Telegram.
+            rest_b2_15m = [
+                OHLCVBar(b2_open + i * 900, 6002.0, 6006.0, 6001.0, 6005.0, 40.0, is_closed=True)
+                for i in range(2, 27)
+            ]
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "15m"),
+                rest_b2_15m,
+                root_symbol="MES",
+                now_utc=t_135_3_end + 5,
+            )
             res3 = await alert_svc.handle_bar_signal(evt3, tag=None)
             assert res3 == []
             await alert_svc.process_once()
@@ -1061,11 +1077,24 @@ async def test_wp3_quarantine_gaps_and_full_15m_merge_without_truncation(
             assert res_gap_405 == []
             assert await sqlite_store.list_bt7h_signal_events() == []
 
-            # Now fill b1 as Red so [b1, b2] is genuinely adjacent and forms BT_7H_LOW (mid=6000).
-            adj_405_b1 = OHLCVBar(b1, 6008.0, 6009.0, 5989.0, 5990.0, 100.0, is_closed=True)
+            # Now fill b1 as Red so [b1, b2] is genuinely adjacent and forms BT_7H_LOW (mid=6000),
+            # plus contiguous closed 405m bars through b7 (closing above mid=6000).
+            adj_405_bars = [
+                OHLCVBar(b1, 6008.0, 6009.0, 5989.0, 5990.0, 100.0, is_closed=True)
+            ]
+            c_405 = b3
+            _, t23_end = bucket_bounds(t_135_list[23], "135m", root_symbol="MES")
+            while True:
+                _, c_405_end = bucket_bounds(c_405, "405m", root_symbol="MES")
+                if c_405_end > t23_end:
+                    break
+                adj_405_bars.append(
+                    OHLCVBar(c_405, 6002.0, 6006.0, 6001.0, 6005.0, 100.0, is_closed=True)
+                )
+                c_405 = c_405_end
             await parquet_store.upsert_bars(
                 StorageDatasetKey("topstepx", True, cid, "405m"),
-                [adj_405_b1],
+                adj_405_bars,
                 root_symbol="MES",
                 now_utc=clock.now,
             )
@@ -1340,5 +1369,582 @@ async def test_wp3_scanner_disable_cleans_up_and_watchdog_recovers_auth_and_roll
         finally:
             await tg_http.aclose()
             await up_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_405m_active_zone_invalidated_across_mid_and_trailing_gaps(
+    tmp_path: Path,
+) -> None:
+    """Contract: P2-R04-001 clears active 405m zones across mid-stream and trailing 405m gaps.
+
+    Defect caught: Carrying unverified pre-gap BT_7H zones across missing/defective 405m bars
+    or missing trailing shared-close 405m buckets blocked by a quarantined 15m sub-bar.
+    """
+    cid = "CON.F.US.MES.Z26"
+    # Mon/Tue sequence in 2026-11:
+    # b0: Sun 18:00..Mon 00:45 (Red), b1: Mon 00:45..07:30 (Green -> activates LOW mid=6000)
+    # b2: Mon 07:30..14:15 (shared close with 12:00..14:15 135m at 14:15 ET)
+    b0 = _et_ts(2026, 11, 15, 18, 0, 0)
+    b1 = _et_ts(2026, 11, 16, 0, 45, 0)
+    b2 = _et_ts(2026, 11, 16, 7, 30, 0)
+    b2_end = _et_ts(2026, 11, 16, 14, 15, 0)
+    b3 = _et_ts(2026, 11, 16, 14, 15, 0)
+    b3_end = _et_ts(2026, 11, 16, 22, 30, 0)
+
+    def make_bar(
+        ts: int, o: float, h: float, low_p: float, c: float, v: float = 10.0
+    ) -> OHLCVBar:
+        return OHLCVBar(
+            time=ts, open=o, high=h, low=low_p, close=c, volume=v, is_closed=True
+        )
+
+    async def run_scenario(scenario: str) -> None:
+        sub_dir = tmp_path / scenario
+        sqlite_store = SqliteStore(sub_dir / "meta.db")
+        sqlite_store.initialize()
+        settings = Settings(
+            data_dir=sub_dir / "data",
+            app_password_hash=TEST_PASSWORD_HASH,
+            alert_scanner_enabled=True,
+            telegram_bot_token="",
+            telegram_chat_id="",
+        )
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            tg_client = TelegramClient(settings, tg_http)
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+            k405 = StorageDatasetKey("topstepx", False, cid, "405m")
+            k135 = StorageDatasetKey("topstepx", False, cid, "135m")
+            k15 = StorageDatasetKey("topstepx", False, cid, "15m")
+
+            # Active BT_7H_LOW: b0 close=5990 (red), b1 close=6010 (green) -> mid=6000
+            bars_405 = [
+                make_bar(b0, 6010.0, 6011.0, 5989.0, 5990.0),
+                make_bar(b1, 5992.0, 6011.0, 5991.0, 6010.0),
+            ]
+            if scenario in {"mid_missing", "mid_corrupted"}:
+                if scenario == "mid_corrupted":
+                    # Write corrupted b2 bar that looks bullish, marked CORRUPTED in coverage.
+                    bars_405.append(make_bar(b2, 6002.0, 6008.0, 6001.0, 6006.0))
+                    await sqlite_store.record_coverage(
+                        k405, b2, b2_end, status="CORRUPTED", quarantined_count=1
+                    )
+                # b3: single bar after gap (cannot verify pre-gap LOW zone across missing/bad b2)
+                bars_405.append(make_bar(b3, 6002.0, 6006.0, 6001.0, 6005.0))
+                await parquet_store.upsert_bars(k405, bars_405, root_symbol="MES")
+                prev_135_ts = _et_ts(2026, 11, 16, 18, 0, 0)
+                curr_135_ts = _et_ts(2026, 11, 16, 20, 15, 0)
+                prev_135 = make_bar(prev_135_ts, 6003.0, 6008.0, 6002.0, 6007.0)
+                curr_135 = make_bar(curr_135_ts, 6002.0, 6006.0, 5999.0, 6005.0)
+                await parquet_store.upsert_bars(k135, [prev_135, curr_135], root_symbol="MES")
+                trig_bar = curr_135
+                trig_close = b3_end
+            else:
+                # Trailing shared-close gap: b0, b1 clean; b2 missing from 405m and has 26/27
+                # clean 15m sub-bars with [07:30, 07:45) quarantined as CORRUPTED.
+                await parquet_store.upsert_bars(k405, bars_405, root_symbol="MES")
+                bars_15_b2: list[OHLCVBar] = []
+                cur_15 = b2
+                while cur_15 < b2_end:
+                    if cur_15 != b2:
+                        bars_15_b2.append(make_bar(cur_15, 6002.0, 6005.0, 6001.0, 6004.0))
+                    cur_15 += 900
+                await parquet_store.upsert_bars(k15, bars_15_b2, root_symbol="MES")
+                await sqlite_store.record_coverage(
+                    k15, b2, b2 + 900, status="CORRUPTED", quarantined_count=1
+                )
+                prev_135 = make_bar(_et_ts(2026, 11, 16, 9, 45, 0), 6002.0, 6008.0, 6001.0, 6006.0)
+                curr_135 = make_bar(_et_ts(2026, 11, 16, 12, 0, 0), 6001.0, 6006.0, 5999.0, 6004.0)
+                await parquet_store.upsert_bars(k135, [prev_135, curr_135], root_symbol="MES")
+                trig_bar = curr_135
+                trig_close = b2_end
+
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=lambda: trig_close + 5,
+            )
+            blocked_res = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(
+                    contract_id=cid,
+                    live_mode=False,
+                    root_symbol="MES",
+                    timeframe="135m",
+                    bar=trig_bar,
+                ),
+                tag=None,
+            )
+            assert blocked_res == []
+            assert await sqlite_store.list_outbox_alerts() == []
+            assert await sqlite_store.list_bt7h_signal_events(limit=10) == []
+            with sqlite_store._lock:
+                claims = (
+                    sqlite_store._ensure_conn_locked()
+                    .execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims")
+                    .fetchone()[0]
+                )
+            assert claims == 0
+
+            if scenario == "trailing_quarantined_15m":
+                # Heal the quarantined 15m bar so shared 405m b2 forms cleanly -> alert fires!
+                await parquet_store.upsert_bars(
+                    k15, [make_bar(b2, 6002.0, 6005.0, 6001.0, 6004.0)], root_symbol="MES"
+                )
+                await sqlite_store.record_coverage(
+                    k15, b2, b2 + 900, status="COMPLETE", heal_existing=True
+                )
+                healed_res = await alert_svc.handle_bar_signal(
+                    AggregatedBarEvent(
+                        contract_id=cid,
+                        live_mode=False,
+                        root_symbol="MES",
+                        timeframe="135m",
+                        bar=trig_bar,
+                    ),
+                    tag=None,
+                )
+                assert len(healed_res) == 1
+                assert healed_res[0].inserted is True
+                with sqlite_store._lock:
+                    healed_claims = (
+                        sqlite_store._ensure_conn_locked()
+                        .execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims")
+                        .fetchone()[0]
+                    )
+                assert healed_claims == 1
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+            sqlite_store.close()
+
+    await run_scenario("mid_missing")
+    await run_scenario("mid_corrupted")
+    await run_scenario("trailing_quarantined_15m")
+
+
+async def test_wp3_on_auth_connected_mode_switch_races_stop_on_empty_and_jwt_rotation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: P1-001 & P2-F02-003 isolate hub on mode switch, stop on empty, & rotate JWT.
+
+    Defect caught: Stale hub ticks/token_stale race during sim<->live switch, 0-contract
+    update_contracts reconnect, stale start() after disconnect, and stale JWT with rollover.
+    """
+    clock_now = _et_ts(2026, 11, 16, 10, 0, 0)
+    transports: list[_MockSignalRTransport] = []
+    state: dict[str, Any] = {
+        "token": "jwt-sim-1",
+        "suffix": "Z26",
+        "fail_all_search": False,
+        "search_live_barrier": None,
+        "search_live_entered": None,
+    }
+    update_contracts_calls: list[tuple[list[str], bool | None]] = []
+    hub_start_observations: list[tuple[bool, tuple[str, ...]]] = []
+
+    async def ws_factory(_url: str, _headers: dict[str, str]) -> _MockSignalRTransport:
+        t = _MockSignalRTransport()
+        transports.append(t)
+        return t
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": state["token"]})
+        if request.url.path == "/api/Contract/search":
+            body = json.loads(request.content.decode("utf-8"))
+            sym = str(body["searchText"]).upper()
+            is_live_req = bool(body.get("live", False))
+            if (
+                is_live_req
+                and state["search_live_barrier"] is not None
+                and sym == "MES"
+            ):
+                if state["search_live_entered"] is not None:
+                    state["search_live_entered"].set()
+                await state["search_live_barrier"].wait()
+            if state["fail_all_search"] or sym != "MES":
+                return httpx.Response(503, json={"errorMessage": f"{sym} search down"})
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {
+                            "id": f"CON.F.US.MES.{state['suffix']}",
+                            "symbolId": "F.US.MES",
+                            "activeContract": True,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200, json={"success": True, "bars": _wire_bars_for_payload(payload)}
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.03,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            rest = TopstepRestClient(settings, auth, client)
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                reconnect_initial_delay_sec=0.01,
+                reconnect_max_delay_sec=0.03,
+            )
+            orig_update = hub.update_contracts
+            orig_start = hub.start
+
+            async def spy_update(
+                contracts: list[str], *, live_mode: bool | None = None
+            ) -> None:
+                update_contracts_calls.append((list(contracts), live_mode))
+                await orig_update(contracts, live_mode=live_mode)
+
+            def spy_start() -> asyncio.Task[None]:
+                hub_start_observations.append((hub.live_mode, hub.contracts))
+                return orig_start()
+
+            monkeypatch.setattr(hub, "update_contracts", spy_update)
+            monkeypatch.setattr(hub, "start", spy_start)
+
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+                scanner_bootstrap_days=2,
+                recovery_timeframes=("1m",),
+                clock=lambda: clock_now,
+            )
+            await auth.login("alice", "key-sim", live=False)
+            await live_feed.on_auth_connected()
+            for _ in range(100):
+                if live_feed.feed_state == "LIVE":
+                    break
+                await asyncio.sleep(0.01)
+            assert live_feed.feed_state == "LIVE"
+            assert hub.live_mode is False
+
+            # (a) Watchdog hub_token_stale race during sim -> live switch.
+            entered_evt = asyncio.Event()
+            release_evt = asyncio.Event()
+            state["token"] = "jwt-live-1"
+            state["suffix"] = "H27"
+            state["search_live_entered"] = entered_evt
+            state["search_live_barrier"] = release_evt
+            await auth.login("alice", "key-live", live=True)
+
+            auth_task = asyncio.create_task(live_feed.on_auth_connected())
+            await entered_evt.wait()
+            assert hub.is_connected is False
+            assert live_feed.feed_state == "DISCONNECTED"
+            transports_before_wd = len(transports)
+            await live_feed.run_watchdog_tick()
+            assert hub.is_connected is False
+            assert len(transports) == transports_before_wd
+
+            release_evt.set()
+            await auth_task
+            state["search_live_barrier"] = None
+            state["search_live_entered"] = None
+            for _ in range(100):
+                if (
+                    live_feed.feed_state == "LIVE"
+                    and "CON.F.US.MES.H27" in live_feed.active_contracts
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            assert live_feed.feed_state == "LIVE"
+            assert hub.live_mode is True
+            assert (
+                await sqlite_store.list_quality_issues(
+                    StorageDatasetKey("topstepx", False, "CON.F.US.MES.Z26", "1m")
+                )
+                == []
+            )
+
+            # (b) Mode switch where all scanner lookups fail -> stop hub, no update_contracts([])
+            update_contracts_calls.clear()
+            transports_before_empty = len(transports)
+            state["token"] = "jwt-sim-2"
+            state["fail_all_search"] = True
+            await auth.login("alice", "key-sim-2", live=False)
+            await live_feed.on_auth_connected()
+            assert live_feed.active_contracts == ()
+            assert live_feed.feed_state == "DISCONNECTED"
+            assert hub.is_connected is False
+            assert len(transports) == transports_before_empty
+            assert all(len(c_list) > 0 for c_list, _lm in update_contracts_calls)
+
+            # (c) Reconnect in sim, then on_auth_disconnected + mode-switched on_auth_connected.
+            state["fail_all_search"] = False
+            state["suffix"] = "Z26"
+            await live_feed.on_auth_connected()
+            for _ in range(100):
+                if live_feed.feed_state == "LIVE":
+                    break
+                await asyncio.sleep(0.01)
+            assert set(live_feed.active_contracts) == {"CON.F.US.MES.Z26"}
+
+            await live_feed.on_auth_disconnected()
+            assert hub.is_connected is False
+            assert live_feed.feed_state == "DISCONNECTED"
+
+            hub_start_observations.clear()
+            state["token"] = "jwt-live-2"
+            state["suffix"] = "H27"
+            await auth.login("alice", "key-live-2", live=True)
+            await live_feed.on_auth_connected()
+            for _ in range(100):
+                if live_feed.feed_state == "LIVE":
+                    break
+                await asyncio.sleep(0.01)
+            assert hub_start_observations
+            assert all(
+                lm is True and cids == ("CON.F.US.MES.H27",)
+                for lm, cids in hub_start_observations
+            )
+
+            # (d) Same-mode rotated JWT re-auth with scanner_changed=True reconnects hub w/ new JWT.
+            transports_before_rot = len(transports)
+            state["token"] = "jwt-live-3"
+            state["suffix"] = "M27"
+            await auth.login("alice", "key-live-3", live=True)
+            await live_feed.on_auth_connected()
+            for _ in range(100):
+                if (
+                    live_feed.feed_state == "LIVE"
+                    and "CON.F.US.MES.M27" in live_feed.active_contracts
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            assert live_feed.feed_state == "LIVE"
+            assert set(live_feed.active_contracts) == {"CON.F.US.MES.M27"}
+            assert len(transports) > transports_before_rot
+            assert hub.connected_token_digest == auth.current_token_digest
+            await live_feed.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_bootstrap_15m_honest_readiness_under_defects_and_unaligned_partial(
+    tmp_path: Path,
+) -> None:
+    """Contract: P2-R04-002 keeps scanner_ready=False until >=2 clean complete 405m buckets exist.
+
+    Defect caught: Marking scanner ready on 54-79 unaligned 15m bars (<2 complete 405m buckets)
+    or defective CORRUPTED/PROVIDER_GAP/TRUNCATED coverage intervals.
+    """
+    cid = "CON.F.US.MES.Z26"
+    t_now = _et_ts(2026, 11, 16, 14, 20, 0)
+    b0 = _et_ts(2026, 11, 15, 18, 0, 0)  # [18:00, 00:45)
+    b1 = _et_ts(2026, 11, 16, 0, 45, 0)  # [00:45, 07:30)
+    b2 = _et_ts(2026, 11, 16, 7, 30, 0)  # [07:30, 14:15)
+    b2_end = _et_ts(2026, 11, 16, 14, 15, 0)
+
+    mode = {"scenario": "unaligned_67"}
+
+    def make_wire_bar(ts: int) -> dict[str, Any]:
+        return {
+            "t": datetime.fromtimestamp(ts, tz=UTC).isoformat(),
+            "o": 6000.0,
+            "h": 6002.0,
+            "l": 5998.0,
+            "c": 6001.0,
+            "v": 10.0,
+        }
+
+    def rest_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-p2r04002"})
+        if request.url.path == "/api/Contract/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {"id": cid, "symbolId": "F.US.MES", "activeContract": True}
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            unit = int(payload["unit"])
+            unit_num = int(payload["unitNumber"])
+            if unit == 2 and unit_num == 15:
+                if mode["scenario"] == "unaligned_67":
+                    # 20 bars from b0 tail + 27 bars of b1 + 20 bars from b2 head = 67 bars
+                    # -> Only 1 complete 27-bar 405m bucket (b1)!
+                    bars: list[dict[str, Any]] = []
+                    for i in range(7, 27):
+                        bars.append(make_wire_bar(b0 + i * 900))
+                    for i in range(27):
+                        bars.append(make_wire_bar(b1 + i * 900))
+                    for i in range(20):
+                        bars.append(make_wire_bar(b2 + i * 900))
+                    return httpx.Response(200, json={"success": True, "bars": bars})
+                if mode["scenario"] == "corrupted_15m":
+                    bars_corrupt: list[dict[str, Any]] = []
+                    # Provide 2 complete buckets b1 & b2, plus an invalid bar in b2 to trigger
+                    # CORRUPTED coverage across that fetch interval.
+                    cur = b1
+                    while cur < b2_end:
+                        if cur == b2:
+                            bars_corrupt.append(
+                                {
+                                    "t": datetime.fromtimestamp(cur, tz=UTC).isoformat(),
+                                    "o": 6000.0,
+                                    "h": 5990.0,  # high < low -> quarantined CORRUPTED
+                                    "l": 6005.0,
+                                    "c": 6001.0,
+                                    "v": 10.0,
+                                }
+                            )
+                        else:
+                            bars_corrupt.append(make_wire_bar(cur))
+                        cur += 900
+                    return httpx.Response(200, json={"success": True, "bars": bars_corrupt})
+                if mode["scenario"] == "clean_full":
+                    cur = b0
+                    clean_bars: list[dict[str, Any]] = []
+                    while cur < b2_end:
+                        if has_open_session_in_range(cur, cur + 900, root_symbol="MES"):
+                            clean_bars.append(make_wire_bar(cur))
+                        cur += 900
+                    return httpx.Response(200, json={"success": True, "bars": clean_bars})
+            return httpx.Response(
+                200, json={"success": True, "bars": _wire_bars_for_payload(payload)}
+            )
+        return httpx.Response(404)
+
+    async def ws_factory(_url: str, _headers: dict[str, str]) -> _MockSignalRTransport:
+        return _MockSignalRTransport()
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.03,
+    )
+    mono_ref = [100.0]
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rest_handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            rest = TopstepRestClient(settings, auth, client)
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                reconnect_initial_delay_sec=0.01,
+                reconnect_max_delay_sec=0.03,
+            )
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+                scanner_bootstrap_days=2,
+                scanner_retry_interval_sec=1.0,
+                recovery_timeframes=("1m",),
+                clock=lambda: t_now,
+                monotonic_clock=lambda: mono_ref[0],
+            )
+            await auth.login("alice", "key", live=False)
+            try:
+                await live_feed.on_auth_connected()
+                for _ in range(100):
+                    if live_feed.feed_state == "LIVE":
+                        break
+                    await asyncio.sleep(0.01)
+
+                snap_unaligned = live_feed.get_status_snapshot()
+                assert snap_unaligned["feed_state"] == "LIVE"
+                assert snap_unaligned["contracts"][cid]["scanner_ready"] is False
+                assert snap_unaligned["scanner"]["contracts"][cid]["ready"] is False
+
+                # Now test PROVIDER_GAP and TRUNCATED on 15m across b2 (<2 clean 405m buckets).
+                key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+                for bad_status, p_gap, trunc in (
+                    ("PROVIDER_GAP", True, False),
+                    ("TRUNCATED", False, True),
+                ):
+                    with sqlite_store._lock:
+                        conn = sqlite_store._ensure_conn_locked()
+                        conn.execute("DELETE FROM coverage_intervals WHERE timeframe = '15m'")
+                        conn.commit()
+                    await sqlite_store.record_coverage(
+                        key_15m,
+                        b2,
+                        b2_end,
+                        status=bad_status,
+                        provider_gap=p_gap,
+                        truncated=trunc,
+                    )
+                    await live_feed.trigger_recovery(now_utc=t_now)
+                    snap_bad = live_feed.get_status_snapshot()
+                    assert snap_bad["contracts"][cid]["scanner_ready"] is False
+
+                # Also verify CORRUPTED 15m fetch keeps scanner_ready=False.
+                mode["scenario"] = "corrupted_15m"
+                await parquet_store.upsert_bars(key_15m, [], root_symbol="MES")
+                with sqlite_store._lock:
+                    conn = sqlite_store._ensure_conn_locked()
+                    conn.execute("DELETE FROM coverage_intervals WHERE timeframe = '15m'")
+                    conn.commit()
+                await live_feed.trigger_recovery(now_utc=t_now)
+                assert live_feed.get_status_snapshot()["contracts"][cid]["scanner_ready"] is False
+
+                # Heal coverage cleanly -> watchdog retry brings scanner_ready=True.
+                mode["scenario"] = "clean_full"
+                with sqlite_store._lock:
+                    conn = sqlite_store._ensure_conn_locked()
+                    conn.execute("DELETE FROM coverage_intervals WHERE timeframe = '15m'")
+                    conn.commit()
+                mono_ref[0] += 2.0
+                await live_feed.run_watchdog_tick()
+                for _ in range(100):
+                    if live_feed.get_status_snapshot()["contracts"][cid]["scanner_ready"]:
+                        break
+                    await asyncio.sleep(0.01)
+                snap_ready = live_feed.get_status_snapshot()
+                assert snap_ready["contracts"][cid]["scanner_ready"] is True
+                assert snap_ready["scanner"]["contracts"][cid]["ready"] is True
+            finally:
+                await live_feed.stop()
     finally:
         sqlite_store.close()

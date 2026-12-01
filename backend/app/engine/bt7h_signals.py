@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -14,8 +15,15 @@ from app.engine.alert_engine import format_vn_timestamp
 from app.engine.bt7h import BT7HZone
 from app.engine.indicators import TrendMagicPoint, TrendMagicState, step_trend_magic
 from app.engine.instruments import infer_root_symbol
-from app.engine.ohlcv import OHLCVBar
-from app.engine.session_calendar import NY_TZ, bucket_bounds, normalize_timeframe
+from app.engine.ohlcv import DEFAULT_MAX_FUTURE_SKEW_SEC, OHLCVBar, validate_ohlcv_bar
+from app.engine.session_calendar import (
+    NY_TZ,
+    assign_bucket_open_utc,
+    bucket_bounds,
+    is_market_open,
+    normalize_timeframe,
+    timeframe_seconds,
+)
 
 BT7HCaseType = Literal[
     "CASE_1_SUPER_REVERSE",
@@ -28,6 +36,9 @@ BT7HSessionBucket = Literal["ASIA", "LONDON", "NY_RTH", "NY_PM"]
 BT7H_SESSION_BUCKET_VERSION = "ny_research_v1"
 BT7H_MTF_TIMEFRAMES: tuple[str, ...] = ("15m", "45m", "135m", "405m")
 BT7H_STRATEGY_ID = "bt7h_135m_revert"
+DEFECTIVE_COVERAGE_STATUSES: frozenset[str] = frozenset(
+    {"CORRUPTED", "PROVIDER_GAP", "TRUNCATED"}
+)
 
 _CASE_SHORT_LABELS: dict[BT7HCaseType, str] = {
     "CASE_1_SUPER_REVERSE": "Case 1",
@@ -474,6 +485,118 @@ def format_bt7h_telegram_message(
     return "\n".join(lines)
 
 
+def bar_intersects_ranges(
+    start_ts: int,
+    end_ts: int,
+    ranges: Sequence[tuple[int, int]],
+) -> bool:
+    """Return True iff half-open interval [start_ts, end_ts) overlaps any [d_start, d_end)."""
+    return any(d_start < end_ts and d_end > start_ts for d_start, d_end in ranges)
+
+
+def filter_clean_closed_bars(
+    raw_bars: Sequence[OHLCVBar],
+    *,
+    timeframe: str,
+    root_symbol: str | None,
+    horizon_close_utc: int,
+    defective_ranges: Sequence[tuple[int, int]] = (),
+) -> list[OHLCVBar]:
+    """Keep closed bars strictly <= horizon_close_utc not overlapping defective ranges."""
+    norm_tf = normalize_timeframe(timeframe)
+    clean: list[OHLCVBar] = []
+    for bar in raw_bars:
+        if not bar.is_closed:
+            continue
+        _, b_end = bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)
+        if b_end > horizon_close_utc:
+            continue
+        if defective_ranges and bar_intersects_ranges(bar.time, b_end, defective_ranges):
+            continue
+        clean.append(bar)
+    return clean
+
+
+def expected_open_sub_buckets(
+    b_open: int,
+    b_end: int,
+    source_tf: str,
+    *,
+    root_symbol: str | None,
+) -> list[int]:
+    """Return all open-session source sub-bucket starts inside [b_open, b_end)."""
+    step = timeframe_seconds(source_tf)
+    expected: list[int] = []
+    cur = b_open
+    while cur < b_end:
+        if is_market_open(cur, root_symbol=root_symbol):
+            expected.append(cur)
+        cur += step
+    return expected
+
+
+def resample_complete_buckets(
+    source_bars: Sequence[OHLCVBar],
+    *,
+    source_tf: str,
+    target_tf: str,
+    root_symbol: str | None,
+    horizon_close_utc: int,
+    defective_target_ranges: Sequence[tuple[int, int]] = (),
+) -> list[OHLCVBar]:
+    """Resample closed source bars into validated complete target buckets <= horizon_close_utc."""
+    if not source_bars:
+        return []
+    ordered = sorted(
+        (b for b in source_bars if b.is_closed and b.time < horizon_close_utc),
+        key=lambda b: b.time,
+    )
+    if not ordered:
+        return []
+    times = [b.time for b in ordered]
+    buckets = assign_bucket_open_utc(times, target_tf)
+    grouped: OrderedDict[int, list[OHLCVBar]] = OrderedDict()
+    for b_open, bar in zip(buckets, ordered, strict=True):
+        grouped.setdefault(b_open, []).append(bar)
+
+    out: list[OHLCVBar] = []
+    for b_open, items in grouped.items():
+        _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
+        if b_end > horizon_close_utc:
+            continue
+        if defective_target_ranges and bar_intersects_ranges(
+            b_open, b_end, defective_target_ranges
+        ):
+            continue
+        expected_opens = expected_open_sub_buckets(
+            b_open,
+            b_end,
+            source_tf,
+            root_symbol=root_symbol,
+        )
+        present_opens = {item.time for item in items if item.is_closed}
+        if not expected_opens or not set(expected_opens).issubset(present_opens):
+            continue
+
+        candidate = {
+            "time": b_open,
+            "open": float(items[0].open),
+            "high": max(float(item.high) for item in items),
+            "low": min(float(item.low) for item in items),
+            "close": float(items[-1].close),
+            "volume": sum(float(item.volume) for item in items),
+            "is_closed": True,
+        }
+        val = validate_ohlcv_bar(
+            candidate,
+            is_closed=True,
+            max_timestamp=max(horizon_close_utc, b_open) + DEFAULT_MAX_FUTURE_SKEW_SEC,
+        )
+        if val.is_valid and val.bar is not None:
+            out.append(val.bar)
+    return out
+
+
 __all__ = [
     "BT7H_MTF_TIMEFRAMES",
     "BT7H_SESSION_BUCKET_VERSION",
@@ -482,9 +605,14 @@ __all__ = [
     "BT7HMtfSnapshot",
     "BT7HSessionBucket",
     "BT7HTfSnapshot",
+    "DEFECTIVE_COVERAGE_STATUSES",
+    "bar_intersects_ranges",
     "build_mtf_feature_snapshot",
     "classify_bt7h_135m_case",
     "classify_ny_research_session_bucket",
     "compute_bt7h_event_id",
+    "expected_open_sub_buckets",
+    "filter_clean_closed_bars",
     "format_bt7h_telegram_message",
+    "resample_complete_buckets",
 ]
