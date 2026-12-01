@@ -334,14 +334,21 @@ async def test_live_feed_service_recovers_persists_broadcasts_and_suppresses_f03
             assert closed_live.get("405m") is None
             assert "45m" in closed_live and "135m" in closed_live and "405m" in closed_live
 
-            persisted_405m = await parquet_store.read_bars(
-                StorageDatasetKey("topstepx", False, cid, "405m"),
-                start_ts=second_405m_open,
-                end_ts=second_405m_open,
-                include_provisional=False,
-            )
-            assert len(persisted_405m) == 1
-            assert persisted_405m[0].close == 6010.0
+            for custom_tf in ("45m", "135m", "405m"):
+                persisted_bars = await parquet_store.read_bars(
+                    StorageDatasetKey("topstepx", False, cid, custom_tf),
+                    start_ts=second_405m_open,
+                    end_ts=second_405m_open,
+                    include_provisional=False,
+                )
+                assert len(persisted_bars) == 1
+                assert persisted_bars[0].time == second_405m_open
+                assert persisted_bars[0].open == 6000.0
+                assert persisted_bars[0].high == 6010.0
+                assert persisted_bars[0].low == 5999.0
+                assert persisted_bars[0].close == 6010.0
+                assert persisted_bars[0].volume == 7.0
+                assert persisted_bars[0].is_closed is True
 
             await svc.stop()
     finally:

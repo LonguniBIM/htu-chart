@@ -461,6 +461,7 @@ export function mergeChartSettings(raw: unknown): ChartSettings {
 }
 
 let settingsHydrateEpoch = 0;
+let serverHydrated = false;
 let persistInFlight = false;
 let persistDirty = false;
 let historyLookbackDirtyBeforeHydrate = false;
@@ -474,7 +475,7 @@ async function runPersistLoop(): Promise<void> {
     while (persistDirty) {
       const state = useChartSettingsStore.getState();
       const activeEpoch = settingsHydrateEpoch;
-      if (!state.hydrated) {
+      if (!state.hydrated || !serverHydrated) {
         persistDirty = false;
         break;
       }
@@ -490,7 +491,11 @@ async function runPersistLoop(): Promise<void> {
       } catch {
         // Non-blocking persistence: local store remains authoritative and next edit retries.
       }
-      if (activeEpoch !== settingsHydrateEpoch || !useChartSettingsStore.getState().hydrated) {
+      if (
+        activeEpoch !== settingsHydrateEpoch ||
+        !useChartSettingsStore.getState().hydrated ||
+        !serverHydrated
+      ) {
         continue;
       }
     }
@@ -500,7 +505,7 @@ async function runPersistLoop(): Promise<void> {
 }
 
 function persistPreferencesIfHydrated(): void {
-  if (!useChartSettingsStore.getState().hydrated) {
+  if (!useChartSettingsStore.getState().hydrated || !serverHydrated) {
     return;
   }
   persistDirty = true;
@@ -523,6 +528,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       if (reqEpoch !== settingsHydrateEpoch) {
         return;
       }
+      serverHydrated = true;
       const preserveLocalLookback = historyLookbackDirtyBeforeHydrate;
       historyLookbackDirtyBeforeHydrate = false;
       set((state) => ({
@@ -547,18 +553,14 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       }
     } catch (err: unknown) {
       if (reqEpoch === settingsHydrateEpoch && !(err instanceof DOMException && err.name === "AbortError")) {
-        const shouldPersist = historyLookbackDirtyBeforeHydrate;
-        historyLookbackDirtyBeforeHydrate = false;
         set({ hydrated: true });
-        if (shouldPersist) {
-          persistPreferencesIfHydrated();
-        }
       }
     }
   },
 
   reset: () => {
     settingsHydrateEpoch += 1;
+    serverHydrated = false;
     persistDirty = false;
     historyLookbackDirtyBeforeHydrate = false;
     set({
@@ -622,7 +624,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   setHistoryLookbackDays: (days) => {
     if (days === null) {
-      if (!get().hydrated) {
+      if (!get().hydrated || !serverHydrated) {
         historyLookbackDirtyBeforeHydrate = true;
       }
       set({ historyLookbackDays: null });
@@ -633,7 +635,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
     if (normalized === null) {
       return;
     }
-    if (!get().hydrated) {
+    if (!get().hydrated || !serverHydrated) {
       historyLookbackDirtyBeforeHydrate = true;
     }
     set({ historyLookbackDays: normalized });

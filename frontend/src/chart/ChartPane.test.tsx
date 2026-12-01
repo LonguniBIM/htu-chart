@@ -6370,4 +6370,87 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       [3000, 6025],
     ]);
   });
+
+  it("does not PUT unhydrated defaults when initial GET fails, and persists preserved lookback once subsequent GET succeeds (P1-001/P2-001)", async () => {
+    /**
+     * Contract: If GET /api/chart-settings rejects while a pre-hydration setHistoryLookbackDays(180)
+     * edit is present, the store keeps 180 locally without firing a destructive PUT with unhydrated
+     * defaults; once a subsequent GET succeeds, it hydrates server fields, keeps 180, and PUTs
+     * the merged state.
+     * Defect caught: Failed hydrateFromServer() flushing default empty custom_timeframes/flags to server.
+     */
+    const failedGet = createDeferred<Response>();
+    const putPayloads: Array<Record<string, unknown>> = [];
+    let getAttempt = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        getAttempt += 1;
+        if (getAttempt === 1) {
+          return failedGet.promise;
+        }
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: ["7h"],
+            crosshair_magnet_locked: true,
+            hide_bar_marks: true,
+            history_lookback_days: 60,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        putPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: ["7h"],
+            crosshair_magnet_locked: true,
+            hide_bar_marks: true,
+            history_lookback_days: 180,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    useChartSettingsStore.getState().reset();
+    const firstHydrate = useChartSettingsStore.getState().hydrateFromServer();
+    useChartSettingsStore.getState().setHistoryLookbackDays(180);
+
+    failedGet.reject(new Error("Temporary 503"));
+    await firstHydrate;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(putPayloads).toHaveLength(0);
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(180);
+
+    // Subsequent successful hydration loads server prefs, preserves 180, and persists full payload.
+    await useChartSettingsStore.getState().hydrateFromServer();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const state = useChartSettingsStore.getState();
+    expect(state.customTimeframes).toEqual(["7h"]);
+    expect(state.crosshairMagnetLocked).toBe(true);
+    expect(state.hideBarMarks).toBe(true);
+    expect(state.historyLookbackDays).toBe(180);
+    expect(putPayloads).toHaveLength(1);
+    expect(putPayloads[0]).toMatchObject({
+      custom_timeframes: ["7h"],
+      crosshair_magnet_locked: true,
+      hide_bar_marks: true,
+      history_lookback_days: 180,
+    });
+
+    useChartSettingsStore.getState().reset();
+  });
 });
