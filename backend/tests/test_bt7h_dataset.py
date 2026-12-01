@@ -7,11 +7,13 @@ import csv
 import io
 import json
 import sqlite3
+import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -28,8 +30,14 @@ from app.engine.bt7h_signals import (
 )
 from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
-from app.engine.session_calendar import NY_TZ, bucket_bounds, first_bucket_open_at_or_after
+from app.engine.session_calendar import (
+    NY_TZ,
+    bucket_bounds,
+    first_bucket_open_at_or_after,
+    has_open_session_in_range,
+)
 from app.main import create_app
+from app.services import bt7h_dataset_service as dataset_mod
 from app.services.bt7h_dataset_service import (
     BT7H_CSV_COLUMNS,
     Bt7hDatasetService,
@@ -121,16 +129,19 @@ def _closed_series(
 ) -> list[OHLCVBar]:
     bars: list[OHLCVBar] = []
     cur = first_bucket_open_at_or_after(start_ts, tf)
-    for idx in range(count):
-        _, b_end = bucket_bounds(cur, tf, root_symbol=root_symbol)
-        phase = idx % 14
-        offset = (phase - 6) * 1.5
-        o = base_price + offset
-        c = o + (2.0 if phase >= 6 else -2.0)
-        h = max(o, c) + 1.25
-        low_p = min(o, c) - 1.25
-        bars.append(_bar(cur, o, h, low_p, c, volume=100.0 + idx * 5.0))
-        cur = b_end
+    while len(bars) < count:
+        b_start, b_end = bucket_bounds(cur, tf, root_symbol=root_symbol)
+        if has_open_session_in_range(b_start, b_end, root_symbol=root_symbol):
+            idx = len(bars)
+            phase = idx % 14
+            offset = (phase - 6) * 1.5
+            o = base_price + offset
+            c = o + (2.0 if phase >= 6 else -2.0)
+            h = max(o, c) + 1.25
+            low_p = min(o, c) - 1.25
+            bars.append(_bar(b_start, o, h, low_p, c, volume=100.0 + idx * 5.0))
+        next_cur = first_bucket_open_at_or_after(b_end, tf)
+        cur = next_cur if next_cur > cur else cur + 60
     return bars
 
 
@@ -643,9 +654,9 @@ async def test_historical_scan_causal_evaluation_parity_gap_clearing_and_idempot
         # Build clean 405m, 135m, 45m, 15m bars starting Nov 8, 2026 18:00 ET.
         # Ensure 20+ warmup bars on all timeframes before trigger.
         t0 = _et_ts(2026, 11, 2, 18, 0)
-        bars_15m = _closed_series(start_ts=t0, tf="15m", count=900, base_price=6000.0)
-        bars_45m = _closed_series(start_ts=t0, tf="45m", count=300, base_price=6000.0)
-        bars_135m = _closed_series(start_ts=t0, tf="135m", count=95, base_price=6000.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=1200, base_price=6000.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=400, base_price=6000.0)
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=140, base_price=6000.0)
         bars_405m = _closed_series(start_ts=t0, tf="405m", count=32, base_price=6000.0)
 
         # Force bars_405m[20] Red and bars_405m[21] Green with huge range so zone stays ACTIVE.
@@ -1070,9 +1081,9 @@ async def test_bt7h_api_auth_csrf_scan_coalescing_bounds_and_export(tmp_path: Pa
         parquet_store: ParquetStore = app.state.parquet_store
         sqlite_store: SqliteStore = app.state.sqlite_store
         t0 = _et_ts(2026, 11, 2, 18, 0)
-        bars_15m = _closed_series(start_ts=t0, tf="15m", count=900, base_price=6000.0)
-        bars_45m = _closed_series(start_ts=t0, tf="45m", count=300, base_price=6000.0)
-        bars_135m = _closed_series(start_ts=t0, tf="135m", count=95, base_price=6000.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=1200, base_price=6000.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=400, base_price=6000.0)
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=140, base_price=6000.0)
         bars_405m = _closed_series(start_ts=t0, tf="405m", count=32, base_price=6000.0)
 
         b20_t = bars_405m[20].time
@@ -1296,3 +1307,488 @@ async def test_bt7h_api_auth_csrf_scan_coalescing_bounds_and_export(tmp_path: Pa
         assert parsed_csv[0]["telegram_sent"] == "true"
         assert parsed_csv[0]["observed_live"] == "true"
         assert parsed_csv[0]["observed_historical"] == "true"
+
+
+async def test_backfill_empty_cache_bootstraps_canonical_prefix_and_matches_live(
+    tmp_path: Path,
+) -> None:
+    """Contract: backfill=True fetches prefix history before start_ts for 405m BT_7H & TM warmup.
+
+    Defect caught: Empty-cache backfill starting at start_ts, missing pre-window 405m zones and
+    producing un-warmed 405m Trend Magic state (F-03).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        # Generate 32 open-session 405m bars, then build exact 15m bars inside each 405m bucket.
+        template_405m = _closed_series(start_ts=t0, tf="405m", count=32, base_price=6000.0)
+        b20_t = template_405m[20].time
+        b21_t = template_405m[21].time
+        _, b21_end = bucket_bounds(b21_t, "405m", root_symbol="MES")
+
+        # Identify the second 135m bucket after b21_end as the trigger bar (so prev_135m exists).
+        trig_135_open = first_bucket_open_at_or_after(b21_end, "135m")
+        _, trig_prev_end = bucket_bounds(trig_135_open, "135m", root_symbol="MES")
+        trig_135_open = first_bucket_open_at_or_after(trig_prev_end, "135m")
+        _, trig_135_end = bucket_bounds(trig_135_open, "135m", root_symbol="MES")
+
+        # Build 15m bars covering all 32 405m buckets cleanly.
+        bars_15m: list[OHLCVBar] = []
+        for idx, b405 in enumerate(template_405m):
+            _, b405_end = bucket_bounds(b405.time, "405m", root_symbol="MES")
+            if idx == 20:
+                o_val, h_val, l_val, c_val = 6010.0, 6012.0, 5995.0, 5998.0
+            elif idx == 21:
+                o_val, h_val, l_val, c_val = 5999.0, 6022.0, 5998.0, 6020.0
+            else:
+                # Oscillate gently >= 6012 so zone stays ACTIVE and CCI warms up.
+                delta = 2.0 if idx % 2 == 0 else -1.5
+                o_val = 6014.0
+                c_val = 6014.0 + delta
+                h_val = max(o_val, c_val) + 1.5
+                l_val = min(o_val, c_val) - 1.0
+
+            cur_15 = b405.time
+            sub_opens: list[int] = []
+            while cur_15 < b405_end:
+                s_open, s_end = bucket_bounds(cur_15, "15m", root_symbol="MES")
+                if has_open_session_in_range(s_open, s_end, root_symbol="MES"):
+                    sub_opens.append(s_open)
+                cur_15 = s_end
+
+            for s_idx, s_open in enumerate(sub_opens):
+                if trig_135_open <= s_open < trig_135_end:
+                    # Trigger 135m bar sweeps mid=6009.0 and closes bullish at 6012.0 (Case 1).
+                    sub_o = 6010.0 if s_idx % len(sub_opens) == 0 else 6011.0
+                    sub_c = 6012.0 if s_open + 900 >= trig_135_end else 6010.5
+                    sub_l = 6007.5 if s_open == trig_135_open else 6010.0
+                    sub_h = 6014.0
+                else:
+                    sub_o = o_val if s_idx == 0 else (o_val + c_val) / 2.0
+                    sub_c = c_val if s_idx == len(sub_opens) - 1 else (o_val + c_val) / 2.0
+                    sub_h = h_val
+                    sub_l = l_val
+                bars_15m.append(_bar(s_open, sub_o, sub_h, sub_l, sub_c, volume=100.0))
+
+        now_ts = bars_15m[-1].time + 1800
+        sync_calls: list[dict[str, Any]] = []
+
+        class _StubHistoryService:
+            async def sync_and_read_bars(
+                self,
+                *,
+                contract_id: str,
+                live: bool,
+                timeframe: str,
+                start_ts: int,
+                end_ts: int,
+                include_partial: bool = False,
+                root_symbol: str | None = None,
+                now_utc: int | None = None,
+                allow_upstream: bool = True,
+            ) -> Any:
+                sync_calls.append(
+                    {
+                        "contract_id": contract_id,
+                        "live": live,
+                        "timeframe": timeframe,
+                        "start_ts": start_ts,
+                        "end_ts": end_ts,
+                        "allow_upstream": allow_upstream,
+                    }
+                )
+                in_slice = [b for b in bars_15m if start_ts <= b.time <= end_ts]
+                await parquet_store.upsert_bars(
+                    StorageDatasetKey("topstepx", live, contract_id, "15m"),
+                    in_slice,
+                    root_symbol=root_symbol,
+                    now_utc=now_utc,
+                )
+                return None
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            history_service=cast(Any, _StubHistoryService()),
+            clock=lambda: now_ts,
+        )
+        # Verify scan_start is strictly AFTER b21_end (zone formed in canonical prefix).
+        scan_start = trig_135_open
+        scan_end = trig_135_end
+        res = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=scan_start,
+            end_ts=scan_end,
+            backfill=True,
+        )
+        assert len(sync_calls) == 1
+        assert sync_calls[0]["start_ts"] < scan_start
+        assert res["events_detected"] == 1
+        assert res["events_inserted"] == 1
+
+        page = await svc.query_events(contract_id=cid, live_mode=False)
+        assert page.total_count == 1
+        ev = page.items[0]
+        expected_zone_id = compute_bt7h_zone_id(
+            provider="topstepx",
+            live_mode=False,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            kind="LOW",
+            bar1_time_utc=b20_t,
+            bar2_time_utc=b21_t,
+        )
+        assert ev.zone_id == expected_zone_id
+        assert ev.tm_405m_value is not None
+        flags = json.loads(ev.quality_flags_json)
+        assert "prefix_truncated" not in flags
+    finally:
+        sqlite_store.close()
+
+
+async def test_end_to_end_scan_incomplete_horizons_and_prefix_truncated(tmp_path: Path) -> None:
+    """Contract: Scan marks prefix_truncated on missing prior history and NULLs partial horizons.
+
+    Defect caught: Omitting prefix_truncated flag on truncated prefix or writing 0.0 instead of
+    NULL for +3 defective gap and +6 end-of-dataset horizons (F-03, F-08, D-02).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        # Only 8 405m bars (< 20), starting right at scan_start -> prefix_truncated=True!
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=8, base_price=6000.0)
+        bars_405m[0] = _bar(bars_405m[0].time, 6010.0, 6012.0, 5995.0, 5998.0, volume=1000.0)
+        bars_405m[1] = _bar(bars_405m[1].time, 5999.0, 6022.0, 5998.0, 6020.0, volume=1200.0)
+        for idx in range(2, 8):
+            bars_405m[idx] = _bar(
+                bars_405m[idx].time, 6012.0, 6018.0, 6010.0, 6015.0, volume=900.0
+            )
+        _, b1_end = bucket_bounds(bars_405m[1].time, "405m", root_symbol="MES")
+
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=18, base_price=6014.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=54, base_price=6014.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=162, base_price=6014.0)
+
+        for idx in range(len(bars_135m)):
+            bars_135m[idx] = _bar(
+                bars_135m[idx].time, 6013.0, 6015.0, 6012.0, 6014.0, volume=200.0
+            )
+
+        # Trigger A: at idx where time >= b1_end + 8100; +1 clean, +2 marked CORRUPTED -> +3 NULL!
+        trig_a = next(i for i, b in enumerate(bars_135m) if b.time >= b1_end + 8100)
+        bars_135m[trig_a] = _bar(
+            bars_135m[trig_a].time, 6010.0, 6014.0, 6007.5, 6012.0, volume=450.0
+        )
+        bars_135m[trig_a + 1] = _bar(
+            bars_135m[trig_a + 1].time, 6012.0, 6014.0, 6011.0, 6013.0, volume=300.0
+        )
+        gap_bar = bars_135m[trig_a + 2]
+        _, gap_bar_end = bucket_bounds(gap_bar.time, "135m", root_symbol="MES")
+        await sqlite_store.record_coverage(
+            StorageDatasetKey("topstepx", False, cid, "135m"),
+            gap_bar.time,
+            gap_bar_end,
+            status="CORRUPTED",
+            quarantined_count=1,
+        )
+
+        # Trigger B: 4 bars from end (after gap_bar) -> +1 & +3 complete, +6 runs off dataset end!
+        trig_b = len(bars_135m) - 5
+        assert trig_b > trig_a + 2
+        bars_135m[trig_b] = _bar(
+            bars_135m[trig_b].time, 6010.0, 6014.0, 6007.0, 6012.0, volume=500.0
+        )
+
+        now_ts = bars_135m[-1].time + 9000
+        for tf, seq in (
+            ("15m", bars_15m),
+            ("45m", bars_45m),
+            ("135m", bars_135m),
+            ("405m", bars_405m),
+        ):
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, tf),
+                seq,
+                root_symbol="MES",
+                now_utc=now_ts,
+            )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+        )
+        res = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=t0,
+            end_ts=bars_135m[-1].time,
+        )
+        assert res["events_detected"] == 2
+        page = await svc.query_events(contract_id=cid, live_mode=False)
+        assert page.total_count == 2
+
+        ev_a, ev_b = page.items[0], page.items[1]
+        assert ev_a.horizon_1bar_complete is True
+        assert ev_a.mfe_1bar_ticks == pytest.approx(8.0)
+        assert ev_a.horizon_3bar_complete is False
+        assert ev_a.mfe_3bar_ticks is None
+        assert ev_a.mae_3bar_ticks is None
+        assert ev_a.horizon_6bar_complete is False
+        assert ev_a.mfe_6bar_ticks is None
+        flags_a = json.loads(ev_a.quality_flags_json)
+        assert flags_a["prefix_truncated"] is True
+        assert flags_a["horizon_3bar_incomplete"] is True
+
+        assert ev_b.horizon_1bar_complete is True
+        assert ev_b.horizon_3bar_complete is True
+        assert ev_b.horizon_6bar_complete is False
+        assert ev_b.mfe_6bar_ticks is None
+        assert ev_b.mae_6bar_ticks is None
+        flags_b = json.loads(ev_b.quality_flags_json)
+        assert flags_b["prefix_truncated"] is True
+        assert flags_b["horizon_6bar_incomplete"] is True
+    finally:
+        sqlite_store.close()
+
+
+async def test_bounded_parquet_reads_and_pre_resample_limit_enforcement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Parquet reads pass bounded start_ts/limit and oversized scans fail pre-resample.
+
+    Defect caught: Unbounded read_bars(limit=None) or resampling huge windows before enforcing
+    max_15m_bars (F-06).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=60, base_price=6000.0)
+        now_ts = bars_15m[-1].time + 1800
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "15m"),
+            bars_15m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+
+        read_calls: list[dict[str, Any]] = []
+        orig_read = parquet_store.read_bars
+
+        async def _spy_read_bars(key: StorageDatasetKey, **kwargs: Any) -> list[OHLCVBar]:
+            read_calls.append({"tf": key.timeframe, **kwargs})
+            return await orig_read(key, **kwargs)
+
+        resample_calls = 0
+        orig_resample = dataset_mod.resample_complete_buckets
+
+        def _spy_resample(*args: Any, **kwargs: Any) -> list[OHLCVBar]:
+            nonlocal resample_calls
+            resample_calls += 1
+            return orig_resample(*args, **kwargs)
+
+        monkeypatch.setattr(parquet_store, "read_bars", _spy_read_bars)
+        monkeypatch.setattr(dataset_mod, "resample_complete_buckets", _spy_resample)
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+            max_15m_bars=30,
+        )
+        with pytest.raises(ValueError, match="exceeding max_15m_bars=30"):
+            await svc.scan_historical(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_15m[0].time,
+                end_ts=bars_15m[-1].time,
+            )
+
+        assert resample_calls == 0
+        assert len(read_calls) == 6
+        for call in read_calls:
+            assert isinstance(call["start_ts"], int)
+            assert isinstance(call["end_ts"], int)
+            assert isinstance(call["limit"], int) and call["limit"] > 0
+    finally:
+        sqlite_store.close()
+
+
+async def test_timeout_and_shutdown_join_worker_thread_no_overlap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Timed-out or cancelled scan threads abort and join before next job or stop() exits.
+
+    Defect caught: asyncio.wait_for leaving orphan compute threads running concurrently with the
+    next queued scan job or after service stop() returns (F-06).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=4, base_price=6000.0)
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=10, base_price=6000.0)
+        now_ts = bars_135m[-1].time + 9000
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "405m"),
+            bars_405m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "135m"),
+            bars_135m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+
+        lock = threading.Lock()
+        active_threads = 0
+        max_concurrent = 0
+        slow_entered = threading.Event()
+        slow_start_ts = bars_135m[0].time
+
+        def _controlled_eval(**kwargs: Any) -> tuple[list[Bt7hHistoricalEventInput], int]:
+            nonlocal active_threads, max_concurrent
+            with lock:
+                active_threads += 1
+                max_concurrent = max(max_concurrent, active_threads)
+            try:
+                stop_ev: threading.Event | None = kwargs.get("stop_event")
+                if kwargs["start_ts"] == slow_start_ts:
+                    slow_entered.set()
+                    if stop_ev is not None:
+                        stop_ev.wait(timeout=5.0)
+                    time.sleep(0.05)
+                    raise dataset_mod._ScanAbortedError("aborted")
+                return [], 1
+            finally:
+                with lock:
+                    active_threads -= 1
+
+        monkeypatch.setattr(dataset_mod, "_evaluate_historical_scan_sync", _controlled_eval)
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+            job_timeout_sec=0.12,
+        )
+        await svc.start()
+        try:
+            j_slow = svc.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=slow_start_ts,
+                end_ts=bars_135m[2].time,
+            )
+            j_fast = svc.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[3].time,
+                end_ts=bars_135m[5].time,
+            )
+            for _ in range(100):
+                if j_slow.status == "FAILED" and j_fast.status == "COMPLETED":
+                    break
+                await asyncio.sleep(0.03)
+            assert j_slow.status == "FAILED"
+            assert "timed out" in (j_slow.error or "").lower()
+            assert j_fast.status == "COMPLETED"
+            assert max_concurrent == 1
+            assert active_threads == 0
+
+            # Now verify stop() waits for an active thread to join before returning.
+            slow_entered.clear()
+            svc._job_timeout_sec = 10.0
+            _ = svc.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=slow_start_ts,
+                end_ts=bars_135m[2].time,
+            )
+            for _ in range(100):
+                if slow_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert slow_entered.is_set()
+            await svc.stop()
+            assert active_threads == 0
+        finally:
+            await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_get_zones_bounded_deadline_returns_504_and_runs_off_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: GET /api/bt7h/zones runs off-loop under a deadline and returns 504 on timeout.
+
+    Defect caught: Synchronous zone computation blocking event loop or hanging (P2-001).
+    """
+    cid = "CON.F.US.MES.Z26"
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        assert csrf
+        parquet_store: ParquetStore = app.state.parquet_store
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=4, base_price=6000.0)
+        now_ts = bars_405m[-1].time + 30000
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "405m"),
+            bars_405m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+
+        entered = threading.Event()
+        exited = threading.Event()
+
+        def _slow_zones(*args: Any, **kwargs: Any) -> tuple[list[BT7HZone], bool]:
+            entered.set()
+            stop_ev: threading.Event | None = kwargs.get("stop_event")
+            if stop_ev is not None:
+                stop_ev.wait(timeout=3.0)
+            exited.set()
+            raise dataset_mod._ScanAbortedError("aborted")
+
+        monkeypatch.setattr(dataset_mod, "compute_bt7h_zones_with_gaps", _slow_zones)
+        svc: Bt7hDatasetService = app.state.bt7h_dataset_service
+        svc._zones_timeout_sec = 0.15
+
+        zones_task = asyncio.create_task(
+            client.get(f"/api/bt7h/zones?contract_id={cid}&live_mode=false&as_of_ts={now_ts}")
+        )
+        for _ in range(50):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+
+        # Event loop remains responsive while compute_bt7h_zones_with_gaps is blocked in thread.
+        health_resp = await client.get("/api/health")
+        assert health_resp.status_code == 200
+
+        zones_resp = await zones_task
+        assert zones_resp.status_code == 504
+        assert exited.is_set()
