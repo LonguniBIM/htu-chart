@@ -2927,3 +2927,225 @@ async def test_wp3_alert_service_aborts_write_on_mid_await_toggle_or_feed_degrad
     await run_race("disable")
     await run_race("epoch_flip")
     await run_race("degraded")
+
+
+async def test_wp3_mode_switch_prunes_scanner_and_resets_mode_before_rest(
+    tmp_path: Path,
+) -> None:
+    """Contract: P2-F02-001 prunes scanner IDs and resets runtime live_mode before unlocked REST.
+
+    Defect caught: Stale scanner contracts orphaned in _explicit_contracts/_contracts or manual/WS
+    contracts left on stale live_mode while on_auth_connected awaits _resolve_scanner_contracts_map.
+    """
+    t_now = _et_ts(2026, 11, 16, 10, 0, 0)
+    entered_search = asyncio.Event()
+    release_search = asyncio.Event()
+    state: dict[str, Any] = {
+        "suffix": "Z26",
+        "pause_live_search": False,
+        "live_search_calls": 0,
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-p2f02001"})
+        if request.url.path == "/api/Contract/search":
+            body = json.loads(request.content.decode("utf-8"))
+            is_live_req = bool(body.get("live", False))
+            if is_live_req and state["pause_live_search"]:
+                state["live_search_calls"] += 1
+                if state["live_search_calls"] == 1:
+                    entered_search.set()
+                    await release_search.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {
+                            "id": f"CON.F.US.MES.{state['suffix']}",
+                            "symbolId": "F.US.MES",
+                            "activeContract": True,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200, json={"success": True, "bars": _wire_bars_for_payload(payload)}
+            )
+        return httpx.Response(404)
+
+    async def ws_factory(_url: str, _headers: dict[str, str]) -> _MockSignalRTransport:
+        return _MockSignalRTransport()
+
+    async def setup_sim_with_manual(
+        sub_name: str,
+    ) -> tuple[
+        SqliteStore,
+        httpx.AsyncClient,
+        TopstepAuthService,
+        LiveFeedService,
+    ]:
+        sub_dir = tmp_path / sub_name
+        settings = Settings(
+            data_dir=sub_dir / "data",
+            signalr_reconnect_initial_delay_sec=0.01,
+            signalr_reconnect_max_delay_sec=0.03,
+        )
+        sqlite_store = SqliteStore(sub_dir / "meta.db")
+        sqlite_store.initialize()
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        auth = TopstepAuthService(settings, client)
+        rest = TopstepRestClient(settings, auth, client)
+        hub = SignalRMarketHub(
+            settings,
+            auth_service=auth,
+            ws_factory=ws_factory,
+            reconnect_initial_delay_sec=0.01,
+            reconnect_max_delay_sec=0.03,
+        )
+        live_feed = LiveFeedService(
+            settings,
+            auth,
+            rest,
+            parquet_store,
+            sqlite_store,
+            signalr_hub=hub,
+            scanner_enabled=True,
+            scanner_symbols=("MES",),
+            scanner_bootstrap_days=2,
+            recovery_timeframes=("1m",),
+            clock=lambda: t_now,
+        )
+        await auth.login("alice", "key-sim", live=False)
+        await live_feed.on_auth_connected()
+        for _ in range(100):
+            if live_feed.feed_state == "LIVE":
+                break
+            await asyncio.sleep(0.01)
+        assert set(live_feed.active_contracts) == {"CON.F.US.MES.Z26"}
+        return sqlite_store, client, auth, live_feed
+
+    # (a) set_scanner_enabled(False) mid-search does NOT orphan old Z26 in explicit/contracts.
+    entered_search.clear()
+    release_search.clear()
+    state["suffix"] = "Z26"
+    state["pause_live_search"] = True
+    state["live_search_calls"] = 0
+    s_a, c_a, auth_a, lf_a = await setup_sim_with_manual("case_a")
+    try:
+        try:
+            await auth_a.login("alice", "key-live", live=True)
+            t1 = asyncio.create_task(lf_a.on_auth_connected())
+            await asyncio.wait_for(entered_search.wait(), timeout=2.0)
+            # Before REST returns, Z26 must ALREADY be pruned from _explicit_contracts/_contracts.
+            assert "CON.F.US.MES.Z26" not in lf_a._explicit_contracts
+            assert "CON.F.US.MES.Z26" not in lf_a._contracts
+
+            t_disable = asyncio.create_task(lf_a.set_scanner_enabled(False))
+            await asyncio.sleep(0)
+            release_search.set()
+            await asyncio.gather(t1, t_disable)
+            assert lf_a.active_contracts == ()
+            assert lf_a._explicit_contracts == set()
+        finally:
+            release_search.set()
+            await lf_a.stop()
+            await c_a.aclose()
+    finally:
+        s_a.close()
+
+    # (b) Superseding on_auth_connected() mid-search must NOT keep Z26 alongside new M27.
+    entered_search.clear()
+    release_search.clear()
+    state["suffix"] = "Z26"
+    state["pause_live_search"] = True
+    state["live_search_calls"] = 0
+    s_b, c_b, auth_b, lf_b = await setup_sim_with_manual("case_b")
+    try:
+        try:
+            state["suffix"] = "H27"
+            await auth_b.login("alice", "key-live-1", live=True)
+            t1 = asyncio.create_task(lf_b.on_auth_connected())
+            await asyncio.wait_for(entered_search.wait(), timeout=2.0)
+
+            state["suffix"] = "M27"
+            await auth_b.login("alice", "key-live-2", live=True)
+            t2 = asyncio.create_task(lf_b.on_auth_connected())
+            await asyncio.sleep(0)
+            release_search.set()
+            await asyncio.gather(t1, t2)
+            for _ in range(100):
+                if (
+                    lf_b.feed_state == "LIVE"
+                    and set(lf_b.active_contracts) == {"CON.F.US.MES.M27"}
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            assert set(lf_b.active_contracts) == {"CON.F.US.MES.M27"}
+            assert "CON.F.US.MES.Z26" not in lf_b._explicit_contracts
+        finally:
+            release_search.set()
+            await lf_b.stop()
+            await c_b.aclose()
+    finally:
+        s_b.close()
+
+    # (c) subscribe_ws_contract() mid-search sees pre-reset live_mode==True with zero mismatches.
+    entered_search.clear()
+    release_search.clear()
+    state["suffix"] = "Z26"
+    state["pause_live_search"] = True
+    state["live_search_calls"] = 0
+    s_c, c_c, auth_c, lf_c = await setup_sim_with_manual("case_c")
+    try:
+        try:
+            # Add a pre-existing WS contract in SIM before switching to LIVE.
+            await lf_c.subscribe_ws_contract("CON.F.US.MNQ.Z26", live_mode=False)
+            assert lf_c._contracts["CON.F.US.MNQ.Z26"].live_mode is False
+
+            state["suffix"] = "H27"
+            await auth_c.login("alice", "key-live", live=True)
+            t1 = asyncio.create_task(lf_c.on_auth_connected())
+            await asyncio.wait_for(entered_search.wait(), timeout=2.0)
+
+            # While search is paused, MNQ already transitioned to live_mode=True, and new WS
+            # subscribe + LIVE tick on MGC do NOT quarantine as mismatched_live_mode.
+            assert lf_c._contracts["CON.F.US.MNQ.Z26"].live_mode is True
+            await lf_c.subscribe_ws_contract("CON.F.US.MGC.Z26")
+            assert lf_c._contracts["CON.F.US.MGC.Z26"].live_mode is True
+            lf_c.handle_hub_event(
+                SignalRTickEvent("CON.F.US.MGC.Z26", True, t_now + 5, 2500.0, 1.0, "Quote", 1.0)
+            )
+            release_search.set()
+            await t1
+            for _ in range(100):
+                if lf_c.feed_state == "LIVE":
+                    break
+                await asyncio.sleep(0.01)
+            assert set(lf_c.active_contracts) == {
+                "CON.F.US.MES.H27",
+                "CON.F.US.MNQ.Z26",
+                "CON.F.US.MGC.Z26",
+            }
+            assert (
+                await s_c.list_quality_issues(
+                    StorageDatasetKey("topstepx", False, "CON.F.US.MGC.Z26", "1m")
+                )
+                == []
+            )
+            assert (
+                await s_c.list_quality_issues(
+                    StorageDatasetKey("topstepx", True, "CON.F.US.MGC.Z26", "1m")
+                )
+                == []
+            )
+        finally:
+            release_search.set()
+            await lf_c.stop()
+            await c_c.aclose()
+    finally:
+        s_c.close()

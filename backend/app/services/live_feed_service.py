@@ -829,6 +829,17 @@ class LiveFeedService:
         ):
             self._hub.start()
 
+    def _reset_contracts_live_mode_locked(self, eff_live: bool) -> None:
+        for cid, c_state in list(self._contracts.items()):
+            if c_state.live_mode != eff_live:
+                self._aggregator.reset_contract(cid)
+                self._contracts[cid] = ContractFeedRuntime(
+                    contract_id=cid,
+                    live_mode=eff_live,
+                    root_symbol=c_state.root_symbol,
+                    state="DISCONNECTED",
+                )
+
     async def on_auth_connected(self) -> None:
         """Sync live_mode, resolve scanner contracts, and start/reconnect SignalR on auth."""
         if not self._auth.is_connected:
@@ -867,9 +878,16 @@ class LiveFeedService:
                     await self._hub.stop()
                     self._last_connected_utc = None
                     self._transition_all_contracts("DISCONNECTED")
+                    if prev_scanner_ids:
+                        manual_only = self._explicit_contracts - prev_scanner_ids
+                        self._apply_explicit_contracts_locked(
+                            [(cid, None) for cid in sorted(manual_only)],
+                            eff_live=new_live,
+                        )
                     self._scanner_contracts.clear()
                     self._scanner_symbol_errors.clear()
                     self._last_scanner_refresh_mono = None
+                    self._reset_contracts_live_mode_locked(new_live)
 
             resolved_scanner: dict[str, str] = {}
             scanner_errors: dict[str, str] = {}
@@ -918,15 +936,7 @@ class LiveFeedService:
                         scanner_changed = added_or_mode_changed or bool(removed)
 
                 if mode_changed:
-                    for cid, c_state in list(self._contracts.items()):
-                        if c_state.live_mode != new_live:
-                            self._aggregator.reset_contract(cid)
-                            self._contracts[cid] = ContractFeedRuntime(
-                                contract_id=cid,
-                                live_mode=new_live,
-                                root_symbol=c_state.root_symbol,
-                                state="DISCONNECTED",
-                            )
+                    self._reset_contracts_live_mode_locked(new_live)
 
                 if not self._contracts:
                     hub_task = getattr(self._hub, "_task", None)
