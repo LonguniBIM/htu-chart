@@ -272,13 +272,24 @@ async def test_live_feed_service_recovers_persists_broadcasts_and_suppresses_f03
             svc.handle_hub_event(tick_live_1)
             await svc.flush_pending_tasks()
 
-            # Drain WS queue messages synchronously without running background sender loop.
-            queued_tfs: set[str] = set()
+            # Drain WS queue messages synchronously and verify exact provisional OHLCV payloads.
+            provisional_by_tf: dict[str, dict[str, Any]] = {}
             while len(ws_session.queue) > 0:
                 payload = await ws_session.queue.get()
                 if payload and payload.get("type") == "bar_update":
-                    queued_tfs.add(str(payload["timeframe"]))
-            assert {"45m", "135m", "405m"}.issubset(queued_tfs)
+                    provisional_by_tf[str(payload["timeframe"])] = payload
+            expected_open_bar = {
+                "time": second_405m_open,
+                "open": 6000.0,
+                "high": 6010.0,
+                "low": 5999.0,
+                "close": 6010.0,
+                "volume": 7.0,
+                "is_closed": False,
+            }
+            for custom_tf in ("45m", "135m", "405m"):
+                assert custom_tf in provisional_by_tf
+                assert provisional_by_tf[custom_tf]["bar"] == expected_open_bar
 
             # 3) Crossing next 405m boundary (07:30 ET) closes 45m/135m/405m with tag=None.
             bucket_0730 = _et_ts(2026, 11, 11, 7, 30, 0)
@@ -288,6 +299,28 @@ async def test_live_feed_service_recovers_persists_broadcasts_and_suppresses_f03
             )
             svc.handle_hub_event(tick_live_close)
             await svc.flush_pending_tasks()
+
+            closed_ws_by_tf: dict[str, dict[str, Any]] = {}
+            while len(ws_session.queue) > 0:
+                payload = await ws_session.queue.get()
+                if (
+                    payload
+                    and payload.get("type") == "bar_update"
+                    and isinstance(payload.get("bar"), dict)
+                    and payload["bar"].get("is_closed") is True
+                ):
+                    closed_ws_by_tf[str(payload["timeframe"])] = payload["bar"]
+            expected_closed_bar = {
+                "time": second_405m_open,
+                "open": 6000.0,
+                "high": 6010.0,
+                "low": 5999.0,
+                "close": 6010.0,
+                "volume": 7.0,
+                "is_closed": True,
+            }
+            for custom_tf in ("45m", "135m", "405m"):
+                assert closed_ws_by_tf.get(custom_tf) == expected_closed_bar
 
             closed_live = {
                 evt.timeframe: tag
@@ -376,7 +409,7 @@ async def test_chart_settings_history_lookback_days_validation_and_persistence(
                 assert get_ok.json()["history_lookback_days"] == 90
 
                 # Omitting history_lookback_days preserves existing value & other flags.
-                put_omit = await client.put(
+                put_omit_lb = await client.put(
                     "/api/chart-settings",
                     json={
                         "settings": {"symbol": {"precision": "1/100"}},
@@ -386,10 +419,34 @@ async def test_chart_settings_history_lookback_days_validation_and_persistence(
                     },
                     headers=headers,
                 )
-                assert put_omit.status_code == 200
-                assert put_omit.json()["history_lookback_days"] == 90
-                assert put_omit.json()["custom_timeframes"] == ["7h"]
-                assert put_omit.json()["crosshair_magnet_locked"] is True
+                assert put_omit_lb.status_code == 200
+                assert put_omit_lb.json()["history_lookback_days"] == 90
+                assert put_omit_lb.json()["custom_timeframes"] == ["7h"]
+                assert put_omit_lb.json()["crosshair_magnet_locked"] is True
+                assert put_omit_lb.json()["hide_bar_marks"] is True
+
+                # Updating lookback while omitting custom_timeframes/flags preserves them all.
+                put_omit_flags = await client.put(
+                    "/api/chart-settings",
+                    json={
+                        "settings": {"symbol": {"precision": "1/100"}},
+                        "history_lookback_days": 120,
+                    },
+                    headers=headers,
+                )
+                assert put_omit_flags.status_code == 200
+                body_omit = put_omit_flags.json()
+                assert body_omit["history_lookback_days"] == 120
+                assert body_omit["custom_timeframes"] == ["7h"]
+                assert body_omit["crosshair_magnet_locked"] is True
+                assert body_omit["hide_bar_marks"] is True
+
+                get_omit = await client.get("/api/chart-settings")
+                assert get_omit.status_code == 200
+                assert get_omit.json()["history_lookback_days"] == 120
+                assert get_omit.json()["custom_timeframes"] == ["7h"]
+                assert get_omit.json()["crosshair_magnet_locked"] is True
+                assert get_omit.json()["hide_bar_marks"] is True
 
                 # Explicit null clears back to Auto (None).
                 put_null = await client.put(

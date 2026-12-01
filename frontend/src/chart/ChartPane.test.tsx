@@ -6087,4 +6087,111 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const resetCall = fetchBarsMock.mock.calls[fetchBarsMock.mock.calls.length - 1]![0];
     expect(resetCall).toMatchObject({ timeframe: "405m", days: 90 });
   });
+
+  it("serializes hydrated setHistoryLookbackDays persistence across rapid 180 -> null updates (P1-002)", async () => {
+    /**
+     * Contract: Rapid lookback edits (180 -> null) while hydrated must serialize PUT /api/chart-settings
+     * calls in single-flight order and converge on the latest local value (history_lookback_days: null).
+     * Defect caught: Concurrent PUT requests finishing out of order and overwriting Auto (null) with 180.
+     */
+    const firstPut = createDeferred<Response>();
+    const secondPut = createDeferred<Response>();
+    const putPayloads: Array<Record<string, unknown>> = [];
+    let putCount = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: ["7h"],
+            crosshair_magnet_locked: true,
+            hide_bar_marks: true,
+            history_lookback_days: 60,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        putPayloads.push(parsed);
+        putCount += 1;
+        return putCount === 1 ? firstPut.promise : secondPut.promise;
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    useChartSettingsStore.getState().reset();
+    await useChartSettingsStore.getState().hydrateFromServer();
+    expect(useChartSettingsStore.getState().hydrated).toBe(true);
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(60);
+
+    // Rapidly issue 180 then null before the first PUT resolves.
+    useChartSettingsStore.getState().setHistoryLookbackDays(180);
+    await Promise.resolve();
+    expect(putPayloads).toHaveLength(1);
+    expect(putPayloads[0]).toMatchObject({
+      history_lookback_days: 180,
+      custom_timeframes: ["7h"],
+      crosshair_magnet_locked: true,
+      hide_bar_marks: true,
+    });
+
+    useChartSettingsStore.getState().setHistoryLookbackDays(null);
+    await Promise.resolve();
+    // Single-flight guard: second PUT must NOT start while first PUT is still pending.
+    expect(putPayloads).toHaveLength(1);
+
+    await act(async () => {
+      firstPut.resolve(
+        new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: ["7h"],
+            crosshair_magnet_locked: true,
+            hide_bar_marks: true,
+            history_lookback_days: 180,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(putPayloads).toHaveLength(2);
+    expect(putPayloads[1]).toMatchObject({
+      history_lookback_days: null,
+      custom_timeframes: ["7h"],
+      crosshair_magnet_locked: true,
+      hide_bar_marks: true,
+    });
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
+
+    await act(async () => {
+      secondPut.resolve(
+        new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: ["7h"],
+            crosshair_magnet_locked: true,
+            hide_bar_marks: true,
+            history_lookback_days: null,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    useChartSettingsStore.getState().reset();
+  });
 });

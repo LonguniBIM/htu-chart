@@ -110,27 +110,27 @@ def _extract_valid_lookback_days(pref: dict[str, Any] | None) -> int | None:
     return None
 
 
+def _extract_custom_timeframes(pref: dict[str, Any] | None) -> list[str]:
+    if isinstance(pref, dict) and isinstance(pref.get("custom_timeframes"), list):
+        return list(pref["custom_timeframes"])
+    return []
+
+
+def _extract_bool_flag(pref: dict[str, Any] | None, key: str) -> bool:
+    if isinstance(pref, dict):
+        return bool(pref.get(key, False))
+    return False
+
+
 def _format_state_response(
     pref: dict[str, Any] | None,
     templates: list[dict[str, Any]],
 ) -> dict[str, Any]:
     return {
         "settings": pref.get("settings") if isinstance(pref, dict) else None,
-        "custom_timeframes": (
-            list(pref.get("custom_timeframes", []))
-            if isinstance(pref, dict) and isinstance(pref.get("custom_timeframes"), list)
-            else []
-        ),
-        "crosshair_magnet_locked": (
-            bool(pref.get("crosshair_magnet_locked", False))
-            if isinstance(pref, dict)
-            else False
-        ),
-        "hide_bar_marks": (
-            bool(pref.get("hide_bar_marks", False))
-            if isinstance(pref, dict)
-            else False
-        ),
+        "custom_timeframes": _extract_custom_timeframes(pref),
+        "crosshair_magnet_locked": _extract_bool_flag(pref, "crosshair_magnet_locked"),
+        "hide_bar_marks": _extract_bool_flag(pref, "hide_bar_marks"),
         "history_lookback_days": _extract_valid_lookback_days(pref),
         "templates": templates,
     }
@@ -155,17 +155,29 @@ async def put_chart_settings_state(
 ) -> dict[str, Any]:
     """Persist chart settings, custom intervals, and UI flags in SQLite."""
     existing = await sqlite_store.get_user_preference(_PREF_KEY)
-    eff_lookback_days = (
-        body.history_lookback_days
-        if "history_lookback_days" in body.model_fields_set
-        else _extract_valid_lookback_days(existing)
-    )
+    fields = body.model_fields_set
     payload = {
         "settings": body.settings,
-        "custom_timeframes": body.custom_timeframes,
-        "crosshair_magnet_locked": body.crosshair_magnet_locked,
-        "hide_bar_marks": body.hide_bar_marks,
-        "history_lookback_days": eff_lookback_days,
+        "custom_timeframes": (
+            body.custom_timeframes
+            if "custom_timeframes" in fields
+            else _extract_custom_timeframes(existing)
+        ),
+        "crosshair_magnet_locked": (
+            body.crosshair_magnet_locked
+            if "crosshair_magnet_locked" in fields
+            else _extract_bool_flag(existing, "crosshair_magnet_locked")
+        ),
+        "hide_bar_marks": (
+            body.hide_bar_marks
+            if "hide_bar_marks" in fields
+            else _extract_bool_flag(existing, "hide_bar_marks")
+        ),
+        "history_lookback_days": (
+            body.history_lookback_days
+            if "history_lookback_days" in fields
+            else _extract_valid_lookback_days(existing)
+        ),
     }
     saved = await sqlite_store.upsert_user_preference(_PREF_KEY, payload)
     templates = await sqlite_store.list_chart_setting_templates()

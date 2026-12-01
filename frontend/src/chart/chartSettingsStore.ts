@@ -461,19 +461,49 @@ export function mergeChartSettings(raw: unknown): ChartSettings {
 }
 
 let settingsHydrateEpoch = 0;
+let persistInFlight = false;
+let persistDirty = false;
 
-function persistPreferencesIfHydrated(): void {
-  const state = useChartSettingsStore.getState();
-  if (!state.hydrated) {
+async function runPersistLoop(): Promise<void> {
+  if (persistInFlight) {
     return;
   }
-  void saveChartSettingsState({
-    settings: state.settings as unknown as Record<string, unknown>,
-    custom_timeframes: state.customTimeframes,
-    crosshair_magnet_locked: state.crosshairMagnetLocked,
-    hide_bar_marks: state.hideBarMarks,
-    history_lookback_days: state.historyLookbackDays,
-  }).catch(() => undefined);
+  persistInFlight = true;
+  try {
+    while (persistDirty) {
+      const state = useChartSettingsStore.getState();
+      const activeEpoch = settingsHydrateEpoch;
+      if (!state.hydrated) {
+        persistDirty = false;
+        break;
+      }
+      persistDirty = false;
+      try {
+        await saveChartSettingsState({
+          settings: state.settings as unknown as Record<string, unknown>,
+          custom_timeframes: state.customTimeframes,
+          crosshair_magnet_locked: state.crosshairMagnetLocked,
+          hide_bar_marks: state.hideBarMarks,
+          history_lookback_days: state.historyLookbackDays,
+        });
+      } catch {
+        // Non-blocking persistence: local store remains authoritative and next edit retries.
+      }
+      if (activeEpoch !== settingsHydrateEpoch || !useChartSettingsStore.getState().hydrated) {
+        continue;
+      }
+    }
+  } finally {
+    persistInFlight = false;
+  }
+}
+
+function persistPreferencesIfHydrated(): void {
+  if (!useChartSettingsStore.getState().hydrated) {
+    return;
+  }
+  persistDirty = true;
+  void runPersistLoop();
 }
 
 export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
@@ -516,6 +546,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   reset: () => {
     settingsHydrateEpoch += 1;
+    persistDirty = false;
     set({
       hydrated: false,
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),

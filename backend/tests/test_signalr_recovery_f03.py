@@ -11585,26 +11585,32 @@ async def test_f03_custom_45m_135m_405m_suppresses_degraded_and_recovery_alerts(
             assert svc.live_alerts_enabled is False
             assert all(tag == "RECOVERED_HISTORICAL" for _evt, tag in signals)
 
-            # Advance cleanly into 10:30 45m bucket, then close 10:30 at 11:15 while DEGRADED.
+            # Open clean 14:15 ET bucket, then close 45m (15:00), 135m (16:30), 405m (18:00)
+            # while still DEGRADED: all three must emit tag == "SUPPRESSED".
             signals.clear()
-            t_in_1030 = b_start + (180 * 60) + 5
-            t_in_1115 = b_start + (225 * 60) + 5
-            clock_now = t_in_1030
-            svc.handle_hub_event(
-                SignalRTickEvent(CID_MES, False, t_in_1030, 5960.0, 1.0, "GatewayTrade", 1.0)
-            )
-            await svc.flush_pending_tasks()
-            clock_now = t_in_1115
-            svc.handle_hub_event(
-                SignalRTickEvent(CID_MES, False, t_in_1115, 5962.0, 1.0, "GatewayTrade", 2.0)
-            )
-            await svc.flush_pending_tasks()
+            t_in_1415 = b_start + (405 * 60) + 5  # 14:15:05 EST
+            t_in_1500 = b_start + (450 * 60) + 5  # 15:00:05 EST (closes 14:15 45m)
+            t_in_1630 = b_start + (540 * 60) + 5  # 16:30:05 EST (closes 14:15 135m)
+            t_in_1800 = b_start + (630 * 60) + 5  # 18:00:05 EST (closes 14:15 405m)
+            for tick_ts, price in (
+                (t_in_1415, 5960.0),
+                (t_in_1500, 5962.0),
+                (t_in_1630, 5964.0),
+                (t_in_1800, 5966.0),
+            ):
+                clock_now = tick_ts
+                svc.handle_hub_event(
+                    SignalRTickEvent(CID_MES, False, tick_ts, price, 1.0, "GatewayTrade", 1.0)
+                )
+                await svc.flush_pending_tasks()
 
-            closed_45m = [
-                (evt, tag) for evt, tag in signals if evt.timeframe == "45m" and evt.bar.is_closed
-            ]
-            assert len(closed_45m) == 1
-            assert closed_45m[0][1] == "SUPPRESSED"
+            closed_tags_by_tf: dict[str, list[str | None]] = {}
+            for evt, tag in signals:
+                if evt.bar.is_closed:
+                    closed_tags_by_tf.setdefault(evt.timeframe, []).append(tag)
+            for custom_tf in ("45m", "135m", "405m"):
+                assert custom_tf in closed_tags_by_tf
+                assert all(t == "SUPPRESSED" for t in closed_tags_by_tf[custom_tf])
             await svc.stop()
     finally:
         sqlite_store.close()
