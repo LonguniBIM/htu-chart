@@ -50,7 +50,7 @@ from app.services.ws_broadcaster import WsBroadcaster
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService, build_httpx_timeout
-from app.topstep.errors import TopstepError
+from app.topstep.errors import TopstepError, UpstreamHTTPError, UpstreamTimeoutError
 from app.topstep.rest_client import TopstepRestClient
 from app.topstep.signalr_hub import SignalRMarketHub, WsConnectFactory
 
@@ -73,24 +73,53 @@ async def _background_auto_connect(
     settings: Settings,
     live_feed_service: LiveFeedService | None = None,
 ) -> None:
-    try:
-        await auth_service.login(
-            username=settings.topstepx_username,
-            api_key=settings.topstepx_api_key,
-            live=settings.topstepx_live,
-        )
-        logger.info("TopstepX background auto-connect succeeded (live=%s)", settings.topstepx_live)
-        if live_feed_service is not None:
-            await live_feed_service.on_auth_connected()
-    except asyncio.CancelledError:
-        raise
-    except TopstepError as exc:
-        logger.warning("TopstepX background auto-connect failed: %s", redact_secrets(str(exc)))
-    except Exception as exc:
-        logger.warning(
-            "TopstepX background auto-connect unexpected error: %s",
-            redact_secrets(str(exc)),
-        )
+    delay = max(0.05, float(settings.signalr_reconnect_initial_delay_sec))
+    max_delay = max(delay, float(settings.signalr_reconnect_max_delay_sec))
+    while not auth_service.is_connected:
+        try:
+            await auth_service.login(
+                username=settings.topstepx_username,
+                api_key=settings.topstepx_api_key,
+                live=settings.topstepx_live,
+            )
+            logger.info(
+                "TopstepX background auto-connect succeeded (live=%s)",
+                settings.topstepx_live,
+            )
+            if live_feed_service is not None:
+                await live_feed_service.on_auth_connected()
+            return
+        except asyncio.CancelledError:
+            raise
+        except UpstreamTimeoutError as exc:
+            logger.warning(
+                "TopstepX background auto-connect transient timeout: %s",
+                redact_secrets(str(exc)),
+            )
+        except UpstreamHTTPError as exc:
+            is_transient = (
+                exc.status_code is None
+                or exc.status_code == 429
+                or exc.status_code >= 500
+            )
+            logger.warning(
+                "TopstepX background auto-connect HTTP error: %s",
+                redact_secrets(str(exc)),
+            )
+            if not is_transient:
+                return
+        except TopstepError as exc:
+            logger.warning("TopstepX background auto-connect failed: %s", redact_secrets(str(exc)))
+            return
+        except Exception as exc:
+            logger.warning(
+                "TopstepX background auto-connect unexpected error: %s",
+                redact_secrets(str(exc)),
+            )
+            return
+
+        await asyncio.sleep(delay)
+        delay = min(max_delay, delay * 2.0)
 
 
 def _resolve_frontend_dist_dir(settings: Settings) -> Path | None:
@@ -206,6 +235,7 @@ def create_app(
             signalr_hub=signalr_hub,
             on_bar_signal=alert_service.handle_bar_signal,
             clock=clock,
+            history_service=history_service,
         )
         alert_service.set_on_scanner_toggled(live_feed_service.set_scanner_enabled)
         backtest_service = BacktestService(

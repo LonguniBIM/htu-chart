@@ -10,7 +10,7 @@ import math
 import secrets
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -27,8 +27,10 @@ from app.engine.alert_engine import (
 from app.engine.bar_aggregator import AggregatedBarEvent
 from app.engine.bt7h import (
     BT7H_CALCULATION_VERSION,
+    BT7HState,
+    BT7HZone,
     active_bt7h_zones_at,
-    compute_bt7h_zones,
+    step_bt7h_state,
 )
 from app.engine.bt7h_signals import (
     BT7H_STRATEGY_ID,
@@ -47,6 +49,7 @@ from app.engine.ohlcv import DEFAULT_MAX_FUTURE_SKEW_SEC, OHLCVBar, validate_ohl
 from app.engine.session_calendar import (
     assign_bucket_open_utc,
     bucket_bounds,
+    has_open_session_in_range,
     is_market_open,
     timeframe_seconds,
 )
@@ -106,7 +109,10 @@ class AlertService:
         self._in_flight_owners: dict[int, object] = {}
         self._wakeup = asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
-        self._scanner_toggle_tasks: set[asyncio.Task[Any]] = set()
+        self._desired_scanner_state: bool = self._engine.scanner_enabled
+        self._scanner_toggle_seq: int = 0
+        self._scanner_applied_seq: int = 0
+        self._scanner_toggle_task: asyncio.Task[None] | None = None
         self._running = False
         self._last_error: str | None = None
 
@@ -127,30 +133,55 @@ class AlertService:
         """Register or replace an optional callback invoked when scanner state changes."""
         self._on_scanner_toggled = callback
 
-    def _on_scanner_toggle_task_done(self, task: asyncio.Task[Any]) -> None:
-        self._scanner_toggle_tasks.discard(task)
+    async def _drain_scanner_toggle_loop(self) -> None:
+        while self._scanner_applied_seq < self._scanner_toggle_seq:
+            target_seq = self._scanner_toggle_seq
+            target_state = self._desired_scanner_state
+            cb = self._on_scanner_toggled
+            if cb is not None:
+                try:
+                    res = cb(target_state)
+                    if inspect.isawaitable(res):
+                        await res
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._last_error = self._redact(str(exc))
+                    logger.warning("Scanner toggle sync failed: %s", self._last_error)
+            self._scanner_applied_seq = target_seq
+
+    def _on_scanner_toggle_worker_done(self, task: asyncio.Task[None]) -> None:
+        if task is self._scanner_toggle_task:
+            self._scanner_toggle_task = None
         if not task.cancelled():
             exc = task.exception()
             if exc is not None:
                 self._last_error = self._redact(str(exc))
-                logger.warning("Scanner toggle sync failed: %s", self._last_error)
+                logger.warning("Scanner toggle worker failed: %s", self._last_error)
 
     def set_scanner_enabled(self, enabled: bool) -> None:
-        """Toggle live strategy scanner state."""
+        """Toggle live strategy scanner state with serialized downstream propagation."""
         eff_enabled = bool(enabled)
         self._engine.set_scanner_enabled(eff_enabled)
-        if self._on_scanner_toggled is not None:
+        self._desired_scanner_state = eff_enabled
+        self._scanner_toggle_seq += 1
+        if self._on_scanner_toggled is None:
+            self._scanner_applied_seq = self._scanner_toggle_seq
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             res = self._on_scanner_toggled(eff_enabled)
-            if inspect.isawaitable(res):
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    if inspect.iscoroutine(res):
-                        res.close()
-                else:
-                    task = loop.create_task(res)
-                    self._scanner_toggle_tasks.add(task)
-                    task.add_done_callback(self._on_scanner_toggle_task_done)
+            if inspect.iscoroutine(res):
+                res.close()
+            self._scanner_applied_seq = self._scanner_toggle_seq
+            return
+        if self._scanner_toggle_task is None or self._scanner_toggle_task.done():
+            self._scanner_toggle_task = loop.create_task(
+                self._drain_scanner_toggle_loop(),
+                name="alert-scanner-toggle-sync",
+            )
+            self._scanner_toggle_task.add_done_callback(self._on_scanner_toggle_worker_done)
 
     def _redact(self, text: str) -> str:
         extra = (
@@ -290,6 +321,29 @@ class AlertService:
                 out.append(val.bar)
         return out
 
+    _DEFECTIVE_COVERAGE_STATUSES = frozenset({"CORRUPTED", "PROVIDER_GAP", "TRUNCATED"})
+
+    async def _bucket_intersects_defective_coverage(
+        self,
+        *,
+        live_mode: bool,
+        contract_id: str,
+        start_ts: int,
+        end_ts: int,
+        timeframes: Sequence[str],
+    ) -> bool:
+        for tf in timeframes:
+            key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
+            cov_rows = await self._sqlite.get_coverage_intervals(key)
+            if any(
+                cov.status in self._DEFECTIVE_COVERAGE_STATUSES
+                and cov.start_ts < end_ts
+                and cov.end_ts > start_ts
+                for cov in cov_rows
+            ):
+                return True
+        return False
+
     async def _read_clean_closed_bars(
         self,
         key: StorageDatasetKey,
@@ -307,8 +361,10 @@ class AlertService:
             limit=limit,
         )
         cov_rows = await self._sqlite.get_coverage_intervals(key)
-        corrupted_ranges = [
-            (cov.start_ts, cov.end_ts) for cov in cov_rows if cov.status == "CORRUPTED"
+        defective_ranges = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_rows
+            if cov.status in self._DEFECTIVE_COVERAGE_STATUSES
         ]
         clean: list[OHLCVBar] = []
         for bar in raw_bars:
@@ -317,10 +373,10 @@ class AlertService:
             _, b_end = bucket_bounds(bar.time, key.timeframe, root_symbol=root_symbol)
             if b_end > trigger_close_utc:
                 continue
-            if any(c_start <= bar.time < c_end for c_start, c_end in corrupted_ranges):
+            if any(d_start < b_end and d_end > bar.time for d_start, d_end in defective_ranges):
                 continue
             clean.append(bar)
-        return clean, corrupted_ranges
+        return clean, defective_ranges
 
     async def _load_causal_tf_bars(
         self,
@@ -332,50 +388,106 @@ class AlertService:
         trigger_close_utc: int,
         direct_limit: int | None = None,
         fallback_sources: Sequence[str] = ("1m", "5m", "15m"),
-        min_direct_before_fallback: int = 100_000,
-    ) -> tuple[list[OHLCVBar], dict[str, Any]]:
+    ) -> tuple[list[OHLCVBar], dict[str, Any], list[tuple[int, int]]]:
         merged: dict[int, OHLCVBar] = {}
         flags: dict[str, Any] = {}
         key_target = StorageDatasetKey("topstepx", live_mode, contract_id, target_tf)
-        direct_bars, target_corrupted_ranges = await self._read_clean_closed_bars(
+        direct_bars, target_defective_ranges = await self._read_clean_closed_bars(
             key_target,
             root_symbol=root_symbol,
             trigger_close_utc=trigger_close_utc,
             limit=direct_limit,
         )
-        if target_corrupted_ranges:
-            flags[f"corrupted_{target_tf}_coverage"] = True
+        if target_defective_ranges:
+            flags[f"defective_{target_tf}_coverage"] = True
 
-        if len(direct_bars) < min_direct_before_fallback:
-            for src_tf in fallback_sources:
-                key_src = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
-                src_bars, src_corrupted = await self._read_clean_closed_bars(
-                    key_src,
-                    root_symbol=root_symbol,
-                    trigger_close_utc=trigger_close_utc,
-                    limit=None,
-                )
-                if src_corrupted:
-                    flags[f"corrupted_{src_tf}_for_{target_tf}"] = True
-                if not src_bars:
+        # Always merge lowest-to-highest fidelity complete buckets underneath direct bars so
+        # historical/reconnect gaps in direct bars are healed without losing direct fidelity.
+        for src_tf in fallback_sources:
+            key_src = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
+            src_bars, src_defective = await self._read_clean_closed_bars(
+                key_src,
+                root_symbol=root_symbol,
+                trigger_close_utc=trigger_close_utc,
+                limit=None,
+            )
+            if src_defective:
+                flags[f"defective_{src_tf}_for_{target_tf}"] = True
+            if not src_bars:
+                continue
+            resampled = await asyncio.to_thread(
+                self._resample_complete_buckets,
+                src_bars,
+                source_tf=src_tf,
+                target_tf=target_tf,
+                root_symbol=root_symbol,
+                trigger_close_utc=trigger_close_utc,
+            )
+            for bar in resampled:
+                _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
+                if any(
+                    d_s < b_end and d_e > bar.time for d_s, d_e in target_defective_ranges
+                ):
                     continue
-                resampled = await asyncio.to_thread(
-                    self._resample_complete_buckets,
-                    src_bars,
-                    source_tf=src_tf,
-                    target_tf=target_tf,
-                    root_symbol=root_symbol,
-                    trigger_close_utc=trigger_close_utc,
-                )
-                for bar in resampled:
-                    if any(c_s <= bar.time < c_e for c_s, c_e in target_corrupted_ranges):
-                        continue
-                    merged[bar.time] = bar
+                merged[bar.time] = bar
 
         for bar in direct_bars:
             merged[bar.time] = bar
 
-        return [merged[ts] for ts in sorted(merged)], flags
+        return [merged[ts] for ts in sorted(merged)], flags, target_defective_ranges
+
+    @staticmethod
+    def _compute_contiguous_bt7h_zones(
+        bars_405m: Sequence[OHLCVBar],
+        *,
+        live_mode: bool,
+        contract_id: str,
+        root_symbol: str,
+        defective_405_ranges: Sequence[tuple[int, int]],
+    ) -> tuple[list[BT7HZone], bool]:
+        """Step BT_7H across 405m bars while breaking on open-session or defective gaps."""
+        closed_zones: list[BT7HZone] = []
+        state: BT7HState | None = None
+        prev_close_utc: int | None = None
+        gap_detected = False
+
+        for bar in bars_405m:
+            if not bar.is_closed:
+                continue
+            _, b_end = bucket_bounds(bar.time, "405m", root_symbol=root_symbol)
+            if prev_close_utc is not None:
+                has_open_gap = has_open_session_in_range(
+                    prev_close_utc, bar.time, root_symbol=root_symbol
+                )
+                has_defective_gap = any(
+                    d_s < bar.time and d_e > prev_close_utc
+                    for d_s, d_e in defective_405_ranges
+                )
+                if has_open_gap or has_defective_gap:
+                    gap_detected = True
+                    if state is not None:
+                        state = replace(state, prev_closed_bar=None, history_truncated=True)
+
+            state, closed_now = step_bt7h_state(
+                state,
+                bar,
+                provider="topstepx",
+                live_mode=live_mode,
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+                calculation_version=BT7H_CALCULATION_VERSION,
+            )
+            closed_zones.extend(closed_now)
+            prev_close_utc = b_end
+
+        if state is not None:
+            if state.active_high is not None:
+                closed_zones.append(state.active_high)
+            if state.active_low is not None:
+                closed_zones.append(state.active_low)
+
+        closed_zones.sort(key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1))
+        return closed_zones, gap_detected
 
     async def _evaluate_bt7h_135m_signal(
         self,
@@ -401,8 +513,18 @@ class AlertService:
             root_symbol=root_symbol,
         )
 
+        # Never bypass quarantine or defective coverage on the trigger 135m bar.
+        if await self._bucket_intersects_defective_coverage(
+            live_mode=live_mode,
+            contract_id=contract_id,
+            start_ts=event.bar.time,
+            end_ts=trigger_close_utc,
+            timeframes=("135m", "15m", "5m", "1m"),
+        ):
+            return []
+
         # Load closed 405m bars strictly <= trigger_close_utc with complete-bucket validation.
-        bars_405m, flags_405m = await self._load_causal_tf_bars(
+        bars_405m, flags_405m, defective_405 = await self._load_causal_tf_bars(
             contract_id=contract_id,
             live_mode=live_mode,
             root_symbol=root_symbol,
@@ -410,36 +532,34 @@ class AlertService:
             trigger_close_utc=trigger_close_utc,
             direct_limit=None,
             fallback_sources=("1m", "5m", "15m"),
-            min_direct_before_fallback=100_000,
         )
         if len(bars_405m) < 2:
             return []
 
-        zones = compute_bt7h_zones(
+        zones, gap_in_405m = self._compute_contiguous_bt7h_zones(
             bars_405m,
-            provider="topstepx",
             live_mode=live_mode,
             contract_id=contract_id,
             root_symbol=root_symbol,
-            calculation_version=BT7H_CALCULATION_VERSION,
+            defective_405_ranges=defective_405,
         )
         active_high, active_low = active_bt7h_zones_at(zones, trigger_close_utc)
         candidate_zones = [z for z in (active_low, active_high) if z is not None]
         if not candidate_zones:
             return []
 
-        bars_135m, flags_135m = await self._load_causal_tf_bars(
+        bars_135m, flags_135m, _ = await self._load_causal_tf_bars(
             contract_id=contract_id,
             live_mode=live_mode,
             root_symbol=root_symbol,
             target_tf="135m",
             trigger_close_utc=trigger_close_utc,
-            direct_limit=2000,
+            direct_limit=None,
             fallback_sources=("1m", "5m", "15m"),
-            min_direct_before_fallback=20,
         )
         by_135m_time = {b.time: b for b in bars_135m}
-        by_135m_time[event.bar.time] = event.bar
+        if event.bar.time not in by_135m_time:
+            by_135m_time[event.bar.time] = event.bar
         bars_135m = [by_135m_time[ts] for ts in sorted(by_135m_time)]
         curr_idx = next(
             (i for i, b in enumerate(bars_135m) if b.time == event.bar.time),
@@ -450,29 +570,45 @@ class AlertService:
         prev_135m = bars_135m[curr_idx - 1]
         curr_135m = bars_135m[curr_idx]
 
-        bars_45m, flags_45m = await self._load_causal_tf_bars(
+        # Enforce exact adjacent open-session prev_135m and zero defective coverage on prev_135m.
+        _, prev_close_utc = bucket_bounds(prev_135m.time, "135m", root_symbol=root_symbol)
+        if has_open_session_in_range(prev_close_utc, curr_135m.time, root_symbol=root_symbol):
+            return []
+        if await self._bucket_intersects_defective_coverage(
+            live_mode=live_mode,
+            contract_id=contract_id,
+            start_ts=prev_135m.time,
+            end_ts=prev_close_utc,
+            timeframes=("135m", "15m", "5m", "1m"),
+        ):
+            return []
+
+        bars_45m, flags_45m, _ = await self._load_causal_tf_bars(
             contract_id=contract_id,
             live_mode=live_mode,
             root_symbol=root_symbol,
             target_tf="45m",
             trigger_close_utc=trigger_close_utc,
-            direct_limit=2000,
+            direct_limit=None,
             fallback_sources=("1m", "5m", "15m"),
-            min_direct_before_fallback=20,
         )
-        bars_15m, flags_15m = await self._read_clean_closed_bars(
-            StorageDatasetKey("topstepx", live_mode, contract_id, "15m"),
+        bars_15m, flags_15m, _ = await self._load_causal_tf_bars(
+            contract_id=contract_id,
+            live_mode=live_mode,
             root_symbol=root_symbol,
+            target_tf="15m",
             trigger_close_utc=trigger_close_utc,
-            limit=2000,
+            direct_limit=None,
+            fallback_sources=("1m", "5m"),
         )
 
         extra_flags: dict[str, Any] = {}
         extra_flags.update(flags_405m)
         extra_flags.update(flags_135m)
         extra_flags.update(flags_45m)
-        if flags_15m:
-            extra_flags["corrupted_15m_coverage"] = True
+        extra_flags.update(flags_15m)
+        if gap_in_405m:
+            extra_flags["gap_in_405m_history"] = True
 
         bars_by_tf = {
             "15m": bars_15m,
@@ -797,12 +933,11 @@ class AlertService:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
         self._worker_task = None
-        for task in list(self._scanner_toggle_tasks):
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        self._scanner_toggle_tasks.clear()
+        if self._scanner_toggle_task is not None and not self._scanner_toggle_task.done():
+            self._scanner_toggle_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._scanner_toggle_task
+        self._scanner_toggle_task = None
 
     async def get_status_snapshot(self) -> dict[str, Any]:
         """Return strictly redacted alert engine and outbox telemetry."""

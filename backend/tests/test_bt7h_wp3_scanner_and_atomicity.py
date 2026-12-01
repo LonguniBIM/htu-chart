@@ -795,3 +795,550 @@ async def test_wp3_scanner_toggle_on_via_app_triggers_contract_discovery(tmp_pat
     finally:
         await tg_http.aclose()
         await up_http.aclose()
+
+
+async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_parquet(
+    tmp_path: Path,
+) -> None:
+    """Contract: P1-004 cold-start 15m bootstrap warms 405m BT_7H & TM without pre-seeded 405m.
+
+    Defect caught: Cold-start scanner missing 405m history (< 2 bars) or marking ready on failure.
+    """
+    cid = "CON.F.US.MES.Z26"
+    # Anchor at 2026-11-16 09:45 ET (right after 07:30..09:45 135m bar) with 14 days of 15m bars.
+    t_now = _et_ts(2026, 11, 16, 9, 46, 0)
+    b_curr_135 = _et_ts(2026, 11, 16, 7, 30, 0)
+    b_prev_135 = _et_ts(2026, 11, 16, 5, 15, 0)
+    b_zone_405_prev = _et_ts(2026, 11, 15, 18, 0, 0)  # Sunday 18:00..00:45 -> Red
+    b_zone_405_curr = _et_ts(2026, 11, 16, 0, 45, 0)  # Monday 00:45..07:30 -> Green
+    clock = _MutableClock(t_now)
+
+    # First test: 15m fetch outage keeps scanner_ready=False.
+    fail_15m = {"fail": True}
+
+    def rest_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-boot-test"})
+        if request.url.path == "/api/Contract/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {"id": cid, "symbolId": "F.US.MES", "activeContract": True}
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            unit = int(payload["unit"])
+            unit_num = int(payload["unitNumber"])
+            if unit == 2 and unit_num == 15 and fail_15m["fail"]:
+                return httpx.Response(503, json={"errorMessage": "15m history outage"})
+            raw_start = str(payload["startTime"]).replace("Z", "+00:00")
+            raw_end = str(payload["endTime"]).replace("Z", "+00:00")
+            req_start = int(datetime.fromisoformat(raw_start).timestamp())
+            req_end = int(datetime.fromisoformat(raw_end).timestamp())
+            step = unit_num * 60 if unit == 2 else unit_num * 3600
+            tf = f"{unit_num}m" if unit == 2 else ("1d" if unit == 4 else f"{unit_num}h")
+            cursor = first_bucket_open_at_or_after(req_start, tf)
+            bars: list[dict[str, Any]] = []
+            while cursor + step <= req_end:
+                if has_open_session_in_range(cursor, cursor + step, root_symbol="MES"):
+                    o_p, h_p, l_p, c_p = 6002.0, 6005.0, 6000.5, 6004.0
+                    # Form BT_7H_LOW [bot=5990, top=6010, mid=6000] on 15m->405m:
+                    if b_zone_405_prev <= cursor < b_zone_405_curr:
+                        o_p, h_p, l_p, c_p = 6010.0, 6011.0, 5989.0, 5990.0
+                    elif b_zone_405_curr <= cursor < b_curr_135:
+                        if cursor >= b_prev_135:
+                            o_p, h_p, l_p, c_p = 6002.0, 6011.0, 6001.0, 6010.0
+                        else:
+                            o_p, h_p, l_p, c_p = 5992.0, 6008.0, 5991.0, 6006.0
+                    elif b_curr_135 <= cursor < b_curr_135 + 8100:
+                        # 135m trigger bar sweeps mid=6000 and closes bullish at 6004 (Case 1)
+                        o_p, h_p, l_p, c_p = 6001.0, 6005.0, 5999.0, 6004.0
+                    bars.append(
+                        {
+                            "t": datetime.fromtimestamp(cursor, tz=UTC).isoformat(),
+                            "o": o_p,
+                            "h": h_p,
+                            "l": l_p,
+                            "c": c_p,
+                            "v": 25.0,
+                        }
+                    )
+                cursor += step
+            limit = int(payload.get("limit", 5000))
+            return httpx.Response(200, json={"success": True, "bars": bars[-limit:]})
+        return httpx.Response(404)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-boot-secret",
+        telegram_chat_id="-10011223344",
+        upstream_max_retries=0,
+        signalr_reconnect_initial_delay_sec=0.02,
+        signalr_reconnect_max_delay_sec=0.05,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    sent_texts: list[str] = []
+
+    async def tg_handler(request: httpx.Request) -> httpx.Response:
+        sent_texts.append(json.loads(request.content.decode("utf-8"))["text"])
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    async def ws_factory(*_args: Any, **_kwargs: Any) -> _MockSignalRTransport:
+        return _MockSignalRTransport()
+
+    try:
+        up_http = httpx.AsyncClient(transport=httpx.MockTransport(rest_handler))
+        tg_http = httpx.AsyncClient(transport=httpx.MockTransport(tg_handler))
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            await auth.login("alice", "api-key", live=True)
+            rest = TopstepRestClient(settings, auth, up_http)
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                reconnect_initial_delay_sec=0.02,
+                reconnect_max_delay_sec=0.05,
+            )
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                recovery_timeframes=("1m",),
+                on_bar_signal=alert_svc.handle_bar_signal,
+                clock=clock,
+                scanner_symbols=("MES",),
+                scanner_bootstrap_days=14,
+                scanner_retry_interval_sec=0.05,
+            )
+            await live_feed.start()
+            await live_feed.on_auth_connected()
+            for _ in range(100):
+                if live_feed.feed_state == "LIVE":
+                    break
+                await asyncio.sleep(0.01)
+
+            # While 15m bootstrap failed, scanner_ready MUST remain False.
+            snap_fail = live_feed.get_status_snapshot()
+            assert snap_fail["scanner"]["contracts"][cid]["ready"] is False
+
+            # Recover 15m history -> watchdog retries bootstrap -> ready becomes True.
+            fail_15m["fail"] = False
+            await asyncio.sleep(0.06)
+            await live_feed.run_watchdog_tick()
+            for _ in range(100):
+                if live_feed.get_status_snapshot()["scanner"]["contracts"][cid]["ready"]:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert live_feed.get_status_snapshot()["scanner"]["contracts"][cid]["ready"] is True
+            # No 405m.parquet exists, yet 15m bootstrap warms 405m BT_7H + Trend Magic!
+            assert (
+                await parquet_store.read_bars(StorageDatasetKey("topstepx", True, cid, "405m"))
+                == []
+            )
+
+            curr_135 = OHLCVBar(b_curr_135, 6001.0, 6005.0, 5999.0, 6004.0, 225.0, is_closed=True)
+            res = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", curr_135, root_symbol="MES"),
+                tag=None,
+            )
+            assert len(res) == 1
+            await alert_svc.process_once()
+            assert len(sent_texts) == 1
+            assert "405m: N/A" not in sent_texts[0]
+            assert "405m: " in sent_texts[0]
+            assert len(await sqlite_store.list_bt7h_signal_events(contract_id=cid)) == 1
+            await live_feed.stop()
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_quarantine_gaps_and_full_15m_merge_without_truncation(
+    tmp_path: Path,
+) -> None:
+    """Contract: P1-001/P2-002 reject defective coverage & non-adjacent gaps, and merge >=20 bars.
+
+    Defect caught: Bypassing quarantine on event.bar, stitching across gaps, or skipping >=20 merge.
+    """
+    cid = "CON.F.US.MES.Z26"
+    t0 = _et_ts(2026, 11, 2, 18, 0)
+    _, b1 = bucket_bounds(t0, "405m", root_symbol="MES")
+    _, b2 = bucket_bounds(b1, "405m", root_symbol="MES")
+    _, b3 = bucket_bounds(b2, "405m", root_symbol="MES")
+    _, b4 = bucket_bounds(b3, "405m", root_symbol="MES")
+
+    # Build 22 closed 15m bars -> covers b1 + extra, plus 25 direct 45m/135m bars (>= 20!)
+    # and a newer 15m healing window for the latest 135m bar without direct 135m entry.
+    t_135_list: list[int] = []
+    cur = t0
+    for _ in range(25):
+        _, c_end = bucket_bounds(cur, "135m", root_symbol="MES")
+        t_135_list.append(cur)
+        cur = c_end
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-gap-secret",
+        telegram_chat_id="-10044556677",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    clock = _MutableClock(t_135_list[-1] + 8200)
+
+    try:
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+
+            # 1) Non-adjacent 405m bars across an open-session gap must NOT form a fake BT_7H zone.
+            gap_405_red = OHLCVBar(t0, 6010.0, 6011.0, 5989.0, 5990.0, 100.0, is_closed=True)
+            # Skip b1 (open session!), write b2 as Green:
+            gap_405_green = OHLCVBar(b2, 5992.0, 6012.0, 5991.0, 6010.0, 100.0, is_closed=True)
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "405m"),
+                [gap_405_red, gap_405_green],
+                root_symbol="MES",
+                now_utc=clock.now,
+            )
+            prev_adj = OHLCVBar(
+                t_135_list[9], 6005.0, 6006.0, 6001.0, 6002.0, 50.0, is_closed=True
+            )
+            curr_adj = OHLCVBar(
+                t_135_list[10], 6001.0, 6005.0, 5998.0, 6004.0, 60.0, is_closed=True
+            )
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "135m"),
+                [prev_adj, curr_adj],
+                root_symbol="MES",
+                now_utc=clock.now,
+            )
+            res_gap_405 = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", curr_adj, root_symbol="MES"), tag=None
+            )
+            assert res_gap_405 == []
+            assert await sqlite_store.list_bt7h_signal_events() == []
+
+            # Now fill b1 as Red so [b1, b2] is genuinely adjacent and forms BT_7H_LOW (mid=6000).
+            adj_405_b1 = OHLCVBar(b1, 6008.0, 6009.0, 5989.0, 5990.0, 100.0, is_closed=True)
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "405m"),
+                [adj_405_b1],
+                root_symbol="MES",
+                now_utc=clock.now,
+            )
+
+            # 2) Non-adjacent prev_135m (missing open-session bar before curr) must NOT match.
+            # Write >= 22 direct 135m bars ending at idx 21 (skipping idx 22!) + curr at idx 23.
+            direct_135_bars = [
+                OHLCVBar(
+                    t_135_list[i],
+                    6002.0 if i != 21 else 5998.0,
+                    6005.0,
+                    5995.0,
+                    6003.0 if i != 21 else 5996.0,
+                    50.0,
+                    is_closed=True,
+                )
+                for i in range(22)
+            ]
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "135m"),
+                direct_135_bars,
+                root_symbol="MES",
+                now_utc=clock.now,
+            )
+            # Put a Case-3 candidate at idx 23 (no idx 22 in Parquet!):
+            non_adj_curr = OHLCVBar(
+                t_135_list[23], 6001.0, 6005.0, 6000.5, 6004.0, 60.0, is_closed=True
+            )
+            res_non_adj = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", non_adj_curr, root_symbol="MES"), tag=None
+            )
+            assert res_non_adj == []
+            assert await sqlite_store.list_bt7h_signal_events() == []
+
+            # 3) Heal idx 22 ONLY via 15m bars (while direct 135m already has >= 20 bars!)
+            # and verify Case 3 now evaluates cleanly because min_direct_before_fallback is gone.
+            _, t22_end = bucket_bounds(t_135_list[22], "135m", root_symbol="MES")
+            heal_15m: list[OHLCVBar] = []
+            c15 = t_135_list[22]
+            while c15 < t22_end:
+                heal_15m.append(
+                    OHLCVBar(c15, 5998.0, 5999.0, 5995.0, 5996.0, 15.0, is_closed=True)
+                )
+                c15 += 900
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "15m"),
+                heal_15m,
+                root_symbol="MES",
+                now_utc=clock.now,
+            )
+
+            # 4) Defective coverage (CORRUPTED on 1m underlying curr, or PROVIDER_GAP on prev_135m)
+            # must block evaluation without claiming bt7h_zone_alert_claims.
+            key_1m = StorageDatasetKey("topstepx", True, cid, "1m")
+            _, curr_end_23 = bucket_bounds(t_135_list[23], "135m", root_symbol="MES")
+            await sqlite_store.record_coverage(
+                key_1m,
+                t_135_list[23],
+                t_135_list[23] + 60,
+                status="CORRUPTED",
+                quarantined_count=1,
+            )
+            res_corrupt = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", non_adj_curr, root_symbol="MES"), tag=None
+            )
+            assert res_corrupt == []
+            assert await sqlite_store.list_bt7h_signal_events() == []
+
+            # Heal 1m CORRUPTED, then mark PROVIDER_GAP on prev_135m (idx 22) -> still blocked.
+            await sqlite_store.record_coverage(
+                key_1m,
+                t_135_list[23],
+                t_135_list[23] + 60,
+                status="COMPLETE",
+                heal_existing=True,
+            )
+            key_135 = StorageDatasetKey("topstepx", True, cid, "135m")
+            await sqlite_store.record_coverage(
+                key_135,
+                t_135_list[22],
+                t22_end,
+                status="PROVIDER_GAP",
+                provider_gap=True,
+            )
+            res_pgap = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", non_adj_curr, root_symbol="MES"), tag=None
+            )
+            assert res_pgap == []
+            assert await sqlite_store.list_bt7h_signal_events() == []
+
+            # Heal idx 22 PROVIDER_GAP -> now >=20 direct 135m + 15m-healed idx 22 merges & fires!
+            await sqlite_store.record_coverage(
+                key_135,
+                t_135_list[22],
+                t22_end,
+                status="COMPLETE",
+                heal_existing=True,
+            )
+            res_ok = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", non_adj_curr, root_symbol="MES"), tag=None
+            )
+            assert len(res_ok) == 1
+            evts = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+            assert len(evts) == 1
+            assert evts[0].case_type == "CASE_3_MEDIUM_REVERSE"
+            assert evts[0].bar_135m_close_utc == curr_end_23
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_scanner_disable_cleans_up_and_watchdog_recovers_auth_and_rollover(
+    tmp_path: Path,
+) -> None:
+    """Contract: P1-002/P1-003/P2-001/P2-003 disable cleanup, toggle serialization, and watchdog.
+
+    Defect caught: Stale scanner contracts left active on disable, or watchdog skipping retry_login
+    / rollover contract discovery.
+    """
+    state = {"login_ok": False, "suffix": "Z26", "fail_mgc": True}
+    base_now = _et_ts(2026, 11, 16, 9, 46, 0)
+    clock = _MutableClock(base_now)
+    mono_ref = [100.0]
+
+    def rest_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            if not state["login_ok"]:
+                return httpx.Response(503, json={"errorMessage": "Temp auth outage"})
+            return httpx.Response(200, json={"success": True, "token": "jwt-wd-test"})
+        if request.url.path == "/api/Contract/search":
+            body = json.loads(request.content.decode("utf-8"))
+            sym = str(body["searchText"]).upper()
+            if sym == "MGC" and state["fail_mgc"]:
+                return httpx.Response(500, json={"errorMessage": "MGC lookup err"})
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {
+                            "id": f"CON.F.US.{sym}.{state['suffix']}",
+                            "symbolId": f"F.US.{sym}",
+                            "activeContract": True,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200, json={"success": True, "bars": _wire_bars_for_payload(payload)}
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        upstream_max_retries=0,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.02,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+
+    async def ws_factory(*_args: Any, **_kwargs: Any) -> _MockSignalRTransport:
+        return _MockSignalRTransport()
+
+    try:
+        up_http = httpx.AsyncClient(transport=httpx.MockTransport(rest_handler))
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            # Initial login succeeds, then token ages & fails transiently -> can_retry_login=True.
+            state["login_ok"] = True
+            await auth.login("alice", "api-key", live=False)
+            auth._clear_session_state("Simulated refresh outage", clear_credentials=False)
+            assert auth.is_connected is False and auth.can_retry_login is True
+
+            rest = TopstepRestClient(settings, auth, up_http)
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                reconnect_initial_delay_sec=0.01,
+                reconnect_max_delay_sec=0.02,
+            )
+            alert_svc = AlertService(
+                settings,
+                AlertEngine(scanner_enabled=True),
+                sqlite_store,
+                TelegramClient(settings, tg_http),
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                recovery_timeframes=("1m",),
+                on_bar_signal=alert_svc.handle_bar_signal,
+                clock=clock,
+                monotonic_clock=lambda: mono_ref[0],
+                scanner_symbols=("MES", "MGC"),
+                scanner_bootstrap_days=2,
+                scanner_retry_interval_sec=0.5,
+                scanner_rollover_interval_sec=10.0,
+            )
+            alert_svc.set_on_scanner_toggled(live_feed.set_scanner_enabled)
+            await live_feed.start()
+
+            # Watchdog tick triggers retry_login() -> on_auth_connected() -> discovers MES.
+            await live_feed.run_watchdog_tick()
+            for _ in range(100):
+                if (
+                    live_feed.feed_state == "LIVE"
+                    and "CON.F.US.MES.Z26" in live_feed.active_contracts
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            assert set(live_feed.active_contracts) == {"CON.F.US.MES.Z26"}
+            assert "MGC" in live_feed.get_status_snapshot()["scanner"]["symbol_errors"]
+
+            # MGC recovers -> watchdog retries after scanner_retry_interval_sec and picks up MGC.
+            state["fail_mgc"] = False
+            mono_ref[0] += 1.0
+            await live_feed.run_watchdog_tick()
+            for _ in range(100):
+                if "CON.F.US.MGC.Z26" in live_feed.active_contracts:
+                    break
+                await asyncio.sleep(0.01)
+            assert set(live_feed.active_contracts) == {"CON.F.US.MES.Z26", "CON.F.US.MGC.Z26"}
+
+            # Unattended contract rollover Z26 -> H27 after scanner_rollover_interval_sec.
+            state["suffix"] = "H27"
+            mono_ref[0] += 11.0
+            await live_feed.run_watchdog_tick()
+            for _ in range(100):
+                if set(live_feed.active_contracts) == {"CON.F.US.MES.H27", "CON.F.US.MGC.H27"}:
+                    break
+                await asyncio.sleep(0.01)
+            assert set(live_feed.active_contracts) == {"CON.F.US.MES.H27", "CON.F.US.MGC.H27"}
+
+            # Rapid toggle False -> True -> False serializes and leaves zero scanner contracts.
+            await live_feed.set_active_contracts(["CON.F.US.MYM.H27"], live_mode=False)
+            alert_svc.set_scanner_enabled(False)
+            alert_svc.set_scanner_enabled(True)
+            alert_svc.set_scanner_enabled(False)
+            if alert_svc._scanner_toggle_task is not None:
+                await alert_svc._scanner_toggle_task
+
+            snap_off = live_feed.get_status_snapshot()
+            assert snap_off["scanner"]["enabled"] is False
+            assert snap_off["scanner"]["contracts"] == {}
+            assert "CON.F.US.MES.H27" not in live_feed.active_contracts
+            assert "CON.F.US.MGC.H27" not in live_feed.active_contracts
+            assert "CON.F.US.MYM.H27" in live_feed.active_contracts
+            assert snap_off["contracts"]["CON.F.US.MYM.H27"]["scanner_ready"] is False
+
+            # Clearing manual contract and verifying hub stops cleanly when nothing remains.
+            await live_feed.set_active_contracts([], live_mode=False)
+            assert live_feed.active_contracts == ()
+            await live_feed.stop()
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+    finally:
+        sqlite_store.close()

@@ -17,7 +17,6 @@ from app.engine.bt7h_signals import (
     compute_bt7h_event_id,
     format_bt7h_telegram_message,
 )
-from app.engine.indicators import step_trend_magic
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import bucket_bounds, first_bucket_open_at_or_after
 
@@ -308,28 +307,19 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
     )
     assert polluted_snap == clean_snap
 
-    # Cross-check 135m Trend Magic against direct step_trend_magic reference loop.
-    tm_state = None
-    expected_pt = None
-    for b in bars_135m:
-        tm_state, pt = step_trend_magic(tm_state, b)
-        if pt is not None:
-            expected_pt = pt
-    assert expected_pt is not None
-    tm135 = clean_snap.by_timeframe["135m"]
-    assert tm135.tm_value == pytest.approx(expected_pt.value)
-    assert tm135.tm_dir == ("BULL" if expected_pt.is_bull else "BEAR")
-    assert tm135.cci_20 == pytest.approx(expected_pt.cci)
-    assert tm135.atr_5 == pytest.approx(expected_pt.atr)
-    assert tm135.tm_dist_ticks == pytest.approx((curr_135m.close - expected_pt.value) / 0.25)
-    assert tm135.source_bar_close_utc == trigger_close_utc
-    assert tm135.vol_sma20 == pytest.approx(sum(b.volume for b in bars_135m[-20:]) / 20.0)
-
-    # Missing 15m + short (<20) 45m warmup must degrade gracefully to None + quality flags.
+    # Missing 15m + short (<20) stale 45m warmup must degrade gracefully to None + quality flags.
+    sparse_45m_times = [b.time for b in causal_45m[-6:-1]]
+    sparse_45m = [
+        _bar(sparse_45m_times[0], 100.0, 101.0, 99.0, 100.0, 10.0),  # TR=2
+        _bar(sparse_45m_times[1], 100.0, 102.0, 98.0, 100.0, 10.0),  # TR=4
+        _bar(sparse_45m_times[2], 100.0, 102.0, 98.0, 100.0, 10.0),  # TR=4
+        _bar(sparse_45m_times[3], 100.0, 103.0, 97.0, 100.0, 10.0),  # TR=6
+        _bar(sparse_45m_times[4], 100.0, 102.0, 98.0, 100.0, 10.0),  # TR=4 -> ATR5=4.0
+    ]
     sparse_snap = build_mtf_feature_snapshot(
         bars_by_tf={
             "15m": [],
-            "45m": causal_45m[-5:],
+            "45m": sparse_45m,
             "135m": bars_135m,
             "405m": causal_405m,
         },
@@ -345,9 +335,10 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
     assert sparse_snap.quality_flags["missing_15m_bars"] is True
     assert sparse_snap.by_timeframe["45m"].tm_value is None
     assert sparse_snap.by_timeframe["45m"].vol_sma20 is None
-    assert sparse_snap.by_timeframe["45m"].atr_5 is not None
+    assert sparse_snap.by_timeframe["45m"].atr_5 == pytest.approx(4.0)
     assert sparse_snap.quality_flags["warmup_45m_tm"] is True
     assert sparse_snap.quality_flags["warmup_45m_vol_sma20"] is True
+    assert sparse_snap.quality_flags["stale_45m_bar"] is True
 
     # Telegram formatter includes required fields & 4-TF Trend Magic summary.
     event_id = compute_bt7h_event_id(
@@ -384,3 +375,126 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
         event_id,
     ):
         assert token in msg
+
+
+def test_build_mtf_feature_snapshot_hand_derived_metrics_and_wick_symmetry() -> None:
+    """Contract: Snapshot matches hand-derived TM flips, ATR5, vol_ratio, and LOW/HIGH wicks.
+
+    Defect caught: Off-by-one TM flip counter, wrong vol_ratio, or asymmetric wick_ratio math.
+    """
+    start = _et_ts(2026, 11, 2, 18, 0)
+    cur = first_bucket_open_at_or_after(start, "135m")
+    series: list[OHLCVBar] = []
+    for _ in range(19):
+        _, b_end = bucket_bounds(cur, "135m", root_symbol="MES")
+        series.append(_bar(cur, 100.0, 102.0, 98.0, 100.0, volume=50.0))
+        cur = b_end
+
+    # Bar 19 (20th): initial TM point (BULL, up_t=96.0, no flip yet -> tm_bars_since_flip=None)
+    _, end_19 = bucket_bounds(cur, "135m", root_symbol="MES")
+    series.append(_bar(cur, 100.0, 104.0, 100.0, 102.0, volume=50.0))
+    cur = end_19
+    low_zone = _sample_zone("LOW", mid=6000.0)
+    snap_20 = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": series},
+        zone=low_zone,
+        prev_135m=series[-2],
+        curr_135m=series[-1],
+        trigger_close_utc=end_19,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    tm_20 = snap_20.by_timeframe["135m"]
+    assert tm_20.tm_dir == "BULL"
+    assert tm_20.tm_value == pytest.approx(96.0)
+    assert tm_20.atr_5 == pytest.approx(4.0)
+    assert tm_20.cci_20 == pytest.approx(2000.0 / 3.0)
+    assert tm_20.tm_bars_since_flip is None
+    assert tm_20.vol_sma20 == pytest.approx(50.0)
+    assert tm_20.vol_ratio == pytest.approx(1.0)
+    assert tm_20.bar_dir == "BULL"
+
+    # Bar 20 (21st): CCI flips negative -> BEAR flip (tm_bars_since_flip == 0)
+    _, end_20 = bucket_bounds(cur, "135m", root_symbol="MES")
+    series.append(_bar(cur, 100.0, 99.0, 95.0, 97.0, volume=100.0))
+    cur = end_20
+    snap_21 = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": series},
+        zone=low_zone,
+        prev_135m=series[-2],
+        curr_135m=series[-1],
+        trigger_close_utc=end_20,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    tm_21 = snap_21.by_timeframe["135m"]
+    assert tm_21.tm_dir == "BEAR"
+    assert tm_21.tm_value == pytest.approx(96.0)
+    assert tm_21.atr_5 == pytest.approx(4.6)
+    assert tm_21.cci_20 == pytest.approx(-2000.0 / 3.0)
+    assert tm_21.tm_bars_since_flip == 0
+    assert tm_21.vol_sma20 == pytest.approx(52.5)
+    assert tm_21.vol_ratio == pytest.approx(100.0 / 52.5)
+    assert tm_21.bar_dir == "BEAR"
+
+    # Bar 21 (22nd): stays BEAR -> tm_bars_since_flip == 1
+    _, end_21 = bucket_bounds(cur, "135m", root_symbol="MES")
+    series.append(_bar(cur, 97.0, 98.0, 94.0, 96.0, volume=105.0))
+    snap_22 = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": series},
+        zone=low_zone,
+        prev_135m=series[-2],
+        curr_135m=series[-1],
+        trigger_close_utc=end_21,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    tm_22 = snap_22.by_timeframe["135m"]
+    assert tm_22.tm_bars_since_flip == 1
+    assert tm_22.tm_dist_ticks == pytest.approx(0.0)
+    assert tm_22.vol_sma20 == pytest.approx(55.25)
+    assert tm_22.vol_ratio == pytest.approx(105.0 / 55.25)
+
+    # Distinct LOW vs HIGH rejection wick_ratio, body_ratio, sweep_depth_ticks, and zero-range bar.
+    curr_low_trig = _bar(end_21, 5999.0, 6004.0, 5997.0, 6001.0)
+    snap_low = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": series},
+        zone=low_zone,
+        prev_135m=series[-1],
+        curr_135m=curr_low_trig,
+        trigger_close_utc=end_21 + 8100,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert snap_low.zone_width_ticks == pytest.approx(80.0)
+    assert snap_low.sweep_depth_ticks == pytest.approx(12.0)
+    assert snap_low.wick_ratio == pytest.approx(2.0 / 7.0)
+    assert snap_low.body_ratio == pytest.approx(2.0 / 7.0)
+
+    high_zone = _sample_zone("HIGH", mid=6000.0)
+    curr_high_trig = _bar(end_21, 6001.0, 6005.0, 5997.0, 5998.0)
+    snap_high = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": series},
+        zone=high_zone,
+        prev_135m=series[-1],
+        curr_135m=curr_high_trig,
+        trigger_close_utc=end_21 + 8100,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert snap_high.sweep_depth_ticks == pytest.approx(20.0)
+    assert snap_high.wick_ratio == pytest.approx(0.5)
+    assert snap_high.body_ratio == pytest.approx(3.0 / 8.0)
+
+    zero_range = _bar(end_21, 6000.0, 6000.0, 6000.0, 6000.0)
+    snap_zero = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": series},
+        zone=low_zone,
+        prev_135m=series[-1],
+        curr_135m=zero_range,
+        trigger_close_utc=end_21 + 8100,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert snap_zero.wick_ratio == pytest.approx(0.0)
+    assert snap_zero.body_ratio == pytest.approx(0.0)

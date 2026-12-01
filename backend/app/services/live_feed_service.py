@@ -41,6 +41,7 @@ from app.engine.session_calendar import (
     timeframe_seconds,
 )
 from app.security import redact_secrets
+from app.services.history_service import HistoryBackfillService
 from app.services.ws_broadcaster import WsBroadcaster
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import CoverageStatus, QualityIssueInput, SqliteStore
@@ -101,6 +102,7 @@ class ContractFeedRuntime:
     subscribed_at_utc: int | None = None
     coverage_heal_seq: int = 0
     last_135m_close_utc: int | None = None
+    scanner_bootstrapped: bool = False
 
 
 class LiveFeedService:
@@ -126,6 +128,10 @@ class LiveFeedService:
         max_ws_contracts: int = 16,
         scanner_symbols: Sequence[str] = ("MES", "MNQ", "MYM", "MGC"),
         scanner_enabled: bool | None = None,
+        history_service: HistoryBackfillService | None = None,
+        scanner_bootstrap_days: int = 90,
+        scanner_retry_interval_sec: float = 30.0,
+        scanner_rollover_interval_sec: float = 3600.0,
     ) -> None:
         self._settings = settings
         self._auth = auth_service
@@ -177,6 +183,13 @@ class LiveFeedService:
         )
         self._scanner_contracts: dict[str, str] = {}
         self._scanner_symbol_errors: dict[str, str] = {}
+        self._history_service = history_service
+        self._scanner_bootstrap_days = max(1, min(int(scanner_bootstrap_days), 365))
+        self._scanner_retry_interval_sec = max(0.05, float(scanner_retry_interval_sec))
+        self._scanner_rollover_interval_sec = max(0.1, float(scanner_rollover_interval_sec))
+        self._scanner_lock = asyncio.Lock()
+        self._scanner_generation = 0
+        self._last_scanner_refresh_mono: float | None = None
         self._feed_state: FeedState = "DISCONNECTED"
         self._last_event_monotonic: float | None = None
         self._recovery_duration_ms: int | None = None
@@ -435,33 +448,123 @@ class LiveFeedService:
         *,
         live_mode: bool | None = None,
     ) -> dict[str, str]:
-        """Resolve front scanner contracts via REST and register them via set_active_contracts."""
-        if not self._scanner_enabled or not self._auth.is_connected or not self._scanner_symbols:
-            return {}
-        eff_live = self._auth.live if live_mode is None else bool(live_mode)
-        resolved, errors = await self._resolve_scanner_contracts_map(eff_live)
-        self._scanner_symbol_errors = errors
+        """Resolve front scanner contracts via REST and register them atomically."""
+        async with self._scanner_lock:
+            if (
+                not self._scanner_enabled
+                or not self._auth.is_connected
+                or not self._scanner_symbols
+            ):
+                return {}
+            eff_live = self._auth.live if live_mode is None else bool(live_mode)
+            if self._auth.live != eff_live:
+                return {}
+            expected_scanner_gen = self._scanner_generation
+            expected_feed_gen = self._generation
 
-        prev_scanner_ids = set(self._scanner_contracts.keys())
-        if not resolved and not prev_scanner_ids:
-            return {}
+            resolved, errors = await self._resolve_scanner_contracts_map(eff_live)
+            if (
+                self._scanner_generation != expected_scanner_gen
+                or self._generation != expected_feed_gen
+                or not self._scanner_enabled
+                or not self._auth.is_connected
+                or self._auth.live != eff_live
+            ):
+                return {}
 
-        manual_ids = self._explicit_contracts - prev_scanner_ids
-        merged: list[tuple[str, str | None]] = [
-            (cid, None) for cid in sorted(manual_ids) if cid not in resolved
-        ]
-        merged.extend((cid, sym) for cid, sym in resolved.items())
-        self._scanner_contracts = dict(resolved)
-        await self.set_active_contracts(merged, live_mode=eff_live)
-        return dict(resolved)
+            self._scanner_symbol_errors = errors
+            self._last_scanner_refresh_mono = self._mono_clock()
+
+            async with self._hub_lifecycle_lock:
+                prev_scanner_ids = set(self._scanner_contracts.keys())
+                if not resolved and not prev_scanner_ids:
+                    return {}
+
+                manual_ids = self._explicit_contracts - prev_scanner_ids
+                merged: list[tuple[str, str | None]] = [
+                    (cid, None) for cid in sorted(manual_ids) if cid not in resolved
+                ]
+                merged.extend((cid, sym) for cid, sym in resolved.items())
+                self._scanner_contracts = dict(resolved)
+                added_or_mode_changed, removed, added_cids = (
+                    self._apply_explicit_contracts_locked(
+                        merged,
+                        eff_live=eff_live,
+                    )
+                )
+
+                await self._hub.update_contracts(
+                    list(self._contracts.keys()), live_mode=eff_live
+                )
+                if added_cids and (
+                    self._hub.is_connected or self._last_connected_utc is not None
+                ):
+                    ack_ts = self._clock()
+                    for cid in added_cids:
+                        if cid in self._contracts:
+                            self._contracts[cid].subscribed_at_utc = ack_ts
+
+                needs_bootstrap = any(
+                    not self._contracts[cid].scanner_bootstrapped
+                    for cid in resolved
+                    if cid in self._contracts
+                )
+                if (
+                    self._running
+                    and self._settings.signalr_enabled
+                    and self._auth.is_connected
+                    and self._contracts
+                ):
+                    if not self._hub.is_connected:
+                        self._hub.start()
+                    elif (
+                        added_or_mode_changed or removed or needs_bootstrap
+                    ) and not self._hub.has_pending_subscriptions:
+                        await self.trigger_recovery()
+                self._recompute_aggregate_state()
+                self._broadcast_status()
+                return dict(resolved)
 
     async def set_scanner_enabled(self, enabled: bool) -> dict[str, str]:
-        """Update background scanner enabled flag and resolve contracts when connected."""
-        self._scanner_enabled = bool(enabled)
-        if self._scanner_enabled and self._auth.is_connected:
-            return await self.resolve_and_register_scanner_contracts(live_mode=self._auth.live)
-        self._broadcast_status()
-        return {}
+        """Toggle background scanner enabled state, subscribing or cleaning up scanner contracts."""
+        eff_enabled = bool(enabled)
+        self._scanner_generation += 1
+        self._scanner_enabled = eff_enabled
+        if eff_enabled:
+            if self._auth.is_connected:
+                return await self.resolve_and_register_scanner_contracts(live_mode=self._auth.live)
+            self._broadcast_status()
+            return {}
+
+        async with self._scanner_lock:
+            if self._scanner_enabled:
+                return {}
+            async with self._hub_lifecycle_lock:
+                prev_scanner_ids = set(self._scanner_contracts.keys())
+                self._scanner_contracts.clear()
+                self._scanner_symbol_errors.clear()
+                self._last_scanner_refresh_mono = None
+                if prev_scanner_ids:
+                    manual_ids = self._explicit_contracts - prev_scanner_ids
+                    self._apply_explicit_contracts_locked(
+                        [(cid, None) for cid in sorted(manual_ids)],
+                        eff_live=self._auth.live,
+                    )
+                    await self._hub.update_contracts(
+                        list(self._contracts.keys()),
+                        live_mode=self._auth.live,
+                    )
+                    hub_task = getattr(self._hub, "_task", None)
+                    hub_active = self._hub.is_connected or (
+                        hub_task is not None and not hub_task.done()
+                    )
+                    if not self._contracts and hub_active:
+                        await self._hub.stop()
+                        self._feed_state = "DISCONNECTED"
+                    else:
+                        self._recompute_aggregate_state()
+                self._broadcast_status()
+                return {}
 
     @staticmethod
     def _validate_ws_contract_id(contract_id: str) -> str:
@@ -661,77 +764,102 @@ class LiveFeedService:
         if not self._running:
             await self.start()
 
-        new_live = self._auth.live
-        mode_changed = any(c.live_mode != new_live for c in self._contracts.values()) or (
-            self._hub.live_mode != new_live
-        )
-        prev_scanner_ids = set(self._scanner_contracts.keys())
+        async with self._scanner_lock:
+            self._scanner_generation += 1
+            expected_scanner_gen = self._scanner_generation
+            new_live = self._auth.live
+            mode_changed = any(c.live_mode != new_live for c in self._contracts.values()) or (
+                self._hub.live_mode != new_live
+            )
+            prev_scanner_ids = set(self._scanner_contracts.keys())
 
-        if mode_changed:
-            self._bump_generation_and_cancel_live_tasks()
-            if self._recovery_task is not None and not self._recovery_task.done():
-                self._recovery_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._recovery_task
-            self._recovery_task = None
-            self._reset_recovery_queue()
-            for task in list(self._live_tick_tasks):
-                if not task.done():
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-            self._live_tick_tasks.clear()
-            self._live_persist_worker_task = None
-            self._live_persist_busy = False
-            self._scanner_contracts.clear()
-            for cid, c_state in list(self._contracts.items()):
-                self._aggregator.reset_contract(cid)
-                self._contracts[cid] = ContractFeedRuntime(
-                    contract_id=cid,
-                    live_mode=new_live,
-                    root_symbol=c_state.root_symbol,
-                    state="DISCONNECTED",
-                )
-            self._last_connected_utc = None
-
-        scanner_changed = False
-        if self._scanner_enabled and self._auth.is_connected and self._scanner_symbols:
-            resolved_scanner, errors = await self._resolve_scanner_contracts_map(new_live)
-            self._scanner_symbol_errors = errors
-            if resolved_scanner or prev_scanner_ids:
-                manual_ids = self._explicit_contracts - prev_scanner_ids
-                merged: list[tuple[str, str | None]] = [
-                    (cid, None) for cid in sorted(manual_ids) if cid not in resolved_scanner
-                ]
-                merged.extend((cid, sym) for cid, sym in resolved_scanner.items())
-                async with self._hub_lifecycle_lock:
-                    self._scanner_contracts = dict(resolved_scanner)
-                    added_or_mode_changed, removed, _ = self._apply_explicit_contracts_locked(
-                        merged,
-                        eff_live=new_live,
-                    )
-                    scanner_changed = added_or_mode_changed or bool(removed)
-
-        if not self._settings.signalr_enabled or not self._auth.is_connected or not self._contracts:
-            if mode_changed or scanner_changed:
-                await self._hub.update_contracts(list(self._contracts.keys()), live_mode=new_live)
-                self._broadcast_status()
-            return
-
-        if not self._hub.is_connected:
-            await self._hub.update_contracts(list(self._contracts.keys()), live_mode=new_live)
-            self._hub.start()
-        else:
-            if not mode_changed:
-                self._bump_generation_and_cancel_live_tasks()
-            self._transition_all_contracts("RECOVERING")
             if mode_changed:
+                self._bump_generation_and_cancel_live_tasks()
+                if self._recovery_task is not None and not self._recovery_task.done():
+                    self._recovery_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self._recovery_task
+                self._recovery_task = None
+                self._reset_recovery_queue()
+                for task in list(self._live_tick_tasks):
+                    if not task.done():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                self._live_tick_tasks.clear()
+                self._live_persist_worker_task = None
+                self._live_persist_busy = False
+                self._scanner_contracts.clear()
+                self._scanner_symbol_errors.clear()
+                self._last_scanner_refresh_mono = None
+                for cid, c_state in list(self._contracts.items()):
+                    self._aggregator.reset_contract(cid)
+                    self._contracts[cid] = ContractFeedRuntime(
+                        contract_id=cid,
+                        live_mode=new_live,
+                        root_symbol=c_state.root_symbol,
+                        state="DISCONNECTED",
+                    )
+                self._last_connected_utc = None
+
+            scanner_changed = False
+            if self._scanner_enabled and self._auth.is_connected and self._scanner_symbols:
+                resolved_scanner, errors = await self._resolve_scanner_contracts_map(new_live)
+                if (
+                    self._scanner_generation != expected_scanner_gen
+                    or not self._running
+                    or not self._auth.is_connected
+                    or self._auth.live != new_live
+                ):
+                    return
+                self._scanner_symbol_errors = errors
+                self._last_scanner_refresh_mono = self._mono_clock()
+                if self._scanner_enabled and (resolved_scanner or prev_scanner_ids):
+                    manual_ids = self._explicit_contracts - prev_scanner_ids
+                    merged: list[tuple[str, str | None]] = [
+                        (cid, None) for cid in sorted(manual_ids) if cid not in resolved_scanner
+                    ]
+                    merged.extend((cid, sym) for cid, sym in resolved_scanner.items())
+                    async with self._hub_lifecycle_lock:
+                        self._scanner_contracts = dict(resolved_scanner)
+                        added_or_mode_changed, removed, _ = (
+                            self._apply_explicit_contracts_locked(
+                                merged,
+                                eff_live=new_live,
+                            )
+                        )
+                        scanner_changed = added_or_mode_changed or bool(removed)
+
+            if (
+                not self._settings.signalr_enabled
+                or not self._auth.is_connected
+                or not self._contracts
+            ):
+                if mode_changed or scanner_changed:
+                    await self._hub.update_contracts(
+                        list(self._contracts.keys()), live_mode=new_live
+                    )
+                    self._broadcast_status()
+                return
+
+            if not self._hub.is_connected:
                 await self._hub.update_contracts(list(self._contracts.keys()), live_mode=new_live)
-            elif scanner_changed:
-                await self._hub.update_contracts(list(self._contracts.keys()), live_mode=new_live)
-                if not self._hub.has_pending_subscriptions:
-                    await self.trigger_recovery()
+                self._hub.start()
             else:
-                await self._hub.trigger_reconnect()
+                if not mode_changed:
+                    self._bump_generation_and_cancel_live_tasks()
+                self._transition_all_contracts("RECOVERING")
+                if mode_changed:
+                    await self._hub.update_contracts(
+                        list(self._contracts.keys()), live_mode=new_live
+                    )
+                elif scanner_changed:
+                    await self._hub.update_contracts(
+                        list(self._contracts.keys()), live_mode=new_live
+                    )
+                    if not self._hub.has_pending_subscriptions:
+                        await self.trigger_recovery()
+                else:
+                    await self._hub.trigger_reconnect()
 
     async def on_auth_disconnected(self) -> None:
         """Stop active SignalR and recovery tasks when TopstepX auth disconnects."""
@@ -741,6 +869,7 @@ class LiveFeedService:
         """Stop SignalR, recovery tasks, and watchdog cleanly on shutdown or disconnect."""
         self._stopping = True
         self._running = False
+        self._scanner_generation += 1
         self._auth_retry_pending = False
         self._bump_generation_and_cancel_live_tasks()
         if self._watchdog_task is not None and not self._watchdog_task.done():
@@ -2157,12 +2286,170 @@ class LiveFeedService:
                 self._broadcaster.publish_bar(recon_htf.open_bar)
         return recovered_any_closed
 
+    async def _bootstrap_scanner_15m_history(
+        self,
+        *,
+        cid: str,
+        c_state: ContractFeedRuntime,
+        eff_now: int,
+        expected_gen: int,
+        expected_scanner_gen: int,
+    ) -> bool:
+        """Backfill causal 15m history for scanner contracts before marking ready."""
+        self._ensure_generation(expected_gen)
+        if (
+            self._scanner_generation != expected_scanner_gen
+            or not self._running
+            or not self._scanner_enabled
+            or not self._auth.is_connected
+            or self._auth.live != c_state.live_mode
+        ):
+            return False
+
+        bootstrap_start = max(
+            DEFAULT_MIN_BAR_TIMESTAMP,
+            eff_now - self._scanner_bootstrap_days * 86400,
+        )
+        closed_15m_end = latest_closed_bucket_end_utc(
+            eff_now, "15m", root_symbol=c_state.root_symbol
+        )
+        if closed_15m_end <= bootstrap_start:
+            return False
+
+        key_15m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
+        if self._history_service is not None:
+            hist_res = await self._history_service.sync_and_read_bars(
+                contract_id=cid,
+                live=c_state.live_mode,
+                timeframe="15m",
+                start_ts=bootstrap_start,
+                end_ts=closed_15m_end,
+                include_partial=False,
+                root_symbol=c_state.root_symbol,
+                now_utc=eff_now,
+                allow_upstream=True,
+            )
+            self._ensure_generation(expected_gen)
+            bars_15m = hist_res.bars
+        else:
+            missing_ranges = await self._sqlite.compute_missing_ranges(
+                key_15m, bootstrap_start, closed_15m_end
+            )
+            self._ensure_generation(expected_gen)
+            for r_start, r_end in missing_ranges:
+                if (
+                    self._scanner_generation != expected_scanner_gen
+                    or not self._running
+                    or not self._scanner_enabled
+                    or not self._auth.is_connected
+                    or self._auth.live != c_state.live_mode
+                ):
+                    return False
+                page_res = await asyncio.wait_for(
+                    self._rest.retrieve_bars_paginated(
+                        contract_id=cid,
+                        live=c_state.live_mode,
+                        timeframe="15m",
+                        start_ts=r_start,
+                        end_ts=r_end,
+                        include_partial_bar=False,
+                        root_symbol=c_state.root_symbol,
+                    ),
+                    timeout=self._settings.history_backfill_timeout_sec,
+                )
+                self._ensure_generation(expected_gen)
+                valid_bars, issues = self._validate_rest_bars(
+                    page_res.raw_bars,
+                    key=key_15m,
+                    tf="15m",
+                    eff_now=eff_now,
+                    eff_root=c_state.root_symbol,
+                    interval_start=r_start,
+                    interval_end=r_end,
+                )
+                await self._parquet.upsert_bars(
+                    key_15m,
+                    valid_bars,
+                    root_symbol=c_state.root_symbol,
+                    now_utc=eff_now,
+                )
+                self._ensure_generation(expected_gen)
+                if issues:
+                    await self._sqlite.record_quality_issues(key_15m, issues)
+                    await self._record_coverage_locked(
+                        key_15m,
+                        r_start,
+                        r_end,
+                        status="CORRUPTED",
+                        expected_gen=expected_gen,
+                        quarantined_count=len(issues),
+                        truncated=page_res.truncated,
+                        provider_gap=page_res.provider_gap,
+                    )
+                elif page_res.truncated:
+                    await self._record_coverage_locked(
+                        key_15m,
+                        r_start,
+                        r_end,
+                        status="TRUNCATED",
+                        expected_gen=expected_gen,
+                        truncated=True,
+                        provider_gap=page_res.provider_gap,
+                    )
+                elif page_res.provider_gap:
+                    await self._record_coverage_locked(
+                        key_15m,
+                        r_start,
+                        r_end,
+                        status="PROVIDER_GAP",
+                        expected_gen=expected_gen,
+                        provider_gap=True,
+                    )
+                else:
+                    await self._record_coverage_locked(
+                        key_15m,
+                        r_start,
+                        r_end,
+                        status="COMPLETE",
+                        expected_gen=expected_gen,
+                        c_state=c_state,
+                        increment_heal_seq=True,
+                        heal_existing=True,
+                    )
+            bars_15m = await self._parquet.read_bars(
+                key_15m,
+                start_ts=bootstrap_start,
+                end_ts=closed_15m_end,
+                include_provisional=False,
+            )
+
+        self._ensure_generation(expected_gen)
+        if (
+            self._scanner_generation != expected_scanner_gen
+            or not self._running
+            or not self._scanner_enabled
+            or not self._auth.is_connected
+            or self._auth.live != c_state.live_mode
+        ):
+            return False
+
+        direct_405 = await self._parquet.read_bars(
+            StorageDatasetKey("topstepx", c_state.live_mode, cid, "405m"),
+            end_ts=eff_now,
+            include_provisional=False,
+        )
+        self._ensure_generation(expected_gen)
+        ready = len(bars_15m) >= 54 or len(direct_405) >= 2
+        c_state.scanner_bootstrapped = ready
+        return ready
+
     async def _run_recovery(self, *, now_utc: int | None = None) -> None:
         started_mono = self._mono_clock()
         eff_now = now_utc if now_utc is not None else self._clock()
         if self._last_connected_utc is None:
             self._last_connected_utc = eff_now
         recovery_gen = self._generation
+        recovery_scanner_gen = self._scanner_generation
         prior_tasks = [t for t in self._live_tick_tasks if not t.done()]
         for t in prior_tasks:
             t.cancel()
@@ -2257,6 +2544,27 @@ class LiveFeedService:
                         cid,
                         c_state.last_error,
                     )
+
+                self._ensure_generation(recovery_gen)
+                if cid in self._scanner_contracts and self._scanner_enabled:
+                    try:
+                        await self._bootstrap_scanner_15m_history(
+                            cid=cid,
+                            c_state=c_state,
+                            eff_now=eff_now,
+                            expected_gen=recovery_gen,
+                            expected_scanner_gen=recovery_scanner_gen,
+                        )
+                    except (asyncio.CancelledError, _StaleGenerationAbort):
+                        raise
+                    except Exception as exc:
+                        c_state.scanner_bootstrapped = False
+                        safe_boot_err = self._redact(str(exc) or type(exc).__name__)
+                        logger.warning(
+                            "Scanner 15m bootstrap failed for %s: %s",
+                            cid,
+                            safe_boot_err,
+                        )
 
                 self._ensure_generation(recovery_gen)
                 if recovered_closed and self._broadcaster is not None:
@@ -3135,10 +3443,11 @@ class LiveFeedService:
                             0.01, self._settings.signalr_reconnect_initial_delay_sec
                         )
                         self._last_error = None
-                        if self._contracts and self._settings.signalr_enabled:
-                            self._hub.start()
-                        self._recompute_aggregate_state()
-                        self._broadcast_status()
+                        self._last_scanner_refresh_mono = None
+                        await self.on_auth_connected()
+                        if not self._contracts:
+                            self._recompute_aggregate_state()
+                            self._broadcast_status()
                         return
                     except (UpstreamTimeoutError, UpstreamHTTPError) as exc:
                         self._last_error = self._redact(str(exc) or type(exc).__name__)
@@ -3223,6 +3532,7 @@ class LiveFeedService:
                 )
                 self._bump_generation_and_cancel_live_tasks()
                 self._transition_all_contracts("RECOVERING")
+                self._last_scanner_refresh_mono = None
                 await self._hub.trigger_reconnect()
             except (UpstreamTimeoutError, UpstreamHTTPError) as exc:
                 self._last_error = self._redact(str(exc) or type(exc).__name__)
@@ -3253,6 +3563,32 @@ class LiveFeedService:
             self._reset_recovery_queue()
             self._transition_all_contracts("RECOVERING")
             self._start_recovery_task()
+
+        if (
+            self._auth.is_connected
+            and self._scanner_enabled
+            and self._scanner_symbols
+            and self._feed_state != "RECOVERING"
+        ):
+            has_unready_scanner = (
+                bool(self._scanner_symbol_errors)
+                or not self._scanner_contracts
+                or any(
+                    not self._contracts[cid].scanner_bootstrapped
+                    for cid in self._scanner_contracts
+                    if cid in self._contracts
+                )
+            )
+            refresh_interval = (
+                self._scanner_retry_interval_sec
+                if has_unready_scanner
+                else self._scanner_rollover_interval_sec
+            )
+            if (
+                self._last_scanner_refresh_mono is None
+                or (now_mono - self._last_scanner_refresh_mono) >= refresh_interval
+            ):
+                await self.resolve_and_register_scanner_contracts(live_mode=self._auth.live)
 
     async def _watchdog_loop(self) -> None:
         while self._running:
@@ -3286,8 +3622,8 @@ class LiveFeedService:
         contracts_summary: dict[str, dict[str, Any]] = {}
         scanner_contracts_summary: dict[str, dict[str, Any]] = {}
         for cid, c in sorted(self._contracts.items()):
-            is_scanner = cid in self._scanner_contracts
-            scanner_ready = is_scanner and c.state == "LIVE"
+            is_scanner = self._scanner_enabled and cid in self._scanner_contracts
+            scanner_ready = is_scanner and c.state == "LIVE" and c.scanner_bootstrapped
             contracts_summary[cid] = {
                 "contract_id": c.contract_id,
                 "live_mode": c.live_mode,
