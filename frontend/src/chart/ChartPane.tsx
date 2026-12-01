@@ -93,8 +93,13 @@ import { ChartSettingsDialog } from "./ChartSettingsDialog";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
 import {
   DEFAULT_CHART_SETTINGS,
+  MAX_HISTORY_LOOKBACK_DAYS,
+  MIN_HISTORY_LOOKBACK_DAYS,
   formatChartTimestamp,
   formatTickMarkTimestamp,
+  normalizeHistoryLookbackDays,
+  resolveDefaultLookbackDaysForTimeframe,
+  resolveEffectiveLookbackDays,
   resolvePrecisionFormat,
   useChartSettingsStore,
   type ChartCrosshairStyle,
@@ -595,8 +600,17 @@ export function ChartPane({
 
   const chartSettings = useChartSettingsStore((s) => s.settings);
   const hideBarMarks = useChartSettingsStore((s) => s.hideBarMarks);
+  const historyLookbackDays = useChartSettingsStore((s) => s.historyLookbackDays);
   const chartTemplates = useChartSettingsStore((s) => s.templates);
   const customTimeframes = useChartSettingsStore((s) => s.customTimeframes);
+  const effectiveLookbackDays = resolveEffectiveLookbackDays(pane.timeframe, historyLookbackDays);
+  const defaultLookbackDays = resolveDefaultLookbackDaysForTimeframe(pane.timeframe);
+  const [lookbackDraft, setLookbackDraft] = useState<string>(() =>
+    historyLookbackDays === null ? "" : String(historyLookbackDays),
+  );
+  useEffect(() => {
+    setLookbackDraft(historyLookbackDays === null ? "" : String(historyLookbackDays));
+  }, [historyLookbackDays]);
   const chartSettingsRef = useRef<ChartSettings>(chartSettings);
   chartSettingsRef.current = chartSettings;
   const isActiveRef = useRef(isActive);
@@ -2601,6 +2615,7 @@ export function ChartPane({
         contract_id: resolvedContractId,
         timeframe: pane.timeframe,
         live: pane.live_mode,
+        ...(effectiveLookbackDays !== undefined ? { days: effectiveLookbackDays } : {}),
         include_partial: true,
         root_symbol: pane.root_symbol,
       },
@@ -2772,6 +2787,7 @@ export function ChartPane({
     applyLiveBarUpdate,
     contractId,
     coordinator,
+    effectiveLookbackDays,
     pane.live_mode,
     pane.pane_id,
     pane.playback_mode,
@@ -3723,6 +3739,77 @@ export function ChartPane({
             </div>
           </div>
           <span className="chart-pane__contract">{contractId ?? "Unresolved"}</span>
+          <div
+            className="chart-pane__lookback"
+            role="group"
+            aria-label={`${pane.pane_id} history lookback`}
+          >
+            <label className="chart-pane__lookback-label">
+              <span>Lookback</span>
+              <input
+                type="number"
+                min={MIN_HISTORY_LOOKBACK_DAYS}
+                max={MAX_HISTORY_LOOKBACK_DAYS}
+                step={1}
+                aria-label={`${pane.pane_id} lookback days`}
+                placeholder={String(defaultLookbackDays)}
+                value={lookbackDraft}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setLookbackDraft(raw);
+                  const trimmed = raw.trim();
+                  if (trimmed === "") {
+                    return;
+                  }
+                  if (/^\d+$/.test(trimmed)) {
+                    const parsed = normalizeHistoryLookbackDays(Number(trimmed));
+                    if (parsed !== null) {
+                      useChartSettingsStore.getState().setHistoryLookbackDays(parsed);
+                    }
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = lookbackDraft.trim();
+                  if (trimmed === "") {
+                    if (historyLookbackDays !== null) {
+                      useChartSettingsStore.getState().setHistoryLookbackDays(null);
+                    }
+                    return;
+                  }
+                  const parsed = /^\d+$/.test(trimmed)
+                    ? normalizeHistoryLookbackDays(Number(trimmed))
+                    : null;
+                  if (parsed !== null) {
+                    useChartSettingsStore.getState().setHistoryLookbackDays(parsed);
+                  } else {
+                    setLookbackDraft(
+                      historyLookbackDays === null ? "" : String(historyLookbackDays),
+                    );
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <span>d</span>
+            </label>
+            <button
+              type="button"
+              className="chart-pane__tf-btn"
+              aria-label={`${pane.pane_id} lookback auto`}
+              aria-pressed={historyLookbackDays === null}
+              disabled={historyLookbackDays === null}
+              title={`Reset lookback to Auto (${defaultLookbackDays}d)`}
+              onClick={() => {
+                setLookbackDraft("");
+                useChartSettingsStore.getState().setHistoryLookbackDays(null);
+              }}
+            >
+              Auto
+            </button>
+          </div>
         </div>
         <div className="chart-pane__controls">
           {qualityWarning !== null && (

@@ -44,11 +44,25 @@ class ChartSettingsStateRequest(BaseModel):
     custom_timeframes: list[str] = Field(default_factory=list)
     crosshair_magnet_locked: bool = False
     hide_bar_marks: bool = False
+    history_lookback_days: int | None = None
 
     @field_validator("settings")
     @classmethod
     def _validate_settings(cls, value: dict[str, Any]) -> dict[str, Any]:
         return _validate_json_dict(value, "settings")
+
+    @field_validator("history_lookback_days", mode="before")
+    @classmethod
+    def _validate_history_lookback_days(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                "history_lookback_days must be an integer between 1 and 365, or null"
+            )
+        if not (1 <= value <= 365):
+            raise ValueError("history_lookback_days must be between 1 and 365")
+        return value
 
     @field_validator("custom_timeframes")
     @classmethod
@@ -87,6 +101,15 @@ class ChartSettingTemplateUpsertRequest(BaseModel):
         return _validate_json_dict(value, "settings")
 
 
+def _extract_valid_lookback_days(pref: dict[str, Any] | None) -> int | None:
+    if not isinstance(pref, dict):
+        return None
+    raw = pref.get("history_lookback_days")
+    if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 365:
+        return raw
+    return None
+
+
 def _format_state_response(
     pref: dict[str, Any] | None,
     templates: list[dict[str, Any]],
@@ -108,6 +131,7 @@ def _format_state_response(
             if isinstance(pref, dict)
             else False
         ),
+        "history_lookback_days": _extract_valid_lookback_days(pref),
         "templates": templates,
     }
 
@@ -130,11 +154,18 @@ async def put_chart_settings_state(
     sqlite_store: Annotated[SqliteStore, Depends(_get_sqlite_store)],
 ) -> dict[str, Any]:
     """Persist chart settings, custom intervals, and UI flags in SQLite."""
+    existing = await sqlite_store.get_user_preference(_PREF_KEY)
+    eff_lookback_days = (
+        body.history_lookback_days
+        if "history_lookback_days" in body.model_fields_set
+        else _extract_valid_lookback_days(existing)
+    )
     payload = {
         "settings": body.settings,
         "custom_timeframes": body.custom_timeframes,
         "crosshair_magnet_locked": body.crosshair_magnet_locked,
         "hide_bar_marks": body.hide_bar_marks,
+        "history_lookback_days": eff_lookback_days,
     }
     saved = await sqlite_store.upsert_user_preference(_PREF_KEY, payload)
     templates = await sqlite_store.list_chart_setting_templates()

@@ -24,7 +24,17 @@ from app.engine.session_calendar import (
     normalize_timeframe,
 )
 
-DEFAULT_AGGREGATION_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1d")
+DEFAULT_AGGREGATION_TIMEFRAMES: tuple[str, ...] = (
+    "1m",
+    "5m",
+    "15m",
+    "45m",
+    "1h",
+    "135m",
+    "4h",
+    "405m",
+    "1d",
+)
 
 
 @dataclass(frozen=True)

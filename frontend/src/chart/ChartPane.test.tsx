@@ -366,6 +366,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     useReplayStore.getState().reset();
     useAgentStore.getState().reset();
     useChartSettingsStore.getState().resetSettings();
+    useChartSettingsStore.getState().setHistoryLookbackDays(null);
     candleApplyOptionsMock.mockReset();
     volumeApplyOptionsMock.mockReset();
     chartPriceScaleApplyOptionsMock.mockReset();
@@ -396,6 +397,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     useDrawingStore.getState().reset();
     useAgentStore.getState().reset();
     useChartSettingsStore.getState().resetSettings();
+    useChartSettingsStore.getState().setHistoryLookbackDays(null);
     timeToIndexImpl = undefined;
     vi.unstubAllGlobals();
   });
@@ -5940,5 +5942,149 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
         },
       },
     });
+  });
+
+  it("subscribes to live WS updates without Hist only banner for 45m, 135m, and 405m and defaults to 90d lookback (WP1)", async () => {
+    /**
+     * Contract: Panes on 45m, 135m, and 405m in matching feed mode subscribe via wsClient,
+     * receive live WS bar updates without showing "Hist only (... no live feed)", and request
+     * extended 90-day lookback by default.
+     * Defect caught: Custom BT_7H timeframes stuck in historical-only mode or capped at 14 days.
+     */
+    for (const tf of ["45m", "135m", "405m"] as const) {
+      fetchBarsMock.mockReset();
+      fetchBarsMock.mockResolvedValue(
+        makeBarsResponse("CON.F.US.MES.Z26", [makeBar(1000, 6000)]),
+      );
+      const coordinator = new PaneFetchCoordinator();
+      const fakeWs = createFakeWsClient();
+      const pane: PaneConfig = {
+        pane_id: `pane-${tf}`,
+        root_symbol: "MES",
+        timeframe: tf,
+        live_mode: false,
+        playback_mode: "live",
+      };
+
+      const { unmount } = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+
+      expect(fakeWs.subscribe).toHaveBeenCalledWith("CON.F.US.MES.Z26", tf);
+      expect(screen.queryByText(/Hist only/i)).toBeNull();
+      expect(fetchBarsMock).toHaveBeenCalledTimes(1);
+      expect(fetchBarsMock.mock.calls[0]![0]).toMatchObject({
+        contract_id: "CON.F.US.MES.Z26",
+        timeframe: tf,
+        days: 90,
+      });
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText("1 bars")).toBeTruthy();
+
+      act(() => {
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          timeframe: tf,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: makeBar(2000, 6012, false, 40),
+        });
+      });
+
+      expect(candleUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ time: 2000, close: 6012 }),
+      );
+      unmount();
+    }
+  });
+
+  it("updates /api/bars days query when user adjusts lookback input and resets cleanly on Auto (WP1)", async () => {
+    /**
+     * Contract: Adjusting the pane lookback days input updates chartSettingsStore.historyLookbackDays,
+     * re-fetches bars with the chosen days parameter, ignores out-of-range edits, and resets to
+     * smart default on Auto click.
+     * Defect caught: UI lookback input disconnected from fetchBars query or accepting invalid bounds.
+     */
+    useChartSettingsStore.getState().reset();
+    fetchBarsMock.mockResolvedValue(
+      makeBarsResponse("CON.F.US.MES.Z26", [makeBar(1000, 6000)]),
+    );
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.Z26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchBarsMock.mock.calls[0]![0]).toMatchObject({ timeframe: "405m", days: 90 });
+
+    const lookbackInput = screen.getByRole("spinbutton", {
+      name: "pane-1 lookback days",
+    }) as HTMLInputElement;
+    const autoBtn = screen.getByRole("button", {
+      name: "pane-1 lookback auto",
+    }) as HTMLButtonElement;
+    expect(autoBtn.disabled).toBe(true);
+
+    // Out-of-range value (366) must not mutate store or fire fetchBars.
+    const callsBeforeInvalid = fetchBarsMock.mock.calls.length;
+    await act(async () => {
+      fireEvent.change(lookbackInput, { target: { value: "366" } });
+      await Promise.resolve();
+    });
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
+    expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeInvalid);
+
+    // Valid value (180) updates store and triggers fetchBars with days: 180.
+    await act(async () => {
+      fireEvent.change(lookbackInput, { target: { value: "180" } });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(180);
+    expect(autoBtn.disabled).toBe(false);
+    const lastCall = fetchBarsMock.mock.calls[fetchBarsMock.mock.calls.length - 1]![0];
+    expect(lastCall).toMatchObject({ timeframe: "405m", days: 180 });
+
+    // Clicking Auto resets historyLookbackDays to null and reverts fetchBars days back to 90.
+    await act(async () => {
+      fireEvent.click(autoBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
+    expect(autoBtn.disabled).toBe(true);
+    const resetCall = fetchBarsMock.mock.calls[fetchBarsMock.mock.calls.length - 1]![0];
+    expect(resetCall).toMatchObject({ timeframe: "405m", days: 90 });
   });
 });

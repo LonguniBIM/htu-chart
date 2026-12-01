@@ -111,11 +111,50 @@ export interface ChartSettingsPatch {
   canvas?: Partial<ChartCanvasSettings> | undefined;
 }
 
+export const MIN_HISTORY_LOOKBACK_DAYS = 1;
+export const MAX_HISTORY_LOOKBACK_DAYS = 365;
+export const DEFAULT_EXTENDED_LOOKBACK_DAYS = 90;
+export const DEFAULT_STANDARD_LOOKBACK_DAYS = 14;
+export const EXTENDED_LOOKBACK_TIMEFRAMES: readonly string[] = ["15m", "45m", "135m", "405m"];
+
+export function normalizeHistoryLookbackDays(raw: unknown): number | null {
+  if (
+    typeof raw === "number" &&
+    Number.isInteger(raw) &&
+    raw >= MIN_HISTORY_LOOKBACK_DAYS &&
+    raw <= MAX_HISTORY_LOOKBACK_DAYS
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+export function resolveDefaultLookbackDaysForTimeframe(timeframe: string): number {
+  const norm = timeframe.trim().toLowerCase();
+  return EXTENDED_LOOKBACK_TIMEFRAMES.includes(norm)
+    ? DEFAULT_EXTENDED_LOOKBACK_DAYS
+    : DEFAULT_STANDARD_LOOKBACK_DAYS;
+}
+
+export function resolveEffectiveLookbackDays(
+  timeframe: string,
+  historyLookbackDays: number | null,
+): number | undefined {
+  if (historyLookbackDays !== null) {
+    return historyLookbackDays;
+  }
+  const norm = timeframe.trim().toLowerCase();
+  return EXTENDED_LOOKBACK_TIMEFRAMES.includes(norm)
+    ? DEFAULT_EXTENDED_LOOKBACK_DAYS
+    : undefined;
+}
+
 export interface ChartSettingsState {
   hydrated: boolean;
   settings: ChartSettings;
   crosshairMagnetLocked: boolean;
   hideBarMarks: boolean;
+  historyLookbackDays: number | null;
   templates: ChartSettingsTemplate[];
   customTimeframes: string[];
   hydrateFromServer: (signal?: AbortSignal) => Promise<void>;
@@ -127,6 +166,7 @@ export interface ChartSettingsState {
   setCrosshairMagnetLocked: (locked: boolean) => void;
   toggleHideBarMarks: () => void;
   setHideBarMarks: (hidden: boolean) => void;
+  setHistoryLookbackDays: (days: number | null) => void;
   saveTemplate: (name: string, settings: ChartSettings) => ChartSettingsTemplate | null;
   deleteTemplate: (templateId: string) => void;
   addCustomTimeframe: (tf: string) => boolean;
@@ -432,6 +472,7 @@ function persistPreferencesIfHydrated(): void {
     custom_timeframes: state.customTimeframes,
     crosshair_magnet_locked: state.crosshairMagnetLocked,
     hide_bar_marks: state.hideBarMarks,
+    history_lookback_days: state.historyLookbackDays,
   }).catch(() => undefined);
 }
 
@@ -440,6 +481,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
   crosshairMagnetLocked: false,
   hideBarMarks: false,
+  historyLookbackDays: null,
   templates: [],
   customTimeframes: [],
 
@@ -458,6 +500,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
           : state.customTimeframes,
         crosshairMagnetLocked: res.crosshair_magnet_locked,
         hideBarMarks: res.hide_bar_marks,
+        historyLookbackDays: normalizeHistoryLookbackDays(res.history_lookback_days),
         templates: res.templates.map((tpl) => ({
           id: tpl.id,
           name: tpl.name,
@@ -478,6 +521,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
       crosshairMagnetLocked: false,
       hideBarMarks: false,
+      historyLookbackDays: null,
       templates: [],
       customTimeframes: [],
     });
@@ -528,6 +572,20 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   setHideBarMarks: (hidden) => {
     set({ hideBarMarks: hidden });
+    persistPreferencesIfHydrated();
+  },
+
+  setHistoryLookbackDays: (days) => {
+    if (days === null) {
+      set({ historyLookbackDays: null });
+      persistPreferencesIfHydrated();
+      return;
+    }
+    const normalized = normalizeHistoryLookbackDays(days);
+    if (normalized === null) {
+      return;
+    }
+    set({ historyLookbackDays: normalized });
     persistPreferencesIfHydrated();
   },
 

@@ -456,3 +456,22 @@ def test_process_tick_subsecond_out_of_order_open_close_matches_reconcile() -> N
     assert live_open == expected_open
     assert recon.open_bar.bar == expected_open
     assert flushed[0].bar == OHLCVBar(b0, 100.0, 110.0, 100.0, 110.0, 6.0, is_closed=True)
+
+
+def test_default_bar_aggregator_emits_45m_135m_405m_across_globex_session() -> None:
+    """Contract: Default BarAggregator() produces live 45m, 135m, and 405m bars on CME boundaries.
+
+    Defect caught: Custom timeframes missing from DEFAULT_AGGREGATION_TIMEFRAMES or failing flush.
+    """
+    agg = BarAggregator()
+    assert agg.timeframes == ("1m", "5m", "15m", "45m", "1h", "135m", "4h", "405m", "1d")
+    cid = "CON.F.US.MES.Z26"
+
+    t0 = _et_ts(2026, 11, 10, 18, 5, 0)
+    t1 = _et_ts(2026, 11, 11, 0, 45, 10)
+    agg.process_tick(NormalizedTick(cid, False, t0, 6000.0, 2.0), now_utc=t0)
+    res = agg.process_tick(NormalizedTick(cid, False, t1, 6012.0, 3.0), now_utc=t1)
+    closed_tfs = {e.timeframe for e in res.events if e.bar.is_closed}
+    open_tfs = {e.timeframe for e in res.events if not e.bar.is_closed}
+    assert {"45m", "135m", "405m"}.issubset(closed_tfs)
+    assert {"45m", "135m", "405m"}.issubset(open_tfs)

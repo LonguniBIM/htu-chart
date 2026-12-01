@@ -286,9 +286,22 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
      * BarAggregator DEFAULT_AGGREGATION_TIMEFRAMES.
      * Defect caught: Silent WS error swallowing and subscribing to unsupported 3m/30m feeds.
      */
-    expect(LIVE_WS_TIMEFRAMES).toEqual(["1m", "5m", "15m", "1h", "4h", "1d"]);
+    expect(LIVE_WS_TIMEFRAMES).toEqual([
+      "1m",
+      "5m",
+      "15m",
+      "45m",
+      "1h",
+      "135m",
+      "4h",
+      "405m",
+      "1d",
+    ]);
     expect(isLiveWsTimeframe("3m")).toBe(false);
     expect(isLiveWsTimeframe("30m")).toBe(false);
+    expect(isLiveWsTimeframe("45m")).toBe(true);
+    expect(isLiveWsTimeframe("135m")).toBe(true);
+    expect(isLiveWsTimeframe("405m")).toBe(true);
     for (const tf of LIVE_WS_TIMEFRAMES) {
       expect(isLiveWsTimeframe(tf)).toBe(true);
     }

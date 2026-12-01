@@ -31,7 +31,6 @@ from app.engine.ohlcv import (
     validate_ohlcv_bar,
 )
 from app.engine.session_calendar import (
-    TIMEFRAME_SECONDS,
     bucket_bounds,
     bucket_open_utc,
     first_bucket_open_at_or_after,
@@ -39,6 +38,7 @@ from app.engine.session_calendar import (
     is_bar_closed,
     latest_closed_bucket_end_utc,
     normalize_timeframe,
+    timeframe_seconds,
 )
 from app.security import redact_secrets
 from app.services.ws_broadcaster import WsBroadcaster
@@ -1544,12 +1544,12 @@ class LiveFeedService:
             c_state.watermarks[tf] = wm.last_closed_bar_time
             backfill_start = max(
                 DEFAULT_MIN_BAR_TIMESTAMP,
-                wm.last_closed_bar_time - (2 * TIMEFRAME_SECONDS[tf]),
+                wm.last_closed_bar_time - (2 * timeframe_seconds(tf)),
             )
         else:
             backfill_start = max(
                 DEFAULT_MIN_BAR_TIMESTAMP,
-                eff_now - (self._initial_backfill_bars * TIMEFRAME_SECONDS[tf]),
+                eff_now - (self._initial_backfill_bars * timeframe_seconds(tf)),
             )
 
         closed_end = latest_closed_bucket_end_utc(eff_now, tf, root_symbol=c_state.root_symbol)
@@ -1577,7 +1577,7 @@ class LiveFeedService:
                 if wm_htf is not None:
                     htf_overlap = max(
                         DEFAULT_MIN_BAR_TIMESTAMP,
-                        wm_htf.last_closed_bar_time - (2 * TIMEFRAME_SECONDS[htf]),
+                        wm_htf.last_closed_bar_time - (2 * timeframe_seconds(htf)),
                     )
                     backfill_start = min(backfill_start, htf_overlap)
 
@@ -1607,7 +1607,7 @@ class LiveFeedService:
         if unhealed_start is not None and not open_bucket_unhealed:
             backfill_start = min(backfill_start, unhealed_start)
 
-        backfill_end = max(eff_now, backfill_start + TIMEFRAME_SECONDS[tf])
+        backfill_end = max(eff_now, backfill_start + timeframe_seconds(tf))
         open_bucket_utc_ts = bucket_open_utc(eff_now, tf)
         # Preserve any open-bucket gap start without pre-polluting unhealed_gap_starts before REST.
         try:

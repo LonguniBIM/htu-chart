@@ -55,8 +55,11 @@ export const LIVE_WS_TIMEFRAMES: readonly string[] = [
   "1m",
   "5m",
   "15m",
+  "45m",
   "1h",
+  "135m",
   "4h",
+  "405m",
   "1d",
 ];
 
@@ -1067,6 +1070,7 @@ export interface ChartSettingsPersistedStatePayload {
   custom_timeframes: string[];
   crosshair_magnet_locked: boolean;
   hide_bar_marks: boolean;
+  history_lookback_days?: number | null | undefined;
 }
 
 export interface ChartSettingsPersistedStateResponse {
@@ -1074,6 +1078,7 @@ export interface ChartSettingsPersistedStateResponse {
   custom_timeframes: string[];
   crosshair_magnet_locked: boolean;
   hide_bar_marks: boolean;
+  history_lookback_days?: number | null | undefined;
   templates: ChartSettingTemplateRecord[];
 }
 

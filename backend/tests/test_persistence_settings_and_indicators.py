@@ -104,7 +104,16 @@ async def test_chart_settings_templates_and_custom_intervals_survive_server_rest
         )
         assert bad.status_code == 422
 
-        # Save settings + custom intervals + UI flags
+        # Invalid history_lookback_days rejected with 422
+        for bad_lookback in (0, 366):
+            bad_lb = await client.put(
+                "/api/chart-settings",
+                json={"settings": sample_settings, "history_lookback_days": bad_lookback},
+                headers=headers,
+            )
+            assert bad_lb.status_code == 422
+
+        # Save settings + custom intervals + UI flags + history_lookback_days
         put_resp = await client.put(
             "/api/chart-settings",
             json={
@@ -112,6 +121,7 @@ async def test_chart_settings_templates_and_custom_intervals_survive_server_rest
                 "custom_timeframes": ["7h", "135m", "7H"],
                 "crosshair_magnet_locked": True,
                 "hide_bar_marks": True,
+                "history_lookback_days": 90,
             },
             headers=headers,
         )
@@ -120,6 +130,7 @@ async def test_chart_settings_templates_and_custom_intervals_survive_server_rest
         assert body["custom_timeframes"] == ["7h", "135m"]
         assert body["crosshair_magnet_locked"] is True
         assert body["hide_bar_marks"] is True
+        assert body["history_lookback_days"] == 90
 
         # Create & upsert named template (case-insensitive)
         tpl1 = await client.post(
@@ -148,6 +159,7 @@ async def test_chart_settings_templates_and_custom_intervals_survive_server_rest
         assert data["custom_timeframes"] == ["7h", "135m"]
         assert data["crosshair_magnet_locked"] is True
         assert data["hide_bar_marks"] is True
+        assert data["history_lookback_days"] == 90
         assert len(data["templates"]) == 1
         assert data["templates"][0]["name"] == "tape dark"
 

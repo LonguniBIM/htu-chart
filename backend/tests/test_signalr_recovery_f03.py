@@ -827,7 +827,7 @@ async def test_f03_multi_contract_and_multi_timeframe_recovery_retains_cross_con
             auth = TopstepAuthService(settings, client)
             await auth.login("alice", "key-multi")
             rest = TopstepRestClient(settings, auth, client)
-            agg = BarAggregator()  # default 6 timeframes: 1m, 5m, 15m, 1h, 4h, 1d
+            agg = BarAggregator()  # default 9 timeframes: 1m, 5m, 15m, 45m, 1h, 135m, 4h, 405m, 1d
             hub = SignalRMarketHub(
                 settings,
                 auth_service=auth,
@@ -11498,6 +11498,116 @@ async def test_f03_recovery_does_not_overwrite_concurrent_parquet_update_with_st
                 await svc.stop()
     finally:
         sqlite.close()
+
+
+async def test_f03_custom_45m_135m_405m_suppresses_degraded_and_recovery_alerts(
+    tmp_path: Path,
+) -> None:
+    """Contract: F03 suppresses 45m/135m/405m alerts on recovery and DEGRADED live ticks.
+
+    Defect caught: Custom timeframes bypassing live_alerts_enabled or RECOVERED_HISTORICAL.
+    """
+    # 2026-11-10 07:30 EST (12:30Z) aligns 45m, 135m, and 405m simultaneously.
+    # 07:30..08:15 is 45m; 07:30..09:45 is 135m; 07:30..14:15 is 405m.
+    b_start = BASE_T - 5400  # 12:30:00Z = 07:30:00 EST
+    # Place clock at 09:45:10 EST (14:45:10Z): 07:30 135m and 09:00 45m bars are closed.
+    clock_now = b_start + (135 * 60) + 10
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-f03-custom"})
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            req_start = int(
+                datetime.fromisoformat(str(payload["startTime"]).replace("Z", "+00:00")).timestamp()
+            )
+            req_end = int(
+                datetime.fromisoformat(str(payload["endTime"]).replace("Z", "+00:00")).timestamp()
+            )
+            # Omit one 1m bar (b_start + 60) to keep feed DEGRADED after recovery.
+            bars: list[dict[str, Any]] = []
+            ts = max(b_start, req_start - (req_start % 60))
+            while ts < req_end:
+                if ts != b_start + 60:
+                    bars.append(_wire_bar(ts, 5950.0, 5952.0, 5949.0, 5951.0, 2.0))
+                ts += 60
+            return httpx.Response(200, json={"success": True, "bars": bars})
+        return httpx.Response(404)
+
+    settings = Settings(data_dir=tmp_path / "data")
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    signals: list[tuple[AggregatedBarEvent, str | None]] = []
+
+    async def on_signal(evt: AggregatedBarEvent, tag: str | None) -> None:
+        signals.append((evt, tag))
+
+    class _MockHub:
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.last_event_monotonic: float | None = 100.0
+            self.queue_overflow_count = 0
+            self.connected_token_digest: str | None = None
+            self._on_event: Any = None
+
+        def has_pending_subscription(self, _cid: str) -> bool:
+            return False
+
+        async def update_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+            return None
+
+        async def sync_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+            return None
+
+        async def stop(self) -> None:
+            self.is_connected = False
+
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-custom")
+            rest = TopstepRestClient(settings, auth, client)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(),
+                signalr_hub=cast(Any, _MockHub()),
+                on_bar_signal=on_signal,
+                clock=lambda: clock_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.trigger_recovery(now_utc=clock_now)
+            assert svc.feed_state == "DEGRADED"
+            assert svc.live_alerts_enabled is False
+            assert all(tag == "RECOVERED_HISTORICAL" for _evt, tag in signals)
+
+            # Advance cleanly into 10:30 45m bucket, then close 10:30 at 11:15 while DEGRADED.
+            signals.clear()
+            t_in_1030 = b_start + (180 * 60) + 5
+            t_in_1115 = b_start + (225 * 60) + 5
+            clock_now = t_in_1030
+            svc.handle_hub_event(
+                SignalRTickEvent(CID_MES, False, t_in_1030, 5960.0, 1.0, "GatewayTrade", 1.0)
+            )
+            await svc.flush_pending_tasks()
+            clock_now = t_in_1115
+            svc.handle_hub_event(
+                SignalRTickEvent(CID_MES, False, t_in_1115, 5962.0, 1.0, "GatewayTrade", 2.0)
+            )
+            await svc.flush_pending_tasks()
+
+            closed_45m = [
+                (evt, tag) for evt, tag in signals if evt.timeframe == "45m" and evt.bar.is_closed
+            ]
+            assert len(closed_45m) == 1
+            assert closed_45m[0][1] == "SUPPRESSED"
+            await svc.stop()
+    finally:
+        sqlite_store.close()
 
 
 
