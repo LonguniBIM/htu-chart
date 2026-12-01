@@ -22,6 +22,7 @@ import { LayoutSyncController } from "../layout/syncController";
 import { useReplayStore } from "../replay/replayStore";
 import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
 import { ChartPane } from "./ChartPane";
+import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
 import {
   DEFAULT_CHART_SETTINGS,
@@ -6452,5 +6453,137 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     });
 
     useChartSettingsStore.getState().reset();
+  });
+
+  it("renders both bt7h_low and bt7h_high boxes in #a855f7 purple (0.2 opacity) with dashed 50% midpoint lines", () => {
+    /**
+     * Contract: BacktestOverlayPrimitive renders both bt7h_low (bullish) and bt7h_high (bearish)
+     * with #a855f7 stroke, rgba(168, 85, 247, 0.2) fill, and a dashed 50% midpoint line.
+     * Defect caught: Bullish bt7h_low defaulting to cyan (#06b6d4) or omitting the dashed 50% line.
+     */
+    const primitive = new BacktestOverlayPrimitive();
+    const requestUpdate = vi.fn();
+    const mockChart = {
+      timeScale: () => ({
+        timeToCoordinate: (t: number) => (t - 1700000000) / 10 + 100,
+        logicalToCoordinate: (l: number) => 100 + l * 30,
+      }),
+    };
+    const mockSeries = {
+      priceToCoordinate: (price: number) => (5050 - price) * 4,
+    };
+
+    primitive.attached({
+      chart: mockChart as never,
+      series: mockSeries as never,
+      requestUpdate,
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setViewportSize(800, 400);
+    primitive.setData({
+      zones: [],
+      tradeLines: [],
+      showZones: false,
+      showTradeLines: false,
+      showAgentBoxes: true,
+      replayPosition: null,
+      bars: [
+        makeBar(1700000000, 5000),
+        makeBar(1700000900, 5015),
+        makeBar(1700001800, 5025),
+      ],
+      timeframeSec: 900,
+      tickSize: 0.25,
+      agentBoxes: [
+        {
+          kind: "bt7h_low",
+          direction: "bullish",
+          top: 5020,
+          bottom: 5000,
+          midpoint: 5010,
+          start_time: 1700000000,
+          end_time: 1700001800,
+          detected_at_time: 1700000900,
+          invalidated: false,
+          mitigated: false,
+          label: "BT_7H_LOW",
+          color: "#a855f7",
+        },
+        {
+          kind: "bt7h_high",
+          direction: "bearish",
+          top: 5035,
+          bottom: 5020,
+          midpoint: 5027.5,
+          start_time: 1700000900,
+          end_time: 1700001800,
+          detected_at_time: 1700001800,
+          invalidated: false,
+          mitigated: false,
+          label: "BT_7H_HIGH",
+          color: "#a855f7",
+        },
+      ],
+    });
+
+    const recorded: Array<{
+      op: string;
+      strokeStyle: string;
+      fillStyle: string;
+      dash: number[];
+      args: unknown[];
+    }> = [];
+    let currentDash: number[] = [];
+    const fakeCtx = {
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textBaseline: "",
+      save: () => recorded.push({ op: "save", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
+      restore: () => recorded.push({ op: "restore", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
+      beginPath: () => recorded.push({ op: "beginPath", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
+      rect: (...args: unknown[]) => recorded.push({ op: "rect", strokeStyle: "", fillStyle: "", dash: [...currentDash], args }),
+      clip: () => recorded.push({ op: "clip", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
+      setLineDash: (dash: number[]) => {
+        currentDash = [...dash];
+        recorded.push({ op: "setLineDash", strokeStyle: "", fillStyle: "", dash: [...dash], args: [dash] });
+      },
+      moveTo: (x: number, y: number) =>
+        recorded.push({ op: "moveTo", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args: [x, y] }),
+      lineTo: (x: number, y: number) =>
+        recorded.push({ op: "lineTo", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args: [x, y] }),
+      stroke: () =>
+        recorded.push({ op: "stroke", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args: [] }),
+      fillRect: (...args: unknown[]) =>
+        recorded.push({ op: "fillRect", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args }),
+      strokeRect: (...args: unknown[]) =>
+        recorded.push({ op: "strokeRect", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args }),
+      fillText: (...args: unknown[]) =>
+        recorded.push({ op: "fillText", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args }),
+      measureText: (text: string) => ({ width: text.length * 6 }),
+    };
+
+    const renderer = primitive.paneViews()[0]!.renderer()!;
+    renderer.draw({
+      useMediaCoordinateSpace: (cb: (scope: { context: unknown; mediaSize: { width: number; height: number } }) => void) =>
+        cb({ context: fakeCtx, mediaSize: { width: 800, height: 400 } }),
+    } as never);
+
+    // Expect two box fills with rgba(168, 85, 247, 0.2) and zero cyan (#06b6d4 / rgba(6, 182, 212...))
+    const boxFills = recorded.filter((c) => c.op === "fillRect" && c.fillStyle === "rgba(168, 85, 247, 0.2)");
+    expect(boxFills).toHaveLength(2);
+    expect(recorded.some((c) => c.fillStyle.includes("6, 182, 212") || c.strokeStyle === "#06b6d4")).toBe(false);
+
+    // Expect two box outlines with #a855f7
+    const boxStrokes = recorded.filter((c) => c.op === "strokeRect" && c.strokeStyle === "#a855f7");
+    expect(boxStrokes).toHaveLength(2);
+
+    // Expect two dashed 50% midpoint lines at yMid(5010)=160 and yMid(5027.5)=90
+    const midMoveTos = recorded.filter((c) => c.op === "moveTo" && c.dash.length === 2 && c.strokeStyle === "#a855f7");
+    expect(midMoveTos.map((c) => c.args[1])).toEqual([160, 90]);
+    const midStrokes = recorded.filter((c) => c.op === "stroke" && c.dash.length === 2 && c.strokeStyle === "#a855f7");
+    expect(midStrokes).toHaveLength(2);
   });
 });

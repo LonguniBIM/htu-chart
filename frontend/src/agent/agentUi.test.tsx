@@ -471,12 +471,12 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("provides all 10 Tier 1 RuleSpec presets and filters outputs strictly by replayCursorTime", () => {
+  it("provides all 11 Tier 1 RuleSpec presets and filters outputs strictly by replayCursorTime", () => {
     /**
-     * Contract: AGENT_RULE_PRESETS covers all 10 backend RuleSpec detection_rule.kind values with
+     * Contract: AGENT_RULE_PRESETS covers all 11 backend RuleSpec detection_rule.kind values with
      * spec_version='1.0', and filterAgentOutputsByReplayCursor clamps lines, markers, and boxes
      * strictly at cursorTime without future leakage.
-     * Defect caught: Missing preset rule kinds or future FVG/OB/RSI points leaking into replay view.
+     * Defect caught: Missing preset rule kinds or future FVG/OB/RSI/BT_7H points leaking into replay view.
      */
     const kinds = Object.values(AGENT_RULE_PRESETS).map((s) => s.detection_rule.kind);
     expect(kinds).toEqual([
@@ -487,10 +487,16 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       "session_vwap",
       "session_breaks",
       "trend_magic",
+      "bt7h",
       "rsi",
       "ema_crossover",
       "price_threshold",
     ]);
+    expect(AGENT_RULE_PRESETS.bt7h.detection_rule).toEqual({
+      kind: "bt7h",
+      color: "#a855f7",
+      show_closed: true,
+    });
     expect(AGENT_RULE_PRESETS.trend_magic.detection_rule).toEqual({
       kind: "trend_magic",
       cci_period: 20,
@@ -5503,5 +5509,140 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     } finally {
       useChartSettingsStore.getState().resetSettings();
     }
+  });
+
+  it("exposes BT_7H (405m POI) preset in AgentPanel and passes bt7h_low/bt7h_high boxes to BacktestOverlayPrimitive", async () => {
+    /**
+     * Contract: AgentPanel renders BT_7H (405m POI) preset with kind='bt7h' and #a855f7 color,
+     * and ChartPane forwards bt7h_low / bt7h_high boxes to BacktestOverlayPrimitive.
+     * Defect caught: Missing bt7h preset option or dropped bt7h boxes in ChartPane overlay sync.
+     */
+    useAgentStore.setState({ isOpen: true });
+    render(
+      <AgentPanel
+        activeTarget={TARGET_PANE_1}
+        activeDrawingScope={{
+          symbol: "MES",
+          contractId: "CON.F.US.MES.H26",
+          paneId: "pane-1",
+        }}
+        statusData={{ connected: true, live: false, agent: { enabled: true, custom_code_enabled: false } }}
+      />,
+    );
+
+    const presetSelect = screen.getByLabelText("Rule Spec Preset") as HTMLSelectElement;
+    expect(screen.getByRole("option", { name: "BT_7H (405m POI)" })).toBeTruthy();
+    fireEvent.change(presetSelect, { target: { value: "bt7h" } });
+    expect(useAgentStore.getState().selectedPreset).toBe("bt7h");
+    expect(JSON.parse(useAgentStore.getState().ruleSpecText).detection_rule).toEqual({
+      kind: "bt7h",
+      color: "#a855f7",
+      show_closed: true,
+    });
+    cleanup();
+
+    const bars = [
+      makeBar(1700000000, 5000),
+      makeBar(1700000900, 5010),
+      makeBar(1700001800, 5020),
+    ];
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "15m",
+      start_time: 1700000000,
+      end_time: 1700001800,
+      count: 3,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars,
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "15m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|15m|0" },
+      indicatorsByPane: {
+        "pane-1": [
+          {
+            indicator_id: "agent-bt7h",
+            name: "BT_7H (405m POI)",
+            tier: "rule_spec",
+            spec_digest: "dig-bt7h-1",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: 1700001800,
+            outputs: {
+              lines: [],
+              markers: [],
+              boxes: [
+                {
+                  kind: "bt7h_low",
+                  direction: "bullish",
+                  top: 5020,
+                  bottom: 5000,
+                  midpoint: 5010,
+                  start_time: 1700000000,
+                  end_time: 1700001800,
+                  detected_at_time: 1700000900,
+                  source_bar_refs: [1700000000],
+                  invalidated: false,
+                  mitigated: false,
+                  label: "BT_7H_LOW",
+                  color: "#a855f7",
+                },
+                {
+                  kind: "bt7h_high",
+                  direction: "bearish",
+                  top: 5030,
+                  bottom: 5015,
+                  midpoint: 5022.5,
+                  start_time: 1700000900,
+                  end_time: 1700001800,
+                  detected_at_time: 1700001800,
+                  source_bar_refs: [1700000000, 1700000900],
+                  invalidated: false,
+                  mitigated: false,
+                  label: "BT_7H_HIGH",
+                  color: "#a855f7",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    attachPrimitiveMock.mockClear();
+    render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={makeFakeWsClient()}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const btPrimitive = attachPrimitiveMock.mock.calls[1]![0] as BacktestOverlayPrimitive;
+    const snap = btPrimitive.getRenderSnapshot();
+    expect(snap.projectedAgentBoxes).toHaveLength(2);
+    expect(snap.projectedAgentBoxes[0]!.box.kind).toBe("bt7h_low");
+    expect(snap.projectedAgentBoxes[0]!.yMid).not.toBeNull();
+    expect(snap.projectedAgentBoxes[1]!.box.kind).toBe("bt7h_high");
+    expect(snap.projectedAgentBoxes[1]!.yMid).not.toBeNull();
   });
 });

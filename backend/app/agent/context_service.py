@@ -19,7 +19,12 @@ from typing import Any, Literal
 
 from app.agent.sandbox import SandboxRunner, SandboxValidationError, validate_custom_code_static
 from app.config import Settings
-from app.engine.indicators import RuleSpec, evaluate_rule_spec, validate_rule_spec
+from app.engine.indicators import (
+    Bt7hDetectionRule,
+    RuleSpec,
+    evaluate_rule_spec,
+    validate_rule_spec,
+)
 from app.engine.instruments import (
     StorageDatasetKey,
     get_instrument_spec,
@@ -392,6 +397,8 @@ def _filter_outputs_at_cursor(
         box_copy = dict(box)
         if int(box_copy["end_time"]) > cursor:
             box_copy["end_time"] = cursor
+            if str(box_copy.get("kind", "")).startswith("bt7h_"):
+                box_copy["invalidated"] = False
         filtered_boxes.append(box_copy)
 
     return {
@@ -979,7 +986,10 @@ class ChartContextService:
             return []
         result: list[dict[str, Any]] = []
         bars_cache: dict[tuple[str, bool], list[OHLCVBar]] = {}
+        bt7h_bars_cache: dict[str, list[OHLCVBar]] = {}
+        right_edge_cache: dict[tuple[str, Literal["on_bar_close", "intrabar"]], int | None] = {}
         inst = get_instrument_spec(pane.root_symbol)
+        pane_snapshot = pane.to_dict()
 
         for rec in records:
             if rec.scope_key != pane.scope_key():
@@ -989,6 +999,42 @@ class ChartContextService:
                 eff_cid = pane.contract_id or rec.resolved_contract_id
                 if eff_cid is None:
                     outputs = {"lines": [], "markers": [], "boxes": []}
+                elif isinstance(rec.rule_spec.detection_rule, Bt7hDetectionRule):
+                    if eff_cid not in bt7h_bars_cache:
+                        bt7h_bars_cache[eff_cid] = await self._load_canonical_405m_closed_bars(
+                            contract_id=eff_cid,
+                            root_symbol=pane.root_symbol,
+                            live_mode=pane.live_mode,
+                            effective_cursor=effective_cursor,
+                        )
+                    edge_key = (eff_cid, rec.confirmation_timing)
+                    if edge_key not in right_edge_cache:
+                        right_edge_cache[edge_key] = await self._resolve_pane_right_edge_time(
+                            pane_snapshot=pane_snapshot,
+                            contract_id=eff_cid,
+                            effective_cursor=effective_cursor,
+                            confirmation_timing=rec.confirmation_timing,
+                            resample_from=None,
+                        )
+                    bars_405m = bt7h_bars_cache[eff_cid]
+                    right_edge = self._fallback_right_edge_time(
+                        right_edge_cache[edge_key],
+                        bars_405m,
+                        effective_cursor,
+                    )
+                    raw_eval = await asyncio.to_thread(
+                        evaluate_rule_spec,
+                        rec.rule_spec,
+                        bars_405m,
+                        tick_size=inst.tick_size,
+                        htf_bars=bars_405m,
+                        right_edge_time_utc=right_edge,
+                        provider="topstepx",
+                        live_mode=pane.live_mode,
+                        contract_id=eff_cid,
+                        root_symbol=pane.root_symbol,
+                    )
+                    outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
                 else:
                     need_partial = rec.confirmation_timing == "intrabar"
                     cache_key = (eff_cid, need_partial)
@@ -2062,6 +2108,211 @@ class ChartContextService:
             bars = [b for b in bars if b.is_closed]
         return bars
 
+    async def _load_canonical_405m_closed_bars(
+        self,
+        *,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        effective_cursor: int | None,
+    ) -> list[OHLCVBar]:
+        max_bars = self._settings.agent_sandbox_max_bars
+        key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
+        q_405m = await self._compute_quality_metadata(
+            key=key_405m,
+            start_ts=None,
+            end_ts=effective_cursor,
+        )
+        if q_405m["has_corrupted_coverage"]:
+            raise DataQualityError(
+                "Indicator evaluation refused: overlapping 405m coverage is CORRUPTED "
+                "or has quarantined bars"
+            )
+
+        resampled_405m, q_15m = await self._load_pane_bars(
+            contract_id=contract_id,
+            root_symbol=root_symbol,
+            live_mode=live_mode,
+            timeframe="405m",
+            start_time=None,
+            end_time=effective_cursor,
+            include_partial=False,
+            limit=max_bars,
+            resample_from=None,
+            effective_cursor=effective_cursor,
+        )
+        if q_15m["has_corrupted_coverage"]:
+            raise DataQualityError(
+                "Indicator evaluation refused: overlapping 15m coverage is CORRUPTED "
+                "or has quarantined bars"
+            )
+
+        direct_405m = await self._parquet_store.read_bars(
+            key_405m,
+            start_ts=None,
+            end_ts=effective_cursor,
+            include_provisional=False,
+            limit=max_bars,
+        )
+
+        if not resampled_405m and not direct_405m:
+            for fallback_tf in ("5m", "1m"):
+                fb_bars, fb_quality = await self._load_pane_bars(
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    timeframe="405m",
+                    start_time=None,
+                    end_time=effective_cursor,
+                    include_partial=False,
+                    limit=max_bars,
+                    resample_from=fallback_tf,
+                    effective_cursor=effective_cursor,
+                )
+                if fb_quality["has_corrupted_coverage"]:
+                    raise DataQualityError(
+                        f"Indicator evaluation refused: overlapping {fallback_tf} coverage is "
+                        "CORRUPTED or has quarantined bars"
+                    )
+                if fb_bars:
+                    resampled_405m = fb_bars
+                    break
+
+        merged: dict[int, OHLCVBar] = {b.time: b for b in resampled_405m}
+        for bar in direct_405m:
+            merged[bar.time] = bar
+
+        causal_405m: list[OHLCVBar] = []
+        for ts in sorted(merged):
+            bar = merged[ts]
+            if not bar.is_closed:
+                continue
+            if effective_cursor is not None:
+                _, b_end = bucket_bounds(bar.time, "405m", root_symbol=root_symbol)
+                if b_end > effective_cursor:
+                    continue
+            causal_405m.append(bar)
+        return causal_405m[-max_bars:]
+
+    async def _resolve_pane_right_edge_time(
+        self,
+        *,
+        pane_snapshot: Mapping[str, Any],
+        contract_id: str,
+        effective_cursor: int | None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"],
+        resample_from: str | None,
+    ) -> int | None:
+        include_partial = effective_cursor is None or confirmation_timing == "intrabar"
+        pane_tf = normalize_timeframe(str(pane_snapshot["timeframe"]))
+        live_mode = bool(pane_snapshot["live_mode"])
+        pane_bars, quality = await self._load_pane_bars(
+            contract_id=contract_id,
+            root_symbol=pane_snapshot["root_symbol"],
+            live_mode=live_mode,
+            timeframe=pane_tf,
+            start_time=None,
+            end_time=effective_cursor,
+            include_partial=include_partial,
+            limit=1,
+            resample_from=resample_from,
+            effective_cursor=effective_cursor,
+        )
+        if quality["has_corrupted_coverage"]:
+            raise DataQualityError(
+                "Indicator evaluation refused: overlapping coverage is CORRUPTED "
+                "or has quarantined bars"
+            )
+        if not pane_bars and pane_tf not in TOPSTEP_UNITS and resample_from is None:
+            direct_key = StorageDatasetKey("topstepx", live_mode, contract_id, pane_tf)
+            pane_bars = await self._parquet_store.read_bars(
+                direct_key,
+                start_ts=None,
+                end_ts=effective_cursor,
+                include_provisional=include_partial,
+                limit=1,
+            )
+        if not pane_bars:
+            return None
+        latest_ts = pane_bars[-1].time
+        return min(latest_ts, effective_cursor) if effective_cursor is not None else latest_ts
+
+    @staticmethod
+    def _fallback_right_edge_time(
+        right_edge: int | None,
+        bars_405m: Sequence[OHLCVBar],
+        effective_cursor: int | None,
+    ) -> int:
+        if right_edge is not None:
+            return right_edge
+        if bars_405m:
+            latest_405m = bars_405m[-1].time
+            if effective_cursor is not None:
+                return min(latest_405m, effective_cursor)
+            return latest_405m
+        return effective_cursor if effective_cursor is not None else 0
+
+    async def _evaluate_rule_spec_for_pane(
+        self,
+        *,
+        parsed: RuleSpec,
+        pane_snapshot: Mapping[str, Any],
+        contract_id: str,
+        effective_cursor: int | None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"],
+        limit: int | None,
+        resample_from: str | None,
+    ) -> tuple[dict[str, Any], int]:
+        inst = get_instrument_spec(pane_snapshot["root_symbol"])
+        if isinstance(parsed.detection_rule, Bt7hDetectionRule):
+            bars_405m = await self._load_canonical_405m_closed_bars(
+                contract_id=contract_id,
+                root_symbol=pane_snapshot["root_symbol"],
+                live_mode=bool(pane_snapshot["live_mode"]),
+                effective_cursor=effective_cursor,
+            )
+            right_edge = await self._resolve_pane_right_edge_time(
+                pane_snapshot=pane_snapshot,
+                contract_id=contract_id,
+                effective_cursor=effective_cursor,
+                confirmation_timing=confirmation_timing,
+                resample_from=resample_from,
+            )
+            eff_right_edge = self._fallback_right_edge_time(
+                right_edge,
+                bars_405m,
+                effective_cursor,
+            )
+            raw_outputs = await asyncio.to_thread(
+                evaluate_rule_spec,
+                parsed,
+                bars_405m,
+                tick_size=inst.tick_size,
+                htf_bars=bars_405m,
+                right_edge_time_utc=eff_right_edge,
+                provider="topstepx",
+                live_mode=bool(pane_snapshot["live_mode"]),
+                contract_id=contract_id,
+                root_symbol=pane_snapshot["root_symbol"],
+            )
+            return raw_outputs, len(bars_405m)
+
+        bars = await self._load_causal_bars_for_indicator(
+            pane_snapshot=pane_snapshot,
+            contract_id=contract_id,
+            effective_cursor=effective_cursor,
+            confirmation_timing=confirmation_timing,
+            limit=limit,
+            resample_from=resample_from,
+        )
+        raw_outputs = await asyncio.to_thread(
+            evaluate_rule_spec,
+            parsed,
+            bars,
+            tick_size=inst.tick_size,
+        )
+        return raw_outputs, len(bars)
+
     async def run_indicator_preview(
         self,
         *,
@@ -2123,28 +2374,30 @@ class ChartContextService:
                 "for indicator preview"
             )
 
-        bars = await self._load_causal_bars_for_indicator(
-            pane_snapshot=pane_snapshot,
-            contract_id=eff_contract,
-            effective_cursor=eff_cursor,
-            confirmation_timing=eff_timing,
-            limit=limit,
-            resample_from=resample_from,
-        )
-        inst = get_instrument_spec(pane_snapshot["root_symbol"])
-
         if tier == "rule_spec":
             if parsed is None:
                 raise ValueError("rule_spec is required when tier='rule_spec'")
-            raw_outputs = await asyncio.to_thread(
-                evaluate_rule_spec,
-                parsed,
-                bars,
-                tick_size=inst.tick_size,
+            raw_outputs, evaluated_bar_count = await self._evaluate_rule_spec_for_pane(
+                parsed=parsed,
+                pane_snapshot=pane_snapshot,
+                contract_id=eff_contract,
+                effective_cursor=eff_cursor,
+                confirmation_timing=eff_timing,
+                limit=limit,
+                resample_from=resample_from,
             )
         else:
             if norm_code is None:
                 raise ValueError("code is required when tier='custom_code'")
+            bars = await self._load_causal_bars_for_indicator(
+                pane_snapshot=pane_snapshot,
+                contract_id=eff_contract,
+                effective_cursor=eff_cursor,
+                confirmation_timing=eff_timing,
+                limit=limit,
+                resample_from=resample_from,
+            )
+            inst = get_instrument_spec(pane_snapshot["root_symbol"])
             raw_outputs = await self._sandbox_runner.run_custom_indicator(
                 norm_code,
                 bars,
@@ -2153,6 +2406,7 @@ class ChartContextService:
                 max_allowed_time=eff_cursor,
             )
             raw_outputs["drawing_candidates"] = []
+            evaluated_bar_count = len(bars)
 
         filtered = _filter_outputs_at_cursor(raw_outputs, eff_cursor)
         preview_token = f"prev-{uuid.uuid4().hex[:16]}"
@@ -2187,7 +2441,7 @@ class ChartContextService:
             "root_symbol": pane_snapshot["root_symbol"],
             "contract_id": eff_contract,
             "timeframe": pane_snapshot["timeframe"],
-            "bar_count": len(bars),
+            "bar_count": evaluated_bar_count,
             "replay_cursor_time": eff_cursor,
             "lines": filtered["lines"],
             "markers": filtered["markers"],
@@ -2266,24 +2520,17 @@ class ChartContextService:
                 f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id for apply_indicator"
             )
 
-        bars = await self._load_causal_bars_for_indicator(
-            pane_snapshot=pane_snapshot,
-            contract_id=eff_contract,
-            effective_cursor=eff_cursor,
-            confirmation_timing=eff_timing,
-            limit=limit,
-            resample_from=resample_from,
-        )
-        inst = get_instrument_spec(pane_snapshot["root_symbol"])
-
         if tier == "rule_spec":
             if parsed is None:
                 raise ValueError("rule_spec is required when tier='rule_spec'")
-            raw_outputs = await asyncio.to_thread(
-                evaluate_rule_spec,
-                parsed,
-                bars,
-                tick_size=inst.tick_size,
+            raw_outputs, _ = await self._evaluate_rule_spec_for_pane(
+                parsed=parsed,
+                pane_snapshot=pane_snapshot,
+                contract_id=eff_contract,
+                effective_cursor=eff_cursor,
+                confirmation_timing=eff_timing,
+                limit=limit,
+                resample_from=resample_from,
             )
             if parsed.mode == "one_off_draw":
                 if expected_revision is None:
@@ -2362,6 +2609,15 @@ class ChartContextService:
         else:
             if norm_code is None:
                 raise ValueError("code is required when tier='custom_code'")
+            bars = await self._load_causal_bars_for_indicator(
+                pane_snapshot=pane_snapshot,
+                contract_id=eff_contract,
+                effective_cursor=eff_cursor,
+                confirmation_timing=eff_timing,
+                limit=limit,
+                resample_from=resample_from,
+            )
+            inst = get_instrument_spec(pane_snapshot["root_symbol"])
             raw_outputs = await self._sandbox_runner.run_custom_indicator(
                 norm_code,
                 bars,

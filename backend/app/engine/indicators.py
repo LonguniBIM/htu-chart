@@ -21,6 +21,11 @@ from pydantic import (
     model_validator,
 )
 
+from app.engine.bt7h import (
+    BT7H_DEFAULT_COLOR,
+    bt7h_zones_to_overlay_boxes,
+    compute_bt7h_zones,
+)
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import vwap_session_open_utc
 
@@ -883,6 +888,24 @@ class TrendMagicDetectionRule(BaseModel):
         return _validate_optional_color(value, "bear_color")
 
 
+class Bt7hDetectionRule(BaseModel):
+    """Tier 1 causal 405m BT_7H zone detection rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["bt7h"] = "bt7h"
+    color: str = BT7H_DEFAULT_COLOR
+    show_closed: StrictBool = True
+
+    @field_validator("color", mode="before")
+    @classmethod
+    def _check_color(cls, value: Any) -> str:
+        checked = _validate_optional_color(value, "color")
+        if checked is None:
+            raise ValueError("color must be a non-empty string")
+        return checked
+
+
 DetectionRule = Annotated[
     FvgDetectionRule
     | OrderBlockDetectionRule
@@ -893,7 +916,8 @@ DetectionRule = Annotated[
     | RsiDetectionRule
     | EmaCrossoverDetectionRule
     | PriceThresholdDetectionRule
-    | TrendMagicDetectionRule,
+    | TrendMagicDetectionRule
+    | Bt7hDetectionRule,
     Field(discriminator="kind"),
 ]
 
@@ -1103,18 +1127,28 @@ def evaluate_rule_spec(
     bars: Sequence[OHLCVBar],
     *,
     tick_size: float = 0.25,
+    htf_bars: Sequence[OHLCVBar] | None = None,
+    right_edge_time_utc: int | None = None,
+    provider: str = "topstepx",
+    live_mode: bool = False,
+    contract_id: str = "",
+    root_symbol: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically evaluate a Tier 1 RuleSpec over causal OHLCV bars (F08, R05)."""
     resolved = spec if isinstance(spec, RuleSpec) else validate_rule_spec(spec)
     eff_tick = _coerce_finite_float(tick_size, "tick_size", exclusive_min=0.0)
     _validate_eval_bars(bars)
+    if htf_bars is not None:
+        _validate_eval_bars(htf_bars)
 
     eval_bars = (
         [b for b in bars if b.is_closed]
         if resolved.confirmation_timing == "on_bar_close"
         else list(bars)
     )
-    if not eval_bars:
+    if not eval_bars and not (
+        isinstance(resolved.detection_rule, Bt7hDetectionRule) and htf_bars is not None
+    ):
         return {"lines": [], "markers": [], "boxes": [], "drawing_candidates": []}
 
     rule = resolved.detection_rule
@@ -1581,6 +1615,38 @@ def evaluate_rule_spec(
                         for pt in tm_points
                     ],
                 }
+            )
+
+    elif isinstance(rule, Bt7hDetectionRule):
+        source_405m = [b for b in (htf_bars if htf_bars is not None else bars) if b.is_closed]
+        if source_405m:
+            if right_edge_time_utc is not None:
+                if isinstance(right_edge_time_utc, bool) or not isinstance(
+                    right_edge_time_utc, int
+                ):
+                    raise ValueError("right_edge_time_utc must be an integer Unix timestamp")
+                eff_right_edge = right_edge_time_utc
+            elif bars:
+                eff_right_edge = bars[-1].time
+            else:
+                eff_right_edge = source_405m[-1].time
+
+            bt7h_zones = compute_bt7h_zones(
+                source_405m,
+                provider=provider,
+                live_mode=live_mode,
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+            )
+            box_color = rule.color or str(resolved.style.get("color", BT7H_DEFAULT_COLOR))
+            boxes.extend(
+                bt7h_zones_to_overlay_boxes(
+                    bt7h_zones,
+                    right_edge_time_utc=eff_right_edge,
+                    color=box_color,
+                    include_midpoint=resolved.zone_coordinates.include_midpoint,
+                    show_closed=rule.show_closed,
+                )
             )
 
     return {

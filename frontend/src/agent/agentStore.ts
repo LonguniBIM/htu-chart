@@ -54,6 +54,7 @@ export type AgentRulePresetKey =
   | "session_vwap"
   | "session_breaks"
   | "trend_magic"
+  | "bt7h"
   | "rsi"
   | "ema_crossover"
   | "price_threshold";
@@ -171,6 +172,19 @@ export const AGENT_RULE_PRESETS: Record<AgentRulePresetKey, AgentRuleSpec> = {
       reset_on_flip: false,
       bull_color: "#2962ff",
       bear_color: "#ef5350",
+    },
+  },
+  bt7h: {
+    spec_version: "1.0",
+    indicator_id: "agent-bt7h",
+    name: "BT_7H (405m POI)",
+    mode: "live_indicator",
+    confirmation_timing: "on_bar_close",
+    repaint_allowed: false,
+    detection_rule: {
+      kind: "bt7h",
+      color: "#a855f7",
+      show_closed: true,
     },
   },
   rsi: {

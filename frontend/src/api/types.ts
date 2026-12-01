@@ -824,6 +824,11 @@ export type AgentDetectionRule =
       reset_on_flip?: boolean | undefined;
       bull_color?: string | null | undefined;
       bear_color?: string | null | undefined;
+    }
+  | {
+      kind: "bt7h";
+      color?: string | undefined;
+      show_closed?: boolean | undefined;
     };
 
 export interface AgentZoneCoordinatesSpec {
@@ -880,7 +885,7 @@ export interface AgentIndicatorMarker {
 }
 
 export interface AgentIndicatorBox {
-  kind: "fvg" | "order_block" | "session_break" | string;
+  kind: "fvg" | "order_block" | "session_break" | "bt7h_high" | "bt7h_low" | string;
   direction: "bullish" | "bearish" | "neutral";
   top: number;
   bottom: number;

@@ -185,6 +185,27 @@ function projectTimeToX(
   return null;
 }
 
+function hexToRgba(color: string, alpha: number): string | null {
+  const cleaned = color.trim();
+  const hex6 = /^#([0-9a-fA-F]{6})$/.exec(cleaned);
+  if (hex6 !== null) {
+    const raw = hex6[1]!;
+    const r = Number.parseInt(raw.slice(0, 2), 16);
+    const g = Number.parseInt(raw.slice(2, 4), 16);
+    const b = Number.parseInt(raw.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  const hex3 = /^#([0-9a-fA-F]{3})$/.exec(cleaned);
+  if (hex3 !== null) {
+    const raw = hex3[1]!;
+    const r = Number.parseInt(raw[0]! + raw[0]!, 16);
+    const g = Number.parseInt(raw[1]! + raw[1]!, 16);
+    const b = Number.parseInt(raw[2]! + raw[2]!, 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  return null;
+}
+
 function drawBadge(
   context: CanvasRenderingContext2D,
   text: string,
@@ -345,20 +366,26 @@ class BacktestOverlayRenderer implements IPrimitivePaneRenderer {
           }
 
           const isFvg = box.kind === "fvg";
-          const strokeColor = isFvg
-            ? isBullish
-              ? "#10b981"
-              : "#f43f5e"
-            : isBullish
-              ? "#06b6d4"
-              : "#a855f7";
-          const fillColor = isFvg
-            ? isBullish
-              ? "rgba(16, 185, 129, 0.14)"
-              : "rgba(244, 63, 94, 0.14)"
-            : isBullish
-              ? "rgba(6, 182, 212, 0.14)"
-              : "rgba(168, 85, 247, 0.14)";
+          const isBt7h = box.kind === "bt7h_high" || box.kind === "bt7h_low";
+          const bt7hColor = box.color ?? "#a855f7";
+          const strokeColor = isBt7h
+            ? bt7hColor
+            : isFvg
+              ? isBullish
+                ? "#10b981"
+                : "#f43f5e"
+              : isBullish
+                ? "#06b6d4"
+                : "#a855f7";
+          const fillColor = isBt7h
+            ? (hexToRgba(bt7hColor, 0.2) ?? "rgba(168, 85, 247, 0.2)")
+            : isFvg
+              ? isBullish
+                ? "rgba(16, 185, 129, 0.14)"
+                : "rgba(244, 63, 94, 0.14)"
+              : isBullish
+                ? "rgba(6, 182, 212, 0.14)"
+                : "rgba(168, 85, 247, 0.14)";
 
           context.fillStyle = fillColor;
           context.fillRect(minX, minY, width, height);

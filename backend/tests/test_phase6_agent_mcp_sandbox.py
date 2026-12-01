@@ -34,6 +34,7 @@ from app.config import Settings
 from app.engine.indicators import evaluate_rule_spec, validate_rule_spec
 from app.engine.instruments import INSTRUMENTS, StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import bucket_bounds
 from app.main import create_app
 from app.mcp.server import BRIDGE_FILENAME, McpServer, _run_stdio_cli
 
@@ -1970,3 +1971,192 @@ async def test_live_mcp_loopback_bridge_and_stdio_cli_fail_closed(tmp_path: Path
 
     # Bridge file must be unlinked cleanly after app lifespan exits.
     assert not bridge_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_bt7h_mtf_overlay_uses_canonical_405m_bars_and_replay_causality(
+    tmp_path: Path,
+) -> None:
+    """Contract: ChartContextService evaluates bt7h using canonical 405m closed bars across
+    15m/45m/135m/405m panes without replay look-ahead leaks.
+
+    Defect caught: Evaluating bt7h on LTF 15m/45m/135m bars instead of 405m, chopping 405m
+    history to display lookback, or revealing a 405m zone before activated_at_close_utc.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+        # Build two consecutive 405m buckets from 15m bars (27 bars each = 54 bars) plus
+        # two 15m bars into a 3rd 405m bucket:
+        # - 405m bar1: [18:00 ET, 00:45 ET) -> Red (5920 -> 5900)
+        # - 405m bar2: [00:45 ET, 07:30 ET) -> Green (5902 -> 5930), gaps from bar1.close=5900
+        #   => BT_7H_LOW: bot=5900.0, top=5930.0, mid=5915.0, activated_at_close_utc = 07:30 ET
+        # - 405m bar3 (in progress, unclosed at 07:45 ET): [07:30 ET, 14:15 ET)
+        t_open_1 = int(datetime(2025, 1, 13, 18, 0, tzinfo=NY_TZ).timestamp())
+        _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+        t_open_2 = t_close_1
+        _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+
+        m15_bars: list[OHLCVBar] = []
+        # Bucket 1: 27 x 15m bars (net Red: open 5920, close 5900)
+        for idx in range(27):
+            ts = t_open_1 + idx * 900
+            o = 5920.0 if idx == 0 else 5910.0
+            c = 5900.0 if idx == 26 else 5912.0
+            m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 50.0))
+
+        # Bucket 2: 27 x 15m bars (net Green: open 5902, close 5930)
+        for idx in range(27):
+            ts = t_open_2 + idx * 900
+            o = 5902.0 if idx == 0 else 5915.0
+            c = 5930.0 if idx == 26 else 5917.0
+            m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 60.0))
+
+        # Bucket 3 partial 15m bars at t_close_2 and t_close_2 + 900 (future vs t_close_2 - 900)
+        m15_bars.append(_make_bar(t_close_2, 5930.0, 5932.0, 5928.0, 5931.0, 40.0))
+        m15_bars.append(_make_bar(t_close_2 + 900, 5931.0, 5935.0, 5929.0, 5934.0, 40.0))
+
+        await parquet_store.upsert_bars(m15_key, m15_bars, root_symbol="MES")
+
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        assert val_resp.json()["valid"] is True
+        digest = val_resp.json()["spec_digest"]
+
+        # 1. Evaluate across 15m, 45m, 135m, 405m in live mode -> identical 405m BT_7H_LOW bounds.
+        for pane_tf in ("15m", "45m", "135m", "405m"):
+            ctx_resp = await client.put(
+                "/api/agent/context",
+                headers=csrf,
+                json={
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": CID_MES,
+                            "timeframe": pane_tf,
+                            "playback_mode": "live",
+                        }
+                    ],
+                },
+            )
+            assert ctx_resp.status_code == 200
+
+            prev_resp = await client.post(
+                "/api/agent/indicators/preview",
+                headers=csrf,
+                json={
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": spec,
+                    "spec_digest": digest,
+                },
+            )
+            assert prev_resp.status_code == 200
+            prev_body = prev_resp.json()
+            assert len(prev_body["boxes"]) == 1
+            box = prev_body["boxes"][0]
+            assert box["kind"] == "bt7h_low"
+            assert box["bottom"] == pytest.approx(5900.0)
+            assert box["top"] == pytest.approx(5930.0)
+            assert box["midpoint"] == pytest.approx(5915.0)
+            assert box["start_time"] == t_open_2
+            assert box["detected_at_time"] == t_close_2
+            assert box["color"] == "#a855f7"
+            assert box["invalidated"] is False
+
+        # 2. Replay causality on 15m: 15m bar before t_close_2 MUST NOT leak the zone.
+        pre_close_cursor = t_close_2 - 900
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": pre_close_cursor,
+                    }
+                ],
+            },
+        )
+        pre_prev = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert pre_prev.status_code == 200
+        assert pre_prev.json()["boxes"] == []
+
+        # 3. Replay causality at exact t_close_2: zone becomes visible & applies cleanly.
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": t_close_2,
+                    }
+                ],
+            },
+        )
+        at_close_prev = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert at_close_prev.status_code == 200
+        at_boxes = at_close_prev.json()["boxes"]
+        assert len(at_boxes) == 1
+        assert at_boxes[0]["detected_at_time"] == t_close_2
+        assert at_boxes[0]["end_time"] <= t_close_2
+
+        app_resp = await client.post(
+            "/api/agent/indicators/apply",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+                "preview_token": at_close_prev.json()["preview_token"],
+            },
+        )
+        assert app_resp.status_code == 200
+        assert len(app_resp.json()["outputs"]["boxes"]) == 1
+

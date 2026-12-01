@@ -35,6 +35,7 @@ const PRESET_LABELS: Record<AgentRulePresetKey, string> = {
   session_vwap: "Session VWAP",
   session_breaks: "Session Breaks (Globex 18:00 ET)",
   trend_magic: "Trend Magic (20, 5, 1.0)",
+  bt7h: "BT_7H (405m POI)",
   rsi: "RSI (14)",
   ema_crossover: "EMA Crossover",
   price_threshold: "Price Threshold (One-Off)",
