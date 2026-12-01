@@ -2198,12 +2198,13 @@ async def test_wp3_second_trigger_while_first_outbox_pending_claims_zero_extra_o
         sqlite_store.close()
 
 
-async def test_wp3_provisional_tick_reaches_alert_engine_without_bt7h_signal(
+async def test_wp3_provisional_bar_f03_gate_and_alert_engine_provisional_handling(
     tmp_path: Path,
 ) -> None:
-    """Contract: P1-001 dispatches provisional ticks to AlertEngine while BT_7H ignores them.
+    """Contract: LiveFeed broadcasts provisional bars without _emit_signal & BT_7H skips them.
 
-    Defect caught: Dropping await self._emit_signal(open_evt, tag) on provisional bar updates.
+    Defect caught: Emitting on_bar_signal for open ticks (breaking F03) or letting BT_7H
+    process provisional bars forwarded directly into AlertService.handle_bar_signal.
     """
     cid = "CON.F.US.MES.Z26"
     b0 = _et_ts(2026, 11, 2, 18, 0)
@@ -2221,6 +2222,7 @@ async def test_wp3_provisional_tick_reaches_alert_engine_without_bt7h_signal(
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
+    broadcaster = WsBroadcaster()
     try:
         parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
         await parquet_store.upsert_bars(
@@ -2277,6 +2279,16 @@ async def test_wp3_provisional_tick_reaches_alert_engine_without_bt7h_signal(
                 parquet_store=parquet_store,
                 clock=clock,
             )
+            emitted_to_signal: list[tuple[str, bool]] = []
+
+            async def track_signal(evt: AggregatedBarEvent, tag: str | None) -> None:
+                emitted_to_signal.append((evt.timeframe, evt.bar.is_closed))
+                await alert_svc.handle_bar_signal(evt, tag)
+
+            ws_client = _FakeWsClient()
+            sess = broadcaster.register(ws_client)
+            broadcaster.subscribe(sess.client_id, cid, "135m")
+
             agg = BarAggregator(timeframes=("1m", "15m", "45m", "135m", "405m"))
             svc = LiveFeedService(
                 settings,
@@ -2284,15 +2296,16 @@ async def test_wp3_provisional_tick_reaches_alert_engine_without_bt7h_signal(
                 rest,
                 parquet_store,
                 sqlite_store,
+                broadcaster=broadcaster,
                 aggregator=agg,
                 recovery_timeframes=("1m", "15m", "45m", "135m", "405m"),
-                on_bar_signal=alert_svc.handle_bar_signal,
+                on_bar_signal=track_signal,
                 clock=clock,
             )
             await svc.set_active_contracts([cid], live_mode=False)
             svc._transition_all_contracts("LIVE", broadcast=False)
 
-            # Intrabar tick crosses below mid=6000 and sits above mid at 6004 -> provisional 135m.
+            # (a) Live tick produces provisional open bar -> broadcast via WS, NOT _emit_signal.
             svc.handle_hub_event(
                 SignalRTickEvent(cid, False, t135_1 + 10, 5998.0, 2.0, "GatewayTrade", 1.0)
             )
@@ -2301,9 +2314,35 @@ async def test_wp3_provisional_tick_reaches_alert_engine_without_bt7h_signal(
             )
             await svc.flush_pending_tasks()
 
-            assert seen_provisional
-            assert await sqlite_store.list_bt7h_signal_events(contract_id=cid) == []
+            assert emitted_to_signal == []
+            for _ in range(50):
+                if any(
+                    msg.get("type") == "bar_update" and msg.get("timeframe") == "135m"
+                    for msg in ws_client.sent
+                ):
+                    break
+                await asyncio.sleep(0.005)
+            assert any(
+                msg.get("type") == "bar_update"
+                and msg.get("timeframe") == "135m"
+                and msg.get("bar", {}).get("is_closed") is False
+                for msg in ws_client.sent
+            )
             assert svc.get_status_snapshot()["contracts"][cid]["last_135m_close_utc"] is None
+
+            # (b) Explicit provisional 135m event to AlertService.handle_bar_signal reaches
+            # AlertEngine(allow_provisional=True), while BT_7H ignores provisional bars.
+            prov_evt = AggregatedBarEvent(
+                contract_id=cid,
+                live_mode=False,
+                timeframe="135m",
+                bar=OHLCVBar(t135_1, 6002.0, 6005.0, 5998.0, 6004.0, 4.0, is_closed=False),
+                root_symbol="MES",
+            )
+            res = await alert_svc.handle_bar_signal(prov_evt, tag=None)
+            assert len(res) == 1 and res[0].inserted is True
+            assert seen_provisional == ["135m:6004.0"]
+            assert await sqlite_store.list_bt7h_signal_events(contract_id=cid) == []
             outbox_rows = await sqlite_store.list_outbox_alerts()
             assert len(outbox_rows) == 1
             assert outbox_rows[0].strategy_id == "prov-strategy"
@@ -2311,6 +2350,7 @@ async def test_wp3_provisional_tick_reaches_alert_engine_without_bt7h_signal(
             await tg_http.aclose()
             await up_http.aclose()
     finally:
+        await broadcaster.close_all()
         sqlite_store.close()
 
 
