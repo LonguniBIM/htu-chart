@@ -20,7 +20,7 @@ import httpx
 import pytest
 from argon2 import PasswordHasher
 
-from app.agent.context_service import IndicatorWorkflowOrderError
+from app.agent.context_service import IndicatorWorkflowOrderError, _filter_outputs_at_cursor
 from app.agent.sandbox import (
     ContainerExecutionResult,
     SandboxDisabledError,
@@ -2159,4 +2159,205 @@ async def test_bt7h_mtf_overlay_uses_canonical_405m_bars_and_replay_causality(
         )
         assert app_resp.status_code == 200
         assert len(app_resp.json()["outputs"]["boxes"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_bt7h_preserves_full_contract_405m_prefix_beyond_max_bars_and_rewind_close_causality(
+    tmp_path: Path,
+) -> None:
+    """Contract: Canonical 405m loading ignores agent_sandbox_max_bars chopping, propagates
+    history_truncated, and replay filtering clamps BT_7H boxes until invalidated_at_close_utc.
+
+    Defect caught: Losing early 405m BT_7H zones when source 15m bars exceed max_bars,
+    or prematurely showing invalidated=True inside [closed_by_bar_time_utc, invalidated_at_close).
+    """
+    async with _async_client(
+        tmp_path,
+        extra_settings={"agent_sandbox_max_bars": 40},
+    ) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        sqlite_store = app.state.sqlite_store
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+        # 3 consecutive 405m buckets from 81 x 15m bars (> agent_sandbox_max_bars=40!):
+        # - 405m bar1: [18:00 ET, 00:45 ET) -> Red (5920 -> 5900)
+        # - 405m bar2: [00:45 ET, 07:30 ET) -> Green (5902 -> 5930) => LOW [5900, 5930], mid=5915
+        # - 405m bar3: [07:30 ET, 14:15 ET) -> Red (5930 -> 5910) => closes LOW at t_close_3
+        t_open_1 = int(datetime(2025, 1, 13, 18, 0, tzinfo=NY_TZ).timestamp())
+        _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+        t_open_2 = t_close_1
+        _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+        t_open_3 = t_close_2
+        _, t_close_3 = bucket_bounds(t_open_3, "405m", root_symbol="MES")
+
+        m15_bars: list[OHLCVBar] = []
+        for idx in range(27):
+            ts = t_open_1 + idx * 900
+            o = 5920.0 if idx == 0 else 5910.0
+            c = 5900.0 if idx == 26 else 5912.0
+            m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 50.0))
+        for idx in range(27):
+            ts = t_open_2 + idx * 900
+            o = 5902.0 if idx == 0 else 5915.0
+            c = 5930.0 if idx == 26 else 5917.0
+            m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 60.0))
+        for idx in range(27):
+            ts = t_open_3 + idx * 900
+            o = 5930.0 if idx == 0 else 5920.0
+            c = 5910.0 if idx == 26 else 5918.0
+            m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 55.0))
+
+        await parquet_store.upsert_bars(m15_key, m15_bars, root_symbol="MES")
+        await sqlite_store.record_coverage(
+            m15_key,
+            t_open_1,
+            t_close_3,
+            status="TRUNCATED",
+            truncated=True,
+        )
+
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        # 1. Live mode on 15m with 81 source bars (> max_bars=40): earliest LOW zone MUST survive!
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        live_prev = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert live_prev.status_code == 200
+        live_body = live_prev.json()
+        assert live_body["bar_count"] == 3
+        assert live_body["history_truncated"] is True
+        low_boxes = [b for b in live_body["boxes"] if b["kind"] == "bt7h_low"]
+        assert len(low_boxes) == 1
+        closed_low = low_boxes[0]
+        assert closed_low["bottom"] == pytest.approx(5900.0)
+        assert closed_low["top"] == pytest.approx(5930.0)
+        assert closed_low["end_time"] == t_open_3
+        assert closed_low["invalidated"] is True
+        assert closed_low["invalidated_at_close_utc"] == t_close_3
+        assert closed_low["history_truncated"] is True
+
+        # 2. _filter_outputs_at_cursor rewind into [closed_by_bar_time_utc, invalidated_at_close)
+        mid_closing_bar = t_open_3 + 1800
+        assert t_open_3 <= mid_closing_bar < t_close_3
+        rewound = _filter_outputs_at_cursor(
+            {"lines": [], "markers": [], "boxes": [closed_low], "history_truncated": True},
+            mid_closing_bar,
+        )
+        assert len(rewound["boxes"]) == 1
+        assert rewound["boxes"][0]["invalidated"] is False
+        assert rewound["boxes"][0]["end_time"] == mid_closing_bar
+        assert rewound["history_truncated"] is True
+
+        at_invalidation = _filter_outputs_at_cursor(
+            {"lines": [], "markers": [], "boxes": [closed_low], "history_truncated": True},
+            t_close_3,
+        )
+        assert at_invalidation["boxes"][0]["invalidated"] is True
+        assert at_invalidation["boxes"][0]["end_time"] == t_open_3
+
+        # 3. End-to-end replay preview at mid_closing_bar and at t_close_3
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": mid_closing_bar,
+                    }
+                ],
+            },
+        )
+        mid_prev = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert mid_prev.status_code == 200
+        mid_low = [b for b in mid_prev.json()["boxes"] if b["kind"] == "bt7h_low"][0]
+        assert mid_low["invalidated"] is False
+        assert mid_low["end_time"] == mid_closing_bar
+        assert mid_low["invalidated_at_close_utc"] is None
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": t_close_3,
+                    }
+                ],
+            },
+        )
+        close_prev = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert close_prev.status_code == 200
+        close_low = [b for b in close_prev.json()["boxes"] if b["kind"] == "bt7h_low"][0]
+        assert close_low["invalidated"] is True
+        assert close_low["end_time"] == t_open_3
+        assert close_low["invalidated_at_close_utc"] == t_close_3
+
 

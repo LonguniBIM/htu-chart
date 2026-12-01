@@ -5645,4 +5645,58 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(snap.projectedAgentBoxes[1]!.box.kind).toBe("bt7h_high");
     expect(snap.projectedAgentBoxes[1]!.yMid).not.toBeNull();
   });
+
+  it("filterAgentOutputsByReplayCursor gates closed bt7h boxes on invalidated_at_close_utc", () => {
+    /**
+     * Contract: When rewinding replay_cursor_time into [closed_by_bar_time_utc, invalidated_at_close_utc),
+     * filterAgentOutputsByReplayCursor keeps the BT_7H box active (invalidated=false, end_time=cursorTime),
+     * while cursorTime >= invalidated_at_close_utc preserves invalidated=true and end_time=closed_by_bar_time_utc.
+     * Defect caught: Prematurely showing invalidated=true because end_time holds 405m bar-open time.
+     */
+    const bar1Time = 1700000000;
+    const bar2Time = 1700024300;
+    const activatedAtClose = 1700048600;
+    const closedByBarOpen = 1700048600;
+    const invalidatedAtClose = 1700072900;
+
+    const outputs = {
+      lines: [],
+      markers: [],
+      boxes: [
+        {
+          kind: "bt7h_low" as const,
+          direction: "bullish" as const,
+          top: 5930,
+          bottom: 5900,
+          midpoint: 5915,
+          start_time: bar2Time,
+          end_time: closedByBarOpen,
+          detected_at_time: activatedAtClose,
+          invalidated_at_close_utc: invalidatedAtClose,
+          source_bar_refs: [bar1Time, bar2Time],
+          invalidated: true,
+          mitigated: false,
+          label: "BT_7H_LOW",
+          color: "#a855f7",
+        },
+      ],
+    };
+
+    // Before activatedAtClose: hidden
+    expect(filterAgentOutputsByReplayCursor(outputs, activatedAtClose - 1).boxes).toEqual([]);
+
+    // Rewound inside closing 405m bar [closedByBarOpen, invalidatedAtClose): still active
+    const midCursor = closedByBarOpen + 900;
+    const rewound = filterAgentOutputsByReplayCursor(outputs, midCursor);
+    expect(rewound.boxes).toHaveLength(1);
+    expect(rewound.boxes[0]!.invalidated).toBe(false);
+    expect(rewound.boxes[0]!.mitigated).toBe(false);
+    expect(rewound.boxes[0]!.end_time).toBe(midCursor);
+
+    // At invalidatedAtClose: closed at closedByBarOpen
+    const atClose = filterAgentOutputsByReplayCursor(outputs, invalidatedAtClose);
+    expect(atClose.boxes).toHaveLength(1);
+    expect(atClose.boxes[0]!.invalidated).toBe(true);
+    expect(atClose.boxes[0]!.end_time).toBe(closedByBarOpen);
+  });
 });

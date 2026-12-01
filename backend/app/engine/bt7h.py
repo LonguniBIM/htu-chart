@@ -343,6 +343,7 @@ def bt7h_zones_to_overlay_boxes(
     color: str = BT7H_DEFAULT_COLOR,
     include_midpoint: bool = True,
     show_closed: bool = True,
+    history_truncated: bool = False,
 ) -> list[dict[str, Any]]:
     """Project BT7HZone instances into AgentIndicatorBox-compatible overlay dictionaries."""
     if isinstance(right_edge_time_utc, bool) or not isinstance(right_edge_time_utc, int):
@@ -368,9 +369,11 @@ def bt7h_zones_to_overlay_boxes(
                 "start_time": zone.bar2_time_utc,
                 "end_time": end_time,
                 "detected_at_time": zone.activated_at_close_utc,
+                "invalidated_at_close_utc": zone.invalidated_at_close_utc,
                 "source_bar_refs": [zone.bar1_time_utc, zone.bar2_time_utc],
                 "invalidated": is_closed,
                 "mitigated": False,
+                "history_truncated": bool(history_truncated),
                 "label": "BT_7H_HIGH" if zone.kind == "HIGH" else "BT_7H_LOW",
                 "color": color,
             }

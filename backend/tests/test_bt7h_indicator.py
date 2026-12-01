@@ -244,8 +244,26 @@ def test_bt7h_prefix_invariance_zero_repaint_and_deterministic_zone_id() -> None
         bar1_time_utc=t0,
         bar2_time_utc=t1,
     )
+    id_other_provider = compute_bt7h_zone_id(
+        provider="other_feed",
+        live_mode=False,
+        contract_id="CON.F.US.MES.H25",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        kind="LOW",
+        bar1_time_utc=t0,
+        bar2_time_utc=t1,
+    )
+    id_other_version = compute_bt7h_zone_id(
+        provider="topstepx",
+        live_mode=False,
+        contract_id="CON.F.US.MES.H25",
+        calculation_version="bt7h_v2",
+        kind="LOW",
+        bar1_time_utc=t0,
+        bar2_time_utc=t1,
+    )
     assert id_sim == full_zones[0].zone_id
-    assert len({id_sim, id_live, id_other_cid}) == 3
+    assert len({id_sim, id_live, id_other_cid, id_other_provider, id_other_version}) == 5
 
 
 def test_bt7h_active_zones_half_open_close_causality_and_overlay_projection() -> None:
@@ -290,8 +308,10 @@ def test_bt7h_active_zones_half_open_close_causality_and_overlay_projection() ->
     assert low_box["start_time"] == t1
     assert low_box["end_time"] == t2
     assert low_box["detected_at_time"] == low_z.activated_at_close_utc
+    assert low_box["invalidated_at_close_utc"] == low_z.invalidated_at_close_utc
     assert low_box["source_bar_refs"] == [t0, t1]
     assert low_box["invalidated"] is True
+    assert low_box["history_truncated"] is False
     assert low_box["color"] == "#a855f7"
     assert low_box["midpoint"] == pytest.approx(6016.0)
 
@@ -299,19 +319,47 @@ def test_bt7h_active_zones_half_open_close_causality_and_overlay_projection() ->
     assert high_box["start_time"] == t2
     assert high_box["end_time"] == t2 + 900
     assert high_box["detected_at_time"] == high_z.activated_at_close_utc
+    assert high_box["invalidated_at_close_utc"] is None
     assert high_box["invalidated"] is False
+    assert high_box["history_truncated"] is False
     assert high_box["color"] == "#a855f7"
 
-    # RuleSpec validation + show_closed=False + step_bt7h_state parity
+    # RuleSpec validation + show_closed=False + history_truncated / initial_state propagation
     spec = validate_rule_spec(
         {
             "name": "BT_7H Test",
             "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": False},
         }
     )
-    active_only = evaluate_rule_spec(spec, bars, right_edge_time_utc=t2 + 900, root_symbol="MES")
+    active_only = evaluate_rule_spec(
+        spec,
+        bars,
+        right_edge_time_utc=t2 + 900,
+        root_symbol="MES",
+        history_truncated=True,
+    )
+    assert active_only["history_truncated"] is True
     assert len(active_only["boxes"]) == 1
     assert active_only["boxes"][0]["kind"] == "bt7h_high"
+    assert active_only["boxes"][0]["history_truncated"] is True
+
+    init_state, _ = step_bt7h_state(
+        BT7HState(history_truncated=True),
+        bars[0],
+        contract_id="CON.F.US.MES.H25",
+        root_symbol="MES",
+    )
+    resumed = evaluate_rule_spec(
+        spec,
+        bars[1:],
+        right_edge_time_utc=t2 + 900,
+        contract_id="CON.F.US.MES.H25",
+        root_symbol="MES",
+        initial_state=init_state,
+    )
+    assert resumed["history_truncated"] is True
+    assert len(resumed["boxes"]) == 1
+    assert resumed["boxes"][0]["start_time"] == t2
 
     # step_bt7h_state rejects invalid state/bar & preserves history_truncated
     s0, emitted0 = step_bt7h_state(None, _bar(t0, 100.0, 101.0, 99.0, 100.0, is_closed=False))

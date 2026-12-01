@@ -486,7 +486,8 @@ export function filterAgentOutputsByReplayCursor(
     if (detectedAt > cursorTime) {
       continue;
     }
-    if (box.end_time > cursorTime) {
+    const invalidationAt = box.invalidated_at_close_utc ?? box.end_time;
+    if (invalidationAt > cursorTime) {
       boxes.push({
         ...box,
         end_time: cursorTime,

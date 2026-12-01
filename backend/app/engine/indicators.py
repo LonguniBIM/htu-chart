@@ -23,6 +23,7 @@ from pydantic import (
 
 from app.engine.bt7h import (
     BT7H_DEFAULT_COLOR,
+    BT7HState,
     bt7h_zones_to_overlay_boxes,
     compute_bt7h_zones,
 )
@@ -1133,6 +1134,8 @@ def evaluate_rule_spec(
     live_mode: bool = False,
     contract_id: str = "",
     root_symbol: str | None = None,
+    initial_state: BT7HState | None = None,
+    history_truncated: bool = False,
 ) -> dict[str, Any]:
     """Deterministically evaluate a Tier 1 RuleSpec over causal OHLCV bars (F08, R05)."""
     resolved = spec if isinstance(spec, RuleSpec) else validate_rule_spec(spec)
@@ -1147,7 +1150,8 @@ def evaluate_rule_spec(
         else list(bars)
     )
     if not eval_bars and not (
-        isinstance(resolved.detection_rule, Bt7hDetectionRule) and htf_bars is not None
+        isinstance(resolved.detection_rule, Bt7hDetectionRule)
+        and (htf_bars is not None or initial_state is not None)
     ):
         return {"lines": [], "markers": [], "boxes": [], "drawing_candidates": []}
 
@@ -1618,8 +1622,12 @@ def evaluate_rule_spec(
             )
 
     elif isinstance(rule, Bt7hDetectionRule):
+        eff_truncated = bool(
+            history_truncated
+            or (initial_state.history_truncated if initial_state is not None else False)
+        )
         source_405m = [b for b in (htf_bars if htf_bars is not None else bars) if b.is_closed]
-        if source_405m:
+        if source_405m or initial_state is not None:
             if right_edge_time_utc is not None:
                 if isinstance(right_edge_time_utc, bool) or not isinstance(
                     right_edge_time_utc, int
@@ -1628,8 +1636,10 @@ def evaluate_rule_spec(
                 eff_right_edge = right_edge_time_utc
             elif bars:
                 eff_right_edge = bars[-1].time
-            else:
+            elif source_405m:
                 eff_right_edge = source_405m[-1].time
+            else:
+                eff_right_edge = initial_state.last_bar_time_utc or 0
 
             bt7h_zones = compute_bt7h_zones(
                 source_405m,
@@ -1637,6 +1647,8 @@ def evaluate_rule_spec(
                 live_mode=live_mode,
                 contract_id=contract_id,
                 root_symbol=root_symbol,
+                history_truncated=eff_truncated,
+                initial_state=initial_state,
             )
             box_color = rule.color or str(resolved.style.get("color", BT7H_DEFAULT_COLOR))
             boxes.extend(
@@ -1646,8 +1658,16 @@ def evaluate_rule_spec(
                     color=box_color,
                     include_midpoint=resolved.zone_coordinates.include_midpoint,
                     show_closed=rule.show_closed,
+                    history_truncated=eff_truncated,
                 )
             )
+        return {
+            "lines": lines,
+            "markers": markers,
+            "boxes": boxes,
+            "drawing_candidates": drawing_candidates,
+            "history_truncated": eff_truncated,
+        }
 
     return {
         "lines": lines,

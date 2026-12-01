@@ -368,11 +368,14 @@ def _filter_outputs_at_cursor(
     cursor: int | None,
 ) -> dict[str, Any]:
     if cursor is None:
-        return {
+        out: dict[str, Any] = {
             "lines": list(outputs.get("lines", [])),
             "markers": list(outputs.get("markers", [])),
             "boxes": list(outputs.get("boxes", [])),
         }
+        if "history_truncated" in outputs:
+            out["history_truncated"] = bool(outputs["history_truncated"])
+        return out
 
     filtered_lines: list[dict[str, Any]] = []
     for line in outputs.get("lines", []):
@@ -395,17 +398,25 @@ def _filter_outputs_at_cursor(
         if int(box.get("detected_at_time", box["end_time"])) > cursor:
             continue
         box_copy = dict(box)
-        if int(box_copy["end_time"]) > cursor:
+        invalidation_at = (
+            int(box_copy["invalidated_at_close_utc"])
+            if box_copy.get("invalidated_at_close_utc") is not None
+            else int(box_copy["end_time"])
+        )
+        if invalidation_at > cursor:
             box_copy["end_time"] = cursor
-            if str(box_copy.get("kind", "")).startswith("bt7h_"):
-                box_copy["invalidated"] = False
+            box_copy["mitigated"] = False
+            box_copy["invalidated"] = False
         filtered_boxes.append(box_copy)
 
-    return {
+    out = {
         "lines": filtered_lines,
         "markers": filtered_markers,
         "boxes": filtered_boxes,
     }
+    if "history_truncated" in outputs:
+        out["history_truncated"] = bool(outputs["history_truncated"])
+    return out
 
 
 def _resample_source_bars(
@@ -986,7 +997,7 @@ class ChartContextService:
             return []
         result: list[dict[str, Any]] = []
         bars_cache: dict[tuple[str, bool], list[OHLCVBar]] = {}
-        bt7h_bars_cache: dict[str, list[OHLCVBar]] = {}
+        bt7h_bars_cache: dict[str, tuple[list[OHLCVBar], bool]] = {}
         right_edge_cache: dict[tuple[str, Literal["on_bar_close", "intrabar"]], int | None] = {}
         inst = get_instrument_spec(pane.root_symbol)
         pane_snapshot = pane.to_dict()
@@ -1016,7 +1027,7 @@ class ChartContextService:
                             confirmation_timing=rec.confirmation_timing,
                             resample_from=None,
                         )
-                    bars_405m = bt7h_bars_cache[eff_cid]
+                    bars_405m, history_truncated = bt7h_bars_cache[eff_cid]
                     right_edge = self._fallback_right_edge_time(
                         right_edge_cache[edge_key],
                         bars_405m,
@@ -1033,6 +1044,7 @@ class ChartContextService:
                         live_mode=pane.live_mode,
                         contract_id=eff_cid,
                         root_symbol=pane.root_symbol,
+                        history_truncated=history_truncated,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
                 else:
@@ -2108,6 +2120,57 @@ class ChartContextService:
             bars = [b for b in bars if b.is_closed]
         return bars
 
+    async def _load_resampled_405m_from_source(
+        self,
+        *,
+        source_tf: str,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        effective_cursor: int | None,
+    ) -> tuple[list[OHLCVBar], bool]:
+        source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
+        q_start = 0 if effective_cursor is not None else None
+        q_src = await self._compute_quality_metadata(
+            key=source_key,
+            start_ts=q_start,
+            end_ts=effective_cursor,
+        )
+        if q_src["has_corrupted_coverage"]:
+            raise DataQualityError(
+                f"Indicator evaluation refused: overlapping {source_tf} coverage is "
+                "CORRUPTED or has quarantined bars"
+            )
+        if effective_cursor is not None:
+            raw_src = await self._parquet_store.read_bars(
+                source_key,
+                start_ts=None,
+                end_ts=effective_cursor,
+                include_provisional=False,
+                limit=None,
+            )
+            bars = await asyncio.to_thread(
+                _resample_source_bars,
+                raw_src,
+                source_tf=source_tf,
+                target_tf="405m",
+                root_symbol=root_symbol,
+                include_provisional=False,
+                effective_cursor=effective_cursor,
+            )
+        else:
+            res = await self._parquet_store.resample_with_issues(
+                source_key,
+                "405m",
+                start_ts=None,
+                end_ts=None,
+                include_provisional=False,
+                root_symbol=root_symbol,
+                limit=None,
+            )
+            bars = res.bars
+        return bars, bool(q_src["truncated"])
+
     async def _load_canonical_405m_closed_bars(
         self,
         *,
@@ -2115,12 +2178,12 @@ class ChartContextService:
         root_symbol: str,
         live_mode: bool,
         effective_cursor: int | None,
-    ) -> list[OHLCVBar]:
-        max_bars = self._settings.agent_sandbox_max_bars
+    ) -> tuple[list[OHLCVBar], bool]:
         key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
+        q_start = 0 if effective_cursor is not None else None
         q_405m = await self._compute_quality_metadata(
             key=key_405m,
-            start_ts=None,
+            start_ts=q_start,
             end_ts=effective_cursor,
         )
         if q_405m["has_corrupted_coverage"]:
@@ -2129,51 +2192,33 @@ class ChartContextService:
                 "or has quarantined bars"
             )
 
-        resampled_405m, q_15m = await self._load_pane_bars(
-            contract_id=contract_id,
-            root_symbol=root_symbol,
-            live_mode=live_mode,
-            timeframe="405m",
-            start_time=None,
-            end_time=effective_cursor,
-            include_partial=False,
-            limit=max_bars,
-            resample_from=None,
-            effective_cursor=effective_cursor,
-        )
-        if q_15m["has_corrupted_coverage"]:
-            raise DataQualityError(
-                "Indicator evaluation refused: overlapping 15m coverage is CORRUPTED "
-                "or has quarantined bars"
-            )
-
         direct_405m = await self._parquet_store.read_bars(
             key_405m,
             start_ts=None,
             end_ts=effective_cursor,
             include_provisional=False,
-            limit=max_bars,
+            limit=None,
         )
+
+        resampled_405m, src_truncated = await self._load_resampled_405m_from_source(
+            source_tf="15m",
+            contract_id=contract_id,
+            root_symbol=root_symbol,
+            live_mode=live_mode,
+            effective_cursor=effective_cursor,
+        )
+        history_truncated = bool(q_405m["truncated"] or src_truncated)
 
         if not resampled_405m and not direct_405m:
             for fallback_tf in ("5m", "1m"):
-                fb_bars, fb_quality = await self._load_pane_bars(
+                fb_bars, fb_truncated = await self._load_resampled_405m_from_source(
+                    source_tf=fallback_tf,
                     contract_id=contract_id,
                     root_symbol=root_symbol,
                     live_mode=live_mode,
-                    timeframe="405m",
-                    start_time=None,
-                    end_time=effective_cursor,
-                    include_partial=False,
-                    limit=max_bars,
-                    resample_from=fallback_tf,
                     effective_cursor=effective_cursor,
                 )
-                if fb_quality["has_corrupted_coverage"]:
-                    raise DataQualityError(
-                        f"Indicator evaluation refused: overlapping {fallback_tf} coverage is "
-                        "CORRUPTED or has quarantined bars"
-                    )
+                history_truncated = history_truncated or fb_truncated
                 if fb_bars:
                     resampled_405m = fb_bars
                     break
@@ -2192,7 +2237,7 @@ class ChartContextService:
                 if b_end > effective_cursor:
                     continue
             causal_405m.append(bar)
-        return causal_405m[-max_bars:]
+        return causal_405m, history_truncated
 
     async def _resolve_pane_right_edge_time(
         self,
@@ -2265,7 +2310,7 @@ class ChartContextService:
     ) -> tuple[dict[str, Any], int]:
         inst = get_instrument_spec(pane_snapshot["root_symbol"])
         if isinstance(parsed.detection_rule, Bt7hDetectionRule):
-            bars_405m = await self._load_canonical_405m_closed_bars(
+            bars_405m, history_truncated = await self._load_canonical_405m_closed_bars(
                 contract_id=contract_id,
                 root_symbol=pane_snapshot["root_symbol"],
                 live_mode=bool(pane_snapshot["live_mode"]),
@@ -2294,6 +2339,7 @@ class ChartContextService:
                 live_mode=bool(pane_snapshot["live_mode"]),
                 contract_id=contract_id,
                 root_symbol=pane_snapshot["root_symbol"],
+                history_truncated=history_truncated,
             )
             return raw_outputs, len(bars_405m)
 
@@ -2432,7 +2478,7 @@ class ChartContextService:
                     "created_at_utc": self._now_utc(),
                 },
             )
-        return {
+        preview_resp: dict[str, Any] = {
             "preview_token": preview_token,
             "spec_digest": computed_digest,
             "tier": tier,
@@ -2448,6 +2494,9 @@ class ChartContextService:
             "boxes": filtered["boxes"],
             "drawing_candidates": list(raw_outputs.get("drawing_candidates", [])),
         }
+        if "history_truncated" in filtered:
+            preview_resp["history_truncated"] = filtered["history_truncated"]
+        return preview_resp
 
     async def apply_indicator(
         self,
