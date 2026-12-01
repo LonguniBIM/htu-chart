@@ -195,6 +195,7 @@ class LiveFeedService:
         self._scanner_lock = asyncio.Lock()
         self._scanner_generation = 0
         self._last_scanner_refresh_mono: float | None = None
+        self._scanner_refresh_task: asyncio.Task[None] | None = None
         self._feed_state: FeedState = "DISCONNECTED"
         self._last_event_monotonic: float | None = None
         self._recovery_duration_ms: int | None = None
@@ -545,6 +546,39 @@ class LiveFeedService:
                 self._broadcast_status()
                 return dict(resolved)
 
+    async def _cancel_scanner_refresh_task(self) -> None:
+        task = self._scanner_refresh_task
+        self._scanner_refresh_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def _start_scanner_refresh_task(
+        self,
+        *,
+        live_mode: bool,
+        now_mono: float,
+    ) -> asyncio.Task[None]:
+        if self._scanner_refresh_task is not None and not self._scanner_refresh_task.done():
+            return self._scanner_refresh_task
+        self._last_scanner_refresh_mono = now_mono
+
+        async def _runner() -> None:
+            try:
+                await self.resolve_and_register_scanner_contracts(live_mode=live_mode)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                safe_err = self._redact(str(exc) or type(exc).__name__)
+                logger.warning("Background scanner refresh failed: %s", safe_err)
+
+        self._scanner_refresh_task = asyncio.create_task(
+            _runner(),
+            name="live-feed-scanner-refresh",
+        )
+        return self._scanner_refresh_task
+
     async def set_scanner_enabled(self, enabled: bool) -> dict[str, str]:
         """Toggle background scanner enabled state, subscribing or cleaning up scanner contracts."""
         eff_enabled = bool(enabled)
@@ -556,6 +590,7 @@ class LiveFeedService:
             self._broadcast_status()
             return {}
 
+        await self._cancel_scanner_refresh_task()
         async with self._scanner_lock:
             if self._scanner_enabled:
                 return {}
@@ -784,6 +819,8 @@ class LiveFeedService:
         if not self._auth.is_connected:
             return
 
+        self._scanner_generation += 1
+        await self._cancel_scanner_refresh_task()
         async with self._scanner_lock:
             if not self._auth.is_connected:
                 return
@@ -944,6 +981,7 @@ class LiveFeedService:
         self._scanner_generation += 1
         self._auth_retry_pending = False
         self._bump_generation_and_cancel_live_tasks()
+        await self._cancel_scanner_refresh_task()
         if self._watchdog_task is not None and not self._watchdog_task.done():
             self._watchdog_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -3709,7 +3747,10 @@ class LiveFeedService:
                 self._last_scanner_refresh_mono is None
                 or (now_mono - self._last_scanner_refresh_mono) >= refresh_interval
             ):
-                await self.resolve_and_register_scanner_contracts(live_mode=self._auth.live)
+                self._start_scanner_refresh_task(
+                    live_mode=self._auth.live,
+                    now_mono=now_mono,
+                )
 
     async def _watchdog_loop(self) -> None:
         while self._running:

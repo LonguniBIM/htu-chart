@@ -1661,97 +1661,101 @@ async def test_wp3_on_auth_connected_mode_switch_races_stop_on_empty_and_jwt_rot
             state["suffix"] = "H27"
             state["search_live_entered"] = entered_evt
             state["search_live_barrier"] = release_evt
-            await auth.login("alice", "key-live", live=True)
+            try:
+                await auth.login("alice", "key-live", live=True)
 
-            auth_task = asyncio.create_task(live_feed.on_auth_connected())
-            await entered_evt.wait()
-            assert hub.is_connected is False
-            assert live_feed.feed_state == "DISCONNECTED"
-            transports_before_wd = len(transports)
-            await live_feed.run_watchdog_tick()
-            assert hub.is_connected is False
-            assert len(transports) == transports_before_wd
-
-            release_evt.set()
-            await auth_task
-            state["search_live_barrier"] = None
-            state["search_live_entered"] = None
-            for _ in range(100):
-                if (
-                    live_feed.feed_state == "LIVE"
-                    and "CON.F.US.MES.H27" in live_feed.active_contracts
-                ):
-                    break
-                await asyncio.sleep(0.01)
-            assert live_feed.feed_state == "LIVE"
-            assert hub.live_mode is True
-            assert (
-                await sqlite_store.list_quality_issues(
-                    StorageDatasetKey("topstepx", False, "CON.F.US.MES.Z26", "1m")
+                auth_task = asyncio.create_task(live_feed.on_auth_connected())
+                try:
+                    await asyncio.wait_for(entered_evt.wait(), timeout=2.0)
+                    assert hub.is_connected is False
+                    assert live_feed.feed_state == "DISCONNECTED"
+                    transports_before_wd = len(transports)
+                    await asyncio.wait_for(live_feed.run_watchdog_tick(), timeout=1.0)
+                    assert hub.is_connected is False
+                    assert len(transports) == transports_before_wd
+                finally:
+                    release_evt.set()
+                    await auth_task
+                    state["search_live_barrier"] = None
+                    state["search_live_entered"] = None
+                for _ in range(100):
+                    if (
+                        live_feed.feed_state == "LIVE"
+                        and "CON.F.US.MES.H27" in live_feed.active_contracts
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+                assert live_feed.feed_state == "LIVE"
+                assert hub.live_mode is True
+                assert (
+                    await sqlite_store.list_quality_issues(
+                        StorageDatasetKey("topstepx", False, "CON.F.US.MES.Z26", "1m")
+                    )
+                    == []
                 )
-                == []
-            )
 
-            # (b) Mode switch where all scanner lookups fail -> stop hub, no update_contracts([])
-            update_contracts_calls.clear()
-            transports_before_empty = len(transports)
-            state["token"] = "jwt-sim-2"
-            state["fail_all_search"] = True
-            await auth.login("alice", "key-sim-2", live=False)
-            await live_feed.on_auth_connected()
-            assert live_feed.active_contracts == ()
-            assert live_feed.feed_state == "DISCONNECTED"
-            assert hub.is_connected is False
-            assert len(transports) == transports_before_empty
-            assert all(len(c_list) > 0 for c_list, _lm in update_contracts_calls)
+                # (b) Mode switch where all scanner lookups fail -> stop hub, no update([])
+                update_contracts_calls.clear()
+                transports_before_empty = len(transports)
+                state["token"] = "jwt-sim-2"
+                state["fail_all_search"] = True
+                await auth.login("alice", "key-sim-2", live=False)
+                await live_feed.on_auth_connected()
+                assert live_feed.active_contracts == ()
+                assert live_feed.feed_state == "DISCONNECTED"
+                assert hub.is_connected is False
+                assert len(transports) == transports_before_empty
+                assert all(len(c_list) > 0 for c_list, _lm in update_contracts_calls)
 
-            # (c) Reconnect in sim, then on_auth_disconnected + mode-switched on_auth_connected.
-            state["fail_all_search"] = False
-            state["suffix"] = "Z26"
-            await live_feed.on_auth_connected()
-            for _ in range(100):
-                if live_feed.feed_state == "LIVE":
-                    break
-                await asyncio.sleep(0.01)
-            assert set(live_feed.active_contracts) == {"CON.F.US.MES.Z26"}
+                # (c) Reconnect in sim, then on_auth_disconnected + mode-switched on_auth_connected.
+                state["fail_all_search"] = False
+                state["suffix"] = "Z26"
+                await live_feed.on_auth_connected()
+                for _ in range(100):
+                    if live_feed.feed_state == "LIVE":
+                        break
+                    await asyncio.sleep(0.01)
+                assert set(live_feed.active_contracts) == {"CON.F.US.MES.Z26"}
 
-            await live_feed.on_auth_disconnected()
-            assert hub.is_connected is False
-            assert live_feed.feed_state == "DISCONNECTED"
+                await live_feed.on_auth_disconnected()
+                assert hub.is_connected is False
+                assert live_feed.feed_state == "DISCONNECTED"
 
-            hub_start_observations.clear()
-            state["token"] = "jwt-live-2"
-            state["suffix"] = "H27"
-            await auth.login("alice", "key-live-2", live=True)
-            await live_feed.on_auth_connected()
-            for _ in range(100):
-                if live_feed.feed_state == "LIVE":
-                    break
-                await asyncio.sleep(0.01)
-            assert hub_start_observations
-            assert all(
-                lm is True and cids == ("CON.F.US.MES.H27",)
-                for lm, cids in hub_start_observations
-            )
+                hub_start_observations.clear()
+                state["token"] = "jwt-live-2"
+                state["suffix"] = "H27"
+                await auth.login("alice", "key-live-2", live=True)
+                await live_feed.on_auth_connected()
+                for _ in range(100):
+                    if live_feed.feed_state == "LIVE":
+                        break
+                    await asyncio.sleep(0.01)
+                assert hub_start_observations
+                assert all(
+                    lm is True and cids == ("CON.F.US.MES.H27",)
+                    for lm, cids in hub_start_observations
+                )
 
-            # (d) Same-mode rotated JWT re-auth with scanner_changed=True reconnects hub w/ new JWT.
-            transports_before_rot = len(transports)
-            state["token"] = "jwt-live-3"
-            state["suffix"] = "M27"
-            await auth.login("alice", "key-live-3", live=True)
-            await live_feed.on_auth_connected()
-            for _ in range(100):
-                if (
-                    live_feed.feed_state == "LIVE"
-                    and "CON.F.US.MES.M27" in live_feed.active_contracts
-                ):
-                    break
-                await asyncio.sleep(0.01)
-            assert live_feed.feed_state == "LIVE"
-            assert set(live_feed.active_contracts) == {"CON.F.US.MES.M27"}
-            assert len(transports) > transports_before_rot
-            assert hub.connected_token_digest == auth.current_token_digest
-            await live_feed.stop()
+                # (d) Same-mode rotated JWT re-auth w/ scanner_changed=True reconnects w/ new JWT.
+                transports_before_rot = len(transports)
+                state["token"] = "jwt-live-3"
+                state["suffix"] = "M27"
+                await auth.login("alice", "key-live-3", live=True)
+                await live_feed.on_auth_connected()
+                for _ in range(100):
+                    if (
+                        live_feed.feed_state == "LIVE"
+                        and "CON.F.US.MES.M27" in live_feed.active_contracts
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+                assert live_feed.feed_state == "LIVE"
+                assert set(live_feed.active_contracts) == {"CON.F.US.MES.M27"}
+                assert len(transports) > transports_before_rot
+                assert hub.connected_token_digest == auth.current_token_digest
+            finally:
+                release_evt.set()
+                await live_feed.stop()
     finally:
         sqlite_store.close()
 
@@ -2464,37 +2468,183 @@ async def test_wp3_concurrent_zone_claim_gather_and_idempotent_resend(
         outbox_rows = await sqlite_store.list_outbox_alerts()
         assert len(outbox_rows) == 1
         assert len(await sqlite_store.list_bt7h_signal_events(contract_id=cid)) == 2
-        with sqlite_store._lock:
-            claims = (
-                sqlite_store._ensure_conn_locked()
-                .execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims")
-                .fetchone()[0]
-            )
-        assert claims == 1
+        claim_rec = await sqlite_store.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=low_zone.zone_id,
+        )
+        assert claim_rec is not None and claim_rec.outbox_id == outbox_rows[0].id
 
-        # Idempotent resend of evt_id_1 produces zero duplicate outbox/event rows.
-        resend = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
-            event_id=evt_id_1,
+        winner = r1 if r1.claimed_first_in_zone else r2
+        loser = r2 if winner is r1 else r1
+        params_by_event = {
+            evt_id_1: ("CASE_1_SUPER_REVERSE", curr_1, t135_1_end, snap_1, "Concurrent claim 1"),
+            evt_id_2: ("CASE_2_STRONG_REVERSE", curr_2, t135_2_end, snap_2, "Concurrent claim 2"),
+        }
+
+        w_case, w_bar, w_close, w_snap, w_txt = params_by_event[winner.event.event_id]
+        resend_winner = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=winner.event.event_id,
             provider="topstepx",
             live_mode=True,
             symbol="MES",
             contract_id=cid,
             zone=low_zone,
-            case_type="CASE_1_SUPER_REVERSE",
-            curr_135m=curr_1,
-            bar_135m_close_utc=t135_1_end,
-            snapshot=snap_1,
+            case_type=w_case,
+            curr_135m=w_bar,
+            bar_135m_close_utc=w_close,
+            snapshot=w_snap,
             strategy_id=BT7H_STRATEGY_ID,
             strategy_version=BT7H_CALCULATION_VERSION,
             direction="LONG",
-            payload_text="Concurrent claim 1",
-            created_at_utc=t135_1_end,
-            expires_at_utc=t135_1_end + 90,
+            payload_text=w_txt,
+            created_at_utc=w_close,
+            expires_at_utc=w_close + 90,
         )
-        assert resend.outbox_result is not None
-        assert resend.outbox_result.inserted is False
-        assert resend.event.event_id == evt_id_1
+        assert resend_winner.claimed_first_in_zone is False
+        assert resend_winner.outbox_result is not None
+        assert resend_winner.outbox_result.inserted is False
+        assert resend_winner.outbox_result.record.id == claim_rec.outbox_id
+        assert resend_winner.event.outbox_id == claim_rec.outbox_id
+
+        l_case, l_bar, l_close, l_snap, l_txt = params_by_event[loser.event.event_id]
+        resend_loser = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=loser.event.event_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=low_zone,
+            case_type=l_case,
+            curr_135m=l_bar,
+            bar_135m_close_utc=l_close,
+            snapshot=l_snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="LONG",
+            payload_text=l_txt,
+            created_at_utc=l_close,
+            expires_at_utc=l_close + 90,
+        )
+        assert resend_loser.claimed_first_in_zone is False
+        assert resend_loser.outbox_result is None
+        assert resend_loser.event.outbox_id is None
         assert len(await sqlite_store.list_outbox_alerts()) == 1
         assert len(await sqlite_store.list_bt7h_signal_events(contract_id=cid)) == 2
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_watchdog_scanner_refresh_nonblocking_while_search_stalled(
+    tmp_path: Path,
+) -> None:
+    """Contract: P2-R03-001 runs watchdog scanner refresh in background without blocking tick.
+
+    Defect caught: Inline await resolve_and_register_scanner_contracts stalling watchdog loop.
+    """
+    t_now = _et_ts(2026, 11, 16, 10, 0, 0)
+    mono_ref = [100.0]
+    clock = _MutableClock(t_now)
+    entered_refresh = asyncio.Event()
+    release_refresh = asyncio.Event()
+    state = {"suffix": "Z26", "stall_search": False}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-watchdog-nonblock"})
+        if request.url.path == "/api/Contract/search":
+            if state["stall_search"]:
+                entered_refresh.set()
+                await release_refresh.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {
+                            "id": f"CON.F.US.MES.{state['suffix']}",
+                            "symbolId": "F.US.MES",
+                            "activeContract": True,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200, json={"success": True, "bars": _wire_bars_for_payload(payload)}
+            )
+        return httpx.Response(404)
+
+    async def ws_factory(_url: str, _headers: dict[str, str]) -> _MockSignalRTransport:
+        return _MockSignalRTransport()
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.03,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            rest = TopstepRestClient(settings, auth, client)
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                reconnect_initial_delay_sec=0.01,
+                reconnect_max_delay_sec=0.03,
+            )
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+                scanner_bootstrap_days=2,
+                scanner_retry_interval_sec=0.5,
+                scanner_rollover_interval_sec=5.0,
+                recovery_timeframes=("1m",),
+                clock=clock,
+                monotonic_clock=lambda: mono_ref[0],
+            )
+            await auth.login("alice", "key", live=False)
+            try:
+                await live_feed.on_auth_connected()
+                for _ in range(100):
+                    if live_feed.feed_state == "LIVE":
+                        break
+                    await asyncio.sleep(0.01)
+                assert set(live_feed.active_contracts) == {"CON.F.US.MES.Z26"}
+
+                # Stall next Contract/search on rollover tick -> run_watchdog_tick returns fast!
+                state["suffix"] = "H27"
+                state["stall_search"] = True
+                mono_ref[0] += 6.0
+                await asyncio.wait_for(live_feed.run_watchdog_tick(), timeout=1.0)
+                await asyncio.wait_for(entered_refresh.wait(), timeout=1.0)
+                first_task = live_feed._scanner_refresh_task
+                assert first_task is not None and not first_task.done()
+
+                # Subsequent tick does not stampede and still stays non-blocking.
+                mono_ref[0] += 1.0
+                await asyncio.wait_for(live_feed.run_watchdog_tick(), timeout=1.0)
+                assert live_feed._scanner_refresh_task is first_task
+
+                # Release search barrier and verify rollover completes cleanly.
+                release_refresh.set()
+                await asyncio.wait_for(first_task, timeout=2.0)
+                assert "CON.F.US.MES.H27" in live_feed.active_contracts
+            finally:
+                release_refresh.set()
+                await live_feed.stop()
     finally:
         sqlite_store.close()
