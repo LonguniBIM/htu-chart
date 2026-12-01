@@ -1,0 +1,1298 @@
+"""Value-first tests for Milestone 1 WP4: BT_7H dataset, MFE/MAE, scan queue, and export."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from argon2 import PasswordHasher
+
+from app.config import Settings
+from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone, compute_bt7h_zone_id
+from app.engine.bt7h_signals import (
+    BT7H_STRATEGY_ID,
+    BT7HCaseType,
+    build_mtf_feature_snapshot,
+    classify_bt7h_135m_case,
+    compute_bt7h_event_id,
+)
+from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import NY_TZ, bucket_bounds, first_bucket_open_at_or_after
+from app.main import create_app
+from app.services.bt7h_dataset_service import (
+    BT7H_CSV_COLUMNS,
+    Bt7hDatasetService,
+    Bt7hScanJobNotFoundError,
+    Bt7hScanQueueFullError,
+    compute_forward_excursions,
+    format_bt7h_events_csv,
+    sanitize_csv_cell,
+)
+from app.storage.parquet_store import ParquetStore
+from app.storage.sqlite_store import Bt7hHistoricalEventInput, SqliteStore
+
+TEST_PASSWORD = "wp4-dataset-passphrase"
+TEST_PASSWORD_HASH = PasswordHasher().hash(TEST_PASSWORD)
+
+
+def _et_ts(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=NY_TZ).timestamp())
+
+
+def _bar(
+    ts: int,
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    volume: float = 100.0,
+    *,
+    is_closed: bool = True,
+) -> OHLCVBar:
+    return OHLCVBar(
+        time=ts,
+        open=open_p,
+        high=high_p,
+        low=low_p,
+        close=close_p,
+        volume=volume,
+        is_closed=is_closed,
+    )
+
+
+def _sample_zone(
+    *,
+    kind: str = "LOW",
+    mid: float = 6000.0,
+    contract_id: str = "CON.F.US.MES.Z26",
+    live_mode: bool = True,
+    bar1_time: int | None = None,
+    bar2_time: int | None = None,
+) -> BT7HZone:
+    b1 = bar1_time if bar1_time is not None else _et_ts(2026, 11, 9, 18, 0)
+    b2 = bar2_time if bar2_time is not None else _et_ts(2026, 11, 10, 0, 45)
+    _, act_close = bucket_bounds(b2, "405m", root_symbol="MES")
+    zone_kind = "LOW" if kind == "LOW" else "HIGH"
+    return BT7HZone(
+        zone_id=compute_bt7h_zone_id(
+            provider="topstepx",
+            live_mode=live_mode,
+            contract_id=contract_id,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            kind=zone_kind,
+            bar1_time_utc=b1,
+            bar2_time_utc=b2,
+        ),
+        kind=zone_kind,
+        provider="topstepx",
+        live_mode=live_mode,
+        contract_id=contract_id,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=b1,
+        bar2_time_utc=b2,
+        activated_at_close_utc=act_close,
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=mid - 10.0,
+        mid=mid,
+        top=mid + 10.0,
+        status="ACTIVE",
+    )
+
+
+def _closed_series(
+    *,
+    start_ts: int,
+    tf: str,
+    count: int,
+    base_price: float = 6000.0,
+    root_symbol: str = "MES",
+) -> list[OHLCVBar]:
+    bars: list[OHLCVBar] = []
+    cur = first_bucket_open_at_or_after(start_ts, tf)
+    for idx in range(count):
+        _, b_end = bucket_bounds(cur, tf, root_symbol=root_symbol)
+        phase = idx % 14
+        offset = (phase - 6) * 1.5
+        o = base_price + offset
+        c = o + (2.0 if phase >= 6 else -2.0)
+        h = max(o, c) + 1.25
+        low_p = min(o, c) - 1.25
+        bars.append(_bar(cur, o, h, low_p, c, volume=100.0 + idx * 5.0))
+        cur = b_end
+    return bars
+
+
+@asynccontextmanager
+async def _async_client(tmp_path: Path) -> AsyncIterator[tuple[httpx.AsyncClient, Any]]:
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+        alert_dispatcher_enabled=False,
+        topstepx_api_key="SECRET_TOPSTEP_KEY_DO_NOT_LEAK",
+        telegram_bot_token="SECRET_TG_TOKEN_DO_NOT_LEAK",
+        telegram_chat_id="SECRET_CHAT_ID_DO_NOT_LEAK",
+    )
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(404, json={}))
+    )
+    tg_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+    )
+    app = create_app(
+        settings=settings,
+        http_client=upstream,
+        telegram_http_client=tg_client,
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            asgi = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+            async with httpx.AsyncClient(
+                transport=asgi,
+                base_url="http://127.0.0.1:8000",
+            ) as client:
+                yield client, app
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def _login(client: httpx.AsyncClient) -> str:
+    resp = await client.post("/api/auth/login", json={"password": TEST_PASSWORD})
+    assert resp.status_code == 200
+    return str(resp.json()["csrf_token"])
+
+
+async def test_upsert_bt7h_historical_events_batch_non_destructive_and_atomic(
+    tmp_path: Path,
+) -> None:
+    """Contract: Historical batch upsert enriches MFE/MAE & flags without touching live claims.
+
+    Defect caught: Historical scan resetting observed_live/is_first_in_zone/outbox_id, creating
+    spurious alert_outbox rows, or committing partial batches on validation error (F-05).
+    """
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        zone = _sample_zone(kind="LOW", mid=6000.0, live_mode=True)
+        bars_15m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="15m", count=180)
+        bars_45m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="45m", count=60)
+        bars_135m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="135m", count=30)
+        bars_405m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="405m", count=10)
+
+        prev_1 = bars_135m[20]
+        t_curr_1 = prev_1.time + 8100
+        curr_1 = _bar(t_curr_1, 6001.0, 6004.0, 5999.0, 6003.0, volume=250.0)
+        _, close_1 = bucket_bounds(curr_1.time, "135m", root_symbol="MES")
+        bars_135m_for_snap = [*bars_135m[:21], curr_1]
+        snap_1_live = build_mtf_feature_snapshot(
+            bars_by_tf={
+                "15m": bars_15m,
+                "45m": bars_45m,
+                "135m": bars_135m_for_snap,
+                "405m": bars_405m,
+            },
+            zone=zone,
+            prev_135m=prev_1,
+            curr_135m=curr_1,
+            trigger_close_utc=close_1,
+            tick_size=0.25,
+            root_symbol="MES",
+            extra_quality_flags={"live_captured": True},
+        )
+        evt_id_1 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version=zone.calculation_version,
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=curr_1.time,
+        )
+        res_live_1 = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id_1,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=curr_1,
+            bar_135m_close_utc=close_1,
+            snapshot=snap_1_live,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=zone.calculation_version,
+            direction="LONG",
+            payload_text=f"BT7H test alert {evt_id_1}",
+            created_at_utc=close_1,
+            expires_at_utc=close_1 + 90,
+        )
+        assert res_live_1.claimed_first_in_zone is True
+        assert res_live_1.outbox_result is not None
+        outbox_id_1 = res_live_1.outbox_result.record.id
+        await sqlite_store.mark_outbox_delivered(outbox_id_1, now_utc=close_1 + 2)
+
+        # Second live event in same zone (is_first_in_zone=False, outbox_id=None).
+        t_curr_2 = curr_1.time + 8100
+        curr_2 = _bar(t_curr_2, 6002.0, 6003.0, 5999.5, 6001.5, volume=210.0)
+        _, close_2 = bucket_bounds(curr_2.time, "135m", root_symbol="MES")
+        snap_2_live = build_mtf_feature_snapshot(
+            bars_by_tf={
+                "15m": bars_15m,
+                "45m": bars_45m,
+                "135m": [*bars_135m_for_snap, curr_2],
+                "405m": bars_405m,
+            },
+            zone=zone,
+            prev_135m=curr_1,
+            curr_135m=curr_2,
+            trigger_close_utc=close_2,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        evt_id_2 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version=zone.calculation_version,
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=curr_2.time,
+        )
+        res_live_2 = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id_2,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_2_STRONG_REVERSE",
+            curr_135m=curr_2,
+            bar_135m_close_utc=close_2,
+            snapshot=snap_2_live,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=zone.calculation_version,
+            direction="LONG",
+            payload_text=f"BT7H test alert {evt_id_2}",
+            created_at_utc=close_2,
+            expires_at_utc=close_2 + 90,
+        )
+        assert res_live_2.claimed_first_in_zone is False
+        assert res_live_2.event.is_first_in_zone is False
+        assert res_live_2.event.outbox_id is None
+
+        # Historical batch with evt_1 (conflict), evt_2 (conflict), and evt_3 (new historical-only).
+        snap_1_hist = build_mtf_feature_snapshot(
+            bars_by_tf={
+                "15m": bars_15m,
+                "45m": bars_45m,
+                "135m": bars_135m_for_snap,
+                "405m": bars_405m,
+            },
+            zone=zone,
+            prev_135m=prev_1,
+            curr_135m=curr_1,
+            trigger_close_utc=close_1,
+            tick_size=0.25,
+            root_symbol="MES",
+            extra_quality_flags={"historical_backfill": True},
+        )
+        t_curr_3 = curr_2.time + 8100
+        curr_3 = _bar(t_curr_3, 6001.0, 6003.5, 5998.5, 6002.5, volume=190.0)
+        _, close_3 = bucket_bounds(curr_3.time, "135m", root_symbol="MES")
+        evt_id_3 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version=zone.calculation_version,
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=curr_3.time,
+        )
+        batch_res = await sqlite_store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_id_1,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=zone.contract_id,
+                    zone=zone,
+                    case_type="CASE_1_SUPER_REVERSE",
+                    curr_135m=curr_1,
+                    bar_135m_close_utc=close_1,
+                    snapshot=snap_1_hist,
+                    updated_at_utc=close_3 + 100,
+                    mfe_1bar_ticks=12.0,
+                    mae_1bar_ticks=4.0,
+                    horizon_1bar_complete=True,
+                    mfe_3bar_ticks=20.0,
+                    mae_3bar_ticks=8.0,
+                    horizon_3bar_complete=True,
+                    mfe_6bar_ticks=None,
+                    mae_6bar_ticks=None,
+                    horizon_6bar_complete=False,
+                ),
+                Bt7hHistoricalEventInput(
+                    event_id=evt_id_2,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=zone.contract_id,
+                    zone=zone,
+                    case_type="CASE_2_STRONG_REVERSE",
+                    curr_135m=curr_2,
+                    bar_135m_close_utc=close_2,
+                    snapshot=snap_2_live,
+                    updated_at_utc=close_3 + 100,
+                    mfe_1bar_ticks=6.0,
+                    mae_1bar_ticks=2.0,
+                    horizon_1bar_complete=True,
+                ),
+                Bt7hHistoricalEventInput(
+                    event_id=evt_id_3,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=zone.contract_id,
+                    zone=zone,
+                    case_type="CASE_1_SUPER_REVERSE",
+                    curr_135m=curr_3,
+                    bar_135m_close_utc=close_3,
+                    snapshot=snap_1_hist,
+                    updated_at_utc=close_3 + 100,
+                    mfe_1bar_ticks=4.0,
+                    mae_1bar_ticks=0.0,
+                    horizon_1bar_complete=True,
+                ),
+            ]
+        )
+        assert batch_res.inserted == 1
+        assert batch_res.updated == 2
+        assert batch_res.total == 3
+
+        ev1 = await sqlite_store.get_bt7h_signal_event(evt_id_1)
+        assert ev1 is not None
+        assert ev1.observed_live is True
+        assert ev1.observed_historical is True
+        assert ev1.is_first_in_zone is True
+        assert ev1.outbox_id == outbox_id_1
+        assert ev1.telegram_status == "DELIVERED"
+        assert ev1.telegram_sent is True
+        assert ev1.mfe_1bar_ticks == 12.0
+        assert ev1.mae_1bar_ticks == 4.0
+        assert ev1.horizon_1bar_complete is True
+        assert ev1.mfe_3bar_ticks == 20.0
+        assert ev1.mae_3bar_ticks == 8.0
+        assert ev1.horizon_3bar_complete is True
+        assert ev1.mfe_6bar_ticks is None
+        assert ev1.mae_6bar_ticks is None
+        assert ev1.horizon_6bar_complete is False
+        merged_flags = json.loads(ev1.quality_flags_json)
+        assert merged_flags["live_captured"] is True
+        assert merged_flags["historical_backfill"] is True
+
+        ev2 = await sqlite_store.get_bt7h_signal_event(evt_id_2)
+        assert ev2 is not None
+        assert ev2.observed_live is True
+        assert ev2.observed_historical is True
+        assert ev2.is_first_in_zone is False
+        assert ev2.outbox_id is None
+        assert ev2.telegram_sent is False
+        assert ev2.mfe_1bar_ticks == 6.0
+
+        ev3 = await sqlite_store.get_bt7h_signal_event(evt_id_3)
+        assert ev3 is not None
+        assert ev3.observed_live is False
+        assert ev3.observed_historical is True
+        assert ev3.is_first_in_zone is False
+        assert ev3.outbox_id is None
+        assert ev3.telegram_status is None
+        assert ev3.telegram_sent is False
+
+        # Verify zero extra rows in alert_outbox or bt7h_zone_alert_claims.
+        with sqlite3.connect(tmp_path / "meta.db") as raw_conn:
+            outbox_cnt = raw_conn.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0]
+            claims_cnt = raw_conn.execute(
+                "SELECT COUNT(*) FROM bt7h_zone_alert_claims"
+            ).fetchone()[0]
+            assert outbox_cnt == 1
+            assert claims_cnt == 1
+
+        # Verify batch rollback when an invalid item (negative MFE) appears after a valid item.
+        t_curr_4 = curr_3.time + 8100
+        curr_4 = _bar(t_curr_4, 6001.0, 6003.5, 5998.5, 6002.5, volume=190.0)
+        t_curr_5 = curr_4.time + 8100
+        curr_5 = _bar(t_curr_5, 6001.0, 6003.5, 5998.5, 6002.5, volume=190.0)
+        evt_id_4 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version=zone.calculation_version,
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=curr_4.time,
+        )
+        evt_id_5 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version=zone.calculation_version,
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=curr_5.time,
+        )
+        with pytest.raises(ValueError, match=">= 0"):
+            await sqlite_store.upsert_bt7h_historical_events_batch(
+                [
+                    Bt7hHistoricalEventInput(
+                        event_id=evt_id_4,
+                        provider="topstepx",
+                        live_mode=True,
+                        symbol="MES",
+                        contract_id=zone.contract_id,
+                        zone=zone,
+                        case_type="CASE_1_SUPER_REVERSE",
+                        curr_135m=curr_4,
+                        bar_135m_close_utc=curr_4.time + 8100,
+                        snapshot=snap_1_hist,
+                        updated_at_utc=curr_5.time + 8100,
+                    ),
+                    Bt7hHistoricalEventInput(
+                        event_id=evt_id_5,
+                        provider="topstepx",
+                        live_mode=True,
+                        symbol="MES",
+                        contract_id=zone.contract_id,
+                        zone=zone,
+                        case_type="CASE_1_SUPER_REVERSE",
+                        curr_135m=curr_5,
+                        bar_135m_close_utc=curr_5.time + 8100,
+                        snapshot=snap_1_hist,
+                        updated_at_utc=curr_5.time + 8100,
+                        mfe_1bar_ticks=-1.0,
+                        horizon_1bar_complete=True,
+                    ),
+                ]
+            )
+        assert await sqlite_store.get_bt7h_signal_event(evt_id_4) is None
+        assert await sqlite_store.get_bt7h_signal_event(evt_id_5) is None
+    finally:
+        sqlite_store.close()
+
+
+def test_compute_forward_excursions_hand_derived_low_and_high_and_gaps() -> None:
+    """Contract: +1/+3/+6 MFE/MAE are direction-aware, >= 0 from trigger close, and NULL on gaps.
+
+    Defect caught: Including trigger bar in horizon, fabricating 0.0 on missing/defective bars,
+    inverting HIGH/LOW signs, or breaking contiguity across weekend closed sessions (D-02, F-08).
+    """
+    # Friday Nov 13, 2026 16:30 ET -> closes 17:00 ET; next open bar is Sunday Nov 15 18:00 ET!
+    t_trig = _et_ts(2026, 11, 13, 16, 30)
+    # ref_price = 6000.0 (extreme trigger wick excluded from horizon)
+    curr = _bar(t_trig, 5998.0, 6008.0, 5990.0, 6000.0)
+
+    # Generate 6 contiguous open-session 135m slots starting Sunday 18:00 ET (across weekend).
+    slots: list[int] = []
+    cur = first_bucket_open_at_or_after(_et_ts(2026, 11, 15, 18, 0), "135m")
+    for _ in range(6):
+        _, b_end = bucket_bounds(cur, "135m", root_symbol="MES")
+        slots.append(cur)
+        cur = b_end
+
+    # Hand-derived bars for LOW (long bias), tick_size=0.25:
+    # +1: high=6002.50 (+10 ticks), low=5999.00 (-4 ticks) -> MFE=10, MAE=4
+    # +3: max_high=6005.00 (+20 ticks), min_low=5998.50 (-6 ticks) -> MFE=20, MAE=6
+    # +6: max_high=6006.25 (+25 ticks), min_low=5997.00 (-12 ticks) -> MFE=25, MAE=12
+    future_bars = [
+        _bar(slots[0], 6000.0, 6002.50, 5999.00, 6001.50),
+        _bar(slots[1], 6001.5, 6005.00, 6000.00, 6003.00),
+        _bar(slots[2], 6003.0, 6004.00, 5998.50, 5999.50),
+        _bar(slots[3], 5999.5, 6001.00, 5997.00, 5998.00),
+        _bar(slots[4], 5998.0, 6006.25, 5998.00, 6005.00),
+        _bar(slots[5], 6005.0, 6005.50, 6001.00, 6004.00),
+    ]
+
+    low_res = compute_forward_excursions(
+        zone_kind="LOW",
+        curr_135m=curr,
+        subsequent_bars_135m=future_bars,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert low_res.horizon_1bar_complete is True
+    assert low_res.mfe_1bar_ticks == pytest.approx(10.0)
+    assert low_res.mae_1bar_ticks == pytest.approx(4.0)
+    assert low_res.horizon_3bar_complete is True
+    assert low_res.mfe_3bar_ticks == pytest.approx(20.0)
+    assert low_res.mae_3bar_ticks == pytest.approx(6.0)
+    assert low_res.horizon_6bar_complete is True
+    assert low_res.mfe_6bar_ticks == pytest.approx(25.0)
+    assert low_res.mae_6bar_ticks == pytest.approx(12.0)
+    assert low_res.quality_flags == {}
+
+    # HIGH (short bias) on MGC (tick_size=0.10), ref_price=2600.0:
+    # All bars strictly below 2600.0 in bar 1 -> MAE clamped to 0.0!
+    t_mgc = _et_ts(2026, 11, 10, 0, 45)
+    curr_mgc = _bar(t_mgc, 2602.0, 2605.0, 2599.5, 2600.0)
+    mgc_slots: list[int] = []
+    cur_m = t_mgc + 8100
+    for _ in range(6):
+        _, b_end = bucket_bounds(cur_m, "135m", root_symbol="MGC")
+        mgc_slots.append(cur_m)
+        cur_m = b_end
+    mgc_future = [
+        _bar(mgc_slots[0], 2599.8, 2599.9, 2598.5, 2599.0),  # MFE=(2600-2598.5)/0.1=15, MAE=0
+        _bar(mgc_slots[1], 2599.0, 2601.2, 2598.8, 2600.5),
+        _bar(mgc_slots[2], 2600.5, 2601.5, 2597.0, 2598.0),  # +3: MFE=30, MAE=15
+        _bar(mgc_slots[3], 2598.0, 2599.0, 2597.5, 2598.5),
+        _bar(mgc_slots[4], 2598.5, 2602.0, 2598.0, 2601.0),
+        _bar(mgc_slots[5], 2601.0, 2602.5, 2596.5, 2597.0),  # +6: MFE=35, MAE=25
+    ]
+    high_res = compute_forward_excursions(
+        zone_kind="HIGH",
+        curr_135m=curr_mgc,
+        subsequent_bars_135m=mgc_future,
+        tick_size=0.10,
+        root_symbol="MGC",
+    )
+    assert high_res.horizon_1bar_complete is True
+    assert high_res.mfe_1bar_ticks == pytest.approx(15.0)
+    assert high_res.mae_1bar_ticks == pytest.approx(0.0)
+    assert high_res.horizon_3bar_complete is True
+    assert high_res.mfe_3bar_ticks == pytest.approx(30.0)
+    assert high_res.mae_3bar_ticks == pytest.approx(15.0)
+    assert high_res.horizon_6bar_complete is True
+    assert high_res.mfe_6bar_ticks == pytest.approx(35.0)
+    assert high_res.mae_6bar_ticks == pytest.approx(25.0)
+
+    # Gap scenario 1: +1 complete, slot[1] missing (open-session gap) -> +3/+6 NULL.
+    gap_res = compute_forward_excursions(
+        zone_kind="LOW",
+        curr_135m=curr,
+        subsequent_bars_135m=[future_bars[0], *future_bars[2:]],
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert gap_res.horizon_1bar_complete is True
+    assert gap_res.mfe_1bar_ticks == pytest.approx(10.0)
+    assert gap_res.mae_1bar_ticks == pytest.approx(4.0)
+    assert gap_res.horizon_3bar_complete is False
+    assert gap_res.mfe_3bar_ticks is None
+    assert gap_res.mae_3bar_ticks is None
+    assert gap_res.horizon_6bar_complete is False
+    assert gap_res.mfe_6bar_ticks is None
+    assert gap_res.mae_6bar_ticks is None
+    assert gap_res.quality_flags["horizon_3bar_incomplete"] is True
+    assert gap_res.quality_flags["horizon_3bar_incomplete_reason"] == "open_session_gap"
+
+    # Gap scenario 2: +1 complete, slot[2] intersects defective coverage -> +3/+6 NULL.
+    _, slot2_end = bucket_bounds(slots[2], "135m", root_symbol="MES")
+    def_res = compute_forward_excursions(
+        zone_kind="LOW",
+        curr_135m=curr,
+        subsequent_bars_135m=future_bars,
+        tick_size=0.25,
+        root_symbol="MES",
+        defective_ranges=[(slots[2], slot2_end)],
+    )
+    assert def_res.horizon_1bar_complete is True
+    assert def_res.horizon_3bar_complete is False
+    assert def_res.mfe_3bar_ticks is None
+    assert def_res.horizon_6bar_complete is False
+    assert def_res.mfe_6bar_ticks is None
+    assert def_res.quality_flags["horizon_3bar_incomplete_reason"] == "defective_coverage"
+
+    # Dataset end truncation: 4 bars available -> +1 & +3 complete, +6 NULL.
+    trunc_res = compute_forward_excursions(
+        zone_kind="LOW",
+        curr_135m=curr,
+        subsequent_bars_135m=future_bars[:4],
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert trunc_res.horizon_1bar_complete is True
+    assert trunc_res.horizon_3bar_complete is True
+    assert trunc_res.horizon_6bar_complete is False
+    assert trunc_res.mfe_6bar_ticks is None
+    assert trunc_res.mae_6bar_ticks is None
+    assert trunc_res.quality_flags["horizon_6bar_incomplete_reason"] == "insufficient_bars"
+
+
+async def test_historical_scan_causal_evaluation_parity_gap_clearing_and_idempotency(
+    tmp_path: Path,
+) -> None:
+    """Contract: Historical scan matches live MTF math, clears across 405m gaps, and is idempotent.
+
+    Defect caught: MTF look-ahead, mismatch vs build_mtf_feature_snapshot, failure to expire
+    zones at 405m defective gaps, duplicate rows on rescan, or writing Telegram outbox (F-02..F-08).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        # Build clean 405m, 135m, 45m, 15m bars starting Nov 8, 2026 18:00 ET.
+        # Ensure 20+ warmup bars on all timeframes before trigger.
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=900, base_price=6000.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=300, base_price=6000.0)
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=95, base_price=6000.0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=32, base_price=6000.0)
+
+        # Force bars_405m[20] Red and bars_405m[21] Green with huge range so zone stays ACTIVE.
+        # Keep subsequent 405m bars closing >= mid until bar 25 is marked CORRUPTED.
+        b20_t = bars_405m[20].time
+        b21_t = bars_405m[21].time
+        bars_405m[20] = _bar(b20_t, 6010.0, 6012.0, 5995.0, 5998.0, volume=1000.0)
+        bars_405m[21] = _bar(b21_t, 5999.0, 6022.0, 5998.0, 6020.0, volume=1200.0)
+        # Zone LOW: bot = min(5998, 5999) = 5998.0, top = 6020.0, mid = 6009.0.
+        for idx in range(22, 32):
+            bars_405m[idx] = _bar(
+                bars_405m[idx].time, 6012.0, 6018.0, 6010.0, 6015.0, volume=900.0
+            )
+
+        _, b21_end = bucket_bounds(b21_t, "405m", root_symbol="MES")
+        # Find 135m bars after b21_end (while zone is ACTIVE) and before bars_405m[25].
+        b25_t = bars_405m[25].time
+        _, b25_end = bucket_bounds(b25_t, "405m", root_symbol="MES")
+
+        # Mark bars_405m[25] CORRUPTED so any zone active before b25 is expired at b25_end!
+        await sqlite_store.record_coverage(
+            StorageDatasetKey("topstepx", False, cid, "405m"),
+            b25_t,
+            b25_end,
+            status="CORRUPTED",
+            quarantined_count=1,
+        )
+
+        # Pick trigger 135m bar strictly inside [b21_end, b25_t) with contiguous prev and +6 future.
+        trig_idx = next(
+            i for i, b in enumerate(bars_135m) if b.time >= b21_end + 8100 and b.time < b25_t - 8100
+        )
+        bars_135m[trig_idx - 1] = _bar(
+            bars_135m[trig_idx - 1].time, 6013.0, 6015.0, 6010.0, 6011.0, volume=400.0
+        )
+        # Trigger bar sweeps mid=6009.0 and closes bullish at 6012.0 (CASE_1_SUPER_REVERSE).
+        bars_135m[trig_idx] = _bar(
+            bars_135m[trig_idx].time, 6010.0, 6014.0, 6007.5, 6012.0, volume=550.0
+        )
+        # Subsequent 6 bars with hand-verifiable highs/lows relative to ref=6012.0:
+        bars_135m[trig_idx + 1] = _bar(
+            bars_135m[trig_idx + 1].time, 6012.0, 6015.0, 6011.0, 6014.0, volume=300.0
+        )  # +1: MFE=(6015-6012)/0.25=12, MAE=(6012-6011)/0.25=4
+        bars_135m[trig_idx + 2] = _bar(
+            bars_135m[trig_idx + 2].time, 6014.0, 6016.0, 6011.5, 6013.0, volume=300.0
+        )
+        bars_135m[trig_idx + 3] = _bar(
+            bars_135m[trig_idx + 3].time, 6013.0, 6014.0, 6010.0, 6011.0, volume=300.0
+        )  # +3: MFE=16, MAE=8
+        bars_135m[trig_idx + 4] = _bar(
+            bars_135m[trig_idx + 4].time, 6011.0, 6013.0, 6009.5, 6010.5, volume=300.0
+        )
+        bars_135m[trig_idx + 5] = _bar(
+            bars_135m[trig_idx + 5].time, 6010.5, 6017.5, 6010.0, 6016.5, volume=300.0
+        )
+        bars_135m[trig_idx + 6] = _bar(
+            bars_135m[trig_idx + 6].time, 6016.5, 6017.0, 6013.0, 6015.0, volume=300.0
+        )  # +6: MFE=22, MAE=10
+
+        # Construct a post-gap 135m bar after b25_end that would sweep mid=6009.0 if the pre-gap
+        # zone had NOT been cleared by the CORRUPTED 405m gap!
+        post_gap_idx = next(
+            i for i, b in enumerate(bars_135m) if b.time >= b25_end + 8100 and i > trig_idx + 6
+        )
+        bars_135m[post_gap_idx] = _bar(
+            bars_135m[post_gap_idx].time, 6010.0, 6013.0, 6007.0, 6012.0, volume=500.0
+        )
+
+        # Keep remaining bars_135m above mid to avoid accidental triggers elsewhere in scan range.
+        for idx in range(len(bars_135m)):
+            if idx not in {
+                trig_idx - 1,
+                trig_idx,
+                trig_idx + 1,
+                trig_idx + 2,
+                trig_idx + 3,
+                trig_idx + 4,
+                trig_idx + 5,
+                trig_idx + 6,
+                post_gap_idx,
+            }:
+                bars_135m[idx] = _bar(
+                    bars_135m[idx].time, 6013.0, 6015.0, 6012.0, 6014.0, volume=250.0
+                )
+
+        now_ts = bars_135m[-1].time + 9000
+        for tf, seq in (
+            ("15m", bars_15m),
+            ("45m", bars_45m),
+            ("135m", bars_135m),
+            ("405m", bars_405m),
+        ):
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, tf),
+                seq,
+                root_symbol="MES",
+                now_utc=now_ts,
+            )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+        )
+
+        scan_start = bars_135m[trig_idx - 1].time
+        scan_end = bars_135m[post_gap_idx].time
+        res1 = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=scan_start,
+            end_ts=scan_end,
+        )
+        assert res1["events_detected"] == 1
+        assert res1["events_inserted"] == 1
+        assert res1["events_updated"] == 0
+
+        # Verify only the pre-gap trigger fired, and post_gap_idx did NOT fire.
+        page = await svc.query_events(contract_id=cid, live_mode=False)
+        assert page.total_count == 1
+        ev = page.items[0]
+        assert ev.bar_135m_time_utc == bars_135m[trig_idx].time
+        assert ev.case_type == "CASE_1_SUPER_REVERSE"
+        assert ev.observed_live is False
+        assert ev.observed_historical is True
+        assert ev.is_first_in_zone is False
+        assert ev.outbox_id is None
+        assert ev.telegram_sent is False
+        assert ev.mfe_1bar_ticks == pytest.approx(12.0)
+        assert ev.mae_1bar_ticks == pytest.approx(4.0)
+        assert ev.horizon_1bar_complete is True
+        assert ev.mfe_3bar_ticks == pytest.approx(16.0)
+        assert ev.mae_3bar_ticks == pytest.approx(8.0)
+        assert ev.horizon_3bar_complete is True
+        assert ev.mfe_6bar_ticks == pytest.approx(22.0)
+        assert ev.mae_6bar_ticks == pytest.approx(10.0)
+        assert ev.horizon_6bar_complete is True
+
+        # Causal parity check against pure build_mtf_feature_snapshot on bars <= trigger_close_utc.
+        _, trig_close = bucket_bounds(bars_135m[trig_idx].time, "135m", root_symbol="MES")
+        expected_zone = compute_bt7h_zone_id(
+            provider="topstepx",
+            live_mode=False,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            kind="LOW",
+            bar1_time_utc=b20_t,
+            bar2_time_utc=b21_t,
+        )
+        assert ev.zone_id == expected_zone
+        zone_obj = BT7HZone(
+            zone_id=expected_zone,
+            kind="LOW",
+            provider="topstepx",
+            live_mode=False,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=b20_t,
+            bar2_time_utc=b21_t,
+            activated_at_close_utc=b21_end,
+            invalidated_at_close_utc=b25_end,
+            closed_by_bar_time_utc=None,
+            bot=5998.0,
+            mid=6009.0,
+            top=6020.0,
+            status="CLOSED",
+        )
+        assert (
+            classify_bt7h_135m_case(zone_obj, bars_135m[trig_idx - 1], bars_135m[trig_idx])
+            == "CASE_1_SUPER_REVERSE"
+        )
+        ref_snap = build_mtf_feature_snapshot(
+            bars_by_tf={
+                "15m": bars_15m,
+                "45m": bars_45m,
+                "135m": bars_135m,
+                "405m": [b for b in bars_405m if b.time < b25_t],
+            },
+            zone=zone_obj,
+            prev_135m=bars_135m[trig_idx - 1],
+            curr_135m=bars_135m[trig_idx],
+            trigger_close_utc=trig_close,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        assert ev.tm_15m_value == pytest.approx(ref_snap.by_timeframe["15m"].tm_value)
+        assert ev.tm_15m_dir == ref_snap.by_timeframe["15m"].tm_dir
+        assert ev.tm_45m_value == pytest.approx(ref_snap.by_timeframe["45m"].tm_value)
+        assert ev.tm_135m_value == pytest.approx(ref_snap.by_timeframe["135m"].tm_value)
+        assert ev.tm_405m_value == pytest.approx(ref_snap.by_timeframe["405m"].tm_value)
+        assert ev.cci_135m == pytest.approx(ref_snap.by_timeframe["135m"].cci_20)
+        assert ev.atr_135m == pytest.approx(ref_snap.by_timeframe["135m"].atr_5)
+        assert ev.vol_sma20_15m == pytest.approx(ref_snap.by_timeframe["15m"].vol_sma20)
+        assert ev.source_15m_bar_close_utc == ref_snap.by_timeframe["15m"].source_bar_close_utc
+        assert ev.source_405m_bar_close_utc == ref_snap.by_timeframe["405m"].source_bar_close_utc
+
+        # Re-running scan is strictly idempotent and writes zero claims/outbox rows.
+        res2 = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=scan_start,
+            end_ts=scan_end,
+        )
+        assert res2["events_detected"] == 1
+        assert res2["events_inserted"] == 0
+        assert res2["events_updated"] == 1
+        assert (await svc.query_events(contract_id=cid)).total_count == 1
+
+        with sqlite3.connect(tmp_path / "meta.db") as raw_conn:
+            assert raw_conn.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0] == 0
+            assert (
+                raw_conn.execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims").fetchone()[0] == 0
+            )
+
+        # Verify get_zones reports ACTIVE before CORRUPTED b25_end and CLOSED at/after b25_end.
+        zones_before = await svc.get_zones(contract_id=cid, live_mode=False, as_of_ts=b25_t - 1)
+        matching_before = [z for z in zones_before["zones"] if z["zone_id"] == expected_zone]
+        assert len(matching_before) == 1
+        assert matching_before[0]["status"] == "ACTIVE"
+
+        zones_after = await svc.get_zones(contract_id=cid, live_mode=False, as_of_ts=b25_end)
+        matching_after = [z for z in zones_after["zones"] if z["zone_id"] == expected_zone]
+        assert len(matching_after) == 1
+        assert matching_after[0]["status"] == "CLOSED"
+        assert matching_after[0]["invalidated_at_close_utc"] == b25_end
+        assert zones_after["gap_detected"] is True
+    finally:
+        sqlite_store.close()
+
+
+async def test_query_pagination_filters_and_csv_formula_neutralization(tmp_path: Path) -> None:
+    """Contract: Query filters, pagination metadata, and CSV formula neutralization are accurate.
+
+    Defect caught: Off-by-one pagination, ignoring filters, or leaving Excel formulas unescaped
+    while corrupting genuine negative floats in CSV export (F-06, F-07).
+    """
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        zone_low = _sample_zone(kind="LOW", mid=6000.0, live_mode=False)
+        bars_15m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="15m", count=180)
+        bars_45m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="45m", count=60)
+        bars_135m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="135m", count=30)
+        bars_405m = _closed_series(start_ts=_et_ts(2026, 11, 8, 18, 0), tf="405m", count=10)
+
+        case_types: tuple[BT7HCaseType, ...] = (
+            "CASE_1_SUPER_REVERSE",
+            "CASE_2_STRONG_REVERSE",
+            "CASE_3_MEDIUM_REVERSE",
+        )
+        items: list[Bt7hHistoricalEventInput] = []
+        for idx, case_type in enumerate(case_types):
+            t_bar = bars_135m[20 + idx].time
+            curr = _bar(t_bar, 6001.0, 6003.0, 5999.0, 6002.0)
+            _, b_end = bucket_bounds(t_bar, "135m", root_symbol="MES")
+            snap = build_mtf_feature_snapshot(
+                bars_by_tf={
+                    "15m": bars_15m,
+                    "45m": bars_45m,
+                    "135m": [*bars_135m[: 20 + idx], curr],
+                    "405m": bars_405m,
+                },
+                zone=zone_low,
+                prev_135m=bars_135m[19 + idx],
+                curr_135m=curr,
+                trigger_close_utc=b_end,
+                tick_size=0.25,
+                root_symbol="MES",
+            )
+            items.append(
+                Bt7hHistoricalEventInput(
+                    event_id=f"=HYPERLINK(\"http://evil\", \"evt_{idx}\")",
+                    provider="topstepx",
+                    live_mode=False,
+                    symbol="MES",
+                    contract_id=zone_low.contract_id,
+                    zone=BT7HZone(
+                        **{
+                            **zone_low.__dict__,
+                            "zone_id": f"+cmd_{idx}" if idx == 1 else zone_low.zone_id,
+                        }
+                    ),
+                    case_type=case_type,
+                    curr_135m=curr,
+                    bar_135m_close_utc=b_end,
+                    snapshot=snap,
+                    updated_at_utc=b_end + 10,
+                )
+            )
+
+        await sqlite_store.upsert_bt7h_historical_events_batch(items)
+
+        page1 = await sqlite_store.query_bt7h_signal_events(
+            symbol="MES",
+            live_mode=False,
+            observed_historical=True,
+            limit=2,
+            offset=0,
+        )
+        assert page1.total_count == 3
+        assert len(page1.items) == 2
+        assert page1.has_more is True
+
+        page2 = await sqlite_store.query_bt7h_signal_events(
+            symbol="MES",
+            live_mode=False,
+            observed_historical=True,
+            limit=2,
+            offset=2,
+        )
+        assert page2.total_count == 3
+        assert len(page2.items) == 1
+        assert page2.has_more is False
+
+        filtered = await sqlite_store.query_bt7h_signal_events(
+            case_type="CASE_2_STRONG_REVERSE",
+            zone_kind="LOW",
+        )
+        assert filtered.total_count == 1
+        assert filtered.items[0].case_type == "CASE_2_STRONG_REVERSE"
+
+        # Formula neutralization unit checks + CSV round-trip
+        assert sanitize_csv_cell("=1+1") == "'=1+1"
+        assert sanitize_csv_cell("+cmd") == "'+cmd"
+        assert sanitize_csv_cell("-2+3") == "'-2+3"
+        assert sanitize_csv_cell("@SUM(A1)") == "'@SUM(A1)"
+        assert sanitize_csv_cell("\tcmd") == "'\tcmd"
+        assert sanitize_csv_cell("\rcmd") == "'\rcmd"
+        assert sanitize_csv_cell(-14.5) == "-14.5"
+
+        csv_text = format_bt7h_events_csv(page1.items)
+        reader = csv.DictReader(io.StringIO(csv_text))
+        assert tuple(reader.fieldnames or ()) == BT7H_CSV_COLUMNS
+        rows = list(reader)
+        assert len(rows) == 2
+        assert rows[0]["event_id"].startswith("'=")
+        assert rows[1]["zone_id"].startswith("'+")
+    finally:
+        sqlite_store.close()
+
+
+async def test_bt7h_api_auth_csrf_scan_coalescing_bounds_and_export(tmp_path: Path) -> None:
+    """Contract: /api/bt7h/* enforces auth/CSRF, coalescing, bounds, and CSV/JSON export.
+
+    Defect caught: Unauthenticated/CSRF-less bypass, duplicate active scan spawning extra jobs,
+    unbounded queue/span bypass, or leaked secrets in JSON/CSV outputs (F01, F-06, F-07, SEC-002).
+    """
+    cid = "CON.F.US.MES.Z26"
+    async with _async_client(tmp_path) as (client, app):
+        # 1. Auth & CSRF enforcement
+        assert (await client.get(f"/api/bt7h/zones?contract_id={cid}")).status_code == 401
+        assert (await client.get("/api/bt7h/events")).status_code == 401
+        assert (await client.get("/api/bt7h/scan/missing")).status_code == 401
+        assert (
+            await client.post(
+                "/api/bt7h/scan",
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": 1_760_000_000,
+                    "end_ts": 1_760_010_000,
+                },
+            )
+        ).status_code == 401
+
+        csrf = await _login(client)
+        assert (
+            await client.post(
+                "/api/bt7h/scan",
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": 1_760_000_000,
+                    "end_ts": 1_760_010_000,
+                },
+            )
+        ).status_code == 403
+
+        # 2. Input bounds -> 400 & unknown job -> 404
+        assert (
+            await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": 1_760_010_000,
+                    "end_ts": 1_760_010_000,
+                },
+            )
+        ).status_code == 400
+        assert (
+            await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": 1_760_000_000,
+                    "end_ts": 1_760_000_000 + 366 * 86400,
+                },
+            )
+        ).status_code == 400
+        assert (
+            await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": "CON.F.US.UNKNOWN.Z26",
+                    "live_mode": False,
+                    "start_ts": 1_760_000_000,
+                    "end_ts": 1_760_010_000,
+                },
+            )
+        ).status_code == 400
+        assert (await client.get("/api/bt7h/scan/does-not-exist")).status_code == 404
+        assert (await client.get("/api/bt7h/events?format=xml")).status_code == 400
+        assert (await client.get("/api/bt7h/events?format=json&limit=1001")).status_code == 400
+
+        # 3. Populate Parquet bars and seed one live-delivered event for REST scan & export check.
+        parquet_store: ParquetStore = app.state.parquet_store
+        sqlite_store: SqliteStore = app.state.sqlite_store
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=900, base_price=6000.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=300, base_price=6000.0)
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=95, base_price=6000.0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=32, base_price=6000.0)
+
+        b20_t = bars_405m[20].time
+        b21_t = bars_405m[21].time
+        bars_405m[20] = _bar(b20_t, 6010.0, 6012.0, 5995.0, 5998.0, volume=1000.0)
+        bars_405m[21] = _bar(b21_t, 5999.0, 6022.0, 5998.0, 6020.0, volume=1200.0)
+        for idx in range(22, 32):
+            bars_405m[idx] = _bar(
+                bars_405m[idx].time, 6012.0, 6018.0, 6010.0, 6015.0, volume=900.0
+            )
+        _, b21_end = bucket_bounds(b21_t, "405m", root_symbol="MES")
+        trig_idx = next(i for i, b in enumerate(bars_135m) if b.time >= b21_end + 8100)
+        bars_135m[trig_idx - 1] = _bar(
+            bars_135m[trig_idx - 1].time, 6013.0, 6015.0, 6010.0, 6011.0, volume=400.0
+        )
+        bars_135m[trig_idx] = _bar(
+            bars_135m[trig_idx].time, 6010.0, 6014.0, 6007.5, 6012.0, volume=550.0
+        )
+        for offset in range(1, 7):
+            bars_135m[trig_idx + offset] = _bar(
+                bars_135m[trig_idx + offset].time, 6012.0, 6014.0, 6011.0, 6013.0, volume=300.0
+            )
+        for idx in range(len(bars_135m)):
+            if not (trig_idx - 1 <= idx <= trig_idx + 6):
+                bars_135m[idx] = _bar(
+                    bars_135m[idx].time, 6013.0, 6015.0, 6012.0, 6014.0, volume=250.0
+                )
+
+        now_ts = bars_135m[-1].time + 9000
+        for tf, seq in (
+            ("15m", bars_15m),
+            ("45m", bars_45m),
+            ("135m", bars_135m),
+            ("405m", bars_405m),
+        ):
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, tf),
+                seq,
+                root_symbol="MES",
+                now_utc=now_ts,
+            )
+
+        # Record the same trigger live first so outbox DELIVERED status shows up in export.
+        live_zone = _sample_zone(
+            kind="LOW",
+            mid=6009.0,
+            contract_id=cid,
+            live_mode=False,
+            bar1_time=b20_t,
+            bar2_time=b21_t,
+        )
+        _, trig_close = bucket_bounds(bars_135m[trig_idx].time, "135m", root_symbol="MES")
+        live_snap = build_mtf_feature_snapshot(
+            bars_by_tf={
+                "15m": bars_15m,
+                "45m": bars_45m,
+                "135m": bars_135m[: trig_idx + 1],
+                "405m": bars_405m,
+            },
+            zone=live_zone,
+            prev_135m=bars_135m[trig_idx - 1],
+            curr_135m=bars_135m[trig_idx],
+            trigger_close_utc=trig_close,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        live_evt_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=False,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=live_zone.zone_id,
+            bar_135m_time_utc=bars_135m[trig_idx].time,
+        )
+        claim = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=live_evt_id,
+            provider="topstepx",
+            live_mode=False,
+            symbol="MES",
+            contract_id=cid,
+            zone=live_zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=bars_135m[trig_idx],
+            bar_135m_close_utc=trig_close,
+            snapshot=live_snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="LONG",
+            payload_text="live test alert",
+            created_at_utc=trig_close,
+            expires_at_utc=trig_close + 90,
+        )
+        assert claim.outbox_result is not None
+        await sqlite_store.mark_outbox_delivered(
+            claim.outbox_result.record.id,
+            now_utc=trig_close + 3,
+        )
+
+        # 4. Coalescing & queue capacity tests on Bt7hDatasetService directly + via HTTP
+        dataset_svc: Bt7hDatasetService = app.state.bt7h_dataset_service
+        # Submit duplicate active requests before worker drains -> coalesces to same job_id.
+        req_body = {
+            "contract_id": cid,
+            "live_mode": False,
+            "start_ts": bars_135m[trig_idx - 1].time,
+            "end_ts": bars_135m[trig_idx + 1].time,
+            "backfill": False,
+        }
+        r1 = await client.post("/api/bt7h/scan", headers={"X-CSRF-Token": csrf}, json=req_body)
+        r2 = await client.post("/api/bt7h/scan", headers={"X-CSRF-Token": csrf}, json=req_body)
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        j1 = r1.json()
+        j2 = r2.json()
+        assert j2["job_id"] == j1["job_id"]
+
+        # Wait for job completion via polling endpoint.
+        final_job: dict[str, Any] = {}
+        for _ in range(100):
+            poll = await client.get(f"/api/bt7h/scan/{j1['job_id']}")
+            assert poll.status_code == 200
+            final_job = poll.json()
+            if final_job["status"] in {"COMPLETED", "FAILED"}:
+                break
+            await asyncio.sleep(0.05)
+        assert final_job["status"] == "COMPLETED"
+        assert final_job["events_detected"] == 1
+        assert final_job["events_updated"] == 1
+        assert final_job["events_inserted"] == 0
+
+        # Test queue-full 429 on bounded queue.
+        bounded_svc = Bt7hDatasetService(
+            app.state.settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            max_queued_jobs=2,
+        )
+        # Do not start dispatcher so queue fills deterministically.
+        app.state.bt7h_dataset_service = bounded_svc
+        try:
+            q_a = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": 1_760_000_000,
+                    "end_ts": 1_760_010_000,
+                },
+            )
+            q_b = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": 1_760_020_000,
+                    "end_ts": 1_760_030_000,
+                },
+            )
+            q_full = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": 1_760_040_000,
+                    "end_ts": 1_760_050_000,
+                },
+            )
+            assert q_a.status_code == 202
+            assert q_b.status_code == 202
+            assert q_full.status_code == 429
+            with pytest.raises(Bt7hScanQueueFullError):
+                bounded_svc.submit_scan_job(
+                    contract_id=cid,
+                    live_mode=False,
+                    start_ts=1_760_060_000,
+                    end_ts=1_760_070_000,
+                )
+            with pytest.raises(Bt7hScanJobNotFoundError):
+                bounded_svc.get_scan_job("nonexistent")
+        finally:
+            app.state.bt7h_dataset_service = dataset_svc
+
+        # 5. GET /api/bt7h/zones
+        zones_resp = await client.get(
+            f"/api/bt7h/zones?contract_id={cid}&live_mode=false&as_of_ts={now_ts}"
+        )
+        assert zones_resp.status_code == 200
+        zones_json = zones_resp.json()
+        assert zones_json["count"] >= 1
+        assert any(z["zone_id"] == live_zone.zone_id for z in zones_json["zones"])
+
+        # 6. GET /api/bt7h/events (JSON & CSV)
+        json_resp = await client.get(f"/api/bt7h/events?contract_id={cid}&format=json&limit=10")
+        assert json_resp.status_code == 200
+        body = json_resp.json()
+        assert body["total_count"] == 1
+        assert body["has_more"] is False
+        item = body["items"][0]
+        assert item["observed_live"] is True
+        assert item["observed_historical"] is True
+        assert item["telegram_status"] == "DELIVERED"
+        assert item["telegram_sent"] is True
+        assert item["mfe_1bar_ticks"] == pytest.approx(8.0)
+        assert item["mae_1bar_ticks"] == pytest.approx(4.0)
+
+        csv_resp = await client.get(f"/api/bt7h/events?contract_id={cid}&format=csv")
+        assert csv_resp.status_code == 200
+        assert "attachment" in csv_resp.headers.get("content-disposition", "").lower()
+        assert "bt7h_signal_events.csv" in csv_resp.headers.get("content-disposition", "")
+        csv_text = csv_resp.text
+        assert "SECRET_TOPSTEP_KEY_DO_NOT_LEAK" not in csv_text
+        assert "SECRET_TG_TOKEN_DO_NOT_LEAK" not in csv_text
+        assert "SECRET_CHAT_ID_DO_NOT_LEAK" not in csv_text
+        parsed_csv = list(csv.DictReader(io.StringIO(csv_text)))
+        assert len(parsed_csv) == 1
+        assert parsed_csv[0]["event_id"] == live_evt_id
+        assert parsed_csv[0]["telegram_status"] == "DELIVERED"
+        assert parsed_csv[0]["telegram_sent"] == "true"
+        assert parsed_csv[0]["observed_live"] == "true"
+        assert parsed_csv[0]["observed_historical"] == "true"

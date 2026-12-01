@@ -317,3 +317,55 @@ stateDiagram-v2
 - **Timer Layer Isolation (`SLOP-002`)**: The `150ms` context sync debounce timer (`AGENT_CONTEXT_SYNC_DEBOUNCE_MS`) lives strictly inside `frontend/src/agent/agentStore.ts`; `ChartPane.tsx` and `drawings/` contain zero raw timers.
 - **2-Primitive & Oscillator Scale Isolation**: `ChartPane.tsx` renders Agent boxes through `BacktestOverlayPrimitive` (`agentBoxes`) to preserve 2 attached `ISeriesPrimitive` instances per pane, and isolates `pane === "oscillator"` lines onto `priceScaleId: "agent-oscillator"` (`scaleMargins: { top: 0.72, bottom: 0.04 }`).
 
+---
+
+## 10. BT_7H Multi-Timeframe Indicator, 135m Revert Alerting & Telemetry Dataset
+
+### §10.1 `405m` `BT_7H` Zone Lifecycle (`backend/app/engine/bt7h.py`, `AlertService`, `Bt7hDatasetService`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAIT_PAIR: "Independent HIGH and LOW tracks per contract"
+    WAIT_PAIR --> ACTIVE: "Closed 405m Red->Green (LOW) or Green->Red (HIGH) pair"
+    ACTIVE --> ACTIVE: "Closed 405m bar does not breach mid (wick sweeps survive)"
+    ACTIVE --> CLOSED: "Closed 405m close < mid (LOW) or close > mid (HIGH)"
+    ACTIVE --> CLOSED: "Missing or defective (CORRUPTED/PROVIDER_GAP/TRUNCATED) 405m gap"
+    CLOSED --> WAIT_PAIR: "Next pair starts from [bar_{k-1}, bar_k] or post-gap clean bars"
+```
+
+### §10.2 `135m` Case `1–4` Claim, Outbox & Non-Destructive Historical Enrichment (`sqlite_store.py`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> DETECTED: "Closed 135m bar matches CASE_1..CASE_4 against ACTIVE 405m zone"
+    DETECTED --> CLAIMED_FIRST: "Live non-recovery path: INSERT OR IGNORE bt7h_zone_alert_claims wins"
+    DETECTED --> LOGGED_FOLLOWUP: "Live path: zone already claimed -> is_first_in_zone=0, outbox_id=NULL"
+    DETECTED --> HIST_ENRICHED: "Historical scan: upsert_bt7h_historical_events_batch (never claims/notifies)"
+    CLAIMED_FIRST --> OUTBOX_PENDING: "Same SQLite transaction inserts alert_outbox + links outbox_id"
+    OUTBOX_PENDING --> OUTBOX_DELIVERED: "Confirmed Telegram HTTP 200 -> telegram_sent=true"
+    OUTBOX_PENDING --> OUTBOX_TERMINAL: "Retries exhausted or TTL expired -> FAILED or EXPIRED"
+    LOGGED_FOLLOWUP --> HIST_ENRICHED: "Historical conflict updates observed_historical=1 & MFE/MAE only"
+    OUTBOX_DELIVERED --> HIST_ENRICHED: "Historical conflict preserves observed_live, is_first_in_zone, outbox_id"
+```
+
+### §10.3 Bounded Historical Scan Job Lifecycle (`Bt7hDatasetService`, `POST /api/bt7h/scan`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: "submit_scan_job() passes bounds (span <= 365d, queue < max_queued_jobs)"
+    QUEUED --> QUEUED: "Duplicate active (contract_id, live_mode, start_ts, end_ts) coalesced"
+    QUEUED --> RUNNING: "Single worker dequeues job -> asyncio.to_thread causal scan"
+    RUNNING --> RUNNING: "Duplicate active request coalesced; short SQLite write batches <= 200"
+    RUNNING --> COMPLETED: "All batches committed (+1/+3/+6 MFE/MAE, zero Telegram outbox writes)"
+    RUNNING --> FAILED: "Timeout, bar-limit breach, backfill error, or shutdown cancellation"
+    COMPLETED --> [*]
+    FAILED --> [*]
+```
+
+**Invariants**:
+- **Causal & Gap-Safe `405m` State (`F-02`, `F-03`, `R04`)**: Zones activate only at `activated_at_close_utc` on closed `405m` bars (`[activated_at_close_utc, invalidated_at_close_utc)`), and any missing or defective (`CORRUPTED`, `PROVIDER_GAP`, `TRUNCATED`) `405m` interval expires unverified active zones cleanly so live and historical runs agree.
+- **Atomic 1st-per-Zone Reservation vs Non-Destructive Historical Upsert (`F-04`, `F-05`, `F-07`)**: Live `135m` signals reserve `bt7h_zone_alert_claims`, enqueue `alert_outbox`, and upsert `bt7h_signal_events` inside one SQLite transaction (`telegram_sent` derived solely from `alert_outbox.status == 'DELIVERED'`). Historical scans never write `bt7h_zone_alert_claims` or `alert_outbox` and on conflict enrich only `observed_historical = 1`, `+1/+3/+6` `MFE/MAE`, merged `quality_flags_json`, and `updated_at_utc`.
+- **Null-Safe Forward Excursions (`D-02`, `F-08`)**: `compute_forward_excursions` measures non-negative ticks from trigger `curr_135m.close` (`LOW` long, `HIGH` short) strictly across contiguous open-session clean closed `135m` bars at `+1/+3/+6`; incomplete or defective horizons remain `NULL` with `horizon_*_complete = False`.
+- **Bounded API & Formula-Safe Export (`F01`, `F-06`)**: `/api/bt7h/zones`, `/api/bt7h/events` (`limit <= 1000` JSON, `<= 10_000` CSV with `Content-Disposition: attachment` and leading `=`, `+`, `-`, `@`, `\t`, `\r` neutralization), and `/api/bt7h/scan/{job_id}` enforce `require_session`, while `POST /api/bt7h/scan` (`202 Accepted`, `429` queue full, `400` validation) enforces `require_csrf`.
+
+

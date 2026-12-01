@@ -29,6 +29,17 @@ CoverageStatus = Literal["COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"]
 _VALID_COVERAGE_STATUSES = frozenset({"COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"})
 AlertStatus = Literal["PENDING", "DELIVERED", "EXPIRED", "FAILED"]
 _VALID_ALERT_STATUSES = frozenset({"PENDING", "DELIVERED", "EXPIRED", "FAILED"})
+_VALID_BT7H_CASE_TYPES = frozenset(
+    {
+        "CASE_1_SUPER_REVERSE",
+        "CASE_2_STRONG_REVERSE",
+        "CASE_3_MEDIUM_REVERSE",
+        "CASE_4_WEAK_REVERSE",
+    }
+)
+_VALID_BT7H_ZONE_KINDS = frozenset({"HIGH", "LOW"})
+_VALID_BT7H_SESSION_BUCKETS = frozenset({"ASIA", "LONDON", "NY_RTH", "NY_PM"})
+BT7H_EXPORT_MAX_LIMIT = 10_000
 _MAX_RAW_PAYLOAD_CHARS = 2048
 _MAX_ALERT_ERROR_CHARS = 512
 _SQLITE_INT64_MIN = -(2**63)
@@ -302,6 +313,53 @@ class Bt7hLiveEventClaimResult:
     claim: Bt7hZoneClaimRecord
     claimed_first_in_zone: bool
     outbox_result: EnqueueAlertResult | None
+
+
+@dataclass(frozen=True)
+class Bt7hHistoricalEventInput:
+    """Evaluated historical BT_7H 135m event payload for non-destructive batch upsert."""
+
+    event_id: str
+    provider: str
+    live_mode: bool
+    symbol: str
+    contract_id: str
+    zone: BT7HZone
+    case_type: BT7HCaseType
+    curr_135m: OHLCVBar
+    bar_135m_close_utc: int
+    snapshot: BT7HMtfSnapshot
+    updated_at_utc: int
+    calculation_version: str | None = None
+    mfe_1bar_ticks: float | None = None
+    mae_1bar_ticks: float | None = None
+    horizon_1bar_complete: bool | None = None
+    mfe_3bar_ticks: float | None = None
+    mae_3bar_ticks: float | None = None
+    horizon_3bar_complete: bool | None = None
+    mfe_6bar_ticks: float | None = None
+    mae_6bar_ticks: float | None = None
+    horizon_6bar_complete: bool | None = None
+
+
+@dataclass(frozen=True)
+class Bt7hHistoricalBatchResult:
+    """Summary counts from a transactional historical BT_7H batch upsert."""
+
+    inserted: int
+    updated: int
+    total: int
+
+
+@dataclass(frozen=True)
+class Bt7hSignalEventPage:
+    """Paginated query result for bt7h_signal_events with total match count."""
+
+    items: list[Bt7hSignalEventRecord]
+    total_count: int
+    limit: int
+    offset: int
+    has_more: bool
 
 
 @dataclass(frozen=True)
@@ -3955,6 +4013,144 @@ class SqliteStore:
         LEFT JOIN alert_outbox ao ON ao.id = e.outbox_id
     """
 
+    _BT7H_LIVE_INSERT_SQL = """
+        INSERT INTO bt7h_signal_events (
+            event_id, provider, live_mode, symbol, contract_id, calculation_version,
+            zone_id, zone_kind, zone_start_time_utc, zone_activated_at_close_utc,
+            zone_bot, zone_mid, zone_top, zone_width_ticks,
+            bar_135m_time_utc, bar_135m_close_utc,
+            session_bucket_version, ny_session_bucket, case_type,
+            is_first_in_zone, observed_live, observed_historical,
+            outbox_id, quality_flags_json,
+            bar_open, bar_high, bar_low, bar_close, bar_volume,
+            sweep_depth_ticks, wick_ratio, body_ratio,
+            tm_15m_value, tm_15m_dir, tm_15m_dist_ticks, tm_15m_bars_since_flip,
+            cci_15m, atr_15m, vol_15m, vol_sma20_15m, vol_ratio_15m,
+            bar_15m_dir, source_15m_bar_close_utc,
+            tm_45m_value, tm_45m_dir, tm_45m_dist_ticks, tm_45m_bars_since_flip,
+            cci_45m, atr_45m, vol_45m, vol_sma20_45m, vol_ratio_45m,
+            bar_45m_dir, source_45m_bar_close_utc,
+            tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
+            cci_135m, atr_135m, vol_135m, vol_sma20_135m, vol_ratio_135m,
+            bar_135m_dir, source_135m_bar_close_utc,
+            tm_405m_value, tm_405m_dir, tm_405m_dist_ticks, tm_405m_bars_since_flip,
+            cci_405m, atr_405m, vol_405m, vol_sma20_405m, vol_ratio_405m,
+            bar_405m_dir, source_405m_bar_close_utc,
+            mfe_1bar_ticks, mae_1bar_ticks, horizon_1bar_complete,
+            mfe_3bar_ticks, mae_3bar_ticks, horizon_3bar_complete,
+            mfe_6bar_ticks, mae_6bar_ticks, horizon_6bar_complete,
+            created_at_utc, updated_at_utc
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?
+        )
+        ON CONFLICT (
+            provider, live_mode, contract_id, calculation_version,
+            zone_id, bar_135m_time_utc
+        ) DO UPDATE SET
+            observed_live = 1,
+            outbox_id = COALESCE(bt7h_signal_events.outbox_id, excluded.outbox_id),
+            is_first_in_zone = CASE
+                WHEN bt7h_signal_events.outbox_id IS NOT NULL
+                    THEN bt7h_signal_events.is_first_in_zone
+                ELSE excluded.is_first_in_zone
+            END,
+            quality_flags_json = excluded.quality_flags_json,
+            updated_at_utc = excluded.updated_at_utc
+    """
+    _BT7H_HISTORICAL_INSERT_SQL = """
+        INSERT INTO bt7h_signal_events (
+            event_id, provider, live_mode, symbol, contract_id, calculation_version,
+            zone_id, zone_kind, zone_start_time_utc, zone_activated_at_close_utc,
+            zone_bot, zone_mid, zone_top, zone_width_ticks,
+            bar_135m_time_utc, bar_135m_close_utc,
+            session_bucket_version, ny_session_bucket, case_type,
+            is_first_in_zone, observed_live, observed_historical,
+            outbox_id, quality_flags_json,
+            bar_open, bar_high, bar_low, bar_close, bar_volume,
+            sweep_depth_ticks, wick_ratio, body_ratio,
+            tm_15m_value, tm_15m_dir, tm_15m_dist_ticks, tm_15m_bars_since_flip,
+            cci_15m, atr_15m, vol_15m, vol_sma20_15m, vol_ratio_15m,
+            bar_15m_dir, source_15m_bar_close_utc,
+            tm_45m_value, tm_45m_dir, tm_45m_dist_ticks, tm_45m_bars_since_flip,
+            cci_45m, atr_45m, vol_45m, vol_sma20_45m, vol_ratio_45m,
+            bar_45m_dir, source_45m_bar_close_utc,
+            tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
+            cci_135m, atr_135m, vol_135m, vol_sma20_135m, vol_ratio_135m,
+            bar_135m_dir, source_135m_bar_close_utc,
+            tm_405m_value, tm_405m_dir, tm_405m_dist_ticks, tm_405m_bars_since_flip,
+            cci_405m, atr_405m, vol_405m, vol_sma20_405m, vol_ratio_405m,
+            bar_405m_dir, source_405m_bar_close_utc,
+            mfe_1bar_ticks, mae_1bar_ticks, horizon_1bar_complete,
+            mfe_3bar_ticks, mae_3bar_ticks, horizon_3bar_complete,
+            mfe_6bar_ticks, mae_6bar_ticks, horizon_6bar_complete,
+            created_at_utc, updated_at_utc
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?
+        )
+    """
+    _BT7H_FILTER_COUNT_SQL = """
+        SELECT COUNT(*) AS cnt
+        FROM bt7h_signal_events e
+        WHERE (? IS NULL OR e.symbol = ?)
+          AND (? IS NULL OR e.contract_id = ?)
+          AND (? IS NULL OR e.live_mode = ?)
+          AND (? IS NULL OR e.case_type = ?)
+          AND (? IS NULL OR e.zone_kind = ?)
+          AND (? IS NULL OR e.zone_id = ?)
+          AND (? IS NULL OR e.bar_135m_time_utc >= ?)
+          AND (? IS NULL OR e.bar_135m_time_utc <= ?)
+          AND (? IS NULL OR e.observed_live = ?)
+          AND (? IS NULL OR e.observed_historical = ?)
+    """
+    _BT7H_FILTER_QUERY_ASC_SQL = """
+        SELECT e.*, ao.status AS outbox_status
+        FROM bt7h_signal_events e
+        LEFT JOIN alert_outbox ao ON ao.id = e.outbox_id
+        WHERE (? IS NULL OR e.symbol = ?)
+          AND (? IS NULL OR e.contract_id = ?)
+          AND (? IS NULL OR e.live_mode = ?)
+          AND (? IS NULL OR e.case_type = ?)
+          AND (? IS NULL OR e.zone_kind = ?)
+          AND (? IS NULL OR e.zone_id = ?)
+          AND (? IS NULL OR e.bar_135m_time_utc >= ?)
+          AND (? IS NULL OR e.bar_135m_time_utc <= ?)
+          AND (? IS NULL OR e.observed_live = ?)
+          AND (? IS NULL OR e.observed_historical = ?)
+        ORDER BY e.bar_135m_time_utc ASC, e.id ASC
+        LIMIT ? OFFSET ?
+    """
+    _BT7H_FILTER_QUERY_DESC_SQL = """
+        SELECT e.*, ao.status AS outbox_status
+        FROM bt7h_signal_events e
+        LEFT JOIN alert_outbox ao ON ao.id = e.outbox_id
+        WHERE (? IS NULL OR e.symbol = ?)
+          AND (? IS NULL OR e.contract_id = ?)
+          AND (? IS NULL OR e.live_mode = ?)
+          AND (? IS NULL OR e.case_type = ?)
+          AND (? IS NULL OR e.zone_kind = ?)
+          AND (? IS NULL OR e.zone_id = ?)
+          AND (? IS NULL OR e.bar_135m_time_utc >= ?)
+          AND (? IS NULL OR e.bar_135m_time_utc <= ?)
+          AND (? IS NULL OR e.observed_live = ?)
+          AND (? IS NULL OR e.observed_historical = ?)
+        ORDER BY e.bar_135m_time_utc DESC, e.id DESC
+        LIMIT ? OFFSET ?
+    """
+
     @staticmethod
     def _validate_finite_float(value: float, field_name: str) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -3969,6 +4165,193 @@ class SqliteStore:
         if value is None:
             return None
         return cls._validate_finite_float(value, field_name)
+
+    @classmethod
+    def _validate_optional_non_negative_float(
+        cls, value: float | None, field_name: str
+    ) -> float | None:
+        fval = cls._validate_optional_float(value, field_name)
+        if fval is not None and fval < 0.0:
+            raise ValueError(f"{field_name} must be >= 0, got {fval!r}")
+        return fval
+
+    @staticmethod
+    def _validate_optional_bool_int(value: bool | None, field_name: str) -> int | None:
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a bool or None, got {type(value).__name__}")
+        return int(value)
+
+    @staticmethod
+    def _parse_quality_flags_dict(raw_json: str | None) -> dict[str, Any]:
+        if not raw_json or not isinstance(raw_json, str):
+            return {}
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+
+    @classmethod
+    def _merge_bt7h_quality_flags_json(
+        cls,
+        existing_json: str | None,
+        historical_json: str,
+        *,
+        horizon_complete: tuple[bool | None, bool | None, bool | None],
+    ) -> str:
+        """Merge historical quality flags into existing flags without dropping prior context."""
+        merged = cls._parse_quality_flags_dict(existing_json)
+        historical = cls._parse_quality_flags_dict(historical_json)
+
+        for key, val in historical.items():
+            if key not in merged:
+                merged[key] = val
+            elif key.startswith("horizon_"):
+                merged[key] = val
+            elif isinstance(merged[key], bool) and isinstance(val, bool):
+                merged[key] = merged[key] or val
+            elif merged[key] is None:
+                merged[key] = val
+
+        for horizon, is_complete in zip((1, 3, 6), horizon_complete, strict=True):
+            if is_complete is True:
+                merged.pop(f"horizon_{horizon}bar_incomplete", None)
+                merged.pop(f"horizon_{horizon}bar_incomplete_reason", None)
+
+        return json.dumps(merged, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @classmethod
+    def _extract_bt7h_event_payload(
+        cls,
+        *,
+        event_id: str,
+        provider: str,
+        live_mode: bool,
+        symbol: str,
+        contract_id: str,
+        zone: BT7HZone,
+        case_type: BT7HCaseType,
+        curr_135m: OHLCVBar,
+        bar_135m_close_utc: int,
+        snapshot: BT7HMtfSnapshot,
+        calculation_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate and extract common BT_7H signal event fields for live/historical writes."""
+        if not isinstance(live_mode, bool):
+            raise ValueError(f"live_mode must be a bool, got {type(live_mode).__name__}")
+        clean_event_id = _validate_non_empty_str(event_id, "event_id")
+        clean_provider = _validate_non_empty_str(provider, "provider").lower()
+        clean_symbol = _validate_non_empty_str(symbol, "symbol").upper()
+        clean_contract = _validate_non_empty_str(contract_id, "contract_id").upper()
+        eff_version = (
+            calculation_version if calculation_version is not None else zone.calculation_version
+        )
+        clean_version = _validate_non_empty_str(eff_version, "calculation_version")
+        clean_zone_id = _validate_non_empty_str(zone.zone_id, "zone_id")
+        if zone.kind not in _VALID_BT7H_ZONE_KINDS:
+            raise ValueError(f"Invalid zone.kind: {zone.kind!r}")
+        if case_type not in _VALID_BT7H_CASE_TYPES:
+            raise ValueError(f"Invalid case_type: {case_type!r}")
+        if snapshot.ny_session_bucket not in _VALID_BT7H_SESSION_BUCKETS:
+            raise ValueError(f"Invalid ny_session_bucket: {snapshot.ny_session_bucket!r}")
+        clean_bucket_ver = _validate_non_empty_str(
+            snapshot.session_bucket_version, "session_bucket_version"
+        )
+        clean_flags_json = json.dumps(
+            cls._parse_quality_flags_dict(snapshot.quality_flags_json),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+        safe_bar_time = _validate_sqlite_int64(curr_135m.time, "bar_135m_time_utc")
+        safe_bar_close = _validate_sqlite_int64(bar_135m_close_utc, "bar_135m_close_utc")
+        safe_zone_start = _validate_sqlite_int64(zone.bar2_time_utc, "zone_start_time_utc")
+        safe_zone_act = _validate_sqlite_int64(
+            zone.activated_at_close_utc, "zone_activated_at_close_utc"
+        )
+
+        zone_bot = cls._validate_finite_float(zone.bot, "zone.bot")
+        zone_mid = cls._validate_finite_float(zone.mid, "zone.mid")
+        zone_top = cls._validate_finite_float(zone.top, "zone.top")
+        zone_width_ticks = cls._validate_finite_float(
+            snapshot.zone_width_ticks, "zone_width_ticks"
+        )
+        bar_open = cls._validate_finite_float(curr_135m.open, "curr_135m.open")
+        bar_high = cls._validate_finite_float(curr_135m.high, "curr_135m.high")
+        bar_low = cls._validate_finite_float(curr_135m.low, "curr_135m.low")
+        bar_close = cls._validate_finite_float(curr_135m.close, "curr_135m.close")
+        bar_volume = cls._validate_finite_float(curr_135m.volume, "curr_135m.volume")
+        sweep_depth_ticks = cls._validate_finite_float(
+            snapshot.sweep_depth_ticks, "sweep_depth_ticks"
+        )
+        wick_ratio = cls._validate_finite_float(snapshot.wick_ratio, "wick_ratio")
+        body_ratio = cls._validate_finite_float(snapshot.body_ratio, "body_ratio")
+
+        tf_values: list[Any] = []
+        for tf in BT7H_MTF_TIMEFRAMES:
+            tf_snap = snapshot.by_timeframe[tf]
+            tf_values.extend(
+                [
+                    cls._validate_optional_float(tf_snap.tm_value, f"tm_{tf}_value"),
+                    tf_snap.tm_dir,
+                    cls._validate_optional_float(tf_snap.tm_dist_ticks, f"tm_{tf}_dist_ticks"),
+                    (
+                        _validate_sqlite_int64(
+                            tf_snap.tm_bars_since_flip, f"tm_{tf}_bars_since_flip"
+                        )
+                        if tf_snap.tm_bars_since_flip is not None
+                        else None
+                    ),
+                    cls._validate_optional_float(tf_snap.cci_20, f"cci_{tf}"),
+                    cls._validate_optional_float(tf_snap.atr_5, f"atr_{tf}"),
+                    cls._validate_optional_float(tf_snap.volume, f"vol_{tf}"),
+                    cls._validate_optional_float(tf_snap.vol_sma20, f"vol_sma20_{tf}"),
+                    cls._validate_optional_float(tf_snap.vol_ratio, f"vol_ratio_{tf}"),
+                    tf_snap.bar_dir,
+                    (
+                        _validate_sqlite_int64(
+                            tf_snap.source_bar_close_utc, f"source_{tf}_bar_close_utc"
+                        )
+                        if tf_snap.source_bar_close_utc is not None
+                        else None
+                    ),
+                ]
+            )
+
+        return {
+            "event_id": clean_event_id,
+            "provider": clean_provider,
+            "live_mode": int(live_mode),
+            "symbol": clean_symbol,
+            "contract_id": clean_contract,
+            "calculation_version": clean_version,
+            "zone_id": clean_zone_id,
+            "zone_kind": zone.kind,
+            "zone_start_time_utc": safe_zone_start,
+            "zone_activated_at_close_utc": safe_zone_act,
+            "zone_bot": zone_bot,
+            "zone_mid": zone_mid,
+            "zone_top": zone_top,
+            "zone_width_ticks": zone_width_ticks,
+            "bar_135m_time_utc": safe_bar_time,
+            "bar_135m_close_utc": safe_bar_close,
+            "session_bucket_version": clean_bucket_ver,
+            "ny_session_bucket": snapshot.ny_session_bucket,
+            "case_type": case_type,
+            "quality_flags_json": clean_flags_json,
+            "bar_open": bar_open,
+            "bar_high": bar_high,
+            "bar_low": bar_low,
+            "bar_close": bar_close,
+            "bar_volume": bar_volume,
+            "sweep_depth_ticks": sweep_depth_ticks,
+            "wick_ratio": wick_ratio,
+            "body_ratio": body_ratio,
+            "tf_values": tf_values,
+        }
 
     @staticmethod
     def _row_to_bt7h_zone_claim(row: sqlite3.Row) -> Bt7hZoneClaimRecord:
@@ -4129,82 +4512,36 @@ class SqliteStore:
         expires_at_utc: int,
         max_attempts: int = 4,
     ) -> Bt7hLiveEventClaimResult:
-        if not isinstance(live_mode, bool):
-            raise ValueError(f"live_mode must be a bool, got {type(live_mode).__name__}")
-        clean_event_id = _validate_non_empty_str(event_id, "event_id")
-        clean_provider = _validate_non_empty_str(provider, "provider").lower()
-        clean_symbol = _validate_non_empty_str(symbol, "symbol").upper()
-        clean_contract = _validate_non_empty_str(contract_id, "contract_id").upper()
-        clean_version = _validate_non_empty_str(zone.calculation_version, "calculation_version")
-        clean_zone_id = _validate_non_empty_str(zone.zone_id, "zone_id")
+        prepared = self._extract_bt7h_event_payload(
+            event_id=event_id,
+            provider=provider,
+            live_mode=live_mode,
+            symbol=symbol,
+            contract_id=contract_id,
+            zone=zone,
+            case_type=case_type,
+            curr_135m=curr_135m,
+            bar_135m_close_utc=bar_135m_close_utc,
+            snapshot=snapshot,
+        )
+        clean_event_id = prepared["event_id"]
+        clean_provider = prepared["provider"]
+        clean_contract = prepared["contract_id"]
+        clean_version = prepared["calculation_version"]
+        clean_zone_id = prepared["zone_id"]
+        safe_bar_time = prepared["bar_135m_time_utc"]
+
         clean_strategy = _validate_non_empty_str(strategy_id, "strategy_id")
         clean_strategy_ver = _validate_non_empty_str(strategy_version, "strategy_version")
         clean_dir = _validate_non_empty_str(direction, "direction").upper()
         if not isinstance(payload_text, str) or not payload_text.strip():
             raise ValueError("payload_text must be a non-empty string")
-        if zone.kind not in {"HIGH", "LOW"}:
-            raise ValueError(f"Invalid zone.kind: {zone.kind!r}")
-
-        safe_bar_time = _validate_sqlite_int64(curr_135m.time, "bar_135m_time_utc")
-        safe_bar_close = _validate_sqlite_int64(bar_135m_close_utc, "bar_135m_close_utc")
-        safe_zone_start = _validate_sqlite_int64(zone.bar2_time_utc, "zone_start_time_utc")
-        safe_zone_act = _validate_sqlite_int64(
-            zone.activated_at_close_utc, "zone_activated_at_close_utc"
-        )
         safe_created = _validate_sqlite_int64(created_at_utc, "created_at_utc")
         safe_expires = _validate_sqlite_int64(expires_at_utc, "expires_at_utc")
         if safe_expires <= safe_created:
             raise ValueError("expires_at_utc must be strictly greater than created_at_utc")
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
             raise ValueError("max_attempts must be an integer >= 1")
-
-        zone_bot = self._validate_finite_float(zone.bot, "zone.bot")
-        zone_mid = self._validate_finite_float(zone.mid, "zone.mid")
-        zone_top = self._validate_finite_float(zone.top, "zone.top")
-        zone_width_ticks = self._validate_finite_float(
-            snapshot.zone_width_ticks, "zone_width_ticks"
-        )
-        bar_open = self._validate_finite_float(curr_135m.open, "curr_135m.open")
-        bar_high = self._validate_finite_float(curr_135m.high, "curr_135m.high")
-        bar_low = self._validate_finite_float(curr_135m.low, "curr_135m.low")
-        bar_close = self._validate_finite_float(curr_135m.close, "curr_135m.close")
-        bar_volume = self._validate_finite_float(curr_135m.volume, "curr_135m.volume")
-        sweep_depth_ticks = self._validate_finite_float(
-            snapshot.sweep_depth_ticks, "sweep_depth_ticks"
-        )
-        wick_ratio = self._validate_finite_float(snapshot.wick_ratio, "wick_ratio")
-        body_ratio = self._validate_finite_float(snapshot.body_ratio, "body_ratio")
-
-        tf_values: list[Any] = []
-        for tf in BT7H_MTF_TIMEFRAMES:
-            tf_snap = snapshot.by_timeframe[tf]
-            tf_values.extend(
-                [
-                    self._validate_optional_float(tf_snap.tm_value, f"tm_{tf}_value"),
-                    tf_snap.tm_dir,
-                    self._validate_optional_float(tf_snap.tm_dist_ticks, f"tm_{tf}_dist_ticks"),
-                    (
-                        _validate_sqlite_int64(
-                            tf_snap.tm_bars_since_flip, f"tm_{tf}_bars_since_flip"
-                        )
-                        if tf_snap.tm_bars_since_flip is not None
-                        else None
-                    ),
-                    self._validate_optional_float(tf_snap.cci_20, f"cci_{tf}"),
-                    self._validate_optional_float(tf_snap.atr_5, f"atr_{tf}"),
-                    self._validate_optional_float(tf_snap.volume, f"vol_{tf}"),
-                    self._validate_optional_float(tf_snap.vol_sma20, f"vol_sma20_{tf}"),
-                    self._validate_optional_float(tf_snap.vol_ratio, f"vol_ratio_{tf}"),
-                    tf_snap.bar_dir,
-                    (
-                        _validate_sqlite_int64(
-                            tf_snap.source_bar_close_utc, f"source_{tf}_bar_close_utc"
-                        )
-                        if tf_snap.source_bar_close_utc is not None
-                        else None
-                    ),
-                ]
-            )
 
         with self._lock:
             conn = self._ensure_conn_locked()
@@ -4344,91 +4681,17 @@ class SqliteStore:
                         )
 
                 conn.execute(
-                    """
-                    INSERT INTO bt7h_signal_events (
-                        event_id, provider, live_mode, symbol, contract_id, calculation_version,
-                        zone_id, zone_kind, zone_start_time_utc, zone_activated_at_close_utc,
-                        zone_bot, zone_mid, zone_top, zone_width_ticks,
-                        bar_135m_time_utc, bar_135m_close_utc,
-                        session_bucket_version, ny_session_bucket, case_type,
-                        is_first_in_zone, observed_live, observed_historical,
-                        outbox_id, quality_flags_json,
-                        bar_open, bar_high, bar_low, bar_close, bar_volume,
-                        sweep_depth_ticks, wick_ratio, body_ratio,
-                        tm_15m_value, tm_15m_dir, tm_15m_dist_ticks, tm_15m_bars_since_flip,
-                        cci_15m, atr_15m, vol_15m, vol_sma20_15m, vol_ratio_15m,
-                        bar_15m_dir, source_15m_bar_close_utc,
-                        tm_45m_value, tm_45m_dir, tm_45m_dist_ticks, tm_45m_bars_since_flip,
-                        cci_45m, atr_45m, vol_45m, vol_sma20_45m, vol_ratio_45m,
-                        bar_45m_dir, source_45m_bar_close_utc,
-                        tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
-                        cci_135m, atr_135m, vol_135m, vol_sma20_135m, vol_ratio_135m,
-                        bar_135m_dir, source_135m_bar_close_utc,
-                        tm_405m_value, tm_405m_dir, tm_405m_dist_ticks, tm_405m_bars_since_flip,
-                        cci_405m, atr_405m, vol_405m, vol_sma20_405m, vol_ratio_405m,
-                        bar_405m_dir, source_405m_bar_close_utc,
-                        mfe_1bar_ticks, mae_1bar_ticks, horizon_1bar_complete,
-                        mfe_3bar_ticks, mae_3bar_ticks, horizon_3bar_complete,
-                        mfe_6bar_ticks, mae_6bar_ticks, horizon_6bar_complete,
-                        created_at_utc, updated_at_utc
-                    ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                        ?, ?
-                    )
-                    ON CONFLICT (
-                        provider, live_mode, contract_id, calculation_version,
-                        zone_id, bar_135m_time_utc
-                    ) DO UPDATE SET
-                        observed_live = 1,
-                        outbox_id = COALESCE(bt7h_signal_events.outbox_id, excluded.outbox_id),
-                        is_first_in_zone = CASE
-                            WHEN bt7h_signal_events.outbox_id IS NOT NULL
-                                THEN bt7h_signal_events.is_first_in_zone
-                            ELSE excluded.is_first_in_zone
-                        END,
-                        quality_flags_json = excluded.quality_flags_json,
-                        updated_at_utc = excluded.updated_at_utc
-                    """,
-                    (
-                        clean_event_id,
-                        clean_provider,
-                        int(live_mode),
-                        clean_symbol,
-                        clean_contract,
-                        clean_version,
-                        clean_zone_id,
-                        zone.kind,
-                        safe_zone_start,
-                        safe_zone_act,
-                        zone_bot,
-                        zone_mid,
-                        zone_top,
-                        zone_width_ticks,
-                        safe_bar_time,
-                        safe_bar_close,
-                        snapshot.session_bucket_version,
-                        snapshot.ny_session_bucket,
-                        case_type,
-                        int(is_first_in_zone),
-                        outbox_id,
-                        snapshot.quality_flags_json,
-                        bar_open,
-                        bar_high,
-                        bar_low,
-                        bar_close,
-                        bar_volume,
-                        sweep_depth_ticks,
-                        wick_ratio,
-                        body_ratio,
-                        *tf_values,
-                        safe_created,
-                        safe_created,
+                    self._BT7H_LIVE_INSERT_SQL,
+                    self._build_bt7h_insert_tuple(
+                        prepared,
+                        is_first_in_zone=int(is_first_in_zone),
+                        observed_live=1,
+                        observed_historical=0,
+                        outbox_id=outbox_id,
+                        quality_flags_json=prepared["quality_flags_json"],
+                        outcomes=(None, None, None, None, None, None, None, None, None),
+                        created_at_utc=safe_created,
+                        updated_at_utc=safe_created,
                     ),
                 )
                 event_row = conn.execute(
@@ -4600,4 +4863,402 @@ class SqliteStore:
             contract_id=contract_id,
             calculation_version=calculation_version,
             zone_id=zone_id,
+        )
+
+    @staticmethod
+    def _build_bt7h_insert_tuple(
+        prepared: dict[str, Any],
+        *,
+        is_first_in_zone: int,
+        observed_live: int,
+        observed_historical: int,
+        outbox_id: int | None,
+        quality_flags_json: str,
+        outcomes: tuple[Any, ...],
+        created_at_utc: int,
+        updated_at_utc: int,
+    ) -> tuple[Any, ...]:
+        return (
+            prepared["event_id"],
+            prepared["provider"],
+            prepared["live_mode"],
+            prepared["symbol"],
+            prepared["contract_id"],
+            prepared["calculation_version"],
+            prepared["zone_id"],
+            prepared["zone_kind"],
+            prepared["zone_start_time_utc"],
+            prepared["zone_activated_at_close_utc"],
+            prepared["zone_bot"],
+            prepared["zone_mid"],
+            prepared["zone_top"],
+            prepared["zone_width_ticks"],
+            prepared["bar_135m_time_utc"],
+            prepared["bar_135m_close_utc"],
+            prepared["session_bucket_version"],
+            prepared["ny_session_bucket"],
+            prepared["case_type"],
+            is_first_in_zone,
+            observed_live,
+            observed_historical,
+            outbox_id,
+            quality_flags_json,
+            prepared["bar_open"],
+            prepared["bar_high"],
+            prepared["bar_low"],
+            prepared["bar_close"],
+            prepared["bar_volume"],
+            prepared["sweep_depth_ticks"],
+            prepared["wick_ratio"],
+            prepared["body_ratio"],
+            *prepared["tf_values"],
+            *outcomes,
+            created_at_utc,
+            updated_at_utc,
+        )
+
+    @classmethod
+    def _validate_historical_bt7h_item(
+        cls,
+        raw_item: Bt7hHistoricalEventInput | Mapping[str, Any],
+        *,
+        default_updated_at_utc: int,
+    ) -> tuple[dict[str, Any], tuple[Any, ...], tuple[bool | None, bool | None, bool | None], int]:
+        if isinstance(raw_item, Bt7hHistoricalEventInput):
+            item = raw_item
+        elif isinstance(raw_item, Mapping):
+            item = Bt7hHistoricalEventInput(
+                event_id=raw_item["event_id"],
+                provider=raw_item["provider"],
+                live_mode=raw_item["live_mode"],
+                symbol=raw_item["symbol"],
+                contract_id=raw_item["contract_id"],
+                calculation_version=raw_item.get("calculation_version"),
+                zone=raw_item["zone"],
+                case_type=raw_item["case_type"],
+                curr_135m=raw_item["curr_135m"],
+                bar_135m_close_utc=raw_item["bar_135m_close_utc"],
+                snapshot=raw_item["snapshot"],
+                updated_at_utc=raw_item.get("updated_at_utc", default_updated_at_utc),
+                mfe_1bar_ticks=raw_item.get("mfe_1bar_ticks"),
+                mae_1bar_ticks=raw_item.get("mae_1bar_ticks"),
+                horizon_1bar_complete=raw_item.get("horizon_1bar_complete"),
+                mfe_3bar_ticks=raw_item.get("mfe_3bar_ticks"),
+                mae_3bar_ticks=raw_item.get("mae_3bar_ticks"),
+                horizon_3bar_complete=raw_item.get("horizon_3bar_complete"),
+                mfe_6bar_ticks=raw_item.get("mfe_6bar_ticks"),
+                mae_6bar_ticks=raw_item.get("mae_6bar_ticks"),
+                horizon_6bar_complete=raw_item.get("horizon_6bar_complete"),
+            )
+        else:
+            raise ValueError(
+                "Historical BT_7H item must be Bt7hHistoricalEventInput or Mapping"
+            )
+
+        prepared = cls._extract_bt7h_event_payload(
+            event_id=item.event_id,
+            provider=item.provider,
+            live_mode=item.live_mode,
+            symbol=item.symbol,
+            contract_id=item.contract_id,
+            calculation_version=item.calculation_version,
+            zone=item.zone,
+            case_type=item.case_type,
+            curr_135m=item.curr_135m,
+            bar_135m_close_utc=item.bar_135m_close_utc,
+            snapshot=item.snapshot,
+        )
+        safe_updated = _validate_sqlite_int64(item.updated_at_utc, "updated_at_utc")
+        mfe_1 = cls._validate_optional_non_negative_float(item.mfe_1bar_ticks, "mfe_1bar_ticks")
+        mae_1 = cls._validate_optional_non_negative_float(item.mae_1bar_ticks, "mae_1bar_ticks")
+        h1_int = cls._validate_optional_bool_int(
+            item.horizon_1bar_complete, "horizon_1bar_complete"
+        )
+        mfe_3 = cls._validate_optional_non_negative_float(item.mfe_3bar_ticks, "mfe_3bar_ticks")
+        mae_3 = cls._validate_optional_non_negative_float(item.mae_3bar_ticks, "mae_3bar_ticks")
+        h3_int = cls._validate_optional_bool_int(
+            item.horizon_3bar_complete, "horizon_3bar_complete"
+        )
+        mfe_6 = cls._validate_optional_non_negative_float(item.mfe_6bar_ticks, "mfe_6bar_ticks")
+        mae_6 = cls._validate_optional_non_negative_float(item.mae_6bar_ticks, "mae_6bar_ticks")
+        h6_int = cls._validate_optional_bool_int(
+            item.horizon_6bar_complete, "horizon_6bar_complete"
+        )
+        outcomes = (mfe_1, mae_1, h1_int, mfe_3, mae_3, h3_int, mfe_6, mae_6, h6_int)
+        horizon_flags = (
+            item.horizon_1bar_complete,
+            item.horizon_3bar_complete,
+            item.horizon_6bar_complete,
+        )
+        return prepared, outcomes, horizon_flags, safe_updated
+
+    def _upsert_bt7h_historical_events_batch_sync(
+        self,
+        items: Sequence[Bt7hHistoricalEventInput | Mapping[str, Any]],
+    ) -> Bt7hHistoricalBatchResult:
+        if not items:
+            return Bt7hHistoricalBatchResult(inserted=0, updated=0, total=0)
+
+        default_now = self._now_utc()
+        inserted = 0
+        updated = 0
+
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+
+                for raw_item in items:
+                    prepared, outcomes, horizon_flags, safe_updated = (
+                        self._validate_historical_bt7h_item(
+                            raw_item,
+                            default_updated_at_utc=default_now,
+                        )
+                    )
+                    existing = conn.execute(
+                        """
+                        SELECT id, event_id, quality_flags_json
+                        FROM bt7h_signal_events
+                        WHERE provider = ?
+                          AND live_mode = ?
+                          AND contract_id = ?
+                          AND calculation_version = ?
+                          AND zone_id = ?
+                          AND bar_135m_time_utc = ?
+                        """,
+                        (
+                            prepared["provider"],
+                            prepared["live_mode"],
+                            prepared["contract_id"],
+                            prepared["calculation_version"],
+                            prepared["zone_id"],
+                            prepared["bar_135m_time_utc"],
+                        ),
+                    ).fetchone()
+
+                    if existing is None:
+                        conflict_by_id = conn.execute(
+                            "SELECT id FROM bt7h_signal_events WHERE event_id = ?",
+                            (prepared["event_id"],),
+                        ).fetchone()
+                        if conflict_by_id is not None:
+                            raise ValueError(
+                                f"Conflicting event_id {prepared['event_id']!r} "
+                                "for different BT_7H key tuple"
+                            )
+                        conn.execute(
+                            self._BT7H_HISTORICAL_INSERT_SQL,
+                            self._build_bt7h_insert_tuple(
+                                prepared,
+                                is_first_in_zone=0,
+                                observed_live=0,
+                                observed_historical=1,
+                                outbox_id=None,
+                                quality_flags_json=prepared["quality_flags_json"],
+                                outcomes=outcomes,
+                                created_at_utc=safe_updated,
+                                updated_at_utc=safe_updated,
+                            ),
+                        )
+                        inserted += 1
+                    else:
+                        merged_flags_json = self._merge_bt7h_quality_flags_json(
+                            str(existing["quality_flags_json"]),
+                            prepared["quality_flags_json"],
+                            horizon_complete=horizon_flags,
+                        )
+                        # Non-destructive F-05 enrichment: never overwrite observed_live,
+                        # is_first_in_zone, outbox_id, or alert_outbox audit columns.
+                        conn.execute(
+                            """
+                            UPDATE bt7h_signal_events
+                            SET observed_historical = 1,
+                                quality_flags_json = ?,
+                                mfe_1bar_ticks = ?,
+                                mae_1bar_ticks = ?,
+                                horizon_1bar_complete = ?,
+                                mfe_3bar_ticks = ?,
+                                mae_3bar_ticks = ?,
+                                horizon_3bar_complete = ?,
+                                mfe_6bar_ticks = ?,
+                                mae_6bar_ticks = ?,
+                                horizon_6bar_complete = ?,
+                                updated_at_utc = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                merged_flags_json,
+                                *outcomes,
+                                safe_updated,
+                                int(existing["id"]),
+                            ),
+                        )
+                        updated += 1
+
+                conn.commit()
+                return Bt7hHistoricalBatchResult(
+                    inserted=inserted,
+                    updated=updated,
+                    total=inserted + updated,
+                )
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def upsert_bt7h_historical_events_batch(
+        self,
+        items: Sequence[Bt7hHistoricalEventInput | Mapping[str, Any]],
+    ) -> Bt7hHistoricalBatchResult:
+        """Atomically upsert historical BT_7H events without overwriting live provenance."""
+        return await asyncio.to_thread(self._upsert_bt7h_historical_events_batch_sync, items)
+
+    def _query_bt7h_signal_events_sync(
+        self,
+        *,
+        symbol: str | None = None,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+        case_type: str | None = None,
+        zone_kind: str | None = None,
+        zone_id: str | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        observed_live: bool | None = None,
+        observed_historical: bool | None = None,
+        limit: int = 200,
+        offset: int = 0,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> Bt7hSignalEventPage:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("limit must be an integer")
+        if limit < 1 or limit > BT7H_EXPORT_MAX_LIMIT:
+            raise ValueError(f"limit must be within [1, {BT7H_EXPORT_MAX_LIMIT}], got {limit}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError(f"offset must be an integer >= 0, got {offset!r}")
+        if order not in {"asc", "desc"}:
+            raise ValueError(f"order must be 'asc' or 'desc', got {order!r}")
+
+        clean_symbol = symbol.strip().upper() if symbol is not None and symbol.strip() else None
+        clean_contract = (
+            contract_id.strip().upper()
+            if contract_id is not None and contract_id.strip()
+            else None
+        )
+        clean_live: int | None = None
+        if live_mode is not None:
+            if not isinstance(live_mode, bool):
+                raise ValueError("live_mode filter must be a boolean")
+            clean_live = int(live_mode)
+        clean_case: str | None = None
+        if case_type is not None and case_type.strip():
+            clean_case = case_type.strip().upper()
+            if clean_case not in _VALID_BT7H_CASE_TYPES:
+                raise ValueError(f"Unsupported case_type: {case_type!r}")
+        clean_kind: str | None = None
+        if zone_kind is not None and zone_kind.strip():
+            clean_kind = zone_kind.strip().upper()
+            if clean_kind not in _VALID_BT7H_ZONE_KINDS:
+                raise ValueError(f"Unsupported zone_kind: {zone_kind!r}")
+        clean_zone = zone_id.strip() if zone_id is not None and zone_id.strip() else None
+
+        safe_start = _validate_sqlite_int64(start_ts, "start_ts") if start_ts is not None else None
+        safe_end = _validate_sqlite_int64(end_ts, "end_ts") if end_ts is not None else None
+        if safe_start is not None and safe_end is not None and safe_start > safe_end:
+            raise ValueError(f"start_ts ({safe_start}) must be <= end_ts ({safe_end})")
+
+        clean_obs_live: int | None = None
+        if observed_live is not None:
+            if not isinstance(observed_live, bool):
+                raise ValueError("observed_live filter must be a boolean")
+            clean_obs_live = int(observed_live)
+        clean_obs_hist: int | None = None
+        if observed_historical is not None:
+            if not isinstance(observed_historical, bool):
+                raise ValueError("observed_historical filter must be a boolean")
+            clean_obs_hist = int(observed_historical)
+
+        filter_params = (
+            clean_symbol,
+            clean_symbol,
+            clean_contract,
+            clean_contract,
+            clean_live,
+            clean_live,
+            clean_case,
+            clean_case,
+            clean_kind,
+            clean_kind,
+            clean_zone,
+            clean_zone,
+            safe_start,
+            safe_start,
+            safe_end,
+            safe_end,
+            clean_obs_live,
+            clean_obs_live,
+            clean_obs_hist,
+            clean_obs_hist,
+        )
+        query_sql = (
+            self._BT7H_FILTER_QUERY_ASC_SQL
+            if order == "asc"
+            else self._BT7H_FILTER_QUERY_DESC_SQL
+        )
+
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            count_row = conn.execute(
+                self._BT7H_FILTER_COUNT_SQL,
+                filter_params,
+            ).fetchone()
+            total_count = int(count_row["cnt"]) if count_row is not None else 0
+            rows = conn.execute(
+                query_sql,
+                (*filter_params, limit, offset),
+            ).fetchall()
+            items = [self._row_to_bt7h_signal_event(row) for row in rows]
+            has_more = (offset + len(items)) < total_count
+            return Bt7hSignalEventPage(
+                items=items,
+                total_count=total_count,
+                limit=limit,
+                offset=offset,
+                has_more=has_more,
+            )
+
+    async def query_bt7h_signal_events(
+        self,
+        *,
+        symbol: str | None = None,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+        case_type: str | None = None,
+        zone_kind: str | None = None,
+        zone_id: str | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        observed_live: bool | None = None,
+        observed_historical: bool | None = None,
+        limit: int = 200,
+        offset: int = 0,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> Bt7hSignalEventPage:
+        """Query bt7h_signal_events with filters, pagination, and derived outbox delivery."""
+        return await asyncio.to_thread(
+            self._query_bt7h_signal_events_sync,
+            symbol=symbol,
+            contract_id=contract_id,
+            live_mode=live_mode,
+            case_type=case_type,
+            zone_kind=zone_kind,
+            zone_id=zone_id,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            observed_live=observed_live,
+            observed_historical=observed_historical,
+            limit=limit,
+            offset=offset,
+            order=order,
         )

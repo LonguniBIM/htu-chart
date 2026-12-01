@@ -23,6 +23,7 @@ from app.api import (
     routes_agent,
     routes_alerts,
     routes_backtest,
+    routes_bt7h,
     routes_chart_settings,
     routes_drawings,
     routes_layout,
@@ -43,6 +44,7 @@ from app.security import (
 )
 from app.services.alert_service import AlertService
 from app.services.backtest_service import BacktestService
+from app.services.bt7h_dataset_service import Bt7hDatasetService
 from app.services.command_service import CommandService
 from app.services.history_service import HistoryBackfillService
 from app.services.live_feed_service import LiveFeedService
@@ -251,6 +253,13 @@ def create_app(
             clock=clock,
             worker_fn=backtest_worker_fn,
         )
+        bt7h_dataset_service = Bt7hDatasetService(
+            resolved_settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            history_service=history_service,
+            clock=clock,
+        )
         sandbox_runner = SandboxRunner(
             resolved_settings,
             container_executor=sandbox_container_executor,
@@ -290,6 +299,7 @@ def create_app(
         app_instance.state.alert_service = alert_service
         app_instance.state.live_feed_service = live_feed_service
         app_instance.state.backtest_service = backtest_service
+        app_instance.state.bt7h_dataset_service = bt7h_dataset_service
         app_instance.state.sandbox_runner = sandbox_runner
         app_instance.state.chart_context_service = chart_context_service
         app_instance.state.mcp_server = mcp_server
@@ -298,6 +308,7 @@ def create_app(
         await alert_service.start()
         await live_feed_service.start()
         await backtest_service.start()
+        await bt7h_dataset_service.start()
 
         auth_task: asyncio.Task[None] | None = None
         has_creds = bool(
@@ -319,6 +330,7 @@ def create_app(
                     await auth_task
             await mcp_bridge.stop()
             await sandbox_runner.stop()
+            await bt7h_dataset_service.stop()
             await backtest_service.stop()
             await live_feed_service.stop()
             await alert_service.stop()
@@ -371,6 +383,7 @@ def create_app(
     application.include_router(routes_agent.router)
     application.include_router(routes_alerts.router)
     application.include_router(routes_backtest.router)
+    application.include_router(routes_bt7h.router)
     application.include_router(routes_chart_settings.router)
     application.include_router(routes_drawings.router)
     application.include_router(routes_layout.router)
