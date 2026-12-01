@@ -1948,3 +1948,235 @@ async def test_wp3_bootstrap_15m_honest_readiness_under_defects_and_unaligned_pa
                 await live_feed.stop()
     finally:
         sqlite_store.close()
+
+
+async def test_wp3_telegram_secrets_redacted_in_scanner_status_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: P2-SEC-001 redacts telegram_bot_token and telegram_chat_id in status telemetry.
+
+    Defect caught: Leaking Telegram credentials through scanner_symbol_errors or status API.
+    """
+    tg_token = "987654321:AAExampleTelegramSecretToken"
+    tg_chat = "-1009988776655"
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        telegram_bot_token=tg_token,
+        telegram_chat_id=tg_chat,
+        signalr_enabled=False,
+    )
+
+    def rest_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-sec-redaction"})
+        return httpx.Response(404)
+
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rest_handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            rest = TopstepRestClient(settings, auth, client)
+
+            async def failing_search(_search_text: str, *, live: bool = False) -> list[Any]:
+                raise RuntimeError(f"discovery leak token={tg_token} chat={tg_chat} live={live}")
+
+            monkeypatch.setattr(rest, "search_contracts", failing_search)
+            hub = SignalRMarketHub(settings, auth_service=auth)
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+            )
+            await auth.login("alice", "api-key-secret", live=False)
+            try:
+                await live_feed.on_auth_connected()
+                snap = live_feed.get_status_snapshot()
+                dumped = json.dumps(snap)
+                assert tg_token not in dumped
+                assert tg_chat not in dumped
+                assert (
+                    snap["scanner"]["symbol_errors"]["MES"]
+                    == "discovery leak token=***REDACTED*** chat=***REDACTED*** live=False"
+                )
+            finally:
+                await live_feed.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_resolve_scanner_aborts_when_mode_or_gen_changes_on_hub_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: P1-001 aborts stale scanner registration if mode/gen changes while waiting lock.
+
+    Defect caught: Applying stale eff_live scanner contracts after _hub_lifecycle_lock contention.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
+    search_done = asyncio.Event()
+    update_calls: list[tuple[list[str], bool | None]] = []
+
+    def rest_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-lock-race"})
+        if request.url.path == "/api/Contract/search":
+            search_done.set()
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {
+                            "id": "CON.F.US.MES.Z26",
+                            "symbolId": "F.US.MES",
+                            "activeContract": True,
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rest_handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            rest = TopstepRestClient(settings, auth, client)
+            hub = SignalRMarketHub(settings, auth_service=auth)
+
+            async def spy_update(
+                contracts: list[str], *, live_mode: bool | None = None
+            ) -> None:
+                update_calls.append((list(contracts), live_mode))
+
+            monkeypatch.setattr(hub, "update_contracts", spy_update)
+
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+            )
+            await auth.login("alice", "key", live=False)
+            await live_feed.start()
+            try:
+                async with live_feed._hub_lifecycle_lock:
+                    resolve_task = asyncio.create_task(
+                        live_feed.resolve_and_register_scanner_contracts(live_mode=False)
+                    )
+                    await search_done.wait()
+                    await asyncio.sleep(0)
+                    await auth.login("alice", "key", live=True)
+                    live_feed._bump_generation_and_cancel_live_tasks()
+
+                res = await resolve_task
+                assert res == {}
+                assert update_calls == []
+                assert live_feed.active_contracts == ()
+            finally:
+                await live_feed.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_second_trigger_while_first_outbox_pending_claims_zero_extra_outbox(
+    tmp_path: Path,
+) -> None:
+    """Contract: Second signal on same zone while outbox row #1 is PENDING writes zero new outbox.
+
+    Defect caught: Duplicate Telegram outbox enqueue when 1st alert has not yet been delivered.
+    """
+    cid = "CON.F.US.MES.Z26"
+    b0 = _et_ts(2026, 11, 2, 18, 0)
+    _, b1 = bucket_bounds(b0, "405m", root_symbol="MES")
+    _, b2 = bucket_bounds(b1, "405m", root_symbol="MES")
+    t135_0 = b2
+    _, t135_1 = bucket_bounds(t135_0, "135m", root_symbol="MES")
+    _, t135_2 = bucket_bounds(t135_1, "135m", root_symbol="MES")
+    _, t135_1_end = bucket_bounds(t135_1, "135m", root_symbol="MES")
+    _, t135_2_end = bucket_bounds(t135_2, "135m", root_symbol="MES")
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-pending-test",
+        telegram_chat_id="-10011223344",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "405m"),
+            [
+                OHLCVBar(b0, 6010.0, 6011.0, 5989.0, 5990.0, 100.0, is_closed=True),
+                OHLCVBar(b1, 5992.0, 6011.0, 5991.0, 6010.0, 100.0, is_closed=True),
+                OHLCVBar(b2, 6002.0, 6006.0, 6001.0, 6005.0, 100.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+        bar0 = OHLCVBar(t135_0, 6008.0, 6009.0, 6001.0, 6002.0, 50.0, is_closed=True)
+        bar1 = OHLCVBar(t135_1, 6002.0, 6005.0, 5999.0, 6004.0, 60.0, is_closed=True)
+        bar2 = OHLCVBar(t135_2, 6003.0, 6004.0, 5998.0, 6003.0, 65.0, is_closed=True)
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            [bar0, bar1, bar2],
+            root_symbol="MES",
+        )
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            clock = _MutableClock(t135_1_end + 5)
+            alert_svc = AlertService(
+                settings,
+                AlertEngine(scanner_enabled=True),
+                sqlite_store,
+                TelegramClient(settings, tg_http),
+                TopstepAuthService(settings, up_http),
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            res1 = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", bar1, root_symbol="MES"),
+                tag=None,
+            )
+            assert len(res1) == 1 and res1[0].inserted is True
+            outbox_rows = await sqlite_store.list_outbox_alerts()
+            assert len(outbox_rows) == 1 and outbox_rows[0].status == "PENDING"
+
+            # Second trigger while outbox #1 is still PENDING: 0 new outbox rows, 2nd event saved.
+            clock.now = t135_2_end + 5
+            res2 = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", bar2, root_symbol="MES"),
+                tag=None,
+            )
+            assert res2 == []
+            assert len(await sqlite_store.list_outbox_alerts()) == 1
+            events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+            assert len(events) == 2
+            assert events[0].is_first_in_zone is True and events[0].telegram_status == "PENDING"
+            assert events[1].is_first_in_zone is False and events[1].outbox_id is None
+            assert events[1].telegram_sent is False
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+    finally:
+        sqlite_store.close()

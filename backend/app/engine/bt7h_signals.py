@@ -20,7 +20,9 @@ from app.engine.session_calendar import (
     NY_TZ,
     assign_bucket_open_utc,
     bucket_bounds,
+    has_open_session_in_range,
     is_market_open,
+    latest_closed_bucket_end_utc,
     normalize_timeframe,
     timeframe_seconds,
 )
@@ -212,6 +214,23 @@ def compute_bt7h_event_id(
     return f"bt7h-evt-{digest[:16]}"
 
 
+def _empty_tf_snapshot(norm_tf: str) -> BT7HTfSnapshot:
+    return BT7HTfSnapshot(
+        timeframe=norm_tf,
+        tm_value=None,
+        tm_dir=None,
+        tm_dist_ticks=None,
+        tm_bars_since_flip=None,
+        cci_20=None,
+        atr_5=None,
+        volume=None,
+        vol_sma20=None,
+        vol_ratio=None,
+        bar_dir=None,
+        source_bar_close_utc=None,
+    )
+
+
 def _compute_single_tf_snapshot(
     *,
     tf: str,
@@ -234,23 +253,22 @@ def _compute_single_tf_snapshot(
 
     if not causal_bars:
         flags[f"missing_{norm_tf}_bars"] = True
-        return (
-            BT7HTfSnapshot(
-                timeframe=norm_tf,
-                tm_value=None,
-                tm_dir=None,
-                tm_dist_ticks=None,
-                tm_bars_since_flip=None,
-                cci_20=None,
-                atr_5=None,
-                volume=None,
-                vol_sma20=None,
-                vol_ratio=None,
-                bar_dir=None,
-                source_bar_close_utc=None,
-            ),
-            flags,
+        return _empty_tf_snapshot(norm_tf), flags
+
+    last_bar = causal_bars[-1]
+    _, source_close_utc = bucket_bounds(last_bar.time, norm_tf, root_symbol=root_symbol)
+    if norm_tf in {"15m", "45m", "135m"} and source_close_utc < trigger_close_utc:
+        flags[f"stale_{norm_tf}_bar"] = True
+        return _empty_tf_snapshot(norm_tf), flags
+    if norm_tf == "405m":
+        expected_405_close = latest_closed_bucket_end_utc(
+            trigger_close_utc, "405m", root_symbol=root_symbol
         )
+        if source_close_utc < expected_405_close and has_open_session_in_range(
+            source_close_utc, expected_405_close, root_symbol=root_symbol
+        ):
+            flags["stale_405m_bar"] = True
+            return _empty_tf_snapshot(norm_tf), flags
 
     state: TrendMagicState | None = None
     last_point: TrendMagicPoint | None = None
@@ -286,11 +304,6 @@ def _compute_single_tf_snapshot(
             last_point = point
             if point.flipped:
                 last_flip_idx = idx
-
-    last_bar = causal_bars[-1]
-    _, source_close_utc = bucket_bounds(last_bar.time, norm_tf, root_symbol=root_symbol)
-    if norm_tf in {"15m", "45m", "135m"} and source_close_utc < trigger_close_utc:
-        flags[f"stale_{norm_tf}_bar"] = True
 
     atr_5: float | None = None
     if last_point is not None:

@@ -307,8 +307,8 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
     )
     assert polluted_snap == clean_snap
 
-    # Missing 15m + short (<20) stale 45m warmup must degrade gracefully to None + quality flags.
-    sparse_45m_times = [b.time for b in causal_45m[-6:-1]]
+    # Missing 15m + short (<20) non-stale 45m warmup must degrade gracefully to None + flags.
+    sparse_45m_times = [b.time for b in causal_45m[-5:]]
     sparse_45m = [
         _bar(sparse_45m_times[0], 100.0, 101.0, 99.0, 100.0, 10.0),  # TR=2
         _bar(sparse_45m_times[1], 100.0, 102.0, 98.0, 100.0, 10.0),  # TR=4
@@ -338,7 +338,62 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
     assert sparse_snap.by_timeframe["45m"].atr_5 == pytest.approx(4.0)
     assert sparse_snap.quality_flags["warmup_45m_tm"] is True
     assert sparse_snap.quality_flags["warmup_45m_vol_sma20"] is True
-    assert sparse_snap.quality_flags["stale_45m_bar"] is True
+    assert "stale_45m_bar" not in sparse_snap.quality_flags
+
+    # P1-002: >=20 valid 15m/45m/135m bars missing exact closing bar at trigger_close_utc
+    # must NULL all TF telemetry fields and set stale_{tf}_bar=True (and format N/A).
+    assert len(causal_15m[:-1]) >= 20
+    assert len(causal_45m[:-1]) >= 20
+    causal_135m = [
+        b
+        for b in bars_135m
+        if bucket_bounds(b.time, "135m", root_symbol="MES")[1] <= trigger_close_utc
+    ]
+    assert len(causal_135m[:-1]) >= 20
+    stale_snap = build_mtf_feature_snapshot(
+        bars_by_tf={
+            "15m": causal_15m[:-1],
+            "45m": causal_45m[:-1],
+            "135m": causal_135m[:-1],
+            "405m": causal_405m,
+        },
+        zone=zone,
+        prev_135m=prev_135m,
+        curr_135m=curr_135m,
+        trigger_close_utc=trigger_close_utc,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    for stale_tf in ("15m", "45m", "135m"):
+        assert stale_snap.quality_flags[f"stale_{stale_tf}_bar"] is True
+        tf_s = stale_snap.by_timeframe[stale_tf]
+        for field_name in (
+            "tm_value",
+            "tm_dir",
+            "tm_dist_ticks",
+            "tm_bars_since_flip",
+            "cci_20",
+            "atr_5",
+            "volume",
+            "vol_sma20",
+            "vol_ratio",
+            "bar_dir",
+            "source_bar_close_utc",
+        ):
+            assert getattr(tf_s, field_name) is None
+    assert stale_snap.by_timeframe["405m"].tm_value is not None
+    stale_msg = format_bt7h_telegram_message(
+        event_id="bt7h-evt-stale-check",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=curr_135m,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=stale_snap,
+    )
+    assert "15m: N/A | 45m: N/A | 135m: N/A | 405m: " in stale_msg
 
     # Telegram formatter includes required fields & 4-TF Trend Magic summary.
     event_id = compute_bt7h_event_id(

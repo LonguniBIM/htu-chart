@@ -268,11 +268,17 @@ class LiveFeedService:
         return c_state is not None and c_state.state == "LIVE"
 
     def _redact(self, text: str) -> str:
-        secrets = (
-            *self._auth.active_redaction_secrets(),
-            self._settings.topstepx_api_key,
-            self._settings.app_password_hash,
-            self._settings.app_session_secret,
+        secrets = tuple(
+            s
+            for s in (
+                *self._auth.active_redaction_secrets(),
+                self._settings.topstepx_api_key,
+                self._settings.app_password_hash,
+                self._settings.app_session_secret,
+                getattr(self._settings, "telegram_bot_token", None),
+                getattr(self._settings, "telegram_chat_id", None),
+            )
+            if s
         )
         return redact_secrets(text, secrets)
 
@@ -471,16 +477,25 @@ class LiveFeedService:
             if (
                 self._scanner_generation != expected_scanner_gen
                 or self._generation != expected_feed_gen
+                or not self._running
                 or not self._scanner_enabled
                 or not self._auth.is_connected
                 or self._auth.live != eff_live
             ):
                 return {}
 
-            self._scanner_symbol_errors = errors
-            self._last_scanner_refresh_mono = self._mono_clock()
-
             async with self._hub_lifecycle_lock:
+                if (
+                    self._scanner_generation != expected_scanner_gen
+                    or self._generation != expected_feed_gen
+                    or not self._running
+                    or not self._scanner_enabled
+                    or not self._auth.is_connected
+                    or self._auth.live != eff_live
+                ):
+                    return {}
+                self._scanner_symbol_errors = errors
+                self._last_scanner_refresh_mono = self._mono_clock()
                 prev_scanner_ids = set(self._scanner_contracts.keys())
                 if not resolved and not prev_scanner_ids:
                     return {}
