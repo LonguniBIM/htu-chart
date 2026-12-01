@@ -238,6 +238,12 @@ def create_app(
             history_service=history_service,
         )
         alert_service.set_on_scanner_toggled(live_feed_service.set_scanner_enabled)
+        alert_service.set_live_alerts_check(
+            lambda cid: (
+                live_feed_service.live_alerts_enabled
+                and live_feed_service.is_contract_live_alerts_enabled(cid)
+            )
+        )
         backtest_service = BacktestService(
             resolved_settings,
             parquet_store,

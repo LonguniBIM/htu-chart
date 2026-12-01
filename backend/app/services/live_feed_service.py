@@ -541,7 +541,12 @@ class LiveFeedService:
                     elif (
                         added_or_mode_changed or removed or needs_bootstrap
                     ) and not self._hub.has_pending_subscriptions:
-                        await self.trigger_recovery()
+                        # Kick recovery non-blockingly so cancelling _scanner_refresh_task
+                        # never aborts shared recovery for remaining browser/manual contracts.
+                        self._bump_generation_and_cancel_live_tasks()
+                        self._recovery_overflowed = False
+                        self._transition_all_contracts("RECOVERING")
+                        self._start_recovery_task()
                 self._recompute_aggregate_state()
                 self._broadcast_status()
                 return dict(resolved)
@@ -617,6 +622,16 @@ class LiveFeedService:
                         await self._hub.stop()
                         self._feed_state = "DISCONNECTED"
                     else:
+                        if (
+                            self._contracts
+                            and self._running
+                            and self._settings.signalr_enabled
+                            and self._auth.is_connected
+                            and self._hub.is_connected
+                            and (self._recovery_task is None or self._recovery_task.done())
+                            and any(c.state == "RECOVERING" for c in self._contracts.values())
+                        ):
+                            self._start_recovery_task()
                         self._recompute_aggregate_state()
                 self._broadcast_status()
                 return {}

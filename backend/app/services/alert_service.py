@@ -96,6 +96,7 @@ class AlertService:
         *,
         parquet_store: ParquetStore | None = None,
         on_scanner_toggled: Callable[[bool], Awaitable[Any] | Any] | None = None,
+        is_live_alerts_allowed: Callable[[str], bool] | None = None,
         clock: Callable[[], int] | None = None,
     ) -> None:
         self._settings = settings
@@ -105,6 +106,7 @@ class AlertService:
         self._telegram = telegram_client
         self._auth = topstep_auth
         self._on_scanner_toggled = on_scanner_toggled
+        self._is_live_alerts_allowed = is_live_alerts_allowed
         self._clock = clock or (lambda: int(datetime.now(UTC).timestamp()))
         self._dispatch_lock = asyncio.Lock()
         self._in_flight_owners: dict[int, object] = {}
@@ -133,6 +135,13 @@ class AlertService:
     ) -> None:
         """Register or replace an optional callback invoked when scanner state changes."""
         self._on_scanner_toggled = callback
+
+    def set_live_alerts_check(
+        self,
+        callback: Callable[[str], bool] | None,
+    ) -> None:
+        """Register or replace an optional per-contract LIVE eligibility predicate."""
+        self._is_live_alerts_allowed = callback
 
     async def _drain_scanner_toggle_loop(self) -> None:
         while self._scanner_applied_seq < self._scanner_toggle_seq:
@@ -423,6 +432,16 @@ class AlertService:
         closed_zones.sort(key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1))
         return closed_zones, gap_detected
 
+    def _is_bt7h_write_eligible(self, contract_id: str, entry_toggle_seq: int) -> bool:
+        return (
+            self._engine.scanner_enabled
+            and self._scanner_toggle_seq == entry_toggle_seq
+            and (
+                self._is_live_alerts_allowed is None
+                or bool(self._is_live_alerts_allowed(contract_id))
+            )
+        )
+
     async def _evaluate_bt7h_135m_signal(
         self,
         event: AggregatedBarEvent,
@@ -430,7 +449,10 @@ class AlertService:
         if self._parquet is None:
             return []
 
+        entry_toggle_seq = self._scanner_toggle_seq
         contract_id = event.contract_id.strip().upper()
+        if not self._is_bt7h_write_eligible(contract_id, entry_toggle_seq):
+            return []
         live_mode = bool(event.live_mode)
         root_symbol = (
             event.root_symbol.strip().upper()
@@ -597,6 +619,9 @@ class AlertService:
             expires_at_utc = created_at_utc + effective_ttl
             max_attempts = 1 + self._settings.alert_max_retries
             direction = "LONG" if zone.kind == "LOW" else "SHORT"
+
+            if not self._is_bt7h_write_eligible(contract_id, entry_toggle_seq):
+                return enqueued_results
 
             claim_res = await self._sqlite.record_bt7h_live_event_and_claim_outbox(
                 event_id=event_id,

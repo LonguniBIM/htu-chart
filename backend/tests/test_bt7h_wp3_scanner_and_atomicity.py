@@ -22,6 +22,7 @@ from app.engine.bt7h_signals import (
     build_mtf_feature_snapshot,
     compute_bt7h_event_id,
 )
+from app.engine.indicators import trend_magic
 from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import (
@@ -984,8 +985,37 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
             await alert_svc.process_once()
             assert len(sent_texts) == 1
             assert "405m: N/A" not in sent_texts[0]
-            assert "405m: " in sent_texts[0]
-            assert len(await sqlite_store.list_bt7h_signal_events(contract_id=cid)) == 1
+            assert "405m: BULL(5996)" in sent_texts[0]
+
+            # Independently derive the 405m Trend Magic oracle from the 405m OHLC schedule.
+            oracle_405: list[OHLCVBar] = []
+            c405 = first_bucket_open_at_or_after(t_now - 14 * 86400, "405m")
+            while True:
+                _, c405_end = bucket_bounds(c405, "405m", root_symbol="MES")
+                if c405_end > b_curr_135:
+                    break
+                if has_open_session_in_range(c405, c405_end, root_symbol="MES"):
+                    if c405 == b_zone_405_prev:
+                        oracle_405.append(
+                            OHLCVBar(c405, 6010.0, 6011.0, 5989.0, 5990.0, 100.0, is_closed=True)
+                        )
+                    elif c405 == b_zone_405_curr:
+                        oracle_405.append(
+                            OHLCVBar(c405, 5992.0, 6011.0, 5991.0, 6010.0, 100.0, is_closed=True)
+                        )
+                    else:
+                        oracle_405.append(
+                            OHLCVBar(c405, 6002.0, 6005.0, 6000.5, 6004.0, 100.0, is_closed=True)
+                        )
+                c405 = c405_end
+            expected_tm = trend_magic(oracle_405)[-1]
+            assert expected_tm.is_bull is True
+            assert expected_tm.value == pytest.approx(5996.0)
+
+            events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+            assert len(events) == 1
+            assert events[0].tm_405m_dir == "BULL"
+            assert events[0].tm_405m_value == pytest.approx(expected_tm.value)
             await live_feed.stop()
         finally:
             await tg_http.aclose()
@@ -2648,3 +2678,252 @@ async def test_wp3_watchdog_scanner_refresh_nonblocking_while_search_stalled(
                 await live_feed.stop()
     finally:
         sqlite_store.close()
+
+
+async def test_wp3_scanner_disable_mid_recovery_does_not_strand_browser_contract(
+    tmp_path: Path,
+) -> None:
+    """Contract: P1-001 decoupling ensures set_scanner_enabled(False) never strands browser WS.
+
+    Defect caught: Cancelling _scanner_refresh_task propagating CancelledError into shared
+    _recovery_task and leaving remaining browser/manual contracts stranded in RECOVERING.
+    """
+    cid_browser = "CON.F.US.MGC.Z26"
+    cid_scanner = "CON.F.US.MES.Z26"
+    t_now = _et_ts(2026, 11, 16, 10, 0, 0)
+    mono_ref = [100.0]
+    entered_recovery = asyncio.Event()
+    release_recovery = asyncio.Event()
+    hold_recovery = {"active": False}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-p1001-mid-rec"})
+        if request.url.path == "/api/Contract/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {
+                            "id": cid_scanner,
+                            "symbolId": "F.US.MES",
+                            "activeContract": True,
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            if hold_recovery["active"] and payload.get("contractId") == cid_browser:
+                entered_recovery.set()
+                await release_recovery.wait()
+            return httpx.Response(
+                200, json={"success": True, "bars": _wire_bars_for_payload(payload)}
+            )
+        return httpx.Response(404)
+
+    async def ws_factory(_url: str, _headers: dict[str, str]) -> _MockSignalRTransport:
+        return _MockSignalRTransport()
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.03,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            rest = TopstepRestClient(settings, auth, client)
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                reconnect_initial_delay_sec=0.01,
+                reconnect_max_delay_sec=0.03,
+            )
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=hub,
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+                scanner_bootstrap_days=2,
+                scanner_rollover_interval_sec=5.0,
+                recovery_timeframes=("1m",),
+                clock=lambda: t_now,
+                monotonic_clock=lambda: mono_ref[0],
+            )
+            await auth.login("alice", "key", live=False)
+            try:
+                await live_feed.on_auth_connected()
+                for _ in range(100):
+                    if live_feed.feed_state == "LIVE":
+                        break
+                    await asyncio.sleep(0.01)
+
+                # Register a browser WS contract while connected.
+                await live_feed.subscribe_ws_contract(cid_browser, live_mode=False)
+                for _ in range(100):
+                    snap = live_feed.get_status_snapshot()
+                    if (
+                        live_feed.feed_state == "LIVE"
+                        and snap["contracts"].get(cid_browser, {}).get("state") == "LIVE"
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+
+                # Trigger watchdog background scanner refresh + recovery with barrier held on MGC.
+                hold_recovery["active"] = True
+                for cid in live_feed.active_contracts:
+                    live_feed._contracts[cid].scanner_bootstrapped = False
+                mono_ref[0] += 40.0
+                await live_feed.run_watchdog_tick()
+                await asyncio.wait_for(entered_recovery.wait(), timeout=2.0)
+
+                # Disable scanner mid-recovery; must NOT strand browser contract in RECOVERING.
+                await live_feed.set_scanner_enabled(False)
+                release_recovery.set()
+
+                for _ in range(100):
+                    snap_after = live_feed.get_status_snapshot()
+                    if (
+                        live_feed.feed_state == "LIVE"
+                        and snap_after["contracts"].get(cid_browser, {}).get("state") == "LIVE"
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+
+                final_snap = live_feed.get_status_snapshot()
+                assert live_feed.feed_state == "LIVE"
+                assert set(live_feed.active_contracts) == {cid_browser}
+                assert final_snap["contracts"][cid_browser]["state"] == "LIVE"
+                assert final_snap["scanner"]["enabled"] is False
+                assert final_snap["scanner"]["contracts"] == {}
+            finally:
+                release_recovery.set()
+                await live_feed.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_alert_service_aborts_write_on_mid_await_toggle_or_feed_degradation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: P1-002 aborts SQLite BT_7H/outbox writes if scanner toggles or feed degrades.
+
+    Defect caught: Writing bt7h_signal_events / bt7h_zone_alert_claims / alert_outbox after
+    scanner_enabled was disabled/toggled or feed degraded during async Parquet/coverage awaits.
+    """
+    cid = "CON.F.US.MES.Z26"
+    b0 = _et_ts(2026, 11, 2, 18, 0)
+    _, b1 = bucket_bounds(b0, "405m", root_symbol="MES")
+    _, b2 = bucket_bounds(b1, "405m", root_symbol="MES")
+    t135_0 = b2
+    _, t135_1 = bucket_bounds(t135_0, "135m", root_symbol="MES")
+    _, t135_1_end = bucket_bounds(t135_1, "135m", root_symbol="MES")
+
+    async def run_race(case_name: str) -> None:
+        sub_dir = tmp_path / case_name
+        settings = Settings(
+            data_dir=sub_dir / "data",
+            app_password_hash=TEST_PASSWORD_HASH,
+            telegram_bot_token="123456:tg-p1002-race",
+            telegram_chat_id="-10011223344",
+        )
+        sqlite_store = SqliteStore(sub_dir / "meta.db")
+        sqlite_store.initialize()
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "405m"),
+                [
+                    OHLCVBar(b0, 6010.0, 6011.0, 5989.0, 5990.0, 100.0, is_closed=True),
+                    OHLCVBar(b1, 5992.0, 6011.0, 5991.0, 6010.0, 100.0, is_closed=True),
+                ],
+                root_symbol="MES",
+            )
+            bar0 = OHLCVBar(t135_0, 6008.0, 6009.0, 6001.0, 6002.0, 50.0, is_closed=True)
+            bar1 = OHLCVBar(t135_1, 6002.0, 6005.0, 5999.0, 6004.0, 60.0, is_closed=True)
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "135m"),
+                [bar0, bar1],
+                root_symbol="MES",
+            )
+
+            live_allowed = {"ok": True}
+            alert_svc = AlertService(
+                settings,
+                AlertEngine(scanner_enabled=True),
+                sqlite_store,
+                TelegramClient(settings, tg_http),
+                TopstepAuthService(settings, up_http),
+                parquet_store=parquet_store,
+                is_live_alerts_allowed=lambda _cid: live_allowed["ok"],
+                clock=lambda: t135_1_end + 5,
+            )
+
+            orig_read_bars = parquet_store.read_bars
+            entered_read = asyncio.Event()
+            release_read = asyncio.Event()
+            armed = {"flag": True}
+
+            async def suspended_read_bars(*args: Any, **kwargs: Any) -> list[OHLCVBar]:
+                if armed["flag"]:
+                    armed["flag"] = False
+                    entered_read.set()
+                    await release_read.wait()
+                return await orig_read_bars(*args, **kwargs)
+
+            monkeypatch.setattr(parquet_store, "read_bars", suspended_read_bars)
+
+            task = asyncio.create_task(
+                alert_svc.handle_bar_signal(
+                    AggregatedBarEvent(cid, True, "135m", bar1, root_symbol="MES"),
+                    tag=None,
+                )
+            )
+            try:
+                await asyncio.wait_for(entered_read.wait(), timeout=2.0)
+                if case_name == "disable":
+                    alert_svc.set_scanner_enabled(False)
+                elif case_name == "epoch_flip":
+                    alert_svc.set_scanner_enabled(False)
+                    alert_svc.set_scanner_enabled(True)
+                elif case_name == "degraded":
+                    live_allowed["ok"] = False
+            finally:
+                release_read.set()
+
+            res = await asyncio.wait_for(task, timeout=2.0)
+            assert res == []
+            assert await sqlite_store.list_outbox_alerts() == []
+            assert await sqlite_store.list_bt7h_signal_events(contract_id=cid) == []
+            with sqlite_store._lock:
+                claims = (
+                    sqlite_store._ensure_conn_locked()
+                    .execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims")
+                    .fetchone()[0]
+                )
+            assert claims == 0
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+            sqlite_store.close()
+
+    await run_race("disable")
+    await run_race("epoch_flip")
+    await run_race("degraded")
