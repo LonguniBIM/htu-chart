@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
+import pytest
 from argon2 import PasswordHasher
 
 from app.config import Settings
@@ -459,6 +461,94 @@ async def test_chart_settings_history_lookback_days_validation_and_persistence(
                 )
                 assert put_null.status_code == 200
                 assert put_null.json()["history_lookback_days"] is None
+    finally:
+        await upstream.aclose()
+        await tg_client.aclose()
+
+
+async def test_chart_settings_concurrent_puts_preserve_disjoint_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Concurrent PUT /api/chart-settings serialize read-merge-write without lost updates.
+
+    Defect caught: Two concurrent partial PUTs (one updating history_lookback_days, another
+    updating hide_bar_marks) reading stale state and overwriting each other's changes (P1-R02).
+    """
+    pw = "secret-wp1-concurrent"
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=PasswordHasher().hash(pw),
+        signalr_enabled=False,
+    )
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(404, json={}))
+    )
+    tg_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+    )
+    app = create_app(settings=settings, http_client=upstream, telegram_http_client=tg_client)
+    try:
+        async with app.router.lifespan_context(app):
+            asgi = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+            async with httpx.AsyncClient(
+                transport=asgi, base_url="http://127.0.0.1:8000"
+            ) as client:
+                login = await client.post("/api/auth/login", json={"password": pw})
+                assert login.status_code == 200
+                headers = {"X-CSRF-Token": login.json()["csrf_token"]}
+
+                seed = await client.put(
+                    "/api/chart-settings",
+                    json={
+                        "settings": {"symbol": {"precision": "1/100"}},
+                        "custom_timeframes": ["7h"],
+                        "crosshair_magnet_locked": True,
+                        "hide_bar_marks": False,
+                        "history_lookback_days": 30,
+                    },
+                    headers=headers,
+                )
+                assert seed.status_code == 200
+
+                # Inject an async yield inside get_user_preference so unserialized PUTs overlap.
+                store = app.state.sqlite_store
+                orig_get_pref = store.get_user_preference
+
+                async def slowed_get_pref(key: str) -> dict[str, Any] | None:
+                    res = await orig_get_pref(key)
+                    await asyncio.sleep(0.02)
+                    return res
+
+                monkeypatch.setattr(store, "get_user_preference", slowed_get_pref)
+                resp_a, resp_b = await asyncio.gather(
+                    client.put(
+                        "/api/chart-settings",
+                        json={
+                            "settings": {"symbol": {"precision": "1/100"}},
+                            "history_lookback_days": 180,
+                        },
+                        headers=headers,
+                    ),
+                    client.put(
+                        "/api/chart-settings",
+                        json={
+                            "settings": {"symbol": {"precision": "1/100"}},
+                            "hide_bar_marks": True,
+                        },
+                        headers=headers,
+                    ),
+                )
+                assert resp_a.status_code == 200
+                assert resp_b.status_code == 200
+
+                final_get = await client.get("/api/chart-settings")
+                assert final_get.status_code == 200
+                final_body = final_get.json()
+                assert final_body["history_lookback_days"] == 180
+                assert final_body["hide_bar_marks"] is True
+                assert final_body["custom_timeframes"] == ["7h"]
+                assert final_body["crosshair_magnet_locked"] is True
     finally:
         await upstream.aclose()
         await tg_client.aclose()

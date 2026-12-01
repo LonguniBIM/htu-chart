@@ -11583,6 +11583,7 @@ async def test_f03_custom_45m_135m_405m_suppresses_degraded_and_recovery_alerts(
             await svc.trigger_recovery(now_utc=clock_now)
             assert svc.feed_state == "DEGRADED"
             assert svc.live_alerts_enabled is False
+            assert len(signals) > 0
             assert all(tag == "RECOVERED_HISTORICAL" for _evt, tag in signals)
 
             # Open clean 14:15 ET bucket, then close 45m (15:00), 135m (16:30), 405m (18:00)

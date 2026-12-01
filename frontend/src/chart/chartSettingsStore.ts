@@ -463,6 +463,7 @@ export function mergeChartSettings(raw: unknown): ChartSettings {
 let settingsHydrateEpoch = 0;
 let persistInFlight = false;
 let persistDirty = false;
+let historyLookbackDirtyBeforeHydrate = false;
 
 async function runPersistLoop(): Promise<void> {
   if (persistInFlight) {
@@ -522,6 +523,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       if (reqEpoch !== settingsHydrateEpoch) {
         return;
       }
+      const preserveLocalLookback = historyLookbackDirtyBeforeHydrate;
+      historyLookbackDirtyBeforeHydrate = false;
       set((state) => ({
         hydrated: true,
         settings: res.settings !== null ? mergeChartSettings(res.settings) : state.settings,
@@ -530,16 +533,26 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
           : state.customTimeframes,
         crosshairMagnetLocked: res.crosshair_magnet_locked,
         hideBarMarks: res.hide_bar_marks,
-        historyLookbackDays: normalizeHistoryLookbackDays(res.history_lookback_days),
+        historyLookbackDays: preserveLocalLookback
+          ? state.historyLookbackDays
+          : normalizeHistoryLookbackDays(res.history_lookback_days),
         templates: res.templates.map((tpl) => ({
           id: tpl.id,
           name: tpl.name,
           settings: mergeChartSettings(tpl.settings),
         })),
       }));
+      if (preserveLocalLookback) {
+        persistPreferencesIfHydrated();
+      }
     } catch (err: unknown) {
       if (reqEpoch === settingsHydrateEpoch && !(err instanceof DOMException && err.name === "AbortError")) {
+        const shouldPersist = historyLookbackDirtyBeforeHydrate;
+        historyLookbackDirtyBeforeHydrate = false;
         set({ hydrated: true });
+        if (shouldPersist) {
+          persistPreferencesIfHydrated();
+        }
       }
     }
   },
@@ -547,6 +560,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   reset: () => {
     settingsHydrateEpoch += 1;
     persistDirty = false;
+    historyLookbackDirtyBeforeHydrate = false;
     set({
       hydrated: false,
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
@@ -608,6 +622,9 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   setHistoryLookbackDays: (days) => {
     if (days === null) {
+      if (!get().hydrated) {
+        historyLookbackDirtyBeforeHydrate = true;
+      }
       set({ historyLookbackDays: null });
       persistPreferencesIfHydrated();
       return;
@@ -615,6 +632,9 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
     const normalized = normalizeHistoryLookbackDays(days);
     if (normalized === null) {
       return;
+    }
+    if (!get().hydrated) {
+      historyLookbackDirtyBeforeHydrate = true;
     }
     set({ historyLookbackDays: normalized });
     persistPreferencesIfHydrated();

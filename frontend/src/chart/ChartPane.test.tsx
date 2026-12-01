@@ -6194,4 +6194,180 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
 
     useChartSettingsStore.getState().reset();
   });
+
+  it("preserves pre-hydration setHistoryLookbackDays edit when GET /api/chart-settings resolves and persists it (P1-R01)", async () => {
+    /**
+     * Contract: Editing historyLookbackDays while hydrateFromServer() GET is pending preserves the
+     * user's local lookback choice instead of overwriting it with the server value, and immediately
+     * persists the preserved edit once hydration finishes.
+     * Defect caught: Async hydrateFromServer() overwriting user's pre-hydration lookback edit.
+     */
+    const deferredGet = createDeferred<Response>();
+    const putPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        return deferredGet.promise;
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        putPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: ["7h"],
+            crosshair_magnet_locked: true,
+            hide_bar_marks: true,
+            history_lookback_days: 180,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    useChartSettingsStore.getState().reset();
+    const hydratePromise = useChartSettingsStore.getState().hydrateFromServer();
+
+    // User changes lookback to 180 while GET /api/chart-settings is still pending.
+    useChartSettingsStore.getState().setHistoryLookbackDays(180);
+    expect(useChartSettingsStore.getState().hydrated).toBe(false);
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(180);
+    expect(putPayloads).toHaveLength(0);
+
+    deferredGet.resolve(
+      new Response(
+        JSON.stringify({
+          settings: {},
+          custom_timeframes: ["7h"],
+          crosshair_magnet_locked: true,
+          hide_bar_marks: true,
+          history_lookback_days: 60,
+          templates: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await hydratePromise;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const state = useChartSettingsStore.getState();
+    expect(state.hydrated).toBe(true);
+    expect(state.historyLookbackDays).toBe(180);
+    expect(state.customTimeframes).toEqual(["7h"]);
+    expect(state.crosshairMagnetLocked).toBe(true);
+    expect(state.hideBarMarks).toBe(true);
+    expect(putPayloads).toHaveLength(1);
+    expect(putPayloads[0]).toMatchObject({
+      history_lookback_days: 180,
+      custom_timeframes: ["7h"],
+      crosshair_magnet_locked: true,
+      hide_bar_marks: true,
+    });
+
+    useChartSettingsStore.getState().reset();
+  });
+
+  it("handles lookback change while fetchBars snapshot is pending and WS emits live bar updates (WP1)", async () => {
+    /**
+     * Contract: Changing lookback while /api/bars is in-flight aborts the stale snapshot fetch,
+     * requests the updated days parameter, buffers/applies live WS bar_update cleanly, and renders
+     * without stale overwrite or crashes.
+     * Defect caught: Stale snapshot resolving over updated lookback or crashing on pending WS bars.
+     */
+    useChartSettingsStore.getState().reset();
+    const firstFetch = createDeferred<BarsResponse>();
+    const secondFetch = createDeferred<BarsResponse>();
+    fetchBarsMock
+      .mockReturnValueOnce(firstFetch.promise)
+      .mockReturnValueOnce(secondFetch.promise);
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.Z26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    expect(fetchBarsMock).toHaveBeenCalledTimes(1);
+    expect(fetchBarsMock.mock.calls[0]![0]).toMatchObject({ timeframe: "405m", days: 90 });
+
+    // WS emits a bar while firstFetch is pending, then user switches lookback to 180d.
+    act(() => {
+      fakeWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MES.Z26",
+        live_mode: false,
+        timeframe: "405m",
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: makeBar(2000, 5990, false, 10),
+      });
+    });
+
+    const lookbackInput = screen.getByRole("spinbutton", {
+      name: "pane-1 lookback days",
+    }) as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(lookbackInput, { target: { value: "180" } });
+      await Promise.resolve();
+    });
+
+    expect(fetchBarsMock).toHaveBeenCalledTimes(2);
+    expect(fetchBarsMock.mock.calls[1]![0]).toMatchObject({ timeframe: "405m", days: 180 });
+
+    // WS emits live bar during secondFetch, and stale firstFetch resolves late (must be ignored).
+    act(() => {
+      fakeWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MES.Z26",
+        live_mode: false,
+        timeframe: "405m",
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: makeBar(3000, 6025, false, 15),
+      });
+    });
+
+    await act(async () => {
+      firstFetch.resolve(makeBarsResponse("CON.F.US.MES.Z26", [makeBar(1000, 5000)]));
+      await firstFetch.promise;
+    });
+    expect(candleSetData).not.toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ time: 1000, close: 5000 })]),
+    );
+
+    await act(async () => {
+      secondFetch.resolve(makeBarsResponse("CON.F.US.MES.Z26", [makeBar(1000, 6000), makeBar(2000, 6010)]));
+      await secondFetch.promise;
+    });
+
+    expect(screen.getByText("3 bars")).toBeTruthy();
+    const lastSetData = candleSetData.mock.calls[candleSetData.mock.calls.length - 1]![0] as Array<{
+      time: number;
+      close: number;
+    }>;
+    expect(lastSetData.map((b) => [b.time, b.close])).toEqual([
+      [1000, 6000],
+      [2000, 6010],
+      [3000, 6025],
+    ]);
+  });
 });

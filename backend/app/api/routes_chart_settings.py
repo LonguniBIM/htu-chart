@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Annotated, Any
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -21,6 +23,19 @@ _MAX_CUSTOM_TIMEFRAMES = 32
 
 def _get_sqlite_store(request: Request) -> SqliteStore:
     return request.app.state.sqlite_store
+
+
+def _get_pref_lock(request: Request) -> asyncio.Lock:
+    locks = getattr(request.app.state, "_chart_settings_pref_locks", None)
+    if locks is None:
+        locks = WeakKeyDictionary()
+        request.app.state._chart_settings_pref_locks = locks
+    loop = asyncio.get_running_loop()
+    lock = locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[loop] = lock
+    return lock
 
 
 def _validate_json_dict(value: Any, field_name: str) -> dict[str, Any]:
@@ -150,38 +165,40 @@ async def get_chart_settings_state(
 @router.put("")
 async def put_chart_settings_state(
     body: ChartSettingsStateRequest,
+    request: Request,
     _session: Annotated[SessionData, Depends(require_csrf)],
     sqlite_store: Annotated[SqliteStore, Depends(_get_sqlite_store)],
 ) -> dict[str, Any]:
     """Persist chart settings, custom intervals, and UI flags in SQLite."""
-    existing = await sqlite_store.get_user_preference(_PREF_KEY)
-    fields = body.model_fields_set
-    payload = {
-        "settings": body.settings,
-        "custom_timeframes": (
-            body.custom_timeframes
-            if "custom_timeframes" in fields
-            else _extract_custom_timeframes(existing)
-        ),
-        "crosshair_magnet_locked": (
-            body.crosshair_magnet_locked
-            if "crosshair_magnet_locked" in fields
-            else _extract_bool_flag(existing, "crosshair_magnet_locked")
-        ),
-        "hide_bar_marks": (
-            body.hide_bar_marks
-            if "hide_bar_marks" in fields
-            else _extract_bool_flag(existing, "hide_bar_marks")
-        ),
-        "history_lookback_days": (
-            body.history_lookback_days
-            if "history_lookback_days" in fields
-            else _extract_valid_lookback_days(existing)
-        ),
-    }
-    saved = await sqlite_store.upsert_user_preference(_PREF_KEY, payload)
-    templates = await sqlite_store.list_chart_setting_templates()
-    return _format_state_response(saved, templates)
+    async with _get_pref_lock(request):
+        existing = await sqlite_store.get_user_preference(_PREF_KEY)
+        fields = body.model_fields_set
+        payload = {
+            "settings": body.settings,
+            "custom_timeframes": (
+                body.custom_timeframes
+                if "custom_timeframes" in fields
+                else _extract_custom_timeframes(existing)
+            ),
+            "crosshair_magnet_locked": (
+                body.crosshair_magnet_locked
+                if "crosshair_magnet_locked" in fields
+                else _extract_bool_flag(existing, "crosshair_magnet_locked")
+            ),
+            "hide_bar_marks": (
+                body.hide_bar_marks
+                if "hide_bar_marks" in fields
+                else _extract_bool_flag(existing, "hide_bar_marks")
+            ),
+            "history_lookback_days": (
+                body.history_lookback_days
+                if "history_lookback_days" in fields
+                else _extract_valid_lookback_days(existing)
+            ),
+        }
+        saved = await sqlite_store.upsert_user_preference(_PREF_KEY, payload)
+        templates = await sqlite_store.list_chart_setting_templates()
+        return _format_state_response(saved, templates)
 
 
 @router.get("/templates")
