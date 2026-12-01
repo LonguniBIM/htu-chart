@@ -421,6 +421,7 @@ export function getAgentOutputsMaxTime(outputs: AgentIndicatorOutputs): number |
     recordTime(box.start_time);
     recordTime(box.end_time);
     recordTime(box.detected_at_time);
+    recordTime(box.invalidated_at_close_utc);
     if (Array.isArray(box.source_bar_refs)) {
       for (const ref of box.source_bar_refs) {
         recordTime(ref);
@@ -443,6 +444,9 @@ export function filterAgentOutputsByReplayCursor(
       })),
       markers: outputs.markers.map((marker) => ({ ...marker })),
       boxes: outputs.boxes.map((box) => ({ ...box })),
+      ...(outputs.history_truncated !== undefined
+        ? { history_truncated: outputs.history_truncated }
+        : {}),
     };
   }
 
@@ -493,13 +497,23 @@ export function filterAgentOutputsByReplayCursor(
         end_time: cursorTime,
         mitigated: false,
         invalidated: false,
+        ...(box.invalidated_at_close_utc !== undefined
+          ? { invalidated_at_close_utc: null }
+          : {}),
       });
     } else {
       boxes.push({ ...box });
     }
   }
 
-  return { lines, markers, boxes };
+  return {
+    lines,
+    markers,
+    boxes,
+    ...(outputs.history_truncated !== undefined
+      ? { history_truncated: outputs.history_truncated }
+      : {}),
+  };
 }
 
 function clampAgentTimestamp(ts: number): number {

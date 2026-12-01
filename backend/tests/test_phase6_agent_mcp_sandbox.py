@@ -2069,6 +2069,7 @@ async def test_bt7h_mtf_overlay_uses_canonical_405m_bars_and_replay_causality(
             )
             assert prev_resp.status_code == 200
             prev_body = prev_resp.json()
+            assert prev_body["bar_count"] == 2
             assert len(prev_body["boxes"]) == 1
             box = prev_body["boxes"][0]
             assert box["kind"] == "bt7h_low"
@@ -2284,7 +2285,42 @@ async def test_bt7h_preserves_full_contract_405m_prefix_beyond_max_bars_and_rewi
         assert len(rewound["boxes"]) == 1
         assert rewound["boxes"][0]["invalidated"] is False
         assert rewound["boxes"][0]["end_time"] == mid_closing_bar
+        assert rewound["boxes"][0]["invalidated_at_close_utc"] is None
         assert rewound["history_truncated"] is True
+
+        # Malformed Tier-2 invalidated_at_close_utc must be skipped without TypeError/ValueError
+        malformed_filtered = _filter_outputs_at_cursor(
+            {
+                "lines": [],
+                "markers": [],
+                "boxes": [
+                    {
+                        "kind": "custom_zone",
+                        "direction": "bullish",
+                        "top": 5930.0,
+                        "bottom": 5900.0,
+                        "midpoint": 5915.0,
+                        "start_time": t_open_2,
+                        "end_time": t_open_3,
+                        "detected_at_time": t_close_2,
+                        "invalidated_at_close_utc": "not-a-timestamp",
+                    },
+                    {
+                        "kind": "custom_zone",
+                        "direction": "bullish",
+                        "top": 5930.0,
+                        "bottom": 5900.0,
+                        "midpoint": 5915.0,
+                        "start_time": t_open_2,
+                        "end_time": t_open_3,
+                        "detected_at_time": t_close_2,
+                        "invalidated_at_close_utc": True,
+                    },
+                ],
+            },
+            mid_closing_bar,
+        )
+        assert malformed_filtered["boxes"] == []
 
         at_invalidation = _filter_outputs_at_cursor(
             {"lines": [], "markers": [], "boxes": [closed_low], "history_truncated": True},
@@ -2710,6 +2746,164 @@ async def test_bt7h_quarantines_corrupted_15m_to_405m_resample_overflow_and_bloc
         assert replay_fail.json()["detail"]["code"] == "DataQualityError"
         mnq_issues = await sqlite_store.list_quality_issues(mnq_405m)
         assert len(mnq_issues) == 1
+
+
+@pytest.mark.asyncio
+async def test_bt7h_incomplete_15m_boundary_fragment_does_not_overwrite_complete_5m_bucket(
+    tmp_path: Path,
+) -> None:
+    """Contract: Partial/incomplete resampled 405m boundary buckets are excluded so a mid-bucket
+    15m fragment never overwrites a complete 5m 405m bucket, and an uncovered leading mid-bucket
+    fragment sets history_truncated=True.
+
+    Defect caught: Partial 15m head/tail bars marked is_closed=True and overwriting complete 5m
+    405m buckets during lowest-to-highest fidelity merge.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m5_key = StorageDatasetKey("topstepx", False, CID_MES, "5m")
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+        t_open_1 = int(datetime(2025, 1, 13, 18, 0, tzinfo=NY_TZ).timestamp())
+        _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+        t_open_2 = t_close_1
+        _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+        t_open_3 = t_close_2
+        _, t_close_3 = bucket_bounds(t_open_3, "405m", root_symbol="MES")
+
+        # 5m has complete Bucket 1 (Red 5920->5900) and complete Bucket 2 (Green 5902->5930).
+        m5_bars: list[OHLCVBar] = []
+        for idx in range(81):
+            ts = t_open_1 + idx * 300
+            o = 5920.0 if idx == 0 else 5910.0
+            c = 5900.0 if idx == 80 else 5912.0
+            m5_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 20.0))
+        for idx in range(81):
+            ts = t_open_2 + idx * 300
+            o = 5902.0 if idx == 0 else 5916.0
+            c = 5930.0 if idx == 80 else 5918.0
+            m5_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 25.0))
+        await parquet_store.upsert_bars(m5_key, m5_bars, root_symbol="MES")
+
+        # 15m starts mid-bucket inside Bucket 2 (missing first 5 x 15m bars, conflicting 5800->5810)
+        # followed by complete Bucket 3 (27 x 15m bars, Green 5925->5935).
+        m15_bars = [
+            _make_bar(t_open_2 + idx * 900, 5800.0, 5812.0, 5798.0, 5810.0, 15.0)
+            for idx in range(5, 27)
+        ] + [
+            _make_bar(
+                t_open_3 + idx * 900,
+                5925.0 if idx == 0 else 5928.0,
+                5936.0,
+                5923.0,
+                5935.0 if idx == 26 else 5930.0,
+                30.0,
+            )
+            for idx in range(27)
+        ]
+        await parquet_store.upsert_bars(m15_key, m15_bars, root_symbol="MES")
+
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        prev_resp = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert prev_resp.status_code == 200
+        body = prev_resp.json()
+        # Buckets 1, 2 (from complete 5m) and 3 (from complete 15m) -> 3 closed 405m bars.
+        assert body["bar_count"] == 3
+        # Bucket 2 was filled completely by 5m, so history_truncated remains False.
+        assert body["history_truncated"] is False
+        low_boxes = [b for b in body["boxes"] if b["kind"] == "bt7h_low"]
+        assert len(low_boxes) == 1
+        assert low_boxes[0]["bottom"] == pytest.approx(5900.0)
+        assert low_boxes[0]["top"] == pytest.approx(5930.0)
+
+        # Now test an uncovered leading mid-bucket 15m fragment on CID_MNQ (no 5m fallback):
+        # Partial Bucket 2 is dropped and history_truncated=True is flagged.
+        mnq_15m = StorageDatasetKey("topstepx", False, CID_MNQ, "15m")
+        mnq_bars = m15_bars + [
+            _make_bar(
+                t_close_3 + idx * 900,
+                5935.0,
+                5940.0,
+                5930.0,
+                5938.0,
+                25.0,
+            )
+            for idx in range(11)  # Complete [14:15, 17:00) bucket (11 x 15m bars)
+        ]
+        await parquet_store.upsert_bars(mnq_15m, mnq_bars, root_symbol="MNQ")
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MNQ",
+                        "contract_id": CID_MNQ,
+                        "timeframe": "15m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        mnq_prev = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert mnq_prev.status_code == 200
+        mnq_body = mnq_prev.json()
+        assert mnq_body["bar_count"] == 2
+        assert mnq_body["history_truncated"] is True
+        assert mnq_body["boxes"] == []
+
 
 
 

@@ -5662,6 +5662,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     const outputs = {
       lines: [],
       markers: [],
+      history_truncated: true,
       boxes: [
         {
           kind: "bt7h_low" as const,
@@ -5676,27 +5677,40 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           source_bar_refs: [bar1Time, bar2Time],
           invalidated: true,
           mitigated: false,
+          history_truncated: true,
           label: "BT_7H_LOW",
           color: "#a855f7",
         },
       ],
     };
 
-    // Before activatedAtClose: hidden
-    expect(filterAgentOutputsByReplayCursor(outputs, activatedAtClose - 1).boxes).toEqual([]);
+    // Unfiltered (cursorTime === null): preserves history_truncated and closed box fields
+    const unfiltered = filterAgentOutputsByReplayCursor(outputs, null);
+    expect(unfiltered.history_truncated).toBe(true);
+    expect(unfiltered.boxes).toHaveLength(1);
+    expect(unfiltered.boxes[0]!.invalidated_at_close_utc).toBe(invalidatedAtClose);
 
-    // Rewound inside closing 405m bar [closedByBarOpen, invalidatedAtClose): still active
+    // Before activatedAtClose: hidden, history_truncated preserved
+    const beforeAct = filterAgentOutputsByReplayCursor(outputs, activatedAtClose - 1);
+    expect(beforeAct.boxes).toEqual([]);
+    expect(beforeAct.history_truncated).toBe(true);
+
+    // Rewound inside closing 405m bar [closedByBarOpen, invalidatedAtClose): still active & scrubbed
     const midCursor = closedByBarOpen + 900;
     const rewound = filterAgentOutputsByReplayCursor(outputs, midCursor);
     expect(rewound.boxes).toHaveLength(1);
     expect(rewound.boxes[0]!.invalidated).toBe(false);
     expect(rewound.boxes[0]!.mitigated).toBe(false);
     expect(rewound.boxes[0]!.end_time).toBe(midCursor);
+    expect(rewound.boxes[0]!.invalidated_at_close_utc).toBeNull();
+    expect(rewound.history_truncated).toBe(true);
 
     // At invalidatedAtClose: closed at closedByBarOpen
     const atClose = filterAgentOutputsByReplayCursor(outputs, invalidatedAtClose);
     expect(atClose.boxes).toHaveLength(1);
     expect(atClose.boxes[0]!.invalidated).toBe(true);
     expect(atClose.boxes[0]!.end_time).toBe(closedByBarOpen);
+    expect(atClose.boxes[0]!.invalidated_at_close_utc).toBe(invalidatedAtClose);
+    expect(atClose.history_truncated).toBe(true);
   });
 });

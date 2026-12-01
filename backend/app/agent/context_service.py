@@ -43,6 +43,7 @@ from app.engine.session_calendar import (
     bucket_bounds,
     bucket_open_utc,
     is_bar_closed,
+    is_market_open,
     normalize_timeframe,
     resolve_resample_source,
     timeframe_seconds,
@@ -371,6 +372,15 @@ def _compute_spec_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _coerce_box_timestamp(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("box timestamp must be numeric")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError("box timestamp must be finite")
+    return int(fval)
+
+
 def _filter_outputs_at_cursor(
     outputs: Mapping[str, Any],
     cursor: int | None,
@@ -401,20 +411,26 @@ def _filter_outputs_at_cursor(
 
     filtered_boxes: list[dict[str, Any]] = []
     for box in outputs.get("boxes", []):
-        if int(box["start_time"]) > cursor:
+        try:
+            start_ts = _coerce_box_timestamp(box.get("start_time"))
+            end_ts = _coerce_box_timestamp(box.get("end_time"))
+            raw_det = box.get("detected_at_time")
+            det_ts = _coerce_box_timestamp(raw_det) if raw_det is not None else end_ts
+            raw_inv = box.get("invalidated_at_close_utc")
+            inv_ts = _coerce_box_timestamp(raw_inv) if raw_inv is not None else None
+        except (TypeError, ValueError):
             continue
-        if int(box.get("detected_at_time", box["end_time"])) > cursor:
+
+        if start_ts > cursor or det_ts > cursor:
             continue
         box_copy = dict(box)
-        invalidation_at = (
-            int(box_copy["invalidated_at_close_utc"])
-            if box_copy.get("invalidated_at_close_utc") is not None
-            else int(box_copy["end_time"])
-        )
+        invalidation_at = inv_ts if inv_ts is not None else end_ts
         if invalidation_at > cursor:
             box_copy["end_time"] = cursor
             box_copy["mitigated"] = False
             box_copy["invalidated"] = False
+            if "invalidated_at_close_utc" in box_copy:
+                box_copy["invalidated_at_close_utc"] = None
         filtered_boxes.append(box_copy)
 
     out = {
@@ -427,6 +443,24 @@ def _filter_outputs_at_cursor(
     return out
 
 
+def _expected_open_sub_buckets(
+    b_open: int,
+    b_end: int,
+    source_tf: str,
+    *,
+    root_symbol: str,
+) -> list[int]:
+    """Return all expected open-session source bar opens inside [b_open, b_end)."""
+    step = timeframe_seconds(source_tf)
+    expected: list[int] = []
+    cur = b_open
+    while cur < b_end:
+        if is_market_open(cur, root_symbol=root_symbol):
+            expected.append(cur)
+        cur += step
+    return expected
+
+
 def _resample_source_bars_with_issues(
     source_bars: Sequence[OHLCVBar],
     *,
@@ -434,11 +468,13 @@ def _resample_source_bars_with_issues(
     target_tf: str,
     root_symbol: str,
     include_provisional: bool,
-    effective_cursor: int,
-) -> tuple[list[OHLCVBar], list[ResampleIssue]]:
-    """Resample pre-filtered source bars (time <= effective_cursor) and collect issues."""
+    effective_cursor: int | None,
+    now_utc: int | None = None,
+    require_complete_buckets: bool = False,
+) -> tuple[list[OHLCVBar], list[ResampleIssue], set[int]]:
+    """Resample source bars (<= effective_cursor), collecting issues and dropped leading buckets."""
     if not source_bars:
-        return [], []
+        return [], [], set()
     ordered = sorted(source_bars, key=lambda b: b.time)
     times = [b.time for b in ordered]
     buckets = assign_bucket_open_utc(times, target_tf)
@@ -448,21 +484,33 @@ def _resample_source_bars_with_issues(
         grouped.setdefault(b_open, []).append(bar)
 
     src_sec = timeframe_seconds(source_tf)
-    eff_now = effective_cursor + src_sec
+    eff_now = (
+        effective_cursor + src_sec
+        if effective_cursor is not None
+        else (now_utc if now_utc is not None else ordered[-1].time + src_sec)
+    )
     out: list[OHLCVBar] = []
     issues: list[ResampleIssue] = []
-    for b_open, items in grouped.items():
-        if b_open > effective_cursor:
+    dropped_leading_buckets: set[int] = set()
+    bucket_keys = list(grouped.keys())
+
+    for b_idx, (b_open, items) in enumerate(grouped.items()):
+        if effective_cursor is not None and b_open > effective_cursor:
             continue
+        _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
         all_closed = all(item.is_closed for item in items)
-        bar_closed = all_closed and is_bar_closed(
-            b_open,
-            target_tf,
-            eff_now,
-            root_symbol=root_symbol,
-        )
-        if not include_provisional and not bar_closed:
+        if effective_cursor is not None and require_complete_buckets:
+            bucket_closed = all_closed and (b_end <= effective_cursor)
+        else:
+            bucket_closed = all_closed and is_bar_closed(
+                b_open,
+                target_tf,
+                eff_now,
+                root_symbol=root_symbol,
+            )
+        if not include_provisional and not bucket_closed:
             continue
+
         candidate = {
             "time": b_open,
             "open": float(items[0].open),
@@ -470,17 +518,14 @@ def _resample_source_bars_with_issues(
             "low": min(float(item.low) for item in items),
             "close": float(items[-1].close),
             "volume": sum(float(item.volume) for item in items),
-            "is_closed": bar_closed,
+            "is_closed": bucket_closed,
         }
         val = validate_ohlcv_bar(
             candidate,
-            is_closed=bar_closed,
+            is_closed=bucket_closed,
             max_timestamp=max(eff_now, b_open) + DEFAULT_MAX_FUTURE_SKEW_SEC,
         )
-        if val.is_valid and val.bar is not None:
-            out.append(val.bar)
-        else:
-            _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
+        if not val.is_valid or val.bar is None:
             safe_payload = json.dumps(
                 {
                     k: (str(v) if isinstance(v, float) and not math.isfinite(v) else v)
@@ -498,7 +543,26 @@ def _resample_source_bars_with_issues(
                     raw_payload=safe_payload[:2048],
                 )
             )
-    return out, issues
+            continue
+
+        if require_complete_buckets:
+            expected_opens = _expected_open_sub_buckets(
+                b_open,
+                b_end,
+                source_tf,
+                root_symbol=root_symbol,
+            )
+            present_opens = {item.time for item in items if item.is_closed}
+            if not expected_opens or not set(expected_opens).issubset(present_opens):
+                is_leading_mid_bucket = b_idx == 0 and (
+                    items[0].time > expected_opens[0] if expected_opens else True
+                )
+                if is_leading_mid_bucket or (b_idx == 0 and len(bucket_keys) > 1):
+                    dropped_leading_buckets.add(b_open)
+                continue
+
+        out.append(val.bar)
+    return out, issues, dropped_leading_buckets
 
 
 def _resample_source_bars(
@@ -511,7 +575,7 @@ def _resample_source_bars(
     effective_cursor: int,
 ) -> list[OHLCVBar]:
     """Resample pre-filtered source bars (time <= effective_cursor) without future leaks."""
-    bars, _ = _resample_source_bars_with_issues(
+    bars, _, _ = _resample_source_bars_with_issues(
         source_bars,
         source_tf=source_tf,
         target_tf=target_tf,
@@ -2262,7 +2326,7 @@ class ChartContextService:
         root_symbol: str,
         live_mode: bool,
         effective_cursor: int | None,
-    ) -> tuple[list[OHLCVBar], bool]:
+    ) -> tuple[list[OHLCVBar], bool, set[int]]:
         source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
         target_key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
         q_start = 0 if effective_cursor is not None else None
@@ -2280,73 +2344,39 @@ class ChartContextService:
         max_bars = self._settings.agent_sandbox_max_bars
         truncated = bool(q_src["truncated"])
 
-        if effective_cursor is not None:
-            src_sec = max(1, timeframe_seconds(source_tf))
-            dst_sec = max(1, timeframe_seconds("405m"))
-            source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
-            raw_chunk_limit = min(max(max_bars, source_per_target) * source_per_target, 50_000)
-            raw_src, hit_ceiling = await self._read_bars_paginated_bounded(
-                source_key,
-                end_ts=effective_cursor,
-                chunk_limit=raw_chunk_limit,
-            )
-            truncated = truncated or hit_ceiling
-            if not raw_src:
-                return [], truncated
-            bars, issues = await asyncio.to_thread(
-                _resample_source_bars_with_issues,
-                raw_src,
+        src_sec = max(1, timeframe_seconds(source_tf))
+        dst_sec = max(1, timeframe_seconds("405m"))
+        source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
+        raw_chunk_limit = min(max(max_bars, source_per_target) * source_per_target, 50_000)
+
+        raw_src, hit_ceiling = await self._read_bars_paginated_bounded(
+            source_key,
+            end_ts=effective_cursor,
+            chunk_limit=raw_chunk_limit,
+        )
+        truncated = truncated or hit_ceiling
+        if not raw_src:
+            return [], truncated, set()
+
+        bars, issues, dropped_leading = await asyncio.to_thread(
+            _resample_source_bars_with_issues,
+            raw_src,
+            source_tf=source_tf,
+            target_tf="405m",
+            root_symbol=root_symbol,
+            include_provisional=False,
+            effective_cursor=effective_cursor,
+            now_utc=self._now_utc(),
+            require_complete_buckets=True,
+        )
+        if issues:
+            await self._quarantine_resample_issues(
+                target_key_405m,
+                issues,
                 source_tf=source_tf,
                 target_tf="405m",
-                root_symbol=root_symbol,
-                include_provisional=False,
-                effective_cursor=effective_cursor,
             )
-            if issues:
-                await self._quarantine_resample_issues(
-                    target_key_405m,
-                    issues,
-                    source_tf=source_tf,
-                    target_tf="405m",
-                )
-            return bars, truncated
-
-        collected: dict[int, OHLCVBar] = {}
-        cur_end: int | None = None
-        max_chunks = 64
-        for _ in range(max_chunks):
-            res = await self._parquet_store.resample_with_issues(
-                source_key,
-                "405m",
-                start_ts=None,
-                end_ts=cur_end,
-                include_provisional=False,
-                root_symbol=root_symbol,
-                limit=max_bars,
-            )
-            if res.issues:
-                await self._quarantine_resample_issues(
-                    target_key_405m,
-                    res.issues,
-                    source_tf=source_tf,
-                    target_tf="405m",
-                )
-            if not res.bars:
-                break
-            for bar in res.bars:
-                collected[bar.time] = bar
-            if len(res.bars) < max_bars:
-                break
-            earliest_ts = res.bars[0].time
-            if earliest_ts <= 0:
-                break
-            next_end = earliest_ts - 1
-            if cur_end is not None and next_end >= cur_end:
-                break
-            cur_end = next_end
-        else:
-            truncated = True
-        return [collected[t] for t in sorted(collected)], truncated
+        return bars, truncated, dropped_leading
 
     async def _load_canonical_405m_closed_bars(
         self,
@@ -2372,18 +2402,22 @@ class ChartContextService:
         max_bars = self._settings.agent_sandbox_max_bars
         history_truncated = bool(q_405m["truncated"])
         merged: dict[int, OHLCVBar] = {}
+        dropped_leading_buckets: set[int] = set()
 
-        # Merge lowest-to-highest fidelity sources so older 1m/5m prefixes remain intact
-        # while higher-fidelity 15m and direct 405m bars override overlapping buckets.
+        # Merge lowest-to-highest fidelity complete 405m buckets so older 1m/5m prefixes
+        # remain intact while complete 15m and direct 405m bars override overlapping buckets.
         for source_tf in ("1m", "5m", "15m"):
-            src_bars, src_truncated = await self._load_resampled_405m_from_source(
-                source_tf=source_tf,
-                contract_id=contract_id,
-                root_symbol=root_symbol,
-                live_mode=live_mode,
-                effective_cursor=effective_cursor,
+            src_bars, src_truncated, src_dropped_leading = (
+                await self._load_resampled_405m_from_source(
+                    source_tf=source_tf,
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    effective_cursor=effective_cursor,
+                )
             )
             history_truncated = history_truncated or src_truncated
+            dropped_leading_buckets.update(src_dropped_leading)
             for bar in src_bars:
                 merged[bar.time] = bar
 
@@ -2395,6 +2429,11 @@ class ChartContextService:
         history_truncated = history_truncated or direct_hit_ceiling
         for bar in direct_405m:
             merged[bar.time] = bar
+
+        for b_open in dropped_leading_buckets:
+            if b_open not in merged:
+                history_truncated = True
+                break
 
         causal_405m: list[OHLCVBar] = []
         for ts in sorted(merged):
