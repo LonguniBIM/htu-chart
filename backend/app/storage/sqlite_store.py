@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -14,7 +15,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from app.engine.bt7h import BT7HZone
+from app.engine.bt7h_signals import (
+    BT7H_MTF_TIMEFRAMES,
+    BT7HCaseType,
+    BT7HMtfSnapshot,
+    BT7HSessionBucket,
+)
 from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
 
 CoverageStatus = Literal["COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"]
 _VALID_COVERAGE_STATUSES = frozenset({"COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"})
@@ -170,6 +179,129 @@ class EnqueueAlertResult:
 
     inserted: bool
     record: AlertOutboxRecord
+
+
+@dataclass(frozen=True)
+class Bt7hZoneClaimRecord:
+    """Durable 1st-per-zone Telegram alert reservation record (F-04, D-01)."""
+
+    id: int
+    provider: str
+    live_mode: bool
+    contract_id: str
+    calculation_version: str
+    zone_id: str
+    zone_kind: Literal["HIGH", "LOW"]
+    first_event_id: str
+    first_bar_135m_time_utc: int
+    outbox_id: int | None
+    claimed_at_utc: int
+
+
+@dataclass(frozen=True)
+class Bt7hSignalEventRecord:
+    """Persisted BT_7H 135m Case 1-4 event with derived alert_outbox delivery status."""
+
+    id: int
+    event_id: str
+    provider: str
+    live_mode: bool
+    symbol: str
+    contract_id: str
+    calculation_version: str
+    zone_id: str
+    zone_kind: Literal["HIGH", "LOW"]
+    zone_start_time_utc: int
+    zone_activated_at_close_utc: int
+    zone_bot: float
+    zone_mid: float
+    zone_top: float
+    zone_width_ticks: float
+    bar_135m_time_utc: int
+    bar_135m_close_utc: int
+    session_bucket_version: str
+    ny_session_bucket: BT7HSessionBucket
+    case_type: BT7HCaseType
+    is_first_in_zone: bool
+    observed_live: bool
+    observed_historical: bool
+    outbox_id: int | None
+    telegram_status: AlertStatus | None
+    telegram_sent: bool
+    quality_flags_json: str
+    bar_open: float
+    bar_high: float
+    bar_low: float
+    bar_close: float
+    bar_volume: float
+    sweep_depth_ticks: float
+    wick_ratio: float
+    body_ratio: float
+    tm_15m_value: float | None
+    tm_15m_dir: str | None
+    tm_15m_dist_ticks: float | None
+    tm_15m_bars_since_flip: int | None
+    cci_15m: float | None
+    atr_15m: float | None
+    vol_15m: float | None
+    vol_sma20_15m: float | None
+    vol_ratio_15m: float | None
+    bar_15m_dir: str | None
+    source_15m_bar_close_utc: int | None
+    tm_45m_value: float | None
+    tm_45m_dir: str | None
+    tm_45m_dist_ticks: float | None
+    tm_45m_bars_since_flip: int | None
+    cci_45m: float | None
+    atr_45m: float | None
+    vol_45m: float | None
+    vol_sma20_45m: float | None
+    vol_ratio_45m: float | None
+    bar_45m_dir: str | None
+    source_45m_bar_close_utc: int | None
+    tm_135m_value: float | None
+    tm_135m_dir: str | None
+    tm_135m_dist_ticks: float | None
+    tm_135m_bars_since_flip: int | None
+    cci_135m: float | None
+    atr_135m: float | None
+    vol_135m: float | None
+    vol_sma20_135m: float | None
+    vol_ratio_135m: float | None
+    bar_135m_dir: str | None
+    source_135m_bar_close_utc: int | None
+    tm_405m_value: float | None
+    tm_405m_dir: str | None
+    tm_405m_dist_ticks: float | None
+    tm_405m_bars_since_flip: int | None
+    cci_405m: float | None
+    atr_405m: float | None
+    vol_405m: float | None
+    vol_sma20_405m: float | None
+    vol_ratio_405m: float | None
+    bar_405m_dir: str | None
+    source_405m_bar_close_utc: int | None
+    mfe_1bar_ticks: float | None
+    mae_1bar_ticks: float | None
+    horizon_1bar_complete: bool | None
+    mfe_3bar_ticks: float | None
+    mae_3bar_ticks: float | None
+    horizon_3bar_complete: bool | None
+    mfe_6bar_ticks: float | None
+    mae_6bar_ticks: float | None
+    horizon_6bar_complete: bool | None
+    created_at_utc: int
+    updated_at_utc: int
+
+
+@dataclass(frozen=True)
+class Bt7hLiveEventClaimResult:
+    """Atomic outcome of recording a live BT_7H event and claiming 1st-per-zone outbox."""
+
+    event: Bt7hSignalEventRecord
+    claim: Bt7hZoneClaimRecord
+    claimed_first_in_zone: bool
+    outbox_result: EnqueueAlertResult | None
 
 
 @dataclass(frozen=True)
@@ -606,6 +738,137 @@ class SqliteStore:
 
             CREATE INDEX IF NOT EXISTS idx_agent_indicators_ws
                 ON agent_indicators (workspace_id ASC, pane_id ASC, applied_at_utc ASC);
+
+            CREATE TABLE IF NOT EXISTS bt7h_zone_alert_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                live_mode INTEGER NOT NULL,
+                contract_id TEXT NOT NULL,
+                calculation_version TEXT NOT NULL,
+                zone_id TEXT NOT NULL,
+                zone_kind TEXT NOT NULL CHECK (zone_kind IN ('HIGH', 'LOW')),
+                first_event_id TEXT NOT NULL,
+                first_bar_135m_time_utc INTEGER NOT NULL,
+                outbox_id INTEGER,
+                claimed_at_utc INTEGER NOT NULL,
+                UNIQUE (provider, live_mode, contract_id, calculation_version, zone_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS bt7h_signal_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL,
+                live_mode INTEGER NOT NULL,
+                symbol TEXT NOT NULL,
+                contract_id TEXT NOT NULL,
+                calculation_version TEXT NOT NULL,
+                zone_id TEXT NOT NULL,
+                zone_kind TEXT NOT NULL CHECK (zone_kind IN ('HIGH', 'LOW')),
+                zone_start_time_utc INTEGER NOT NULL,
+                zone_activated_at_close_utc INTEGER NOT NULL,
+                zone_bot REAL NOT NULL,
+                zone_mid REAL NOT NULL,
+                zone_top REAL NOT NULL,
+                zone_width_ticks REAL NOT NULL,
+                bar_135m_time_utc INTEGER NOT NULL,
+                bar_135m_close_utc INTEGER NOT NULL,
+                session_bucket_version TEXT NOT NULL,
+                ny_session_bucket TEXT NOT NULL CHECK (
+                    ny_session_bucket IN ('ASIA', 'LONDON', 'NY_RTH', 'NY_PM')
+                ),
+                case_type TEXT NOT NULL CHECK (
+                    case_type IN (
+                        'CASE_1_SUPER_REVERSE',
+                        'CASE_2_STRONG_REVERSE',
+                        'CASE_3_MEDIUM_REVERSE',
+                        'CASE_4_WEAK_REVERSE'
+                    )
+                ),
+                is_first_in_zone INTEGER NOT NULL,
+                observed_live INTEGER NOT NULL DEFAULT 0,
+                observed_historical INTEGER NOT NULL DEFAULT 0,
+                outbox_id INTEGER,
+                quality_flags_json TEXT NOT NULL DEFAULT '{}',
+                bar_open REAL NOT NULL,
+                bar_high REAL NOT NULL,
+                bar_low REAL NOT NULL,
+                bar_close REAL NOT NULL,
+                bar_volume REAL NOT NULL,
+                sweep_depth_ticks REAL NOT NULL,
+                wick_ratio REAL NOT NULL,
+                body_ratio REAL NOT NULL,
+                tm_15m_value REAL,
+                tm_15m_dir TEXT,
+                tm_15m_dist_ticks REAL,
+                tm_15m_bars_since_flip INTEGER,
+                cci_15m REAL,
+                atr_15m REAL,
+                vol_15m REAL,
+                vol_sma20_15m REAL,
+                vol_ratio_15m REAL,
+                bar_15m_dir TEXT,
+                source_15m_bar_close_utc INTEGER,
+                tm_45m_value REAL,
+                tm_45m_dir TEXT,
+                tm_45m_dist_ticks REAL,
+                tm_45m_bars_since_flip INTEGER,
+                cci_45m REAL,
+                atr_45m REAL,
+                vol_45m REAL,
+                vol_sma20_45m REAL,
+                vol_ratio_45m REAL,
+                bar_45m_dir TEXT,
+                source_45m_bar_close_utc INTEGER,
+                tm_135m_value REAL,
+                tm_135m_dir TEXT,
+                tm_135m_dist_ticks REAL,
+                tm_135m_bars_since_flip INTEGER,
+                cci_135m REAL,
+                atr_135m REAL,
+                vol_135m REAL,
+                vol_sma20_135m REAL,
+                vol_ratio_135m REAL,
+                bar_135m_dir TEXT,
+                source_135m_bar_close_utc INTEGER,
+                tm_405m_value REAL,
+                tm_405m_dir TEXT,
+                tm_405m_dist_ticks REAL,
+                tm_405m_bars_since_flip INTEGER,
+                cci_405m REAL,
+                atr_405m REAL,
+                vol_405m REAL,
+                vol_sma20_405m REAL,
+                vol_ratio_405m REAL,
+                bar_405m_dir TEXT,
+                source_405m_bar_close_utc INTEGER,
+                mfe_1bar_ticks REAL,
+                mae_1bar_ticks REAL,
+                horizon_1bar_complete INTEGER,
+                mfe_3bar_ticks REAL,
+                mae_3bar_ticks REAL,
+                horizon_3bar_complete INTEGER,
+                mfe_6bar_ticks REAL,
+                mae_6bar_ticks REAL,
+                horizon_6bar_complete INTEGER,
+                created_at_utc INTEGER NOT NULL,
+                updated_at_utc INTEGER NOT NULL,
+                UNIQUE (
+                    provider,
+                    live_mode,
+                    contract_id,
+                    calculation_version,
+                    zone_id,
+                    bar_135m_time_utc
+                )
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_lookup
+                ON bt7h_signal_events (symbol, contract_id, bar_135m_time_utc DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_zone
+                ON bt7h_signal_events (
+                    provider, live_mode, contract_id, calculation_version, zone_id
+                );
             """
         )
         conn.commit()
@@ -3684,4 +3947,657 @@ class SqliteStore:
         """Remove a persisted Agent indicator for a workspace pane."""
         return await asyncio.to_thread(
             self._delete_agent_indicator_sync, workspace_id, pane_id, indicator_id
+        )
+
+    _BT7H_EVENT_SELECT = """
+        SELECT e.*, ao.status AS outbox_status
+        FROM bt7h_signal_events e
+        LEFT JOIN alert_outbox ao ON ao.id = e.outbox_id
+    """
+
+    @staticmethod
+    def _validate_finite_float(value: float, field_name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{field_name} must be numeric, got {type(value).__name__}")
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError(f"{field_name} must be finite, got {value!r}")
+        return fval
+
+    @classmethod
+    def _validate_optional_float(cls, value: float | None, field_name: str) -> float | None:
+        if value is None:
+            return None
+        return cls._validate_finite_float(value, field_name)
+
+    @staticmethod
+    def _row_to_bt7h_zone_claim(row: sqlite3.Row) -> Bt7hZoneClaimRecord:
+        outbox_raw = row["outbox_id"]
+        return Bt7hZoneClaimRecord(
+            id=int(row["id"]),
+            provider=str(row["provider"]),
+            live_mode=bool(row["live_mode"]),
+            contract_id=str(row["contract_id"]),
+            calculation_version=str(row["calculation_version"]),
+            zone_id=str(row["zone_id"]),
+            zone_kind="HIGH" if row["zone_kind"] == "HIGH" else "LOW",
+            first_event_id=str(row["first_event_id"]),
+            first_bar_135m_time_utc=int(row["first_bar_135m_time_utc"]),
+            outbox_id=int(outbox_raw) if outbox_raw is not None else None,
+            claimed_at_utc=int(row["claimed_at_utc"]),
+        )
+
+    @staticmethod
+    def _opt_float(row: sqlite3.Row, key: str) -> float | None:
+        val = row[key]
+        return float(val) if val is not None else None
+
+    @staticmethod
+    def _opt_int(row: sqlite3.Row, key: str) -> int | None:
+        val = row[key]
+        return int(val) if val is not None else None
+
+    @staticmethod
+    def _opt_str(row: sqlite3.Row, key: str) -> str | None:
+        val = row[key]
+        return str(val) if val is not None else None
+
+    @staticmethod
+    def _opt_bool(row: sqlite3.Row, key: str) -> bool | None:
+        val = row[key]
+        return bool(val) if val is not None else None
+
+    @classmethod
+    def _row_to_bt7h_signal_event(cls, row: sqlite3.Row) -> Bt7hSignalEventRecord:
+        outbox_status_raw = row["outbox_status"]
+        telegram_status: AlertStatus | None = (
+            outbox_status_raw if outbox_status_raw in _VALID_ALERT_STATUSES else None
+        )
+        telegram_sent = telegram_status == "DELIVERED"
+        outbox_raw = row["outbox_id"]
+        return Bt7hSignalEventRecord(
+            id=int(row["id"]),
+            event_id=str(row["event_id"]),
+            provider=str(row["provider"]),
+            live_mode=bool(row["live_mode"]),
+            symbol=str(row["symbol"]),
+            contract_id=str(row["contract_id"]),
+            calculation_version=str(row["calculation_version"]),
+            zone_id=str(row["zone_id"]),
+            zone_kind="HIGH" if row["zone_kind"] == "HIGH" else "LOW",
+            zone_start_time_utc=int(row["zone_start_time_utc"]),
+            zone_activated_at_close_utc=int(row["zone_activated_at_close_utc"]),
+            zone_bot=float(row["zone_bot"]),
+            zone_mid=float(row["zone_mid"]),
+            zone_top=float(row["zone_top"]),
+            zone_width_ticks=float(row["zone_width_ticks"]),
+            bar_135m_time_utc=int(row["bar_135m_time_utc"]),
+            bar_135m_close_utc=int(row["bar_135m_close_utc"]),
+            session_bucket_version=str(row["session_bucket_version"]),
+            ny_session_bucket=row["ny_session_bucket"],
+            case_type=row["case_type"],
+            is_first_in_zone=bool(row["is_first_in_zone"]),
+            observed_live=bool(row["observed_live"]),
+            observed_historical=bool(row["observed_historical"]),
+            outbox_id=int(outbox_raw) if outbox_raw is not None else None,
+            telegram_status=telegram_status,
+            telegram_sent=telegram_sent,
+            quality_flags_json=str(row["quality_flags_json"]),
+            bar_open=float(row["bar_open"]),
+            bar_high=float(row["bar_high"]),
+            bar_low=float(row["bar_low"]),
+            bar_close=float(row["bar_close"]),
+            bar_volume=float(row["bar_volume"]),
+            sweep_depth_ticks=float(row["sweep_depth_ticks"]),
+            wick_ratio=float(row["wick_ratio"]),
+            body_ratio=float(row["body_ratio"]),
+            tm_15m_value=cls._opt_float(row, "tm_15m_value"),
+            tm_15m_dir=cls._opt_str(row, "tm_15m_dir"),
+            tm_15m_dist_ticks=cls._opt_float(row, "tm_15m_dist_ticks"),
+            tm_15m_bars_since_flip=cls._opt_int(row, "tm_15m_bars_since_flip"),
+            cci_15m=cls._opt_float(row, "cci_15m"),
+            atr_15m=cls._opt_float(row, "atr_15m"),
+            vol_15m=cls._opt_float(row, "vol_15m"),
+            vol_sma20_15m=cls._opt_float(row, "vol_sma20_15m"),
+            vol_ratio_15m=cls._opt_float(row, "vol_ratio_15m"),
+            bar_15m_dir=cls._opt_str(row, "bar_15m_dir"),
+            source_15m_bar_close_utc=cls._opt_int(row, "source_15m_bar_close_utc"),
+            tm_45m_value=cls._opt_float(row, "tm_45m_value"),
+            tm_45m_dir=cls._opt_str(row, "tm_45m_dir"),
+            tm_45m_dist_ticks=cls._opt_float(row, "tm_45m_dist_ticks"),
+            tm_45m_bars_since_flip=cls._opt_int(row, "tm_45m_bars_since_flip"),
+            cci_45m=cls._opt_float(row, "cci_45m"),
+            atr_45m=cls._opt_float(row, "atr_45m"),
+            vol_45m=cls._opt_float(row, "vol_45m"),
+            vol_sma20_45m=cls._opt_float(row, "vol_sma20_45m"),
+            vol_ratio_45m=cls._opt_float(row, "vol_ratio_45m"),
+            bar_45m_dir=cls._opt_str(row, "bar_45m_dir"),
+            source_45m_bar_close_utc=cls._opt_int(row, "source_45m_bar_close_utc"),
+            tm_135m_value=cls._opt_float(row, "tm_135m_value"),
+            tm_135m_dir=cls._opt_str(row, "tm_135m_dir"),
+            tm_135m_dist_ticks=cls._opt_float(row, "tm_135m_dist_ticks"),
+            tm_135m_bars_since_flip=cls._opt_int(row, "tm_135m_bars_since_flip"),
+            cci_135m=cls._opt_float(row, "cci_135m"),
+            atr_135m=cls._opt_float(row, "atr_135m"),
+            vol_135m=cls._opt_float(row, "vol_135m"),
+            vol_sma20_135m=cls._opt_float(row, "vol_sma20_135m"),
+            vol_ratio_135m=cls._opt_float(row, "vol_ratio_135m"),
+            bar_135m_dir=cls._opt_str(row, "bar_135m_dir"),
+            source_135m_bar_close_utc=cls._opt_int(row, "source_135m_bar_close_utc"),
+            tm_405m_value=cls._opt_float(row, "tm_405m_value"),
+            tm_405m_dir=cls._opt_str(row, "tm_405m_dir"),
+            tm_405m_dist_ticks=cls._opt_float(row, "tm_405m_dist_ticks"),
+            tm_405m_bars_since_flip=cls._opt_int(row, "tm_405m_bars_since_flip"),
+            cci_405m=cls._opt_float(row, "cci_405m"),
+            atr_405m=cls._opt_float(row, "atr_405m"),
+            vol_405m=cls._opt_float(row, "vol_405m"),
+            vol_sma20_405m=cls._opt_float(row, "vol_sma20_405m"),
+            vol_ratio_405m=cls._opt_float(row, "vol_ratio_405m"),
+            bar_405m_dir=cls._opt_str(row, "bar_405m_dir"),
+            source_405m_bar_close_utc=cls._opt_int(row, "source_405m_bar_close_utc"),
+            mfe_1bar_ticks=cls._opt_float(row, "mfe_1bar_ticks"),
+            mae_1bar_ticks=cls._opt_float(row, "mae_1bar_ticks"),
+            horizon_1bar_complete=cls._opt_bool(row, "horizon_1bar_complete"),
+            mfe_3bar_ticks=cls._opt_float(row, "mfe_3bar_ticks"),
+            mae_3bar_ticks=cls._opt_float(row, "mae_3bar_ticks"),
+            horizon_3bar_complete=cls._opt_bool(row, "horizon_3bar_complete"),
+            mfe_6bar_ticks=cls._opt_float(row, "mfe_6bar_ticks"),
+            mae_6bar_ticks=cls._opt_float(row, "mae_6bar_ticks"),
+            horizon_6bar_complete=cls._opt_bool(row, "horizon_6bar_complete"),
+            created_at_utc=int(row["created_at_utc"]),
+            updated_at_utc=int(row["updated_at_utc"]),
+        )
+
+    def _record_bt7h_live_event_and_claim_outbox_sync(
+        self,
+        *,
+        event_id: str,
+        provider: str,
+        live_mode: bool,
+        symbol: str,
+        contract_id: str,
+        zone: BT7HZone,
+        case_type: BT7HCaseType,
+        curr_135m: OHLCVBar,
+        bar_135m_close_utc: int,
+        snapshot: BT7HMtfSnapshot,
+        strategy_id: str,
+        strategy_version: str,
+        direction: str,
+        payload_text: str,
+        created_at_utc: int,
+        expires_at_utc: int,
+        max_attempts: int = 4,
+    ) -> Bt7hLiveEventClaimResult:
+        if not isinstance(live_mode, bool):
+            raise ValueError(f"live_mode must be a bool, got {type(live_mode).__name__}")
+        clean_event_id = _validate_non_empty_str(event_id, "event_id")
+        clean_provider = _validate_non_empty_str(provider, "provider").lower()
+        clean_symbol = _validate_non_empty_str(symbol, "symbol").upper()
+        clean_contract = _validate_non_empty_str(contract_id, "contract_id").upper()
+        clean_version = _validate_non_empty_str(zone.calculation_version, "calculation_version")
+        clean_zone_id = _validate_non_empty_str(zone.zone_id, "zone_id")
+        clean_strategy = _validate_non_empty_str(strategy_id, "strategy_id")
+        clean_strategy_ver = _validate_non_empty_str(strategy_version, "strategy_version")
+        clean_dir = _validate_non_empty_str(direction, "direction").upper()
+        if not isinstance(payload_text, str) or not payload_text.strip():
+            raise ValueError("payload_text must be a non-empty string")
+        if zone.kind not in {"HIGH", "LOW"}:
+            raise ValueError(f"Invalid zone.kind: {zone.kind!r}")
+
+        safe_bar_time = _validate_sqlite_int64(curr_135m.time, "bar_135m_time_utc")
+        safe_bar_close = _validate_sqlite_int64(bar_135m_close_utc, "bar_135m_close_utc")
+        safe_zone_start = _validate_sqlite_int64(zone.bar2_time_utc, "zone_start_time_utc")
+        safe_zone_act = _validate_sqlite_int64(
+            zone.activated_at_close_utc, "zone_activated_at_close_utc"
+        )
+        safe_created = _validate_sqlite_int64(created_at_utc, "created_at_utc")
+        safe_expires = _validate_sqlite_int64(expires_at_utc, "expires_at_utc")
+        if safe_expires <= safe_created:
+            raise ValueError("expires_at_utc must be strictly greater than created_at_utc")
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+            raise ValueError("max_attempts must be an integer >= 1")
+
+        zone_bot = self._validate_finite_float(zone.bot, "zone.bot")
+        zone_mid = self._validate_finite_float(zone.mid, "zone.mid")
+        zone_top = self._validate_finite_float(zone.top, "zone.top")
+        zone_width_ticks = self._validate_finite_float(
+            snapshot.zone_width_ticks, "zone_width_ticks"
+        )
+        bar_open = self._validate_finite_float(curr_135m.open, "curr_135m.open")
+        bar_high = self._validate_finite_float(curr_135m.high, "curr_135m.high")
+        bar_low = self._validate_finite_float(curr_135m.low, "curr_135m.low")
+        bar_close = self._validate_finite_float(curr_135m.close, "curr_135m.close")
+        bar_volume = self._validate_finite_float(curr_135m.volume, "curr_135m.volume")
+        sweep_depth_ticks = self._validate_finite_float(
+            snapshot.sweep_depth_ticks, "sweep_depth_ticks"
+        )
+        wick_ratio = self._validate_finite_float(snapshot.wick_ratio, "wick_ratio")
+        body_ratio = self._validate_finite_float(snapshot.body_ratio, "body_ratio")
+
+        tf_values: list[Any] = []
+        for tf in BT7H_MTF_TIMEFRAMES:
+            tf_snap = snapshot.by_timeframe[tf]
+            tf_values.extend(
+                [
+                    self._validate_optional_float(tf_snap.tm_value, f"tm_{tf}_value"),
+                    tf_snap.tm_dir,
+                    self._validate_optional_float(tf_snap.tm_dist_ticks, f"tm_{tf}_dist_ticks"),
+                    (
+                        _validate_sqlite_int64(
+                            tf_snap.tm_bars_since_flip, f"tm_{tf}_bars_since_flip"
+                        )
+                        if tf_snap.tm_bars_since_flip is not None
+                        else None
+                    ),
+                    self._validate_optional_float(tf_snap.cci_20, f"cci_{tf}"),
+                    self._validate_optional_float(tf_snap.atr_5, f"atr_{tf}"),
+                    self._validate_optional_float(tf_snap.volume, f"vol_{tf}"),
+                    self._validate_optional_float(tf_snap.vol_sma20, f"vol_sma20_{tf}"),
+                    self._validate_optional_float(tf_snap.vol_ratio, f"vol_ratio_{tf}"),
+                    tf_snap.bar_dir,
+                    (
+                        _validate_sqlite_int64(
+                            tf_snap.source_bar_close_utc, f"source_{tf}_bar_close_utc"
+                        )
+                        if tf_snap.source_bar_close_utc is not None
+                        else None
+                    ),
+                ]
+            )
+
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+
+                claim_cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO bt7h_zone_alert_claims (
+                        provider, live_mode, contract_id, calculation_version, zone_id,
+                        zone_kind, first_event_id, first_bar_135m_time_utc,
+                        outbox_id, claimed_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        clean_provider,
+                        int(live_mode),
+                        clean_contract,
+                        clean_version,
+                        clean_zone_id,
+                        zone.kind,
+                        clean_event_id,
+                        safe_bar_time,
+                        safe_created,
+                    ),
+                )
+                claimed_now = claim_cursor.rowcount == 1
+                claim_row = conn.execute(
+                    """
+                    SELECT id, provider, live_mode, contract_id, calculation_version,
+                           zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
+                           outbox_id, claimed_at_utc
+                    FROM bt7h_zone_alert_claims
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ?
+                      AND calculation_version = ? AND zone_id = ?
+                    """,
+                    (
+                        clean_provider,
+                        int(live_mode),
+                        clean_contract,
+                        clean_version,
+                        clean_zone_id,
+                    ),
+                ).fetchone()
+                if claim_row is None:
+                    raise RuntimeError("Failed to read bt7h_zone_alert_claims after insert")
+
+                is_first_in_zone = str(claim_row["first_event_id"]) == clean_event_id
+                outbox_id: int | None = None
+                outbox_result: EnqueueAlertResult | None = None
+
+                if claimed_now:
+                    outbox_cursor = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO alert_outbox (
+                            strategy_id, strategy_version, live_mode, contract_id, timeframe,
+                            bar_time, direction, alert_kind, payload_text, status,
+                            attempt_count, max_attempts, created_at_utc, expires_at_utc,
+                            next_attempt_at_utc, delivered_at_utc, updated_at_utc, last_error
+                        ) VALUES (
+                            ?, ?, ?, ?, '135m', ?, ?, 'ENTRY', ?, 'PENDING',
+                            0, ?, ?, ?, ?, NULL, ?, NULL
+                        )
+                        """,
+                        (
+                            clean_strategy,
+                            clean_strategy_ver,
+                            int(live_mode),
+                            clean_contract,
+                            safe_bar_time,
+                            clean_dir,
+                            payload_text,
+                            max_attempts,
+                            safe_created,
+                            safe_expires,
+                            safe_created,
+                            safe_created,
+                        ),
+                    )
+                    outbox_inserted = outbox_cursor.rowcount == 1
+                    if outbox_inserted and outbox_cursor.lastrowid is not None:
+                        outbox_row = conn.execute(
+                            f"{self._ALERT_OUTBOX_SELECT} WHERE id = ?",
+                            (outbox_cursor.lastrowid,),
+                        ).fetchone()
+                    else:
+                        outbox_row = conn.execute(
+                            f"""
+                            {self._ALERT_OUTBOX_SELECT}
+                            WHERE strategy_id = ? AND strategy_version = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = '135m'
+                              AND bar_time = ? AND direction = ?
+                            """,
+                            (
+                                clean_strategy,
+                                clean_strategy_ver,
+                                int(live_mode),
+                                clean_contract,
+                                safe_bar_time,
+                                clean_dir,
+                            ),
+                        ).fetchone()
+                    if outbox_row is None:
+                        raise RuntimeError("Failed to read alert_outbox row after BT_7H claim")
+                    outbox_id = int(outbox_row["id"])
+                    conn.execute(
+                        "UPDATE bt7h_zone_alert_claims SET outbox_id = ? WHERE id = ?",
+                        (outbox_id, int(claim_row["id"])),
+                    )
+                    claim_row = conn.execute(
+                        """
+                        SELECT id, provider, live_mode, contract_id, calculation_version,
+                               zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
+                               outbox_id, claimed_at_utc
+                        FROM bt7h_zone_alert_claims
+                        WHERE id = ?
+                        """,
+                        (int(claim_row["id"]),),
+                    ).fetchone()
+                    if claim_row is None:
+                        raise RuntimeError("Failed to re-read bt7h_zone_alert_claims after linkage")
+                    outbox_result = EnqueueAlertResult(
+                        inserted=outbox_inserted,
+                        record=self._row_to_alert_outbox_record(outbox_row),
+                    )
+                elif is_first_in_zone and claim_row["outbox_id"] is not None:
+                    outbox_id = int(claim_row["outbox_id"])
+                    existing_outbox = conn.execute(
+                        f"{self._ALERT_OUTBOX_SELECT} WHERE id = ?",
+                        (outbox_id,),
+                    ).fetchone()
+                    if existing_outbox is not None:
+                        outbox_result = EnqueueAlertResult(
+                            inserted=False,
+                            record=self._row_to_alert_outbox_record(existing_outbox),
+                        )
+
+                conn.execute(
+                    """
+                    INSERT INTO bt7h_signal_events (
+                        event_id, provider, live_mode, symbol, contract_id, calculation_version,
+                        zone_id, zone_kind, zone_start_time_utc, zone_activated_at_close_utc,
+                        zone_bot, zone_mid, zone_top, zone_width_ticks,
+                        bar_135m_time_utc, bar_135m_close_utc,
+                        session_bucket_version, ny_session_bucket, case_type,
+                        is_first_in_zone, observed_live, observed_historical,
+                        outbox_id, quality_flags_json,
+                        bar_open, bar_high, bar_low, bar_close, bar_volume,
+                        sweep_depth_ticks, wick_ratio, body_ratio,
+                        tm_15m_value, tm_15m_dir, tm_15m_dist_ticks, tm_15m_bars_since_flip,
+                        cci_15m, atr_15m, vol_15m, vol_sma20_15m, vol_ratio_15m,
+                        bar_15m_dir, source_15m_bar_close_utc,
+                        tm_45m_value, tm_45m_dir, tm_45m_dist_ticks, tm_45m_bars_since_flip,
+                        cci_45m, atr_45m, vol_45m, vol_sma20_45m, vol_ratio_45m,
+                        bar_45m_dir, source_45m_bar_close_utc,
+                        tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
+                        cci_135m, atr_135m, vol_135m, vol_sma20_135m, vol_ratio_135m,
+                        bar_135m_dir, source_135m_bar_close_utc,
+                        tm_405m_value, tm_405m_dir, tm_405m_dist_ticks, tm_405m_bars_since_flip,
+                        cci_405m, atr_405m, vol_405m, vol_sma20_405m, vol_ratio_405m,
+                        bar_405m_dir, source_405m_bar_close_utc,
+                        mfe_1bar_ticks, mae_1bar_ticks, horizon_1bar_complete,
+                        mfe_3bar_ticks, mae_3bar_ticks, horizon_3bar_complete,
+                        mfe_6bar_ticks, mae_6bar_ticks, horizon_6bar_complete,
+                        created_at_utc, updated_at_utc
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                        ?, ?
+                    )
+                    ON CONFLICT (
+                        provider, live_mode, contract_id, calculation_version,
+                        zone_id, bar_135m_time_utc
+                    ) DO UPDATE SET
+                        observed_live = 1,
+                        outbox_id = COALESCE(bt7h_signal_events.outbox_id, excluded.outbox_id),
+                        is_first_in_zone = CASE
+                            WHEN bt7h_signal_events.outbox_id IS NOT NULL
+                                THEN bt7h_signal_events.is_first_in_zone
+                            ELSE excluded.is_first_in_zone
+                        END,
+                        quality_flags_json = excluded.quality_flags_json,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        clean_event_id,
+                        clean_provider,
+                        int(live_mode),
+                        clean_symbol,
+                        clean_contract,
+                        clean_version,
+                        clean_zone_id,
+                        zone.kind,
+                        safe_zone_start,
+                        safe_zone_act,
+                        zone_bot,
+                        zone_mid,
+                        zone_top,
+                        zone_width_ticks,
+                        safe_bar_time,
+                        safe_bar_close,
+                        snapshot.session_bucket_version,
+                        snapshot.ny_session_bucket,
+                        case_type,
+                        int(is_first_in_zone),
+                        outbox_id,
+                        snapshot.quality_flags_json,
+                        bar_open,
+                        bar_high,
+                        bar_low,
+                        bar_close,
+                        bar_volume,
+                        sweep_depth_ticks,
+                        wick_ratio,
+                        body_ratio,
+                        *tf_values,
+                        safe_created,
+                        safe_created,
+                    ),
+                )
+                event_row = conn.execute(
+                    f"{self._BT7H_EVENT_SELECT} WHERE e.event_id = ?",
+                    (clean_event_id,),
+                ).fetchone()
+                if event_row is None:
+                    raise RuntimeError("Failed to read bt7h_signal_events after upsert")
+
+                conn.commit()
+                return Bt7hLiveEventClaimResult(
+                    event=self._row_to_bt7h_signal_event(event_row),
+                    claim=self._row_to_bt7h_zone_claim(claim_row),
+                    claimed_first_in_zone=claimed_now,
+                    outbox_result=outbox_result,
+                )
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def record_bt7h_live_event_and_claim_outbox(
+        self,
+        *,
+        event_id: str,
+        provider: str,
+        live_mode: bool,
+        symbol: str,
+        contract_id: str,
+        zone: BT7HZone,
+        case_type: BT7HCaseType,
+        curr_135m: OHLCVBar,
+        bar_135m_close_utc: int,
+        snapshot: BT7HMtfSnapshot,
+        strategy_id: str,
+        strategy_version: str,
+        direction: str,
+        payload_text: str,
+        created_at_utc: int,
+        expires_at_utc: int,
+        max_attempts: int = 4,
+    ) -> Bt7hLiveEventClaimResult:
+        """Atomically persist BT_7H event, claim 1st-per-zone reservation, and enqueue outbox."""
+        return await asyncio.to_thread(
+            self._record_bt7h_live_event_and_claim_outbox_sync,
+            event_id=event_id,
+            provider=provider,
+            live_mode=live_mode,
+            symbol=symbol,
+            contract_id=contract_id,
+            zone=zone,
+            case_type=case_type,
+            curr_135m=curr_135m,
+            bar_135m_close_utc=bar_135m_close_utc,
+            snapshot=snapshot,
+            strategy_id=strategy_id,
+            strategy_version=strategy_version,
+            direction=direction,
+            payload_text=payload_text,
+            created_at_utc=created_at_utc,
+            expires_at_utc=expires_at_utc,
+            max_attempts=max_attempts,
+        )
+
+    def _get_bt7h_signal_event_sync(self, event_id: str) -> Bt7hSignalEventRecord | None:
+        clean_id = _validate_non_empty_str(event_id, "event_id")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            row = conn.execute(
+                f"{self._BT7H_EVENT_SELECT} WHERE e.event_id = ?",
+                (clean_id,),
+            ).fetchone()
+            return self._row_to_bt7h_signal_event(row) if row is not None else None
+
+    async def get_bt7h_signal_event(self, event_id: str) -> Bt7hSignalEventRecord | None:
+        """Fetch a single BT_7H signal event by event_id with derived outbox delivery status."""
+        return await asyncio.to_thread(self._get_bt7h_signal_event_sync, event_id)
+
+    def _list_bt7h_signal_events_sync(
+        self,
+        *,
+        symbol: str | None = None,
+        contract_id: str | None = None,
+        zone_id: str | None = None,
+        limit: int = 200,
+    ) -> list[Bt7hSignalEventRecord]:
+        clean_sym = symbol.strip().upper() if symbol is not None and symbol.strip() else None
+        clean_cid = (
+            contract_id.strip().upper()
+            if contract_id is not None and contract_id.strip()
+            else None
+        )
+        clean_zone = zone_id.strip() if zone_id is not None and zone_id.strip() else None
+        safe_limit = max(1, min(int(limit), 1000))
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                f"""
+                {self._BT7H_EVENT_SELECT}
+                WHERE (? IS NULL OR e.symbol = ?)
+                  AND (? IS NULL OR e.contract_id = ?)
+                  AND (? IS NULL OR e.zone_id = ?)
+                ORDER BY e.bar_135m_time_utc ASC, e.id ASC
+                LIMIT ?
+                """,
+                (clean_sym, clean_sym, clean_cid, clean_cid, clean_zone, clean_zone, safe_limit),
+            ).fetchall()
+            return [self._row_to_bt7h_signal_event(row) for row in rows]
+
+    async def list_bt7h_signal_events(
+        self,
+        *,
+        symbol: str | None = None,
+        contract_id: str | None = None,
+        zone_id: str | None = None,
+        limit: int = 200,
+    ) -> list[Bt7hSignalEventRecord]:
+        """List persisted BT_7H signal events with derived alert_outbox delivery status."""
+        return await asyncio.to_thread(
+            self._list_bt7h_signal_events_sync,
+            symbol=symbol,
+            contract_id=contract_id,
+            zone_id=zone_id,
+            limit=limit,
+        )
+
+    def _get_bt7h_zone_claim_sync(
+        self,
+        *,
+        provider: str,
+        live_mode: bool,
+        contract_id: str,
+        calculation_version: str,
+        zone_id: str,
+    ) -> Bt7hZoneClaimRecord | None:
+        clean_provider = _validate_non_empty_str(provider, "provider").lower()
+        clean_contract = _validate_non_empty_str(contract_id, "contract_id").upper()
+        clean_version = _validate_non_empty_str(calculation_version, "calculation_version")
+        clean_zone = _validate_non_empty_str(zone_id, "zone_id")
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            row = conn.execute(
+                """
+                SELECT id, provider, live_mode, contract_id, calculation_version,
+                       zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
+                       outbox_id, claimed_at_utc
+                FROM bt7h_zone_alert_claims
+                WHERE provider = ? AND live_mode = ? AND contract_id = ?
+                  AND calculation_version = ? AND zone_id = ?
+                """,
+                (clean_provider, int(bool(live_mode)), clean_contract, clean_version, clean_zone),
+            ).fetchone()
+            return self._row_to_bt7h_zone_claim(row) if row is not None else None
+
+    async def get_bt7h_zone_claim(
+        self,
+        *,
+        provider: str,
+        live_mode: bool,
+        contract_id: str,
+        calculation_version: str,
+        zone_id: str,
+    ) -> Bt7hZoneClaimRecord | None:
+        """Fetch a durable 1st-per-zone Telegram alert claim, or None if unclaimed."""
+        return await asyncio.to_thread(
+            self._get_bt7h_zone_claim_sync,
+            provider=provider,
+            live_mode=live_mode,
+            contract_id=contract_id,
+            calculation_version=calculation_version,
+            zone_id=zone_id,
         )

@@ -46,11 +46,13 @@ from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import CoverageStatus, QualityIssueInput, SqliteStore
 from app.topstep.auth import TopstepAuthService
 from app.topstep.errors import (
+    ContractNotFoundError,
     KeyRotationRequiredError,
     TopstepAuthError,
     UpstreamHTTPError,
     UpstreamTimeoutError,
 )
+from app.topstep.rest_client import resolve_contract
 from app.topstep.signalr_hub import (
     SignalRConnectedEvent,
     SignalRDisconnectedEvent,
@@ -98,6 +100,7 @@ class ContractFeedRuntime:
     unhealed_gap_buckets: dict[str, set[int]] = field(default_factory=dict)
     subscribed_at_utc: int | None = None
     coverage_heal_seq: int = 0
+    last_135m_close_utc: int | None = None
 
 
 class LiveFeedService:
@@ -121,6 +124,8 @@ class LiveFeedService:
         clock: Callable[[], int] | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
         max_ws_contracts: int = 16,
+        scanner_symbols: Sequence[str] = ("MES", "MNQ", "MYM", "MGC"),
+        scanner_enabled: bool | None = None,
     ) -> None:
         self._settings = settings
         self._auth = auth_service
@@ -160,6 +165,18 @@ class LiveFeedService:
         self._contracts: dict[str, ContractFeedRuntime] = {}
         self._explicit_contracts: set[str] = set()
         self._ws_contracts: set[str] = set()
+        self._scanner_symbols: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                s.strip().upper() for s in scanner_symbols if isinstance(s, str) and s.strip()
+            )
+        )
+        self._scanner_enabled: bool = (
+            bool(settings.alert_scanner_enabled)
+            if scanner_enabled is None
+            else bool(scanner_enabled)
+        )
+        self._scanner_contracts: dict[str, str] = {}
+        self._scanner_symbol_errors: dict[str, str] = {}
         self._feed_state: FeedState = "DISCONNECTED"
         self._last_event_monotonic: float | None = None
         self._recovery_duration_ms: int | None = None
@@ -291,6 +308,65 @@ class LiveFeedService:
         if broadcast:
             self._broadcast_status()
 
+    def _apply_explicit_contracts_locked(
+        self,
+        contracts: Sequence[str | tuple[str, str | None]],
+        *,
+        eff_live: bool,
+    ) -> tuple[bool, set[str], list[str]]:
+        normalized: dict[str, str | None] = {}
+        for item in contracts:
+            if isinstance(item, tuple):
+                cid = item[0].strip().upper()
+                root = item[1].strip().upper() if item[1] else infer_root_symbol(cid)
+            else:
+                cid = str(item).strip().upper()
+                root = infer_root_symbol(cid)
+            if cid:
+                normalized[cid] = root
+
+        removed = (set(self._contracts) - set(normalized)) - self._ws_contracts
+        self._explicit_contracts = set(normalized)
+        self._scanner_contracts = {
+            cid: sym for cid, sym in self._scanner_contracts.items() if cid in normalized
+        }
+        for old_cid in removed:
+            self._contracts.pop(old_cid, None)
+            self._consume_pending_contract_ticks(old_cid)
+            self._aggregator.reset_contract(old_cid)
+
+        added_or_mode_changed = False
+        added_cids: list[str] = []
+        sub_utc = (
+            self._clock()
+            if (self._hub.is_connected or self._last_connected_utc is not None)
+            else None
+        )
+        for cid, root in normalized.items():
+            existing = self._contracts.get(cid)
+            if existing is None or existing.live_mode != eff_live:
+                if existing is not None:
+                    self._aggregator.reset_contract(cid)
+                self._contracts[cid] = ContractFeedRuntime(
+                    contract_id=cid,
+                    live_mode=eff_live,
+                    root_symbol=root,
+                    state="DISCONNECTED",
+                    subscribed_at_utc=sub_utc,
+                )
+                added_or_mode_changed = True
+                added_cids.append(cid)
+            elif root is not None:
+                existing.root_symbol = root
+
+        if added_or_mode_changed or removed:
+            if not self._contracts:
+                self._feed_state = "DISCONNECTED"
+            else:
+                self._recompute_aggregate_state()
+            self._broadcast_status()
+        return added_or_mode_changed, removed, added_cids
+
     async def set_active_contracts(
         self,
         contracts: Sequence[str | tuple[str, str | None]],
@@ -300,54 +376,10 @@ class LiveFeedService:
         """Register active contracts, reset removed contracts on rollover, and sync SignalR."""
         async with self._hub_lifecycle_lock:
             eff_live = self._auth.live if live_mode is None else bool(live_mode)
-            normalized: dict[str, str | None] = {}
-            for item in contracts:
-                if isinstance(item, tuple):
-                    cid = item[0].strip().upper()
-                    root = item[1].strip().upper() if item[1] else infer_root_symbol(cid)
-                else:
-                    cid = str(item).strip().upper()
-                    root = infer_root_symbol(cid)
-                if cid:
-                    normalized[cid] = root
-
-            removed = (set(self._contracts) - set(normalized)) - self._ws_contracts
-            self._explicit_contracts = set(normalized)
-            for old_cid in removed:
-                self._contracts.pop(old_cid, None)
-                self._consume_pending_contract_ticks(old_cid)
-                self._aggregator.reset_contract(old_cid)
-
-            added_or_mode_changed = False
-            added_cids: list[str] = []
-            sub_utc = (
-                self._clock()
-                if (self._hub.is_connected or self._last_connected_utc is not None)
-                else None
+            added_or_mode_changed, removed, added_cids = self._apply_explicit_contracts_locked(
+                contracts,
+                eff_live=eff_live,
             )
-            for cid, root in normalized.items():
-                existing = self._contracts.get(cid)
-                if existing is None or existing.live_mode != eff_live:
-                    if existing is not None:
-                        self._aggregator.reset_contract(cid)
-                    self._contracts[cid] = ContractFeedRuntime(
-                        contract_id=cid,
-                        live_mode=eff_live,
-                        root_symbol=root,
-                        state="DISCONNECTED",
-                        subscribed_at_utc=sub_utc,
-                    )
-                    added_or_mode_changed = True
-                    added_cids.append(cid)
-                elif root is not None:
-                    existing.root_symbol = root
-
-            if added_or_mode_changed or removed:
-                if not self._contracts:
-                    self._feed_state = "DISCONNECTED"
-                else:
-                    self._recompute_aggregate_state()
-                self._broadcast_status()
 
             await self._hub.update_contracts(list(self._contracts.keys()), live_mode=eff_live)
             if added_cids and (self._hub.is_connected or self._last_connected_utc is not None):
@@ -368,6 +400,68 @@ class LiveFeedService:
                     await self.trigger_recovery()
             self._recompute_aggregate_state()
             self._broadcast_status()
+
+    async def _resolve_scanner_contracts_map(
+        self,
+        eff_live: bool,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Resolve front contracts for configured scanner_symbols without raising on failure."""
+        resolved: dict[str, str] = {}
+        errors: dict[str, str] = {}
+        for sym in self._scanner_symbols:
+            try:
+                raw_contracts = await self._rest.search_contracts(sym, live=eff_live)
+                matched = resolve_contract(sym, raw_contracts)
+                cid = str(matched.get("id") or "").strip().upper()
+                if not cid:
+                    raise ContractNotFoundError(f"Resolved contract for {sym} missing 'id'")
+                resolved[cid] = sym
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                safe_err = self._redact(str(exc) or type(exc).__name__)
+                errors[sym] = safe_err
+                logger.warning("Scanner contract resolution failed for %s: %s", sym, safe_err)
+
+        for old_cid, old_sym in self._scanner_contracts.items():
+            if old_sym in errors and old_cid not in resolved:
+                old_rt = self._contracts.get(old_cid)
+                if old_rt is not None and old_rt.live_mode == eff_live:
+                    resolved[old_cid] = old_sym
+        return resolved, errors
+
+    async def resolve_and_register_scanner_contracts(
+        self,
+        *,
+        live_mode: bool | None = None,
+    ) -> dict[str, str]:
+        """Resolve front scanner contracts via REST and register them via set_active_contracts."""
+        if not self._scanner_enabled or not self._auth.is_connected or not self._scanner_symbols:
+            return {}
+        eff_live = self._auth.live if live_mode is None else bool(live_mode)
+        resolved, errors = await self._resolve_scanner_contracts_map(eff_live)
+        self._scanner_symbol_errors = errors
+
+        prev_scanner_ids = set(self._scanner_contracts.keys())
+        if not resolved and not prev_scanner_ids:
+            return {}
+
+        manual_ids = self._explicit_contracts - prev_scanner_ids
+        merged: list[tuple[str, str | None]] = [
+            (cid, None) for cid in sorted(manual_ids) if cid not in resolved
+        ]
+        merged.extend((cid, sym) for cid, sym in resolved.items())
+        self._scanner_contracts = dict(resolved)
+        await self.set_active_contracts(merged, live_mode=eff_live)
+        return dict(resolved)
+
+    async def set_scanner_enabled(self, enabled: bool) -> dict[str, str]:
+        """Update background scanner enabled flag and resolve contracts when connected."""
+        self._scanner_enabled = bool(enabled)
+        if self._scanner_enabled and self._auth.is_connected:
+            return await self.resolve_and_register_scanner_contracts(live_mode=self._auth.live)
+        self._broadcast_status()
+        return {}
 
     @staticmethod
     def _validate_ws_contract_id(contract_id: str) -> str:
@@ -563,15 +657,15 @@ class LiveFeedService:
             self._hub.start()
 
     async def on_auth_connected(self) -> None:
-        """Sync live_mode and start/reconnect SignalR when TopstepX auth acquires a JWT."""
+        """Sync live_mode, resolve scanner contracts, and start/reconnect SignalR on auth."""
         if not self._running:
             await self.start()
-            return
 
         new_live = self._auth.live
         mode_changed = any(c.live_mode != new_live for c in self._contracts.values()) or (
             self._hub.live_mode != new_live
         )
+        prev_scanner_ids = set(self._scanner_contracts.keys())
 
         if mode_changed:
             self._bump_generation_and_cancel_live_tasks()
@@ -588,6 +682,7 @@ class LiveFeedService:
             self._live_tick_tasks.clear()
             self._live_persist_worker_task = None
             self._live_persist_busy = False
+            self._scanner_contracts.clear()
             for cid, c_state in list(self._contracts.items()):
                 self._aggregator.reset_contract(cid)
                 self._contracts[cid] = ContractFeedRuntime(
@@ -598,8 +693,26 @@ class LiveFeedService:
                 )
             self._last_connected_utc = None
 
+        scanner_changed = False
+        if self._scanner_enabled and self._auth.is_connected and self._scanner_symbols:
+            resolved_scanner, errors = await self._resolve_scanner_contracts_map(new_live)
+            self._scanner_symbol_errors = errors
+            if resolved_scanner or prev_scanner_ids:
+                manual_ids = self._explicit_contracts - prev_scanner_ids
+                merged: list[tuple[str, str | None]] = [
+                    (cid, None) for cid in sorted(manual_ids) if cid not in resolved_scanner
+                ]
+                merged.extend((cid, sym) for cid, sym in resolved_scanner.items())
+                async with self._hub_lifecycle_lock:
+                    self._scanner_contracts = dict(resolved_scanner)
+                    added_or_mode_changed, removed, _ = self._apply_explicit_contracts_locked(
+                        merged,
+                        eff_live=new_live,
+                    )
+                    scanner_changed = added_or_mode_changed or bool(removed)
+
         if not self._settings.signalr_enabled or not self._auth.is_connected or not self._contracts:
-            if mode_changed:
+            if mode_changed or scanner_changed:
                 await self._hub.update_contracts(list(self._contracts.keys()), live_mode=new_live)
                 self._broadcast_status()
             return
@@ -613,6 +726,10 @@ class LiveFeedService:
             self._transition_all_contracts("RECOVERING")
             if mode_changed:
                 await self._hub.update_contracts(list(self._contracts.keys()), live_mode=new_live)
+            elif scanner_changed:
+                await self._hub.update_contracts(list(self._contracts.keys()), live_mode=new_live)
+                if not self._hub.has_pending_subscriptions:
+                    await self.trigger_recovery()
             else:
                 await self._hub.trigger_reconnect()
 
@@ -2580,7 +2697,12 @@ class LiveFeedService:
         expected_gen: int,
     ) -> None:
         maxsize = max(1, self._settings.signalr_recovery_queue_maxsize)
-        for bar_evt in events:
+        # Keep closed bars contiguous ahead of provisional open bars so shared close-time batches
+        # persist together (F-02: e.g. 405m before 135m evaluation).
+        ordered_events = [evt for evt in events if evt.bar.is_closed] + [
+            evt for evt in events if not evt.bar.is_closed
+        ]
+        for bar_evt in ordered_events:
             skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
             if not bar_evt.bar.is_closed:
                 existing_open = self._live_pending_open.get(skey)
@@ -2653,10 +2775,24 @@ class LiveFeedService:
                     self._live_pending_open.pop(skey, None)
                 if item.gen != self._generation:
                     continue
+                batch: list[AggregatedBarEvent] = [item.bar_evt]
+                if item.bar_evt.bar.is_closed:
+                    while self._live_persist_queue:
+                        nxt = self._live_persist_queue[0]
+                        if (
+                            nxt.bar_evt.bar.is_closed
+                            and nxt.gen == item.gen
+                            and nxt.now_utc == item.now_utc
+                            and nxt.broadcast == item.broadcast
+                        ):
+                            self._live_persist_queue.popleft()
+                            batch.append(nxt.bar_evt)
+                        else:
+                            break
                 self._live_persist_busy = True
                 try:
                     await self._safe_persist_and_signal_events(
-                        (item.bar_evt,),
+                        tuple(batch),
                         now_utc=item.now_utc,
                         broadcast=item.broadcast,
                         expected_gen=item.gen,
@@ -2771,6 +2907,122 @@ class LiveFeedService:
             root_symbol=bar_evt.root_symbol,
         )
 
+    async def _persist_single_closed_bar_event(
+        self,
+        bar_evt: AggregatedBarEvent,
+        *,
+        now_utc: int,
+        broadcast: bool,
+        expected_gen: int | None,
+    ) -> AggregatedBarEvent | None:
+        self._ensure_generation(expected_gen)
+        effective_evt = bar_evt
+        key = StorageDatasetKey(
+            "topstepx",
+            bar_evt.live_mode,
+            bar_evt.contract_id,
+            bar_evt.timeframe,
+        )
+        _, bar_end = bucket_bounds(
+            bar_evt.bar.time,
+            bar_evt.timeframe,
+            root_symbol=bar_evt.root_symbol,
+        )
+        already_rest_confirmed = await self._sqlite.is_interval_complete(
+            key, bar_evt.bar.time, bar_end
+        )
+        self._ensure_generation(expected_gen)
+        superseded_by_rest = already_rest_confirmed
+        if not superseded_by_rest:
+            upsert_res = await self._parquet.upsert_bars(
+                key,
+                [bar_evt.bar],
+                root_symbol=bar_evt.root_symbol,
+                now_utc=now_utc,
+                preserve_existing_closed=True,
+            )
+            self._ensure_generation(expected_gen)
+            preserved = getattr(upsert_res, "preserved_existing_closed_times", ())
+            if bar_evt.bar.time in preserved:
+                superseded_by_rest = True
+        if superseded_by_rest:
+            resolved_evt = await self._resolve_rest_authoritative_event(
+                key=key,
+                bar_evt=bar_evt,
+                bar_end=bar_end,
+                broadcast=broadcast,
+                expected_gen=expected_gen,
+            )
+            if resolved_evt is None:
+                return None
+            effective_evt = resolved_evt
+        c_state = self._contracts.get(effective_evt.contract_id)
+        blocked_by_gap = False
+        if c_state is not None:
+            gap_floor = c_state.unhealed_gap_starts.get(effective_evt.timeframe)
+            gap_1m = c_state.unhealed_gap_starts.get("1m")
+            if gap_floor is not None and effective_evt.bar.time >= gap_floor:
+                blocked_by_gap = True
+            elif (
+                gap_1m is not None
+                and effective_evt.timeframe != "1m"
+                and bucket_bounds(
+                    effective_evt.bar.time,
+                    effective_evt.timeframe,
+                    root_symbol=effective_evt.root_symbol,
+                )[1]
+                > gap_1m
+            ):
+                blocked_by_gap = True
+        if not blocked_by_gap:
+            wm = await self._sqlite.upsert_watermark(key, effective_evt.bar.time)
+            self._ensure_generation(expected_gen)
+            if c_state is not None:
+                c_state.watermarks[effective_evt.timeframe] = wm.last_closed_bar_time
+        if not superseded_by_rest:
+            post_wm_complete = await self._sqlite.is_interval_complete(
+                key, bar_evt.bar.time, bar_end
+            )
+            self._ensure_generation(expected_gen)
+            if post_wm_complete:
+                resolved_evt = await self._resolve_rest_authoritative_event(
+                    key=key,
+                    bar_evt=bar_evt,
+                    bar_end=bar_end,
+                    broadcast=broadcast,
+                    expected_gen=expected_gen,
+                )
+                if resolved_evt is None:
+                    return None
+                effective_evt = resolved_evt
+            else:
+                # Catch REST overwrites in Parquet before SQLite records COMPLETE.
+                stored_bars = await self._parquet.read_bars(
+                    key,
+                    start_ts=bar_evt.bar.time,
+                    end_ts=bar_end,
+                    include_provisional=False,
+                )
+                self._ensure_generation(expected_gen)
+                stored_bar = next(
+                    (
+                        b
+                        for b in stored_bars
+                        if b.time == bar_evt.bar.time and b.is_closed
+                    ),
+                    None,
+                )
+                if stored_bar is not None and stored_bar != effective_evt.bar:
+                    effective_evt = AggregatedBarEvent(
+                        contract_id=effective_evt.contract_id,
+                        live_mode=effective_evt.live_mode,
+                        timeframe=effective_evt.timeframe,
+                        bar=stored_bar,
+                        is_recovered_historical=False,
+                        root_symbol=effective_evt.root_symbol,
+                    )
+        return effective_evt
+
     async def _persist_and_signal_events(
         self,
         events: Sequence[AggregatedBarEvent],
@@ -2779,114 +3031,43 @@ class LiveFeedService:
         broadcast: bool = True,
         expected_gen: int | None = None,
     ) -> None:
+        closed_by_close_time: dict[int, list[AggregatedBarEvent]] = {}
+        open_events: list[AggregatedBarEvent] = []
         for bar_evt in events:
-            self._ensure_generation(expected_gen)
-            effective_evt = bar_evt
             if bar_evt.bar.is_closed:
-                key = StorageDatasetKey(
-                    "topstepx",
-                    bar_evt.live_mode,
-                    bar_evt.contract_id,
-                    bar_evt.timeframe,
-                )
-                _, bar_end = bucket_bounds(
+                _, close_end_utc = bucket_bounds(
                     bar_evt.bar.time,
                     bar_evt.timeframe,
                     root_symbol=bar_evt.root_symbol,
                 )
-                already_rest_confirmed = await self._sqlite.is_interval_complete(
-                    key, bar_evt.bar.time, bar_end
+                closed_by_close_time.setdefault(close_end_utc, []).append(bar_evt)
+            else:
+                open_events.append(bar_evt)
+
+        # F-02: At each shared close timestamp T, persist & watermark all timeframes first
+        # (LTF->HTF) before signaling in HTF-first order (405m -> 135m -> 45m -> 15m -> ...).
+        for close_end_utc in sorted(closed_by_close_time):
+            persist_order = sorted(
+                closed_by_close_time[close_end_utc],
+                key=lambda evt: timeframe_seconds(evt.timeframe),
+            )
+            persisted_group: list[AggregatedBarEvent] = []
+            for bar_evt in persist_order:
+                effective_evt = await self._persist_single_closed_bar_event(
+                    bar_evt,
+                    now_utc=now_utc,
+                    broadcast=broadcast,
+                    expected_gen=expected_gen,
                 )
+                if effective_evt is not None:
+                    persisted_group.append(effective_evt)
+
+            signal_order = sorted(
+                persisted_group,
+                key=lambda evt: -timeframe_seconds(evt.timeframe),
+            )
+            for effective_evt in signal_order:
                 self._ensure_generation(expected_gen)
-                superseded_by_rest = already_rest_confirmed
-                if not superseded_by_rest:
-                    upsert_res = await self._parquet.upsert_bars(
-                        key,
-                        [bar_evt.bar],
-                        root_symbol=bar_evt.root_symbol,
-                        now_utc=now_utc,
-                        preserve_existing_closed=True,
-                    )
-                    self._ensure_generation(expected_gen)
-                    preserved = getattr(upsert_res, "preserved_existing_closed_times", ())
-                    if bar_evt.bar.time in preserved:
-                        superseded_by_rest = True
-                if superseded_by_rest:
-                    resolved_evt = await self._resolve_rest_authoritative_event(
-                        key=key,
-                        bar_evt=bar_evt,
-                        bar_end=bar_end,
-                        broadcast=broadcast,
-                        expected_gen=expected_gen,
-                    )
-                    if resolved_evt is None:
-                        continue
-                    effective_evt = resolved_evt
-                c_state = self._contracts.get(effective_evt.contract_id)
-                blocked_by_gap = False
-                if c_state is not None:
-                    gap_floor = c_state.unhealed_gap_starts.get(effective_evt.timeframe)
-                    gap_1m = c_state.unhealed_gap_starts.get("1m")
-                    if gap_floor is not None and effective_evt.bar.time >= gap_floor:
-                        blocked_by_gap = True
-                    elif (
-                        gap_1m is not None
-                        and effective_evt.timeframe != "1m"
-                        and bucket_bounds(
-                            effective_evt.bar.time,
-                            effective_evt.timeframe,
-                            root_symbol=effective_evt.root_symbol,
-                        )[1]
-                        > gap_1m
-                    ):
-                        blocked_by_gap = True
-                if not blocked_by_gap:
-                    wm = await self._sqlite.upsert_watermark(key, effective_evt.bar.time)
-                    self._ensure_generation(expected_gen)
-                    if c_state is not None:
-                        c_state.watermarks[effective_evt.timeframe] = wm.last_closed_bar_time
-                if not superseded_by_rest:
-                    post_wm_complete = await self._sqlite.is_interval_complete(
-                        key, bar_evt.bar.time, bar_end
-                    )
-                    self._ensure_generation(expected_gen)
-                    if post_wm_complete:
-                        resolved_evt = await self._resolve_rest_authoritative_event(
-                            key=key,
-                            bar_evt=bar_evt,
-                            bar_end=bar_end,
-                            broadcast=broadcast,
-                            expected_gen=expected_gen,
-                        )
-                        if resolved_evt is None:
-                            continue
-                        effective_evt = resolved_evt
-                    else:
-                        # Catch REST overwrites in Parquet before SQLite records COMPLETE.
-                        stored_bars = await self._parquet.read_bars(
-                            key,
-                            start_ts=bar_evt.bar.time,
-                            end_ts=bar_end,
-                            include_provisional=False,
-                        )
-                        self._ensure_generation(expected_gen)
-                        stored_bar = next(
-                            (
-                                b
-                                for b in stored_bars
-                                if b.time == bar_evt.bar.time and b.is_closed
-                            ),
-                            None,
-                        )
-                        if stored_bar is not None and stored_bar != effective_evt.bar:
-                            effective_evt = AggregatedBarEvent(
-                                contract_id=effective_evt.contract_id,
-                                live_mode=effective_evt.live_mode,
-                                timeframe=effective_evt.timeframe,
-                                bar=stored_bar,
-                                is_recovered_historical=False,
-                                root_symbol=effective_evt.root_symbol,
-                            )
                 tag = (
                     None
                     if (
@@ -2896,10 +3077,22 @@ class LiveFeedService:
                     else "SUPPRESSED"
                 )
                 await self._emit_signal(effective_evt, tag)
+                if effective_evt.timeframe == "135m" and tag is None:
+                    c_state = self._contracts.get(effective_evt.contract_id)
+                    if c_state is not None and (
+                        c_state.last_135m_close_utc is None
+                        or close_end_utc > c_state.last_135m_close_utc
+                    ):
+                        c_state.last_135m_close_utc = close_end_utc
+                if broadcast and self._broadcaster is not None:
+                    self._ensure_generation(expected_gen)
+                    self._broadcaster.publish_bar(effective_evt)
 
+        for open_evt in open_events:
+            self._ensure_generation(expected_gen)
             if broadcast and self._broadcaster is not None:
                 self._ensure_generation(expected_gen)
-                self._broadcaster.publish_bar(effective_evt)
+                self._broadcaster.publish_bar(open_evt)
 
     async def run_watchdog_tick(self) -> None:
         """Execute one watchdog pass: bar-close flush, auth/rotation check, heartbeat, retry."""
@@ -3091,7 +3284,10 @@ class LiveFeedService:
             c.unresolved_gaps for c in self._contracts.values()
         )
         contracts_summary: dict[str, dict[str, Any]] = {}
+        scanner_contracts_summary: dict[str, dict[str, Any]] = {}
         for cid, c in sorted(self._contracts.items()):
+            is_scanner = cid in self._scanner_contracts
+            scanner_ready = is_scanner and c.state == "LIVE"
             contracts_summary[cid] = {
                 "contract_id": c.contract_id,
                 "live_mode": c.live_mode,
@@ -3101,7 +3297,19 @@ class LiveFeedService:
                 "unresolved_gaps": c.unresolved_gaps,
                 "recovery_duration_ms": c.recovery_duration_ms,
                 "last_error": self._redact(c.last_error) if c.last_error else None,
+                "is_scanner": is_scanner,
+                "scanner_ready": scanner_ready,
+                "last_135m_close_utc": c.last_135m_close_utc,
             }
+            if is_scanner:
+                scanner_contracts_summary[cid] = {
+                    "contract_id": c.contract_id,
+                    "root_symbol": c.root_symbol,
+                    "live_mode": c.live_mode,
+                    "state": c.state,
+                    "ready": scanner_ready,
+                    "last_135m_close_utc": c.last_135m_close_utc,
+                }
 
         return {
             "feed_state": self._feed_state,
@@ -3112,4 +3320,10 @@ class LiveFeedService:
             "live_alerts_enabled": self.live_alerts_enabled,
             "recovered_historical_count": self._recovered_historical_count,
             "contracts": contracts_summary,
+            "scanner": {
+                "enabled": self._scanner_enabled,
+                "symbols": list(self._scanner_symbols),
+                "contracts": scanner_contracts_summary,
+                "symbol_errors": dict(self._scanner_symbol_errors),
+            },
         }

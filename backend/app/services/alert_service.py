@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import math
 import secrets
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -23,8 +25,34 @@ from app.engine.alert_engine import (
     normalize_candidate,
 )
 from app.engine.bar_aggregator import AggregatedBarEvent
+from app.engine.bt7h import (
+    BT7H_CALCULATION_VERSION,
+    active_bt7h_zones_at,
+    compute_bt7h_zones,
+)
+from app.engine.bt7h_signals import (
+    BT7H_STRATEGY_ID,
+    build_mtf_feature_snapshot,
+    classify_bt7h_135m_case,
+    compute_bt7h_event_id,
+    format_bt7h_telegram_message,
+)
+from app.engine.instruments import (
+    INSTRUMENTS,
+    StorageDatasetKey,
+    get_instrument_spec,
+    infer_root_symbol,
+)
+from app.engine.ohlcv import DEFAULT_MAX_FUTURE_SKEW_SEC, OHLCVBar, validate_ohlcv_bar
+from app.engine.session_calendar import (
+    assign_bucket_open_utc,
+    bucket_bounds,
+    is_market_open,
+    timeframe_seconds,
+)
 from app.notify.telegram import TelegramClient
 from app.security import redact_secrets
+from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import (
     AlertOutboxRecord,
     AlertStatus,
@@ -62,18 +90,23 @@ class AlertService:
         telegram_client: TelegramClient,
         topstep_auth: TopstepAuthService,
         *,
+        parquet_store: ParquetStore | None = None,
+        on_scanner_toggled: Callable[[bool], Awaitable[Any] | Any] | None = None,
         clock: Callable[[], int] | None = None,
     ) -> None:
         self._settings = settings
         self._engine = engine
         self._sqlite = sqlite_store
+        self._parquet = parquet_store
         self._telegram = telegram_client
         self._auth = topstep_auth
+        self._on_scanner_toggled = on_scanner_toggled
         self._clock = clock or (lambda: int(datetime.now(UTC).timestamp()))
         self._dispatch_lock = asyncio.Lock()
         self._in_flight_owners: dict[int, object] = {}
         self._wakeup = asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
+        self._scanner_toggle_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         self._last_error: str | None = None
 
@@ -87,9 +120,37 @@ class AlertService:
         """Latest redacted alert processing/delivery error, if any."""
         return self._last_error
 
+    def set_on_scanner_toggled(
+        self,
+        callback: Callable[[bool], Awaitable[Any] | Any] | None,
+    ) -> None:
+        """Register or replace an optional callback invoked when scanner state changes."""
+        self._on_scanner_toggled = callback
+
+    def _on_scanner_toggle_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._scanner_toggle_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                self._last_error = self._redact(str(exc))
+                logger.warning("Scanner toggle sync failed: %s", self._last_error)
+
     def set_scanner_enabled(self, enabled: bool) -> None:
         """Toggle live strategy scanner state."""
-        self._engine.set_scanner_enabled(enabled)
+        eff_enabled = bool(enabled)
+        self._engine.set_scanner_enabled(eff_enabled)
+        if self._on_scanner_toggled is not None:
+            res = self._on_scanner_toggled(eff_enabled)
+            if inspect.isawaitable(res):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    if inspect.iscoroutine(res):
+                        res.close()
+                else:
+                    task = loop.create_task(res)
+                    self._scanner_toggle_tasks.add(task)
+                    task.add_done_callback(self._on_scanner_toggle_task_done)
 
     def _redact(self, text: str) -> str:
         extra = (
@@ -134,7 +195,355 @@ class AlertService:
             results.append(res)
             if res.inserted:
                 self._wakeup.set()
+
+        if (
+            self._engine.scanner_enabled
+            and event.timeframe == "135m"
+            and event.bar.is_closed
+            and self._parquet is not None
+        ):
+            try:
+                bt7h_results = await self._evaluate_bt7h_135m_signal(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._last_error = self._redact(str(exc))
+                logger.warning("BT_7H 135m alert evaluation failed: %s", self._last_error)
+            else:
+                for res in bt7h_results:
+                    results.append(res)
+                    if res.inserted:
+                        self._wakeup.set()
         return results
+
+    @staticmethod
+    def _expected_open_sub_buckets(
+        b_open: int,
+        b_end: int,
+        source_tf: str,
+        *,
+        root_symbol: str,
+    ) -> list[int]:
+        step = timeframe_seconds(source_tf)
+        expected: list[int] = []
+        cur = b_open
+        while cur < b_end:
+            if is_market_open(cur, root_symbol=root_symbol):
+                expected.append(cur)
+            cur += step
+        return expected
+
+    @classmethod
+    def _resample_complete_buckets(
+        cls,
+        source_bars: Sequence[OHLCVBar],
+        *,
+        source_tf: str,
+        target_tf: str,
+        root_symbol: str,
+        trigger_close_utc: int,
+    ) -> list[OHLCVBar]:
+        if not source_bars:
+            return []
+        ordered = sorted(
+            (b for b in source_bars if b.is_closed and b.time < trigger_close_utc),
+            key=lambda b: b.time,
+        )
+        if not ordered:
+            return []
+        times = [b.time for b in ordered]
+        buckets = assign_bucket_open_utc(times, target_tf)
+        grouped: OrderedDict[int, list[OHLCVBar]] = OrderedDict()
+        for b_open, bar in zip(buckets, ordered, strict=True):
+            grouped.setdefault(b_open, []).append(bar)
+
+        out: list[OHLCVBar] = []
+        for b_open, items in grouped.items():
+            _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
+            if b_end > trigger_close_utc:
+                continue
+            expected_opens = cls._expected_open_sub_buckets(
+                b_open,
+                b_end,
+                source_tf,
+                root_symbol=root_symbol,
+            )
+            present_opens = {item.time for item in items if item.is_closed}
+            if not expected_opens or not set(expected_opens).issubset(present_opens):
+                continue
+
+            candidate = {
+                "time": b_open,
+                "open": float(items[0].open),
+                "high": max(float(item.high) for item in items),
+                "low": min(float(item.low) for item in items),
+                "close": float(items[-1].close),
+                "volume": sum(float(item.volume) for item in items),
+                "is_closed": True,
+            }
+            val = validate_ohlcv_bar(
+                candidate,
+                is_closed=True,
+                max_timestamp=max(trigger_close_utc, b_open) + DEFAULT_MAX_FUTURE_SKEW_SEC,
+            )
+            if val.is_valid and val.bar is not None:
+                out.append(val.bar)
+        return out
+
+    async def _read_clean_closed_bars(
+        self,
+        key: StorageDatasetKey,
+        *,
+        root_symbol: str,
+        trigger_close_utc: int,
+        limit: int | None = None,
+    ) -> tuple[list[OHLCVBar], list[tuple[int, int]]]:
+        if self._parquet is None:
+            return [], []
+        raw_bars = await self._parquet.read_bars(
+            key,
+            end_ts=trigger_close_utc,
+            include_provisional=False,
+            limit=limit,
+        )
+        cov_rows = await self._sqlite.get_coverage_intervals(key)
+        corrupted_ranges = [
+            (cov.start_ts, cov.end_ts) for cov in cov_rows if cov.status == "CORRUPTED"
+        ]
+        clean: list[OHLCVBar] = []
+        for bar in raw_bars:
+            if not bar.is_closed:
+                continue
+            _, b_end = bucket_bounds(bar.time, key.timeframe, root_symbol=root_symbol)
+            if b_end > trigger_close_utc:
+                continue
+            if any(c_start <= bar.time < c_end for c_start, c_end in corrupted_ranges):
+                continue
+            clean.append(bar)
+        return clean, corrupted_ranges
+
+    async def _load_causal_tf_bars(
+        self,
+        *,
+        contract_id: str,
+        live_mode: bool,
+        root_symbol: str,
+        target_tf: str,
+        trigger_close_utc: int,
+        direct_limit: int | None = None,
+        fallback_sources: Sequence[str] = ("1m", "5m", "15m"),
+        min_direct_before_fallback: int = 100_000,
+    ) -> tuple[list[OHLCVBar], dict[str, Any]]:
+        merged: dict[int, OHLCVBar] = {}
+        flags: dict[str, Any] = {}
+        key_target = StorageDatasetKey("topstepx", live_mode, contract_id, target_tf)
+        direct_bars, target_corrupted_ranges = await self._read_clean_closed_bars(
+            key_target,
+            root_symbol=root_symbol,
+            trigger_close_utc=trigger_close_utc,
+            limit=direct_limit,
+        )
+        if target_corrupted_ranges:
+            flags[f"corrupted_{target_tf}_coverage"] = True
+
+        if len(direct_bars) < min_direct_before_fallback:
+            for src_tf in fallback_sources:
+                key_src = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
+                src_bars, src_corrupted = await self._read_clean_closed_bars(
+                    key_src,
+                    root_symbol=root_symbol,
+                    trigger_close_utc=trigger_close_utc,
+                    limit=None,
+                )
+                if src_corrupted:
+                    flags[f"corrupted_{src_tf}_for_{target_tf}"] = True
+                if not src_bars:
+                    continue
+                resampled = await asyncio.to_thread(
+                    self._resample_complete_buckets,
+                    src_bars,
+                    source_tf=src_tf,
+                    target_tf=target_tf,
+                    root_symbol=root_symbol,
+                    trigger_close_utc=trigger_close_utc,
+                )
+                for bar in resampled:
+                    if any(c_s <= bar.time < c_e for c_s, c_e in target_corrupted_ranges):
+                        continue
+                    merged[bar.time] = bar
+
+        for bar in direct_bars:
+            merged[bar.time] = bar
+
+        return [merged[ts] for ts in sorted(merged)], flags
+
+    async def _evaluate_bt7h_135m_signal(
+        self,
+        event: AggregatedBarEvent,
+    ) -> list[EnqueueAlertResult]:
+        if self._parquet is None:
+            return []
+
+        contract_id = event.contract_id.strip().upper()
+        live_mode = bool(event.live_mode)
+        root_symbol = (
+            event.root_symbol.strip().upper()
+            if event.root_symbol and event.root_symbol.strip()
+            else infer_root_symbol(contract_id)
+        )
+        if root_symbol is None or root_symbol not in INSTRUMENTS:
+            return []
+
+        tick_size = get_instrument_spec(root_symbol).tick_size
+        _, trigger_close_utc = bucket_bounds(
+            event.bar.time,
+            "135m",
+            root_symbol=root_symbol,
+        )
+
+        # Load closed 405m bars strictly <= trigger_close_utc with complete-bucket validation.
+        bars_405m, flags_405m = await self._load_causal_tf_bars(
+            contract_id=contract_id,
+            live_mode=live_mode,
+            root_symbol=root_symbol,
+            target_tf="405m",
+            trigger_close_utc=trigger_close_utc,
+            direct_limit=None,
+            fallback_sources=("1m", "5m", "15m"),
+            min_direct_before_fallback=100_000,
+        )
+        if len(bars_405m) < 2:
+            return []
+
+        zones = compute_bt7h_zones(
+            bars_405m,
+            provider="topstepx",
+            live_mode=live_mode,
+            contract_id=contract_id,
+            root_symbol=root_symbol,
+            calculation_version=BT7H_CALCULATION_VERSION,
+        )
+        active_high, active_low = active_bt7h_zones_at(zones, trigger_close_utc)
+        candidate_zones = [z for z in (active_low, active_high) if z is not None]
+        if not candidate_zones:
+            return []
+
+        bars_135m, flags_135m = await self._load_causal_tf_bars(
+            contract_id=contract_id,
+            live_mode=live_mode,
+            root_symbol=root_symbol,
+            target_tf="135m",
+            trigger_close_utc=trigger_close_utc,
+            direct_limit=2000,
+            fallback_sources=("1m", "5m", "15m"),
+            min_direct_before_fallback=20,
+        )
+        by_135m_time = {b.time: b for b in bars_135m}
+        by_135m_time[event.bar.time] = event.bar
+        bars_135m = [by_135m_time[ts] for ts in sorted(by_135m_time)]
+        curr_idx = next(
+            (i for i, b in enumerate(bars_135m) if b.time == event.bar.time),
+            None,
+        )
+        if curr_idx is None or curr_idx < 1:
+            return []
+        prev_135m = bars_135m[curr_idx - 1]
+        curr_135m = bars_135m[curr_idx]
+
+        bars_45m, flags_45m = await self._load_causal_tf_bars(
+            contract_id=contract_id,
+            live_mode=live_mode,
+            root_symbol=root_symbol,
+            target_tf="45m",
+            trigger_close_utc=trigger_close_utc,
+            direct_limit=2000,
+            fallback_sources=("1m", "5m", "15m"),
+            min_direct_before_fallback=20,
+        )
+        bars_15m, flags_15m = await self._read_clean_closed_bars(
+            StorageDatasetKey("topstepx", live_mode, contract_id, "15m"),
+            root_symbol=root_symbol,
+            trigger_close_utc=trigger_close_utc,
+            limit=2000,
+        )
+
+        extra_flags: dict[str, Any] = {}
+        extra_flags.update(flags_405m)
+        extra_flags.update(flags_135m)
+        extra_flags.update(flags_45m)
+        if flags_15m:
+            extra_flags["corrupted_15m_coverage"] = True
+
+        bars_by_tf = {
+            "15m": bars_15m,
+            "45m": bars_45m,
+            "135m": bars_135m,
+            "405m": bars_405m,
+        }
+
+        enqueued_results: list[EnqueueAlertResult] = []
+        for zone in candidate_zones:
+            case_type = classify_bt7h_135m_case(zone, prev_135m, curr_135m)
+            if case_type is None:
+                continue
+
+            event_id = compute_bt7h_event_id(
+                provider="topstepx",
+                live_mode=live_mode,
+                contract_id=contract_id,
+                calculation_version=zone.calculation_version,
+                zone_id=zone.zone_id,
+                bar_135m_time_utc=curr_135m.time,
+            )
+            snapshot = build_mtf_feature_snapshot(
+                bars_by_tf=bars_by_tf,
+                zone=zone,
+                prev_135m=prev_135m,
+                curr_135m=curr_135m,
+                trigger_close_utc=trigger_close_utc,
+                tick_size=tick_size,
+                root_symbol=root_symbol,
+                extra_quality_flags=extra_flags,
+            )
+            payload_text = format_bt7h_telegram_message(
+                event_id=event_id,
+                symbol=root_symbol,
+                contract_id=contract_id,
+                live_mode=live_mode,
+                zone=zone,
+                case_type=case_type,
+                curr_135m=curr_135m,
+                trigger_close_utc=trigger_close_utc,
+                snapshot=snapshot,
+            )
+            created_at_utc = self._clock()
+            effective_ttl = max(1, int(self._settings.alert_ttl_seconds))
+            expires_at_utc = created_at_utc + effective_ttl
+            max_attempts = 1 + self._settings.alert_max_retries
+            direction = "LONG" if zone.kind == "LOW" else "SHORT"
+
+            claim_res = await self._sqlite.record_bt7h_live_event_and_claim_outbox(
+                event_id=event_id,
+                provider="topstepx",
+                live_mode=live_mode,
+                symbol=root_symbol,
+                contract_id=contract_id,
+                zone=zone,
+                case_type=case_type,
+                curr_135m=curr_135m,
+                bar_135m_close_utc=trigger_close_utc,
+                snapshot=snapshot,
+                strategy_id=BT7H_STRATEGY_ID,
+                strategy_version=zone.calculation_version,
+                direction=direction,
+                payload_text=payload_text,
+                created_at_utc=created_at_utc,
+                expires_at_utc=expires_at_utc,
+                max_attempts=max_attempts,
+            )
+            if claim_res.outbox_result is not None:
+                enqueued_results.append(claim_res.outbox_result)
+        return enqueued_results
 
     async def enqueue_candidate(
         self,
@@ -388,6 +797,12 @@ class AlertService:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
         self._worker_task = None
+        for task in list(self._scanner_toggle_tasks):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._scanner_toggle_tasks.clear()
 
     async def get_status_snapshot(self) -> dict[str, Any]:
         """Return strictly redacted alert engine and outbox telemetry."""

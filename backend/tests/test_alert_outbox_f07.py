@@ -26,9 +26,11 @@ from app.engine.alert_engine import (
     is_cme_weekend_window,
 )
 from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
+from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import (
     NY_TZ,
+    bucket_bounds,
     first_bucket_open_at_or_after,
     has_open_session_in_range,
 )
@@ -1872,3 +1874,81 @@ async def test_f07_three_way_aba_in_flight_ownership_prevents_double_delivery(
         store.close()
         await tg.aclose()
         await up.aclose()
+
+
+async def test_f07_f03_bt7h_135m_recovery_and_suppression_write_zero_rows(tmp_path: Path) -> None:
+    """Contract: BT_7H 135m writes zero DB/outbox rows under RECOVERED_HISTORICAL/SUPPRESSED.
+
+    Defect caught: Reconnect backfill or DEGRADED/disabled scanner leaking BT_7H events or alerts.
+    """
+    b0 = int(datetime(2026, 11, 2, 18, 0, tzinfo=NY_TZ).timestamp())
+    _, b1 = bucket_bounds(b0, "405m", root_symbol="MES")
+    _, b2 = bucket_bounds(b1, "405m", root_symbol="MES")
+    _, t_135_1 = bucket_bounds(b2, "135m", root_symbol="MES")
+    _, t_135_1_end = bucket_bounds(t_135_1, "135m", root_symbol="MES")
+
+    clock = _MutableClock(t_135_1_end + 5)
+    settings = _make_settings(tmp_path)
+    store = SqliteStore(tmp_path / "metadata.db")
+    store.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=store)
+    upstream_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+    )
+    tg_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+    )
+    try:
+        await parquet.upsert_bars(
+            StorageDatasetKey("topstepx", True, CID_MES, "405m"),
+            [
+                OHLCVBar(b0, 6010.0, 6012.0, 5989.0, 5990.0, 500.0, is_closed=True),
+                OHLCVBar(b1, 5992.0, 6012.0, 5991.0, 6010.0, 600.0, is_closed=True),
+            ],
+            root_symbol="MES",
+            now_utc=t_135_1_end,
+        )
+        bar_135_0 = OHLCVBar(b2, 6008.0, 6009.0, 6001.0, 6002.0, 100.0, is_closed=True)
+        bar_135_1 = OHLCVBar(t_135_1, 6002.0, 6005.0, 5999.0, 6004.0, 110.0, is_closed=True)
+        await parquet.upsert_bars(
+            StorageDatasetKey("topstepx", True, CID_MES, "135m"),
+            [bar_135_0, bar_135_1],
+            root_symbol="MES",
+            now_utc=t_135_1_end,
+        )
+
+        auth = TopstepAuthService(settings, upstream_http)
+        engine = AlertEngine(scanner_enabled=True)
+        tg_client = TelegramClient(settings, tg_http)
+        svc = AlertService(
+            settings,
+            engine,
+            store,
+            tg_client,
+            auth,
+            parquet_store=parquet,
+            clock=clock,
+        )
+
+        rec_evt = AggregatedBarEvent(
+            CID_MES, True, "135m", bar_135_1, is_recovered_historical=True, root_symbol="MES"
+        )
+        live_evt = AggregatedBarEvent(
+            CID_MES, True, "135m", bar_135_1, is_recovered_historical=False, root_symbol="MES"
+        )
+        assert await svc.handle_bar_signal(rec_evt, tag="RECOVERED_HISTORICAL") == []
+        assert await svc.handle_bar_signal(live_evt, tag="RECOVERED_HISTORICAL") == []
+        assert await svc.handle_bar_signal(rec_evt, tag=None) == []
+        assert await svc.handle_bar_signal(live_evt, tag="SUPPRESSED") == []
+
+        svc.set_scanner_enabled(False)
+        assert await svc.handle_bar_signal(live_evt, tag=None) == []
+
+        assert await store.list_bt7h_signal_events() == []
+        assert await store.list_outbox_alerts() == []
+        assert engine.recovered_historical_skipped == 3
+        assert engine.suppressed_signals == 2
+    finally:
+        store.close()
+        await tg_http.aclose()
+        await upstream_http.aclose()

@@ -192,6 +192,7 @@ def create_app(
             sqlite_store,
             telegram_notifier,
             auth_service,
+            parquet_store=parquet_store,
             clock=clock,
         )
         live_feed_service = LiveFeedService(
@@ -206,6 +207,7 @@ def create_app(
             on_bar_signal=alert_service.handle_bar_signal,
             clock=clock,
         )
+        alert_service.set_on_scanner_toggled(live_feed_service.set_scanner_enabled)
         backtest_service = BacktestService(
             resolved_settings,
             parquet_store,

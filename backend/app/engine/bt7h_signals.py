@@ -1,0 +1,490 @@
+"""Pure 135m BT_7H Case 1-4 classifier, 4-TF snapshot builder, and Telegram formatter."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from app.engine.alert_engine import format_vn_timestamp
+from app.engine.bt7h import BT7HZone
+from app.engine.indicators import TrendMagicPoint, TrendMagicState, step_trend_magic
+from app.engine.instruments import infer_root_symbol
+from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import NY_TZ, bucket_bounds, normalize_timeframe
+
+BT7HCaseType = Literal[
+    "CASE_1_SUPER_REVERSE",
+    "CASE_2_STRONG_REVERSE",
+    "CASE_3_MEDIUM_REVERSE",
+    "CASE_4_WEAK_REVERSE",
+]
+BT7HSessionBucket = Literal["ASIA", "LONDON", "NY_RTH", "NY_PM"]
+
+BT7H_SESSION_BUCKET_VERSION = "ny_research_v1"
+BT7H_MTF_TIMEFRAMES: tuple[str, ...] = ("15m", "45m", "135m", "405m")
+BT7H_STRATEGY_ID = "bt7h_135m_revert"
+
+_CASE_SHORT_LABELS: dict[BT7HCaseType, str] = {
+    "CASE_1_SUPER_REVERSE": "Case 1",
+    "CASE_2_STRONG_REVERSE": "Case 2",
+    "CASE_3_MEDIUM_REVERSE": "Case 3",
+    "CASE_4_WEAK_REVERSE": "Case 4",
+}
+
+
+@dataclass(frozen=True)
+class BT7HTfSnapshot:
+    """Synchronized closed-bar Trend Magic (20,5,1.0) and Volume snapshot for one timeframe."""
+
+    timeframe: str
+    tm_value: float | None
+    tm_dir: Literal["BULL", "BEAR"] | None
+    tm_dist_ticks: float | None
+    tm_bars_since_flip: int | None
+    cci_20: float | None
+    atr_5: float | None
+    volume: float | None
+    vol_sma20: float | None
+    vol_ratio: float | None
+    bar_dir: Literal["BULL", "BEAR"] | None
+    source_bar_close_utc: int | None
+
+
+@dataclass(frozen=True)
+class BT7HMtfSnapshot:
+    """Multi-timeframe 15m/45m/135m/405m feature snapshot and trigger-candle context."""
+
+    by_timeframe: dict[str, BT7HTfSnapshot]
+    zone_width_ticks: float
+    sweep_depth_ticks: float
+    wick_ratio: float
+    body_ratio: float
+    ny_session_bucket: BT7HSessionBucket
+    session_bucket_version: str
+    quality_flags: dict[str, Any]
+    quality_flags_json: str
+
+
+def _validate_int_timestamp(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer Unix timestamp")
+    return value
+
+
+def _validate_tick_size(tick_size: float) -> float:
+    if isinstance(tick_size, bool) or not isinstance(tick_size, (int, float)):
+        raise ValueError(f"tick_size must be numeric, got {tick_size!r}")
+    tick_f = float(tick_size)
+    if not math.isfinite(tick_f) or tick_f <= 0.0:
+        raise ValueError(f"tick_size must be finite and > 0, got {tick_size!r}")
+    return tick_f
+
+
+def _format_price(value: float | None) -> str:
+    if value is None or not math.isfinite(value):
+        return "N/A"
+    return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+def _format_ny_timestamp(ts_utc: int) -> str:
+    ny_dt = datetime.fromtimestamp(ts_utc, tz=UTC).astimezone(NY_TZ)
+    tz_abbr = ny_dt.tzname() or "ET"
+    return f"{ny_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_abbr}"
+
+
+def classify_ny_research_session_bucket(ts_utc: int) -> BT7HSessionBucket:
+    """Classify trigger close UTC into half-open ny_research_v1 America/New_York buckets (D-03)."""
+    safe_ts = _validate_int_timestamp(ts_utc, "ts_utc")
+    ny_dt = datetime.fromtimestamp(safe_ts, tz=UTC).astimezone(NY_TZ)
+    minute_of_day = ny_dt.hour * 60 + ny_dt.minute
+    if minute_of_day >= 18 * 60:
+        return "ASIA"
+    if minute_of_day < 9 * 60 + 30:
+        return "LONDON"
+    if minute_of_day < 16 * 60:
+        return "NY_RTH"
+    return "NY_PM"
+
+
+def classify_bt7h_135m_case(
+    zone: BT7HZone,
+    prev_135m: OHLCVBar,
+    curr_135m: OHLCVBar,
+) -> BT7HCaseType | None:
+    """Classify closed 135m revert against an active BT_7H zone in strict 1->2->3->4 priority."""
+    if not isinstance(zone, BT7HZone):
+        raise ValueError("zone must be a BT7HZone")
+    if not isinstance(prev_135m, OHLCVBar):
+        raise ValueError("prev_135m must be an OHLCVBar")
+    if not isinstance(curr_135m, OHLCVBar):
+        raise ValueError("curr_135m must be an OHLCVBar")
+
+    if not prev_135m.is_closed or not curr_135m.is_closed:
+        return None
+    if prev_135m.time >= curr_135m.time:
+        raise ValueError(
+            f"prev_135m.time ({prev_135m.time}) must be strictly < "
+            f"curr_135m.time ({curr_135m.time})"
+        )
+
+    mid = float(zone.mid)
+    prev_close = float(prev_135m.close)
+    curr_open = float(curr_135m.open)
+    curr_high = float(curr_135m.high)
+    curr_low = float(curr_135m.low)
+    curr_close = float(curr_135m.close)
+
+    if zone.kind == "LOW":
+        if curr_low <= mid and curr_close > mid and curr_close > curr_open:
+            return "CASE_1_SUPER_REVERSE"
+        if curr_low <= mid and curr_close > mid and curr_close <= curr_open:
+            return "CASE_2_STRONG_REVERSE"
+        if prev_close < mid and curr_close > mid:
+            return "CASE_3_MEDIUM_REVERSE"
+        if prev_close < mid and curr_close > curr_open and curr_close <= mid:
+            return "CASE_4_WEAK_REVERSE"
+        return None
+
+    if zone.kind == "HIGH":
+        if curr_high >= mid and curr_close < mid and curr_close < curr_open:
+            return "CASE_1_SUPER_REVERSE"
+        if curr_high >= mid and curr_close < mid and curr_close >= curr_open:
+            return "CASE_2_STRONG_REVERSE"
+        if prev_close > mid and curr_close < mid:
+            return "CASE_3_MEDIUM_REVERSE"
+        if prev_close > mid and curr_close < curr_open and curr_close >= mid:
+            return "CASE_4_WEAK_REVERSE"
+        return None
+
+    raise ValueError(f"Unsupported zone.kind: {zone.kind!r}")
+
+
+def compute_bt7h_event_id(
+    *,
+    provider: str,
+    live_mode: bool,
+    contract_id: str,
+    calculation_version: str,
+    zone_id: str,
+    bar_135m_time_utc: int,
+) -> str:
+    """Compute deterministic event_id bt7h-evt-{sha256[:16]} for D-01 auditability."""
+    if not isinstance(live_mode, bool):
+        raise ValueError(f"live_mode must be a bool, got {type(live_mode).__name__}")
+    clean_provider = provider.strip().lower()
+    clean_contract = contract_id.strip().upper()
+    clean_version = calculation_version.strip()
+    clean_zone = zone_id.strip()
+    if not clean_provider or not clean_contract or not clean_version or not clean_zone:
+        raise ValueError(
+            "provider, contract_id, calculation_version, and zone_id must be non-empty"
+        )
+    safe_bar_time = _validate_int_timestamp(bar_135m_time_utc, "bar_135m_time_utc")
+
+    payload = json.dumps(
+        [
+            clean_provider,
+            live_mode,
+            clean_contract,
+            clean_version,
+            clean_zone,
+            safe_bar_time,
+        ],
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"bt7h-evt-{digest[:16]}"
+
+
+def _compute_single_tf_snapshot(
+    *,
+    tf: str,
+    bars: Sequence[OHLCVBar],
+    trigger_close_utc: int,
+    tick_size: float,
+    root_symbol: str | None,
+) -> tuple[BT7HTfSnapshot, dict[str, Any]]:
+    norm_tf = normalize_timeframe(tf)
+    dedup_by_time: dict[int, OHLCVBar] = {}
+    for bar in bars:
+        if not isinstance(bar, OHLCVBar) or not bar.is_closed:
+            continue
+        _, b_end = bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)
+        if b_end <= trigger_close_utc:
+            dedup_by_time[bar.time] = bar
+
+    causal_bars = [dedup_by_time[t] for t in sorted(dedup_by_time)]
+    flags: dict[str, Any] = {}
+
+    if not causal_bars:
+        flags[f"missing_{norm_tf}_bars"] = True
+        return (
+            BT7HTfSnapshot(
+                timeframe=norm_tf,
+                tm_value=None,
+                tm_dir=None,
+                tm_dist_ticks=None,
+                tm_bars_since_flip=None,
+                cci_20=None,
+                atr_5=None,
+                volume=None,
+                vol_sma20=None,
+                vol_ratio=None,
+                bar_dir=None,
+                source_bar_close_utc=None,
+            ),
+            flags,
+        )
+
+    state: TrendMagicState | None = None
+    last_point: TrendMagicPoint | None = None
+    last_flip_idx: int | None = None
+    tr_window: list[float] = []
+    prev_close: float | None = None
+
+    for idx, bar in enumerate(causal_bars):
+        high = float(bar.high)
+        low = float(bar.low)
+        close = float(bar.close)
+        tr_val = (
+            (high - low)
+            if prev_close is None
+            else max(high - low, abs(high - prev_close), abs(low - prev_close))
+        )
+        prev_close = close
+        tr_window.append(tr_val)
+        if len(tr_window) > 5:
+            tr_window.pop(0)
+
+        state, point = step_trend_magic(
+            state,
+            bar,
+            cci_period=20,
+            atr_period=5,
+            atr_multiplier=1.0,
+            use_typical_price=True,
+            atr_smoothing="sma",
+            reset_on_flip=False,
+        )
+        if point is not None:
+            last_point = point
+            if point.flipped:
+                last_flip_idx = idx
+
+    last_bar = causal_bars[-1]
+    _, source_close_utc = bucket_bounds(last_bar.time, norm_tf, root_symbol=root_symbol)
+    if norm_tf in {"15m", "45m", "135m"} and source_close_utc < trigger_close_utc:
+        flags[f"stale_{norm_tf}_bar"] = True
+
+    atr_5: float | None = None
+    if last_point is not None:
+        atr_5 = float(last_point.atr)
+    elif len(tr_window) == 5:
+        atr_5 = sum(tr_window) / 5.0
+
+    if last_point is not None:
+        tm_value: float | None = float(last_point.value)
+        tm_dir: Literal["BULL", "BEAR"] | None = "BULL" if last_point.is_bull else "BEAR"
+        tm_dist_ticks: float | None = (float(last_bar.close) - tm_value) / tick_size
+        cci_20: float | None = float(last_point.cci)
+        tm_bars_since_flip: int | None = (
+            (len(causal_bars) - 1) - last_flip_idx if last_flip_idx is not None else None
+        )
+    else:
+        tm_value = None
+        tm_dir = None
+        tm_dist_ticks = None
+        cci_20 = None
+        tm_bars_since_flip = None
+        flags[f"warmup_{norm_tf}_tm"] = True
+
+    volume = float(last_bar.volume)
+    bar_dir: Literal["BULL", "BEAR"] = (
+        "BULL" if float(last_bar.close) >= float(last_bar.open) else "BEAR"
+    )
+    if len(causal_bars) >= 20:
+        vol_sma20: float | None = sum(float(b.volume) for b in causal_bars[-20:]) / 20.0
+        vol_ratio: float | None = (volume / vol_sma20) if vol_sma20 > 0.0 else None
+    else:
+        vol_sma20 = None
+        vol_ratio = None
+        flags[f"warmup_{norm_tf}_vol_sma20"] = True
+
+    return (
+        BT7HTfSnapshot(
+            timeframe=norm_tf,
+            tm_value=tm_value,
+            tm_dir=tm_dir,
+            tm_dist_ticks=tm_dist_ticks,
+            tm_bars_since_flip=tm_bars_since_flip,
+            cci_20=cci_20,
+            atr_5=atr_5,
+            volume=volume,
+            vol_sma20=vol_sma20,
+            vol_ratio=vol_ratio,
+            bar_dir=bar_dir,
+            source_bar_close_utc=source_close_utc,
+        ),
+        flags,
+    )
+
+
+def build_mtf_feature_snapshot(
+    *,
+    bars_by_tf: Mapping[str, Sequence[OHLCVBar]],
+    zone: BT7HZone,
+    prev_135m: OHLCVBar,
+    curr_135m: OHLCVBar,
+    trigger_close_utc: int,
+    tick_size: float,
+    root_symbol: str | None,
+    extra_quality_flags: Mapping[str, Any] | None = None,
+) -> BT7HMtfSnapshot:
+    """Build synchronized causal 15m/45m/135m/405m features strictly <= trigger_close_utc.
+
+    `wick_ratio` measures the directional rejection wick relative to the candle range:
+    lower wick `(min(open, close) - low) / (high - low)` for `LOW` zones, and upper wick
+    `(high - max(open, close)) / (high - low)` for `HIGH` zones (0.0 on zero-range bars).
+    """
+    if not isinstance(zone, BT7HZone):
+        raise ValueError("zone must be a BT7HZone")
+    if not isinstance(prev_135m, OHLCVBar) or not isinstance(curr_135m, OHLCVBar):
+        raise ValueError("prev_135m and curr_135m must be OHLCVBar instances")
+    safe_trigger_close = _validate_int_timestamp(trigger_close_utc, "trigger_close_utc")
+    safe_tick = _validate_tick_size(tick_size)
+    eff_root = (
+        root_symbol.strip().upper()
+        if root_symbol and root_symbol.strip()
+        else infer_root_symbol(zone.contract_id)
+    )
+
+    normalized_bars: dict[str, Sequence[OHLCVBar]] = {}
+    for raw_tf, seq in bars_by_tf.items():
+        normalized_bars[normalize_timeframe(raw_tf)] = seq
+
+    by_timeframe: dict[str, BT7HTfSnapshot] = {}
+    quality_flags: dict[str, Any] = dict(extra_quality_flags) if extra_quality_flags else {}
+    for tf in BT7H_MTF_TIMEFRAMES:
+        tf_snap, tf_flags = _compute_single_tf_snapshot(
+            tf=tf,
+            bars=normalized_bars.get(tf, ()),
+            trigger_close_utc=safe_trigger_close,
+            tick_size=safe_tick,
+            root_symbol=eff_root,
+        )
+        by_timeframe[tf] = tf_snap
+        quality_flags.update(tf_flags)
+
+    zone_width_ticks = (float(zone.top) - float(zone.bot)) / safe_tick
+    curr_open = float(curr_135m.open)
+    curr_high = float(curr_135m.high)
+    curr_low = float(curr_135m.low)
+    curr_close = float(curr_135m.close)
+
+    if zone.kind == "LOW":
+        sweep_depth_ticks = max(0.0, (float(zone.mid) - curr_low) / safe_tick)
+        rejection_wick = max(0.0, min(curr_open, curr_close) - curr_low)
+    else:
+        sweep_depth_ticks = max(0.0, (curr_high - float(zone.mid)) / safe_tick)
+        rejection_wick = max(0.0, curr_high - max(curr_open, curr_close))
+
+    candle_range = curr_high - curr_low
+    if candle_range <= 0.0:
+        wick_ratio = 0.0
+        body_ratio = 0.0
+    else:
+        wick_ratio = rejection_wick / candle_range
+        body_ratio = abs(curr_close - curr_open) / candle_range
+
+    ny_session_bucket = classify_ny_research_session_bucket(safe_trigger_close)
+    quality_flags_json = json.dumps(
+        quality_flags,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+    return BT7HMtfSnapshot(
+        by_timeframe=by_timeframe,
+        zone_width_ticks=zone_width_ticks,
+        sweep_depth_ticks=sweep_depth_ticks,
+        wick_ratio=wick_ratio,
+        body_ratio=body_ratio,
+        ny_session_bucket=ny_session_bucket,
+        session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+        quality_flags=quality_flags,
+        quality_flags_json=quality_flags_json,
+    )
+
+
+def format_bt7h_telegram_message(
+    *,
+    event_id: str,
+    symbol: str | None,
+    contract_id: str,
+    live_mode: bool,
+    zone: BT7HZone,
+    case_type: BT7HCaseType,
+    curr_135m: OHLCVBar,
+    trigger_close_utc: int,
+    snapshot: BT7HMtfSnapshot,
+) -> str:
+    """Format a concise, secret-free BT_7H 135m revert Telegram notification (D-01)."""
+    clean_contract = contract_id.strip().upper()
+    clean_symbol = (
+        symbol.strip().upper()
+        if symbol and symbol.strip()
+        else infer_root_symbol(clean_contract)
+    )
+    symbol_label = (
+        f"{clean_symbol} ({clean_contract})"
+        if clean_symbol and clean_symbol != clean_contract
+        else clean_contract
+    )
+    mode_label = "LIVE" if live_mode else "SIM"
+    zone_label = f"BT_7H_{zone.kind}"
+    short_case = _CASE_SHORT_LABELS[case_type]
+
+    tm_parts: list[str] = []
+    for tf in BT7H_MTF_TIMEFRAMES:
+        tf_snap = snapshot.by_timeframe.get(tf)
+        if tf_snap is None or tf_snap.tm_dir is None or tf_snap.tm_value is None:
+            tm_parts.append(f"{tf}: N/A")
+        else:
+            tm_parts.append(f"{tf}: {tf_snap.tm_dir}({_format_price(tf_snap.tm_value)})")
+
+    ny_str = _format_ny_timestamp(trigger_close_utc)
+    vn_str = format_vn_timestamp(trigger_close_utc)
+
+    lines = [
+        f"[{mode_label}] {zone_label} {short_case} ({case_type}) | {symbol_label}",
+        (
+            f"Zone: {_format_price(zone.bot)} - {_format_price(zone.top)} "
+            f"(50% mid: {_format_price(zone.mid)}) | 135m Close: {_format_price(curr_135m.close)}"
+        ),
+        f"TM(20,5,1): {' | '.join(tm_parts)}",
+        f"Session: {snapshot.ny_session_bucket} | NY: {ny_str} | VN: {vn_str}",
+        f"Event: {event_id}",
+    ]
+    return "\n".join(lines)
+
+
+__all__ = [
+    "BT7H_MTF_TIMEFRAMES",
+    "BT7H_SESSION_BUCKET_VERSION",
+    "BT7H_STRATEGY_ID",
+    "BT7HCaseType",
+    "BT7HMtfSnapshot",
+    "BT7HSessionBucket",
+    "BT7HTfSnapshot",
+    "build_mtf_feature_snapshot",
+    "classify_bt7h_135m_case",
+    "classify_ny_research_session_bucket",
+    "compute_bt7h_event_id",
+    "format_bt7h_telegram_message",
+]
