@@ -3451,6 +3451,13 @@ class LiveFeedService:
                     )
         return effective_evt
 
+    def _signal_tag_for_contract(self, contract_id: str) -> str | None:
+        return (
+            None
+            if (self.live_alerts_enabled and self.is_contract_live_alerts_enabled(contract_id))
+            else "SUPPRESSED"
+        )
+
     async def _persist_and_signal_events(
         self,
         events: Sequence[AggregatedBarEvent],
@@ -3496,14 +3503,7 @@ class LiveFeedService:
             )
             for effective_evt in signal_order:
                 self._ensure_generation(expected_gen)
-                tag = (
-                    None
-                    if (
-                        self.live_alerts_enabled
-                        and self.is_contract_live_alerts_enabled(effective_evt.contract_id)
-                    )
-                    else "SUPPRESSED"
-                )
+                tag = self._signal_tag_for_contract(effective_evt.contract_id)
                 await self._emit_signal(effective_evt, tag)
                 if effective_evt.timeframe == "135m" and tag is None:
                     c_state = self._contracts.get(effective_evt.contract_id)
@@ -3518,6 +3518,8 @@ class LiveFeedService:
 
         for open_evt in open_events:
             self._ensure_generation(expected_gen)
+            tag = self._signal_tag_for_contract(open_evt.contract_id)
+            await self._emit_signal(open_evt, tag)
             if broadcast and self._broadcaster is not None:
                 self._ensure_generation(expected_gen)
                 self._broadcaster.publish_bar(open_evt)

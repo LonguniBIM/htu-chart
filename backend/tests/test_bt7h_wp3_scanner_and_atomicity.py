@@ -14,7 +14,7 @@ import pytest
 from argon2 import PasswordHasher
 
 from app.config import Settings
-from app.engine.alert_engine import AlertEngine
+from app.engine.alert_engine import AlertCandidate, AlertEngine
 from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
 from app.engine.bt7h import BT7H_CALCULATION_VERSION, compute_bt7h_zones
 from app.engine.bt7h_signals import (
@@ -2073,17 +2073,33 @@ async def test_wp3_resolve_scanner_aborts_when_mode_or_gen_changes_on_hub_lock(
             await auth.login("alice", "key", live=False)
             await live_feed.start()
             try:
+                # Sub-scenario 1: ONLY _generation bumps while waiting on _hub_lifecycle_lock
+                # (auth.live remains False).
+                search_done.clear()
                 async with live_feed._hub_lifecycle_lock:
-                    resolve_task = asyncio.create_task(
+                    resolve_gen_task = asyncio.create_task(
+                        live_feed.resolve_and_register_scanner_contracts(live_mode=False)
+                    )
+                    await search_done.wait()
+                    await asyncio.sleep(0)
+                    live_feed._bump_generation_and_cancel_live_tasks()
+
+                assert await resolve_gen_task == {}
+                assert update_calls == []
+                assert live_feed.active_contracts == ()
+
+                # Sub-scenario 2: ONLY auth.live changes while waiting on _hub_lifecycle_lock
+                # (_generation stays unchanged).
+                search_done.clear()
+                async with live_feed._hub_lifecycle_lock:
+                    resolve_mode_task = asyncio.create_task(
                         live_feed.resolve_and_register_scanner_contracts(live_mode=False)
                     )
                     await search_done.wait()
                     await asyncio.sleep(0)
                     await auth.login("alice", "key", live=True)
-                    live_feed._bump_generation_and_cancel_live_tasks()
 
-                res = await resolve_task
-                assert res == {}
+                assert await resolve_mode_task == {}
                 assert update_calls == []
                 assert live_feed.active_contracts == ()
             finally:
@@ -2178,5 +2194,267 @@ async def test_wp3_second_trigger_while_first_outbox_pending_claims_zero_extra_o
         finally:
             await tg_http.aclose()
             await up_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_provisional_tick_reaches_alert_engine_without_bt7h_signal(
+    tmp_path: Path,
+) -> None:
+    """Contract: P1-001 dispatches provisional ticks to AlertEngine while BT_7H ignores them.
+
+    Defect caught: Dropping await self._emit_signal(open_evt, tag) on provisional bar updates.
+    """
+    cid = "CON.F.US.MES.Z26"
+    b0 = _et_ts(2026, 11, 2, 18, 0)
+    _, b1 = bucket_bounds(b0, "405m", root_symbol="MES")
+    _, b2 = bucket_bounds(b1, "405m", root_symbol="MES")
+    t135_0 = b2
+    _, t135_1 = bucket_bounds(t135_0, "135m", root_symbol="MES")
+    clock = _MutableClock(t135_1 + 30)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-prov-secret",
+        telegram_chat_id="-10011223344",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "405m"),
+            [
+                OHLCVBar(b0, 6010.0, 6011.0, 5989.0, 5990.0, 100.0, is_closed=True),
+                OHLCVBar(b1, 5992.0, 6011.0, 5991.0, 6010.0, 100.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "135m"),
+            [OHLCVBar(t135_0, 6008.0, 6009.0, 6001.0, 6002.0, 50.0, is_closed=True)],
+            root_symbol="MES",
+        )
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            rest = TopstepRestClient(settings, auth, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            seen_provisional: list[str] = []
+
+            def eval_prov(evt: AggregatedBarEvent) -> list[AlertCandidate]:
+                if not evt.bar.is_closed and evt.timeframe == "135m":
+                    seen_provisional.append(f"{evt.timeframe}:{evt.bar.close}")
+                    return [
+                        AlertCandidate(
+                            strategy_id="prov-strategy",
+                            strategy_version="1",
+                            live_mode=evt.live_mode,
+                            contract_id=evt.contract_id,
+                            root_symbol=evt.root_symbol,
+                            timeframe=evt.timeframe,
+                            bar_time=evt.bar.time,
+                            direction="LONG",
+                            reason="Provisional intrabar test",
+                        )
+                    ]
+                return []
+
+            engine.register_evaluator("prov-strategy", eval_prov, allow_provisional=True)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                TelegramClient(settings, tg_http),
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            agg = BarAggregator(timeframes=("1m", "15m", "45m", "135m", "405m"))
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                aggregator=agg,
+                recovery_timeframes=("1m", "15m", "45m", "135m", "405m"),
+                on_bar_signal=alert_svc.handle_bar_signal,
+                clock=clock,
+            )
+            await svc.set_active_contracts([cid], live_mode=False)
+            svc._transition_all_contracts("LIVE", broadcast=False)
+
+            # Intrabar tick crosses below mid=6000 and sits above mid at 6004 -> provisional 135m.
+            svc.handle_hub_event(
+                SignalRTickEvent(cid, False, t135_1 + 10, 5998.0, 2.0, "GatewayTrade", 1.0)
+            )
+            svc.handle_hub_event(
+                SignalRTickEvent(cid, False, t135_1 + 20, 6004.0, 2.0, "GatewayTrade", 2.0)
+            )
+            await svc.flush_pending_tasks()
+
+            assert seen_provisional
+            assert await sqlite_store.list_bt7h_signal_events(contract_id=cid) == []
+            assert svc.get_status_snapshot()["contracts"][cid]["last_135m_close_utc"] is None
+            outbox_rows = await sqlite_store.list_outbox_alerts()
+            assert len(outbox_rows) == 1
+            assert outbox_rows[0].strategy_id == "prov-strategy"
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_wp3_concurrent_zone_claim_gather_and_idempotent_resend(
+    tmp_path: Path,
+) -> None:
+    """Contract: Concurrent asyncio.gather claim on one zone wins once & resends idempotently.
+
+    Defect caught: Race allowing two concurrent triggers on one zone to enqueue two outboxes.
+    """
+    cid = "CON.F.US.MES.Z26"
+    b0 = _et_ts(2026, 11, 2, 18, 0)
+    _, b1 = bucket_bounds(b0, "405m", root_symbol="MES")
+    _, b2 = bucket_bounds(b1, "405m", root_symbol="MES")
+    zones = compute_bt7h_zones(
+        [
+            OHLCVBar(b0, 6010.0, 6011.0, 5989.0, 5990.0, 100.0, is_closed=True),
+            OHLCVBar(b1, 5992.0, 6011.0, 5991.0, 6010.0, 100.0, is_closed=True),
+        ],
+        live_mode=True,
+        contract_id=cid,
+        root_symbol="MES",
+    )
+    low_zone = next(z for z in zones if z.kind == "LOW")
+    t135_1 = b2
+    _, t135_1_end = bucket_bounds(t135_1, "135m", root_symbol="MES")
+    t135_2 = t135_1_end
+    _, t135_2_end = bucket_bounds(t135_2, "135m", root_symbol="MES")
+
+    prev_bar = OHLCVBar(b1, 6003.0, 6005.0, 6001.0, 6002.0, 50.0, is_closed=True)
+    curr_1 = OHLCVBar(t135_1, 6002.0, 6005.0, 5999.0, 6004.0, 60.0, is_closed=True)
+    curr_2 = OHLCVBar(t135_2, 6003.0, 6004.0, 5998.0, 6003.5, 65.0, is_closed=True)
+
+    snap_1 = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": [prev_bar, curr_1], "405m": []},
+        zone=low_zone,
+        prev_135m=prev_bar,
+        curr_135m=curr_1,
+        trigger_close_utc=t135_1_end,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    snap_2 = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": [curr_1, curr_2], "405m": []},
+        zone=low_zone,
+        prev_135m=curr_1,
+        curr_135m=curr_2,
+        trigger_close_utc=t135_2_end,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    evt_id_1 = compute_bt7h_event_id(
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        zone_id=low_zone.zone_id,
+        bar_135m_time_utc=curr_1.time,
+    )
+    evt_id_2 = compute_bt7h_event_id(
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        zone_id=low_zone.zone_id,
+        bar_135m_time_utc=curr_2.time,
+    )
+
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        r1, r2 = await asyncio.gather(
+            sqlite_store.record_bt7h_live_event_and_claim_outbox(
+                event_id=evt_id_1,
+                provider="topstepx",
+                live_mode=True,
+                symbol="MES",
+                contract_id=cid,
+                zone=low_zone,
+                case_type="CASE_1_SUPER_REVERSE",
+                curr_135m=curr_1,
+                bar_135m_close_utc=t135_1_end,
+                snapshot=snap_1,
+                strategy_id=BT7H_STRATEGY_ID,
+                strategy_version=BT7H_CALCULATION_VERSION,
+                direction="LONG",
+                payload_text="Concurrent claim 1",
+                created_at_utc=t135_1_end,
+                expires_at_utc=t135_1_end + 90,
+            ),
+            sqlite_store.record_bt7h_live_event_and_claim_outbox(
+                event_id=evt_id_2,
+                provider="topstepx",
+                live_mode=True,
+                symbol="MES",
+                contract_id=cid,
+                zone=low_zone,
+                case_type="CASE_2_STRONG_REVERSE",
+                curr_135m=curr_2,
+                bar_135m_close_utc=t135_2_end,
+                snapshot=snap_2,
+                strategy_id=BT7H_STRATEGY_ID,
+                strategy_version=BT7H_CALCULATION_VERSION,
+                direction="LONG",
+                payload_text="Concurrent claim 2",
+                created_at_utc=t135_2_end,
+                expires_at_utc=t135_2_end + 90,
+            ),
+        )
+        assert {r1.claimed_first_in_zone, r2.claimed_first_in_zone} == {True, False}
+        outbox_rows = await sqlite_store.list_outbox_alerts()
+        assert len(outbox_rows) == 1
+        assert len(await sqlite_store.list_bt7h_signal_events(contract_id=cid)) == 2
+        with sqlite_store._lock:
+            claims = (
+                sqlite_store._ensure_conn_locked()
+                .execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims")
+                .fetchone()[0]
+            )
+        assert claims == 1
+
+        # Idempotent resend of evt_id_1 produces zero duplicate outbox/event rows.
+        resend = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id_1,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=low_zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=curr_1,
+            bar_135m_close_utc=t135_1_end,
+            snapshot=snap_1,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="LONG",
+            payload_text="Concurrent claim 1",
+            created_at_utc=t135_1_end,
+            expires_at_utc=t135_1_end + 90,
+        )
+        assert resend.outbox_result is not None
+        assert resend.outbox_result.inserted is False
+        assert resend.event.event_id == evt_id_1
+        assert len(await sqlite_store.list_outbox_alerts()) == 1
+        assert len(await sqlite_store.list_bt7h_signal_events(contract_id=cid)) == 2
     finally:
         sqlite_store.close()
