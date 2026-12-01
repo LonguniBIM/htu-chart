@@ -13,7 +13,7 @@ import threading
 import uuid
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -79,6 +79,7 @@ _CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
 _DEFAULT_HORIZON_LOOKAHEAD_SEC = 7 * 86400
 _DEFAULT_CANONICAL_PREFIX_DAYS = 90
 _MIN_CANONICAL_PREFIX_405M_BARS = 20
+_DEFAULT_MAX_CANONICAL_HTF_BARS = 20_000
 _DEFAULT_MAX_QUEUED_JOBS = 8
 _DEFAULT_MAX_JOBS_RETAINED = 64
 _DEFAULT_MAX_SPAN_DAYS = 365
@@ -203,6 +204,33 @@ def _check_stop(stop_event: threading.Event | None) -> None:
         raise _ScanAbortedError("BT_7H scan worker aborted")
 
 
+async def _run_cancellable_awaitable[T](
+    coro_factory: Callable[[], Coroutine[Any, Any, T]],
+    *,
+    stop_event: threading.Event,
+    deadline_monotonic: float | None = None,
+) -> T:
+    """Run an async/threaded operation and always join it on timeout or cancellation."""
+    loop = asyncio.get_running_loop()
+    remaining: float | None = None
+    if deadline_monotonic is not None:
+        remaining = deadline_monotonic - loop.time()
+        if remaining <= 0.0:
+            stop_event.set()
+            raise TimeoutError("BT_7H operation timed out before dispatch")
+
+    task = asyncio.create_task(coro_factory())
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        stop_event.set()
+        with contextlib.suppress(BaseException):
+            await task
+        if isinstance(exc, TimeoutError):
+            raise TimeoutError("BT_7H worker operation exceeded deadline") from exc
+        raise
+
+
 async def _run_cancellable_thread[T](
     fn: Callable[[], T],
     *,
@@ -210,24 +238,11 @@ async def _run_cancellable_thread[T](
     deadline_monotonic: float | None = None,
 ) -> T:
     """Run CPU-bound work in a thread and always join it on timeout or cancellation."""
-    loop = asyncio.get_running_loop()
-    remaining: float | None = None
-    if deadline_monotonic is not None:
-        remaining = deadline_monotonic - loop.time()
-        if remaining <= 0.0:
-            stop_event.set()
-            raise TimeoutError("BT_7H operation timed out before thread dispatch")
-
-    thread_task = asyncio.create_task(asyncio.to_thread(fn))
-    try:
-        return await asyncio.wait_for(asyncio.shield(thread_task), timeout=remaining)
-    except (TimeoutError, asyncio.CancelledError) as exc:
-        stop_event.set()
-        with contextlib.suppress(BaseException):
-            await thread_task
-        if isinstance(exc, TimeoutError):
-            raise TimeoutError("BT_7H worker thread exceeded deadline") from exc
-        raise
+    return await _run_cancellable_awaitable(
+        lambda: asyncio.to_thread(fn),
+        stop_event=stop_event,
+        deadline_monotonic=deadline_monotonic,
+    )
 
 
 @dataclass(frozen=True)
@@ -963,6 +978,7 @@ class Bt7hDatasetService:
         max_jobs_retained: int = _DEFAULT_MAX_JOBS_RETAINED,
         max_span_days: int = _DEFAULT_MAX_SPAN_DAYS,
         max_15m_bars: int = _DEFAULT_MAX_15M_BARS,
+        max_canonical_htf_bars: int = _DEFAULT_MAX_CANONICAL_HTF_BARS,
         canonical_prefix_days: int = _DEFAULT_CANONICAL_PREFIX_DAYS,
         job_timeout_sec: float = _DEFAULT_JOB_TIMEOUT_SEC,
         zones_timeout_sec: float = _DEFAULT_ZONES_TIMEOUT_SEC,
@@ -977,6 +993,7 @@ class Bt7hDatasetService:
         self._max_jobs_retained = max(1, int(max_jobs_retained))
         self._max_span_days = max(1, int(max_span_days))
         self._max_15m_bars = max(10, int(max_15m_bars))
+        self._max_canonical_htf_bars = max(100, int(max_canonical_htf_bars))
         self._canonical_prefix_days = max(1, int(canonical_prefix_days))
         self._job_timeout_sec = max(0.05, float(job_timeout_sec))
         self._zones_timeout_sec = max(0.05, float(zones_timeout_sec))
@@ -1182,7 +1199,7 @@ class Bt7hDatasetService:
             raise Bt7hScanJobNotFoundError(f"BT_7H scan job {job_id!r} not found")
         return job
 
-    def _prefix_start_for(self, anchor_ts: int) -> int:
+    def _backfill_prefix_start_for(self, anchor_ts: int) -> int:
         raw_start = anchor_ts - self._canonical_prefix_days * 86400
         if raw_start <= DEFAULT_MIN_BAR_TIMESTAMP:
             return DEFAULT_MIN_BAR_TIMESTAMP
@@ -1196,32 +1213,57 @@ class Bt7hDatasetService:
         if tf == "5m":
             return self._max_15m_bars * 3 + 1
         if tf == "45m":
-            return max(64, self._max_15m_bars // 3 + 64)
+            return max(self._max_canonical_htf_bars * 3, self._max_15m_bars // 3 + 64) + 1
         if tf == "135m":
-            return max(64, self._max_15m_bars // 9 + 64)
-        return max(64, self._max_15m_bars // 27 + 64)
+            return max(self._max_canonical_htf_bars, self._max_15m_bars // 9 + 64) + 1
+        return self._max_canonical_htf_bars + 1
 
-    async def _read_bounded_raw_bars(
+    async def _read_bounded_slice(
         self,
         key: StorageDatasetKey,
         *,
-        prefix_start_ts: int,
-        horizon_close_utc: int,
-    ) -> tuple[list[OHLCVBar], list[tuple[int, int]]]:
-        raw_bars = await self._parquet.read_bars(
+        start_ts: int,
+        end_ts: int,
+        limit: int,
+        deadline_monotonic: float | None = None,
+    ) -> list[OHLCVBar]:
+        if start_ts > end_ts:
+            return []
+        coro = self._parquet.read_bars(
             key,
-            start_ts=prefix_start_ts,
-            end_ts=horizon_close_utc,
+            start_ts=start_ts,
+            end_ts=end_ts,
             include_provisional=False,
-            limit=self._tf_read_limit(key.timeframe),
+            limit=limit,
         )
-        cov_rows = await self._sqlite.get_coverage_intervals(key)
-        defective_ranges = [
+        if deadline_monotonic is not None:
+            rem = deadline_monotonic - asyncio.get_running_loop().time()
+            if rem <= 0.0:
+                raise TimeoutError("BT_7H data load exceeded deadline")
+            return await asyncio.wait_for(coro, timeout=rem)
+        return await coro
+
+    async def _read_defective_ranges(
+        self,
+        key: StorageDatasetKey,
+        *,
+        deadline_monotonic: float | None = None,
+    ) -> tuple[list[tuple[int, int]], bool]:
+        coro = self._sqlite.get_coverage_intervals(key)
+        if deadline_monotonic is not None:
+            rem = deadline_monotonic - asyncio.get_running_loop().time()
+            if rem <= 0.0:
+                raise TimeoutError("BT_7H coverage load exceeded deadline")
+            cov_rows = await asyncio.wait_for(coro, timeout=rem)
+        else:
+            cov_rows = await coro
+        defective = [
             (cov.start_ts, cov.end_ts)
             for cov in cov_rows
             if cov.status in DEFECTIVE_COVERAGE_STATUSES
         ]
-        return raw_bars, defective_ranges
+        has_truncated = any(cov.status == "TRUNCATED" for cov in cov_rows)
+        return defective, has_truncated
 
     @staticmethod
     def _merge_tf_bars_sync(
@@ -1262,7 +1304,6 @@ class Bt7hDatasetService:
         contract_id: str,
         live_mode: bool,
         root_symbol: str,
-        prefix_start_ts: int,
         horizon_close_utc: int,
         target_start_ts: int | None = None,
         target_end_ts: int | None = None,
@@ -1278,55 +1319,120 @@ class Bt7hDatasetService:
         tfs_to_read = ("1m", "5m", "15m", "45m", "135m", "405m")
         raw_by_tf: dict[str, list[OHLCVBar]] = {}
         defective_by_tf: dict[str, list[tuple[int, int]]] = {}
-        loop = asyncio.get_running_loop()
+        prefix_truncated = False
 
-        for tf in tfs_to_read:
+        # 1. Validate target window bar limits BEFORE reading prefix/horizon or resampling (P1-003).
+        pre_read_target: dict[str, list[OHLCVBar]] = {}
+        if target_start_ts is not None and target_end_ts is not None:
+            for check_tf, max_allowed in (
+                ("15m", self._max_15m_bars),
+                ("1m", self._max_15m_bars * 15),
+            ):
+                _check_stop(stop_event)
+                key = StorageDatasetKey("topstepx", live_mode, contract_id, check_tf)
+                target_bars = await self._read_bounded_slice(
+                    key,
+                    start_ts=target_start_ts,
+                    end_ts=target_end_ts,
+                    limit=max_allowed + 1,
+                    deadline_monotonic=deadline_monotonic,
+                )
+                if len(target_bars) > max_allowed:
+                    raise ValueError(
+                        f"Scan window contains >{max_allowed} {check_tf} bars, "
+                        f"exceeding max_{check_tf}_bars={max_allowed}"
+                    )
+                pre_read_target[check_tf] = target_bars
+
+        # 2. Load canonical HTF history (405m/135m/45m) from earliest cache timestamp (P1-001).
+        for tf in ("405m", "135m", "45m"):
             _check_stop(stop_event)
             key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
-            coro = self._read_bounded_raw_bars(
+            read_limit = self._tf_read_limit(tf)
+            cap = read_limit - 1
+            bars = await self._read_bounded_slice(
                 key,
-                prefix_start_ts=prefix_start_ts,
-                horizon_close_utc=horizon_close_utc,
+                start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
+                end_ts=horizon_close_utc,
+                limit=read_limit,
+                deadline_monotonic=deadline_monotonic,
             )
-            if deadline_monotonic is not None:
-                rem = deadline_monotonic - loop.time()
-                if rem <= 0.0:
-                    raise TimeoutError("BT_7H data load exceeded deadline")
-                bars, defective = await asyncio.wait_for(coro, timeout=rem)
-            else:
-                bars, defective = await coro
-            raw_by_tf[tf] = bars
-            defective_by_tf[tf] = defective
-
-        # Enforce bar limits BEFORE filtering or resampling so oversized windows fail fast.
-        if target_start_ts is not None and target_end_ts is not None:
-            in_win_15m = sum(
-                1 for b in raw_by_tf["15m"] if target_start_ts <= b.time <= target_end_ts
-            )
-            if in_win_15m > self._max_15m_bars:
-                raise ValueError(
-                    f"Scan window contains {in_win_15m} 15m bars, "
-                    f"exceeding max_15m_bars={self._max_15m_bars}"
-                )
-            in_win_1m = sum(
-                1 for b in raw_by_tf["1m"] if target_start_ts <= b.time <= target_end_ts
-            )
-            if in_win_1m > self._max_15m_bars * 15:
-                raise ValueError(
-                    f"Scan window contains {in_win_1m} 1m bars, "
-                    f"exceeding max_1m_bars={self._max_15m_bars * 15}"
-                )
-
-        prefix_truncated = False
-        cap_by_tf = {
-            "15m": self._max_15m_bars,
-            "1m": self._max_15m_bars * 15,
-            "5m": self._max_15m_bars * 3,
-        }
-        for tf, cap in cap_by_tf.items():
-            if len(raw_by_tf[tf]) > cap:
-                raw_by_tf[tf] = raw_by_tf[tf][-cap:]
+            if len(bars) > cap:
+                bars = bars[-cap:]
                 prefix_truncated = True
+            raw_by_tf[tf] = bars
+            defective, has_trunc = await self._read_defective_ranges(
+                key, deadline_monotonic=deadline_monotonic
+            )
+            defective_by_tf[tf] = defective
+            if has_trunc and tf == "405m":
+                prefix_truncated = True
+
+        # 3. Load LTF bars (15m/5m/1m), keeping target+horizon intact when capping prefix.
+        for tf in ("15m", "5m", "1m"):
+            _check_stop(stop_event)
+            key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
+            read_limit = self._tf_read_limit(tf)
+            cap = read_limit - 1
+            if target_start_ts is not None and target_end_ts is not None:
+                target_bars = (
+                    pre_read_target[tf]
+                    if tf in pre_read_target
+                    else await self._read_bounded_slice(
+                        key,
+                        start_ts=target_start_ts,
+                        end_ts=target_end_ts,
+                        limit=read_limit,
+                        deadline_monotonic=deadline_monotonic,
+                    )
+                )
+                horizon_bars = (
+                    await self._read_bounded_slice(
+                        key,
+                        start_ts=target_end_ts + 1,
+                        end_ts=horizon_close_utc,
+                        limit=read_limit,
+                        deadline_monotonic=deadline_monotonic,
+                    )
+                    if horizon_close_utc > target_end_ts
+                    else []
+                )
+                prefix_bars = (
+                    await self._read_bounded_slice(
+                        key,
+                        start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
+                        end_ts=target_start_ts - 1,
+                        limit=read_limit,
+                        deadline_monotonic=deadline_monotonic,
+                    )
+                    if target_start_ts > DEFAULT_MIN_BAR_TIMESTAMP
+                    else []
+                )
+                rem_after_target = max(0, cap - len(target_bars))
+                if len(horizon_bars) > rem_after_target:
+                    horizon_bars = horizon_bars[:rem_after_target]
+                rem_prefix = max(0, cap - len(target_bars) - len(horizon_bars))
+                if len(prefix_bars) > rem_prefix:
+                    prefix_bars = prefix_bars[-rem_prefix:] if rem_prefix > 0 else []
+                    prefix_truncated = True
+                raw_by_tf[tf] = [*prefix_bars, *target_bars, *horizon_bars]
+            else:
+                bars = await self._read_bounded_slice(
+                    key,
+                    start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
+                    end_ts=horizon_close_utc,
+                    limit=read_limit,
+                    deadline_monotonic=deadline_monotonic,
+                )
+                if len(bars) > cap:
+                    bars = bars[-cap:]
+                    prefix_truncated = True
+                raw_by_tf[tf] = bars
+
+            defective, _ = await self._read_defective_ranges(
+                key, deadline_monotonic=deadline_monotonic
+            )
+            defective_by_tf[tf] = defective
 
         flags: dict[str, Any] = {}
         for tf in ("405m", "135m", "45m", "15m"):
@@ -1433,11 +1539,10 @@ class Bt7hDatasetService:
         if max_horizon_end < start_ts:
             max_horizon_end = min(now_utc, end_ts + _DEFAULT_HORIZON_LOOKAHEAD_SEC)
 
-        prefix_start_ts = self._prefix_start_for(start_ts)
-
         if backfill:
             if self._history_service is None:
                 raise RuntimeError("HistoryBackfillService is not configured for backfill=True")
+            backfill_prefix_start = self._backfill_prefix_start_for(start_ts)
             rem = eff_deadline - loop.time()
             if rem <= 0.0:
                 raise TimeoutError("Historical scan timed out before backfill")
@@ -1446,7 +1551,7 @@ class Bt7hDatasetService:
                     contract_id=contract_id,
                     live=live_mode,
                     timeframe="15m",
-                    start_ts=prefix_start_ts,
+                    start_ts=backfill_prefix_start,
                     end_ts=max(end_ts, max_horizon_end),
                     include_partial=False,
                     root_symbol=root_symbol,
@@ -1461,7 +1566,6 @@ class Bt7hDatasetService:
                 contract_id=contract_id,
                 live_mode=live_mode,
                 root_symbol=root_symbol,
-                prefix_start_ts=prefix_start_ts,
                 horizon_close_utc=max_horizon_end,
                 target_start_ts=start_ts,
                 target_end_ts=end_ts,
@@ -1471,14 +1575,13 @@ class Bt7hDatasetService:
         )
 
         bars_405m = merged_by_tf["405m"]
+        start_405_bucket = bucket_open_utc(start_ts, "405m")
         prior_405_count = sum(1 for b in bars_405m if b.time < start_ts)
-        if prior_405_count < _MIN_CANONICAL_PREFIX_405M_BARS:
-            prefix_truncated = True
-
-        cov_405 = await self._sqlite.get_coverage_intervals(
-            StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
-        )
-        if any(cov.status == "TRUNCATED" for cov in cov_405):
+        if (
+            not bars_405m
+            or bars_405m[0].time >= start_405_bucket
+            or prior_405_count < _MIN_CANONICAL_PREFIX_405M_BARS
+        ):
             prefix_truncated = True
 
         if prefix_truncated:
@@ -1510,13 +1613,14 @@ class Bt7hDatasetService:
         for offset in range(0, len(evaluated), self._write_batch_size):
             if self._stopping or eff_stop.is_set():
                 break
-            rem = eff_deadline - loop.time()
-            if rem <= 0.0:
-                raise TimeoutError("Historical scan timed out during SQLite batch writes")
             chunk = evaluated[offset : offset + self._write_batch_size]
-            res = await asyncio.wait_for(
-                self._sqlite.upsert_bt7h_historical_events_batch(chunk),
-                timeout=rem,
+            res = await _run_cancellable_awaitable(
+                lambda chunk=chunk: self._sqlite.upsert_bt7h_historical_events_batch(
+                    chunk,
+                    stop_event=eff_stop,
+                ),
+                stop_event=eff_stop,
+                deadline_monotonic=eff_deadline,
             )
             total_inserted += res.inserted
             total_updated += res.updated
@@ -1697,7 +1801,6 @@ class Bt7hDatasetService:
         horizon_405_end = latest_closed_bucket_end_utc(
             eff_as_of, "405m", root_symbol=resolved_root
         )
-        prefix_start_ts = self._prefix_start_for(horizon_405_end)
         deadline = asyncio.get_running_loop().time() + self._zones_timeout_sec
         stop_event = threading.Event()
         async with self._zones_semaphore:
@@ -1706,17 +1809,11 @@ class Bt7hDatasetService:
                     contract_id=clean_contract,
                     live_mode=live_mode,
                     root_symbol=resolved_root,
-                    prefix_start_ts=prefix_start_ts,
                     horizon_close_utc=horizon_405_end,
                     stop_event=stop_event,
                     deadline_monotonic=deadline,
                 )
             )
-            cov_405 = await self._sqlite.get_coverage_intervals(
-                StorageDatasetKey("topstepx", live_mode, clean_contract, "405m")
-            )
-            if any(cov.status == "TRUNCATED" for cov in cov_405):
-                prefix_truncated = True
             if prefix_truncated:
                 flags["prefix_truncated"] = True
 

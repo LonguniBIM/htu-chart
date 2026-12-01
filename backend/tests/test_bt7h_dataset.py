@@ -39,7 +39,6 @@ from app.engine.session_calendar import (
 from app.main import create_app
 from app.services import bt7h_dataset_service as dataset_mod
 from app.services.bt7h_dataset_service import (
-    BT7H_CSV_COLUMNS,
     Bt7hDatasetService,
     Bt7hScanJobNotFoundError,
     Bt7hScanQueueFullError,
@@ -48,7 +47,11 @@ from app.services.bt7h_dataset_service import (
     sanitize_csv_cell,
 )
 from app.storage.parquet_store import ParquetStore
-from app.storage.sqlite_store import Bt7hHistoricalEventInput, SqliteStore
+from app.storage.sqlite_store import (
+    Bt7hHistoricalEventInput,
+    Bt7hWriteAbortedError,
+    SqliteStore,
+)
 
 TEST_PASSWORD = "wp4-dataset-passphrase"
 TEST_PASSWORD_HASH = PasswordHasher().hash(TEST_PASSWORD)
@@ -988,9 +991,101 @@ async def test_query_pagination_filters_and_csv_formula_neutralization(tmp_path:
         assert sanitize_csv_cell("\rcmd") == "'\rcmd"
         assert sanitize_csv_cell(-14.5) == "-14.5"
 
+        expected_csv_columns = (
+            "id",
+            "event_id",
+            "provider",
+            "live_mode",
+            "symbol",
+            "contract_id",
+            "calculation_version",
+            "zone_id",
+            "zone_kind",
+            "zone_start_time_utc",
+            "zone_activated_at_close_utc",
+            "zone_bot",
+            "zone_mid",
+            "zone_top",
+            "zone_width_ticks",
+            "bar_135m_time_utc",
+            "bar_135m_close_utc",
+            "session_bucket_version",
+            "ny_session_bucket",
+            "case_type",
+            "is_first_in_zone",
+            "observed_live",
+            "observed_historical",
+            "outbox_id",
+            "telegram_status",
+            "telegram_sent",
+            "quality_flags_json",
+            "bar_open",
+            "bar_high",
+            "bar_low",
+            "bar_close",
+            "bar_volume",
+            "sweep_depth_ticks",
+            "wick_ratio",
+            "body_ratio",
+            "tm_15m_value",
+            "tm_15m_dir",
+            "tm_15m_dist_ticks",
+            "tm_15m_bars_since_flip",
+            "cci_15m",
+            "atr_15m",
+            "vol_15m",
+            "vol_sma20_15m",
+            "vol_ratio_15m",
+            "bar_15m_dir",
+            "source_15m_bar_close_utc",
+            "tm_45m_value",
+            "tm_45m_dir",
+            "tm_45m_dist_ticks",
+            "tm_45m_bars_since_flip",
+            "cci_45m",
+            "atr_45m",
+            "vol_45m",
+            "vol_sma20_45m",
+            "vol_ratio_45m",
+            "bar_45m_dir",
+            "source_45m_bar_close_utc",
+            "tm_135m_value",
+            "tm_135m_dir",
+            "tm_135m_dist_ticks",
+            "tm_135m_bars_since_flip",
+            "cci_135m",
+            "atr_135m",
+            "vol_135m",
+            "vol_sma20_135m",
+            "vol_ratio_135m",
+            "bar_135m_dir",
+            "source_135m_bar_close_utc",
+            "tm_405m_value",
+            "tm_405m_dir",
+            "tm_405m_dist_ticks",
+            "tm_405m_bars_since_flip",
+            "cci_405m",
+            "atr_405m",
+            "vol_405m",
+            "vol_sma20_405m",
+            "vol_ratio_405m",
+            "bar_405m_dir",
+            "source_405m_bar_close_utc",
+            "mfe_1bar_ticks",
+            "mae_1bar_ticks",
+            "horizon_1bar_complete",
+            "mfe_3bar_ticks",
+            "mae_3bar_ticks",
+            "horizon_3bar_complete",
+            "mfe_6bar_ticks",
+            "mae_6bar_ticks",
+            "horizon_6bar_complete",
+            "created_at_utc",
+            "updated_at_utc",
+        )
         csv_text = format_bt7h_events_csv(page1.items)
         reader = csv.DictReader(io.StringIO(csv_text))
-        assert tuple(reader.fieldnames or ()) == BT7H_CSV_COLUMNS
+        assert tuple(reader.fieldnames or ()) == expected_csv_columns
         rows = list(reader)
         assert len(rows) == 2
         assert rows[0]["event_id"].startswith("'=")
@@ -1619,7 +1714,28 @@ async def test_bounded_parquet_reads_and_pre_resample_limit_enforcement(
             )
 
         assert resample_calls == 0
-        assert len(read_calls) == 6
+        assert len(read_calls) == 1
+        assert read_calls[0]["tf"] == "15m"
+        assert isinstance(read_calls[0]["start_ts"], int)
+        assert isinstance(read_calls[0]["end_ts"], int)
+        assert isinstance(read_calls[0]["limit"], int) and read_calls[0]["limit"] > 0
+
+        # Also verify a valid scan passes bounded start_ts/end_ts/limit on every TF read.
+        read_calls.clear()
+        svc_ok = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+            max_15m_bars=100,
+        )
+        await svc_ok.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=bars_15m[0].time,
+            end_ts=bars_15m[-1].time,
+        )
+        assert len(read_calls) >= 6
         for call in read_calls:
             assert isinstance(call["start_ts"], int)
             assert isinstance(call["end_ts"], int)
@@ -1792,3 +1908,297 @@ async def test_get_zones_bounded_deadline_returns_504_and_runs_off_loop(
         zones_resp = await zones_task
         assert zones_resp.status_code == 504
         assert exited.is_set()
+
+
+async def test_start_ts_invariance_with_105_day_old_active_405m_zone(tmp_path: Path) -> None:
+    """Contract: Cached 405m zones formed > 90d before start_ts stay active & start_ts-invariant.
+
+    Defect caught: Hard 90-day cutoff dropping an active 405m BT_7H zone created ~105 days prior
+    to start_ts or mutating telemetry across different start_ts anchors (F-03, P1-001).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        # ~115 calendar days of 405m bars (~360 open-session bars), zone formed at bar 20-21.
+        t0 = _et_ts(2026, 7, 1, 18, 0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=360, base_price=6000.0)
+        b20_t = bars_405m[20].time
+        b21_t = bars_405m[21].time
+        bars_405m[20] = _bar(b20_t, 6010.0, 6012.0, 5995.0, 5998.0, volume=1000.0)
+        bars_405m[21] = _bar(b21_t, 5999.0, 6022.0, 5998.0, 6020.0, volume=1200.0)
+        # Keep every later 405m bar closing >= mid=6009.0 so the zone remains ACTIVE > 105 days.
+        for idx in range(22, len(bars_405m)):
+            bars_405m[idx] = _bar(
+                bars_405m[idx].time, 6012.0, 6018.0, 6010.0, 6015.0, volume=900.0
+            )
+
+        # Build matching 135m/45m/15m bars around the end (> 105 days after b21_t).
+        assert (bars_405m[-1].time - b21_t) > 105 * 86400
+        late_start = bars_405m[-12].time
+        bars_135m = _closed_series(start_ts=late_start, tf="135m", count=40, base_price=6014.0)
+        bars_45m = _closed_series(start_ts=late_start, tf="45m", count=120, base_price=6014.0)
+        bars_15m = _closed_series(start_ts=late_start, tf="15m", count=360, base_price=6014.0)
+
+        for idx in range(len(bars_135m)):
+            bars_135m[idx] = _bar(
+                bars_135m[idx].time, 6013.0, 6015.0, 6012.0, 6014.0, volume=250.0
+            )
+
+        trig_idx = 24
+        bars_135m[trig_idx] = _bar(
+            bars_135m[trig_idx].time, 6010.0, 6014.0, 6007.5, 6012.0, volume=500.0
+        )
+
+        now_ts = bars_135m[-1].time + 9000
+        for tf, seq in (
+            ("15m", bars_15m),
+            ("45m", bars_45m),
+            ("135m", bars_135m),
+            ("405m", bars_405m),
+        ):
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, tf),
+                seq,
+                root_symbol="MES",
+                now_utc=now_ts,
+            )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+            canonical_prefix_days=90,
+        )
+
+        expected_zone_id = compute_bt7h_zone_id(
+            provider="topstepx",
+            live_mode=False,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            kind="LOW",
+            bar1_time_utc=b20_t,
+            bar2_time_utc=b21_t,
+        )
+
+        # Scan with start_ts_a (earlier) then start_ts_b (right at prev_135m).
+        res_a = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=bars_135m[20].time,
+            end_ts=bars_135m[trig_idx + 1].time,
+        )
+        assert res_a["events_detected"] == 1
+        ev_a = (await svc.query_events(contract_id=cid)).items[0]
+        assert ev_a.zone_id == expected_zone_id
+        assert ev_a.tm_405m_value is not None
+        assert "prefix_truncated" not in json.loads(ev_a.quality_flags_json)
+
+        # Delete and re-scan with a different start_ts anchor -> identical zone & telemetry!
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            conn.execute("DELETE FROM bt7h_signal_events")
+            conn.commit()
+
+        res_b = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=bars_135m[trig_idx - 1].time,
+            end_ts=bars_135m[trig_idx].time,
+        )
+        assert res_b["events_detected"] == 1
+        ev_b = (await svc.query_events(contract_id=cid)).items[0]
+        assert ev_b.zone_id == ev_a.zone_id
+        assert ev_b.tm_405m_value == pytest.approx(ev_a.tm_405m_value)
+        assert ev_b.tm_135m_value == pytest.approx(ev_a.tm_135m_value)
+        assert ev_b.cci_135m == pytest.approx(ev_a.cci_135m)
+    finally:
+        sqlite_store.close()
+
+
+async def test_target_window_excess_not_masked_by_large_forward_horizon(
+    tmp_path: Path,
+) -> None:
+    """Contract: Target-window max_15m_bars limit is enforced before horizon tail truncation.
+
+    Defect caught: df.tail(max_15m_bars + 1) across [start, horizon_end] dropping target-window
+    bars when the forward horizon is also large, masking oversized target windows (P1-003).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        # 35 bars in [start_ts, end_ts] (cap=30 -> excess) + 35 bars in forward horizon!
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=70, base_price=6000.0)
+        now_ts = bars_15m[-1].time + 1800
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "15m"),
+            bars_15m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+            max_15m_bars=30,
+        )
+        with pytest.raises(ValueError, match="exceeding max_15m_bars=30"):
+            await svc.scan_historical(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_15m[0].time,
+                end_ts=bars_15m[34].time,
+            )
+    finally:
+        sqlite_store.close()
+
+
+async def test_sqlite_batch_write_abort_and_join_on_timeout_and_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Timed-out or stopped SQLite batch writes roll back and join before next job/stop.
+
+    Defect caught: wait_for cancelling wrapper while SQLite write thread commits after timeout or
+    runs concurrently with the next scan job or after stop() returns (P1-002, P2-002).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=6, base_price=6000.0)
+        bars_405m[0] = _bar(bars_405m[0].time, 6010.0, 6012.0, 5995.0, 5998.0, volume=1000.0)
+        bars_405m[1] = _bar(bars_405m[1].time, 5999.0, 6022.0, 5998.0, 6020.0, volume=1200.0)
+        for idx in range(2, 6):
+            bars_405m[idx] = _bar(
+                bars_405m[idx].time, 6012.0, 6018.0, 6010.0, 6015.0, volume=900.0
+            )
+        _, b1_end = bucket_bounds(bars_405m[1].time, "405m", root_symbol="MES")
+
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=16, base_price=6014.0)
+        for idx in range(len(bars_135m)):
+            bars_135m[idx] = _bar(
+                bars_135m[idx].time, 6013.0, 6015.0, 6012.0, 6014.0, volume=200.0
+            )
+        trig_idx = next(i for i, b in enumerate(bars_135m) if b.time >= b1_end + 8100)
+        bars_135m[trig_idx] = _bar(
+            bars_135m[trig_idx].time, 6010.0, 6014.0, 6007.5, 6012.0, volume=500.0
+        )
+
+        now_ts = bars_135m[-1].time + 9000
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "405m"),
+            bars_405m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "135m"),
+            bars_135m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+
+        orig_sync = sqlite_store._upsert_bt7h_historical_events_batch_sync
+        write_entered = threading.Event()
+        write_active = 0
+        max_concurrent_writes = 0
+        write_lock = threading.Lock()
+        stall_next_write = True
+        aborted_caught = 0
+
+        def _guarded_sync(
+            items: Any,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> Any:
+            nonlocal write_active, max_concurrent_writes, aborted_caught, stall_next_write
+            with write_lock:
+                write_active += 1
+                max_concurrent_writes = max(max_concurrent_writes, write_active)
+                should_stall = stall_next_write
+                if should_stall:
+                    stall_next_write = False
+            try:
+                if should_stall:
+                    write_entered.set()
+                    if stop_event is not None:
+                        stop_event.wait(timeout=5.0)
+                    time.sleep(0.05)
+                return orig_sync(items, stop_event=stop_event)
+            except Bt7hWriteAbortedError:
+                aborted_caught += 1
+                raise
+            finally:
+                with write_lock:
+                    write_active -= 1
+
+        monkeypatch.setattr(
+            sqlite_store, "_upsert_bt7h_historical_events_batch_sync", _guarded_sync
+        )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+            job_timeout_sec=0.12,
+        )
+        await svc.start()
+        try:
+            j_timeout = svc.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[trig_idx - 1].time,
+                end_ts=bars_135m[trig_idx].time,
+            )
+            j_after = svc.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[trig_idx].time,
+                end_ts=bars_135m[trig_idx + 1].time,
+            )
+            for _ in range(100):
+                if j_timeout.status == "FAILED" and j_after.status == "COMPLETED":
+                    break
+                await asyncio.sleep(0.03)
+            assert j_timeout.status == "FAILED"
+            assert j_after.status == "COMPLETED"
+            assert max_concurrent_writes == 1
+            assert write_active == 0
+            assert aborted_caught == 1
+
+            # Clear DB, then stall a write and call svc.stop() -> must join & roll back!
+            with sqlite3.connect(tmp_path / "meta.db") as conn:
+                conn.execute("DELETE FROM bt7h_signal_events")
+                conn.commit()
+            write_entered.clear()
+            stall_next_write = True
+            svc._job_timeout_sec = 10.0
+            _ = svc.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[trig_idx - 1].time,
+                end_ts=bars_135m[trig_idx].time,
+            )
+            for _ in range(100):
+                if write_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert write_entered.is_set()
+            await svc.stop()
+            assert write_active == 0
+            assert aborted_caught == 2
+            assert (await sqlite_store.query_bt7h_signal_events(contract_id=cid)).total_count == 0
+        finally:
+            await svc.stop()
+    finally:
+        sqlite_store.close()

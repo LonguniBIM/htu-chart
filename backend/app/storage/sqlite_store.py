@@ -351,6 +351,10 @@ class Bt7hHistoricalBatchResult:
     total: int
 
 
+class Bt7hWriteAbortedError(RuntimeError):
+    """Raised when a historical BT_7H batch write is aborted via stop_event before commit."""
+
+
 @dataclass(frozen=True)
 class Bt7hSignalEventPage:
     """Paginated query result for bt7h_signal_events with total match count."""
@@ -4995,7 +4999,11 @@ class SqliteStore:
     def _upsert_bt7h_historical_events_batch_sync(
         self,
         items: Sequence[Bt7hHistoricalEventInput | Mapping[str, Any]],
+        *,
+        stop_event: threading.Event | None = None,
     ) -> Bt7hHistoricalBatchResult:
+        if stop_event is not None and stop_event.is_set():
+            raise Bt7hWriteAbortedError("Historical BT_7H batch write aborted before start")
         if not items:
             return Bt7hHistoricalBatchResult(inserted=0, updated=0, total=0)
 
@@ -5004,12 +5012,18 @@ class SqliteStore:
         updated = 0
 
         with self._lock:
+            if stop_event is not None and stop_event.is_set():
+                raise Bt7hWriteAbortedError("Historical BT_7H batch write aborted before start")
             conn = self._ensure_conn_locked()
             try:
                 if not conn.in_transaction:
                     conn.execute("BEGIN")
 
                 for raw_item in items:
+                    if stop_event is not None and stop_event.is_set():
+                        raise Bt7hWriteAbortedError(
+                            "Historical BT_7H batch write aborted mid-batch"
+                        )
                     prepared, outcomes, horizon_flags, safe_updated = (
                         self._validate_historical_bt7h_item(
                             raw_item,
@@ -5096,6 +5110,10 @@ class SqliteStore:
                         )
                         updated += 1
 
+                if stop_event is not None and stop_event.is_set():
+                    raise Bt7hWriteAbortedError(
+                        "Historical BT_7H batch write aborted before commit"
+                    )
                 conn.commit()
                 return Bt7hHistoricalBatchResult(
                     inserted=inserted,
@@ -5110,9 +5128,15 @@ class SqliteStore:
     async def upsert_bt7h_historical_events_batch(
         self,
         items: Sequence[Bt7hHistoricalEventInput | Mapping[str, Any]],
+        *,
+        stop_event: threading.Event | None = None,
     ) -> Bt7hHistoricalBatchResult:
         """Atomically upsert historical BT_7H events without overwriting live provenance."""
-        return await asyncio.to_thread(self._upsert_bt7h_historical_events_batch_sync, items)
+        return await asyncio.to_thread(
+            self._upsert_bt7h_historical_events_batch_sync,
+            items,
+            stop_event=stop_event,
+        )
 
     def _query_bt7h_signal_events_sync(
         self,
