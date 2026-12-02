@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import time
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
@@ -74,6 +75,9 @@ logger = logging.getLogger("topstep_chart.live_feed")
 FeedState = Literal["DISCONNECTED", "RECOVERING", "LIVE", "DEGRADED"]
 SignalCallback = Callable[[AggregatedBarEvent, str | None], Awaitable[None] | None]
 
+_MAX_RESTORED_GAP_BUCKETS = 10_080
+_MAX_SYNC_FIND_MISSING_BUCKETS = 500
+
 
 class _StaleGenerationAbort(Exception):
     """Internal control-flow signal when a newer disconnect/recovery supersedes work."""
@@ -137,6 +141,7 @@ class LiveFeedService:
         scanner_bootstrap_days: int = 90,
         scanner_retry_interval_sec: float = 30.0,
         scanner_rollover_interval_sec: float = 3600.0,
+        rate_limit_cooldown_sec: float = 60.0,
     ) -> None:
         self._settings = settings
         self._auth = auth_service
@@ -189,9 +194,11 @@ class LiveFeedService:
         self._scanner_contracts: dict[str, str] = {}
         self._scanner_symbol_errors: dict[str, str] = {}
         self._history_service = history_service
-        self._scanner_bootstrap_days = max(1, min(int(scanner_bootstrap_days), 365))
+        self._scanner_bootstrap_days = max(1, min(int(scanner_bootstrap_days), 180))
         self._scanner_retry_interval_sec = max(0.05, float(scanner_retry_interval_sec))
         self._scanner_rollover_interval_sec = max(0.1, float(scanner_rollover_interval_sec))
+        self._rate_limit_cooldown_sec = max(0.05, float(rate_limit_cooldown_sec))
+        self._rate_limit_cooldown_until_mono: float | None = None
         self._scanner_lock = asyncio.Lock()
         self._scanner_generation = 0
         self._last_scanner_refresh_mono: float | None = None
@@ -1005,6 +1012,7 @@ class LiveFeedService:
         self._running = False
         self._scanner_generation += 1
         self._auth_retry_pending = False
+        self._rate_limit_cooldown_until_mono = None
         self._bump_generation_and_cancel_live_tasks()
         await self._cancel_scanner_refresh_task()
         if self._watchdog_task is not None and not self._watchdog_task.done():
@@ -1166,10 +1174,17 @@ class LiveFeedService:
             )
 
     @staticmethod
+    def _is_rate_limit_error(exc: BaseException) -> bool:
+        return isinstance(exc, UpstreamHTTPError) and exc.status_code == 429
+
+    @staticmethod
     def _record_gap_bucket(c_state: ContractFeedRuntime, tf: str, bucket_ts: int) -> None:
         buckets = c_state.unhealed_gap_buckets.setdefault(tf, set())
         buckets.add(bucket_ts)
-        c_state.unhealed_gap_starts[tf] = min(buckets)
+        cur_min = c_state.unhealed_gap_starts.get(tf)
+        c_state.unhealed_gap_starts[tf] = (
+            bucket_ts if cur_min is None else min(cur_min, bucket_ts)
+        )
 
     @staticmethod
     def _clear_healed_gap_buckets(
@@ -1771,21 +1786,40 @@ class LiveFeedService:
         closed_end: int,
         expected_gen: int,
     ) -> None:
-        """Hydrate in-memory unhealed gap buckets from persisted non-COMPLETE SQLite coverage."""
+        """Hydrate bounded recent unhealed gap buckets from non-COMPLETE SQLite coverage."""
         key = StorageDatasetKey("topstepx", c_state.live_mode, c_state.contract_id, tf)
         intervals = await self._sqlite.get_coverage_intervals(key)
         self._ensure_generation(expected_gen)
+        tf_sec = timeframe_seconds(tf)
+        max_restore_window_sec = max(
+            7 * 86400,
+            self._initial_backfill_bars * tf_sec,
+        )
+        restore_cutoff = closed_end - max_restore_window_sec
+        max_span_sec = _MAX_RESTORED_GAP_BUCKETS * tf_sec
+        restored_buckets: list[int] = []
         for iv in intervals:
             if iv.status == "COMPLETE":
                 continue
             eff_end = min(iv.end_ts, closed_end) if iv.start_ts < closed_end else iv.end_ts
-            cursor = bucket_open_utc(iv.start_ts, tf)
-            self._record_gap_bucket(c_state, tf, cursor)
+            if eff_end <= restore_cutoff:
+                continue
+            eff_start = max(iv.start_ts, restore_cutoff, eff_end - max_span_sec)
+            if eff_start >= eff_end:
+                continue
+            cursor = bucket_open_utc(eff_start, tf)
+            restored_buckets.append(cursor)
             _, next_bucket = bucket_bounds(cursor, tf, root_symbol=c_state.root_symbol)
             while next_bucket < eff_end:
                 cursor = next_bucket
-                self._record_gap_bucket(c_state, tf, cursor)
+                restored_buckets.append(cursor)
                 _, next_bucket = bucket_bounds(cursor, tf, root_symbol=c_state.root_symbol)
+        if restored_buckets:
+            merged = sorted(c_state.unhealed_gap_buckets.get(tf, set()).union(restored_buckets))
+            if len(merged) > _MAX_RESTORED_GAP_BUCKETS:
+                merged = merged[-_MAX_RESTORED_GAP_BUCKETS:]
+            c_state.unhealed_gap_buckets[tf] = set(merged)
+            c_state.unhealed_gap_starts[tf] = merged[0]
 
     async def _await_shielded(self, coro: Awaitable[Any]) -> Any:
         """Await a coroutine/task to completion even if the caller is cancelled."""
@@ -1874,21 +1908,24 @@ class LiveFeedService:
             if cov.status != "COMPLETE"
         ]
         unhealed_tf_buckets = c_state.unhealed_gap_buckets.get(tf, set())
-        unhealed_1m_buckets = (
-            c_state.unhealed_gap_buckets.get("1m", set()) if tf != "1m" else set()
+        sorted_unhealed_1m = (
+            sorted(c_state.unhealed_gap_buckets.get("1m", ())) if tf != "1m" else []
         )
-        return [
-            b
-            for b in cached_closed
-            if b.is_closed
-            and b.time not in unhealed_tf_buckets
-            and not any(
-                b.time <= g1m < bucket_bounds(b.time, tf, root_symbol=c_state.root_symbol)[1]
-                for g1m in unhealed_1m_buckets
-            )
-            and any(c_start <= b.time < c_end for c_start, c_end in complete_ranges)
-            and not any(c_start <= b.time < c_end for c_start, c_end in non_complete_ranges)
-        ]
+        auth_bars: list[OHLCVBar] = []
+        for b in cached_closed:
+            if not b.is_closed or b.time in unhealed_tf_buckets:
+                continue
+            if sorted_unhealed_1m:
+                _, b_end = bucket_bounds(b.time, tf, root_symbol=c_state.root_symbol)
+                idx = bisect_left(sorted_unhealed_1m, b.time)
+                if idx < len(sorted_unhealed_1m) and sorted_unhealed_1m[idx] < b_end:
+                    continue
+            if not any(c_start <= b.time < c_end for c_start, c_end in complete_ranges):
+                continue
+            if any(c_start <= b.time < c_end for c_start, c_end in non_complete_ranges):
+                continue
+            auth_bars.append(b)
+        return auth_bars
 
     async def _recover_single_timeframe_rest(
         self,
@@ -2173,13 +2210,29 @@ class LiveFeedService:
         present_closed_times = valid_cached_times | {
             b.time for b in valid_bars if b.is_closed
         }
-        missing_buckets = self._find_missing_open_buckets(
-            timeframe=tf,
-            backfill_start=backfill_start,
-            closed_end=closed_end,
-            present_closed_times=present_closed_times,
-            root_symbol=c_state.root_symbol,
+        span_buckets = (
+            (closed_end - backfill_start) // timeframe_seconds(tf)
+            if closed_end > backfill_start
+            else 0
         )
+        if span_buckets > _MAX_SYNC_FIND_MISSING_BUCKETS:
+            missing_buckets = await asyncio.to_thread(
+                self._find_missing_open_buckets,
+                timeframe=tf,
+                backfill_start=backfill_start,
+                closed_end=closed_end,
+                present_closed_times=present_closed_times,
+                root_symbol=c_state.root_symbol,
+            )
+            self._ensure_generation(expected_gen)
+        else:
+            missing_buckets = self._find_missing_open_buckets(
+                timeframe=tf,
+                backfill_start=backfill_start,
+                closed_end=closed_end,
+                present_closed_times=present_closed_times,
+                root_symbol=c_state.root_symbol,
+            )
         if missing_buckets:
             if not had_gap:
                 had_gap = True
@@ -2647,7 +2700,9 @@ class LiveFeedService:
 
         try:
             self._ensure_generation(recovery_gen)
-            for cid, c_state in list(self._contracts.items()):
+            rate_limited = False
+            contract_items = list(self._contracts.items())
+            for idx, (cid, c_state) in enumerate(contract_items):
                 self._ensure_generation(recovery_gen)
                 if self._hub.has_pending_subscription(cid):
                     c_state.state = "DISCONNECTED"
@@ -2688,7 +2743,7 @@ class LiveFeedService:
                     else:
                         replayed_ticks: list[SignalRTickEvent] | None = None
                         try:
-                            for idx, tf in enumerate(self._recovery_timeframes):
+                            for tf_idx, tf in enumerate(self._recovery_timeframes):
                                 had_gap, _, _, had_tf_closed = (
                                     await self._recover_single_timeframe_rest(
                                         cid=cid,
@@ -2701,7 +2756,7 @@ class LiveFeedService:
                                         consume_pending=False,
                                     )
                                 )
-                                if idx == 0:
+                                if tf_idx == 0:
                                     replayed_ticks = list(pending_by_contract.get(cid, ()))
                                 if had_gap:
                                     contract_had_gap = True
@@ -2727,9 +2782,14 @@ class LiveFeedService:
                         cid,
                         c_state.last_error,
                     )
+                    if self._is_rate_limit_error(exc):
+                        rate_limited = True
+                        self._rate_limit_cooldown_until_mono = (
+                            self._mono_clock() + self._rate_limit_cooldown_sec
+                        )
 
                 self._ensure_generation(recovery_gen)
-                if cid in self._scanner_contracts and self._scanner_enabled:
+                if not rate_limited and cid in self._scanner_contracts and self._scanner_enabled:
                     try:
                         await self._bootstrap_scanner_15m_history(
                             cid=cid,
@@ -2748,6 +2808,15 @@ class LiveFeedService:
                             cid,
                             safe_boot_err,
                         )
+                        if self._is_rate_limit_error(exc):
+                            rate_limited = True
+                            contract_had_gap = True
+                            c_state.unresolved_gaps += 1
+                            c_state.last_error = safe_boot_err
+                            self._last_error = safe_boot_err
+                            self._rate_limit_cooldown_until_mono = (
+                                self._mono_clock() + self._rate_limit_cooldown_sec
+                            )
 
                 self._ensure_generation(recovery_gen)
                 if recovered_closed and self._broadcaster is not None:
@@ -2766,6 +2835,18 @@ class LiveFeedService:
                 else:
                     c_state.last_error = None
                 c_state.recovery_duration_ms = int((self._mono_clock() - started_mono) * 1000)
+
+                if rate_limited:
+                    for rem_cid, rem_state in contract_items[idx + 1 :]:
+                        if self._hub.has_pending_subscription(rem_cid):
+                            rem_state.state = "DISCONNECTED"
+                            continue
+                        contract_degraded[rem_cid] = True
+                        rem_state.state = "DEGRADED"
+                        rem_state.last_error = self._last_error
+                    break
+            else:
+                self._rate_limit_cooldown_until_mono = None
 
             # Drain remaining/late ticks before leaving RECOVERING without discarding
             # unprocessed ticks or _replayed_tick_tfs if this recovery is superseded.
@@ -3736,10 +3817,18 @@ class LiveFeedService:
                 self._transition_all_contracts("DISCONNECTED")
             return
 
+        cooldown_active = (
+            self._rate_limit_cooldown_until_mono is not None
+            and now_mono < self._rate_limit_cooldown_until_mono
+        )
+        if self._rate_limit_cooldown_until_mono is not None and not cooldown_active:
+            self._rate_limit_cooldown_until_mono = None
+
         if (
             self._feed_state == "DEGRADED"
             and self._hub.is_connected
             and (self._recovery_task is None or self._recovery_task.done())
+            and not cooldown_active
             and self._last_degraded_at_mono is not None
             and (now_mono - self._last_degraded_at_mono) >= self._degraded_retry_interval_sec
         ):
@@ -3753,6 +3842,7 @@ class LiveFeedService:
             and self._scanner_enabled
             and self._scanner_symbols
             and self._feed_state != "RECOVERING"
+            and not cooldown_active
         ):
             has_unready_scanner = (
                 bool(self._scanner_symbol_errors)

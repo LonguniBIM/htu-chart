@@ -19,6 +19,7 @@ router = APIRouter(prefix="/api/chart-settings", tags=["chart-settings"])
 _PREF_KEY = "chart_settings_state"
 _MAX_JSON_BYTES = 65_536
 _MAX_CUSTOM_TIMEFRAMES = 32
+_MAX_HISTORY_LOOKBACK_DAYS = 180
 
 
 def _get_sqlite_store(request: Request) -> SqliteStore:
@@ -73,10 +74,13 @@ class ChartSettingsStateRequest(BaseModel):
             return None
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(
-                "history_lookback_days must be an integer between 1 and 365, or null"
+                "history_lookback_days must be an integer between 1 and "
+                f"{_MAX_HISTORY_LOOKBACK_DAYS}, or null"
             )
-        if not (1 <= value <= 365):
-            raise ValueError("history_lookback_days must be between 1 and 365")
+        if not (1 <= value <= _MAX_HISTORY_LOOKBACK_DAYS):
+            raise ValueError(
+                f"history_lookback_days must be between 1 and {_MAX_HISTORY_LOOKBACK_DAYS}"
+            )
         return value
 
     @field_validator("custom_timeframes")
@@ -120,7 +124,11 @@ def _extract_valid_lookback_days(pref: dict[str, Any] | None) -> int | None:
     if not isinstance(pref, dict):
         return None
     raw = pref.get("history_lookback_days")
-    if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 365:
+    if (
+        isinstance(raw, int)
+        and not isinstance(raw, bool)
+        and 1 <= raw <= _MAX_HISTORY_LOOKBACK_DAYS
+    ):
         return raw
     return None
 

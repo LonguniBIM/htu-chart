@@ -605,12 +605,35 @@ export function ChartPane({
   const customTimeframes = useChartSettingsStore((s) => s.customTimeframes);
   const effectiveLookbackDays = resolveEffectiveLookbackDays(pane.timeframe, historyLookbackDays);
   const defaultLookbackDays = resolveDefaultLookbackDaysForTimeframe(pane.timeframe);
-  const [lookbackDraft, setLookbackDraft] = useState<string>(() =>
-    historyLookbackDays === null ? "" : String(historyLookbackDays),
-  );
+  const syncedLookbackDraft = historyLookbackDays === null ? "" : String(historyLookbackDays);
+  const [lookbackDraft, setLookbackDraft] = useState<string>(() => syncedLookbackDraft);
+  const lookbackRevertOnBlurRef = useRef(false);
   useEffect(() => {
-    setLookbackDraft(historyLookbackDays === null ? "" : String(historyLookbackDays));
-  }, [historyLookbackDays]);
+    setLookbackDraft(syncedLookbackDraft);
+  }, [syncedLookbackDraft]);
+  const commitLookbackDraft = useCallback(() => {
+    const trimmed = lookbackDraft.trim();
+    const current = useChartSettingsStore.getState().historyLookbackDays;
+    if (trimmed === "") {
+      if (current !== null) {
+        useChartSettingsStore.getState().setHistoryLookbackDays(null);
+      } else {
+        setLookbackDraft("");
+      }
+      return;
+    }
+    const parsed = /^\d+$/.test(trimmed)
+      ? normalizeHistoryLookbackDays(Number(trimmed))
+      : null;
+    if (parsed !== null) {
+      if (parsed !== current) {
+        useChartSettingsStore.getState().setHistoryLookbackDays(parsed);
+      }
+      setLookbackDraft(String(parsed));
+    } else {
+      setLookbackDraft(syncedLookbackDraft);
+    }
+  }, [lookbackDraft, syncedLookbackDraft]);
   const chartSettingsRef = useRef<ChartSettings>(chartSettings);
   chartSettingsRef.current = chartSettings;
   const isActiveRef = useRef(isActive);
@@ -3755,40 +3778,26 @@ export function ChartPane({
                 placeholder={String(defaultLookbackDays)}
                 value={lookbackDraft}
                 onChange={(e) => {
-                  const raw = e.target.value;
-                  setLookbackDraft(raw);
-                  const trimmed = raw.trim();
-                  if (trimmed === "") {
-                    return;
-                  }
-                  if (/^\d+$/.test(trimmed)) {
-                    const parsed = normalizeHistoryLookbackDays(Number(trimmed));
-                    if (parsed !== null) {
-                      useChartSettingsStore.getState().setHistoryLookbackDays(parsed);
-                    }
-                  }
+                  setLookbackDraft(e.target.value);
                 }}
                 onBlur={() => {
-                  const trimmed = lookbackDraft.trim();
-                  if (trimmed === "") {
-                    if (historyLookbackDays !== null) {
-                      useChartSettingsStore.getState().setHistoryLookbackDays(null);
-                    }
+                  if (lookbackRevertOnBlurRef.current) {
+                    lookbackRevertOnBlurRef.current = false;
+                    setLookbackDraft(syncedLookbackDraft);
                     return;
                   }
-                  const parsed = /^\d+$/.test(trimmed)
-                    ? normalizeHistoryLookbackDays(Number(trimmed))
-                    : null;
-                  if (parsed !== null) {
-                    useChartSettingsStore.getState().setHistoryLookbackDays(parsed);
-                  } else {
-                    setLookbackDraft(
-                      historyLookbackDays === null ? "" : String(historyLookbackDays),
-                    );
-                  }
+                  commitLookbackDraft();
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitLookbackDraft();
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    lookbackRevertOnBlurRef.current = true;
+                    setLookbackDraft(syncedLookbackDraft);
                     e.currentTarget.blur();
                   }
                 }}

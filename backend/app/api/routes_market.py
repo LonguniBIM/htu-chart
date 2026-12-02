@@ -42,6 +42,19 @@ from app.topstep.rest_client import TopstepRestClient, resolve_contract
 router = APIRouter(prefix="/api", tags=["market"])
 ws_router = APIRouter(tags=["market-ws"])
 
+_MAX_LOOKBACK_DAYS = 180
+_TIMEFRAME_MAX_LOOKBACK_DAYS: dict[str, int] = {
+    "1m": 14,
+    "5m": 45,
+}
+
+
+def _clamp_lookback_days_for_timeframe(timeframe: str, days: int) -> int:
+    """Cap default lookback span by timeframe to prevent high-frequency upstream bursts."""
+    norm = timeframe.strip().lower()
+    cap = _TIMEFRAME_MAX_LOOKBACK_DAYS.get(norm, _MAX_LOOKBACK_DAYS)
+    return max(1, min(int(days), cap))
+
 
 class _ClientDisconnectedDuringSubscribeError(RuntimeError):
     """Internal signal that a WS client disconnected or expired during upstream subscribe."""
@@ -150,7 +163,7 @@ async def get_bars(
     start_time_camel: Annotated[str | None, Query(alias="startTime")] = None,
     end_time: Annotated[str | None, Query()] = None,
     end_time_camel: Annotated[str | None, Query(alias="endTime")] = None,
-    days: Annotated[int, Query(ge=1, le=365)] = 14,
+    days: Annotated[int, Query(ge=1, le=_MAX_LOOKBACK_DAYS)] = 14,
     limit: Annotated[int | None, Query(ge=1, le=50000)] = None,
     live: Annotated[bool | None, Query()] = None,
     include_partial: Annotated[bool | None, Query()] = None,
@@ -198,7 +211,10 @@ async def get_bars(
             parsed_end = _parse_query_timestamp(eff_end_raw, "end_time")
             eff_end = parsed_end if parsed_end is not None else now_ts
             parsed_start = _parse_query_timestamp(eff_start_raw, "start_time")
-            eff_start = parsed_start if parsed_start is not None else eff_end - (days * 86400)
+            eff_days = _clamp_lookback_days_for_timeframe(eff_timeframe, days)
+            eff_start = (
+                parsed_start if parsed_start is not None else eff_end - (eff_days * 86400)
+            )
 
             result = await history_service.sync_and_read_bars(
                 contract_id=eff_contract,

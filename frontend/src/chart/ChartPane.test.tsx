@@ -26,7 +26,9 @@ import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
 import {
   DEFAULT_CHART_SETTINGS,
+  clampLookbackDaysForTimeframe,
   cloneChartSettings,
+  resolveEffectiveLookbackDays,
   useChartSettingsStore,
 } from "./chartSettingsStore";
 import { PaneFetchCoordinator } from "./fetchGuard";
@@ -6057,18 +6059,41 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     }) as HTMLButtonElement;
     expect(autoBtn.disabled).toBe(true);
 
-    // Out-of-range value (366) must not mutate store or fire fetchBars.
-    const callsBeforeInvalid = fetchBarsMock.mock.calls.length;
+    // Intermediate keystrokes ("1", "18", "180") update only local draft without mutating store or fetching.
+    const callsBeforeDraft = fetchBarsMock.mock.calls.length;
     await act(async () => {
-      fireEvent.change(lookbackInput, { target: { value: "366" } });
+      fireEvent.change(lookbackInput, { target: { value: "1" } });
+      fireEvent.change(lookbackInput, { target: { value: "18" } });
+      fireEvent.change(lookbackInput, { target: { value: "180" } });
       await Promise.resolve();
     });
+    expect(lookbackInput.value).toBe("180");
     expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
-    expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeInvalid);
+    expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeDraft);
 
-    // Valid value (180) updates store and triggers fetchBars with days: 180.
+    // Pressing Escape reverts local draft without mutating store or fetching.
+    await act(async () => {
+      fireEvent.keyDown(lookbackInput, { key: "Escape" });
+      await Promise.resolve();
+    });
+    expect(lookbackInput.value).toBe("");
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
+    expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeDraft);
+
+    // Out-of-range value (181) on Blur must revert draft and not mutate store or fire fetchBars.
+    await act(async () => {
+      fireEvent.change(lookbackInput, { target: { value: "181" } });
+      fireEvent.blur(lookbackInput);
+      await Promise.resolve();
+    });
+    expect(lookbackInput.value).toBe("");
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
+    expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeDraft);
+
+    // Valid value (180) commits on Enter and triggers fetchBars with days: 180.
     await act(async () => {
       fireEvent.change(lookbackInput, { target: { value: "180" } });
+      fireEvent.keyDown(lookbackInput, { key: "Enter" });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -6076,6 +6101,19 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(autoBtn.disabled).toBe(false);
     const lastCall = fetchBarsMock.mock.calls[fetchBarsMock.mock.calls.length - 1]![0];
     expect(lastCall).toMatchObject({ timeframe: "405m", days: 180 });
+
+    // Valid value (120) also commits on Blur and triggers fetchBars with days: 120.
+    await act(async () => {
+      fireEvent.change(lookbackInput, { target: { value: "120" } });
+      fireEvent.blur(lookbackInput);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(120);
+    expect(fetchBarsMock.mock.calls[fetchBarsMock.mock.calls.length - 1]![0]).toMatchObject({
+      timeframe: "405m",
+      days: 120,
+    });
 
     // Clicking Auto resets historyLookbackDays to null and reverts fetchBars days back to 90.
     await act(async () => {
@@ -6328,6 +6366,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     }) as HTMLInputElement;
     await act(async () => {
       fireEvent.change(lookbackInput, { target: { value: "180" } });
+      fireEvent.keyDown(lookbackInput, { key: "Enter" });
       await Promise.resolve();
     });
 
@@ -6450,6 +6489,116 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       crosshair_magnet_locked: true,
       hide_bar_marks: true,
       history_lookback_days: 180,
+    });
+
+    useChartSettingsStore.getState().reset();
+  });
+
+  it("clamps effective lookback days per timeframe and avoids PUT /api/chart-settings on intermediate typing", async () => {
+    /**
+     * Contract: clampLookbackDaysForTimeframe & resolveEffectiveLookbackDays clamp 1m<=14d,
+     * 5m<=45d, >=15m<=180d; typing intermediate digits in Lookback input does not fire PUT
+     * /api/chart-settings until Enter/Blur.
+     * Defect caught: 1m/5m panes requesting 180d or firing intermediate PUT/fetch bursts per digit.
+     */
+    expect(clampLookbackDaysForTimeframe("1m", 180)).toBe(14);
+    expect(clampLookbackDaysForTimeframe("5m", 180)).toBe(45);
+    expect(clampLookbackDaysForTimeframe("405m", 300)).toBe(180);
+    expect(resolveEffectiveLookbackDays("1m", 180)).toBe(14);
+    expect(resolveEffectiveLookbackDays("5m", 180)).toBe(45);
+    expect(resolveEffectiveLookbackDays("405m", 180)).toBe(180);
+
+    const putPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            history_lookback_days: null,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        putPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            history_lookback_days: 180,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    useChartSettingsStore.getState().reset();
+    await useChartSettingsStore.getState().hydrateFromServer();
+
+    fetchBarsMock.mockResolvedValue(
+      makeBarsResponse("CON.F.US.MES.Z26", [makeBar(1000, 6000)]),
+    );
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1m",
+      root_symbol: "MES",
+      timeframe: "1m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.Z26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const callsInitial = fetchBarsMock.mock.calls.length;
+    const lookbackInput = screen.getByRole("spinbutton", {
+      name: "pane-1m lookback days",
+    }) as HTMLInputElement;
+
+    await act(async () => {
+      fireEvent.change(lookbackInput, { target: { value: "1" } });
+      fireEvent.change(lookbackInput, { target: { value: "18" } });
+      fireEvent.change(lookbackInput, { target: { value: "180" } });
+      await Promise.resolve();
+    });
+    expect(putPayloads).toHaveLength(0);
+    expect(fetchBarsMock.mock.calls.length).toBe(callsInitial);
+
+    await act(async () => {
+      fireEvent.keyDown(lookbackInput, { key: "Enter" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(putPayloads).toHaveLength(1);
+    expect(putPayloads[0]).toMatchObject({ history_lookback_days: 180 });
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(180);
+    // For 1m pane, effective days is clamped to 14 despite global store = 180.
+    expect(fetchBarsMock.mock.calls[fetchBarsMock.mock.calls.length - 1]![0]).toMatchObject({
+      timeframe: "1m",
+      days: 14,
     });
 
     useChartSettingsStore.getState().reset();

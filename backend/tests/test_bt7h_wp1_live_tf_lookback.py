@@ -359,7 +359,7 @@ async def test_live_feed_service_recovers_persists_broadcasts_and_suppresses_f03
 async def test_chart_settings_history_lookback_days_validation_and_persistence(
     tmp_path: Path,
 ) -> None:
-    """Contract: PUT /api/chart-settings validates 1..365|null history_lookback_days and persists.
+    """Contract: PUT /api/chart-settings validates 1..180|null history_lookback_days and persists.
 
     Defect caught: Out-of-range lookback accepted, bool coerced to 1, or lookback lost on reload.
     """
@@ -386,7 +386,7 @@ async def test_chart_settings_history_lookback_days_validation_and_persistence(
                 assert login.status_code == 200
                 headers = {"X-CSRF-Token": login.json()["csrf_token"]}
 
-                for invalid_val in (0, -1, 366, True, 90.5, "90"):
+                for invalid_val in (0, -1, 181, True, 90.5, "90"):
                     bad = await client.put(
                         "/api/chart-settings",
                         json={

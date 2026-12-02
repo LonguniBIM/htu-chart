@@ -112,7 +112,7 @@ export interface ChartSettingsPatch {
 }
 
 export const MIN_HISTORY_LOOKBACK_DAYS = 1;
-export const MAX_HISTORY_LOOKBACK_DAYS = 365;
+export const MAX_HISTORY_LOOKBACK_DAYS = 180;
 export const DEFAULT_EXTENDED_LOOKBACK_DAYS = 90;
 export const DEFAULT_STANDARD_LOOKBACK_DAYS = 14;
 export const EXTENDED_LOOKBACK_TIMEFRAMES: readonly string[] = ["15m", "45m", "135m", "405m"];
@@ -136,12 +136,27 @@ export function resolveDefaultLookbackDaysForTimeframe(timeframe: string): numbe
     : DEFAULT_STANDARD_LOOKBACK_DAYS;
 }
 
+export function clampLookbackDaysForTimeframe(timeframe: string, days: number): number {
+  const norm = timeframe.trim().toLowerCase();
+  const clampedGlobal = Math.max(
+    MIN_HISTORY_LOOKBACK_DAYS,
+    Math.min(Math.trunc(days), MAX_HISTORY_LOOKBACK_DAYS),
+  );
+  if (norm === "1m") {
+    return Math.min(clampedGlobal, 14);
+  }
+  if (norm === "5m") {
+    return Math.min(clampedGlobal, 45);
+  }
+  return clampedGlobal;
+}
+
 export function resolveEffectiveLookbackDays(
   timeframe: string,
   historyLookbackDays: number | null,
 ): number | undefined {
   if (historyLookbackDays !== null) {
-    return historyLookbackDays;
+    return clampLookbackDaysForTimeframe(timeframe, historyLookbackDays);
   }
   const norm = timeframe.trim().toLowerCase();
   return EXTENDED_LOOKBACK_TIMEFRAMES.includes(norm)
