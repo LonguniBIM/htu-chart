@@ -44,6 +44,7 @@ from app.engine.session_calendar import (
     bucket_open_utc,
     is_bar_closed,
     is_market_open,
+    latest_closed_bucket_end_utc,
     normalize_timeframe,
     resolve_resample_source,
     timeframe_seconds,
@@ -1057,6 +1058,7 @@ class ChartContextService:
         key: StorageDatasetKey,
         start_ts: int | None,
         end_ts: int | None,
+        half_open: bool = False,
     ) -> dict[str, Any]:
         if self._sqlite_store is None:
             return {
@@ -1068,9 +1070,14 @@ class ChartContextService:
             }
         intervals: list[CoverageInterval] = await self._sqlite_store.get_coverage_intervals(key)
         if start_ts is not None and end_ts is not None:
-            overlapping = [
-                iv for iv in intervals if iv.start_ts <= end_ts and iv.end_ts >= start_ts
-            ]
+            if half_open:
+                overlapping = [
+                    iv for iv in intervals if iv.start_ts < end_ts and iv.end_ts > start_ts
+                ]
+            else:
+                overlapping = [
+                    iv for iv in intervals if iv.start_ts <= end_ts and iv.end_ts >= start_ts
+                ]
         else:
             overlapping = intervals
         truncated = any(iv.truncated for iv in overlapping)
@@ -1089,9 +1096,13 @@ class ChartContextService:
         if start_ts is None or end_ts is None or not all_clean:
             is_complete = False
         elif start_ts == end_ts:
-            is_complete = any(
-                iv.status == "COMPLETE" and iv.start_ts <= start_ts <= iv.end_ts
-                for iv in overlapping
+            is_complete = (
+                False
+                if half_open
+                else any(
+                    iv.status == "COMPLETE" and iv.start_ts <= start_ts <= iv.end_ts
+                    for iv in overlapping
+                )
             )
         else:
             is_complete = await self._sqlite_store.is_interval_complete(key, start_ts, end_ts)
@@ -2318,6 +2329,24 @@ class ChartContextService:
             hit_ceiling = True
         return [collected[t] for t in sorted(collected)], hit_ceiling
 
+    def _closed_405m_quality_bounds(
+        self,
+        *,
+        root_symbol: str,
+        effective_cursor: int | None,
+    ) -> tuple[int, int]:
+        closed_405m_end = latest_closed_bucket_end_utc(
+            self._now_utc(),
+            "405m",
+            root_symbol=root_symbol,
+        )
+        q_end = (
+            closed_405m_end
+            if effective_cursor is None
+            else min(effective_cursor, closed_405m_end)
+        )
+        return 0, q_end
+
     async def _load_resampled_405m_from_source(
         self,
         *,
@@ -2329,11 +2358,15 @@ class ChartContextService:
     ) -> tuple[list[OHLCVBar], bool, set[int]]:
         source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
         target_key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
-        q_start = 0 if effective_cursor is not None else None
+        q_start, q_end = self._closed_405m_quality_bounds(
+            root_symbol=root_symbol,
+            effective_cursor=effective_cursor,
+        )
         q_src = await self._compute_quality_metadata(
             key=source_key,
             start_ts=q_start,
-            end_ts=effective_cursor,
+            end_ts=q_end,
+            half_open=True,
         )
         if q_src["has_corrupted_coverage"]:
             raise DataQualityError(
@@ -2387,11 +2420,15 @@ class ChartContextService:
         effective_cursor: int | None,
     ) -> tuple[list[OHLCVBar], bool]:
         key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
-        q_start = 0 if effective_cursor is not None else None
+        q_start, q_end = self._closed_405m_quality_bounds(
+            root_symbol=root_symbol,
+            effective_cursor=effective_cursor,
+        )
         q_405m = await self._compute_quality_metadata(
             key=key_405m,
             start_ts=q_start,
-            end_ts=effective_cursor,
+            end_ts=q_end,
+            half_open=True,
         )
         if q_405m["has_corrupted_coverage"]:
             raise DataQualityError(

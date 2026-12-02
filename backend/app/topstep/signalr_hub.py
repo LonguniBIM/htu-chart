@@ -312,6 +312,30 @@ def parse_market_invocation_events(
                 raw_price = item[price_key]
                 break
         if raw_price is None:
+            if target_lower == "gatewayquote":
+                bid_ask_values = [
+                    item[k]
+                    for k in ("bestBid", "bestAsk")
+                    if k in item and item[k] is not None
+                ]
+                if bid_ask_values:
+                    parsed_bid_ask = [_parse_finite_number(val) for val in bid_ask_values]
+                    if all(val is not None and val > 0.0 for val in parsed_bid_ask):
+                        # TopstepX GatewayQuote pushes L1 bid/ask updates without lastPrice;
+                        # ignore silently since they do not represent trade ticks or corrupted bars.
+                        continue
+                    events.append(
+                        SignalRMalformedTickEvent(
+                            contract_id=cid,
+                            live_mode=live_mode,
+                            reason=f"Invalid bid/ask price in {target} L1 quote",
+                            issue_code="invalid_price",
+                            raw_summary=raw_summary,
+                            bar_time=best_bar_time,
+                            received_monotonic=received_monotonic,
+                        )
+                    )
+                    continue
             events.append(
                 SignalRMalformedTickEvent(
                     contract_id=cid,
