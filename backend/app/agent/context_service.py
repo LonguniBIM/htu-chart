@@ -933,8 +933,8 @@ class ChartContextService:
                     m1_straddling = [
                         b
                         for b in m1_straddling
-                        if (not b.is_closed)
-                        or bucket_bounds(b.time, "1m", root_symbol=root_symbol)[1]
+                        if b.is_closed
+                        and bucket_bounds(b.time, "1m", root_symbol=root_symbol)[1]
                         <= effective_cursor
                     ]
                 if m1_straddling:
@@ -1000,6 +1000,16 @@ class ChartContextService:
                     include_provisional=include_partial,
                     limit=limit,
                 )
+                if causal_closed_bounds and effective_cursor is not None:
+                    bars = [
+                        b
+                        for b in bars
+                        if not (
+                            b.time
+                            < effective_cursor
+                            < bucket_bounds(b.time, norm_tf, root_symbol=root_symbol)[1]
+                        )
+                    ]
         elif effective_cursor is not None:
             aligned_start = bucket_open_utc(start_time, norm_tf) if start_time is not None else None
             src_sec = max(1, timeframe_seconds(source_tf))
@@ -1029,8 +1039,8 @@ class ChartContextService:
                 raw_source = [
                     b
                     for b in raw_source
-                    if (not b.is_closed)
-                    or bucket_bounds(b.time, source_tf, root_symbol=root_symbol)[1]
+                    if b.is_closed
+                    and bucket_bounds(b.time, source_tf, root_symbol=root_symbol)[1]
                     <= effective_cursor
                 ]
             resampled = await asyncio.to_thread(
@@ -2369,14 +2379,6 @@ class ChartContextService:
             )
         if confirmation_timing == "on_bar_close":
             bars = [b for b in bars if b.is_closed]
-        if effective_cursor is not None:
-            norm_tf = normalize_timeframe(str(pane_snapshot["timeframe"]))
-            root_sym = str(pane_snapshot["root_symbol"])
-            bars = [
-                b
-                for b in bars
-                if bucket_bounds(b.time, norm_tf, root_symbol=root_sym)[1] <= effective_cursor
-            ]
         return bars
 
     async def _quarantine_resample_issues(

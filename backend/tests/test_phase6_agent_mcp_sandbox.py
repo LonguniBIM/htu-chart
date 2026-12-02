@@ -4642,6 +4642,299 @@ async def test_rule_spec_cross_tf_to_1m_replay_prefix_invariance(
             assert by_id_b[ind_id]["outputs"] == by_id_a[ind_id]["outputs"]
 
 
+@pytest.mark.asyncio
+async def test_bar_open_stepped_replay_cursor_includes_exact_bar_5m_and_1m(
+    tmp_path: Path,
+) -> None:
+    """Contract: Canonical bar-open stepped Bar Replay (replay_cursor_time == bars[i].time)
+    on both 5m and 1m panes MUST include bars[i] (and exclude bars[i+1..]) across
+    run_indicator_preview, apply_indicator, and GET /api/agent/indicators.
+
+    Defect caught: Blanket bucket_bounds(b.time, tf)[1] <= effective_cursor post-filtering
+    in _load_causal_bars_for_indicator wrongly drops the exact stepped bar bars[i].
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        mcp = app.state.mcp_server
+
+        # 2025-01-05 18:00:00 ET
+        t_5m_start = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        closes_5m = [5900.0, 5902.0, 5904.0, 5906.0, 5908.0, 5910.0, 5950.0, 5999.0]
+        bars_5m = [
+            _make_bar(t_5m_start + idx * 300, c - 1.0, c + 1.0, c - 2.0, c, is_closed=True)
+            for idx, c in enumerate(closes_5m)
+        ]
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "5m"),
+            bars_5m,
+            root_symbol="MES",
+        )
+
+        # Also store an overlapping 1m bar at bars_5m[6].time on MES to ensure 5m stepped cursor
+        # still keeps bars_5m[6], and store a dedicated 1m series on MNQ for the 1m replay test.
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+            [_make_bar(bars_5m[6].time, 5949.0, 5951.0, 5948.0, 5950.0, is_closed=True)],
+            root_symbol="MES",
+        )
+        t_1m_start = t_5m_start + 3600
+        closes_1m = [5910.0, 5912.0, 5914.0, 5916.0, 5918.0, 5920.0, 5960.0, 5999.0]
+        bars_1m = [
+            _make_bar(t_1m_start + idx * 60, c - 1.0, c + 1.0, c - 2.0, c, is_closed=True)
+            for idx, c in enumerate(closes_1m)
+        ]
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MNQ, "1m"),
+            bars_1m,
+            root_symbol="MNQ",
+        )
+
+        for tf, root_sym, cid, bars_tf, ind_id, expected_last_ema in (
+            ("5m", "MES", CID_MES, bars_5m, "step-ema-5m", 5950.0 * (2 / 3) + 5909.0 / 3),
+            ("1m", "MNQ", CID_MNQ, bars_1m, "step-ema-1m", 5960.0 * (2 / 3) + 5919.0 / 3),
+        ):
+            cursor_time = bars_tf[6].time
+            await client.put(
+                "/api/agent/context",
+                headers=csrf,
+                json={
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": root_sym,
+                            "contract_id": cid,
+                            "timeframe": tf,
+                            "live_mode": False,
+                            "playback_mode": "replay",
+                            "replay_cursor_time": cursor_time,
+                        }
+                    ],
+                },
+            )
+            rule_spec = {
+                "spec_version": "1.0",
+                "indicator_id": ind_id,
+                "name": f"Step EMA {tf}",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {"kind": "ema", "period": 2},
+            }
+            val_res = await mcp.call_tool(
+                "validate_indicator",
+                {"tier": "rule_spec", "rule_spec": rule_spec},
+            )
+            assert val_res["isError"] is False
+            spec_digest = val_res["structuredContent"]["spec_digest"]
+
+            prev_res = await mcp.call_tool(
+                "run_indicator_preview",
+                {
+                    "workspace_id": "default",
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": rule_spec,
+                    "spec_digest": spec_digest,
+                },
+            )
+            assert prev_res["isError"] is False
+            prev_pts = prev_res["structuredContent"]["lines"][0]["points"]
+            expected_times = [b.time for b in bars_tf[1:7]]
+            assert [p["time"] for p in prev_pts] == expected_times
+            assert bars_tf[6].time == prev_pts[-1]["time"]
+            assert prev_pts[-1]["value"] == pytest.approx(expected_last_ema)
+            assert bars_tf[7].time not in {p["time"] for p in prev_pts}
+
+            app_res = await mcp.call_tool(
+                "apply_indicator",
+                {
+                    "workspace_id": "default",
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": rule_spec,
+                    "spec_digest": spec_digest,
+                    "preview_token": prev_res["structuredContent"]["preview_token"],
+                    "indicator_id": ind_id,
+                },
+            )
+            assert app_res["isError"] is False
+            app_pts = app_res["structuredContent"]["outputs"]["lines"][0]["points"]
+            assert [p["time"] for p in app_pts] == expected_times
+
+            listed = (
+                await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+            ).json()
+            by_id = {ind["indicator_id"]: ind for ind in listed["indicators"]}
+            assert by_id[ind_id]["detection_kind"] == "ema"
+            listed_pts = by_id[ind_id]["outputs"]["lines"][0]["points"]
+            assert [p["time"] for p in listed_pts] == expected_times
+            assert listed_pts == prev_pts
+
+
+@pytest.mark.asyncio
+async def test_mid_candle_intrabar_replay_reconstructs_partial_bar_and_excludes_future_1m(
+    tmp_path: Path,
+) -> None:
+    """Contract: Mid-candle intrabar replay (b.time < effective_cursor < b_end) on 5m
+    backed by 1m sub-bars MUST reconstruct a causal partial is_closed=False bar using only
+    closed 1m sub-bars closing <= effective_cursor, while excluding any 1m sub-bar closing
+    > effective_cursor (closed or provisional is_closed=False) and any provisional 1m source bar.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        ctx_svc = app.state.chart_context_service
+        mcp = app.state.mcp_server
+
+        t_b0 = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        t_b1 = t_b0 + 300
+        t_b2 = t_b0 + 600
+        replay_cursor = t_b2 + 150  # 18:12:30 ET, mid-candle inside [18:10, 18:15)
+
+        # Stored 5m bars include future-contaminated b2 close=5999.0 that must be replaced.
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "5m"),
+            [
+                _make_bar(t_b0, 5899.0, 5902.0, 5898.0, 5900.0, 100.0, is_closed=True),
+                _make_bar(t_b1, 5900.0, 5912.0, 5899.0, 5910.0, 120.0, is_closed=True),
+                _make_bar(t_b2, 5910.0, 5999.0, 5850.0, 5999.0, 999.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+        # 1m sub-bars inside [18:10, 18:15):
+        # - m0 (18:10..18:11, closed) -> included
+        # - m1 (18:11..18:12, closed) -> included
+        # - m2 (18:12..18:13, provisional is_closed=False) -> excluded (closes > cursor)
+        # - m3 (18:13..18:14, closed) -> excluded (closes > cursor)
+        m0 = _make_bar(t_b2, 5910.0, 5913.0, 5909.0, 5912.0, 30.0, is_closed=True)
+        m1 = _make_bar(t_b2 + 60, 5912.0, 5916.0, 5911.0, 5914.0, 40.0, is_closed=True)
+        m2_prov = _make_bar(t_b2 + 120, 5914.0, 5980.0, 5913.0, 5975.0, 200.0, is_closed=False)
+        m3_future = _make_bar(t_b2 + 180, 5975.0, 5999.0, 5970.0, 5995.0, 300.0, is_closed=True)
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+            [m0, m1, m2_prov, m3_future],
+            root_symbol="MES",
+        )
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "5m",
+                        "live_mode": False,
+                        "playback_mode": "replay",
+                        "replay_cursor_time": replay_cursor,
+                    }
+                ],
+            },
+        )
+
+        pane_snap = {"root_symbol": "MES", "live_mode": False, "timeframe": "5m"}
+        causal_bars = await ctx_svc._load_causal_bars_for_indicator(
+            pane_snapshot=pane_snap,
+            contract_id=CID_MES,
+            effective_cursor=replay_cursor,
+            confirmation_timing="intrabar",
+            limit=None,
+            resample_from=None,
+        )
+        assert [b.time for b in causal_bars] == [t_b0, t_b1, t_b2]
+        partial = causal_bars[-1]
+        assert partial.is_closed is False
+        assert partial.open == pytest.approx(5910.0)
+        assert partial.high == pytest.approx(5916.0)
+        assert partial.low == pytest.approx(5909.0)
+        assert partial.close == pytest.approx(5914.0)
+        assert partial.volume == pytest.approx(70.0)
+
+        rule_spec = {
+            "spec_version": "1.0",
+            "indicator_id": "intra-partial-ema",
+            "name": "Intrabar Partial EMA",
+            "mode": "live_indicator",
+            "confirmation_timing": "intrabar",
+            "repaint_allowed": True,
+            "detection_rule": {"kind": "ema", "period": 2},
+        }
+        val_res = await mcp.call_tool(
+            "validate_indicator",
+            {"tier": "rule_spec", "rule_spec": rule_spec},
+        )
+        assert val_res["isError"] is False
+        spec_digest = val_res["structuredContent"]["spec_digest"]
+
+        prev_res = await mcp.call_tool(
+            "run_indicator_preview",
+            {
+                "workspace_id": "default",
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": rule_spec,
+                "spec_digest": spec_digest,
+            },
+        )
+        assert prev_res["isError"] is False
+        prev_pts = prev_res["structuredContent"]["lines"][0]["points"]
+        # EMA(2): t_b1 = (5900+5910)/2 = 5905.0; t_b2 = 5914*(2/3) + 5905*(1/3) = 5911.0
+        assert [p["time"] for p in prev_pts] == [t_b1, t_b2]
+        assert prev_pts[0]["value"] == pytest.approx(5905.0)
+        assert prev_pts[1]["value"] == pytest.approx(5911.0)
+
+        app_res = await mcp.call_tool(
+            "apply_indicator",
+            {
+                "workspace_id": "default",
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": rule_spec,
+                "spec_digest": spec_digest,
+                "preview_token": prev_res["structuredContent"]["preview_token"],
+                "indicator_id": "intra-partial-ema",
+            },
+        )
+        assert app_res["isError"] is False
+
+        listed_a = (await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})).json()
+        pts_a = listed_a["indicators"][0]["outputs"]["lines"][0]["points"]
+        assert pts_a == prev_pts
+
+        # Provisional 1m bar (m2_prov, is_closed=False) whose close t_b2+180 <= cursor_180
+        # MUST still be excluded from causal reconstruction because is_closed is False.
+        causal_after_prov = await ctx_svc._load_causal_bars_for_indicator(
+            pane_snapshot=pane_snap,
+            contract_id=CID_MES,
+            effective_cursor=t_b2 + 180,
+            confirmation_timing="intrabar",
+            limit=None,
+            resample_from=None,
+        )
+        assert causal_after_prov[-1].time == t_b2
+        assert causal_after_prov[-1].is_closed is False
+        assert causal_after_prov[-1].close == pytest.approx(5914.0)
+        assert causal_after_prov[-1].volume == pytest.approx(70.0)
+
+        # Mutate future 1m bars (m2 closed with future end > cursor, m3 closed) -> bit-identical
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+            [
+                _make_bar(t_b2 + 120, 5914.0, 5988.0, 5880.0, 5985.0, 500.0, is_closed=True),
+                _make_bar(t_b2 + 180, 5985.0, 6020.0, 5980.0, 6010.0, 600.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+        listed_b = (await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})).json()
+        assert listed_b["indicators"][0]["outputs"] == listed_a["indicators"][0]["outputs"]
+
+
+
 
 
 
