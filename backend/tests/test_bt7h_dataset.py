@@ -954,6 +954,51 @@ async def test_query_pagination_filters_and_csv_formula_neutralization(tmp_path:
 
         await sqlite_store.upsert_bt7h_historical_events_batch(items)
 
+        # Seed a distinct live-only MNQ row (live_mode=True, observed_live=True, hist=False).
+        mnq_cid = "CON.F.US.MNQ.Z26"
+        mnq_zone = _sample_zone(
+            kind="HIGH",
+            mid=21000.0,
+            contract_id=mnq_cid,
+            live_mode=True,
+            bar1_time=bars_405m[0].time,
+            bar2_time=bars_405m[1].time,
+        )
+        mnq_curr = _bar(bars_135m[25].time, 21001.0, 21004.0, 20998.0, 20999.0)
+        _, mnq_end = bucket_bounds(mnq_curr.time, "135m", root_symbol="MNQ")
+        mnq_snap = build_mtf_feature_snapshot(
+            bars_by_tf={
+                "15m": bars_15m,
+                "45m": bars_45m,
+                "135m": [*bars_135m[:25], mnq_curr],
+                "405m": bars_405m,
+            },
+            zone=mnq_zone,
+            prev_135m=bars_135m[24],
+            curr_135m=mnq_curr,
+            trigger_close_utc=mnq_end,
+            tick_size=0.25,
+            root_symbol="MNQ",
+        )
+        await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id="bt7h-mnq-live-only",
+            provider="topstepx",
+            live_mode=True,
+            symbol="MNQ",
+            contract_id=mnq_cid,
+            zone=mnq_zone,
+            case_type="CASE_4_WEAK_REVERSE",
+            curr_135m=mnq_curr,
+            bar_135m_close_utc=mnq_end,
+            snapshot=mnq_snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="mnq live alert",
+            created_at_utc=mnq_end,
+            expires_at_utc=mnq_end + 90,
+        )
+
         page1 = await sqlite_store.query_bt7h_signal_events(
             symbol="MES",
             live_mode=False,
@@ -975,6 +1020,35 @@ async def test_query_pagination_filters_and_csv_formula_neutralization(tmp_path:
         assert page2.total_count == 3
         assert len(page2.items) == 1
         assert page2.has_more is False
+        ids1 = {row.event_id for row in page1.items}
+        ids2 = {row.event_id for row in page2.items}
+        assert ids1.isdisjoint(ids2)
+        assert len(ids1 | ids2) == 3
+
+        assert (await sqlite_store.query_bt7h_signal_events(symbol="MNQ")).total_count == 1
+        assert (await sqlite_store.query_bt7h_signal_events(live_mode=True)).total_count == 1
+        assert (await sqlite_store.query_bt7h_signal_events(live_mode=False)).total_count == 3
+        assert (await sqlite_store.query_bt7h_signal_events(observed_live=True)).total_count == 1
+        assert (await sqlite_store.query_bt7h_signal_events(observed_live=False)).total_count == 3
+        assert (
+            await sqlite_store.query_bt7h_signal_events(observed_historical=False)
+        ).total_count == 1
+
+        # Inclusive start_ts / end_ts boundaries
+        ts_21 = bars_135m[21].time
+        ts_22 = bars_135m[22].time
+        bounded_page = await sqlite_store.query_bt7h_signal_events(
+            start_ts=ts_21,
+            end_ts=ts_22,
+        )
+        assert bounded_page.total_count == 2
+        assert [row.bar_135m_time_utc for row in bounded_page.items] == [ts_21, ts_22]
+        assert (
+            await sqlite_store.query_bt7h_signal_events(
+                start_ts=ts_21 + 1,
+                end_ts=ts_22 - 1,
+            )
+        ).total_count == 0
 
         filtered = await sqlite_store.query_bt7h_signal_events(
             case_type="CASE_2_STRONG_REVERSE",
@@ -2568,15 +2642,8 @@ async def test_sqlite_batch_rollback_mid_transaction_before_commit(
         sqlite_store.close()
 
 
-async def test_coalesce_upgrades_queued_backfill_false_to_true_even_when_queue_full(
-    tmp_path: Path,
-) -> None:
-    """Contract: 4-field coalescing upgrades QUEUED backfill=False->True even at max_queued_jobs.
-
-    Defect caught: Including backfill in the coalescing key or blocking backfill=True behind a
-    QUEUED backfill=False request with 429 when max_queued_jobs=1 (P1-002).
-    """
-    cid = "CON.F.US.MES.Z26"
+def _build_mes_backfill_trigger_bars_15m() -> tuple[list[OHLCVBar], int, int, int]:
+    """Build 10 405m-equivalent MES 15m bars with a LOW zone at 2-3 and 135m Case 1 trigger."""
     t0 = _et_ts(2026, 11, 2, 18, 0)
     template_405m = _closed_series(start_ts=t0, tf="405m", count=10, base_price=6000.0)
     b3_t = template_405m[3].time
@@ -2616,6 +2683,19 @@ async def test_coalesce_upgrades_queued_backfill_false_to_true_even_when_queue_f
             bars_15m.append(_bar(s_open, sub_o, sub_h, sub_l, sub_c, volume=100.0))
 
     now_ts = bars_15m[-1].time + 1800
+    return bars_15m, trig_135_open, trig_135_end, now_ts
+
+
+async def test_coalesce_upgrades_queued_backfill_false_to_true_even_when_queue_full(
+    tmp_path: Path,
+) -> None:
+    """Contract: 4-field coalescing upgrades QUEUED backfill=False->True even at max_queued_jobs.
+
+    Defect caught: Including backfill in the coalescing key or blocking backfill=True behind a
+    QUEUED backfill=False request with 429 when max_queued_jobs=1 (P1-002).
+    """
+    cid = "CON.F.US.MES.Z26"
+    bars_15m, trig_135_open, trig_135_end, now_ts = _build_mes_backfill_trigger_bars_15m()
 
     async with _async_client(tmp_path) as (client, app):
         csrf = await _login(client)
@@ -2831,12 +2911,13 @@ async def test_timeout_and_stop_join_stalled_sqlite_coverage_and_history_backfil
         finally:
             await svc_timeout.stop()
 
-        # Part B: Stall HistoryService.sync_and_read_bars inside asyncio.to_thread.
+        # Part B: Multi-step async HistoryService.sync_and_read_bars cancels before extra pages.
         hist_entered = threading.Event()
-        hist_exited = threading.Event()
-        stall_hist = True
+        cleanup_done = threading.Event()
+        cancelled_seen = False
+        rest_calls = 0
 
-        class _SlowThreadHistory:
+        class _MultiStepAsyncHistory:
             async def sync_and_read_bars(
                 self,
                 *,
@@ -2850,38 +2931,38 @@ async def test_timeout_and_stop_join_stalled_sqlite_coverage_and_history_backfil
                 now_utc: int | None = None,
                 allow_upstream: bool = True,
             ) -> HistoryQueryResult:
+                nonlocal cancelled_seen, rest_calls
                 key = StorageDatasetKey("topstepx", live, contract_id, timeframe)
-
-                def _blocking_fetch() -> HistoryQueryResult:
-                    nonlocal stall_hist
-                    if stall_hist:
-                        stall_hist = False
-                        hist_entered.set()
-                        try:
-                            time.sleep(0.14)
-                        finally:
-                            hist_exited.set()
-                    return HistoryQueryResult(
-                        key=key,
-                        timeframe=timeframe,
-                        root_symbol=root_symbol or "MES",
-                        bars=[],
-                        is_complete=True,
-                        truncated=False,
-                        provider_gap=False,
-                        quarantined_count=0,
-                        upstream_requests=1,
-                    )
-
-                return await asyncio.to_thread(_blocking_fetch)
+                try:
+                    for page_idx in range(5):
+                        rest_calls += 1
+                        if page_idx == 0:
+                            hist_entered.set()
+                        await asyncio.sleep(0.08)
+                except asyncio.CancelledError:
+                    cancelled_seen = True
+                    await asyncio.sleep(0.04)
+                    cleanup_done.set()
+                    raise
+                return HistoryQueryResult(
+                    key=key,
+                    timeframe=timeframe,
+                    root_symbol=root_symbol or "MES",
+                    bars=[],
+                    is_complete=True,
+                    truncated=False,
+                    provider_gap=False,
+                    quarantined_count=0,
+                    upstream_requests=rest_calls,
+                )
 
         svc_hist = Bt7hDatasetService(
             Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
             parquet_store=parquet_store,
             sqlite_store=sqlite_store,
-            history_service=cast(Any, _SlowThreadHistory()),
+            history_service=cast(Any, _MultiStepAsyncHistory()),
             clock=lambda: now_ts,
-            job_timeout_sec=0.05,
+            job_timeout_sec=0.04,
         )
         await svc_hist.start()
         try:
@@ -2898,11 +2979,14 @@ async def test_timeout_and_stop_join_stalled_sqlite_coverage_and_history_backfil
                 await asyncio.sleep(0.01)
             assert j_hist_to.status == "FAILED"
             assert hist_entered.is_set()
-            assert hist_exited.is_set()
+            assert cancelled_seen is True
+            assert cleanup_done.is_set()
+            assert rest_calls == 1
 
             hist_entered.clear()
-            hist_exited.clear()
-            stall_hist = True
+            cleanup_done.clear()
+            cancelled_seen = False
+            rest_calls = 0
             svc_hist._job_timeout_sec = 5.0
             j_hist_stop = svc_hist.submit_scan_job(
                 contract_id=cid,
@@ -2916,11 +3000,150 @@ async def test_timeout_and_stop_join_stalled_sqlite_coverage_and_history_backfil
                     break
                 await asyncio.sleep(0.01)
             assert hist_entered.is_set()
-            assert not hist_exited.is_set()
+            assert not cleanup_done.is_set()
             await svc_hist.stop()
-            assert hist_exited.is_set()
+            assert cancelled_seen is True
+            assert cleanup_done.is_set()
+            assert rest_calls == 1
             assert j_hist_stop.status == "FAILED"
         finally:
             await svc_hist.stop()
     finally:
         sqlite_store.close()
+
+
+async def test_coalesce_upgrades_already_running_backfill_false_to_true(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Coalescing backfill=True into a RUNNING backfill=False job upgrades & executes.
+
+    Defect caught: Dropping backfill=True intent when coalescing into an in-flight RUNNING
+    backfill=False job on the same (contract_id, live_mode, start_ts, end_ts) key (P1-002).
+    """
+    cid = "CON.F.US.MES.Z26"
+    bars_15m, trig_135_open, trig_135_end, now_ts = _build_mes_backfill_trigger_bars_15m()
+
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store: ParquetStore = app.state.parquet_store
+        sqlite_store: SqliteStore = app.state.sqlite_store
+        orig_svc: Bt7hDatasetService = app.state.bt7h_dataset_service
+        await orig_svc.stop()
+
+        sync_calls: list[int] = []
+        pass1_entered = asyncio.Event()
+        release_pass1 = asyncio.Event()
+        orig_read_bars = parquet_store.read_bars
+        paused_once = False
+
+        async def _paused_first_read(*args: Any, **kwargs: Any) -> list[OHLCVBar]:
+            nonlocal paused_once
+            if not paused_once:
+                paused_once = True
+                pass1_entered.set()
+                await release_pass1.wait()
+            return await orig_read_bars(*args, **kwargs)
+
+        monkeypatch.setattr(parquet_store, "read_bars", _paused_first_read)
+
+        class _StubHistory:
+            async def sync_and_read_bars(
+                self,
+                *,
+                contract_id: str,
+                live: bool,
+                timeframe: str,
+                start_ts: int,
+                end_ts: int,
+                include_partial: bool = False,
+                root_symbol: str | None = None,
+                now_utc: int | None = None,
+                allow_upstream: bool = True,
+            ) -> HistoryQueryResult:
+                sync_calls.append(start_ts)
+                in_slice = [b for b in bars_15m if start_ts <= b.time <= end_ts]
+                key = StorageDatasetKey("topstepx", live, contract_id, "15m")
+                await parquet_store.upsert_bars(
+                    key, in_slice, root_symbol=root_symbol, now_utc=now_utc
+                )
+                return HistoryQueryResult(
+                    key=key,
+                    timeframe="15m",
+                    root_symbol=root_symbol or "MES",
+                    bars=in_slice,
+                    is_complete=True,
+                    truncated=False,
+                    provider_gap=False,
+                    quarantined_count=0,
+                    upstream_requests=1,
+                )
+
+        svc = Bt7hDatasetService(
+            app.state.settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            history_service=cast(Any, _StubHistory()),
+            clock=lambda: now_ts,
+        )
+        await svc.start()
+        app.state.bt7h_dataset_service = svc
+        try:
+            r1 = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": trig_135_open,
+                    "end_ts": trig_135_end,
+                    "backfill": False,
+                },
+            )
+            assert r1.status_code == 202
+            job_id = r1.json()["job_id"]
+
+            await asyncio.wait_for(pass1_entered.wait(), timeout=2.0)
+            running_view = (await client.get(f"/api/bt7h/scan/{job_id}")).json()
+            assert running_view["status"] == "RUNNING"
+            assert running_view["backfill"] is False
+
+            # Coalesce backfill=True while pass 1 (backfill=False) is mid-execution.
+            r2 = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": trig_135_open,
+                    "end_ts": trig_135_end,
+                    "backfill": True,
+                },
+            )
+            assert r2.status_code == 202
+            j2 = r2.json()
+            assert j2["job_id"] == job_id
+            assert j2["status"] == "RUNNING"
+            assert j2["backfill"] is True
+            assert j2["coalesced_count"] == 1
+
+            release_pass1.set()
+            final_job: dict[str, Any] = {}
+            for _ in range(100):
+                poll = await client.get(f"/api/bt7h/scan/{job_id}")
+                assert poll.status_code == 200
+                final_job = poll.json()
+                if final_job["status"] in {"COMPLETED", "FAILED"}:
+                    break
+                await asyncio.sleep(0.02)
+
+            assert final_job["status"] == "COMPLETED"
+            assert final_job["backfill"] is True
+            assert len(sync_calls) == 1
+            assert sync_calls[0] == DEFAULT_MIN_BAR_TIMESTAMP
+            assert final_job["events_detected"] == 1
+            assert final_job["events_inserted"] == 1
+        finally:
+            release_pass1.set()
+            await svc.stop()
+            app.state.bt7h_dataset_service = orig_svc

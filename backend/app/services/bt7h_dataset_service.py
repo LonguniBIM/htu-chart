@@ -204,13 +204,13 @@ def _check_stop(stop_event: threading.Event | None) -> None:
         raise _ScanAbortedError("BT_7H scan worker aborted")
 
 
-async def _run_cancellable_awaitable[T](
+async def _join_thread_coro[T](
     coro_factory: Callable[[], Coroutine[Any, Any, T]],
     *,
     stop_event: threading.Event,
     deadline_monotonic: float | None = None,
 ) -> T:
-    """Run an async/threaded operation and always join it on timeout or cancellation."""
+    """Run a to_thread-backed storage coroutine and always join the thread on timeout/cancel."""
     loop = asyncio.get_running_loop()
     remaining: float | None = None
     if deadline_monotonic is not None:
@@ -221,7 +221,9 @@ async def _run_cancellable_awaitable[T](
 
     task = asyncio.create_task(coro_factory())
     try:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        if remaining is not None:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        return await asyncio.shield(task)
     except (TimeoutError, asyncio.CancelledError) as exc:
         stop_event.set()
         while not task.done():
@@ -232,6 +234,38 @@ async def _run_cancellable_awaitable[T](
         raise
 
 
+async def _run_cancellable_coro[T](
+    coro_factory: Callable[[], Coroutine[Any, Any, T]],
+    *,
+    stop_event: threading.Event,
+    deadline_monotonic: float | None = None,
+) -> T:
+    """Run a multi-step async coroutine, cancelling and unwinding it on timeout or stop."""
+    loop = asyncio.get_running_loop()
+    remaining: float | None = None
+    if deadline_monotonic is not None:
+        remaining = deadline_monotonic - loop.time()
+        if remaining <= 0.0:
+            stop_event.set()
+            raise TimeoutError("BT_7H async operation timed out before dispatch")
+
+    task = asyncio.create_task(coro_factory())
+    try:
+        if remaining is not None:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        return await asyncio.shield(task)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        stop_event.set()
+        if not task.done():
+            task.cancel()
+        while not task.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(task)
+        if isinstance(exc, TimeoutError):
+            raise TimeoutError("BT_7H async operation exceeded deadline") from exc
+        raise
+
+
 async def _run_cancellable_thread[T](
     fn: Callable[[], T],
     *,
@@ -239,7 +273,7 @@ async def _run_cancellable_thread[T](
     deadline_monotonic: float | None = None,
 ) -> T:
     """Run CPU-bound work in a thread and always join it on timeout or cancellation."""
-    return await _run_cancellable_awaitable(
+    return await _join_thread_coro(
         lambda: asyncio.to_thread(fn),
         stop_event=stop_event,
         deadline_monotonic=deadline_monotonic,
@@ -284,6 +318,7 @@ class Bt7hScanJob:
     bars_135m_scanned: int = 0
     coalesced_count: int = 0
     error: str | None = None
+    pending_backfill_upgrade: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize job status and counters cleanly."""
@@ -1165,8 +1200,10 @@ class Bt7hDatasetService:
                 and existing.start_ts == safe_start
                 and existing.end_ts == safe_end
             ):
-                if clean_backfill and not existing.backfill and existing.status == "QUEUED":
+                if clean_backfill and not existing.backfill:
                     existing.backfill = True
+                    if existing.status == "RUNNING":
+                        existing.pending_backfill_upgrade = True
                 existing.coalesced_count += 1
                 return existing
 
@@ -1228,7 +1265,7 @@ class Bt7hDatasetService:
         if start_ts > end_ts:
             return []
         eff_stop = stop_event or threading.Event()
-        return await _run_cancellable_awaitable(
+        return await _join_thread_coro(
             lambda: self._parquet.read_bars(
                 key,
                 start_ts=start_ts,
@@ -1248,7 +1285,7 @@ class Bt7hDatasetService:
         deadline_monotonic: float | None = None,
     ) -> tuple[list[tuple[int, int]], bool]:
         eff_stop = stop_event or threading.Event()
-        cov_rows = await _run_cancellable_awaitable(
+        cov_rows = await _join_thread_coro(
             lambda: self._sqlite.get_coverage_intervals(key),
             stop_event=eff_stop,
             deadline_monotonic=deadline_monotonic,
@@ -1578,7 +1615,7 @@ class Bt7hDatasetService:
             if history_svc is None:
                 raise RuntimeError("HistoryBackfillService is not configured for backfill=True")
             backfill_end = max(end_ts, max_horizon_end)
-            backfill_res = await _run_cancellable_awaitable(
+            backfill_res = await _run_cancellable_coro(
                 lambda: history_svc.sync_and_read_bars(
                     contract_id=contract_id,
                     live=live_mode,
@@ -1651,7 +1688,7 @@ class Bt7hDatasetService:
             if self._stopping or eff_stop.is_set():
                 break
             chunk = evaluated[offset : offset + self._write_batch_size]
-            res = await _run_cancellable_awaitable(
+            res = await _join_thread_coro(
                 lambda chunk=chunk: self._sqlite.upsert_bt7h_historical_events_batch(
                     chunk,
                     stop_event=eff_stop,
@@ -1722,21 +1759,36 @@ class Bt7hDatasetService:
         try:
             async with self._scan_exec_lock:
                 deadline = asyncio.get_running_loop().time() + self._job_timeout_sec
-                detected, batch_res, bars_scanned = await self._run_scan_pipeline(
-                    contract_id=job.contract_id,
-                    root_symbol=job.symbol,
-                    live_mode=job.live_mode,
-                    start_ts=job.start_ts,
-                    end_ts=job.end_ts,
-                    backfill=job.backfill,
-                    stop_event=stop_event,
-                    deadline_monotonic=deadline,
-                )
+                total_inserted = 0
+                total_updated = 0
+                while True:
+                    run_backfill = bool(job.backfill)
+                    job.pending_backfill_upgrade = False
+                    detected, batch_res, bars_scanned = await self._run_scan_pipeline(
+                        contract_id=job.contract_id,
+                        root_symbol=job.symbol,
+                        live_mode=job.live_mode,
+                        start_ts=job.start_ts,
+                        end_ts=job.end_ts,
+                        backfill=run_backfill,
+                        stop_event=stop_event,
+                        deadline_monotonic=deadline,
+                    )
+                    total_inserted += batch_res.inserted
+                    total_updated += batch_res.updated
+                    if (
+                        not job.pending_backfill_upgrade
+                        or self._stopping
+                        or stop_event.is_set()
+                        or job.status != "RUNNING"
+                    ):
+                        break
+                    job.backfill = True
             if job.status != "RUNNING":
                 return
             job.events_detected = detected
-            job.events_inserted = batch_res.inserted
-            job.events_updated = batch_res.updated
+            job.events_inserted = total_inserted
+            job.events_updated = total_updated
             job.bars_135m_scanned = bars_scanned
             job.status = "COMPLETED"
             job.finished_at_utc = self._clock()
