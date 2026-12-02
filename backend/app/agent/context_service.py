@@ -1127,7 +1127,10 @@ class ChartContextService:
         result: list[dict[str, Any]] = []
         bars_cache: dict[tuple[str, bool], list[OHLCVBar]] = {}
         bt7h_eval_cache: dict[str, tuple[list[OHLCVBar], BT7HState | None, bool]] = {}
-        right_edge_cache: dict[tuple[str, Literal["on_bar_close", "intrabar"]], int | None] = {}
+        right_edge_cache: dict[
+            tuple[str, Literal["on_bar_close", "intrabar"]],
+            tuple[int | None, float | None],
+        ] = {}
         inst = get_instrument_spec(pane.root_symbol)
         pane_snapshot = pane.to_dict()
 
@@ -1150,7 +1153,7 @@ class ChartContextService:
                         )
                     edge_key = (eff_cid, rec.confirmation_timing)
                     if edge_key not in right_edge_cache:
-                        right_edge_cache[edge_key] = await self._resolve_pane_right_edge_time(
+                        right_edge_cache[edge_key] = await self._resolve_pane_right_edge_anchor(
                             pane_snapshot=pane_snapshot,
                             contract_id=eff_cid,
                             effective_cursor=effective_cursor,
@@ -1158,11 +1161,17 @@ class ChartContextService:
                             resample_from=None,
                         )
                     tail_405m, initial_state, history_truncated = bt7h_eval_cache[eff_cid]
+                    right_edge_ts, anchor_ref_price = right_edge_cache[edge_key]
                     right_edge = self._fallback_right_edge_time(
-                        right_edge_cache[edge_key],
+                        right_edge_ts,
                         tail_405m,
                         effective_cursor,
                         initial_state=initial_state,
+                    )
+                    eff_ref_price = (
+                        anchor_ref_price
+                        if anchor_ref_price is not None
+                        else (float(tail_405m[-1].close) if tail_405m else None)
                     )
                     raw_eval = await asyncio.to_thread(
                         evaluate_rule_spec,
@@ -1171,6 +1180,7 @@ class ChartContextService:
                         tick_size=inst.tick_size,
                         htf_bars=tail_405m,
                         right_edge_time_utc=right_edge,
+                        reference_price=eff_ref_price,
                         provider="topstepx",
                         live_mode=pane.live_mode,
                         contract_id=eff_cid,
@@ -2519,7 +2529,7 @@ class ChartContextService:
             )
         return tail_405m, state, history_truncated
 
-    async def _resolve_pane_right_edge_time(
+    async def _resolve_pane_right_edge_anchor(
         self,
         *,
         pane_snapshot: Mapping[str, Any],
@@ -2527,13 +2537,14 @@ class ChartContextService:
         effective_cursor: int | None,
         confirmation_timing: Literal["on_bar_close", "intrabar"],
         resample_from: str | None,
-    ) -> int | None:
+    ) -> tuple[int | None, float | None]:
         include_partial = effective_cursor is None or confirmation_timing == "intrabar"
         pane_tf = normalize_timeframe(str(pane_snapshot["timeframe"]))
+        root_symbol = str(pane_snapshot["root_symbol"])
         live_mode = bool(pane_snapshot["live_mode"])
         pane_bars, quality = await self._load_pane_bars(
             contract_id=contract_id,
-            root_symbol=pane_snapshot["root_symbol"],
+            root_symbol=root_symbol,
             live_mode=live_mode,
             timeframe=pane_tf,
             start_time=None,
@@ -2548,19 +2559,83 @@ class ChartContextService:
                 "Indicator evaluation refused: overlapping coverage is CORRUPTED "
                 "or has quarantined bars"
             )
-        if not pane_bars and pane_tf not in TOPSTEP_UNITS and resample_from is None:
+
+        best_bar: OHLCVBar | None = None
+        best_rank = -1
+
+        def _consider(
+            bar: OHLCVBar | None,
+            rank: int,
+            *,
+            tf_for_bounds: str | None = None,
+        ) -> None:
+            nonlocal best_bar, best_rank
+            if bar is None:
+                return
+            if effective_cursor is not None:
+                if bar.time > effective_cursor:
+                    return
+                if not include_partial and tf_for_bounds is not None:
+                    _, b_end = bucket_bounds(bar.time, tf_for_bounds, root_symbol=root_symbol)
+                    if b_end > effective_cursor:
+                        return
+            if best_bar is None or (bar.time, rank) > (best_bar.time, best_rank):
+                best_bar = bar
+                best_rank = rank
+
+        if pane_bars:
+            _consider(pane_bars[-1], 0)
+
+        if pane_tf not in TOPSTEP_UNITS and resample_from is None:
             direct_key = StorageDatasetKey("topstepx", live_mode, contract_id, pane_tf)
-            pane_bars = await self._parquet_store.read_bars(
+            direct_bars = await self._parquet_store.read_bars(
                 direct_key,
                 start_ts=None,
                 end_ts=effective_cursor,
                 include_provisional=include_partial,
                 limit=1,
             )
-        if not pane_bars:
-            return None
-        latest_ts = pane_bars[-1].time
-        return min(latest_ts, effective_cursor) if effective_cursor is not None else latest_ts
+            if direct_bars:
+                _consider(direct_bars[-1], 1, tf_for_bounds=pane_tf)
+
+        for rank, src_tf in ((2, "15m"), (3, "5m"), (4, "1m")):
+            src_key = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
+            src_bars = await self._parquet_store.read_bars(
+                src_key,
+                start_ts=None,
+                end_ts=effective_cursor,
+                include_provisional=include_partial,
+                limit=1,
+            )
+            if src_bars:
+                _consider(src_bars[-1], rank)
+
+        if best_bar is None:
+            return None, None
+        anchor_ts = (
+            min(best_bar.time, effective_cursor)
+            if effective_cursor is not None
+            else best_bar.time
+        )
+        return anchor_ts, float(best_bar.close)
+
+    async def _resolve_pane_right_edge_time(
+        self,
+        *,
+        pane_snapshot: Mapping[str, Any],
+        contract_id: str,
+        effective_cursor: int | None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"],
+        resample_from: str | None,
+    ) -> int | None:
+        anchor_ts, _ = await self._resolve_pane_right_edge_anchor(
+            pane_snapshot=pane_snapshot,
+            contract_id=contract_id,
+            effective_cursor=effective_cursor,
+            confirmation_timing=confirmation_timing,
+            resample_from=resample_from,
+        )
+        return anchor_ts
 
     @staticmethod
     def _fallback_right_edge_time(
@@ -2570,17 +2645,25 @@ class ChartContextService:
         *,
         initial_state: BT7HState | None = None,
     ) -> int:
+        candidates: list[int] = []
         if right_edge is not None:
-            return right_edge
+            candidates.append(
+                min(right_edge, effective_cursor) if effective_cursor is not None else right_edge
+            )
         if bars_405m:
             latest_405m = bars_405m[-1].time
-            if effective_cursor is not None:
-                return min(latest_405m, effective_cursor)
-            return latest_405m
+            candidates.append(
+                min(latest_405m, effective_cursor)
+                if effective_cursor is not None
+                else latest_405m
+            )
         if initial_state is not None and initial_state.last_bar_time_utc is not None:
-            if effective_cursor is not None:
-                return min(initial_state.last_bar_time_utc, effective_cursor)
-            return initial_state.last_bar_time_utc
+            last_ts = initial_state.last_bar_time_utc
+            candidates.append(
+                min(last_ts, effective_cursor) if effective_cursor is not None else last_ts
+            )
+        if candidates:
+            return max(candidates)
         return effective_cursor if effective_cursor is not None else 0
 
     async def _evaluate_rule_spec_for_pane(
@@ -2603,7 +2686,7 @@ class ChartContextService:
                 effective_cursor=effective_cursor,
                 limit=limit,
             )
-            right_edge = await self._resolve_pane_right_edge_time(
+            right_edge_ts, anchor_ref_price = await self._resolve_pane_right_edge_anchor(
                 pane_snapshot=pane_snapshot,
                 contract_id=contract_id,
                 effective_cursor=effective_cursor,
@@ -2611,10 +2694,15 @@ class ChartContextService:
                 resample_from=resample_from,
             )
             eff_right_edge = self._fallback_right_edge_time(
-                right_edge,
+                right_edge_ts,
                 tail_405m,
                 effective_cursor,
                 initial_state=initial_state,
+            )
+            eff_ref_price = (
+                anchor_ref_price
+                if anchor_ref_price is not None
+                else (float(tail_405m[-1].close) if tail_405m else None)
             )
             raw_outputs = await asyncio.to_thread(
                 evaluate_rule_spec,
@@ -2623,6 +2711,7 @@ class ChartContextService:
                 tick_size=inst.tick_size,
                 htf_bars=tail_405m,
                 right_edge_time_utc=eff_right_edge,
+                reference_price=eff_ref_price,
                 provider="topstepx",
                 live_mode=bool(pane_snapshot["live_mode"]),
                 contract_id=contract_id,

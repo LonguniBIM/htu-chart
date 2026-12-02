@@ -24,7 +24,7 @@ from app.engine.bt7h import (
     BT7H_CALCULATION_VERSION,
     BT7HState,
     BT7HZone,
-    active_bt7h_zones_at,
+    all_active_bt7h_zones_at,
     step_bt7h_state,
 )
 from app.engine.bt7h_signals import (
@@ -388,7 +388,7 @@ def serialize_bt7h_zone(zone: BT7HZone) -> dict[str, Any]:
         "live_mode": zone.live_mode,
         "contract_id": zone.contract_id,
         "calculation_version": zone.calculation_version,
-        "start_time_utc": zone.bar2_time_utc,
+        "start_time_utc": zone.bar1_time_utc,
         "bar1_time_utc": zone.bar1_time_utc,
         "bar2_time_utc": zone.bar2_time_utc,
         "activated_at_close_utc": zone.activated_at_close_utc,
@@ -706,15 +706,14 @@ def compute_bt7h_zones_with_gaps(
         nonlocal state
         if state is None:
             return
-        for active in (state.active_high, state.active_low):
-            if active is not None:
-                zones.append(
-                    replace(
-                        active,
-                        status="CLOSED",
-                        invalidated_at_close_utc=gap_close_utc,
-                    )
+        for active in (*state.active_highs, *state.active_lows):
+            zones.append(
+                replace(
+                    active,
+                    status="CLOSED",
+                    invalidated_at_close_utc=gap_close_utc,
                 )
+            )
         state = None
 
     for bar in bars_405m:
@@ -778,12 +777,10 @@ def compute_bt7h_zones_with_gaps(
             _expire_active_at(gap_close)
 
     if state is not None:
-        if state.active_high is not None:
-            zones.append(state.active_high)
-        if state.active_low is not None:
-            zones.append(state.active_low)
+        zones.extend(state.active_highs)
+        zones.extend(state.active_lows)
 
-    zones.sort(key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1))
+    zones.sort(key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1, z.zone_id))
     return zones, gap_detected
 
 
@@ -898,8 +895,8 @@ def _evaluate_historical_scan_sync(
         ):
             continue
 
-        active_high, active_low = active_bt7h_zones_at(zones, trigger_close_utc)
-        candidate_zones = [z for z in (active_low, active_high) if z is not None]
+        active_highs, active_lows = all_active_bt7h_zones_at(zones, trigger_close_utc)
+        candidate_zones = [*active_lows, *active_highs]
         if not candidate_zones:
             continue
 

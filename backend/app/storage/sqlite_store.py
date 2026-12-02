@@ -4537,6 +4537,7 @@ class SqliteStore:
 
         clean_strategy = _validate_non_empty_str(strategy_id, "strategy_id")
         clean_strategy_ver = _validate_non_empty_str(strategy_version, "strategy_version")
+        outbox_strategy_version = f"{clean_strategy_ver}:{clean_zone_id}"
         clean_dir = _validate_non_empty_str(direction, "direction").upper()
         if not isinstance(payload_text, str) or not payload_text.strip():
             raise ValueError("payload_text must be a non-empty string")
@@ -4613,7 +4614,7 @@ class SqliteStore:
                         """,
                         (
                             clean_strategy,
-                            clean_strategy_ver,
+                            outbox_strategy_version,
                             int(live_mode),
                             clean_contract,
                             safe_bar_time,
@@ -4642,7 +4643,7 @@ class SqliteStore:
                             """,
                             (
                                 clean_strategy,
-                                clean_strategy_ver,
+                                outbox_strategy_version,
                                 int(live_mode),
                                 clean_contract,
                                 safe_bar_time,

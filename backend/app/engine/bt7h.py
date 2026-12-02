@@ -13,7 +13,7 @@ from app.engine.instruments import infer_root_symbol
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import bucket_bounds
 
-BT7H_CALCULATION_VERSION = "bt7h_v1"
+BT7H_CALCULATION_VERSION = "bt7h_v2"
 BT7H_DEFAULT_COLOR = "#a855f7"
 
 
@@ -75,15 +75,37 @@ class BT7HZone:
 
 
 @dataclass(frozen=True)
-class BT7HState:
-    """Checkpoint-serializable forward state for the 405m BT_7H state machine."""
+class BT7HPendingZone:
+    """In-progress 405m BT_7H reversal waiting for >50% anchor mid-body confirmation."""
 
-    active_high: BT7HZone | None = None
-    active_low: BT7HZone | None = None
+    kind: Literal["HIGH", "LOW"]
+    anchor_mid_body: float
+    first_bar_open: float
+    first_bar_time_utc: int
+    prev_close: float
+
+
+@dataclass(frozen=True)
+class BT7HState:
+    """Checkpoint-serializable forward state for the 405m BT_7H v2 state machine."""
+
+    active_highs: tuple[BT7HZone, ...] = ()
+    active_lows: tuple[BT7HZone, ...] = ()
+    pending_zone: BT7HPendingZone | None = None
     prev_closed_bar: OHLCVBar | None = None
     last_bar_time_utc: int | None = None
     bars_processed: int = 0
     history_truncated: bool = False
+
+    @property
+    def active_high(self) -> BT7HZone | None:
+        """Return newest active HIGH zone for legacy callers."""
+        return self.active_highs[-1] if self.active_highs else None
+
+    @property
+    def active_low(self) -> BT7HZone | None:
+        """Return newest active LOW zone for legacy callers."""
+        return self.active_lows[-1] if self.active_lows else None
 
 
 def _validate_bar(bar: OHLCVBar, *, label: str = "bar", prev_time: int | None = None) -> int:
@@ -124,6 +146,57 @@ def _resolve_effective_root_symbol(
     return None
 
 
+def _mid_body(bar: OHLCVBar) -> float:
+    return (float(bar.open) + float(bar.close)) / 2.0
+
+
+def _is_green(bar: OHLCVBar) -> bool:
+    return float(bar.close) >= float(bar.open)
+
+
+def _build_bt7h_zone(
+    *,
+    kind: Literal["HIGH", "LOW"],
+    provider: str,
+    live_mode: bool,
+    contract_id: str,
+    calculation_version: str,
+    bar1_time_utc: int,
+    bar2_time_utc: int,
+    activated_at_close_utc: int,
+    bot: float,
+    top: float,
+    status: Literal["ACTIVE", "CLOSED"] = "ACTIVE",
+    invalidated_at_close_utc: int | None = None,
+    closed_by_bar_time_utc: int | None = None,
+) -> BT7HZone:
+    return BT7HZone(
+        zone_id=compute_bt7h_zone_id(
+            provider=provider,
+            live_mode=live_mode,
+            contract_id=contract_id,
+            calculation_version=calculation_version,
+            kind=kind,
+            bar1_time_utc=bar1_time_utc,
+            bar2_time_utc=bar2_time_utc,
+        ),
+        kind=kind,
+        provider=provider,
+        live_mode=live_mode,
+        contract_id=contract_id,
+        calculation_version=calculation_version,
+        bar1_time_utc=bar1_time_utc,
+        bar2_time_utc=bar2_time_utc,
+        activated_at_close_utc=activated_at_close_utc,
+        invalidated_at_close_utc=invalidated_at_close_utc,
+        closed_by_bar_time_utc=closed_by_bar_time_utc,
+        bot=bot,
+        mid=(bot + top) / 2.0,
+        top=top,
+        status=status,
+    )
+
+
 def step_bt7h_state(
     state: BT7HState | None,
     bar: OHLCVBar,
@@ -135,7 +208,7 @@ def step_bt7h_state(
     calculation_version: str = BT7H_CALCULATION_VERSION,
     history_truncated: bool | None = None,
 ) -> tuple[BT7HState, list[BT7HZone]]:
-    """Advance the BT_7H state machine by one closed 405m bar without mutating prior state."""
+    """Advance the BT_7H v2 state machine by one closed 405m bar without mutating prior state."""
     if not isinstance(live_mode, bool):
         raise ValueError(f"live_mode must be a bool, got {type(live_mode).__name__}")
     cur = BT7HState() if state is None else state
@@ -161,100 +234,199 @@ def step_bt7h_state(
     _, curr_close_end_utc = bucket_bounds(bar.time, "405m", root_symbol=eff_root)
 
     closed_now: list[BT7HZone] = []
-    next_low = cur.active_low
-    next_high = cur.active_high
+    next_lows: list[BT7HZone] = []
+    next_highs: list[BT7HZone] = []
     curr_close = float(bar.close)
+    curr_open = float(bar.open)
+    curr_is_green = _is_green(bar)
 
-    # 1. Invalidation check first on closed 405m bar.
-    if next_low is not None and curr_close < next_low.mid:
-        closed_low = replace(
-            next_low,
-            status="CLOSED",
-            invalidated_at_close_utc=curr_close_end_utc,
-            closed_by_bar_time_utc=bar.time,
-        )
-        closed_now.append(closed_low)
-        next_low = None
+    # 1. Independent invalidation of ALL currently active zones on closed 405m bar.
+    for zone in cur.active_lows:
+        if curr_close < zone.mid:
+            closed_now.append(
+                replace(
+                    zone,
+                    status="CLOSED",
+                    invalidated_at_close_utc=curr_close_end_utc,
+                    closed_by_bar_time_utc=bar.time,
+                )
+            )
+        else:
+            next_lows.append(zone)
 
-    if next_high is not None and curr_close > next_high.mid:
-        closed_high = replace(
-            next_high,
-            status="CLOSED",
-            invalidated_at_close_utc=curr_close_end_utc,
-            closed_by_bar_time_utc=bar.time,
-        )
-        closed_now.append(closed_high)
-        next_high = None
+    for zone in cur.active_highs:
+        if curr_close > zone.mid:
+            closed_now.append(
+                replace(
+                    zone,
+                    status="CLOSED",
+                    invalidated_at_close_utc=curr_close_end_utc,
+                    closed_by_bar_time_utc=bar.time,
+                )
+            )
+        else:
+            next_highs.append(zone)
 
-    # 2. Creation check second on [prev, curr].
-    prev = cur.prev_closed_bar
-    if prev is not None:
-        prev_is_green = float(prev.close) >= float(prev.open)
-        curr_is_green = curr_close >= float(bar.open)
+    # 2. Creation / Pending Resolution (stacked zones allowed).
+    pending = cur.pending_zone
+    next_pending: BT7HPendingZone | None = None
+    resolved_via_gap = False
+    cancelled_pending = False
 
-        if next_low is None and (not prev_is_green) and curr_is_green:
-            bot = min(float(prev.close), float(bar.open))
-            top = curr_close
-            mid = (bot + top) / 2.0
-            next_low = BT7HZone(
-                zone_id=compute_bt7h_zone_id(
-                    provider=norm_provider,
-                    live_mode=live_mode,
-                    contract_id=norm_contract,
-                    calculation_version=norm_version,
+    if pending is not None:
+        if pending.kind == "LOW":
+            if curr_open > pending.anchor_mid_body:
+                zone = _build_bt7h_zone(
                     kind="LOW",
-                    bar1_time_utc=prev.time,
-                    bar2_time_utc=bar.time,
-                ),
-                kind="LOW",
-                provider=norm_provider,
-                live_mode=live_mode,
-                contract_id=norm_contract,
-                calculation_version=norm_version,
-                bar1_time_utc=prev.time,
-                bar2_time_utc=bar.time,
-                activated_at_close_utc=curr_close_end_utc,
-                invalidated_at_close_utc=None,
-                closed_by_bar_time_utc=None,
-                bot=bot,
-                mid=mid,
-                top=top,
-                status="ACTIVE",
-            )
-
-        if next_high is None and prev_is_green and (not curr_is_green):
-            top = max(float(prev.close), float(bar.open))
-            bot = curr_close
-            mid = (bot + top) / 2.0
-            next_high = BT7HZone(
-                zone_id=compute_bt7h_zone_id(
                     provider=norm_provider,
                     live_mode=live_mode,
                     contract_id=norm_contract,
                     calculation_version=norm_version,
-                    kind="HIGH",
-                    bar1_time_utc=prev.time,
+                    bar1_time_utc=pending.first_bar_time_utc,
                     bar2_time_utc=bar.time,
-                ),
-                kind="HIGH",
-                provider=norm_provider,
-                live_mode=live_mode,
-                contract_id=norm_contract,
-                calculation_version=norm_version,
-                bar1_time_utc=prev.time,
-                bar2_time_utc=bar.time,
-                activated_at_close_utc=curr_close_end_utc,
-                invalidated_at_close_utc=None,
-                closed_by_bar_time_utc=None,
-                bot=bot,
-                mid=mid,
-                top=top,
-                status="ACTIVE",
-            )
+                    activated_at_close_utc=curr_close_end_utc,
+                    bot=pending.first_bar_open,
+                    top=curr_open,
+                )
+                resolved_via_gap = True
+                if curr_close < zone.mid:
+                    closed_now.append(
+                        replace(
+                            zone,
+                            status="CLOSED",
+                            invalidated_at_close_utc=curr_close_end_utc,
+                            closed_by_bar_time_utc=bar.time,
+                        )
+                    )
+                else:
+                    next_lows.append(zone)
+            elif curr_is_green:
+                if curr_close > pending.anchor_mid_body:
+                    next_lows.append(
+                        _build_bt7h_zone(
+                            kind="LOW",
+                            provider=norm_provider,
+                            live_mode=live_mode,
+                            contract_id=norm_contract,
+                            calculation_version=norm_version,
+                            bar1_time_utc=pending.first_bar_time_utc,
+                            bar2_time_utc=bar.time,
+                            activated_at_close_utc=curr_close_end_utc,
+                            bot=pending.first_bar_open,
+                            top=curr_close,
+                        )
+                    )
+                else:
+                    next_pending = replace(pending, prev_close=curr_close)
+            else:
+                cancelled_pending = True
+        else:
+            if curr_open < pending.anchor_mid_body:
+                zone = _build_bt7h_zone(
+                    kind="HIGH",
+                    provider=norm_provider,
+                    live_mode=live_mode,
+                    contract_id=norm_contract,
+                    calculation_version=norm_version,
+                    bar1_time_utc=pending.first_bar_time_utc,
+                    bar2_time_utc=bar.time,
+                    activated_at_close_utc=curr_close_end_utc,
+                    bot=curr_open,
+                    top=pending.first_bar_open,
+                )
+                resolved_via_gap = True
+                if curr_close > zone.mid:
+                    closed_now.append(
+                        replace(
+                            zone,
+                            status="CLOSED",
+                            invalidated_at_close_utc=curr_close_end_utc,
+                            closed_by_bar_time_utc=bar.time,
+                        )
+                    )
+                else:
+                    next_highs.append(zone)
+            elif not curr_is_green:
+                if curr_close < pending.anchor_mid_body:
+                    next_highs.append(
+                        _build_bt7h_zone(
+                            kind="HIGH",
+                            provider=norm_provider,
+                            live_mode=live_mode,
+                            contract_id=norm_contract,
+                            calculation_version=norm_version,
+                            bar1_time_utc=pending.first_bar_time_utc,
+                            bar2_time_utc=bar.time,
+                            activated_at_close_utc=curr_close_end_utc,
+                            bot=curr_close,
+                            top=pending.first_bar_open,
+                        )
+                    )
+                else:
+                    next_pending = replace(pending, prev_close=curr_close)
+            else:
+                cancelled_pending = True
+
+    if (pending is None or cancelled_pending) and not resolved_via_gap:
+        prev = cur.prev_closed_bar
+        if prev is not None:
+            prev_is_green = _is_green(prev)
+            prev_mid_body = _mid_body(prev)
+
+            if (not prev_is_green) and curr_is_green:
+                if curr_close > prev_mid_body:
+                    next_lows.append(
+                        _build_bt7h_zone(
+                            kind="LOW",
+                            provider=norm_provider,
+                            live_mode=live_mode,
+                            contract_id=norm_contract,
+                            calculation_version=norm_version,
+                            bar1_time_utc=bar.time,
+                            bar2_time_utc=bar.time,
+                            activated_at_close_utc=curr_close_end_utc,
+                            bot=curr_open,
+                            top=curr_close,
+                        )
+                    )
+                else:
+                    next_pending = BT7HPendingZone(
+                        kind="LOW",
+                        anchor_mid_body=prev_mid_body,
+                        first_bar_open=curr_open,
+                        first_bar_time_utc=bar.time,
+                        prev_close=curr_close,
+                    )
+
+            if prev_is_green and (not curr_is_green):
+                if curr_close < prev_mid_body:
+                    next_highs.append(
+                        _build_bt7h_zone(
+                            kind="HIGH",
+                            provider=norm_provider,
+                            live_mode=live_mode,
+                            contract_id=norm_contract,
+                            calculation_version=norm_version,
+                            bar1_time_utc=bar.time,
+                            bar2_time_utc=bar.time,
+                            activated_at_close_utc=curr_close_end_utc,
+                            bot=curr_close,
+                            top=curr_open,
+                        )
+                    )
+                else:
+                    next_pending = BT7HPendingZone(
+                        kind="HIGH",
+                        anchor_mid_body=prev_mid_body,
+                        first_bar_open=curr_open,
+                        first_bar_time_utc=bar.time,
+                        prev_close=curr_close,
+                    )
 
     next_state = BT7HState(
-        active_high=next_high,
-        active_low=next_low,
+        active_highs=tuple(next_highs),
+        active_lows=tuple(next_lows),
+        pending_zone=next_pending,
         prev_closed_bar=bar,
         last_bar_time_utc=bar.time,
         bars_processed=cur.bars_processed + 1,
@@ -297,43 +469,84 @@ def compute_bt7h_zones(
         zones.extend(closed_now)
 
     if state is not None:
-        if state.active_high is not None:
-            zones.append(state.active_high)
-        if state.active_low is not None:
-            zones.append(state.active_low)
+        zones.extend(state.active_highs)
+        zones.extend(state.active_lows)
 
-    zones.sort(key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1))
+    zones.sort(key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1, z.zone_id))
     return zones
 
 
-def active_bt7h_zones_at(
+def all_active_bt7h_zones_at(
     zones: Sequence[BT7HZone],
     ts_utc: int,
-) -> tuple[BT7HZone | None, BT7HZone | None]:
-    """Return (active_high, active_low) at close timestamp ts_utc under [activated, invalidated)."""
+) -> tuple[list[BT7HZone], list[BT7HZone]]:
+    """Return all (active_highs, active_lows) valid at ts_utc in [activated, invalidated)."""
     if isinstance(ts_utc, bool) or not isinstance(ts_utc, int):
         raise ValueError("ts_utc must be an integer Unix timestamp")
 
-    active_high: BT7HZone | None = None
-    active_low: BT7HZone | None = None
+    active_highs: list[BT7HZone] = []
+    active_lows: list[BT7HZone] = []
     for zone in zones:
         if zone.activated_at_close_utc > ts_utc:
             continue
         if zone.invalidated_at_close_utc is not None and ts_utc >= zone.invalidated_at_close_utc:
             continue
         if zone.kind == "HIGH":
-            if (
-                active_high is None
-                or zone.activated_at_close_utc > active_high.activated_at_close_utc
-            ):
-                active_high = zone
+            active_highs.append(zone)
         else:
-            if (
-                active_low is None
-                or zone.activated_at_close_utc > active_low.activated_at_close_utc
-            ):
-                active_low = zone
-    return active_high, active_low
+            active_lows.append(zone)
+
+    active_highs.sort(key=lambda z: (z.activated_at_close_utc, z.zone_id))
+    active_lows.sort(key=lambda z: (z.activated_at_close_utc, z.zone_id))
+    return active_highs, active_lows
+
+
+def active_bt7h_zones_at(
+    zones: Sequence[BT7HZone],
+    ts_utc: int,
+) -> tuple[BT7HZone | None, BT7HZone | None]:
+    """Return newest (active_high, active_low) valid at ts_utc in [activated, invalidated)."""
+    active_highs, active_lows = all_active_bt7h_zones_at(zones, ts_utc)
+    return (
+        active_highs[-1] if active_highs else None,
+        active_lows[-1] if active_lows else None,
+    )
+
+
+def _select_active_zones_for_side(
+    side_zones: Sequence[BT7HZone],
+    *,
+    kind: Literal["HIGH", "LOW"],
+    reference_price: float | None,
+    max_active_per_side: int | None,
+) -> list[BT7HZone]:
+    if max_active_per_side is None:
+        return list(side_zones)
+    if reference_price is None:
+        return sorted(
+            side_zones,
+            key=lambda z: (-z.activated_at_close_utc, z.zone_id),
+        )[:max_active_per_side]
+
+    if kind == "HIGH":
+        primary = sorted(
+            (z for z in side_zones if z.mid >= reference_price),
+            key=lambda z: (z.mid - reference_price, -z.activated_at_close_utc, z.zone_id),
+        )
+        fallback = sorted(
+            (z for z in side_zones if z.mid < reference_price),
+            key=lambda z: (reference_price - z.mid, -z.activated_at_close_utc, z.zone_id),
+        )
+    else:
+        primary = sorted(
+            (z for z in side_zones if z.mid <= reference_price),
+            key=lambda z: (reference_price - z.mid, -z.activated_at_close_utc, z.zone_id),
+        )
+        fallback = sorted(
+            (z for z in side_zones if z.mid > reference_price),
+            key=lambda z: (z.mid - reference_price, -z.activated_at_close_utc, z.zone_id),
+        )
+    return (primary + fallback)[:max_active_per_side]
 
 
 def bt7h_zones_to_overlay_boxes(
@@ -342,17 +555,52 @@ def bt7h_zones_to_overlay_boxes(
     right_edge_time_utc: int,
     color: str = BT7H_DEFAULT_COLOR,
     include_midpoint: bool = True,
-    show_closed: bool = True,
+    show_closed: bool = False,
     history_truncated: bool = False,
+    reference_price: float | None = None,
+    max_active_per_side: int | None = 2,
 ) -> list[dict[str, Any]]:
     """Project BT7HZone instances into AgentIndicatorBox-compatible overlay dictionaries."""
     if isinstance(right_edge_time_utc, bool) or not isinstance(right_edge_time_utc, int):
         raise ValueError("right_edge_time_utc must be an integer Unix timestamp")
+    if max_active_per_side is not None and (
+        isinstance(max_active_per_side, bool)
+        or not isinstance(max_active_per_side, int)
+        or max_active_per_side < 0
+    ):
+        raise ValueError("max_active_per_side must be a non-negative integer or None")
+
+    eff_ref_price: float | None = None
+    if reference_price is not None:
+        if isinstance(reference_price, bool) or not isinstance(reference_price, (int, float)):
+            raise ValueError("reference_price must be a finite number or None")
+        f_ref = float(reference_price)
+        if math.isfinite(f_ref):
+            eff_ref_price = f_ref
+
+    active_highs = [z for z in zones if z.status == "ACTIVE" and z.kind == "HIGH"]
+    active_lows = [z for z in zones if z.status == "ACTIVE" and z.kind == "LOW"]
+    selected_highs = _select_active_zones_for_side(
+        active_highs,
+        kind="HIGH",
+        reference_price=eff_ref_price,
+        max_active_per_side=max_active_per_side,
+    )
+    selected_lows = _select_active_zones_for_side(
+        active_lows,
+        kind="LOW",
+        reference_price=eff_ref_price,
+        max_active_per_side=max_active_per_side,
+    )
+    selected_zones: list[BT7HZone] = [*selected_highs, *selected_lows]
+    if show_closed:
+        selected_zones.extend(z for z in zones if z.status == "CLOSED")
+    selected_zones.sort(
+        key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1, z.zone_id)
+    )
 
     boxes: list[dict[str, Any]] = []
-    for zone in zones:
-        if not show_closed and zone.status == "CLOSED":
-            continue
+    for zone in selected_zones:
         is_closed = zone.status == "CLOSED"
         end_time = (
             zone.closed_by_bar_time_utc
@@ -366,7 +614,7 @@ def bt7h_zones_to_overlay_boxes(
                 "top": zone.top,
                 "bottom": zone.bot,
                 "midpoint": zone.mid if include_midpoint else None,
-                "start_time": zone.bar2_time_utc,
+                "start_time": zone.bar1_time_utc,
                 "end_time": end_time,
                 "detected_at_time": zone.activated_at_close_utc,
                 "invalidated_at_close_utc": zone.invalidated_at_close_utc,
@@ -374,7 +622,7 @@ def bt7h_zones_to_overlay_boxes(
                 "invalidated": is_closed,
                 "mitigated": False,
                 "history_truncated": bool(history_truncated),
-                "label": "BT_7H_HIGH" if zone.kind == "HIGH" else "BT_7H_LOW",
+                "label": "BT7H_H" if zone.kind == "HIGH" else "BT7H_L",
                 "color": color,
             }
         )

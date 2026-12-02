@@ -2073,9 +2073,9 @@ async def test_bt7h_mtf_overlay_uses_canonical_405m_bars_and_replay_causality(
             assert len(prev_body["boxes"]) == 1
             box = prev_body["boxes"][0]
             assert box["kind"] == "bt7h_low"
-            assert box["bottom"] == pytest.approx(5900.0)
+            assert box["bottom"] == pytest.approx(5902.0)
             assert box["top"] == pytest.approx(5930.0)
-            assert box["midpoint"] == pytest.approx(5915.0)
+            assert box["midpoint"] == pytest.approx(5916.0)
             assert box["start_time"] == t_open_2
             assert box["detected_at_time"] == t_close_2
             assert box["color"] == "#a855f7"
@@ -2268,7 +2268,7 @@ async def test_bt7h_preserves_full_contract_405m_prefix_beyond_max_bars_and_rewi
         low_boxes = [b for b in live_body["boxes"] if b["kind"] == "bt7h_low"]
         assert len(low_boxes) == 1
         closed_low = low_boxes[0]
-        assert closed_low["bottom"] == pytest.approx(5900.0)
+        assert closed_low["bottom"] == pytest.approx(5902.0)
         assert closed_low["top"] == pytest.approx(5930.0)
         assert closed_low["end_time"] == t_open_3
         assert closed_low["invalidated"] is True
@@ -2503,7 +2503,7 @@ async def test_bt7h_merges_older_1m_5m_prefix_with_newer_15m_and_direct_405m_bar
         assert body["bar_count"] == 4
         low_boxes = [b for b in body["boxes"] if b["kind"] == "bt7h_low"]
         assert len(low_boxes) == 1
-        assert low_boxes[0]["bottom"] == pytest.approx(5900.0)
+        assert low_boxes[0]["bottom"] == pytest.approx(5902.0)
         assert low_boxes[0]["top"] == pytest.approx(5930.0)
         assert low_boxes[0]["start_time"] == t_open_2
         assert low_boxes[0]["invalidated"] is False
@@ -2607,7 +2607,7 @@ async def test_bt7h_bounded_eval_bootstraps_initial_state_across_45_closed_405m_
         assert prev_body["history_truncated"] is True
         low_boxes = [b for b in prev_body["boxes"] if b["kind"] == "bt7h_low"]
         assert len(low_boxes) == 1
-        assert low_boxes[0]["bottom"] == pytest.approx(5900.0)
+        assert low_boxes[0]["bottom"] == pytest.approx(5902.0)
         assert low_boxes[0]["top"] == pytest.approx(5930.0)
         assert low_boxes[0]["start_time"] == bars_405m[1].time
         assert low_boxes[0]["history_truncated"] is True
@@ -2854,7 +2854,7 @@ async def test_bt7h_incomplete_15m_boundary_fragment_does_not_overwrite_complete
         assert body["history_truncated"] is False
         low_boxes = [b for b in body["boxes"] if b["kind"] == "bt7h_low"]
         assert len(low_boxes) == 1
-        assert low_boxes[0]["bottom"] == pytest.approx(5900.0)
+        assert low_boxes[0]["bottom"] == pytest.approx(5902.0)
         assert low_boxes[0]["top"] == pytest.approx(5930.0)
 
         # Now test an uncovered leading mid-bucket 15m fragment on CID_MNQ (no 5m fallback):
@@ -2903,6 +2903,124 @@ async def test_bt7h_incomplete_15m_boundary_fragment_does_not_overwrite_complete
         assert mnq_body["bar_count"] == 2
         assert mnq_body["history_truncated"] is True
         assert mnq_body["boxes"] == []
+
+
+@pytest.mark.asyncio
+async def test_bt7h_v2_context_right_edge_direct_405m_2_above_2_below_and_show_closed_default(
+    tmp_path: Path,
+) -> None:
+    """Contract: ChartContextService defaults show_closed=False, caps chart overlay at 2-above
+    + 2-below nearest to latest bar price, and extends right edge to newer direct_405m / 1m bars.
+
+    Defect caught: Returning closed zones by default, returning >2 boxes per side, or leaving
+    active box end_time on a stale 15m bar when direct_405m or 1m bars are newer.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+        cursor_ts = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        b_opens: list[int] = []
+        while len(b_opens) < 10:
+            b_open, b_close = bucket_bounds(cursor_ts, "405m", root_symbol="MES")
+            b_opens.append(b_open)
+            next_ts = b_close
+            ny_dt = datetime.fromtimestamp(next_ts, tz=NY_TZ)
+            if ny_dt.weekday() == 4 and ny_dt.hour >= 17:
+                next_ts = int(
+                    datetime(
+                        ny_dt.year, ny_dt.month, ny_dt.day, 18, 0, tzinfo=NY_TZ
+                    ).timestamp()
+                ) + 2 * 86400
+            elif ny_dt.hour == 17:
+                next_ts = next_ts + 3600
+            cursor_ts = next_ts
+
+        # Build 9 closed 405m bars creating 1 CLOSED LOW + 3 stacked ACTIVE HIGHs + pending LOW.
+        # Include a stale 15m bar at b_opens[1] and a newer unclosed direct_405m at b_opens[9].
+        bars_405m = [
+            _make_bar(b_opens[0], 6210.0, 6212.0, 6190.0, 6192.0),  # Red
+            # Green -> LOW #0 (mid 6205.5, later closed)
+            _make_bar(b_opens[1], 6193.0, 6220.0, 6192.0, 6218.0),
+            # Red -> closes LOW #0, opens HIGH #1 [6198,6216] mid 6207
+            _make_bar(b_opens[2], 6216.0, 6217.0, 6195.0, 6198.0),
+            _make_bar(b_opens[3], 6145.0, 6162.0, 6140.0, 6160.0),  # Green
+            # Red -> HIGH #2 [6140,6158] mid 6149
+            _make_bar(b_opens[4], 6158.0, 6159.0, 6138.0, 6140.0),
+            _make_bar(b_opens[5], 6095.0, 6112.0, 6090.0, 6110.0),  # Green
+            # Red -> HIGH #3 [6090,6108] mid 6099
+            _make_bar(b_opens[6], 6108.0, 6109.0, 6088.0, 6090.0),
+            # Green -> mid_body(b6)=6099 -> pending LOW
+            _make_bar(b_opens[7], 6040.0, 6058.0, 6038.0, 6055.0),
+            _make_bar(b_opens[8], 6055.0, 6080.0, 6054.0, 6075.0),  # Green -> still <= 6099
+            # Newer unclosed direct_405m
+            _make_bar(b_opens[9], 6076.0, 6085.0, 6072.0, 6080.0, is_closed=False),
+        ]
+        await parquet_store.upsert_bars(m405_key, bars_405m, root_symbol="MES")
+        # Stale 15m bar way back at b_opens[1] (so 405m resample sees partial/old 15m only).
+        await parquet_store.upsert_bars(
+            m15_key,
+            [_make_bar(b_opens[1], 6193.0, 6195.0, 6191.0, 6194.0)],
+            root_symbol="MES",
+        )
+
+        # Omit show_closed in detection_rule to verify default False hides closed LOW #0.
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7"},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "405m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        prev_resp = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+            },
+        )
+        assert prev_resp.status_code == 200
+        boxes = prev_resp.json()["boxes"]
+        # Closed LOW #0 is hidden (show_closed=False default), and 3 active HIGHs are capped to
+        # the 2 nearest above reference_price=6080.0 (mids 6099.0 and 6149.0, NOT 6207.0).
+        assert len(boxes) == 2
+        assert all(b["invalidated"] is False for b in boxes)
+        assert all(b["label"] == "BT7H_H" for b in boxes)
+        assert sorted(b["midpoint"] for b in boxes) == [
+            pytest.approx(6099.0),
+            pytest.approx(6149.0),
+        ]
+        assert all(b["end_time"] >= b_opens[9] for b in boxes)
 
 
 

@@ -22,32 +22,30 @@ Delivering Milestone 1 provides:
 
 ## 2. Exact Domain Definitions
 
-### 2.1 `BT_7H` Zone State Machine (`405m` HTF, Causal & Zero-Repaint)
+### 2.1 `BT_7H` Zone State Machine (`405m` HTF, `bt7h_v2` Causal & Zero-Repaint)
 
-All `BT_7H` zone evaluations run strictly on **closed `405m` bars** ordered chronologically (`bar[0], bar[1], ...`), using a one-way forward state machine with two independent state tracks: `HIGH` and `LOW`.
+All `BT_7H` zone evaluations run strictly on **closed `405m` bars** ordered chronologically (`bar[0], bar[1], ...`), using a one-way forward state machine (`BT7H_CALCULATION_VERSION = "bt7h_v2"`) tracking **all active `HIGH` and `LOW` zones simultaneously** (`active_highs`, `active_lows` — stacked active zones are permitted) plus at most one in-progress `pending_zone`.
 
-Let consecutive closed `405m` bars be `bar1` (previous) and `bar2` (current), where:
-- A bar is **bullish (`Green`)** if `close >= open`, and **bearish (`Red`)** if `close < open`.
-- Gap-inclusive zone bounds bridge any session/weekend gap between `bar1.close` and `bar2.open`.
+Let `mid_body(bar) = (bar.open + bar.close) / 2` and `is_green(bar) = bar.close >= bar.open` (bearish `Red` iff `bar.close < bar.open`).
 
-#### `BT_7H_LOW` Track (`Red -> Green`)
-- **Transition to `ACTIVE`:** When no `BT_7H_LOW` zone is currently `ACTIVE` and `[bar1, bar2]` forms a `Red -> Green` color-change pair (`bar1.close < bar1.open` and `bar2.close >= bar2.open`):
-  - `bot = min(bar1.close, bar2.open)`
-  - `top = bar2.close`
-  - `mid = (bot + top) / 2` (the `50%` level)
-  - `start_time_utc = bar2.time` (or visual anchor spanning from `bar1.time` / `bar2.time` per overlay convention, causally emitted only after `bar2` closes)
-- **Transition to `CLOSED`:** While a `BT_7H_LOW` zone is `ACTIVE`, if a subsequent closed `405m` bar `bar_k` satisfies **`bar_k.close < mid`**:
-  - The active zone closes at `end_time_utc = bar_k.time` (wick sweeps below `bot` or `mid` without closing `< mid` keep the zone `ACTIVE`).
-  - Immediately starting at `[bar_{k-1}, bar_k]` and forward, the state machine waits for the **next `Red -> Green` pair** to open the subsequent `BT_7H_LOW` zone.
-
-#### `BT_7H_HIGH` Track (`Green -> Red`)
-- **Transition to `ACTIVE`:** When no `BT_7H_HIGH` zone is currently `ACTIVE` and `[bar1, bar2]` forms a `Green -> Red` color-change pair (`bar1.close >= bar1.open` and `bar2.close < bar2.open`):
-  - `top = max(bar1.close, bar2.open)`
-  - `bot = bar2.close`
-  - `mid = (bot + top) / 2` (the `50%` level)
-- **Transition to `CLOSED`:** While a `BT_7H_HIGH` zone is `ACTIVE`, if a subsequent closed `405m` bar `bar_k` satisfies **`bar_k.close > mid`**:
-  - The active zone closes at `end_time_utc = bar_k.time`.
-  - Immediately starting at `[bar_{k-1}, bar_k]` and forward, the state machine waits for the **next `Green -> Red` pair** to open the subsequent `BT_7H_HIGH` zone.
+On each closed `405m` bar `b`:
+1. **Independent Invalidation of All Active Zones:**
+   - Every active `LOW` zone with `b.close < zone.mid` transitions to `CLOSED` (`invalidated_at_close_utc = close_end(b)`, `closed_by_bar_time_utc = b.time`).
+   - Every active `HIGH` zone with `b.close > zone.mid` transitions to `CLOSED` (`invalidated_at_close_utc = close_end(b)`, `closed_by_bar_time_utc = b.time`).
+2. **`BT_7H_LOW` Creation & 50% Mid-Body Pending Rule (after Red anchor `anchor_red`):**
+   - Immediate confirmation on following Green `g1` if `g1.close > mid_body(anchor_red)`: `bot = g1.open`, `top = g1.close`, `mid = (bot + top) / 2`, `bar1_time_utc = g1.time`, `bar2_time_utc = g1.time`.
+   - If `g1.close <= mid_body(anchor_red)`: enter `pending-LOW` preserving `(anchor_mid_body = mid_body(anchor_red), first_bar_open = g1.open, first_bar_time_utc = g1.time)`.
+   - While `pending-LOW`:
+     - **Virtual gap check first:** if `b.open > anchor_mid_body`, confirm `BT_7H_LOW` with `bot = first_bar_open`, `top = b.open`, `bar1_time_utc = first_bar_time_utc`, `bar2_time_utc = b.time`; if `b.close < mid` on the same bar, immediately close (`CLOSED`). Does not open a fresh anchor on `b`.
+     - Else if `is_green(b)` and `b.close > anchor_mid_body`: confirm `BT_7H_LOW` with `bot = first_bar_open`, `top = b.close`, `bar1_time_utc = first_bar_time_utc`, `bar2_time_utc = b.time`.
+     - Else if `is_green(b)`: stay `pending-LOW` (`prev_close = b.close`).
+     - Else (Red without upward gap): cancel `pending-LOW` and immediately evaluate `[prev_closed_bar (Green), b (Red)]` for `BT_7H_HIGH`.
+3. **`BT_7H_HIGH` Creation & 50% Mid-Body Pending Rule (symmetric, after Green anchor `anchor_green`):**
+   - Immediate confirmation on following Red `r1` if `r1.close < mid_body(anchor_green)`: `top = r1.open`, `bot = r1.close`, `mid = (bot + top) / 2`, `bar1_time_utc = r1.time`, `bar2_time_utc = r1.time`.
+   - Otherwise enter `pending-HIGH`; resolve via downward virtual gap (`b.open < anchor_mid_body`, same-bar close check `b.close > mid`) or continuation Red (`b.close < anchor_mid_body`), or cancel on Green without downward gap and evaluate `[prev_closed_bar (Red), b (Green)]` for `BT_7H_LOW`.
+4. **Chart Display Cap vs. Uncapped `135m` Scanners:**
+   - Chart overlay (`bt7h_zones_to_overlay_boxes`) defaults to `show_closed = False`, projects `start_time = bar1_time_utc` with `BT7H_H` / `BT7H_L` labels, extends active `end_time` to the latest pane/`1m`/`direct_405m` bar timestamp, and caps active chart boxes to **2 nearest above + 2 nearest below** `reference_price`.
+   - Live `135m` scanner (`AlertService`) and historical dataset scan (`Bt7hDatasetService`) evaluate **all** active zones (`all_active_bt7h_zones_at`) without a 2-per-side cap, and SQLite `alert_outbox` scopes `strategy_version = f"{strategy_version}:{zone_id}"` so multiple stacked zones triggering on the same `135m` bar enqueue distinct outbox rows without collision.
 
 ---
 

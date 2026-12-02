@@ -587,7 +587,7 @@ async def test_wp3_alert_service_complete_405m_validation_and_1st_per_zone_teleg
     _, b3_end = bucket_bounds(b3_open, "405m", root_symbol="MES")
 
     bar_405_0 = OHLCVBar(b0_open, 6010.0, 6012.0, 5989.0, 5990.0, 500.0, is_closed=True)  # Red
-    bar_405_1 = OHLCVBar(b1_open, 5992.0, 6012.0, 5991.0, 6010.0, 600.0, is_closed=True)  # Green
+    bar_405_1 = OHLCVBar(b1_open, 5990.0, 6012.0, 5989.0, 6010.0, 600.0, is_closed=True)  # Green
 
     # Partial 15m fragment inside b2_open (only 2 of 27 15m bars, closing below mid=6000!)
     # Even after b2_end elapses, require_complete_buckets must reject this incomplete 405m bar.
@@ -1082,7 +1082,7 @@ async def test_wp3_quarantine_gaps_and_full_15m_merge_without_truncation(
             # 1) Non-adjacent 405m bars across an open-session gap must NOT form a fake BT_7H zone.
             gap_405_red = OHLCVBar(t0, 6010.0, 6011.0, 5989.0, 5990.0, 100.0, is_closed=True)
             # Skip b1 (open session!), write b2 as Green:
-            gap_405_green = OHLCVBar(b2, 5992.0, 6012.0, 5991.0, 6010.0, 100.0, is_closed=True)
+            gap_405_green = OHLCVBar(b2, 5990.0, 6012.0, 5989.0, 6010.0, 100.0, is_closed=True)
             await parquet_store.upsert_bars(
                 StorageDatasetKey("topstepx", True, cid, "405m"),
                 [gap_405_red, gap_405_green],
@@ -3149,3 +3149,146 @@ async def test_wp3_mode_switch_prunes_scanner_and_resets_mode_before_rest(
             await c_c.aclose()
     finally:
         s_c.close()
+
+
+async def test_wp3_stacked_active_zones_beyond_two_and_same_bar_outbox_separation(
+    tmp_path: Path,
+) -> None:
+    """Contract: AlertService evaluates all 3+ active zones (not capped at 2) and two stacked
+    zones triggering on the SAME 135m bar produce 2 distinct alert_outbox rows idempotently.
+
+    Defect caught: Evaluating only 1 zone per direction via active_bt7h_zones_at, capping live
+    scanner at 2 zones, or colliding on alert_outbox UNIQUE without :zone_id scoping.
+    """
+    cid = "CON.F.US.MES.Z26"
+    t0 = _et_ts(2026, 11, 2, 18, 0)
+    b_opens = [t0]
+    for _ in range(7):
+        b_opens.append(bucket_bounds(b_opens[-1], "405m", root_symbol="MES")[1])
+
+    # Build 6 closed 405m bars creating 3 stacked active HIGH zones:
+    # - HIGH #1 (b1): O=6200, C=6180, mid=6190
+    # - HIGH #2 (b3): O=6150, C=6130, mid=6140
+    # - HIGH #3 (b5): O=6100, C=6080, mid=6090
+    # None of them are invalidated; b6 stays below 6090 so all 3 stay ACTIVE.
+    bars_405 = [
+        OHLCVBar(b_opens[0], 6190.0, 6202.0, 6188.0, 6201.0, 300.0, is_closed=True),  # Green
+        # Red -> HIGH #1 (mid 6190)
+        OHLCVBar(b_opens[1], 6200.0, 6201.0, 6179.0, 6180.0, 300.0, is_closed=True),
+        OHLCVBar(b_opens[2], 6140.0, 6155.0, 6138.0, 6152.0, 300.0, is_closed=True),  # Green
+        # Red -> HIGH #2 (mid 6140)
+        OHLCVBar(b_opens[3], 6150.0, 6151.0, 6129.0, 6130.0, 300.0, is_closed=True),
+        OHLCVBar(b_opens[4], 6090.0, 6105.0, 6088.0, 6102.0, 300.0, is_closed=True),  # Green
+        # Red -> HIGH #3 (mid 6090)
+        OHLCVBar(b_opens[5], 6100.0, 6101.0, 6079.0, 6080.0, 300.0, is_closed=True),
+        OHLCVBar(b_opens[6], 6080.0, 6085.0, 6075.0, 6078.0, 300.0, is_closed=True),  # Red
+    ]
+    _, b5_end = bucket_bounds(b_opens[5], "405m", root_symbol="MES")
+    assert b5_end == b_opens[6]
+
+    # Inside b_opens[6] (while all 3 HIGHs are ACTIVE), build two 135m bars where curr_135m
+    # sweeps high=6195.0 (crossing ALL 3 mids 6090, 6140, 6190) and closes bearish at 6075.0!
+    t_135_0 = b_opens[6]
+    _, t_135_1 = bucket_bounds(t_135_0, "135m", root_symbol="MES")
+    _, t_135_1_end = bucket_bounds(t_135_1, "135m", root_symbol="MES")
+    bar_135_0 = OHLCVBar(t_135_0, 6078.0, 6080.0, 6074.0, 6076.0, 100.0, is_closed=True)
+    bar_135_1 = OHLCVBar(t_135_1, 6192.0, 6195.0, 6074.0, 6075.0, 150.0, is_closed=True)
+
+    # Seed 15m bars for b_opens[0..5] + t_135_0..t_135_1 so MTF snapshot builds cleanly.
+    bars_15m: list[OHLCVBar] = []
+    for b_idx in range(6):
+        _, b_end = bucket_bounds(b_opens[b_idx], "405m", root_symbol="MES")
+        cur_15 = b_opens[b_idx]
+        while cur_15 < b_end:
+            s_open, s_end = bucket_bounds(cur_15, "15m", root_symbol="MES")
+            if has_open_session_in_range(s_open, s_end, root_symbol="MES"):
+                bars_15m.append(
+                    OHLCVBar(s_open, 6080.0, 6085.0, 6075.0, 6082.0, 20.0, is_closed=True)
+                )
+            cur_15 = s_end
+
+    clock = _MutableClock(t_135_1_end + 5)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-wp3-stacked",
+        telegram_chat_id="-100999888777",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    sent_texts: list[str] = []
+
+    async def tg_handler(request: httpx.Request) -> httpx.Response:
+        sent_texts.append(json.loads(request.content.decode("utf-8"))["text"])
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent_texts)}})
+
+    try:
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "405m"),
+            bars_405,
+            root_symbol="MES",
+            now_utc=clock.now,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "15m"),
+            bars_15m,
+            root_symbol="MES",
+            now_utc=clock.now,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            [bar_135_0, bar_135_1],
+            root_symbol="MES",
+            now_utc=clock.now,
+        )
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(transport=httpx.MockTransport(tg_handler))
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+
+            evt = AggregatedBarEvent(cid, True, "135m", bar_135_1, root_symbol="MES")
+            results = await alert_svc.handle_bar_signal(evt, tag=None)
+            assert len(results) == 3
+            assert all(r.inserted for r in results)
+            assert len({r.record.id for r in results}) == 3
+            assert all(
+                r.record.strategy_version.startswith(f"{BT7H_CALCULATION_VERSION}:")
+                for r in results
+            )
+
+            # Re-evaluating the exact same 135m bar must remain strictly idempotent (zero new rows).
+            dup_results = await alert_svc.handle_bar_signal(evt, tag=None)
+            assert len(dup_results) == 3
+            assert all(r.inserted is False for r in dup_results)
+            assert {r.record.id for r in dup_results} == {r.record.id for r in results}
+
+            stats = await alert_svc.process_once()
+            assert stats.delivered == 3
+            assert len(sent_texts) == 3
+
+            events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+            assert len(events) == 3
+            assert {e.zone_id for e in events} == {
+                r.record.strategy_version.split(":", 1)[1] for r in results
+            }
+            assert all(e.is_first_in_zone and e.telegram_sent for e in events)
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+    finally:
+        sqlite_store.close()

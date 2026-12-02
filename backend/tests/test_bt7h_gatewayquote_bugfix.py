@@ -319,7 +319,7 @@ async def test_bt7h_405m_ignores_open_forming_1m_corrupted_red_repro(
         assert len(preview["boxes"]) == 1
         box = preview["boxes"][0]
         assert box["kind"] == "bt7h_low"
-        assert box["bottom"] == pytest.approx(3670.0)
+        assert box["bottom"] == pytest.approx(3671.0)
         assert box["top"] == pytest.approx(3685.0)
         assert box["start_time"] == t_open_2
         assert box["detected_at_time"] == t_close_2

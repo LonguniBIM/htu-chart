@@ -28,7 +28,7 @@ from app.engine.bt7h import (
     BT7H_CALCULATION_VERSION,
     BT7HState,
     BT7HZone,
-    active_bt7h_zones_at,
+    all_active_bt7h_zones_at,
     step_bt7h_state,
 )
 from app.engine.bt7h_signals import (
@@ -424,12 +424,12 @@ class AlertService:
                 state = None
 
         if state is not None:
-            if state.active_high is not None:
-                closed_zones.append(state.active_high)
-            if state.active_low is not None:
-                closed_zones.append(state.active_low)
+            closed_zones.extend(state.active_highs)
+            closed_zones.extend(state.active_lows)
 
-        closed_zones.sort(key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1))
+        closed_zones.sort(
+            key=lambda z: (z.activated_at_close_utc, 0 if z.kind == "HIGH" else 1, z.zone_id)
+        )
         return closed_zones, gap_detected
 
     def _is_bt7h_write_eligible(self, contract_id: str, entry_toggle_seq: int) -> bool:
@@ -505,8 +505,8 @@ class AlertService:
             defective_405_ranges=defective_405,
             horizon_405_end_utc=horizon_405_end,
         )
-        active_high, active_low = active_bt7h_zones_at(zones, trigger_close_utc)
-        candidate_zones = [z for z in (active_low, active_high) if z is not None]
+        active_highs, active_lows = all_active_bt7h_zones_at(zones, trigger_close_utc)
+        candidate_zones = [*active_lows, *active_highs]
         if not candidate_zones:
             return []
 

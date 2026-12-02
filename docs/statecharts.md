@@ -324,13 +324,18 @@ stateDiagram-v2
 
 ## 10. BT_7H Multi-Timeframe Indicator, 135m Revert Alerting & Telemetry Dataset
 
-### §10.1 `405m` `BT_7H` Zone Lifecycle (`backend/app/engine/bt7h.py`, `AlertService`, `Bt7hDatasetService`)
+### §10.1 `405m` `BT_7H` Zone Lifecycle (`bt7h_v2`: `backend/app/engine/bt7h.py`, `AlertService`, `Bt7hDatasetService`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> WAIT_PAIR: "Independent HIGH and LOW tracks per contract"
-    WAIT_PAIR --> ACTIVE: "Closed 405m Red->Green (LOW) or Green->Red (HIGH) pair"
-    ACTIVE --> ACTIVE: "Closed 405m bar does not breach mid (wick sweeps survive)"
+    [*] --> WAIT_PAIR: "Stacked active_highs/active_lows + single pending_zone per contract"
+    WAIT_PAIR --> ACTIVE: "Immediate >50% mid_body confirmation (Red->Green LOW or Green->Red HIGH)"
+    WAIT_PAIR --> PENDING: "Reversal fails >50% anchor_mid_body -> track first_bar_open & anchor_mid_body"
+    PENDING --> PENDING: "Continuation same-color bar still within anchor_mid_body"
+    PENDING --> ACTIVE: "Continuation bar closes across anchor_mid_body OR virtual gap open crosses anchor_mid_body"
+    PENDING --> CLOSED: "Virtual gap open confirms zone and same-bar close immediately breaches mid"
+    PENDING --> WAIT_PAIR: "Non-gap opposite bar cancels pending -> falls through to fresh anchor check"
+    ACTIVE --> ACTIVE: "Closed 405m bar does not breach mid (new stacked zones allowed; wick sweeps survive)"
     ACTIVE --> CLOSED: "Closed 405m close < mid (LOW) or close > mid (HIGH)"
     ACTIVE --> CLOSED: "Missing or defective (CORRUPTED/PROVIDER_GAP/TRUNCATED) 405m gap"
     CLOSED --> WAIT_PAIR: "Next pair starts from [bar_{k-1}, bar_k] or post-gap clean bars"

@@ -896,7 +896,7 @@ class Bt7hDetectionRule(BaseModel):
 
     kind: Literal["bt7h"] = "bt7h"
     color: str = BT7H_DEFAULT_COLOR
-    show_closed: StrictBool = True
+    show_closed: StrictBool = False
 
     @field_validator("color", mode="before")
     @classmethod
@@ -1130,6 +1130,7 @@ def evaluate_rule_spec(
     tick_size: float = 0.25,
     htf_bars: Sequence[OHLCVBar] | None = None,
     right_edge_time_utc: int | None = None,
+    reference_price: float | None = None,
     provider: str = "topstepx",
     live_mode: bool = False,
     contract_id: str = "",
@@ -1651,6 +1652,15 @@ def evaluate_rule_spec(
                 initial_state=initial_state,
             )
             box_color = rule.color or str(resolved.style.get("color", BT7H_DEFAULT_COLOR))
+            eff_ref_price = (
+                reference_price
+                if reference_price is not None
+                else (
+                    float(bars[-1].close)
+                    if bars
+                    else (float(source_405m[-1].close) if source_405m else None)
+                )
+            )
             boxes.extend(
                 bt7h_zones_to_overlay_boxes(
                     bt7h_zones,
@@ -1659,6 +1669,7 @@ def evaluate_rule_spec(
                     include_midpoint=resolved.zone_coordinates.include_midpoint,
                     show_closed=rule.show_closed,
                     history_truncated=eff_truncated,
+                    reference_price=eff_ref_price,
                 )
             )
         return {

@@ -670,8 +670,8 @@ async def test_historical_scan_causal_evaluation_parity_gap_clearing_and_idempot
         b20_t = bars_405m[20].time
         b21_t = bars_405m[21].time
         bars_405m[20] = _bar(b20_t, 6010.0, 6012.0, 5995.0, 5998.0, volume=1000.0)
-        bars_405m[21] = _bar(b21_t, 5999.0, 6022.0, 5998.0, 6020.0, volume=1200.0)
-        # Zone LOW: bot = min(5998, 5999) = 5998.0, top = 6020.0, mid = 6009.0.
+        bars_405m[21] = _bar(b21_t, 5998.0, 6022.0, 5997.0, 6020.0, volume=1200.0)
+        # Zone LOW: bot = 5998.0, top = 6020.0, mid = 6009.0.
         for idx in range(22, 32):
             bars_405m[idx] = _bar(
                 bars_405m[idx].time, 6012.0, 6018.0, 6010.0, 6015.0, volume=900.0
@@ -810,7 +810,7 @@ async def test_historical_scan_causal_evaluation_parity_gap_clearing_and_idempot
             contract_id=cid,
             calculation_version=BT7H_CALCULATION_VERSION,
             kind="LOW",
-            bar1_time_utc=b20_t,
+            bar1_time_utc=b21_t,
             bar2_time_utc=b21_t,
         )
         assert ev.zone_id == expected_zone
@@ -821,7 +821,7 @@ async def test_historical_scan_causal_evaluation_parity_gap_clearing_and_idempot
             live_mode=False,
             contract_id=cid,
             calculation_version=BT7H_CALCULATION_VERSION,
-            bar1_time_utc=b20_t,
+            bar1_time_utc=b21_t,
             bar2_time_utc=b21_t,
             activated_at_close_utc=b21_end,
             invalidated_at_close_utc=b25_end,
@@ -1304,7 +1304,7 @@ async def test_bt7h_api_auth_csrf_scan_coalescing_bounds_and_export(tmp_path: Pa
             mid=6009.0,
             contract_id=cid,
             live_mode=False,
-            bar1_time=b20_t,
+            bar1_time=b21_t,
             bar2_time=b21_t,
         )
         _, trig_close = bucket_bounds(bars_135m[trig_idx].time, "135m", root_symbol="MES")
@@ -1497,7 +1497,6 @@ async def test_backfill_empty_cache_bootstraps_canonical_prefix_and_matches_live
         t0 = _et_ts(2026, 11, 2, 18, 0)
         # Generate 32 open-session 405m bars, then build exact 15m bars inside each 405m bucket.
         template_405m = _closed_series(start_ts=t0, tf="405m", count=32, base_price=6000.0)
-        b20_t = template_405m[20].time
         b21_t = template_405m[21].time
         _, b21_end = bucket_bounds(b21_t, "405m", root_symbol="MES")
 
@@ -1612,7 +1611,7 @@ async def test_backfill_empty_cache_bootstraps_canonical_prefix_and_matches_live
             contract_id=cid,
             calculation_version=BT7H_CALCULATION_VERSION,
             kind="LOW",
-            bar1_time_utc=b20_t,
+            bar1_time_utc=b21_t,
             bar2_time_utc=b21_t,
         )
         assert ev.zone_id == expected_zone_id
@@ -2055,7 +2054,7 @@ async def test_start_ts_invariance_with_105_day_old_active_405m_zone(tmp_path: P
             contract_id=cid,
             calculation_version=BT7H_CALCULATION_VERSION,
             kind="LOW",
-            bar1_time_utc=b20_t,
+            bar1_time_utc=b21_t,
             bar2_time_utc=b21_t,
         )
 
@@ -2292,7 +2291,6 @@ async def test_backfill_two_empty_caches_start_ts_invariance_and_truncated_propa
     cid = "CON.F.US.MES.Z26"
     t0 = _et_ts(2026, 7, 1, 18, 0)
     template_405m = _closed_series(start_ts=t0, tf="405m", count=360, base_price=6000.0)
-    b20_t = template_405m[20].time
     b21_t = template_405m[21].time
     assert (template_405m[-1].time - b21_t) > 105 * 86400
 
@@ -2345,7 +2343,7 @@ async def test_backfill_two_empty_caches_start_ts_invariance_and_truncated_propa
         contract_id=cid,
         calculation_version=BT7H_CALCULATION_VERSION,
         kind="LOW",
-        bar1_time_utc=b20_t,
+        bar1_time_utc=b21_t,
         bar2_time_utc=b21_t,
     )
 
@@ -3403,7 +3401,6 @@ async def test_end_to_end_bt7h_high_short_mfe_mae_persistence_and_query(tmp_path
             bars_405m[idx] = _bar(
                 bars_405m[idx].time, 6012.0, 6018.0, 6011.0, 6016.0, volume=900.0
             )
-        b20_t = bars_405m[20].time
         b21_t = bars_405m[21].time
         bars_405m[21] = _bar(b21_t, 6015.0, 6017.0, 5998.0, 6000.0, volume=1100.0)
         for idx in range(22, len(bars_405m)):
@@ -3482,7 +3479,7 @@ async def test_end_to_end_bt7h_high_short_mfe_mae_persistence_and_query(tmp_path
             contract_id=cid,
             calculation_version=BT7H_CALCULATION_VERSION,
             kind="HIGH",
-            bar1_time_utc=b20_t,
+            bar1_time_utc=b21_t,
             bar2_time_utc=b21_t,
         )
         assert ev.case_type == "CASE_1_SUPER_REVERSE"
@@ -3501,5 +3498,85 @@ async def test_end_to_end_bt7h_high_short_mfe_mae_persistence_and_query(tmp_path
         with sqlite3.connect(tmp_path / "meta.db") as conn:
             assert conn.execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims").fetchone()[0] == 0
             assert conn.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0] == 0
+    finally:
+        sqlite_store.close()
+
+
+async def test_historical_scan_evaluates_three_plus_stacked_zones_and_serializes_bar1_start(
+    tmp_path: Path,
+) -> None:
+    """Contract: Bt7hDatasetService historical scan evaluates all 3+ active stacked zones on
+    a single 135m bar (uncapped) and serialize_bt7h_zone sets start_time_utc == bar1_time_utc.
+
+    Defect caught: Historical scan using active_bt7h_zones_at (1 zone per direction) or capping
+    at 2 zones, or serialize_bt7h_zone returning bar2_time_utc instead of bar1_time_utc.
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=10, base_price=6000.0)
+        # Keep bars 0..5 forming 3 stacked HIGH zones (mids 6290, 6240, 6190):
+        bars_405m[0] = _bar(bars_405m[0].time, 6290.0, 6305.0, 6288.0, 6302.0)  # Green
+        # Red -> HIGH #1 (mid 6290)
+        bars_405m[1] = _bar(bars_405m[1].time, 6300.0, 6301.0, 6278.0, 6280.0)
+        bars_405m[2] = _bar(bars_405m[2].time, 6240.0, 6255.0, 6238.0, 6252.0)  # Green
+        # Red -> HIGH #2 (mid 6240)
+        bars_405m[3] = _bar(bars_405m[3].time, 6250.0, 6251.0, 6228.0, 6230.0)
+        bars_405m[4] = _bar(bars_405m[4].time, 6190.0, 6205.0, 6188.0, 6202.0)  # Green
+        # Red -> HIGH #3 (mid 6190)
+        bars_405m[5] = _bar(bars_405m[5].time, 6200.0, 6201.0, 6178.0, 6180.0)
+        for idx in range(6, len(bars_405m)):
+            bars_405m[idx] = _bar(bars_405m[idx].time, 6178.0, 6182.0, 6170.0, 6175.0)
+
+        _, b5_end = bucket_bounds(bars_405m[5].time, "405m", root_symbol="MES")
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=35, base_price=6175.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=105, base_price=6175.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=315, base_price=6175.0)
+        for idx in range(len(bars_135m)):
+            bars_135m[idx] = _bar(bars_135m[idx].time, 6176.0, 6180.0, 6172.0, 6174.0)
+
+        trig_idx = next(i for i, b in enumerate(bars_135m) if b.time >= b5_end + 8100)
+        bars_135m[trig_idx - 1] = _bar(bars_135m[trig_idx - 1].time, 6174.0, 6178.0, 6172.0, 6176.0)
+        bars_135m[trig_idx] = _bar(bars_135m[trig_idx].time, 6295.0, 6298.0, 6170.0, 6172.0)
+
+        now_ts = bars_135m[-1].time + 9000
+        for tf, seq in (
+            ("15m", bars_15m),
+            ("45m", bars_45m),
+            ("135m", bars_135m),
+            ("405m", bars_405m),
+        ):
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, tf),
+                seq,
+                root_symbol="MES",
+                now_utc=now_ts,
+            )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+        )
+        scan_res = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=bars_135m[trig_idx].time,
+            end_ts=bars_135m[trig_idx].time + 1,
+        )
+        assert scan_res["events_detected"] == 3
+        assert scan_res["events_inserted"] == 3
+
+        page = await svc.query_events(contract_id=cid, live_mode=False)
+        assert page.total_count == 3
+
+        zones_res = await svc.get_zones(contract_id=cid, live_mode=False, status_filter="ACTIVE")
+        high_zones = [z for z in zones_res["zones"] if z["kind"] == "HIGH"]
+        assert len(high_zones) == 3
+        assert all(z["start_time_utc"] == z["bar1_time_utc"] for z in high_zones)
     finally:
         sqlite_store.close()
