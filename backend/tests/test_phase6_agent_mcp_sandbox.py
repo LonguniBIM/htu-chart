@@ -3906,11 +3906,12 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
             assert a.status_code == 200
 
         # Switch 405m -> 135m -> 45m -> 15m: captures cleared, indicators retained & re-evaluated
+        # b_opens[2] (07:30-14:15 ET) + b_opens[3] (14:15-17:00, 18:00-22:00 ET) span:
+        #   135m: 3 + 4 = 7 buckets (18:00 ET session reset splits b_opens[3] across 4 buckets)
+        #   45m:  9 + 9 = 18 buckets
+        #   15m:  27 + 27 = 54 buckets
         seen_custom_counts: list[int] = []
-        for tf in ("135m", "45m", "15m"):
-            expected_tf_bars = len(
-                {bucket_bounds(b.time, tf, root_symbol="MES")[0] for b in bars_15m}
-            )
+        for tf, expected_tf_bars in (("135m", 7), ("45m", 18), ("15m", 54)):
             upd = await client.put(
                 "/api/agent/context",
                 headers=csrf,
@@ -3992,10 +3993,7 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
             for ind in recovered_custom_list["indicators"]
             if ind["indicator_id"] == "custom-close-ind"
         )
-        expected_45m_bars = len(
-            {bucket_bounds(b.time, "45m", root_symbol="MES")[0] for b in bars_15m}
-        )
-        assert len(recovered_custom["outputs"]["lines"][0]["points"]) == expected_45m_bars
+        assert len(recovered_custom["outputs"]["lines"][0]["points"]) == 18
 
         # Replay causality across TF switches (cursor at b_opens[2] + 3000: 50m into Bar 2).
         # LOW #0 is active (Bar 1 closed) and not yet closed; HIGH #1 has not formed; only the
@@ -4044,9 +4042,7 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
         sandbox_container_executor=executor,
     ) as (fresh_client, fresh_app):
         fresh_csrf = await _login(fresh_client)
-        expected_135m_bars = len(
-            {bucket_bounds(b.time, "135m", root_symbol="MES")[0] for b in bars_15m}
-        )
+        expected_135m_bars = 7
         await fresh_client.put(
             "/api/agent/context",
             headers=fresh_csrf,
@@ -4511,8 +4507,140 @@ async def test_cross_tf_to_1m_replay_excludes_straddling_closed_1m_bar(
             assert [int(b["time"]) for b in seen] == [t_prev_1m]
         for ind_id in ("custom-1m-obc", "custom-1m-intra"):
             assert by_id[ind_id]["computed_replay_cursor_time"] == replay_cursor
+            assert by_id[ind_id]["detection_kind"] is None
             pts = by_id[ind_id]["outputs"]["lines"][0]["points"]
             assert pts == [{"time": t_prev_1m, "value": 5901.0}]
+
+
+@pytest.mark.asyncio
+async def test_rule_spec_cross_tf_to_1m_replay_prefix_invariance(
+    tmp_path: Path,
+) -> None:
+    """Contract (P2-F08-001): Switching a RuleSpec (EMA(2)) from 15m -> 1m in replay at T+30
+    must exclude the straddling 1m bar [T, T+60) even when stored with is_closed=True, so
+    mutating future OHLC on [T, T+60) leaves EMA(2) outputs bit-identical.
+
+    Defect caught: Direct _load_pane_bars call in _evaluate_active_indicators_for_pane without
+    causal_closed_bounds=True and bucket_bounds(..., '1m')[1] <= effective_cursor filtering.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+
+        # 2025-01-05 18:15:00 ET = 1736118900 UTC; cursor at T+30 = 1736118930
+        t_straddle = 1736118900
+        t_prev2_1m = t_straddle - 120
+        t_prev1_1m = t_straddle - 60
+        t_prev_15m = t_straddle - 900
+        replay_cursor = t_straddle + 30
+
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "15m"),
+            [
+                _make_bar(t_prev_15m - 900, 5895.0, 5899.0, 5894.0, 5898.0, is_closed=True),
+                _make_bar(t_prev_15m, 5900.0, 5905.0, 5898.0, 5902.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+            [
+                _make_bar(t_prev2_1m, 5899.0, 5901.0, 5898.0, 5900.0, is_closed=True),
+                _make_bar(t_prev1_1m, 5900.0, 5905.0, 5899.0, 5904.0, is_closed=True),
+                _make_bar(t_straddle, 5904.0, 5999.0, 5900.0, 5995.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+
+        for timing, ind_id in (("on_bar_close", "rule-ema-obc"), ("intrabar", "rule-ema-intra")):
+            repaint = timing == "intrabar"
+            await client.put(
+                "/api/agent/context",
+                headers=csrf,
+                json={
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": CID_MES,
+                            "timeframe": "15m",
+                            "live_mode": False,
+                            "playback_mode": "replay",
+                            "replay_cursor_time": replay_cursor,
+                        }
+                    ],
+                },
+            )
+            rule_spec = {
+                "spec_version": "1.0",
+                "indicator_id": ind_id,
+                "name": "EMA (2)",
+                "mode": "live_indicator",
+                "confirmation_timing": timing,
+                "repaint_allowed": repaint,
+                "detection_rule": {"kind": "ema", "period": 2},
+            }
+            val_body = {
+                "tier": "rule_spec",
+                "rule_spec": rule_spec,
+                "confirmation_timing": timing,
+                "repaint_allowed": repaint,
+            }
+            v = await client.post("/api/agent/indicators/validate", headers=csrf, json=val_body)
+            assert v.status_code == 200
+            prev_body = {"pane_id": "pane-1", "spec_digest": v.json()["spec_digest"], **val_body}
+            p = await client.post("/api/agent/indicators/preview", headers=csrf, json=prev_body)
+            assert p.status_code == 200
+            assert p.json()["detection_kind"] == "ema"
+            a = await client.post(
+                "/api/agent/indicators/apply",
+                headers=csrf,
+                json={
+                    **prev_body,
+                    "indicator_id": ind_id,
+                    "preview_token": p.json()["preview_token"],
+                },
+            )
+            assert a.status_code == 200
+            assert a.json()["detection_kind"] == "ema"
+
+        # Switch 15m -> 1m at replay cursor T+30
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "timeframe": "1m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": replay_cursor,
+                    }
+                ]
+            },
+        )
+        run_a = (await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})).json()
+        by_id_a = {ind["indicator_id"]: ind for ind in run_a["indicators"]}
+        assert set(by_id_a.keys()) == {"rule-ema-obc", "rule-ema-intra"}
+        for ind_id in ("rule-ema-obc", "rule-ema-intra"):
+            assert by_id_a[ind_id]["detection_kind"] == "ema"
+            pts = by_id_a[ind_id]["outputs"]["lines"][0]["points"]
+            assert len(pts) == 1
+            assert pts[0]["time"] == t_prev1_1m
+            assert pts[0]["value"] == pytest.approx(5902.0)
+
+        # Mutate ONLY future 1m bar [T, T+60) close 5995 -> 5950; outputs must remain bit-identical
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+            [_make_bar(t_straddle, 5904.0, 5960.0, 5890.0, 5950.0, is_closed=True)],
+            root_symbol="MES",
+        )
+        run_b = (await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})).json()
+        by_id_b = {ind["indicator_id"]: ind for ind in run_b["indicators"]}
+        for ind_id in ("rule-ema-obc", "rule-ema-intra"):
+            assert by_id_b[ind_id]["outputs"] == by_id_a[ind_id]["outputs"]
+
 
 
 

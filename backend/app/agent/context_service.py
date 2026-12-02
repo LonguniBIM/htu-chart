@@ -1169,7 +1169,7 @@ class ChartContextService:
         if not records:
             return []
         result: list[dict[str, Any]] = []
-        bars_cache: dict[tuple[str, bool], list[OHLCVBar]] = {}
+        bars_cache: dict[tuple[str, Literal["on_bar_close", "intrabar"]], list[OHLCVBar]] = {}
         bt7h_eval_cache: dict[str, tuple[list[OHLCVBar], BT7HState | None, bool]] = {}
         right_edge_cache: dict[
             tuple[str, Literal["on_bar_close", "intrabar"]],
@@ -1244,27 +1244,16 @@ class ChartContextService:
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
                 else:
-                    need_partial = rec.confirmation_timing == "intrabar"
-                    cache_key = (eff_cid, need_partial)
+                    cache_key = (eff_cid, rec.confirmation_timing)
                     if cache_key not in bars_cache:
-                        loaded, quality = await self._load_pane_bars(
+                        bars_cache[cache_key] = await self._load_causal_bars_for_indicator(
+                            pane_snapshot=pane_snapshot,
                             contract_id=eff_cid,
-                            root_symbol=pane.root_symbol,
-                            live_mode=pane.live_mode,
-                            timeframe=pane.timeframe,
-                            start_time=None,
-                            end_time=effective_cursor,
-                            include_partial=need_partial,
-                            limit=min(_DEFAULT_BAR_LIMIT, self._settings.agent_sandbox_max_bars),
-                            resample_from=None,
                             effective_cursor=effective_cursor,
+                            confirmation_timing=rec.confirmation_timing,
+                            limit=None,
+                            resample_from=None,
                         )
-                        if quality["has_corrupted_coverage"]:
-                            raise DataQualityError(
-                                "Cannot evaluate active indicator over CORRUPTED "
-                                "or quarantined coverage"
-                            )
-                        bars_cache[cache_key] = loaded
                     raw_eval = await asyncio.to_thread(
                         evaluate_rule_spec,
                         rec.rule_spec,
@@ -1336,6 +1325,9 @@ class ChartContextService:
                 "indicator_id": rec.indicator_id,
                 "name": rec.name,
                 "tier": rec.tier,
+                "detection_kind": (
+                    rec.rule_spec.detection_rule.kind if rec.rule_spec is not None else None
+                ),
                 "spec_digest": rec.spec_digest,
                 "confirmation_timing": rec.confirmation_timing,
                 "repaint_allowed": rec.repaint_allowed,
@@ -3063,6 +3055,7 @@ class ChartContextService:
             "preview_token": preview_token,
             "spec_digest": computed_digest,
             "tier": tier,
+            "detection_kind": (parsed.detection_rule.kind if parsed is not None else None),
             "workspace_id": norm_ws,
             "pane_id": pane_snapshot["pane_id"],
             "root_symbol": pane_snapshot["root_symbol"],
@@ -3353,6 +3346,7 @@ class ChartContextService:
             "indicator_id": eff_ind_id,
             "name": eff_name,
             "tier": tier,
+            "detection_kind": (parsed.detection_rule.kind if parsed is not None else None),
             "spec_digest": computed_digest,
             "workspace_id": norm_ws,
             "pane_id": pane_snapshot["pane_id"],

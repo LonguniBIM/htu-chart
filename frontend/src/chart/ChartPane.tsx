@@ -824,17 +824,44 @@ export function ChartPane({
     resolvedContractIdForScope,
   ]);
 
+  const agentDraftIsBt7h = useAgentStore((s) => {
+    if (s.tier !== "rule_spec") {
+      return false;
+    }
+    try {
+      const parsed: unknown = JSON.parse(s.ruleSpecText);
+      return (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        typeof (parsed as { detection_rule?: unknown }).detection_rule === "object" &&
+        (parsed as { detection_rule?: unknown }).detection_rule !== null &&
+        (parsed as { detection_rule: { kind?: unknown } }).detection_rule.kind === "bt7h"
+      );
+    } catch {
+      return false;
+    }
+  });
+
   const hasBt7hOnPane = useMemo(() => {
     if (activeAgentIndicators.some(isBt7hActiveIndicator)) {
       return true;
     }
     if (matchingAgentPreview !== null) {
-      return matchingAgentPreview.boxes.some(
-        (b) => b.kind === "bt7h_high" || b.kind === "bt7h_low",
-      );
+      if (matchingAgentPreview.detection_kind !== undefined) {
+        return matchingAgentPreview.detection_kind === "bt7h";
+      }
+      if (
+        matchingAgentPreview.boxes.some(
+          (b) => b.kind === "bt7h_high" || b.kind === "bt7h_low",
+        )
+      ) {
+        return true;
+      }
+      return agentDraftIsBt7h;
     }
     return false;
-  }, [activeAgentIndicators, matchingAgentPreview]);
+  }, [activeAgentIndicators, agentDraftIsBt7h, matchingAgentPreview]);
 
   const matchingBacktestResult = useMemo(() => {
     if (backtestActiveJob?.status !== "COMPLETED" || backtestActiveJob.result === null) {

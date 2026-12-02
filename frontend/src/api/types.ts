@@ -954,6 +954,7 @@ export interface AgentPreviewIndicatorResponse extends AgentIndicatorOutputs {
   preview_token: string;
   spec_digest: string;
   tier: AgentIndicatorTier;
+  detection_kind?: string | null | undefined;
   workspace_id: string;
   pane_id: string;
   root_symbol: RootSymbol;
@@ -1003,6 +1004,7 @@ export interface AgentApplyLiveIndicatorResponse {
   indicator_id: string;
   name: string;
   tier: AgentIndicatorTier;
+  detection_kind?: string | null | undefined;
   spec_digest: string;
   workspace_id: string;
   pane_id: string;
@@ -1019,6 +1021,7 @@ export interface AgentActiveIndicator {
   indicator_id: string;
   name: string;
   tier: AgentIndicatorTier;
+  detection_kind?: string | null | undefined;
   spec_digest: string;
   confirmation_timing: AgentConfirmationTiming;
   repaint_allowed: boolean;

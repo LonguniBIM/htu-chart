@@ -49,6 +49,7 @@ import {
   AGENT_RULE_PRESETS,
   filterAgentOutputsByReplayCursor,
   getAgentOutputsMaxTime,
+  isBt7hActiveIndicator,
   registerPaneCaptureProvider,
   useAgentStore,
   type AgentTargetPaneInfo,
@@ -5876,6 +5877,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       indicator_id: "agent-bt7h",
       name: "BT_7H (405m POI)",
       tier: "rule_spec",
+      detection_kind: "bt7h",
       spec_digest: "dig-bt7h",
       confirmation_timing: "on_bar_close",
       repaint_allowed: false,
@@ -5886,6 +5888,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       indicator_id: "agent-ema-20",
       name: "EMA (20)",
       tier: "rule_spec",
+      detection_kind: "ema",
       spec_digest: "dig-ema",
       confirmation_timing: "on_bar_close",
       repaint_allowed: false,
@@ -6249,5 +6252,263 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       detection_rule: { kind: string; show_closed: boolean };
     };
     expect(reselectedSpec.detection_rule).toMatchObject({ kind: "bt7h", show_closed: true });
+  });
+
+  it("identifies custom-named BT_7H by detection_kind in ChartPane header and preserves showClosedBt7h=true across WS, loadContextDetail, and removeActiveIndicator", async () => {
+    /**
+     * Contract (P1-001 / P1-002):
+     * 1. Custom-named BT_7H (indicator_id="my-poi", name="Supply and demand", detection_kind="bt7h",
+     *    boxes=[]) is recognized via detection_kind (while a lookalike id="bt7h-fake" with
+     *    detection_kind="ema" is NOT), renders the ChartPane Closed BT7H header button, and reloads
+     *    with show_closed_bt7h=true on click.
+     * 2. While showClosedBt7h=true, applyWsIndicatorsUpdate, loadContextDetail, and
+     *    removeActiveIndicator preserve closed BT_7H boxes synchronously and immediately trigger
+     *    loadPaneIndicators (with show_closed_bt7h=true) so closed BT_7H zones never silently vanish.
+     * Defect caught: Heuristic-only BT_7H detection missing custom-named rules or WS/context/remove
+     * updates resetting closed BT_7H zones back to server show_closed=false outputs.
+     */
+    const t0 = 1700000000;
+    const t1 = 1700000900;
+    const t2 = 1700001800;
+
+    const customPoiEmpty: AgentActiveIndicator = {
+      indicator_id: "my-poi",
+      name: "Supply and demand",
+      tier: "rule_spec",
+      detection_kind: "bt7h",
+      spec_digest: "dig-poi",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: t2,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    const fakeNameEma: AgentActiveIndicator = {
+      indicator_id: "bt7h-fake",
+      name: "BT7H Lookalike",
+      tier: "rule_spec",
+      detection_kind: "ema",
+      spec_digest: "dig-fake",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: t2,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    expect(isBt7hActiveIndicator(customPoiEmpty)).toBe(true);
+    expect(isBt7hActiveIndicator(fakeNameEma)).toBe(false);
+
+    const activeLowBox = {
+      kind: "bt7h_low" as const,
+      direction: "bullish" as const,
+      top: 5020,
+      bottom: 5000,
+      midpoint: 5010,
+      start_time: t0,
+      end_time: t2,
+      invalidated: false,
+      label: "BT7H_L",
+      color: "#a855f7",
+    };
+    const closedHighBox = {
+      kind: "bt7h_high" as const,
+      direction: "bearish" as const,
+      top: 5040,
+      bottom: 5025,
+      midpoint: 5032.5,
+      start_time: t0,
+      end_time: t1,
+      invalidated: true,
+      label: "BT7H_H",
+      color: "#a855f7",
+    };
+    const customPoiWithClosed: AgentActiveIndicator = {
+      ...customPoiEmpty,
+      outputs: { lines: [], markers: [], boxes: [activeLowBox, closedHighBox] },
+    };
+    const customPoiOpenOnly: AgentActiveIndicator = {
+      ...customPoiEmpty,
+      outputs: { lines: [], markers: [], boxes: [activeLowBox] },
+    };
+    const emaInd: AgentActiveIndicator = {
+      indicator_id: "agent-ema-20",
+      name: "EMA (20)",
+      tier: "rule_spec",
+      detection_kind: "ema",
+      spec_digest: "dig-ema",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: t2,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "15m",
+      start_time: t0,
+      end_time: t2,
+      count: 3,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars: [
+        makeBar(t0, 5010),
+        makeBar(t1, 5020),
+        makeBar(t2, 5015),
+      ],
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      indicators: [customPoiWithClosed],
+    });
+
+    useAgentStore.setState({
+      contextRevision: 5,
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|0" },
+      indicatorsByPane: { "pane-1": [customPoiEmpty] },
+    });
+
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "15m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+    render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={makeFakeWsClient()}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const headerToggle = screen.getByRole("button", { name: "Closed BT7H: Off" });
+    await act(async () => {
+      fireEvent.click(headerToggle);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useAgentStore.getState().showClosedBt7h).toBe(true);
+    expect(headerToggle.textContent).toBe("Closed BT7H: On");
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledWith(
+      { workspace_id: "default", pane_id: "pane-1", show_closed_bt7h: true },
+      expect.any(AbortSignal),
+    );
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.boxes).toHaveLength(2);
+
+    // Part B: WS push (e.g. adding EMA) returns server show_closed=false boxes for my-poi
+    fetchAgentIndicatorsMock.mockClear();
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 6,
+      replay_cursor_time: null,
+      indicators: [customPoiWithClosed, emaInd],
+    });
+
+    await act(async () => {
+      useAgentStore.getState().applyWsIndicatorsUpdate({
+        type: "agent_indicators_update",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 6,
+        indicators: [customPoiOpenOnly, emaInd],
+      });
+      // Synchronously preserves closed box before async reload completes
+      const syncBoxes = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.boxes;
+      expect(syncBoxes.some((b) => b.kind === "bt7h_high" && b.invalidated === true)).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+    expect(fetchAgentIndicatorsMock).toHaveBeenLastCalledWith(
+      { workspace_id: "default", pane_id: "pane-1", show_closed_bt7h: true },
+      expect.any(AbortSignal),
+    );
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.boxes).toHaveLength(2);
+
+    // Part C: loadContextDetail with show_closed=false server payload preserves closed boxes + reloads
+    fetchAgentIndicatorsMock.mockClear();
+    const paneDetail = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "15m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    };
+    fetchAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 7,
+      active_pane_id: "pane-1",
+      active_pane: paneDetail,
+      panes: [paneDetail],
+      updated_at_utc: t2,
+      target_pane: paneDetail,
+      has_capture: false,
+      custom_code_enabled: false,
+      sandbox_available: false,
+      active_indicators: [customPoiOpenOnly, emaInd],
+    });
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 7,
+      replay_cursor_time: null,
+      indicators: [customPoiWithClosed, emaInd],
+    });
+    await act(async () => {
+      await useAgentStore.getState().loadContextDetail("pane-1");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledWith(
+      { workspace_id: "default", pane_id: "pane-1", show_closed_bt7h: true },
+      expect.any(AbortSignal),
+    );
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.boxes).toHaveLength(2);
+
+    // Part D: removeActiveIndicator with show_closed=false response preserves closed boxes + reloads
+    fetchAgentIndicatorsMock.mockClear();
+    removeAgentIndicatorMock.mockResolvedValueOnce({
+      removed: true,
+      indicator_id: "agent-ema-20",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 8,
+      indicators: [customPoiOpenOnly],
+    });
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 8,
+      replay_cursor_time: null,
+      indicators: [customPoiWithClosed],
+    });
+    await act(async () => {
+      const removed = await useAgentStore.getState().removeActiveIndicator("pane-1", "agent-ema-20");
+      expect(removed).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledWith(
+      { workspace_id: "default", pane_id: "pane-1", show_closed_bt7h: true },
+      expect.any(AbortSignal),
+    );
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.boxes).toHaveLength(2);
   });
 });

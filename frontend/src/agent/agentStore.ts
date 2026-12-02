@@ -649,12 +649,70 @@ export function extractIndicatorBindingScopeKey(scopeKey: string): string {
 }
 
 export function isBt7hActiveIndicator(ind: AgentActiveIndicator): boolean {
+  if (ind.detection_kind !== undefined) {
+    return ind.detection_kind === "bt7h";
+  }
   return (
     ind.indicator_id.toLowerCase().includes("bt7h") ||
     ind.name.toUpperCase().includes("BT_7H") ||
     ind.name.toUpperCase().includes("BT7H") ||
     ind.outputs.boxes.some((b) => b.kind === "bt7h_high" || b.kind === "bt7h_low")
   );
+}
+
+export function mayNeedBt7hClosedReload(ind: AgentActiveIndicator): boolean {
+  return (
+    isBt7hActiveIndicator(ind) ||
+    (ind.tier === "rule_spec" && ind.detection_kind === undefined)
+  );
+}
+
+function isClosedBt7hBox(box: AgentIndicatorBox): boolean {
+  return (box.kind === "bt7h_high" || box.kind === "bt7h_low") && Boolean(box.invalidated);
+}
+
+function preserveClosedBt7hBoxesIfEnabled(
+  showClosedBt7h: boolean,
+  existingIndicators: readonly AgentActiveIndicator[] | undefined,
+  incomingIndicators: readonly AgentActiveIndicator[],
+): AgentActiveIndicator[] {
+  if (!showClosedBt7h || !existingIndicators || existingIndicators.length === 0) {
+    return [...incomingIndicators];
+  }
+  const existingById = new Map(existingIndicators.map((ind) => [ind.indicator_id, ind]));
+  return incomingIndicators.map((ind) => {
+    if (!isBt7hActiveIndicator(ind)) {
+      return ind;
+    }
+    const prev = existingById.get(ind.indicator_id);
+    if (prev === undefined || prev.spec_digest !== ind.spec_digest) {
+      return ind;
+    }
+    if (ind.outputs.boxes.some(isClosedBt7hBox)) {
+      return ind;
+    }
+    const prevClosedBoxes = prev.outputs.boxes.filter(isClosedBt7hBox);
+    if (prevClosedBoxes.length === 0) {
+      return ind;
+    }
+    const seenKeys = new Set(
+      ind.outputs.boxes.map((b) => `${b.kind}|${b.direction}|${b.start_time}|${b.top}|${b.bottom}`),
+    );
+    const mergedBoxes = [...ind.outputs.boxes];
+    for (const box of prevClosedBoxes) {
+      const key = `${box.kind}|${box.direction}|${box.start_time}|${box.top}|${box.bottom}`;
+      if (!seenKeys.has(key)) {
+        mergedBoxes.push(box);
+      }
+    }
+    return {
+      ...ind,
+      outputs: {
+        ...ind.outputs,
+        boxes: mergedBoxes,
+      },
+    };
+  });
 }
 
 export function computeAgentDraftFingerprint(params: {
@@ -1748,7 +1806,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
       const indicatorsByPane = get().indicatorsByPane;
       const targetPanes = Object.entries(indicatorsByPane)
-        .filter(([, inds]) => inds.some(isBt7hActiveIndicator))
+        .filter(([, inds]) => inds.some(mayNeedBt7hClosedReload))
         .map(([pid]) => pid);
       await Promise.all(targetPanes.map((pid) => get().loadPaneIndicators(pid)));
 
@@ -2053,6 +2111,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           detail.active_indicators,
           detail.context_revision,
         );
+        let shouldReloadBt7hClosed = false;
         set((state) => {
           const prevIndRev = indicatorRevisionByPane.get(targetPid) ?? 0;
           const canUpdateContext = detail.context_revision >= state.contextRevision;
@@ -2060,6 +2119,17 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           if (canUpdateIndicators) {
             indicatorRevisionByPane.set(targetPid, detail.context_revision);
           }
+          const mergedIndicators = canUpdateIndicators
+            ? preserveClosedBt7hBoxesIfEnabled(
+                state.showClosedBt7h,
+                state.indicatorsByPane[targetPid],
+                normalizedIndicators,
+              )
+            : undefined;
+          shouldReloadBt7hClosed =
+            canUpdateIndicators &&
+            state.showClosedBt7h &&
+            normalizedIndicators.some(mayNeedBt7hClosedReload);
           return {
             ...(canUpdateContext
               ? {
@@ -2068,11 +2138,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                   lastSyncedFingerprint: fp,
                 }
               : {}),
-            ...(canUpdateIndicators
+            ...(canUpdateIndicators && mergedIndicators !== undefined
               ? {
                   indicatorsByPane: {
                     ...state.indicatorsByPane,
-                    [targetPid]: normalizedIndicators,
+                    [targetPid]: mergedIndicators,
                   },
                   indicatorScopeByPane: {
                     ...state.indicatorScopeByPane,
@@ -2082,6 +2152,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               : {}),
           };
         });
+        if (shouldReloadBt7hClosed) {
+          void get().loadPaneIndicators(targetPid);
+        }
       } catch (err: unknown) {
         if (
           controller.signal.aborted ||
@@ -2181,21 +2254,34 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         msg.context_revision,
       );
       indicatorRevisionByPane.set(msg.pane_id, msg.context_revision);
-      set((prev) => ({
-        contextRevision: Math.max(prev.contextRevision, msg.context_revision),
-        indicatorsByPane: {
-          ...prev.indicatorsByPane,
-          [msg.pane_id]: normalizedIndicators,
-        },
-        ...(scopeToStore !== undefined
-          ? {
-              indicatorScopeByPane: {
-                ...prev.indicatorScopeByPane,
-                [msg.pane_id]: scopeToStore,
-              },
-            }
-          : {}),
-      }));
+      let shouldReloadBt7hClosed = false;
+      set((prev) => {
+        const mergedIndicators = preserveClosedBt7hBoxesIfEnabled(
+          prev.showClosedBt7h,
+          prev.indicatorsByPane[msg.pane_id],
+          normalizedIndicators,
+        );
+        shouldReloadBt7hClosed =
+          prev.showClosedBt7h && normalizedIndicators.some(mayNeedBt7hClosedReload);
+        return {
+          contextRevision: Math.max(prev.contextRevision, msg.context_revision),
+          indicatorsByPane: {
+            ...prev.indicatorsByPane,
+            [msg.pane_id]: mergedIndicators,
+          },
+          ...(scopeToStore !== undefined
+            ? {
+                indicatorScopeByPane: {
+                  ...prev.indicatorScopeByPane,
+                  [msg.pane_id]: scopeToStore,
+                },
+              }
+            : {}),
+        };
+      });
+      if (shouldReloadBt7hClosed) {
+        void get().loadPaneIndicators(msg.pane_id);
+      }
     },
 
     loadPaneIndicators: async (paneId) => {
@@ -2502,15 +2588,24 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           set({ previewing: false });
           return null;
         }
+        const nextPreview: AgentPreviewIndicatorResponse = {
+          ...res,
+          detection_kind:
+            res.detection_kind !== undefined
+              ? res.detection_kind
+              : parsed.tier === "rule_spec"
+                ? (parsed.ruleSpec?.detection_rule.kind ?? null)
+                : null,
+        };
         set({
           previewing: false,
-          previewResult: res,
+          previewResult: nextPreview,
           previewDraftFingerprint: parsed.fingerprint,
           showPreview: true,
           error: null,
           notice: `Preview ready: ${res.lines.length} line(s), ${res.boxes.length} zone(s), ${res.markers.length} marker(s), ${res.drawing_candidates.length} candidate drawing(s) over ${res.bar_count} bars.`,
         });
-        return res;
+        return nextPreview;
       } catch (err: unknown) {
         if (
           controller.signal.aborted ||
@@ -2779,6 +2874,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           indicator_id: res.indicator_id,
           name: res.name,
           tier: res.tier,
+          detection_kind:
+            res.detection_kind !== undefined
+              ? res.detection_kind
+              : parsed.tier === "rule_spec"
+                ? (parsed.ruleSpec?.detection_rule.kind ?? null)
+                : null,
           spec_digest: res.spec_digest,
           confirmation_timing: parsed.confirmationTiming,
           repaint_allowed: parsed.repaintAllowed,
@@ -2921,23 +3022,36 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             ? extractIndicatorBindingScopeKey((currentScopeKey ?? capturedScopeKey)!)
             : undefined);
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
-        set((state) => ({
-          removingId: state.removingId === indicatorId ? null : state.removingId,
-          contextRevision: Math.max(state.contextRevision, res.context_revision),
-          indicatorsByPane: {
-            ...state.indicatorsByPane,
-            [res.pane_id]: normalizedIndicators,
-          },
-          ...(scopeToStore !== undefined
-            ? {
-                indicatorScopeByPane: {
-                  ...state.indicatorScopeByPane,
-                  [res.pane_id]: scopeToStore,
-                },
-              }
-            : {}),
-          notice: `Removed indicator ${indicatorId}.`,
-        }));
+        let shouldReloadBt7hClosed = false;
+        set((state) => {
+          const mergedIndicators = preserveClosedBt7hBoxesIfEnabled(
+            state.showClosedBt7h,
+            state.indicatorsByPane[res.pane_id],
+            normalizedIndicators,
+          );
+          shouldReloadBt7hClosed =
+            state.showClosedBt7h && normalizedIndicators.some(mayNeedBt7hClosedReload);
+          return {
+            removingId: state.removingId === indicatorId ? null : state.removingId,
+            contextRevision: Math.max(state.contextRevision, res.context_revision),
+            indicatorsByPane: {
+              ...state.indicatorsByPane,
+              [res.pane_id]: mergedIndicators,
+            },
+            ...(scopeToStore !== undefined
+              ? {
+                  indicatorScopeByPane: {
+                    ...state.indicatorScopeByPane,
+                    [res.pane_id]: scopeToStore,
+                  },
+                }
+              : {}),
+            notice: `Removed indicator ${indicatorId}.`,
+          };
+        });
+        if (shouldReloadBt7hClosed) {
+          void get().loadPaneIndicators(res.pane_id);
+        }
         return true;
       } catch (err: unknown) {
         if (
