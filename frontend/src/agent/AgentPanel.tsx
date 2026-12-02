@@ -84,6 +84,7 @@ export function AgentPanel({
   const showBoxes = useAgentStore((s) => s.showBoxes);
   const showMarkers = useAgentStore((s) => s.showMarkers);
   const showPreview = useAgentStore((s) => s.showPreview);
+  const showClosedBt7h = useAgentStore((s) => s.showClosedBt7h);
 
   const syncingContext = useAgentStore((s) => s.syncingContext);
   const validating = useAgentStore((s) => s.validating);
@@ -106,6 +107,7 @@ export function AgentPanel({
   const setConfirmationTiming = useAgentStore((s) => s.setConfirmationTiming);
   const setRepaintAllowed = useAgentStore((s) => s.setRepaintAllowed);
   const toggleOverlayFlag = useAgentStore((s) => s.toggleOverlayFlag);
+  const toggleShowClosedBt7h = useAgentStore((s) => s.toggleShowClosedBt7h);
   const clearPreview = useAgentStore((s) => s.clearPreview);
   const syncContextNow = useAgentStore((s) => s.syncContextNow);
   const validateDraft = useAgentStore((s) => s.validateDraft);
@@ -595,6 +597,14 @@ export function AgentPanel({
             onClick={() => toggleOverlayFlag("showPreview")}
           >
             Preview
+          </button>
+          <button
+            type="button"
+            className={`sync-controls__toggle ${showClosedBt7h ? "sync-controls__toggle--active" : ""}`}
+            aria-pressed={showClosedBt7h}
+            onClick={() => void toggleShowClosedBt7h()}
+          >
+            {showClosedBt7h ? "Closed BT7H: On" : "Closed BT7H: Off"}
           </button>
         </div>
 

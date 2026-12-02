@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type FetchBarsParams } from "../api/client";
 import type {
+  AgentIndicatorsListResponse,
   BarsResponse,
   DrawingCommandRequest,
   DrawingCommandResponse,
@@ -201,6 +202,16 @@ const postDrawingCommandMock = vi.fn<
     signal?: AbortSignal,
   ) => Promise<DrawingCommandResponse>
 >();
+const fetchAgentIndicatorsMock = vi.fn<
+  (
+    params?: {
+      workspace_id?: string | undefined;
+      pane_id?: string | undefined;
+      show_closed_bt7h?: boolean | undefined;
+    },
+    signal?: AbortSignal,
+  ) => Promise<AgentIndicatorsListResponse>
+>();
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
@@ -218,6 +229,14 @@ vi.mock("../api/client", async (importOriginal) => {
       command: DrawingCommandRequest,
       signal?: AbortSignal,
     ) => postDrawingCommandMock(symbol, command, signal),
+    fetchAgentIndicators: (
+      params?: {
+        workspace_id?: string | undefined;
+        pane_id?: string | undefined;
+        show_closed_bt7h?: boolean | undefined;
+      },
+      signal?: AbortSignal,
+    ) => fetchAgentIndicatorsMock(params, signal),
   };
 });
 
@@ -6724,11 +6743,13 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     useChartSettingsStore.getState().reset();
   });
 
-  it("renders both bt7h_low and bt7h_high boxes in #a855f7 purple (0.2 opacity) with dashed 50% midpoint lines", () => {
+  it("renders borderless bt7h_low and bt7h_high boxes in #a855f7 purple (0.2 opacity), dashed 50% midlines, and 8px BT7H_L/BT7H_H badges", () => {
     /**
      * Contract: BacktestOverlayPrimitive renders both bt7h_low (bullish) and bt7h_high (bearish)
-     * with #a855f7 stroke, rgba(168, 85, 247, 0.2) fill, and a dashed 50% midpoint line.
-     * Defect caught: Bullish bt7h_low defaulting to cyan (#06b6d4) or omitting the dashed 50% line.
+     * with rgba(168, 85, 247, 0.2) fill, zero border strokeRect (while preserving strokeRect for FVG),
+     * dashed 50% midpoint lines, and compact 8px badges showing only BT7H_L / BT7H_H.
+     * Defect caught: Drawing border outlines on BT_7H boxes, cyan bullish fallback, missing dashed
+     * 50% midline, or [Agent]/[Preview]/(inv)/(mit) badge clutter.
      */
     const primitive = new BacktestOverlayPrimitive();
     const requestUpdate = vi.fn();
@@ -6775,7 +6796,6 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
           detected_at_time: 1700000900,
           invalidated: false,
           mitigated: false,
-          label: "BT_7H_LOW",
           color: "#a855f7",
         },
         {
@@ -6787,10 +6807,21 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
           start_time: 1700000900,
           end_time: 1700001800,
           detected_at_time: 1700001800,
+          invalidated: true,
+          mitigated: false,
+          isPreview: true,
+          color: "#a855f7",
+        },
+        {
+          kind: "fvg",
+          direction: "bullish",
+          top: 5012,
+          bottom: 5006,
+          midpoint: 5009,
+          start_time: 1700000000,
+          end_time: 1700000900,
           invalidated: false,
           mitigated: false,
-          label: "BT_7H_HIGH",
-          color: "#a855f7",
         },
       ],
     });
@@ -6799,6 +6830,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       op: string;
       strokeStyle: string;
       fillStyle: string;
+      font: string;
       dash: number[];
       args: unknown[];
     }> = [];
@@ -6810,27 +6842,27 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       globalAlpha: 1,
       font: "",
       textBaseline: "",
-      save: () => recorded.push({ op: "save", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
-      restore: () => recorded.push({ op: "restore", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
-      beginPath: () => recorded.push({ op: "beginPath", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
-      rect: (...args: unknown[]) => recorded.push({ op: "rect", strokeStyle: "", fillStyle: "", dash: [...currentDash], args }),
-      clip: () => recorded.push({ op: "clip", strokeStyle: "", fillStyle: "", dash: [...currentDash], args: [] }),
+      save: () => recorded.push({ op: "save", strokeStyle: "", fillStyle: "", font: "", dash: [...currentDash], args: [] }),
+      restore: () => recorded.push({ op: "restore", strokeStyle: "", fillStyle: "", font: "", dash: [...currentDash], args: [] }),
+      beginPath: () => recorded.push({ op: "beginPath", strokeStyle: "", fillStyle: "", font: "", dash: [...currentDash], args: [] }),
+      rect: (...args: unknown[]) => recorded.push({ op: "rect", strokeStyle: "", fillStyle: "", font: "", dash: [...currentDash], args }),
+      clip: () => recorded.push({ op: "clip", strokeStyle: "", fillStyle: "", font: "", dash: [...currentDash], args: [] }),
       setLineDash: (dash: number[]) => {
         currentDash = [...dash];
-        recorded.push({ op: "setLineDash", strokeStyle: "", fillStyle: "", dash: [...dash], args: [dash] });
+        recorded.push({ op: "setLineDash", strokeStyle: "", fillStyle: "", font: "", dash: [...dash], args: [dash] });
       },
       moveTo: (x: number, y: number) =>
-        recorded.push({ op: "moveTo", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args: [x, y] }),
+        recorded.push({ op: "moveTo", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, font: fakeCtx.font, dash: [...currentDash], args: [x, y] }),
       lineTo: (x: number, y: number) =>
-        recorded.push({ op: "lineTo", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args: [x, y] }),
+        recorded.push({ op: "lineTo", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, font: fakeCtx.font, dash: [...currentDash], args: [x, y] }),
       stroke: () =>
-        recorded.push({ op: "stroke", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args: [] }),
+        recorded.push({ op: "stroke", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, font: fakeCtx.font, dash: [...currentDash], args: [] }),
       fillRect: (...args: unknown[]) =>
-        recorded.push({ op: "fillRect", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args }),
+        recorded.push({ op: "fillRect", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, font: fakeCtx.font, dash: [...currentDash], args }),
       strokeRect: (...args: unknown[]) =>
-        recorded.push({ op: "strokeRect", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args }),
+        recorded.push({ op: "strokeRect", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, font: fakeCtx.font, dash: [...currentDash], args }),
       fillText: (...args: unknown[]) =>
-        recorded.push({ op: "fillText", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, dash: [...currentDash], args }),
+        recorded.push({ op: "fillText", strokeStyle: fakeCtx.strokeStyle, fillStyle: fakeCtx.fillStyle, font: fakeCtx.font, dash: [...currentDash], args }),
       measureText: (text: string) => ({ width: text.length * 6 }),
     };
 
@@ -6840,19 +6872,313 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
         cb({ context: fakeCtx, mediaSize: { width: 800, height: 400 } }),
     } as never);
 
-    // Expect two box fills with rgba(168, 85, 247, 0.2) and zero cyan (#06b6d4 / rgba(6, 182, 212...))
+    // Expect two BT_7H box fills with rgba(168, 85, 247, 0.2) and zero cyan (#06b6d4 / rgba(6, 182, 212...))
     const boxFills = recorded.filter((c) => c.op === "fillRect" && c.fillStyle === "rgba(168, 85, 247, 0.2)");
     expect(boxFills).toHaveLength(2);
     expect(recorded.some((c) => c.fillStyle.includes("6, 182, 212") || c.strokeStyle === "#06b6d4")).toBe(false);
 
-    // Expect two box outlines with #a855f7
-    const boxStrokes = recorded.filter((c) => c.op === "strokeRect" && c.strokeStyle === "#a855f7");
-    expect(boxStrokes).toHaveLength(2);
+    // Expect zero strokeRect for BT_7H boxes (#a855f7), while FVG box keeps its #10b981 strokeRect
+    const bt7hStrokes = recorded.filter((c) => c.op === "strokeRect" && c.strokeStyle === "#a855f7");
+    expect(bt7hStrokes).toHaveLength(0);
+    const fvgStrokes = recorded.filter((c) => c.op === "strokeRect" && c.strokeStyle === "#10b981");
+    expect(fvgStrokes).toHaveLength(1);
 
     // Expect two dashed 50% midpoint lines at yMid(5010)=160 and yMid(5027.5)=90
     const midMoveTos = recorded.filter((c) => c.op === "moveTo" && c.dash.length === 2 && c.strokeStyle === "#a855f7");
     expect(midMoveTos.map((c) => c.args[1])).toEqual([160, 90]);
     const midStrokes = recorded.filter((c) => c.op === "stroke" && c.dash.length === 2 && c.strokeStyle === "#a855f7");
     expect(midStrokes).toHaveLength(2);
+
+    // Expect compact 8px monospace badges showing ONLY BT7H_L and BT7H_H (no [Agent]/[Preview]/(inv) clutter)
+    const texts = recorded.filter((c) => c.op === "fillText").map((c) => ({ text: c.args[0], font: c.font }));
+    expect(texts).toContainEqual({
+      text: "BT7H_L",
+      font: "8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    });
+    expect(texts).toContainEqual({
+      text: "BT7H_H",
+      font: "8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    });
+    expect(texts.some((t) => String(t.text).includes("[Agent]") && String(t.text).includes("BT7H"))).toBe(false);
+    expect(texts.some((t) => String(t.text).includes("(inv)"))).toBe(false);
+  });
+
+  it("extends active BT_7H boxes to the latest loaded bar while keeping closed BT_7H boxes anchored", () => {
+    /**
+     * Contract: BacktestOverlayPrimitive.updateAllViews() stretches active BT_7H boxes
+     * (invalidated !== true) to latestBarTime / latestBarX, while closed BT_7H boxes stay anchored at box.end_time.
+     * Defect caught: Active BT_7H zones ending at stale indicator snapshot time instead of extending to latest bar.
+     */
+    const primitive = new BacktestOverlayPrimitive();
+    const t0 = 1700000000;
+    const t1 = 1700000900;
+    const t2 = 1700001800;
+    const t3 = 1700002700;
+    const mockChart = {
+      timeScale: () => ({
+        timeToCoordinate: (t: number) => (t - t0) / 10 + 100,
+        logicalToCoordinate: (l: number) => 100 + l * 30,
+      }),
+    };
+    const mockSeries = {
+      priceToCoordinate: (price: number) => (5050 - price) * 4,
+    };
+
+    primitive.attached({
+      chart: mockChart as never,
+      series: mockSeries as never,
+      requestUpdate: vi.fn(),
+      horzScaleBehavior: {} as never,
+    });
+    primitive.setData({
+      zones: [],
+      tradeLines: [],
+      showZones: false,
+      showTradeLines: false,
+      showAgentBoxes: true,
+      replayPosition: null,
+      bars: [makeBar(t0, 5000), makeBar(t1, 5010), makeBar(t2, 5015), makeBar(t3, 5020)],
+      timeframeSec: 900,
+      tickSize: 0.25,
+      agentBoxes: [
+        {
+          kind: "bt7h_low",
+          direction: "bullish",
+          top: 5020,
+          bottom: 5000,
+          midpoint: 5010,
+          start_time: t0,
+          end_time: t1,
+          invalidated: false,
+          color: "#a855f7",
+        },
+        {
+          kind: "bt7h_high",
+          direction: "bearish",
+          top: 5035,
+          bottom: 5025,
+          midpoint: 5030,
+          start_time: t0,
+          end_time: t1,
+          invalidated: true,
+          color: "#a855f7",
+        },
+      ],
+    });
+
+    const snap = primitive.getRenderSnapshot();
+    expect(snap.projectedAgentBoxes).toHaveLength(2);
+    // Active bt7h_low stretches to t3 -> (t3 - t0)/10 + 100 = 370
+    expect(snap.projectedAgentBoxes[0]!.x2).toBe(370);
+    // Closed bt7h_high stays anchored at t1 -> (t1 - t0)/10 + 100 = 190
+    expect(snap.projectedAgentBoxes[1]!.x2).toBe(190);
+  });
+
+  it("shows header Closed BT7H toggle only for BT_7H panes, filters closed active/preview boxes, and extends on live WS bars", async () => {
+    /**
+     * Contract:
+     * 1. ChartPane renders Closed BT7H: Off/On in header ONLY when pane has active bt7h indicator or bt7h_* preview.
+     * 2. Closed bt7h boxes (active & preview) are filtered out while showClosedBt7h=false and shown when toggled true.
+     * 3. Live WS bar updates immediately extend active bt7h right edge via applyLiveBarUpdate without waiting for indicator reload.
+     * Defect caught: Closed BT_7H boxes leaking when toggle is Off, missing header toggle, or active BT_7H right edge lagging on live bars.
+     */
+    const t0 = 1700000000;
+    const t1 = 1700000900;
+    const t2 = 1700001800;
+    const t3 = 1700002700;
+
+    fetchBarsMock.mockResolvedValue(
+      makeBarsResponse("CON.F.US.MES.H26", [makeBar(t0, 5000), makeBar(t1, 5010), makeBar(t2, 5015)]),
+    );
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES",
+        name: "Micro E-mini S&P 500",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: 1,
+      can_undo: false,
+      can_redo: false,
+      drawings: [],
+    });
+
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "15m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    // 1. Non-BT_7H indicator -> header Closed BT7H toggle is absent
+    useAgentStore.getState().reset();
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|0" },
+      indicatorsByPane: {
+        "pane-1": [
+          {
+            indicator_id: "agent-ema-20",
+            name: "EMA (20)",
+            tier: "rule_spec",
+            spec_digest: "dig-ema",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: t2,
+            outputs: { lines: [], markers: [], boxes: [] },
+          },
+        ],
+      },
+    });
+
+    const wsFake = createFakeWsClient();
+    const coordinator = new PaneFetchCoordinator();
+    const { rerender } = render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("button", { name: /Closed BT7H:/ })).toBeNull();
+
+    // 2. Active BT_7H (1 active + 1 closed) + closed preview box -> header toggle appears, closed boxes filtered
+    const activeLowBox = {
+      kind: "bt7h_low" as const,
+      direction: "bullish" as const,
+      top: 5018,
+      bottom: 5002,
+      midpoint: 5010,
+      start_time: t0,
+      end_time: t1,
+      invalidated: false,
+      label: "BT7H_L",
+      color: "#a855f7",
+    };
+    const closedHighBox = {
+      kind: "bt7h_high" as const,
+      direction: "bearish" as const,
+      top: 5032,
+      bottom: 5022,
+      midpoint: 5027,
+      start_time: t0,
+      end_time: t1,
+      invalidated: true,
+      label: "BT7H_H",
+      color: "#a855f7",
+    };
+    const bt7hInd = {
+      indicator_id: "agent-bt7h",
+      name: "BT_7H (405m POI)",
+      tier: "rule_spec" as const,
+      spec_digest: "dig-bt7h",
+      confirmation_timing: "on_bar_close" as const,
+      repaint_allowed: false,
+      applied_at_utc: t2,
+      outputs: {
+        lines: [],
+        markers: [],
+        boxes: [activeLowBox, closedHighBox],
+      },
+    };
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 4,
+      replay_cursor_time: null,
+      indicators: [bt7hInd],
+    });
+
+    await act(async () => {
+      useAgentStore.setState({
+        indicatorsByPane: { "pane-1": [bt7hInd] },
+        previewResult: {
+          preview_token: "prev-bt7h",
+          spec_digest: "dig-bt7h",
+          tier: "rule_spec",
+          workspace_id: "default",
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+          bar_count: 3,
+          replay_cursor_time: null,
+          lines: [],
+          markers: [],
+          boxes: [closedHighBox],
+          drawing_candidates: [],
+        },
+        showPreview: true,
+      });
+      await Promise.resolve();
+    });
+    rerender(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    const headerToggle = screen.getByRole("button", { name: "Closed BT7H: Off" });
+    expect(headerToggle.getAttribute("aria-pressed")).toBe("false");
+
+    const btPrimitive = attachPrimitiveMock.mock.calls[1]![0] as BacktestOverlayPrimitive;
+    let snap = btPrimitive.getRenderSnapshot();
+    expect(snap.projectedAgentBoxes).toHaveLength(1);
+    expect(snap.projectedAgentBoxes[0]!.box.invalidated).toBe(false);
+    // Stretches to t2 -> (t2 - t0)/10 + 100 = 280
+    expect(snap.projectedAgentBoxes[0]!.x2).toBe(280);
+
+    // 3. Emit live unclosed WS bar at t3 -> active BT_7H right edge immediately stretches to t3 (370)
+    await act(async () => {
+      wsFake.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MES.H26",
+        live_mode: false,
+        timeframe: "15m",
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: makeBar(t3, 5022, false),
+      });
+      await Promise.resolve();
+    });
+    snap = btPrimitive.getRenderSnapshot();
+    expect(snap.projectedAgentBoxes).toHaveLength(1);
+    expect(snap.projectedAgentBoxes[0]!.x2).toBe(370);
+    // Unclosed bar must not have called fetchAgentIndicators yet
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    // 4. Click header Closed BT7H toggle -> flips On, reloads indicators, shows closed active + preview boxes anchored at t1 (190)
+    await act(async () => {
+      fireEvent.click(headerToggle);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useAgentStore.getState().showClosedBt7h).toBe(true);
+    expect(headerToggle.textContent).toBe("Closed BT7H: On");
+    expect(headerToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledWith(
+      { workspace_id: "default", pane_id: "pane-1", show_closed_bt7h: true },
+      expect.any(AbortSignal),
+    );
+    snap = btPrimitive.getRenderSnapshot();
+    expect(snap.projectedAgentBoxes).toHaveLength(3);
+    expect(snap.projectedAgentBoxes[0]!.x2).toBe(370);
+    expect(snap.projectedAgentBoxes[1]!.x2).toBe(190);
+    expect(snap.projectedAgentBoxes[2]!.x2).toBe(190);
   });
 });

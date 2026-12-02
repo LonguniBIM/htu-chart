@@ -213,11 +213,12 @@ function drawBadge(
   y: number,
   backColor: string,
   textColor = "#f8fafc",
+  fontSizePx = 10,
 ): void {
-  context.font = "10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+  context.font = `${fontSizePx}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
   const metrics = context.measureText(text);
-  const padX = 5;
-  const boxH = 16;
+  const padX = fontSizePx <= 8 ? 3 : 5;
+  const boxH = fontSizePx <= 8 ? 13 : 16;
   const boxW = metrics.width + padX * 2;
   const clampedX = Math.max(2, x);
   const clampedY = Math.max(2, y);
@@ -390,12 +391,14 @@ class BacktestOverlayRenderer implements IPrimitivePaneRenderer {
           context.fillStyle = fillColor;
           context.fillRect(minX, minY, width, height);
 
-          if (isPreview) {
-            context.setLineDash([5, 4]);
+          if (!isBt7h) {
+            if (isPreview) {
+              context.setLineDash([5, 4]);
+            }
+            context.strokeStyle = strokeColor;
+            context.lineWidth = isPreview ? 1.5 : 1;
+            context.strokeRect(minX, minY, width, height);
           }
-          context.strokeStyle = strokeColor;
-          context.lineWidth = isPreview ? 1.5 : 1;
-          context.strokeRect(minX, minY, width, height);
 
           if (yMid !== null) {
             context.setLineDash([3, 3]);
@@ -408,20 +411,33 @@ class BacktestOverlayRenderer implements IPrimitivePaneRenderer {
           }
 
           context.setLineDash([]);
-          const tag = isPreview ? "[Preview]" : "[Agent]";
-          const kindLabel = box.label ?? box.kind.toUpperCase();
-          const statusSuffix = box.invalidated
-            ? " (inv)"
-            : box.mitigated
-              ? " (mit)"
-              : "";
-          drawBadge(
-            context,
-            `${tag} ${kindLabel}${statusSuffix}`,
-            minX + 3,
-            Math.max(2, minY + 3),
-            isPreview ? "rgba(30, 64, 175, 0.88)" : "rgba(15, 23, 42, 0.88)",
-          );
+          if (isBt7h) {
+            const bt7hLabel = box.label ?? (box.kind === "bt7h_high" ? "BT7H_H" : "BT7H_L");
+            drawBadge(
+              context,
+              bt7hLabel,
+              minX + 3,
+              Math.max(2, minY + 3),
+              "rgba(15, 23, 42, 0.88)",
+              "#f8fafc",
+              8,
+            );
+          } else {
+            const tag = isPreview ? "[Preview]" : "[Agent]";
+            const kindLabel = box.label ?? box.kind.toUpperCase();
+            const statusSuffix = box.invalidated
+              ? " (inv)"
+              : box.mitigated
+                ? " (mit)"
+                : "";
+            drawBadge(
+              context,
+              `${tag} ${kindLabel}${statusSuffix}`,
+              minX + 3,
+              Math.max(2, minY + 3),
+              isPreview ? "rgba(30, 64, 175, 0.88)" : "rgba(15, 23, 42, 0.88)",
+            );
+          }
           context.restore();
         }
       }
@@ -619,6 +635,12 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
 
     const nextAgentBoxes: ProjectedAgentBox[] = [];
     if (this._showAgentBoxes) {
+      const latestBarTime =
+        this._bars.length > 0 ? this._bars[this._bars.length - 1]!.time : null;
+      const latestBarX =
+        latestBarTime !== null
+          ? projectTimeToX(latestBarTime, timeScale, this._bars, this._timeframeSec)
+          : null;
       for (const box of this._agentBoxes) {
         const x1 = projectTimeToX(box.start_time, timeScale, this._bars, this._timeframeSec);
         if (box.kind === "session_break") {
@@ -634,7 +656,15 @@ export class BacktestOverlayPrimitive implements ISeriesPrimitive<Time> {
           }
           continue;
         }
-        const x2 = projectTimeToX(box.end_time, timeScale, this._bars, this._timeframeSec);
+        const isBt7h = box.kind === "bt7h_high" || box.kind === "bt7h_low";
+        const effectiveEndTime =
+          isBt7h && !box.invalidated && latestBarTime !== null
+            ? Math.max(box.end_time, latestBarTime)
+            : box.end_time;
+        let x2 = projectTimeToX(effectiveEndTime, timeScale, this._bars, this._timeframeSec);
+        if (isBt7h && !box.invalidated && latestBarX !== null) {
+          x2 = x2 !== null ? Math.max(x2, latestBarX) : latestBarX;
+        }
         const yTop = series.priceToCoordinate(box.top);
         const yBottom = series.priceToCoordinate(box.bottom);
         if (

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type FetchBarsParams } from "../api/client";
 import type {
@@ -495,7 +495,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(AGENT_RULE_PRESETS.bt7h.detection_rule).toEqual({
       kind: "bt7h",
       color: "#a855f7",
-      show_closed: true,
+      show_closed: false,
     });
     expect(AGENT_RULE_PRESETS.trend_magic.detection_rule).toEqual({
       kind: "trend_magic",
@@ -5537,7 +5537,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(JSON.parse(useAgentStore.getState().ruleSpecText).detection_rule).toEqual({
       kind: "bt7h",
       color: "#a855f7",
-      show_closed: true,
+      show_closed: false,
     });
     cleanup();
 
@@ -5712,5 +5712,248 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(atClose.boxes[0]!.end_time).toBe(closedByBarOpen);
     expect(atClose.boxes[0]!.invalidated_at_close_utc).toBe(invalidatedAtClose);
     expect(atClose.history_truncated).toBe(true);
+  });
+
+  it("retains active indicators across timeframe-only switches, auto-reloads on commit, and preserves zero-indicator A->B->A debounce", async () => {
+    /**
+     * Contract:
+     * 1. Switching ONLY timeframe on a pane with active indicators retains indicatorsByPane[pid],
+     *    clears stale previewResult, and auto-reloads via drainContextSyncQueue after PUT /api/agent/context commits.
+     * 2. Switching symbol, contract_id, or live_mode clears indicatorsByPane[pid].
+     * 3. Zero-indicator panes switching A -> B -> A within 150ms emit zero PUT and zero GET /indicators calls.
+     * Defect caught: Clearing active indicators on TF switch, leaving stale previewResult, or breaking A->B->A debounce.
+     */
+    vi.useFakeTimers();
+    const activeBt7h: AgentActiveIndicator = {
+      indicator_id: "agent-bt7h",
+      name: "BT_7H (405m POI)",
+      tier: "rule_spec",
+      spec_digest: "dig-bt7h",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000600,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    const makeCtx = (
+      tf: string,
+      rev: number,
+      opts?: { sym?: RootSymbol; cid?: string; live?: boolean },
+    ): AgentWorkspaceSnapshot => {
+      const sym = opts?.sym ?? "MES";
+      const cid = opts?.cid ?? `CON.F.US.${sym}.H26`;
+      const live = opts?.live ?? false;
+      return {
+        workspace_id: "default",
+        context_revision: rev,
+        active_pane_id: "pane-1",
+        active_pane: {
+          pane_id: "pane-1",
+          root_symbol: sym,
+          contract_id: cid,
+          timeframe: tf,
+          live_mode: live,
+          playback_mode: "live",
+          visible_time_range: null,
+          replay_cursor_time: null,
+          selected_object_ids: [],
+        },
+        panes: [
+          {
+            pane_id: "pane-1",
+            root_symbol: sym,
+            contract_id: cid,
+            timeframe: tf,
+            live_mode: live,
+            playback_mode: "live",
+            visible_time_range: null,
+            replay_cursor_time: null,
+            selected_object_ids: [],
+          },
+        ],
+        updated_at_utc: 1700000600,
+      };
+    };
+
+    // Part A: Zero-indicator pane A -> B -> A collapses within 150ms with zero GET /indicators
+    updateAgentContextMock.mockResolvedValueOnce(makeCtx("405m", 1));
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: makeCtx("405m", 1).panes,
+    });
+    expect(updateAgentContextMock).toHaveBeenCalledTimes(1);
+
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: makeCtx("135m", 1).panes,
+    });
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: makeCtx("405m", 1).panes,
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    expect(updateAgentContextMock).toHaveBeenCalledTimes(1);
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    // Part B: Pane with active indicator retains it across TF-only change, clears preview, and reloads on commit
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [activeBt7h] },
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|0" },
+      previewResult: {
+        preview_token: "prev-tf",
+        spec_digest: "dig-bt7h",
+        tier: "rule_spec",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "405m",
+        bar_count: 10,
+        replay_cursor_time: null,
+        lines: [],
+        markers: [],
+        boxes: [],
+        drawing_candidates: [],
+      },
+      previewDraftFingerprint: "fp-tf",
+    });
+
+    updateAgentContextMock.mockResolvedValueOnce(makeCtx("135m", 2));
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 2,
+      replay_cursor_time: null,
+      indicators: [{ ...activeBt7h, applied_at_utc: 1700000900 }],
+    });
+
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: makeCtx("135m", 2).panes,
+    });
+    // Immediately after scheduling TF change: indicators retained, stale preview cleared, not yet fetched
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toHaveLength(1);
+    expect(useAgentStore.getState().previewResult).toBeNull();
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(updateAgentContextMock).toHaveBeenCalledTimes(2);
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledWith(
+      { workspace_id: "default", pane_id: "pane-1" },
+      expect.any(AbortSignal),
+    );
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.applied_at_utc).toBe(1700000900);
+
+    // Part C: Changing contract_id or live_mode clears indicatorsByPane['pane-1']
+    useAgentStore.getState().scheduleContextSync({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: makeCtx("135m", 3, { cid: "CON.F.US.MES.M26" }).panes,
+    });
+    expect(useAgentStore.getState().indicatorsByPane["pane-1"]).toBeUndefined();
+  });
+
+  it("toggles Closed BT7H in AgentPanel and reloads only panes with active bt7h indicators", async () => {
+    /**
+     * Contract: AgentPanel renders Closed BT7H: Off/On inside .backtest-toggles; clicking it flips
+     * showClosedBt7h and reloads only panes with active bt7h indicators (passing show_closed_bt7h=true
+     * when enabled and omitting it when disabled).
+     * Defect caught: Missing Closed BT7H toggle, leaking show_closed_bt7h=false query param, or
+     * unnecessarily reloading non-BT_7H panes.
+     */
+    const bt7hInd: AgentActiveIndicator = {
+      indicator_id: "agent-bt7h",
+      name: "BT_7H (405m POI)",
+      tier: "rule_spec",
+      spec_digest: "dig-bt7h",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000600,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    const emaInd: AgentActiveIndicator = {
+      indicator_id: "agent-ema-20",
+      name: "EMA (20)",
+      tier: "rule_spec",
+      spec_digest: "dig-ema",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000600,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    useAgentStore.setState({
+      isOpen: true,
+      indicatorsByPane: {
+        "pane-1": [bt7hInd],
+        "pane-2": [emaInd],
+      },
+      indicatorScopeByPane: {
+        "pane-1": "MES|CON.F.US.MES.H26|0",
+        "pane-2": "MNQ|CON.F.US.MNQ.H26|0",
+      },
+    });
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      indicators: [bt7hInd],
+    });
+
+    const { container } = render(
+      <AgentPanel
+        activeTarget={TARGET_PANE_1}
+        activeDrawingScope={{
+          symbol: "MES",
+          contractId: "CON.F.US.MES.H26",
+          paneId: "pane-1",
+        }}
+        statusData={{ connected: true, live: false, agent: { enabled: true, custom_code_enabled: false } }}
+      />,
+    );
+
+    const togglesRow = container.querySelector(".backtest-toggles");
+    expect(togglesRow).not.toBeNull();
+    const toggleBtn = within(togglesRow as HTMLElement).getByRole("button", {
+      name: "Closed BT7H: Off",
+    });
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+      await Promise.resolve();
+    });
+    expect(useAgentStore.getState().showClosedBt7h).toBe(true);
+    expect(toggleBtn.textContent).toBe("Closed BT7H: On");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+    expect(fetchAgentIndicatorsMock).toHaveBeenLastCalledWith(
+      { workspace_id: "default", pane_id: "pane-1", show_closed_bt7h: true },
+      expect.any(AbortSignal),
+    );
+
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+      await Promise.resolve();
+    });
+    expect(useAgentStore.getState().showClosedBt7h).toBe(false);
+    expect(toggleBtn.textContent).toBe("Closed BT7H: Off");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(2);
+    expect(fetchAgentIndicatorsMock).toHaveBeenLastCalledWith(
+      { workspace_id: "default", pane_id: "pane-1" },
+      expect.any(AbortSignal),
+    );
   });
 });

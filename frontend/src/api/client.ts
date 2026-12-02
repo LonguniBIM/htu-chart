@@ -738,7 +738,11 @@ export async function redoAgentObjects(
 }
 
 export async function fetchAgentIndicators(
-  params?: { workspace_id?: string | undefined; pane_id?: string | undefined },
+  params?: {
+    workspace_id?: string | undefined;
+    pane_id?: string | undefined;
+    show_closed_bt7h?: boolean | undefined;
+  },
   signal?: AbortSignal,
 ): Promise<AgentIndicatorsListResponse> {
   const query = new URLSearchParams();
@@ -747,6 +751,9 @@ export async function fetchAgentIndicators(
   }
   if (params?.pane_id !== undefined) {
     query.set("pane_id", params.pane_id);
+  }
+  if (params?.show_closed_bt7h !== undefined) {
+    query.set("show_closed_bt7h", String(params.show_closed_bt7h));
   }
   const qs = query.toString();
   const opts: RequestOptions = {};

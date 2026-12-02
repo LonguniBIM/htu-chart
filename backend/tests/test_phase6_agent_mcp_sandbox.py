@@ -3702,6 +3702,366 @@ async def test_bt7h_v2_live_skips_corrupted_1m_and_5m_in_forming_405m_without_sh
         sqlite_store.close()
 
 
+@pytest.mark.asyncio
+async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_causality(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Switching only pane timeframe retains active indicators in memory and SQLite,
+    clears stale captures, dynamically re-evaluates BT_7H/RuleSpec/custom_code on the new TF,
+    respects GET /api/agent/indicators?show_closed_bt7h without mutating persisted spec, and
+    enforces replay causality across TF switches while clearing on symbol/contract/live change.
+
+    Defect caught: Deleting active indicators on TF switch, returning stale 405m EMA/custom outputs
+    on 15m, mutating persisted show_closed on query override, or leaking future replay bars.
+    """
+
+    class _TfCustomExecutor:
+        def __init__(self) -> None:
+            self.fail_next = False
+            self.seen_bar_counts: list[int] = []
+
+        def probe(self, runtime_bin: str, *, env: dict[str, str], timeout_sec: float) -> bool:
+            _ = (runtime_bin, env, timeout_sec)
+            return True
+
+        def run(self, argv: list[str], **kwargs: Any) -> ContainerExecutionResult:
+            _ = argv
+            raw_in = kwargs.get("stdin_bytes", b"{}")
+            payload = json.loads(raw_in.decode("utf-8"))
+            bars_in = payload["bars"]
+            self.seen_bar_counts.append(len(bars_in))
+            if self.fail_next:
+                return ContainerExecutionResult(1, b"", b"simulated sandbox failure")
+            pts = [{"time": int(b["time"]), "value": float(b["close"])} for b in bars_in]
+            out = {
+                "lines": [
+                    {
+                        "id": "custom-close",
+                        "name": "Custom Close",
+                        "kind": "custom",
+                        "pane": "main",
+                        "color": "#38bdf8",
+                        "points": pts,
+                    }
+                ],
+                "markers": [],
+                "boxes": [],
+            }
+            return ContainerExecutionResult(0, json.dumps(out).encode("utf-8"), b"")
+
+    monkeypatch.setattr("app.agent.sandbox.shutil.which", lambda name: f"/usr/bin/{name}")
+    executor = _TfCustomExecutor()
+
+    async with _async_client(
+        tmp_path,
+        agent_custom_code_enabled=True,
+        agent_sandbox_runtime="docker",
+        sandbox_container_executor=executor,
+    ) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+
+        cursor_ts = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        b_opens: list[int] = []
+        while len(b_opens) < 5:
+            b_open, b_close = bucket_bounds(cursor_ts, "405m", root_symbol="MES")
+            b_opens.append(b_open)
+            next_ts = b_close
+            ny_dt = datetime.fromtimestamp(next_ts, tz=NY_TZ)
+            if ny_dt.weekday() == 4 and ny_dt.hour >= 17:
+                next_ts = int(
+                    datetime(
+                        ny_dt.year, ny_dt.month, ny_dt.day, 18, 0, tzinfo=NY_TZ
+                    ).timestamp()
+                ) + 2 * 86400
+            elif ny_dt.hour == 17:
+                next_ts = next_ts + 3600
+            cursor_ts = next_ts
+
+        # Bar 0 Red, Bar 1 Green -> LOW #0 [5900, 5930] mid=5915 (closed at Bar 2)
+        # Bar 2 Red [5950->5910] -> closes LOW #0, opens active HIGH #1 [5910, 5948] mid=5929
+        # Bar 3 Green [5908->5920] -> HIGH #1 stays active (5920 <= 5929)
+        bars_405m = [
+            _make_bar(b_opens[0], 5920.0, 5922.0, 5898.0, 5900.0),
+            _make_bar(b_opens[1], 5900.0, 5932.0, 5899.0, 5930.0),
+            _make_bar(b_opens[2], 5948.0, 5950.0, 5908.0, 5910.0),
+            _make_bar(b_opens[3], 5908.0, 5922.0, 5906.0, 5920.0),
+        ]
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "405m"),
+            bars_405m,
+            root_symbol="MES",
+        )
+
+        # Populate 54 15m bars across b_opens[2] and b_opens[3] so 405m, 135m, 45m, and 15m
+        # each evaluate cleanly with distinct bar counts.
+        bars_15m = [
+            _make_bar(
+                bucket_open + i * 900,
+                5910.0 + idx,
+                5912.0 + idx,
+                5908.0 + idx,
+                5911.0 + idx,
+            )
+            for idx, (bucket_open, i) in enumerate(
+                [(b_opens[2], j) for j in range(27)] + [(b_opens[3], j) for j in range(27)]
+            )
+        ]
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "15m"), bars_15m, root_symbol="MES"
+        )
+
+        # Start on 405m
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "405m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        # Upload a PNG capture on 405m
+        cap_resp = await client.post(
+            "/api/agent/capture",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "image_data_url": TINY_PNG_DATA_URL,
+                "width": 1,
+                "height": 1,
+                "playback_mode": "live",
+            },
+        )
+        assert cap_resp.status_code == 200
+        assert (await client.get("/api/agent/context", params={"pane_id": "pane-1"})).json()[
+            "has_capture"
+        ] is True
+
+        # Apply BT_7H (show_closed=False default), EMA(2), and custom_code on 405m
+        bt7h_spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": False},
+        }
+        ema_spec = {
+            "indicator_id": "agent-ema-2",
+            "name": "EMA (2)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "ema", "period": 2},
+        }
+        custom_code = (
+            "def compute_indicator(bars, params=None):\n"
+            "    return {'lines': [], 'markers': [], 'boxes': []}\n"
+        )
+
+        for ind_id, tier, spec_obj, code_str in [
+            ("agent-bt7h", "rule_spec", bt7h_spec, None),
+            ("agent-ema-2", "rule_spec", ema_spec, None),
+            ("custom-close-ind", "custom_code", None, custom_code),
+        ]:
+            val_body = (
+                {"tier": "rule_spec", "rule_spec": spec_obj}
+                if tier == "rule_spec"
+                else {
+                    "tier": "custom_code",
+                    "code": code_str,
+                    "params": {},
+                    "confirmation_timing": "on_bar_close",
+                    "repaint_allowed": False,
+                }
+            )
+            v = await client.post("/api/agent/indicators/validate", headers=csrf, json=val_body)
+            assert v.status_code == 200
+            prev_body = {
+                "pane_id": "pane-1",
+                "spec_digest": v.json()["spec_digest"],
+                **val_body,
+            }
+            p = await client.post("/api/agent/indicators/preview", headers=csrf, json=prev_body)
+            assert p.status_code == 200
+            a = await client.post(
+                "/api/agent/indicators/apply",
+                headers=csrf,
+                json={
+                    **prev_body,
+                    "indicator_id": ind_id,
+                    "preview_token": p.json()["preview_token"],
+                },
+            )
+            assert a.status_code == 200
+
+        # Switch 405m -> 135m -> 45m -> 15m: captures cleared, indicators retained & re-evaluated
+        seen_custom_counts: list[int] = []
+        for tf in ("135m", "45m", "15m"):
+            expected_tf_bars = len(
+                {bucket_bounds(b.time, tf, root_symbol="MES")[0] for b in bars_15m}
+            )
+            upd = await client.put(
+                "/api/agent/context",
+                headers=csrf,
+                json={
+                    "panes": [{"pane_id": "pane-1", "timeframe": tf}],
+                },
+            )
+            assert upd.status_code == 200
+            ctx_now = (
+                await client.get("/api/agent/context", params={"pane_id": "pane-1"})
+            ).json()
+            assert ctx_now["has_capture"] is False
+
+            listed = (
+                await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+            ).json()
+            by_id = {ind["indicator_id"]: ind for ind in listed["indicators"]}
+            assert set(by_id.keys()) == {"agent-bt7h", "agent-ema-2", "custom-close-ind"}
+
+            # BT_7H default omits closed LOW #0 and shows active HIGH #1
+            bt_boxes = by_id["agent-bt7h"]["outputs"]["boxes"]
+            assert len(bt_boxes) == 1
+            assert bt_boxes[0]["kind"] == "bt7h_high"
+            assert bt_boxes[0]["invalidated"] is False
+
+            # EMA(2) re-evaluated on current TF bars (count - 1 points)
+            ema_pts = by_id["agent-ema-2"]["outputs"]["lines"][0]["points"]
+            assert len(ema_pts) == expected_tf_bars - 1
+
+            # custom_code re-ran on new TF bars
+            custom_pts = by_id["custom-close-ind"]["outputs"]["lines"][0]["points"]
+            assert len(custom_pts) == expected_tf_bars
+            assert custom_pts[-1]["value"] == pytest.approx(bars_15m[-1].close)
+            seen_custom_counts.append(len(custom_pts))
+        assert seen_custom_counts[0] < seen_custom_counts[1] < seen_custom_counts[2]
+
+        # show_closed_bt7h=true returns closed LOW #0 + active HIGH #1 without mutating spec
+        with_closed = (
+            await client.get(
+                "/api/agent/indicators",
+                params={"pane_id": "pane-1", "show_closed_bt7h": "true"},
+            )
+        ).json()
+        bt_with_closed = next(
+            i for i in with_closed["indicators"] if i["indicator_id"] == "agent-bt7h"
+        )
+        assert {b["kind"] for b in bt_with_closed["outputs"]["boxes"]} == {"bt7h_low", "bt7h_high"}
+
+        omitted_after = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        bt_omitted_after = next(
+            i for i in omitted_after["indicators"] if i["indicator_id"] == "agent-bt7h"
+        )
+        assert [b["kind"] for b in bt_omitted_after["outputs"]["boxes"]] == ["bt7h_high"]
+
+        # custom_code sandbox failure during cross-TF re-eval fails closed cleanly
+        executor.fail_next = True
+        failed_custom_list = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        failed_custom = next(
+            i for i in failed_custom_list["indicators"] if i["indicator_id"] == "custom-close-ind"
+        )
+        assert failed_custom["outputs"] == {"lines": [], "markers": [], "boxes": []}
+        executor.fail_next = False
+
+        # Replay causality across TF switches (cursor at b_opens[2] + 3000: 50m into Bar 2).
+        # LOW #0 is active (Bar 1 closed) and not yet closed; HIGH #1 has not formed; only the
+        # first 3 closed 15m bars (+0, +900, +1800) are visible while +2700+ must not leak.
+        replay_cursor = b_opens[2] + 3000
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": replay_cursor,
+                    }
+                ]
+            },
+        )
+        replay_inds = (
+            await client.get(
+                "/api/agent/indicators",
+                params={"pane_id": "pane-1", "show_closed_bt7h": "true"},
+            )
+        ).json()
+        replay_by_id = {ind["indicator_id"]: ind for ind in replay_inds["indicators"]}
+        assert [b["kind"] for b in replay_by_id["agent-bt7h"]["outputs"]["boxes"]] == ["bt7h_low"]
+        assert replay_by_id["agent-bt7h"]["outputs"]["boxes"][0]["invalidated"] is False
+        assert replay_by_id["agent-bt7h"]["outputs"]["boxes"][0]["end_time"] <= replay_cursor
+        ema_replay_pts = replay_by_id["agent-ema-2"]["outputs"]["lines"][0]["points"]
+        assert len(ema_replay_pts) == 2
+        assert all(pt["time"] <= replay_cursor for pt in ema_replay_pts)
+        custom_replay_pts = replay_by_id["custom-close-ind"]["outputs"]["lines"][0]["points"]
+        assert len(custom_replay_pts) == 3
+        assert all(pt["time"] <= replay_cursor for pt in custom_replay_pts)
+
+        # SQLite persistence check across fresh ChartContextService reload with TF=135m
+        persisted_rows = await app.state.sqlite_store.list_agent_indicators("default")
+        assert len(persisted_rows) == 3
+
+        # Unresolved contract_id=None with same (root_symbol, live_mode) preserves indicators
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": None,
+                        "timeframe": "135m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ]
+            },
+        )
+        unresolved_inds = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        assert len(unresolved_inds["indicators"]) == 3
+
+        # Switching symbol (MES -> MNQ) clears active indicators from memory and SQLite
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MNQ",
+                        "contract_id": CID_MNQ,
+                        "timeframe": "135m",
+                        "live_mode": False,
+                    }
+                ]
+            },
+        )
+        mnq_inds = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        assert mnq_inds["indicators"] == []
+        assert await app.state.sqlite_store.list_agent_indicators("default") == []
+
+
 
 
 

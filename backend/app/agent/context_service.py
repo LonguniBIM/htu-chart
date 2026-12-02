@@ -112,6 +112,9 @@ class PaneState:
     def scope_key(self) -> tuple[str, str | None, str, bool]:
         return (self.root_symbol, self.contract_id, self.timeframe, self.live_mode)
 
+    def indicator_scope_key(self) -> tuple[str, str | None, bool]:
+        return (self.root_symbol, self.contract_id, self.live_mode)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "pane_id": self.pane_id,
@@ -179,7 +182,7 @@ class ActiveIndicatorRecord:
     params: dict[str, Any]
     cached_outputs: dict[str, Any]
     applied_at_utc: int
-    scope_key: tuple[str, str | None, str, bool]
+    scope_key: tuple[str, str | None, str, bool] | tuple[str, str | None, bool]
     resolved_contract_id: str | None = None
 
 
@@ -697,12 +700,19 @@ class ChartContextService:
                 if tier_val == "rule_spec" and row.get("rule_spec") is not None:
                     restored_rule = RuleSpec.model_validate(row["rule_spec"])
                 scope_raw = row.get("scope") or []
+                restored_scope: tuple[str, str | None, str, bool] | tuple[str, str | None, bool]
                 if isinstance(scope_raw, list) and len(scope_raw) == 4:
-                    restored_scope: tuple[str, str | None, str, bool] = (
+                    restored_scope = (
                         str(scope_raw[0]),
                         str(scope_raw[1]) if scope_raw[1] is not None else None,
                         str(scope_raw[2]),
                         bool(scope_raw[3]),
+                    )
+                elif isinstance(scope_raw, list) and len(scope_raw) == 3:
+                    restored_scope = (
+                        str(scope_raw[0]),
+                        str(scope_raw[1]) if scope_raw[1] is not None else None,
+                        bool(scope_raw[2]),
                     )
                 else:
                     p_state = ws.panes.get(str(row["pane_id"]))
@@ -834,6 +844,18 @@ class ChartContextService:
             f"{workspace_id}:{pane.pane_id}:{pane.root_symbol}:"
             f"{contract_id or ''}:{pane.timeframe}:{int(pane.live_mode)}"
         )
+
+    @staticmethod
+    def _indicator_scope_matches(rec_scope: tuple[Any, ...], pane: PaneState) -> bool:
+        if len(rec_scope) == 4:
+            rec_root, rec_cid, _rec_tf, rec_live = rec_scope
+        elif len(rec_scope) == 3:
+            rec_root, rec_cid, rec_live = rec_scope
+        else:
+            return False
+        if rec_root != pane.root_symbol or bool(rec_live) != bool(pane.live_mode):
+            return False
+        return pane.contract_id is None or rec_cid == pane.contract_id
 
     async def _load_pane_bars(
         self,
@@ -1137,6 +1159,7 @@ class ChartContextService:
         pane: PaneState,
         *,
         effective_cursor: int | None,
+        show_closed_bt7h: bool | None = None,
     ) -> list[dict[str, Any]]:
         records = list(ws.active_indicators.get(pane.pane_id, {}).values())
         if not records:
@@ -1152,7 +1175,7 @@ class ChartContextService:
         pane_snapshot = pane.to_dict()
 
         for rec in records:
-            if rec.scope_key != pane.scope_key():
+            if not self._indicator_scope_matches(rec.scope_key, pane):
                 continue
             outputs: dict[str, Any]
             if rec.tier == "rule_spec" and rec.rule_spec is not None:
@@ -1190,9 +1213,18 @@ class ChartContextService:
                         if anchor_ref_price is not None
                         else (float(tail_405m[-1].close) if tail_405m else None)
                     )
+                    eval_rule_spec = rec.rule_spec
+                    if show_closed_bt7h is not None:
+                        eval_rule_spec = rec.rule_spec.model_copy(
+                            update={
+                                "detection_rule": rec.rule_spec.detection_rule.model_copy(
+                                    update={"show_closed": bool(show_closed_bt7h)}
+                                )
+                            }
+                        )
                     raw_eval = await asyncio.to_thread(
                         evaluate_rule_spec,
-                        rec.rule_spec,
+                        eval_rule_spec,
                         tail_405m,
                         tick_size=inst.tick_size,
                         htf_bars=tail_405m,
@@ -1235,6 +1267,41 @@ class ChartContextService:
                         tick_size=inst.tick_size,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
+            elif (
+                rec.tier == "custom_code"
+                and rec.code is not None
+                and len(rec.scope_key) == 4
+                and rec.scope_key[2] != pane.timeframe
+            ):
+                eff_cid = pane.contract_id or rec.resolved_contract_id
+                if eff_cid is None:
+                    outputs = {"lines": [], "markers": [], "boxes": []}
+                else:
+                    try:
+                        bars = await self._load_causal_bars_for_indicator(
+                            pane_snapshot=pane_snapshot,
+                            contract_id=eff_cid,
+                            effective_cursor=effective_cursor,
+                            confirmation_timing=rec.confirmation_timing,
+                            limit=None,
+                            resample_from=None,
+                        )
+                        raw_eval = await self._sandbox_runner.run_custom_indicator(
+                            rec.code,
+                            bars,
+                            rec.params,
+                            inst,
+                            max_allowed_time=effective_cursor,
+                        )
+                        outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to re-evaluate custom_code indicator %s on timeframe %s: %s",
+                            rec.indicator_id,
+                            pane.timeframe,
+                            exc,
+                        )
+                        outputs = {"lines": [], "markers": [], "boxes": []}
             else:
                 outputs = _filter_outputs_at_cursor(rec.cached_outputs, effective_cursor)
 
@@ -1277,7 +1344,7 @@ class ChartContextService:
             ws = await self._ensure_workspace(norm_ws)
             staged_panes = dict(ws.panes)
             cleared_capture_pids: set[str] = set()
-            cleared_indicator_scopes: dict[str, tuple[str, str | None, str, bool]] = {}
+            cleared_indicator_scopes: dict[str, tuple[str, str | None, bool]] = {}
 
             if panes is not None:
                 if len(panes) > 8:
@@ -1391,7 +1458,11 @@ class ChartContextService:
                     )
                     if existing is not None and existing.scope_key() != updated_pane.scope_key():
                         cleared_capture_pids.add(pid)
-                        cleared_indicator_scopes[pid] = updated_pane.scope_key()
+                    if (
+                        existing is not None
+                        and existing.indicator_scope_key() != updated_pane.indicator_scope_key()
+                    ):
+                        cleared_indicator_scopes[pid] = updated_pane.indicator_scope_key()
                     staged_panes[pid] = updated_pane
 
             if len(staged_panes) > 8:
@@ -1411,22 +1482,18 @@ class ChartContextService:
             ws.active_pane_id = next_active
             for pid in cleared_capture_pids:
                 ws.captures.pop(pid, None)
-            for pid, new_scope in cleared_indicator_scopes.items():
+            for pid in cleared_indicator_scopes:
                 pane_inds = ws.active_indicators.get(pid)
-                if pane_inds:
+                target_pane = ws.panes.get(pid)
+                if pane_inds and target_pane is not None:
                     for ind_id in list(pane_inds.keys()):
                         rec = pane_inds[ind_id]
-                        if rec.scope_key != new_scope:
-                            if new_scope[1] is None and (
-                                rec.scope_key[0],
-                                rec.scope_key[2],
-                                rec.scope_key[3],
-                            ) == (new_scope[0], new_scope[2], new_scope[3]):
-                                continue
-                            pane_inds.pop(ind_id, None)
-                            await self._sqlite_store.delete_agent_indicator(
-                                ws.workspace_id, pid, ind_id
-                            )
+                        if self._indicator_scope_matches(rec.scope_key, target_pane):
+                            continue
+                        pane_inds.pop(ind_id, None)
+                        await self._sqlite_store.delete_agent_indicator(
+                            ws.workspace_id, pid, ind_id
+                        )
 
             ws.context_revision += 1
             ws.updated_at_utc = self._now_utc()
@@ -3311,6 +3378,7 @@ class ChartContextService:
         *,
         workspace_id: str = "default",
         pane_id: str | None = None,
+        show_closed_bt7h: bool | None = None,
     ) -> dict[str, Any]:
         """List active indicators on target pane evaluated causally against replay cursor."""
         self._require_enabled()
@@ -3322,6 +3390,7 @@ class ChartContextService:
                 ws,
                 pane,
                 effective_cursor=eff_cursor,
+                show_closed_bt7h=show_closed_bt7h,
             )
             return {
                 "workspace_id": norm_ws,

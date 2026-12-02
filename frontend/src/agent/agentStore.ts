@@ -184,7 +184,7 @@ export const AGENT_RULE_PRESETS: Record<AgentRulePresetKey, AgentRuleSpec> = {
     detection_rule: {
       kind: "bt7h",
       color: "#a855f7",
-      show_closed: true,
+      show_closed: false,
     },
   },
   rsi: {
@@ -317,6 +317,7 @@ export interface AgentStoreState {
   showBoxes: boolean;
   showMarkers: boolean;
   showPreview: boolean;
+  showClosedBt7h: boolean;
 
   syncingContext: boolean;
   validating: boolean;
@@ -344,6 +345,7 @@ export interface AgentStoreState {
   setConfirmationTiming: (timing: AgentConfirmationTiming) => void;
   setRepaintAllowed: (allowed: boolean) => void;
   toggleOverlayFlag: (flag: AgentOverlayFlag) => void;
+  toggleShowClosedBt7h: () => Promise<void>;
   clearMessages: () => void;
   clearPreview: () => void;
 
@@ -627,6 +629,34 @@ function buildPaneScopeKey(pane: {
   return `${sym}|${cid}|${tf}|${live}`;
 }
 
+export function buildIndicatorBindingScopeKey(pane: {
+  root_symbol?: RootSymbol | undefined;
+  contract_id?: string | null | undefined;
+  live_mode?: boolean | undefined;
+}): string {
+  const sym = pane.root_symbol ?? "MES";
+  const cid = pane.contract_id ? pane.contract_id.trim().toUpperCase() : "";
+  const live = pane.live_mode ? 1 : 0;
+  return `${sym}|${cid}|${live}`;
+}
+
+export function extractIndicatorBindingScopeKey(scopeKey: string): string {
+  const parts = scopeKey.split("|");
+  if (parts.length === 4) {
+    return `${parts[0]}|${parts[1]}|${parts[3]}`;
+  }
+  return scopeKey;
+}
+
+export function isBt7hActiveIndicator(ind: AgentActiveIndicator): boolean {
+  return (
+    ind.indicator_id.toLowerCase().includes("bt7h") ||
+    ind.name.toUpperCase().includes("BT_7H") ||
+    ind.name.toUpperCase().includes("BT7H") ||
+    ind.outputs.boxes.some((b) => b.kind === "bt7h_high" || b.kind === "bt7h_low")
+  );
+}
+
 export function computeAgentDraftFingerprint(params: {
   tier: AgentIndicatorTier;
   ruleSpecText: string;
@@ -690,6 +720,7 @@ function formatRuleSpecJson(spec: AgentRuleSpec): string {
 
 interface PaneTrackMeta {
   scopeKey: string;
+  bindingScopeKey: string;
   playbackMode: PlaybackMode;
   replayCursorTime: number | null;
 }
@@ -1160,10 +1191,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     },
   ): {
     clearedPanes: string[];
+    timeframeChangedPanes: string[];
     cursorChangedPanes: string[];
     customPreviewInvalidatedPanes: string[];
   } => {
     const clearedPanes: string[] = [];
+    const timeframeChangedPanes: string[] = [];
     const cursorChangedPanes: string[] = [];
     const customPreviewInvalidatedPanes: string[] = [];
     const abortedOps: AbortedPaneOps = {
@@ -1199,6 +1232,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     for (const pane of panes) {
       const pid = pane.pane_id;
       const nextScopeKey = buildPaneScopeKey(pane);
+      const nextBindingKey = buildIndicatorBindingScopeKey(pane);
       const nextPlayback: PlaybackMode = pane.playback_mode ?? "live";
       const nextCursor = pane.replay_cursor_time ?? null;
 
@@ -1232,16 +1266,22 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         }
         const nextMeta: PaneTrackMeta = {
           scopeKey: nextScopeKey,
+          bindingScopeKey: nextBindingKey,
           playbackMode: nextPlayback,
           replayCursorTime: nextCursor,
         };
         if (localScopeKey !== undefined && localScopeKey !== nextScopeKey) {
           foreignWsScopePanes.add(pid);
-          clearedPanes.push(pid);
+          const localBindingKey = extractIndicatorBindingScopeKey(localScopeKey);
+          if (localBindingKey !== nextBindingKey) {
+            clearedPanes.push(pid);
+            indicatorRevisionByPane.delete(pid);
+          } else {
+            timeframeChangedPanes.push(pid);
+          }
           clearCustomProvenanceForPane(pid);
           recordAbortedPaneOps(abortPaneScopedControllers(pid));
           paneScopeGen.set(pid, (paneScopeGen.get(pid) ?? 0) + 1);
-          indicatorRevisionByPane.delete(pid);
           paneTrackMeta.set(pid, nextMeta);
           continue;
         }
@@ -1252,12 +1292,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
       const prev = paneTrackMeta.get(pid);
       if (prev !== undefined) {
-        if (prev.scopeKey !== nextScopeKey) {
+        if (prev.bindingScopeKey !== nextBindingKey) {
           clearedPanes.push(pid);
           clearCustomProvenanceForPane(pid);
           recordAbortedPaneOps(abortPaneScopedControllers(pid));
           paneScopeGen.set(pid, (paneScopeGen.get(pid) ?? 0) + 1);
           indicatorRevisionByPane.delete(pid);
+          if (options.markPendingScopeChange) {
+            pendingScopeChangePanes.add(pid);
+          }
+        } else if (prev.scopeKey !== nextScopeKey) {
+          timeframeChangedPanes.push(pid);
+          clearCustomProvenanceForPane(pid);
+          recordAbortedPaneOps(abortPaneScopedControllers(pid));
+          paneScopeGen.set(pid, (paneScopeGen.get(pid) ?? 0) + 1);
           if (options.markPendingScopeChange) {
             pendingScopeChangePanes.add(pid);
           }
@@ -1281,6 +1329,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }
       const nextMeta: PaneTrackMeta = {
         scopeKey: nextScopeKey,
+        bindingScopeKey: nextBindingKey,
         playbackMode: nextPlayback,
         replayCursorTime: nextCursor,
       };
@@ -1308,7 +1357,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           : {}),
       }));
     }
-    return { clearedPanes, cursorChangedPanes, customPreviewInvalidatedPanes };
+    return {
+      clearedPanes,
+      timeframeChangedPanes,
+      cursorChangedPanes,
+      customPreviewInvalidatedPanes,
+    };
   };
 
   const drainContextSyncQueue = (): Promise<AgentWorkspaceSnapshot | null> => {
@@ -1535,6 +1589,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     showBoxes: true,
     showMarkers: true,
     showPreview: true,
+    showClosedBt7h: false,
 
     syncingContext: false,
     validating: false,
@@ -1634,6 +1689,16 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       set((state) => ({ [flag]: !state[flag] }));
     },
 
+    toggleShowClosedBt7h: async () => {
+      const next = !get().showClosedBt7h;
+      set({ showClosedBt7h: next });
+      const indicatorsByPane = get().indicatorsByPane;
+      const targetPanes = Object.entries(indicatorsByPane)
+        .filter(([, inds]) => inds.some(isBt7hActiveIndicator))
+        .map(([pid]) => pid);
+      await Promise.all(targetPanes.map((pid) => get().loadPaneIndicators(pid)));
+    },
+
     clearMessages: () => {
       set({ error: null, notice: null });
     },
@@ -1672,12 +1737,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
     scheduleContextSync: (request, options) => {
       const canonical = canonicalizeAgentContextRequest(request);
-      const { clearedPanes, cursorChangedPanes, customPreviewInvalidatedPanes } =
-        applyPaneTrackingUpdates(canonical.panes ?? [], {
-          source: "local",
-          markPendingScopeChange: true,
-        });
-      if (clearedPanes.length > 0 || customPreviewInvalidatedPanes.length > 0) {
+      const {
+        clearedPanes,
+        timeframeChangedPanes,
+        cursorChangedPanes,
+        customPreviewInvalidatedPanes,
+      } = applyPaneTrackingUpdates(canonical.panes ?? [], {
+        source: "local",
+        markPendingScopeChange: true,
+      });
+      if (
+        clearedPanes.length > 0 ||
+        timeframeChangedPanes.length > 0 ||
+        customPreviewInvalidatedPanes.length > 0
+      ) {
         set((state) => {
           const nextIndicators = { ...state.indicatorsByPane };
           const nextIndicatorScopes = { ...state.indicatorScopeByPane };
@@ -1688,6 +1761,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           const shouldClearPreview =
             state.previewResult !== null &&
             (clearedPanes.includes(state.previewResult.pane_id) ||
+              timeframeChangedPanes.includes(state.previewResult.pane_id) ||
               customPreviewInvalidatedPanes.includes(state.previewResult.pane_id));
           return {
             indicatorsByPane: nextIndicators,
@@ -1703,6 +1777,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }
       for (const pid of cursorChangedPanes) {
         pendingCursorRefreshPanes.add(pid);
+      }
+      for (const pid of timeframeChangedPanes) {
+        if ((get().indicatorsByPane[pid]?.length ?? 0) > 0) {
+          pendingCursorRefreshPanes.add(pid);
+        }
       }
 
       const hasForeignPane = (canonical.panes ?? []).some((pane) =>
@@ -1769,12 +1848,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     syncContextNow: async (request, options) => {
       clearContextSyncTimer();
       const canonical = canonicalizeAgentContextRequest(request);
-      const { clearedPanes, cursorChangedPanes, customPreviewInvalidatedPanes } =
-        applyPaneTrackingUpdates(canonical.panes ?? [], {
-          source: "local",
-          markPendingScopeChange: true,
-        });
-      if (clearedPanes.length > 0 || customPreviewInvalidatedPanes.length > 0) {
+      const {
+        clearedPanes,
+        timeframeChangedPanes,
+        cursorChangedPanes,
+        customPreviewInvalidatedPanes,
+      } = applyPaneTrackingUpdates(canonical.panes ?? [], {
+        source: "local",
+        markPendingScopeChange: true,
+      });
+      if (
+        clearedPanes.length > 0 ||
+        timeframeChangedPanes.length > 0 ||
+        customPreviewInvalidatedPanes.length > 0
+      ) {
         set((state) => {
           const nextIndicators = { ...state.indicatorsByPane };
           const nextIndicatorScopes = { ...state.indicatorScopeByPane };
@@ -1785,6 +1872,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           const shouldClearPreview =
             state.previewResult !== null &&
             (clearedPanes.includes(state.previewResult.pane_id) ||
+              timeframeChangedPanes.includes(state.previewResult.pane_id) ||
               customPreviewInvalidatedPanes.includes(state.previewResult.pane_id));
           return {
             indicatorsByPane: nextIndicators,
@@ -1799,6 +1887,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }
       for (const pid of cursorChangedPanes) {
         pendingCursorRefreshPanes.add(pid);
+      }
+      for (const pid of timeframeChangedPanes) {
+        if ((get().indicatorsByPane[pid]?.length ?? 0) > 0) {
+          pendingCursorRefreshPanes.add(pid);
+        }
       }
       failedContextRequest = null;
       lastContextSyncFailed = false;
@@ -1839,6 +1932,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           return;
         }
         const detailScopeKey = buildPaneScopeKey(detail.target_pane);
+        const detailBindingKey = buildIndicatorBindingScopeKey(detail.target_pane);
         const localDetailScopeKey = localRenderedPaneMeta.get(targetPid)?.scopeKey;
         if (localDetailScopeKey !== undefined && localDetailScopeKey !== detailScopeKey) {
           return;
@@ -1872,7 +1966,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                   },
                   indicatorScopeByPane: {
                     ...state.indicatorScopeByPane,
-                    [targetPid]: detailScopeKey,
+                    [targetPid]: detailBindingKey,
                   },
                 }
               : {}),
@@ -1921,9 +2015,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         panes: msg.panes,
         updated_at_utc: msg.updated_at_utc,
       };
-      const { clearedPanes, customPreviewInvalidatedPanes } = applyPaneTrackingUpdates(msg.panes, {
-        source: "ws",
-      });
+      const { clearedPanes, timeframeChangedPanes, customPreviewInvalidatedPanes } =
+        applyPaneTrackingUpdates(msg.panes, {
+          source: "ws",
+        });
       const fp = snapshotToFingerprint(snapshot);
 
       set((prev) => {
@@ -1936,6 +2031,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         const shouldClearPreview =
           prev.previewResult !== null &&
           (clearedPanes.includes(prev.previewResult.pane_id) ||
+            timeframeChangedPanes.includes(prev.previewResult.pane_id) ||
             customPreviewInvalidatedPanes.includes(prev.previewResult.pane_id));
         return {
           workspaceContext: snapshot,
@@ -1967,8 +2063,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         return;
       }
       const scopeToStore =
-        localRenderedPaneMeta.get(msg.pane_id)?.scopeKey ??
-        paneTrackMeta.get(msg.pane_id)?.scopeKey;
+        localRenderedPaneMeta.get(msg.pane_id)?.bindingScopeKey ??
+        paneTrackMeta.get(msg.pane_id)?.bindingScopeKey;
       const normalizedIndicators = normalizeServerIndicators(
         msg.pane_id,
         msg.indicators,
@@ -2051,8 +2147,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           paneIndicatorsControllers.set(paneId, controller);
 
           try {
+            const showClosedBt7h = get().showClosedBt7h;
             const res = await fetchAgentIndicators(
-              { workspace_id: get().workspaceId, pane_id: paneId },
+              {
+                workspace_id: get().workspaceId,
+                pane_id: paneId,
+                ...(showClosedBt7h ? { show_closed_bt7h: true } : {}),
+              },
               controller.signal,
             );
             if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
@@ -2080,6 +2181,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               res.context_revision,
             );
             const scopeToStore = currentScopeKey ?? capturedScopeKey;
+            const bindingScopeToStore =
+              paneTrackMeta.get(paneId)?.bindingScopeKey ??
+              localRenderedPaneMeta.get(paneId)?.bindingScopeKey ??
+              (scopeToStore !== undefined ? extractIndicatorBindingScopeKey(scopeToStore) : undefined);
             indicatorRevisionByPane.set(res.pane_id, res.context_revision);
             set((state) => ({
               contextRevision: Math.max(state.contextRevision, res.context_revision),
@@ -2087,11 +2192,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 ...state.indicatorsByPane,
                 [res.pane_id]: normalizedIndicators,
               },
-              ...(scopeToStore !== undefined
+              ...(bindingScopeToStore !== undefined
                 ? {
                     indicatorScopeByPane: {
                       ...state.indicatorScopeByPane,
-                      [res.pane_id]: scopeToStore,
+                      [res.pane_id]: bindingScopeToStore,
                     },
                   }
                 : {}),
@@ -2586,7 +2691,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             },
             indicatorScopeByPane: {
               ...state.indicatorScopeByPane,
-              [res.pane_id]: targetScopeKey,
+              [res.pane_id]: extractIndicatorBindingScopeKey(targetScopeKey),
             },
             ...(keepNewerPreview ? {} : { previewResult: null, previewDraftFingerprint: null }),
             error: null,
@@ -2699,9 +2804,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           res.context_revision,
         );
         const scopeToStore =
-          currentScopeKey ??
-          capturedScopeKey ??
-          localRenderedPaneMeta.get(res.pane_id)?.scopeKey;
+          paneTrackMeta.get(res.pane_id)?.bindingScopeKey ??
+          localRenderedPaneMeta.get(res.pane_id)?.bindingScopeKey ??
+          (currentScopeKey ?? capturedScopeKey !== undefined
+            ? extractIndicatorBindingScopeKey((currentScopeKey ?? capturedScopeKey)!)
+            : undefined);
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
         set((state) => ({
           removingId: state.removingId === indicatorId ? null : state.removingId,
@@ -3219,6 +3326,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         showBoxes: true,
         showMarkers: true,
         showPreview: true,
+        showClosedBt7h: false,
         syncingContext: false,
         validating: false,
         previewing: false,

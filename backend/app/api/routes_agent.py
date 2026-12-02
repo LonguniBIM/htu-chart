@@ -392,6 +392,7 @@ async def list_agent_indicators(
     context_service: Annotated[ChartContextService, Depends(_get_context_service)],
     workspace_id: Annotated[str, Query()] = "default",
     pane_id: Annotated[str | None, Query()] = None,
+    show_closed_bt7h: Annotated[bool | None, Query()] = None,
 ) -> dict[str, Any]:
     """List active indicators on target pane evaluated causally against replay cursor."""
     _require_agent_enabled(settings)
@@ -399,6 +400,7 @@ async def list_agent_indicators(
         return await context_service.list_indicators(
             workspace_id=workspace_id,
             pane_id=pane_id,
+            show_closed_bt7h=show_closed_bt7h,
         )
     except Exception as exc:
         raise _translate_agent_error(exc, settings) from exc

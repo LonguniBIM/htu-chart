@@ -21,8 +21,10 @@ import {
   type WhitespaceData,
 } from "lightweight-charts";
 import {
+  extractIndicatorBindingScopeKey,
   filterAgentOutputsByReplayCursor,
   getAgentOutputsMaxTime,
+  isBt7hActiveIndicator,
   registerPaneCaptureProvider,
   useAgentStore,
 } from "../agent/agentStore";
@@ -47,7 +49,7 @@ import {
   type Timeframe,
 } from "../api/types";
 import type { MarketWsClient } from "../api/wsClient";
-import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
+import { BacktestOverlayPrimitive, type BacktestOverlayInput } from "../backtest/BacktestOverlayPrimitive";
 import { useBacktestStore } from "../backtest/backtestStore";
 import { DrawingContextMenu, DrawingSettingsDialog } from "../drawings/DrawingContextMenu";
 import { DrawingObjectToolbar } from "../drawings/DrawingObjectToolbar";
@@ -539,6 +541,9 @@ export function ChartPane({
   const suppressRangeRafRef = useRef<number | null>(null);
   const primitiveRef = useRef<DrawingsOverlayPrimitive | null>(null);
   const backtestPrimitiveRef = useRef<BacktestOverlayPrimitive | null>(null);
+  const lastBacktestOverlayStaticRef = useRef<
+    Omit<BacktestOverlayInput, "bars" | "timeframeSec" | "tickSize"> | null
+  >(null);
   const verticalCursorPrimitiveRef = useRef<VerticalCursorLockPrimitive | null>(null);
   const verticalCursorAttachedRef = useRef(false);
   const lastAppliedRightOffsetRef = useRef<number | null>(null);
@@ -730,15 +735,16 @@ export function ChartPane({
   const showMarkers = useBacktestStore((s) => s.showMarkers);
   const showIndicators = useBacktestStore((s) => s.showIndicators);
 
-  const paneScopeKey = `${pane.root_symbol}|${resolvedContractIdForScope}|${pane.timeframe}|${pane.live_mode ? 1 : 0}`;
+  const paneBindingScopeKey = `${pane.root_symbol}|${resolvedContractIdForScope}|${pane.live_mode ? 1 : 0}`;
   const agentIndicatorsForPane = useAgentStore((s) => s.indicatorsByPane[pane.pane_id]);
   const indicatorScopeForPane = useAgentStore((s) => s.indicatorScopeByPane[pane.pane_id]);
   const activeAgentIndicators = useMemo(
     () =>
-      indicatorScopeForPane !== undefined && indicatorScopeForPane !== paneScopeKey
+      indicatorScopeForPane !== undefined &&
+      extractIndicatorBindingScopeKey(indicatorScopeForPane) !== paneBindingScopeKey
         ? []
         : (agentIndicatorsForPane ?? []),
-    [agentIndicatorsForPane, indicatorScopeForPane, paneScopeKey],
+    [agentIndicatorsForPane, indicatorScopeForPane, paneBindingScopeKey],
   );
   const replayFilteredAgentIndicators = useMemo(
     () =>
@@ -763,6 +769,8 @@ export function ChartPane({
   const agentShowBoxes = useAgentStore((s) => s.showBoxes);
   const agentShowMarkers = useAgentStore((s) => s.showMarkers);
   const agentShowPreview = useAgentStore((s) => s.showPreview);
+  const showClosedBt7h = useAgentStore((s) => s.showClosedBt7h);
+  const toggleShowClosedBt7h = useAgentStore((s) => s.toggleShowClosedBt7h);
 
   const renderLegendForBar = useCallback(
     (
@@ -815,6 +823,18 @@ export function ChartPane({
     pane.timeframe,
     resolvedContractIdForScope,
   ]);
+
+  const hasBt7hOnPane = useMemo(() => {
+    if (activeAgentIndicators.some(isBt7hActiveIndicator)) {
+      return true;
+    }
+    if (matchingAgentPreview !== null) {
+      return matchingAgentPreview.boxes.some(
+        (b) => b.kind === "bt7h_high" || b.kind === "bt7h_low",
+      );
+    }
+    return false;
+  }, [activeAgentIndicators, matchingAgentPreview]);
 
   const matchingBacktestResult = useMemo(() => {
     if (backtestActiveJob?.status !== "COMPLETED" || backtestActiveJob.result === null) {
@@ -942,6 +962,20 @@ export function ChartPane({
     [],
   );
 
+  const syncBacktestPrimitive = useCallback(() => {
+    const btPrimitive = backtestPrimitiveRef.current;
+    const staticInput = lastBacktestOverlayStaticRef.current;
+    if (btPrimitive === null || staticInput === null) {
+      return;
+    }
+    btPrimitive.setData({
+      ...staticInput,
+      bars: barsRef.current,
+      timeframeSec: getTimeframeSeconds(timeframeRef.current),
+      tickSize: INSTRUMENT_SPECS[symbolRef.current].tickSize,
+    });
+  }, []);
+
   const applyLiveBarUpdate = useCallback((bar: OhlcvBar) => {
     if (lastFullBarTimeRef.current !== null && bar.time < lastFullBarTimeRef.current) {
       return;
@@ -995,6 +1029,7 @@ export function ChartPane({
     lastBarTimeRef.current = bar.time;
     syncOverlayPrimitive();
     syncVerticalCursorPrimitive();
+    syncBacktestPrimitive();
     renderLegendForBar(bar, prevClose);
     const paneIndicators = useAgentStore.getState().indicatorsByPane[paneIdRef.current];
     if (
@@ -1004,7 +1039,7 @@ export function ChartPane({
     ) {
       void useAgentStore.getState().loadPaneIndicators(paneIdRef.current);
     }
-  }, [renderLegendForBar, syncOverlayPrimitive, syncVerticalCursorPrimitive]);
+  }, [renderLegendForBar, syncBacktestPrimitive, syncOverlayPrimitive, syncVerticalCursorPrimitive]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -2679,6 +2714,7 @@ export function ChartPane({
         barsRef.current = visibleBars;
         syncOverlayPrimitive();
         syncVerticalCursorPrimitive();
+        syncBacktestPrimitive();
         const closeMap = new Map<number, number>();
         for (const bar of visibleBars) {
           closeMap.set(bar.time, bar.close);
@@ -2811,6 +2847,7 @@ export function ChartPane({
     renderLegendForBar,
     resyncNonce,
     runProgrammaticVisibleRange,
+    syncBacktestPrimitive,
     syncOverlayPrimitive,
     syncVerticalCursorPrimitive,
   ]);
@@ -2976,25 +3013,45 @@ export function ChartPane({
     if (agentShowBoxes) {
       for (const { indicator, outputs } of filteredActiveAgentOutputs) {
         for (const box of outputs.boxes) {
+          const isBt7hBox = box.kind === "bt7h_high" || box.kind === "bt7h_low";
+          if (isBt7hBox && box.invalidated && !showClosedBt7h) {
+            continue;
+          }
           agentBoxes.push({
             ...box,
             isPreview: false,
-            label: box.label ?? indicator.name,
+            label:
+              box.label ??
+              (isBt7hBox
+                ? box.kind === "bt7h_high"
+                  ? "BT7H_H"
+                  : "BT7H_L"
+                : indicator.name),
           });
         }
       }
       if (filteredPreviewOutputs !== null) {
         for (const box of filteredPreviewOutputs.boxes) {
+          const isBt7hBox = box.kind === "bt7h_high" || box.kind === "bt7h_low";
+          if (isBt7hBox && box.invalidated && !showClosedBt7h) {
+            continue;
+          }
           agentBoxes.push({
             ...box,
             isPreview: true,
-            label: box.label ?? box.kind.toUpperCase(),
+            label:
+              box.label ??
+              (isBt7hBox
+                ? box.kind === "bt7h_high"
+                  ? "BT7H_H"
+                  : "BT7H_L"
+                : box.kind.toUpperCase()),
           });
         }
       }
     }
 
-    btPrimitive?.setData({
+    lastBacktestOverlayStaticRef.current = {
       zones: filteredZones,
       tradeLines: filteredLines,
       showZones,
@@ -3002,6 +3059,9 @@ export function ChartPane({
       agentBoxes,
       showAgentBoxes: agentShowBoxes,
       replayPosition: replayOpenPosition,
+    };
+    btPrimitive?.setData({
+      ...lastBacktestOverlayStaticRef.current,
       bars: barsRef.current,
       timeframeSec: getTimeframeSeconds(pane.timeframe),
       tickSize: INSTRUMENT_SPECS[pane.root_symbol].tickSize,
@@ -3222,6 +3282,7 @@ export function ChartPane({
     replayCursorTime,
     replayFilteredAgentIndicators,
     replayOpenPosition,
+    showClosedBt7h,
     showIndicators,
     showMarkers,
     showTradeLines,
@@ -3813,6 +3874,16 @@ export function ChartPane({
           </div>
         </div>
         <div className="chart-pane__controls">
+          {hasBt7hOnPane && (
+            <button
+              type="button"
+              className={`chart-pane__tf-btn${showClosedBt7h ? " chart-pane__tf-btn--active" : ""}`}
+              aria-pressed={showClosedBt7h}
+              onClick={() => void toggleShowClosedBt7h()}
+            >
+              {showClosedBt7h ? "Closed BT7H: On" : "Closed BT7H: Off"}
+            </button>
+          )}
           {qualityWarning !== null && (
             <span className="chart-pane__quality-warning" role="status">
               {qualityWarning}
