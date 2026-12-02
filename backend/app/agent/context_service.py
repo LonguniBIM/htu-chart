@@ -848,6 +848,7 @@ class ChartContextService:
         limit: int,
         resample_from: str | None,
         effective_cursor: int | None,
+        causal_closed_bounds: bool = False,
     ) -> tuple[list[OHLCVBar], dict[str, Any]]:
         norm_tf = normalize_timeframe(timeframe)
         eff_resample_from = resample_from
@@ -902,6 +903,14 @@ class ChartContextService:
                     include_provisional=include_partial,
                     limit=None,
                 )
+                if causal_closed_bounds and m1_straddling:
+                    m1_straddling = [
+                        b
+                        for b in m1_straddling
+                        if (not b.is_closed)
+                        or bucket_bounds(b.time, "1m", root_symbol=root_symbol)[1]
+                        <= effective_cursor
+                    ]
                 if m1_straddling:
                     m1_used_for_straddle = True
                     straddling_open_ts = straddling_open
@@ -990,6 +999,14 @@ class ChartContextService:
                     raw_source = [
                         b for b in raw_source if bucket_open_utc(b.time, norm_tf) != first_open
                     ]
+            if causal_closed_bounds and raw_source:
+                raw_source = [
+                    b
+                    for b in raw_source
+                    if (not b.is_closed)
+                    or bucket_bounds(b.time, source_tf, root_symbol=root_symbol)[1]
+                    <= effective_cursor
+                ]
             resampled = await asyncio.to_thread(
                 _resample_source_bars,
                 raw_source,
@@ -2529,6 +2546,85 @@ class ChartContextService:
             )
         return tail_405m, state, history_truncated
 
+    async def _defective_coverage_intervals(
+        self,
+        key: StorageDatasetKey,
+    ) -> list[tuple[int, int]]:
+        if self._sqlite_store is None:
+            return []
+        cov_rows = await self._sqlite_store.get_coverage_intervals(key)
+        return [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_rows
+            if cov.status == "CORRUPTED" or cov.quarantined_count > 0
+        ]
+
+    @staticmethod
+    def _bar_overlaps_intervals(
+        bar: OHLCVBar,
+        timeframe: str,
+        *,
+        root_symbol: str,
+        intervals: Sequence[tuple[int, int]],
+    ) -> bool:
+        if not intervals:
+            return False
+        _, b_end = bucket_bounds(bar.time, timeframe, root_symbol=root_symbol)
+        return any(cov_start < b_end and cov_end > bar.time for cov_start, cov_end in intervals)
+
+    async def _read_clean_anchor_bars(
+        self,
+        key: StorageDatasetKey,
+        timeframe: str,
+        *,
+        root_symbol: str,
+        end_ts: int | None,
+        include_provisional: bool,
+        needed: int = 2,
+        max_chunks: int = 64,
+    ) -> list[OHLCVBar]:
+        defective = await self._defective_coverage_intervals(key)
+        if not defective:
+            return await self._parquet_store.read_bars(
+                key,
+                start_ts=None,
+                end_ts=end_ts,
+                include_provisional=include_provisional,
+                limit=needed,
+            )
+        cur_end = end_ts
+        chunk_limit = 32
+        clean_desc: list[OHLCVBar] = []
+        for _ in range(max_chunks):
+            if len(clean_desc) >= needed:
+                break
+            batch = await self._parquet_store.read_bars(
+                key,
+                start_ts=None,
+                end_ts=cur_end,
+                include_provisional=include_provisional,
+                limit=chunk_limit,
+            )
+            if not batch:
+                break
+            for bar in reversed(batch):
+                if not self._bar_overlaps_intervals(
+                    bar,
+                    timeframe,
+                    root_symbol=root_symbol,
+                    intervals=defective,
+                ):
+                    clean_desc.append(bar)
+                    if len(clean_desc) >= needed:
+                        break
+            if len(batch) < chunk_limit or batch[0].time <= 0:
+                break
+            next_end = batch[0].time - 1
+            if cur_end is not None and next_end >= cur_end:
+                break
+            cur_end = next_end
+        return list(reversed(clean_desc))
+
     async def _resolve_pane_right_edge_anchor(
         self,
         *,
@@ -2550,9 +2646,10 @@ class ChartContextService:
             start_time=None,
             end_time=effective_cursor,
             include_partial=include_partial,
-            limit=1,
+            limit=2,
             resample_from=resample_from,
             effective_cursor=effective_cursor,
+            causal_closed_bounds=True,
         )
         if quality["has_corrupted_coverage"]:
             raise DataQualityError(
@@ -2577,37 +2674,35 @@ class ChartContextService:
                     return
                 if tf_for_bounds is not None:
                     _, b_end = bucket_bounds(bar.time, tf_for_bounds, root_symbol=root_symbol)
-                    if b_end > effective_cursor and (
-                        not include_partial or (bar.is_closed and tf_for_bounds != "1m")
-                    ):
+                    if b_end > effective_cursor and (not include_partial or bar.is_closed):
                         return
             if best_bar is None or (bar.time, rank) > (best_bar.time, best_rank):
                 best_bar = bar
                 best_rank = rank
 
-        if pane_bars:
-            _consider(pane_bars[-1], 0)
+        for bar in pane_bars:
+            _consider(bar, 0, tf_for_bounds=pane_tf)
 
         if pane_tf not in TOPSTEP_UNITS:
             direct_key = StorageDatasetKey("topstepx", live_mode, contract_id, pane_tf)
-            direct_bars = await self._parquet_store.read_bars(
+            direct_bars = await self._read_clean_anchor_bars(
                 direct_key,
-                start_ts=None,
+                pane_tf,
+                root_symbol=root_symbol,
                 end_ts=effective_cursor,
                 include_provisional=include_partial,
-                limit=2,
             )
             for bar in direct_bars:
                 _consider(bar, 1, tf_for_bounds=pane_tf)
 
         for rank, src_tf in ((2, "15m"), (3, "5m"), (4, "1m")):
             src_key = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
-            src_bars = await self._parquet_store.read_bars(
+            src_bars = await self._read_clean_anchor_bars(
                 src_key,
-                start_ts=None,
+                src_tf,
+                root_symbol=root_symbol,
                 end_ts=effective_cursor,
                 include_provisional=include_partial,
-                limit=2,
             )
             for bar in src_bars:
                 _consider(bar, rank, tf_for_bounds=src_tf)

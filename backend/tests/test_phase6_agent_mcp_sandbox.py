@@ -20,7 +20,11 @@ import httpx
 import pytest
 from argon2 import PasswordHasher
 
-from app.agent.context_service import IndicatorWorkflowOrderError, _filter_outputs_at_cursor
+from app.agent.context_service import (
+    ChartContextService,
+    IndicatorWorkflowOrderError,
+    _filter_outputs_at_cursor,
+)
 from app.agent.sandbox import (
     ContainerExecutionResult,
     SandboxDisabledError,
@@ -34,9 +38,15 @@ from app.config import Settings
 from app.engine.indicators import evaluate_rule_spec, validate_rule_spec
 from app.engine.instruments import INSTRUMENTS, StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
-from app.engine.session_calendar import bucket_bounds
+from app.engine.session_calendar import (
+    bucket_bounds,
+    first_bucket_open_at_or_after,
+)
 from app.main import create_app
 from app.mcp.server import BRIDGE_FILENAME, McpServer, _run_stdio_cli
+from app.services.command_service import CommandService
+from app.storage.parquet_store import ParquetStore
+from app.storage.sqlite_store import SqliteStore
 
 TEST_PASSWORD = "phase6-agent-mcp-test-password-123"
 TEST_PASSWORD_HASH = PasswordHasher().hash(TEST_PASSWORD)
@@ -2360,7 +2370,9 @@ async def test_bt7h_preserves_full_contract_405m_prefix_beyond_max_bars_and_rewi
         assert mid_prev.status_code == 200
         mid_low = [b for b in mid_prev.json()["boxes"] if b["kind"] == "bt7h_low"][0]
         assert mid_low["invalidated"] is False
-        assert mid_low["end_time"] == mid_closing_bar
+        # At on_bar_close cursor mid_closing_bar (exact open of [mid_closing_bar, +900)), the
+        # straddling 15m bar is not yet closed, so right-edge anchors on the prior closed 15m bar.
+        assert mid_low["end_time"] == mid_closing_bar - 900
         assert mid_low["invalidated_at_close_utc"] is None
 
         await client.put(
@@ -3251,6 +3263,352 @@ async def test_bt7h_v2_replay_does_not_leak_straddling_closed_15m_reference_pric
                 pytest.approx(6149.0),
             ]
             assert all(b["end_time"] <= t_prev_15m for b in boxes)
+
+
+def _three_stacked_highs_405m_fixture() -> tuple[list[int], list[OHLCVBar]]:
+    """Build 7 canonical Globex 405m bars yielding 3 stacked ACTIVE HIGHs (6207, 6149, 6099)."""
+    t0 = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+    b_opens: list[int] = [t0]
+    while len(b_opens) < 8:
+        _, b_close = bucket_bounds(b_opens[-1], "405m", root_symbol="MES")
+        b_opens.append(first_bucket_open_at_or_after(b_close, "405m"))
+    bars_405m = [
+        _make_bar(b_opens[0], 6210.0, 6212.0, 6190.0, 6192.0),
+        _make_bar(b_opens[1], 6193.0, 6220.0, 6192.0, 6218.0),
+        _make_bar(b_opens[2], 6216.0, 6217.0, 6195.0, 6198.0),  # HIGH #1 mid 6207.0
+        _make_bar(b_opens[3], 6145.0, 6162.0, 6140.0, 6160.0),
+        _make_bar(b_opens[4], 6158.0, 6159.0, 6138.0, 6140.0),  # HIGH #2 mid 6149.0
+        _make_bar(b_opens[5], 6095.0, 6112.0, 6090.0, 6110.0),
+        _make_bar(b_opens[6], 6108.0, 6109.0, 6088.0, 6090.0),  # HIGH #3 mid 6099.0
+    ]
+    return b_opens, bars_405m
+
+
+@pytest.mark.asyncio
+async def test_bt7h_v2_replay_at_exact_straddling_open_excludes_closed_15m_without_1m(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-F08-001): On a 15m pane with no 1m bars, replay_cursor_time == straddling_open
+    rejects the stored is_closed=True 15m bar whose b_end > replay_cursor_time under both
+    on_bar_close and intrabar, falling back to the prior closed 15m bar's close.
+
+    Defect caught: Calling _load_pane_bars(limit=1) and _consider(pane_bars[-1], 0) without
+    tf_for_bounds allows a closed 15m bar opening at replay_cursor_time to leak its future close.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+        b_opens, bars_405m = _three_stacked_highs_405m_fixture()
+        await parquet_store.upsert_bars(m405_key, bars_405m, root_symbol="MES")
+
+        t_prev_15m = b_opens[7] + 900
+        t_straddle_15m = t_prev_15m + 900
+        await parquet_store.upsert_bars(
+            m15_key,
+            [
+                _make_bar(t_prev_15m, 6090.0, 6098.0, 6088.0, 6095.0, is_closed=True),
+                _make_bar(t_straddle_15m, 6095.0, 6208.0, 6094.0, 6205.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": t_straddle_15m,
+                    }
+                ],
+            },
+        )
+
+        for timing in ("on_bar_close", "intrabar"):
+            repaint = timing == "intrabar"
+            spec = {
+                "indicator_id": f"agent-bt7h-open-{timing}",
+                "name": "BT_7H (405m POI)",
+                "mode": "live_indicator",
+                "confirmation_timing": timing,
+                "repaint_allowed": repaint,
+                "detection_rule": {"kind": "bt7h", "color": "#a855f7"},
+            }
+            val_resp = await client.post(
+                "/api/agent/indicators/validate",
+                headers=csrf,
+                json={"tier": "rule_spec", "rule_spec": spec},
+            )
+            assert val_resp.status_code == 200
+            prev_resp = await client.post(
+                "/api/agent/indicators/preview",
+                headers=csrf,
+                json={
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": spec,
+                    "spec_digest": val_resp.json()["spec_digest"],
+                    "confirmation_timing": timing,
+                    "repaint_allowed": repaint,
+                },
+            )
+            assert prev_resp.status_code == 200
+            boxes = prev_resp.json()["boxes"]
+            assert len(boxes) == 2
+            assert sorted(b["midpoint"] for b in boxes) == [
+                pytest.approx(6099.0),
+                pytest.approx(6149.0),
+            ]
+            assert all(b["end_time"] <= t_prev_15m for b in boxes)
+
+
+@pytest.mark.asyncio
+async def test_bt7h_v2_replay_intrabar_inside_closed_1m_bar_excludes_future_close(
+    tmp_path: Path,
+) -> None:
+    """Contract (P2-F08-001): In intrabar replay when replay_cursor_time = t_1m + 30 falls inside
+    a stored is_closed=True 1m bar [t_1m, t_1m + 60), _resolve_pane_right_edge_anchor rejects
+    the closed 1m bar and uses the prior closed 1m bar's close as reference_price.
+
+    Defect caught: Exempting 1m from the b_end > effective_cursor check via `tf_for_bounds != '1m'`
+    allows a stored closed 1m bar's future T+60 close to shift BT_7H zone selection at T+30.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+        m1_key = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+
+        b_opens, bars_405m = _three_stacked_highs_405m_fixture()
+        await parquet_store.upsert_bars(m405_key, bars_405m, root_symbol="MES")
+
+        # t_1m opens on a 15m boundary inside b_opens[7]; t_prev_1m closed just before it.
+        t_1m = b_opens[7] + 900
+        t_prev_1m = t_1m - 60
+        replay_cursor = t_1m + 30
+        await parquet_store.upsert_bars(
+            m1_key,
+            [
+                _make_bar(t_prev_1m, 6090.0, 6098.0, 6088.0, 6095.0, is_closed=True),
+                _make_bar(t_1m, 6095.0, 6208.0, 6094.0, 6205.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+
+        spec = {
+            "indicator_id": "agent-bt7h-1m-intrabar",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "intrabar",
+            "repaint_allowed": True,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7"},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        for pane_tf in ("15m", "1m"):
+            await client.put(
+                "/api/agent/context",
+                headers=csrf,
+                json={
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": CID_MES,
+                            "timeframe": pane_tf,
+                            "playback_mode": "replay",
+                            "replay_cursor_time": replay_cursor,
+                        }
+                    ],
+                },
+            )
+            prev_resp = await client.post(
+                "/api/agent/indicators/preview",
+                headers=csrf,
+                json={
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": spec,
+                    "spec_digest": digest,
+                    "confirmation_timing": "intrabar",
+                    "repaint_allowed": True,
+                },
+            )
+            assert prev_resp.status_code == 200
+            boxes = prev_resp.json()["boxes"]
+            assert len(boxes) == 2
+            assert sorted(b["midpoint"] for b in boxes) == [
+                pytest.approx(6099.0),
+                pytest.approx(6149.0),
+            ]
+            assert all(b["end_time"] <= t_prev_1m for b in boxes)
+
+
+@pytest.mark.asyncio
+async def test_bt7h_v2_live_skips_corrupted_1m_and_5m_in_forming_405m_without_shifting_zones(
+    tmp_path: Path,
+) -> None:
+    """Contract (P2-R04-001): In live mode, CORRUPTED coverage (status='CORRUPTED' or
+    quarantined_count > 0) on 1m or 5m bars inside the forming 405m bucket does NOT raise
+    DataQualityError and excludes those bars from _resolve_pane_right_edge_anchor so extreme
+    corrupted prices never shift BT_7H zone selection or right_edge_time_utc.
+
+    Defect caught: Reading supplemental 1m/5m anchor bars directly from Parquet without checking
+    sqlite_store.get_coverage_intervals allows quarantined/corrupted bars to set reference_price.
+    """
+    b_opens, bars_405m = _three_stacked_highs_405m_fixture()
+    now_utc = b_opens[7] + 900
+
+    settings = Settings(data_dir=tmp_path / "data", agent_enabled=True)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        command_service = CommandService(sqlite_store)
+        ctx = ChartContextService(
+            settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            command_service=command_service,
+            clock=lambda: now_utc,
+        )
+
+        # Case A: live_mode=True has clean 1m bar at b_opens[7]+60 (close=6095.0) and a newer
+        # CORRUPTED 1m bar at b_opens[7]+120 with extreme close=6205.0.
+        m405_live = StorageDatasetKey("topstepx", True, CID_MES, "405m")
+        m15_live = StorageDatasetKey("topstepx", True, CID_MES, "15m")
+        m1_live = StorageDatasetKey("topstepx", True, CID_MES, "1m")
+        await parquet_store.upsert_bars(m405_live, bars_405m, root_symbol="MES")
+        await sqlite_store.record_coverage(m405_live, b_opens[0], b_opens[7], status="COMPLETE")
+        t_clean_15m = b_opens[7]
+        await parquet_store.upsert_bars(
+            m15_live,
+            [_make_bar(t_clean_15m, 6090.0, 6098.0, 6088.0, 6095.0, is_closed=True)],
+            root_symbol="MES",
+        )
+        t_clean_1m = b_opens[7] + 60
+        t_bad_1m = b_opens[7] + 120
+        await parquet_store.upsert_bars(
+            m1_live,
+            [
+                _make_bar(t_clean_1m, 6092.0, 6097.0, 6090.0, 6095.0, is_closed=True),
+                _make_bar(t_bad_1m, 6095.0, 6208.0, 6094.0, 6205.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+        await sqlite_store.record_coverage(
+            m1_live,
+            t_bad_1m,
+            t_bad_1m + 60,
+            status="CORRUPTED",
+            quarantined_count=1,
+        )
+
+        # Case B: live_mode=False has clean 15m bar at b_opens[7] (close=6095.0) and a newer
+        # CORRUPTED 5m bar at b_opens[7]+300 with extreme close=6205.0.
+        m405_sim = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+        m15_sim = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+        m5_sim = StorageDatasetKey("topstepx", False, CID_MES, "5m")
+        await parquet_store.upsert_bars(m405_sim, bars_405m, root_symbol="MES")
+        await sqlite_store.record_coverage(m405_sim, b_opens[0], b_opens[7], status="COMPLETE")
+        await parquet_store.upsert_bars(
+            m15_sim,
+            [_make_bar(t_clean_15m, 6090.0, 6098.0, 6088.0, 6095.0, is_closed=True)],
+            root_symbol="MES",
+        )
+        t_bad_5m = b_opens[7] + 300
+        await parquet_store.upsert_bars(
+            m5_sim,
+            [_make_bar(t_bad_5m, 6095.0, 6208.0, 6094.0, 6205.0, is_closed=True)],
+            root_symbol="MES",
+        )
+        await sqlite_store.record_coverage(
+            m5_sim,
+            t_bad_5m,
+            t_bad_5m + 300,
+            status="CORRUPTED",
+            quarantined_count=1,
+        )
+
+        spec = {
+            "indicator_id": "agent-bt7h-quarantine",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7"},
+        }
+        val = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+        assert val["valid"] is True
+
+        await ctx.update_context(
+            panes=[
+                {
+                    "pane_id": "pane-live-1m",
+                    "root_symbol": "MES",
+                    "contract_id": CID_MES,
+                    "timeframe": "405m",
+                    "live_mode": True,
+                    "playback_mode": "live",
+                },
+                {
+                    "pane_id": "pane-sim-5m",
+                    "root_symbol": "MES",
+                    "contract_id": CID_MES,
+                    "timeframe": "405m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                },
+            ],
+            active_pane_id="pane-live-1m",
+        )
+
+        prev_1m = await ctx.run_indicator_preview(
+            pane_id="pane-live-1m",
+            tier="rule_spec",
+            rule_spec=spec,
+            spec_digest=val["spec_digest"],
+        )
+        boxes_1m = prev_1m["boxes"]
+        assert len(boxes_1m) == 2
+        assert sorted(b["midpoint"] for b in boxes_1m) == [
+            pytest.approx(6099.0),
+            pytest.approx(6149.0),
+        ]
+        assert all(b["end_time"] <= t_clean_1m for b in boxes_1m)
+
+        prev_5m = await ctx.run_indicator_preview(
+            pane_id="pane-sim-5m",
+            tier="rule_spec",
+            rule_spec=spec,
+            spec_digest=val["spec_digest"],
+        )
+        boxes_5m = prev_5m["boxes"]
+        assert len(boxes_5m) == 2
+        assert sorted(b["midpoint"] for b in boxes_5m) == [
+            pytest.approx(6099.0),
+            pytest.approx(6149.0),
+        ]
+        assert all(b["end_time"] <= t_clean_15m for b in boxes_5m)
+    finally:
+        sqlite_store.close()
+
 
 
 

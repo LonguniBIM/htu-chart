@@ -3164,7 +3164,8 @@ async def test_wp3_stacked_active_zones_beyond_two_and_same_bar_outbox_separatio
     t0 = _et_ts(2026, 11, 2, 18, 0)
     b_opens = [t0]
     for _ in range(7):
-        b_opens.append(bucket_bounds(b_opens[-1], "405m", root_symbol="MES")[1])
+        _, b_end = bucket_bounds(b_opens[-1], "405m", root_symbol="MES")
+        b_opens.append(first_bucket_open_at_or_after(b_end, "405m"))
 
     # Build 6 closed 405m bars creating 3 stacked active HIGH zones:
     # - HIGH #1 (b1): O=6200, C=6180, mid=6190
