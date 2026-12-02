@@ -184,6 +184,8 @@ class ActiveIndicatorRecord:
     applied_at_utc: int
     scope_key: tuple[str, str | None, str, bool] | tuple[str, str | None, bool]
     resolved_contract_id: str | None = None
+    evaluated_timeframe: str | None = None
+    evaluated_replay_cursor_time: int | None = None
 
 
 @dataclass
@@ -745,6 +747,8 @@ class ChartContextService:
                     applied_at_utc=int(row["applied_at_utc"]),
                     scope_key=restored_scope,
                     resolved_contract_id=row.get("resolved_contract_id"),
+                    evaluated_timeframe=None,
+                    evaluated_replay_cursor_time=None,
                 )
                 ws.active_indicators.setdefault(str(row["pane_id"]), {})[
                     rec.indicator_id
@@ -1178,6 +1182,7 @@ class ChartContextService:
             if not self._indicator_scope_matches(rec.scope_key, pane):
                 continue
             outputs: dict[str, Any]
+            eval_cursor: int | None = None
             if rec.tier == "rule_spec" and rec.rule_spec is not None:
                 eff_cid = pane.contract_id or rec.resolved_contract_id
                 if eff_cid is None:
@@ -1267,56 +1272,79 @@ class ChartContextService:
                         tick_size=inst.tick_size,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
-            elif (
-                rec.tier == "custom_code"
-                and rec.code is not None
-                and len(rec.scope_key) == 4
-                and rec.scope_key[2] != pane.timeframe
-            ):
-                eff_cid = pane.contract_id or rec.resolved_contract_id
-                if eff_cid is None:
-                    outputs = {"lines": [], "markers": [], "boxes": []}
-                else:
-                    try:
-                        bars = await self._load_causal_bars_for_indicator(
-                            pane_snapshot=pane_snapshot,
-                            contract_id=eff_cid,
-                            effective_cursor=effective_cursor,
-                            confirmation_timing=rec.confirmation_timing,
-                            limit=None,
-                            resample_from=None,
-                        )
-                        raw_eval = await self._sandbox_runner.run_custom_indicator(
-                            rec.code,
-                            bars,
-                            rec.params,
-                            inst,
-                            max_allowed_time=effective_cursor,
-                        )
-                        outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to re-evaluate custom_code indicator %s on timeframe %s: %s",
-                            rec.indicator_id,
-                            pane.timeframe,
-                            exc,
-                        )
+            elif rec.tier == "custom_code":
+                cache_matches_pane = (
+                    rec.evaluated_timeframe == pane.timeframe
+                    and rec.evaluated_replay_cursor_time == effective_cursor
+                )
+                if rec.code is not None and not cache_matches_pane:
+                    eff_cid = pane.contract_id or rec.resolved_contract_id
+                    if eff_cid is None:
                         outputs = {"lines": [], "markers": [], "boxes": []}
+                        eval_cursor = None
+                    else:
+                        try:
+                            bars = await self._load_causal_bars_for_indicator(
+                                pane_snapshot=pane_snapshot,
+                                contract_id=eff_cid,
+                                effective_cursor=effective_cursor,
+                                confirmation_timing=rec.confirmation_timing,
+                                limit=None,
+                                resample_from=None,
+                            )
+                            raw_eval = await self._sandbox_runner.run_custom_indicator(
+                                rec.code,
+                                bars,
+                                rec.params,
+                                inst,
+                                max_allowed_time=effective_cursor,
+                            )
+                            outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
+                            rec.cached_outputs = dict(outputs)
+                            rec.evaluated_timeframe = pane.timeframe
+                            rec.evaluated_replay_cursor_time = effective_cursor
+                            eval_cursor = effective_cursor
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to re-evaluate custom_code indicator %s on %s: %s",
+                                rec.indicator_id,
+                                pane.timeframe,
+                                exc,
+                            )
+                            outputs = {"lines": [], "markers": [], "boxes": []}
+                            eval_cursor = None
+                elif rec.code is None and (
+                    (
+                        rec.evaluated_timeframe
+                        or (rec.scope_key[2] if len(rec.scope_key) == 4 else None)
+                    )
+                    != pane.timeframe
+                    or (
+                        effective_cursor is not None
+                        and rec.evaluated_replay_cursor_time != effective_cursor
+                    )
+                ):
+                    outputs = {"lines": [], "markers": [], "boxes": []}
+                    eval_cursor = None
+                else:
+                    outputs = _filter_outputs_at_cursor(rec.cached_outputs, effective_cursor)
+                    eval_cursor = rec.evaluated_replay_cursor_time
             else:
                 outputs = _filter_outputs_at_cursor(rec.cached_outputs, effective_cursor)
 
-            result.append(
-                {
-                    "indicator_id": rec.indicator_id,
-                    "name": rec.name,
-                    "tier": rec.tier,
-                    "spec_digest": rec.spec_digest,
-                    "confirmation_timing": rec.confirmation_timing,
-                    "repaint_allowed": rec.repaint_allowed,
-                    "applied_at_utc": rec.applied_at_utc,
-                    "outputs": outputs,
-                }
-            )
+            entry: dict[str, Any] = {
+                "indicator_id": rec.indicator_id,
+                "name": rec.name,
+                "tier": rec.tier,
+                "spec_digest": rec.spec_digest,
+                "confirmation_timing": rec.confirmation_timing,
+                "repaint_allowed": rec.repaint_allowed,
+                "applied_at_utc": rec.applied_at_utc,
+                "outputs": outputs,
+            }
+            if rec.tier == "custom_code":
+                entry["computed_replay_cursor_time"] = eval_cursor
+            result.append(entry)
         return result
 
     def _serialize_workspace_snapshot(self, ws: WorkspaceState) -> dict[str, Any]:
@@ -2340,6 +2368,7 @@ class ChartContextService:
             limit=eff_limit,
             resample_from=resample_from,
             effective_cursor=effective_cursor,
+            causal_closed_bounds=effective_cursor is not None,
         )
         if quality["has_corrupted_coverage"]:
             raise DataQualityError(
@@ -2348,6 +2377,14 @@ class ChartContextService:
             )
         if confirmation_timing == "on_bar_close":
             bars = [b for b in bars if b.is_closed]
+        if effective_cursor is not None:
+            norm_tf = normalize_timeframe(str(pane_snapshot["timeframe"]))
+            root_sym = str(pane_snapshot["root_symbol"])
+            bars = [
+                b
+                for b in bars
+                if bucket_bounds(b.time, norm_tf, root_symbol=root_sym)[1] <= effective_cursor
+            ]
         return bars
 
     async def _quarantine_resample_issues(
@@ -3259,6 +3296,8 @@ class ChartContextService:
                 applied_at_utc=applied_ts,
                 scope_key=pane.scope_key(),
                 resolved_contract_id=eff_contract,
+                evaluated_timeframe=pane.timeframe,
+                evaluated_replay_cursor_time=eff_cursor,
             )
             ws.active_indicators.setdefault(pane.pane_id, {})[eff_ind_id] = record
             persisted_outputs: dict[str, Any] = {"lines": [], "markers": [], "boxes": []}

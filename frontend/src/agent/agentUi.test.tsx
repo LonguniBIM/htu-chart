@@ -5956,4 +5956,298 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect.any(AbortSignal),
     );
   });
+
+  it("preserves custom_code replay provenance across cross-TF switch when server returns computed_replay_cursor_time and fails closed when omitted", async () => {
+    /**
+     * Contract (P1-001 / P2-R01-001):
+     * 1. After switching pane TF (405m -> 15m) in replay, clearCustomProvenanceForPane clears
+     *    old provenance, and loadPaneIndicators records the server's newly returned
+     *    computed_replay_cursor_time so filterAgentOutputsByReplayCursor renders causal points.
+     * 2. If a server response after TF change omits computed_replay_cursor_time (undefined),
+     *    normalizeServerIndicators fails closed to null and hides all custom_code points.
+     * Defect caught: Discarding computed_replay_cursor_time on TF switch or allowing unprovenanced
+     * custom_code outputs to render in replay.
+     */
+    const cursor = 1700000300;
+    const pane405m = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "405m" as const,
+      live_mode: false,
+      playback_mode: "replay" as const,
+      visible_time_range: null,
+      replay_cursor_time: cursor,
+      selected_object_ids: [] as string[],
+    };
+    const pane15m = { ...pane405m, timeframe: "15m" as const };
+    const customOutputs = {
+      lines: [
+        {
+          id: "custom-sma",
+          name: "Custom SMA",
+          kind: "custom" as const,
+          pane: "main" as const,
+          color: "#38bdf8",
+          points: [
+            { time: 1700000000, value: 5900 },
+            { time: cursor, value: 5905 },
+          ],
+        },
+      ],
+      markers: [],
+      boxes: [],
+    };
+
+    fetchAgentIndicatorsMock.mockReset();
+    updateAgentContextMock
+      .mockResolvedValueOnce({
+        workspace_id: "default",
+        context_revision: 1,
+        active_pane_id: "pane-1",
+        active_pane: pane405m,
+        panes: [pane405m],
+        updated_at_utc: cursor,
+      })
+      .mockResolvedValueOnce({
+        workspace_id: "default",
+        context_revision: 2,
+        active_pane_id: "pane-1",
+        active_pane: pane15m,
+        panes: [pane15m],
+        updated_at_utc: cursor + 1,
+      });
+
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [pane405m],
+    });
+
+    fetchAgentIndicatorsMock
+      .mockResolvedValueOnce({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 2,
+        replay_cursor_time: cursor,
+        indicators: [
+          {
+            indicator_id: "custom-tf-ind",
+            name: "Custom TF",
+            tier: "custom_code",
+            spec_digest: "dig-custom-tf",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: cursor,
+            computed_replay_cursor_time: cursor,
+            outputs: customOutputs,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 3,
+        replay_cursor_time: cursor,
+        indicators: [
+          {
+            indicator_id: "custom-tf-ind",
+            name: "Custom TF",
+            tier: "custom_code",
+            spec_digest: "dig-custom-tf",
+            confirmation_timing: "on_bar_close",
+            repaint_allowed: false,
+            applied_at_utc: cursor,
+            outputs: customOutputs,
+          },
+        ],
+      });
+
+    // Switch TF 405m -> 15m in replay and load indicators with computed_replay_cursor_time
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [pane15m],
+    });
+    await useAgentStore.getState().loadPaneIndicators("pane-1");
+
+    const loaded = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(loaded.computed_replay_cursor_time).toBe(cursor);
+    const rendered = filterAgentOutputsByReplayCursor(loaded.outputs, cursor, {
+      tier: loaded.tier,
+      computedReplayCursorTime: loaded.computed_replay_cursor_time,
+      evaluatedMaxTime: getAgentOutputsMaxTime(loaded.outputs),
+    });
+    expect(rendered.lines[0]!.points).toHaveLength(2);
+
+    // Switch TF again and receive an unprovenanced payload (omits computed_replay_cursor_time) -> fail closed
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 3,
+      active_pane_id: "pane-1",
+      active_pane: { ...pane405m, timeframe: "45m" },
+      panes: [{ ...pane405m, timeframe: "45m" }],
+      updated_at_utc: cursor + 2,
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [{ ...pane405m, timeframe: "45m" }],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const unprovenanced = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+    expect(unprovenanced.computed_replay_cursor_time).toBeNull();
+    const failClosed = filterAgentOutputsByReplayCursor(unprovenanced.outputs, cursor, {
+      tier: unprovenanced.tier,
+      computedReplayCursorTime: unprovenanced.computed_replay_cursor_time,
+      evaluatedMaxTime: getAgentOutputsMaxTime(unprovenanced.outputs),
+    });
+    expect(failClosed.lines).toEqual([]);
+  });
+
+  it("re-validates and re-runs previewAgentIndicator with show_closed=true when Closed BT7H is toggled during BT_7H preview", async () => {
+    /**
+     * Contract (P1-002):
+     * 1. Previewing BT_7H preset with default showClosedBt7h=false validates and previews show_closed=false.
+     * 2. Clicking Closed BT7H: Off updates ruleSpecText.detection_rule.show_closed=true, re-validates,
+     *    and re-runs previewAgentIndicator with show_closed=true so closed boxes populate in previewResult.
+     * 3. Selecting the bt7h preset while showClosedBt7h=true initializes detection_rule.show_closed=true.
+     * Defect caught: Stale BT_7H preview missing closed zones after toggling Closed BT7H: On.
+     */
+    const activeLowBox = {
+      kind: "bt7h_low" as const,
+      direction: "bullish" as const,
+      top: 5930,
+      bottom: 5900,
+      midpoint: 5915,
+      start_time: 1700000000,
+      end_time: 1700000900,
+      invalidated: false,
+      label: "BT7H_L",
+      color: "#a855f7",
+    };
+    const closedHighBox = {
+      kind: "bt7h_high" as const,
+      direction: "bearish" as const,
+      top: 5960,
+      bottom: 5940,
+      midpoint: 5950,
+      start_time: 1700000300,
+      end_time: 1700000600,
+      invalidated: true,
+      label: "BT7H_H",
+      color: "#a855f7",
+    };
+
+    validateAgentIndicatorMock
+      .mockResolvedValueOnce({
+        valid: true,
+        tier: "rule_spec",
+        spec_digest: "dig-bt7h-open",
+        validation_token: "val-bt7h-open",
+        normalized_spec: null,
+        errors: [],
+        warnings: [],
+        custom_code_enabled: false,
+        sandbox_available: false,
+      })
+      .mockResolvedValueOnce({
+        valid: true,
+        tier: "rule_spec",
+        spec_digest: "dig-bt7h-closed",
+        validation_token: "val-bt7h-closed",
+        normalized_spec: null,
+        errors: [],
+        warnings: [],
+        custom_code_enabled: false,
+        sandbox_available: false,
+      });
+
+    previewAgentIndicatorMock
+      .mockResolvedValueOnce({
+        preview_token: "prev-open",
+        spec_digest: "dig-bt7h-open",
+        tier: "rule_spec",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "15m",
+        bar_count: 10,
+        replay_cursor_time: null,
+        lines: [],
+        markers: [],
+        boxes: [activeLowBox],
+        drawing_candidates: [],
+      })
+      .mockResolvedValueOnce({
+        preview_token: "prev-closed",
+        spec_digest: "dig-bt7h-closed",
+        tier: "rule_spec",
+        workspace_id: "default",
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "15m",
+        bar_count: 10,
+        replay_cursor_time: null,
+        lines: [],
+        markers: [],
+        boxes: [activeLowBox, closedHighBox],
+        drawing_candidates: [],
+      });
+
+    useAgentStore.setState({ isOpen: true });
+    useAgentStore.getState().selectPreset("bt7h");
+    await useAgentStore.getState().validateDraft();
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
+    expect(useAgentStore.getState().previewResult?.boxes).toHaveLength(1);
+
+    const { container } = render(
+      <AgentPanel
+        activeTarget={TARGET_PANE_1}
+        activeDrawingScope={{
+          symbol: "MES",
+          contractId: "CON.F.US.MES.H26",
+          paneId: "pane-1",
+        }}
+        statusData={{ connected: true, live: false, agent: { enabled: true, custom_code_enabled: false } }}
+      />,
+    );
+    const togglesRow = container.querySelector(".backtest-toggles");
+    expect(togglesRow).not.toBeNull();
+    const toggleBtn = within(togglesRow as HTMLElement).getByRole("button", {
+      name: "Closed BT7H: Off",
+    });
+
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useAgentStore.getState().showClosedBt7h).toBe(true);
+    expect(validateAgentIndicatorMock).toHaveBeenCalledTimes(2);
+    expect(validateAgentIndicatorMock.mock.calls[1]![0].rule_spec?.detection_rule).toMatchObject({
+      kind: "bt7h",
+      show_closed: true,
+    });
+    expect(previewAgentIndicatorMock).toHaveBeenCalledTimes(2);
+    expect(previewAgentIndicatorMock.mock.calls[1]![0].rule_spec?.detection_rule).toMatchObject({
+      kind: "bt7h",
+      show_closed: true,
+    });
+    expect(useAgentStore.getState().previewResult?.boxes).toHaveLength(2);
+
+    // Re-selecting bt7h preset while showClosedBt7h=true preserves show_closed: true
+    useAgentStore.getState().selectPreset("ema");
+    useAgentStore.getState().selectPreset("bt7h");
+    const reselectedSpec = JSON.parse(useAgentStore.getState().ruleSpecText) as {
+      detection_rule: { kind: string; show_closed: boolean };
+    };
+    expect(reselectedSpec.detection_rule).toMatchObject({ kind: "bt7h", show_closed: true });
+  });
 });

@@ -768,6 +768,7 @@ let contextDetailController: AbortController | null = null;
 let validateController: AbortController | null = null;
 let previewController: AbortController | null = null;
 let previewTargetPaneId: string | null = null;
+let lastPreviewTargetPane: AgentTargetPaneInfo | null = null;
 let applyController: AbortController | null = null;
 let applyTargetPaneId: string | null = null;
 let captureController: AbortController | null = null;
@@ -996,6 +997,9 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
     previewTargetPaneId = null;
     preview = true;
   }
+  if (lastPreviewTargetPane?.paneId === paneId) {
+    lastPreviewTargetPane = null;
+  }
   let apply = false;
   if (applyTargetPaneId === paneId) {
     applyController?.abort();
@@ -1041,6 +1045,7 @@ function abortAllAgentControllers(): void {
   previewController?.abort();
   previewController = null;
   previewTargetPaneId = null;
+  lastPreviewTargetPane = null;
   applyController?.abort();
   applyController = null;
   applyTargetPaneId = null;
@@ -1080,6 +1085,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     previewController?.abort();
     previewController = null;
     previewTargetPaneId = null;
+    lastPreviewTargetPane = null;
     if (clearValidation) {
       activeValidateOp += 1;
       validateController?.abort();
@@ -1626,7 +1632,17 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     },
 
     selectPreset: (preset) => {
-      const spec = AGENT_RULE_PRESETS[preset];
+      const baseSpec = AGENT_RULE_PRESETS[preset];
+      const spec: AgentRuleSpec =
+        preset === "bt7h" && baseSpec.detection_rule.kind === "bt7h"
+          ? {
+              ...baseSpec,
+              detection_rule: {
+                ...baseSpec.detection_rule,
+                show_closed: get().showClosedBt7h,
+              },
+            }
+          : baseSpec;
       invalidateDraftWorkflow(true);
       set({
         tier: "rule_spec",
@@ -1690,13 +1706,106 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     },
 
     toggleShowClosedBt7h: async () => {
+      const requestEpoch = get().sessionEpoch;
       const next = !get().showClosedBt7h;
-      set({ showClosedBt7h: next });
+      let isDraftBt7h = false;
+      let nextRuleSpecText: string | null = null;
+      if (get().tier === "rule_spec") {
+        try {
+          const parsed: unknown = JSON.parse(get().ruleSpecText);
+          if (
+            typeof parsed === "object" &&
+            parsed !== null &&
+            !Array.isArray(parsed) &&
+            typeof (parsed as { detection_rule?: unknown }).detection_rule === "object" &&
+            (parsed as { detection_rule?: unknown }).detection_rule !== null &&
+            !Array.isArray((parsed as { detection_rule?: unknown }).detection_rule)
+          ) {
+            const parsedRecord = parsed as Record<string, unknown>;
+            const rule = parsedRecord.detection_rule as Record<string, unknown>;
+            if (rule.kind === "bt7h") {
+              isDraftBt7h = true;
+              nextRuleSpecText = formatRuleSpecJson({
+                ...parsedRecord,
+                detection_rule: {
+                  ...rule,
+                  show_closed: next,
+                },
+              } as AgentRuleSpec);
+            }
+          }
+        } catch {
+          // Ignore malformed draft JSON while toggling Closed BT7H overlay visibility.
+        }
+      }
+
+      set((state) => ({
+        showClosedBt7h: next,
+        ...(nextRuleSpecText !== null && nextRuleSpecText !== state.ruleSpecText
+          ? { ruleSpecText: nextRuleSpecText }
+          : {}),
+      }));
+
       const indicatorsByPane = get().indicatorsByPane;
       const targetPanes = Object.entries(indicatorsByPane)
         .filter(([, inds]) => inds.some(isBt7hActiveIndicator))
         .map(([pid]) => pid);
       await Promise.all(targetPanes.map((pid) => get().loadPaneIndicators(pid)));
+
+      if (requestEpoch !== get().sessionEpoch || get().showClosedBt7h !== next) {
+        return;
+      }
+      const currentPreview = get().previewResult;
+      if (currentPreview !== null && isDraftBt7h) {
+        const wsPane = get().workspaceContext?.panes.find(
+          (p) => p.pane_id === currentPreview.pane_id,
+        );
+        let previewTarget: AgentTargetPaneInfo | null = null;
+        if (wsPane !== undefined) {
+          previewTarget = {
+            paneId: wsPane.pane_id,
+            rootSymbol: wsPane.root_symbol,
+            contractId: wsPane.contract_id,
+            timeframe: wsPane.timeframe,
+            liveMode: wsPane.live_mode,
+            playbackMode: wsPane.playback_mode,
+            replayCursorTime: wsPane.replay_cursor_time,
+          };
+        } else if (
+          lastPreviewTargetPane !== null &&
+          lastPreviewTargetPane.paneId === currentPreview.pane_id
+        ) {
+          previewTarget = { ...lastPreviewTargetPane };
+        } else {
+          const tracked = paneTrackMeta.get(currentPreview.pane_id);
+          const trackedLive = tracked?.scopeKey.endsWith("|1") ?? false;
+          previewTarget = {
+            paneId: currentPreview.pane_id,
+            rootSymbol: currentPreview.root_symbol,
+            contractId: currentPreview.contract_id,
+            timeframe: currentPreview.timeframe,
+            liveMode: trackedLive,
+            playbackMode:
+              tracked?.playbackMode ??
+              (currentPreview.replay_cursor_time !== null ? "replay" : "live"),
+            replayCursorTime: tracked?.replayCursorTime ?? currentPreview.replay_cursor_time,
+          };
+        }
+
+        if (previewTarget.contractId) {
+          const valid = await get().validateDraft();
+          if (
+            requestEpoch !== get().sessionEpoch ||
+            get().showClosedBt7h !== next ||
+            get().previewResult === null
+          ) {
+            return;
+          }
+          if (valid !== null && valid.valid) {
+            await get().runPreview(previewTarget);
+          }
+        }
+      }
     },
 
     clearMessages: () => {
@@ -1708,6 +1817,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       previewController?.abort();
       previewController = null;
       previewTargetPaneId = null;
+      lastPreviewTargetPane = null;
       set({ previewResult: null, previewDraftFingerprint: null, previewing: false });
     },
 
@@ -2355,6 +2465,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       const controller = new AbortController();
       previewController = controller;
       previewTargetPaneId = targetPane.paneId;
+      lastPreviewTargetPane = { ...targetPane };
       set({ previewing: true, error: null, notice: null });
 
       const reqPayload: AgentPreviewIndicatorRequest = {

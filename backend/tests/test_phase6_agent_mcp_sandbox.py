@@ -3967,7 +3967,13 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
         )
         assert [b["kind"] for b in bt_omitted_after["outputs"]["boxes"]] == ["bt7h_high"]
 
-        # custom_code sandbox failure during cross-TF re-eval fails closed cleanly
+        # custom_code sandbox failure during cross-TF re-eval (15m -> 45m) fails closed cleanly
+        # and does not poison cache so subsequent recovery succeeds
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={"panes": [{"pane_id": "pane-1", "timeframe": "45m"}]},
+        )
         executor.fail_next = True
         failed_custom_list = (
             await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
@@ -3976,7 +3982,20 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
             i for i in failed_custom_list["indicators"] if i["indicator_id"] == "custom-close-ind"
         )
         assert failed_custom["outputs"] == {"lines": [], "markers": [], "boxes": []}
+        assert failed_custom["computed_replay_cursor_time"] is None
         executor.fail_next = False
+        recovered_custom_list = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        recovered_custom = next(
+            ind
+            for ind in recovered_custom_list["indicators"]
+            if ind["indicator_id"] == "custom-close-ind"
+        )
+        expected_45m_bars = len(
+            {bucket_bounds(b.time, "45m", root_symbol="MES")[0] for b in bars_15m}
+        )
+        assert len(recovered_custom["outputs"]["lines"][0]["points"]) == expected_45m_bars
 
         # Replay causality across TF switches (cursor at b_opens[2] + 3000: 50m into Bar 2).
         # LOW #0 is active (Bar 1 closed) and not yet closed; HIGH #1 has not formed; only the
@@ -4012,15 +4031,57 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
         custom_replay_pts = replay_by_id["custom-close-ind"]["outputs"]["lines"][0]["points"]
         assert len(custom_replay_pts) == 3
         assert all(pt["time"] <= replay_cursor for pt in custom_replay_pts)
+        assert replay_by_id["custom-close-ind"]["computed_replay_cursor_time"] == replay_cursor
 
-        # SQLite persistence check across fresh ChartContextService reload with TF=135m
         persisted_rows = await app.state.sqlite_store.list_agent_indicators("default")
         assert len(persisted_rows) == 3
 
-        # Unresolved contract_id=None with same (root_symbol, live_mode) preserves indicators
-        await client.put(
+    # SQLite persistence check across fresh FastAPI app / ChartContextService reload with TF=135m
+    async with _async_client(
+        tmp_path,
+        agent_custom_code_enabled=True,
+        agent_sandbox_runtime="docker",
+        sandbox_container_executor=executor,
+    ) as (fresh_client, fresh_app):
+        fresh_csrf = await _login(fresh_client)
+        expected_135m_bars = len(
+            {bucket_bounds(b.time, "135m", root_symbol="MES")[0] for b in bars_15m}
+        )
+        await fresh_client.put(
             "/api/agent/context",
-            headers=csrf,
+            headers=fresh_csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "135m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ]
+            },
+        )
+        reloaded_inds = (
+            await fresh_client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        reloaded_by_id = {ind["indicator_id"]: ind for ind in reloaded_inds["indicators"]}
+        assert set(reloaded_by_id.keys()) == {"agent-bt7h", "agent-ema-2", "custom-close-ind"}
+        bt_reloaded_boxes = reloaded_by_id["agent-bt7h"]["outputs"]["boxes"]
+        assert [b["kind"] for b in bt_reloaded_boxes] == ["bt7h_high"]
+        assert len(reloaded_by_id["agent-ema-2"]["outputs"]["lines"][0]["points"]) == (
+            expected_135m_bars - 1
+        )
+        reloaded_custom_pts = reloaded_by_id["custom-close-ind"]["outputs"]["lines"][0]["points"]
+        assert len(reloaded_custom_pts) == expected_135m_bars
+        assert reloaded_custom_pts[-1]["value"] == pytest.approx(bars_15m[-1].close)
+        assert reloaded_by_id["custom-close-ind"]["computed_replay_cursor_time"] is None
+
+        # Unresolved contract_id=None with same (root_symbol, live_mode) preserves indicators
+        await fresh_client.put(
+            "/api/agent/context",
+            headers=fresh_csrf,
             json={
                 "panes": [
                     {
@@ -4035,14 +4096,14 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
             },
         )
         unresolved_inds = (
-            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+            await fresh_client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
         ).json()
         assert len(unresolved_inds["indicators"]) == 3
 
         # Switching symbol (MES -> MNQ) clears active indicators from memory and SQLite
-        await client.put(
+        await fresh_client.put(
             "/api/agent/context",
-            headers=csrf,
+            headers=fresh_csrf,
             json={
                 "panes": [
                     {
@@ -4056,10 +4117,403 @@ async def test_cross_tf_indicator_retention_reeval_show_closed_override_and_caus
             },
         )
         mnq_inds = (
-            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+            await fresh_client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
         ).json()
         assert mnq_inds["indicators"] == []
-        assert await app.state.sqlite_store.list_agent_indicators("default") == []
+        assert await fresh_app.state.sqlite_store.list_agent_indicators("default") == []
+
+
+@pytest.mark.asyncio
+async def test_custom_code_a_b_a_and_live_to_replay_invalidates_stale_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P2-F08-001 / P1-001): Applying custom_code in live mode on TF A (405m),
+    switching A -> B -> A (405m -> 15m -> 405m), and entering replay at cursor c (or rewinding
+    replay cursor c2 -> c1) MUST re-run the sandbox causally with only bars <= c instead of
+    reusing stale live cached_outputs, and MUST return computed_replay_cursor_time == c.
+
+    Defect caught: Checking only `rec.scope_key[2] != pane.timeframe` skips re-evaluation on
+    A -> B -> A and live -> replay transitions, leaking future live bar counts/prices.
+    """
+
+    class _CountingCustomExecutor:
+        def __init__(self) -> None:
+            self.invocations: list[list[int]] = []
+
+        def probe(self, runtime_bin: str, *, env: dict[str, str], timeout_sec: float) -> bool:
+            _ = (runtime_bin, env, timeout_sec)
+            return True
+
+        def run(self, argv: list[str], **kwargs: Any) -> ContainerExecutionResult:
+            _ = argv
+            payload = json.loads(kwargs.get("stdin_bytes", b"{}").decode("utf-8"))
+            bars_in = payload["bars"]
+            self.invocations.append([int(b["time"]) for b in bars_in])
+            # Encode total input bar count on every point so any future-bar leakage into an
+            # earlier timestamp is immediately detectable even after timestamp filtering.
+            count_val = float(len(bars_in))
+            pts = [{"time": int(b["time"]), "value": count_val} for b in bars_in]
+            out = {
+                "lines": [
+                    {
+                        "id": "custom-count",
+                        "name": "Custom Bar Count",
+                        "kind": "custom",
+                        "pane": "main",
+                        "color": "#38bdf8",
+                        "points": pts,
+                    }
+                ],
+                "markers": [],
+                "boxes": [],
+            }
+            return ContainerExecutionResult(0, json.dumps(out).encode("utf-8"), b"")
+
+    monkeypatch.setattr("app.agent.sandbox.shutil.which", lambda name: f"/usr/bin/{name}")
+    executor = _CountingCustomExecutor()
+
+    async with _async_client(
+        tmp_path,
+        agent_custom_code_enabled=True,
+        agent_sandbox_runtime="docker",
+        sandbox_container_executor=executor,
+    ) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+
+        cursor_ts = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        b_ranges: list[tuple[int, int]] = []
+        while len(b_ranges) < 4:
+            b_open, b_close = bucket_bounds(cursor_ts, "405m", root_symbol="MES")
+            b_ranges.append((b_open, b_close))
+            next_ts = b_close
+            ny_dt = datetime.fromtimestamp(next_ts, tz=NY_TZ)
+            if ny_dt.weekday() == 4 and ny_dt.hour >= 17:
+                next_ts = int(
+                    datetime(ny_dt.year, ny_dt.month, ny_dt.day, 18, 0, tzinfo=NY_TZ).timestamp()
+                ) + 2 * 86400
+            elif ny_dt.hour == 17:
+                next_ts = next_ts + 3600
+            cursor_ts = next_ts
+
+        b_opens = [pair[0] for pair in b_ranges]
+        bars_405m = [
+            _make_bar(b_opens[i], 5900.0 + i, 5905.0 + i, 5895.0 + i, 5902.0 + i)
+            for i in range(4)
+        ]
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "405m"),
+            bars_405m,
+            root_symbol="MES",
+        )
+        bars_15m: list[OHLCVBar] = []
+        idx_15m = 0
+        for b_open, b_close in b_ranges:
+            t_cur = b_open
+            while t_cur < b_close:
+                bars_15m.append(
+                    _make_bar(
+                        t_cur,
+                        5900.0 + idx_15m,
+                        5902.0 + idx_15m,
+                        5898.0 + idx_15m,
+                        5901.0 + idx_15m,
+                    )
+                )
+                idx_15m += 1
+                t_cur += 900
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "15m"),
+            bars_15m,
+            root_symbol="MES",
+        )
+
+        # Start in live mode on 405m and apply custom_code (4 live bars)
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "405m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        custom_code = (
+            "def compute_indicator(bars, params=None):\n"
+            "    return {'lines': [], 'markers': [], 'boxes': []}\n"
+        )
+        val_body = {
+            "tier": "custom_code",
+            "code": custom_code,
+            "params": {},
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+        }
+        v = await client.post("/api/agent/indicators/validate", headers=csrf, json=val_body)
+        assert v.status_code == 200
+        prev_body = {"pane_id": "pane-1", "spec_digest": v.json()["spec_digest"], **val_body}
+        p = await client.post("/api/agent/indicators/preview", headers=csrf, json=prev_body)
+        assert p.status_code == 200
+        a = await client.post(
+            "/api/agent/indicators/apply",
+            headers=csrf,
+            json={
+                **prev_body,
+                "indicator_id": "custom-aba-ind",
+                "preview_token": p.json()["preview_token"],
+            },
+        )
+        assert a.status_code == 200
+        assert len(a.json()["outputs"]["lines"][0]["points"]) == 4
+        assert a.json()["outputs"]["lines"][0]["points"][0]["value"] == pytest.approx(4.0)
+
+        # Switch A -> B (405m -> 15m) and evaluate
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={"panes": [{"pane_id": "pane-1", "timeframe": "15m"}]},
+        )
+        b_list = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        assert len(b_list["indicators"][0]["outputs"]["lines"][0]["points"]) == len(bars_15m)
+
+        # Switch B -> A (15m -> 405m) and enter replay at cursor_c1 (only bars 0 & 1 closed)
+        _, bar1_end = bucket_bounds(b_opens[1], "405m", root_symbol="MES")
+        cursor_c1 = bar1_end
+        invocations_before = len(executor.invocations)
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "timeframe": "405m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": cursor_c1,
+                    }
+                ]
+            },
+        )
+        replay_c1 = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        assert len(executor.invocations) == invocations_before + 1
+        assert executor.invocations[-1] == [b_opens[0], b_opens[1]]
+        ind_c1 = replay_c1["indicators"][0]
+        assert ind_c1["computed_replay_cursor_time"] == cursor_c1
+        pts_c1 = ind_c1["outputs"]["lines"][0]["points"]
+        assert len(pts_c1) == 2
+        # Must reflect causal count=2.0, NOT stale live count=4.0!
+        assert pts_c1[0]["value"] == pytest.approx(2.0)
+
+        # Advance cursor to c2 (bar 2 closed), then rewind back to c0 (only bar 0 closed) on same TF
+        _, bar2_end = bucket_bounds(b_opens[2], "405m", root_symbol="MES")
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "timeframe": "405m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": bar2_end,
+                    }
+                ]
+            },
+        )
+        replay_c2 = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        assert replay_c2["indicators"][0]["computed_replay_cursor_time"] == bar2_end
+        c2_pts = replay_c2["indicators"][0]["outputs"]["lines"][0]["points"]
+        assert c2_pts[0]["value"] == pytest.approx(3.0)
+
+        _, bar0_end = bucket_bounds(b_opens[0], "405m", root_symbol="MES")
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "timeframe": "405m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": bar0_end,
+                    }
+                ]
+            },
+        )
+        replay_c0 = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        assert replay_c0["indicators"][0]["computed_replay_cursor_time"] == bar0_end
+        assert executor.invocations[-1] == [b_opens[0]]
+        c0_pts = replay_c0["indicators"][0]["outputs"]["lines"][0]["points"]
+        assert c0_pts[0]["value"] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_cross_tf_to_1m_replay_excludes_straddling_closed_1m_bar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P2-F08-002): Switching to timeframe='1m' in replay at mid-candle T+30 when a
+    stored 1m bar [T, T+60) (is_closed=True or False) is present in Parquet MUST exclude [T, T+60)
+    from _load_causal_bars_for_indicator and sandbox inputs under both on_bar_close and intrabar.
+
+    Defect caught: Skipping bucket_bounds(..., '1m')[1] <= effective_cursor lets a closed 1m
+    bar [T, T+60) leak its future T+60 close into custom_code evaluation at T+30.
+    """
+
+    class _Inspect1mExecutor:
+        def __init__(self) -> None:
+            self.seen_bars: list[list[dict[str, Any]]] = []
+
+        def probe(self, runtime_bin: str, *, env: dict[str, str], timeout_sec: float) -> bool:
+            _ = (runtime_bin, env, timeout_sec)
+            return True
+
+        def run(self, argv: list[str], **kwargs: Any) -> ContainerExecutionResult:
+            _ = argv
+            payload = json.loads(kwargs.get("stdin_bytes", b"{}").decode("utf-8"))
+            bars_in = list(payload["bars"])
+            self.seen_bars.append(bars_in)
+            pts = [{"time": int(b["time"]), "value": float(b["close"])} for b in bars_in]
+            out = {
+                "lines": [
+                    {
+                        "id": "custom-1m",
+                        "name": "Custom 1m",
+                        "kind": "custom",
+                        "pane": "main",
+                        "color": "#38bdf8",
+                        "points": pts,
+                    }
+                ],
+                "markers": [],
+                "boxes": [],
+            }
+            return ContainerExecutionResult(0, json.dumps(out).encode("utf-8"), b"")
+
+    monkeypatch.setattr("app.agent.sandbox.shutil.which", lambda name: f"/usr/bin/{name}")
+    executor = _Inspect1mExecutor()
+
+    async with _async_client(
+        tmp_path,
+        agent_custom_code_enabled=True,
+        agent_sandbox_runtime="docker",
+        sandbox_container_executor=executor,
+    ) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+
+        t_straddle = int(datetime(2025, 1, 5, 18, 15, tzinfo=NY_TZ).timestamp())
+        t_prev_1m = t_straddle - 60
+        t_prev_15m = t_straddle - 900
+        replay_cursor = t_straddle + 30
+
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "15m"),
+            [_make_bar(t_prev_15m, 5900.0, 5905.0, 5898.0, 5902.0, is_closed=True)],
+            root_symbol="MES",
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+            [
+                _make_bar(t_prev_1m, 5900.0, 5903.0, 5899.0, 5901.0, is_closed=True),
+                _make_bar(t_straddle, 5901.0, 5999.0, 5900.0, 5995.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+
+        for timing, ind_id in (("on_bar_close", "custom-1m-obc"), ("intrabar", "custom-1m-intra")):
+            repaint = timing == "intrabar"
+            await client.put(
+                "/api/agent/context",
+                headers=csrf,
+                json={
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": CID_MES,
+                            "timeframe": "15m",
+                            "live_mode": False,
+                            "playback_mode": "replay",
+                            "replay_cursor_time": replay_cursor,
+                        }
+                    ],
+                },
+            )
+            custom_code = (
+                "def compute_indicator(bars, params=None):\n"
+                "    return {'lines': [], 'markers': [], 'boxes': []}\n"
+            )
+            val_body = {
+                "tier": "custom_code",
+                "code": custom_code,
+                "params": {},
+                "confirmation_timing": timing,
+                "repaint_allowed": repaint,
+            }
+            v = await client.post("/api/agent/indicators/validate", headers=csrf, json=val_body)
+            assert v.status_code == 200
+            prev_body = {"pane_id": "pane-1", "spec_digest": v.json()["spec_digest"], **val_body}
+            p = await client.post("/api/agent/indicators/preview", headers=csrf, json=prev_body)
+            assert p.status_code == 200
+            a = await client.post(
+                "/api/agent/indicators/apply",
+                headers=csrf,
+                json={
+                    **prev_body,
+                    "indicator_id": ind_id,
+                    "preview_token": p.json()["preview_token"],
+                },
+            )
+            assert a.status_code == 200
+
+        # Cross-TF switch 15m -> 1m in replay at T+30
+        executor.seen_bars.clear()
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "timeframe": "1m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": replay_cursor,
+                    }
+                ]
+            },
+        )
+        listed = (
+            await client.get("/api/agent/indicators", params={"pane_id": "pane-1"})
+        ).json()
+        by_id = {ind["indicator_id"]: ind for ind in listed["indicators"]}
+        assert set(by_id.keys()) == {"custom-1m-obc", "custom-1m-intra"}
+        assert len(executor.seen_bars) == 2
+        for seen in executor.seen_bars:
+            assert [int(b["time"]) for b in seen] == [t_prev_1m]
+        for ind_id in ("custom-1m-obc", "custom-1m-intra"):
+            assert by_id[ind_id]["computed_replay_cursor_time"] == replay_cursor
+            pts = by_id[ind_id]["outputs"]["lines"][0]["points"]
+            assert pts == [{"time": t_prev_1m, "value": 5901.0}]
+
 
 
 
