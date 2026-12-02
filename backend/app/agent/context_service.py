@@ -477,6 +477,7 @@ def _resample_source_bars_with_issues(
     effective_cursor: int | None,
     now_utc: int | None = None,
     require_complete_buckets: bool = False,
+    causal_closed_bounds: bool = False,
 ) -> tuple[list[OHLCVBar], list[ResampleIssue], set[int]]:
     """Resample source bars (<= effective_cursor), collecting issues and dropped leading buckets."""
     if not source_bars:
@@ -490,10 +491,17 @@ def _resample_source_bars_with_issues(
         grouped.setdefault(b_open, []).append(bar)
 
     src_sec = timeframe_seconds(source_tf)
+    strict_cursor_close = effective_cursor is not None and (
+        require_complete_buckets or causal_closed_bounds
+    )
     eff_now = (
-        effective_cursor + src_sec
-        if effective_cursor is not None
-        else (now_utc if now_utc is not None else ordered[-1].time + src_sec)
+        effective_cursor
+        if strict_cursor_close
+        else (
+            effective_cursor + src_sec
+            if effective_cursor is not None
+            else (now_utc if now_utc is not None else ordered[-1].time + src_sec)
+        )
     )
     out: list[OHLCVBar] = []
     issues: list[ResampleIssue] = []
@@ -505,7 +513,7 @@ def _resample_source_bars_with_issues(
             continue
         _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
         all_closed = all(item.is_closed for item in items)
-        if effective_cursor is not None and require_complete_buckets:
+        if strict_cursor_close:
             bucket_closed = all_closed and (b_end <= effective_cursor)
         else:
             bucket_closed = all_closed and is_bar_closed(
@@ -579,6 +587,7 @@ def _resample_source_bars(
     root_symbol: str,
     include_provisional: bool,
     effective_cursor: int,
+    causal_closed_bounds: bool = False,
 ) -> list[OHLCVBar]:
     """Resample pre-filtered source bars (time <= effective_cursor) without future leaks."""
     bars, _, _ = _resample_source_bars_with_issues(
@@ -588,6 +597,7 @@ def _resample_source_bars(
         root_symbol=root_symbol,
         include_provisional=include_provisional,
         effective_cursor=effective_cursor,
+        causal_closed_bounds=causal_closed_bounds,
     )
     return bars
 
@@ -965,6 +975,7 @@ class ChartContextService:
                         root_symbol=root_symbol,
                         include_provisional=include_partial,
                         effective_cursor=effective_cursor,
+                        causal_closed_bounds=causal_closed_bounds,
                     )
                     filtered_straddle: list[OHLCVBar] = []
                     for bar in reconstructed:
@@ -1051,6 +1062,7 @@ class ChartContextService:
                 root_symbol=root_symbol,
                 include_provisional=include_partial,
                 effective_cursor=effective_cursor,
+                causal_closed_bounds=causal_closed_bounds,
             )
             filtered: list[OHLCVBar] = []
             for bar in resampled:
