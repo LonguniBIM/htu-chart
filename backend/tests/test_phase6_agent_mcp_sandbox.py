@@ -3461,6 +3461,98 @@ async def test_bt7h_v2_replay_intrabar_inside_closed_1m_bar_excludes_future_clos
 
 
 @pytest.mark.asyncio
+async def test_bt7h_v2_replay_intrabar_inside_provisional_1m_bar_excludes_future_close(
+    tmp_path: Path,
+) -> None:
+    """Contract (P2-F08-001 / P1-F08-001): In intrabar replay when replay_cursor_time = t_1m + 30
+    falls inside a stored provisional (is_closed=False) 1m bar [t_1m, t_1m + 60),
+    _resolve_pane_right_edge_anchor rejects the provisional bar and uses the prior closed 1m bar's
+    close (6095.0) as reference_price.
+
+    Defect caught: Setting include_partial = effective_cursor is None or confirmation_timing ==
+    'intrabar' and exempting `not bar.is_closed` in _consider allows a stored provisional 1m bar
+    updated with future T+50s ticks to leak into reference_price and shift BT_7H zone selection.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+        m1_key = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+
+        b_opens, bars_405m = _three_stacked_highs_405m_fixture()
+        await parquet_store.upsert_bars(m405_key, bars_405m, root_symbol="MES")
+
+        # t_1m opens on a 15m boundary inside b_opens[7]; t_prev_1m closed just before it.
+        # t_1m is stored as provisional (is_closed=False) holding an extreme future close 6205.0.
+        t_1m = b_opens[7] + 900
+        t_prev_1m = t_1m - 60
+        replay_cursor = t_1m + 30
+        await parquet_store.upsert_bars(
+            m1_key,
+            [
+                _make_bar(t_prev_1m, 6090.0, 6098.0, 6088.0, 6095.0, is_closed=True),
+                _make_bar(t_1m, 6095.0, 6208.0, 6094.0, 6205.0, is_closed=False),
+            ],
+            root_symbol="MES",
+        )
+
+        spec = {
+            "indicator_id": "agent-bt7h-1m-provisional-intrabar",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "intrabar",
+            "repaint_allowed": True,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7"},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        for pane_tf in ("15m", "1m"):
+            await client.put(
+                "/api/agent/context",
+                headers=csrf,
+                json={
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": CID_MES,
+                            "timeframe": pane_tf,
+                            "playback_mode": "replay",
+                            "replay_cursor_time": replay_cursor,
+                        }
+                    ],
+                },
+            )
+            prev_resp = await client.post(
+                "/api/agent/indicators/preview",
+                headers=csrf,
+                json={
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": spec,
+                    "spec_digest": digest,
+                    "confirmation_timing": "intrabar",
+                    "repaint_allowed": True,
+                },
+            )
+            assert prev_resp.status_code == 200
+            boxes = prev_resp.json()["boxes"]
+            assert len(boxes) == 2
+            assert sorted(b["midpoint"] for b in boxes) == [
+                pytest.approx(6099.0),
+                pytest.approx(6149.0),
+            ]
+            assert all(b["end_time"] <= t_prev_1m for b in boxes)
+
+
+@pytest.mark.asyncio
 async def test_bt7h_v2_live_skips_corrupted_1m_and_5m_in_forming_405m_without_shifting_zones(
     tmp_path: Path,
 ) -> None:

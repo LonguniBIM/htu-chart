@@ -2634,7 +2634,9 @@ class ChartContextService:
         confirmation_timing: Literal["on_bar_close", "intrabar"],
         resample_from: str | None,
     ) -> tuple[int | None, float | None]:
-        include_partial = effective_cursor is None or confirmation_timing == "intrabar"
+        # Only include provisional bars in live mode; replay lacks point-in-time snapshots.
+        del confirmation_timing
+        include_anchor_partial = effective_cursor is None
         pane_tf = normalize_timeframe(str(pane_snapshot["timeframe"]))
         root_symbol = str(pane_snapshot["root_symbol"])
         live_mode = bool(pane_snapshot["live_mode"])
@@ -2645,7 +2647,7 @@ class ChartContextService:
             timeframe=pane_tf,
             start_time=None,
             end_time=effective_cursor,
-            include_partial=include_partial,
+            include_partial=include_anchor_partial,
             limit=2,
             resample_from=resample_from,
             effective_cursor=effective_cursor,
@@ -2674,7 +2676,7 @@ class ChartContextService:
                     return
                 if tf_for_bounds is not None:
                     _, b_end = bucket_bounds(bar.time, tf_for_bounds, root_symbol=root_symbol)
-                    if b_end > effective_cursor and (not include_partial or bar.is_closed):
+                    if b_end > effective_cursor:
                         return
             if best_bar is None or (bar.time, rank) > (best_bar.time, best_rank):
                 best_bar = bar
@@ -2690,7 +2692,7 @@ class ChartContextService:
                 pane_tf,
                 root_symbol=root_symbol,
                 end_ts=effective_cursor,
-                include_provisional=include_partial,
+                include_provisional=include_anchor_partial,
             )
             for bar in direct_bars:
                 _consider(bar, 1, tf_for_bounds=pane_tf)
@@ -2702,7 +2704,7 @@ class ChartContextService:
                 src_tf,
                 root_symbol=root_symbol,
                 end_ts=effective_cursor,
-                include_provisional=include_partial,
+                include_provisional=include_anchor_partial,
             )
             for bar in src_bars:
                 _consider(bar, rank, tf_for_bounds=src_tf)
