@@ -3023,5 +3023,236 @@ async def test_bt7h_v2_context_right_edge_direct_405m_2_above_2_below_and_show_c
         assert all(b["end_time"] >= b_opens[9] for b in boxes)
 
 
+@pytest.mark.asyncio
+async def test_bt7h_v2_preview_with_resample_from_still_checks_direct_405m_cache(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-002): run_indicator_preview(..., resample_from='15m') on a 405m pane
+    still inspects direct 405m cache for newer anchor timestamp and reference_price when 15m lags.
+
+    Defect caught: Gating direct_key read on `resample_from is None` ignores a fresher unclosed
+    direct 405m bar when previewing with explicit `resample_from='15m'`.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+        cursor_ts = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        b_opens: list[int] = []
+        while len(b_opens) < 10:
+            b_open, b_close = bucket_bounds(cursor_ts, "405m", root_symbol="MES")
+            b_opens.append(b_open)
+            next_ts = b_close
+            ny_dt = datetime.fromtimestamp(next_ts, tz=NY_TZ)
+            if ny_dt.weekday() == 4 and ny_dt.hour >= 17:
+                next_ts = int(
+                    datetime(
+                        ny_dt.year, ny_dt.month, ny_dt.day, 18, 0, tzinfo=NY_TZ
+                    ).timestamp()
+                ) + 2 * 86400
+            elif ny_dt.hour == 17:
+                next_ts = next_ts + 3600
+            cursor_ts = next_ts
+
+        # 3 stacked ACTIVE HIGHs (mids 6207.0, 6149.0, 6099.0); last closed bar close=6075.0,
+        # while newer unclosed direct 405m bar at b_opens[9] has close=6205.0.
+        bars_405m = [
+            _make_bar(b_opens[0], 6210.0, 6212.0, 6190.0, 6192.0),
+            _make_bar(b_opens[1], 6193.0, 6220.0, 6192.0, 6218.0),
+            _make_bar(b_opens[2], 6216.0, 6217.0, 6195.0, 6198.0),
+            _make_bar(b_opens[3], 6145.0, 6162.0, 6140.0, 6160.0),
+            _make_bar(b_opens[4], 6158.0, 6159.0, 6138.0, 6140.0),
+            _make_bar(b_opens[5], 6095.0, 6112.0, 6090.0, 6110.0),
+            _make_bar(b_opens[6], 6108.0, 6109.0, 6088.0, 6090.0),
+            _make_bar(b_opens[7], 6040.0, 6058.0, 6038.0, 6055.0),
+            _make_bar(b_opens[8], 6055.0, 6080.0, 6054.0, 6075.0),
+            _make_bar(b_opens[9], 6076.0, 6210.0, 6072.0, 6205.0, is_closed=False),
+        ]
+        await parquet_store.upsert_bars(m405_key, bars_405m, root_symbol="MES")
+        # Lagging 15m cache back at b_opens[1] with close=6090.0.
+        await parquet_store.upsert_bars(
+            m15_key,
+            [_make_bar(b_opens[1], 6088.0, 6092.0, 6085.0, 6090.0)],
+            root_symbol="MES",
+        )
+
+        spec = {
+            "indicator_id": "agent-bt7h",
+            "name": "BT_7H (405m POI)",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {"kind": "bt7h", "color": "#a855f7"},
+        }
+        val_resp = await client.post(
+            "/api/agent/indicators/validate",
+            headers=csrf,
+            json={"tier": "rule_spec", "rule_spec": spec},
+        )
+        assert val_resp.status_code == 200
+        digest = val_resp.json()["spec_digest"]
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "405m",
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+        )
+        prev_resp = await client.post(
+            "/api/agent/indicators/preview",
+            headers=csrf,
+            json={
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": spec,
+                "spec_digest": digest,
+                "resample_from": "15m",
+            },
+        )
+        assert prev_resp.status_code == 200
+        boxes = prev_resp.json()["boxes"]
+        assert len(boxes) == 2
+        assert all(b["end_time"] >= b_opens[9] for b in boxes)
+        # Newer direct 405m close=6205.0 selects mids 6207.0 and 6149.0 (not 6099.0).
+        assert sorted(b["midpoint"] for b in boxes) == [
+            pytest.approx(6149.0),
+            pytest.approx(6207.0),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_bt7h_v2_replay_does_not_leak_straddling_closed_15m_reference_price(
+    tmp_path: Path,
+) -> None:
+    """Contract (P2-F08-001): In replay mode when replay_cursor_time falls inside a stored
+    is_closed=True 15m bar (b_end > replay_cursor_time), _resolve_pane_right_edge_anchor
+    rejects the straddling bar under both on_bar_close and intrabar and uses the prior
+    closed 15m bar's close as reference_price.
+
+    Defect caught: Calling _consider without tf_for_bounds (or with limit=1) allows a
+    historical closed 15m bar straddling replay_cursor_time to leak its future close price
+    into reference_price and alter BT_7H zone selection.
+    """
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store = app.state.parquet_store
+        m405_key = StorageDatasetKey("topstepx", False, CID_MES, "405m")
+        m15_key = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+        cursor_ts = int(datetime(2025, 1, 5, 18, 0, tzinfo=NY_TZ).timestamp())
+        b_opens: list[int] = []
+        while len(b_opens) < 8:
+            b_open, b_close = bucket_bounds(cursor_ts, "405m", root_symbol="MES")
+            b_opens.append(b_open)
+            next_ts = b_close
+            ny_dt = datetime.fromtimestamp(next_ts, tz=NY_TZ)
+            if ny_dt.weekday() == 4 and ny_dt.hour >= 17:
+                next_ts = int(
+                    datetime(
+                        ny_dt.year, ny_dt.month, ny_dt.day, 18, 0, tzinfo=NY_TZ
+                    ).timestamp()
+                ) + 2 * 86400
+            elif ny_dt.hour == 17:
+                next_ts = next_ts + 3600
+            cursor_ts = next_ts
+
+        # 3 stacked ACTIVE HIGHs (mids 6207.0, 6149.0, 6099.0).
+        bars_405m = [
+            _make_bar(b_opens[0], 6210.0, 6212.0, 6190.0, 6192.0),
+            _make_bar(b_opens[1], 6193.0, 6220.0, 6192.0, 6218.0),
+            _make_bar(b_opens[2], 6216.0, 6217.0, 6195.0, 6198.0),
+            _make_bar(b_opens[3], 6145.0, 6162.0, 6140.0, 6160.0),
+            _make_bar(b_opens[4], 6158.0, 6159.0, 6138.0, 6140.0),
+            _make_bar(b_opens[5], 6095.0, 6112.0, 6090.0, 6110.0),
+            _make_bar(b_opens[6], 6108.0, 6109.0, 6088.0, 6090.0),
+        ]
+        await parquet_store.upsert_bars(m405_key, bars_405m, root_symbol="MES")
+
+        # Inside b_opens[7], seed a prior closed 15m bar (close=6095.0 -> nearest to 6099, 6149)
+        # followed by a stored closed 15m bar straddling replay_cursor_time whose future close
+        # at b_end=t_straddle+900 is 6205.0 (which would falsely select 6207, 6149 if leaked).
+        t_prev_15m = b_opens[7] + 900
+        t_straddle_15m = b_opens[7] + 1800
+        replay_cursor = t_straddle_15m + 300
+        await parquet_store.upsert_bars(
+            m15_key,
+            [
+                _make_bar(t_prev_15m, 6090.0, 6098.0, 6088.0, 6095.0, is_closed=True),
+                _make_bar(t_straddle_15m, 6095.0, 6208.0, 6094.0, 6205.0, is_closed=True),
+            ],
+            root_symbol="MES",
+        )
+
+        await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "15m",
+                        "playback_mode": "replay",
+                        "replay_cursor_time": replay_cursor,
+                    }
+                ],
+            },
+        )
+
+        for timing in ("on_bar_close", "intrabar"):
+            repaint = timing == "intrabar"
+            spec = {
+                "indicator_id": f"agent-bt7h-{timing}",
+                "name": "BT_7H (405m POI)",
+                "mode": "live_indicator",
+                "confirmation_timing": timing,
+                "repaint_allowed": repaint,
+                "detection_rule": {"kind": "bt7h", "color": "#a855f7"},
+            }
+            val_resp = await client.post(
+                "/api/agent/indicators/validate",
+                headers=csrf,
+                json={"tier": "rule_spec", "rule_spec": spec},
+            )
+            assert val_resp.status_code == 200
+            digest = val_resp.json()["spec_digest"]
+
+            prev_resp = await client.post(
+                "/api/agent/indicators/preview",
+                headers=csrf,
+                json={
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": spec,
+                    "spec_digest": digest,
+                    "confirmation_timing": timing,
+                    "repaint_allowed": repaint,
+                },
+            )
+            assert prev_resp.status_code == 200
+            boxes = prev_resp.json()["boxes"]
+            assert len(boxes) == 2
+            assert sorted(b["midpoint"] for b in boxes) == [
+                pytest.approx(6099.0),
+                pytest.approx(6149.0),
+            ]
+            assert all(b["end_time"] <= t_prev_15m for b in boxes)
+
+
+
 
 

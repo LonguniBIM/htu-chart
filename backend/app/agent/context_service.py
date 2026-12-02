@@ -2575,9 +2575,11 @@ class ChartContextService:
             if effective_cursor is not None:
                 if bar.time > effective_cursor:
                     return
-                if not include_partial and tf_for_bounds is not None:
+                if tf_for_bounds is not None:
                     _, b_end = bucket_bounds(bar.time, tf_for_bounds, root_symbol=root_symbol)
-                    if b_end > effective_cursor:
+                    if b_end > effective_cursor and (
+                        not include_partial or (bar.is_closed and tf_for_bounds != "1m")
+                    ):
                         return
             if best_bar is None or (bar.time, rank) > (best_bar.time, best_rank):
                 best_bar = bar
@@ -2586,17 +2588,17 @@ class ChartContextService:
         if pane_bars:
             _consider(pane_bars[-1], 0)
 
-        if pane_tf not in TOPSTEP_UNITS and resample_from is None:
+        if pane_tf not in TOPSTEP_UNITS:
             direct_key = StorageDatasetKey("topstepx", live_mode, contract_id, pane_tf)
             direct_bars = await self._parquet_store.read_bars(
                 direct_key,
                 start_ts=None,
                 end_ts=effective_cursor,
                 include_provisional=include_partial,
-                limit=1,
+                limit=2,
             )
-            if direct_bars:
-                _consider(direct_bars[-1], 1, tf_for_bounds=pane_tf)
+            for bar in direct_bars:
+                _consider(bar, 1, tf_for_bounds=pane_tf)
 
         for rank, src_tf in ((2, "15m"), (3, "5m"), (4, "1m")):
             src_key = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
@@ -2605,10 +2607,10 @@ class ChartContextService:
                 start_ts=None,
                 end_ts=effective_cursor,
                 include_provisional=include_partial,
-                limit=1,
+                limit=2,
             )
-            if src_bars:
-                _consider(src_bars[-1], rank)
+            for bar in src_bars:
+                _consider(bar, rank, tf_for_bounds=src_tf)
 
         if best_bar is None:
             return None, None

@@ -3528,19 +3528,23 @@ async def test_historical_scan_evaluates_three_plus_stacked_zones_and_serializes
         bars_405m[4] = _bar(bars_405m[4].time, 6190.0, 6205.0, 6188.0, 6202.0)  # Green
         # Red -> HIGH #3 (mid 6190)
         bars_405m[5] = _bar(bars_405m[5].time, 6200.0, 6201.0, 6178.0, 6180.0)
-        for idx in range(6, len(bars_405m)):
-            bars_405m[idx] = _bar(bars_405m[idx].time, 6178.0, 6182.0, 6170.0, 6175.0)
+        # Green anchor (mid_body 6172.0) -> 2-candle pending HIGH #4 (bar1 != bar2, mid 6176.0)
+        bars_405m[6] = _bar(bars_405m[6].time, 6160.0, 6188.0, 6158.0, 6184.0)
+        bars_405m[7] = _bar(bars_405m[7].time, 6184.0, 6185.0, 6173.0, 6175.0)
+        bars_405m[8] = _bar(bars_405m[8].time, 6175.0, 6177.0, 6165.0, 6168.0)
+        for idx in range(9, len(bars_405m)):
+            bars_405m[idx] = _bar(bars_405m[idx].time, 6168.0, 6172.0, 6160.0, 6164.0)
 
-        _, b5_end = bucket_bounds(bars_405m[5].time, "405m", root_symbol="MES")
-        bars_135m = _closed_series(start_ts=t0, tf="135m", count=35, base_price=6175.0)
-        bars_45m = _closed_series(start_ts=t0, tf="45m", count=105, base_price=6175.0)
-        bars_15m = _closed_series(start_ts=t0, tf="15m", count=315, base_price=6175.0)
+        _, b8_end = bucket_bounds(bars_405m[8].time, "405m", root_symbol="MES")
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=35, base_price=6164.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=105, base_price=6164.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=315, base_price=6164.0)
         for idx in range(len(bars_135m)):
-            bars_135m[idx] = _bar(bars_135m[idx].time, 6176.0, 6180.0, 6172.0, 6174.0)
+            bars_135m[idx] = _bar(bars_135m[idx].time, 6166.0, 6170.0, 6162.0, 6164.0)
 
-        trig_idx = next(i for i, b in enumerate(bars_135m) if b.time >= b5_end + 8100)
-        bars_135m[trig_idx - 1] = _bar(bars_135m[trig_idx - 1].time, 6174.0, 6178.0, 6172.0, 6176.0)
-        bars_135m[trig_idx] = _bar(bars_135m[trig_idx].time, 6295.0, 6298.0, 6170.0, 6172.0)
+        trig_idx = next(i for i, b in enumerate(bars_135m) if b.time >= b8_end + 8100)
+        bars_135m[trig_idx - 1] = _bar(bars_135m[trig_idx - 1].time, 6164.0, 6168.0, 6162.0, 6166.0)
+        bars_135m[trig_idx] = _bar(bars_135m[trig_idx].time, 6295.0, 6298.0, 6160.0, 6162.0)
 
         now_ts = bars_135m[-1].time + 9000
         for tf, seq in (
@@ -3568,15 +3572,19 @@ async def test_historical_scan_evaluates_three_plus_stacked_zones_and_serializes
             start_ts=bars_135m[trig_idx].time,
             end_ts=bars_135m[trig_idx].time + 1,
         )
-        assert scan_res["events_detected"] == 3
-        assert scan_res["events_inserted"] == 3
+        assert scan_res["events_detected"] == 4
+        assert scan_res["events_inserted"] == 4
 
         page = await svc.query_events(contract_id=cid, live_mode=False)
-        assert page.total_count == 3
+        assert page.total_count == 4
 
         zones_res = await svc.get_zones(contract_id=cid, live_mode=False, status_filter="ACTIVE")
         high_zones = [z for z in zones_res["zones"] if z["kind"] == "HIGH"]
-        assert len(high_zones) == 3
+        assert len(high_zones) == 4
         assert all(z["start_time_utc"] == z["bar1_time_utc"] for z in high_zones)
+        multi_candle = [z for z in high_zones if z["bar1_time_utc"] != z["bar2_time_utc"]]
+        assert len(multi_candle) == 1
+        assert multi_candle[0]["start_time_utc"] == multi_candle[0]["bar1_time_utc"]
+        assert multi_candle[0]["start_time_utc"] != multi_candle[0]["bar2_time_utc"]
     finally:
         sqlite_store.close()
