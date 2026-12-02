@@ -6071,11 +6071,14 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
     expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeDraft);
 
-    // Pressing Escape reverts local draft without mutating store or fetching.
+    // Pressing Escape reverts local draft without mutating store or fetching, and blurs input.
     await act(async () => {
+      lookbackInput.focus();
+      expect(document.activeElement).toBe(lookbackInput);
       fireEvent.keyDown(lookbackInput, { key: "Escape" });
       await Promise.resolve();
     });
+    expect(document.activeElement).not.toBe(lookbackInput);
     expect(lookbackInput.value).toBe("");
     expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
     expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeDraft);
@@ -6090,13 +6093,16 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(useChartSettingsStore.getState().historyLookbackDays).toBeNull();
     expect(fetchBarsMock.mock.calls.length).toBe(callsBeforeDraft);
 
-    // Valid value (180) commits on Enter and triggers fetchBars with days: 180.
+    // Valid value (180) commits on Enter, blurs input, and triggers fetchBars with days: 180.
     await act(async () => {
+      lookbackInput.focus();
+      expect(document.activeElement).toBe(lookbackInput);
       fireEvent.change(lookbackInput, { target: { value: "180" } });
       fireEvent.keyDown(lookbackInput, { key: "Enter" });
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(document.activeElement).not.toBe(lookbackInput);
     expect(useChartSettingsStore.getState().historyLookbackDays).toBe(180);
     expect(autoBtn.disabled).toBe(false);
     const lastCall = fetchBarsMock.mock.calls[fetchBarsMock.mock.calls.length - 1]![0];
@@ -6365,6 +6371,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       name: "pane-1 lookback days",
     }) as HTMLInputElement;
     await act(async () => {
+      lookbackInput.focus();
       fireEvent.change(lookbackInput, { target: { value: "180" } });
       fireEvent.keyDown(lookbackInput, { key: "Enter" });
       await Promise.resolve();
@@ -6588,10 +6595,13 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(fetchBarsMock.mock.calls.length).toBe(callsInitial);
 
     await act(async () => {
+      lookbackInput.focus();
+      expect(document.activeElement).toBe(lookbackInput);
       fireEvent.keyDown(lookbackInput, { key: "Enter" });
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(document.activeElement).not.toBe(lookbackInput);
     expect(putPayloads).toHaveLength(1);
     expect(putPayloads[0]).toMatchObject({ history_lookback_days: 180 });
     expect(useChartSettingsStore.getState().historyLookbackDays).toBe(180);
@@ -6600,6 +6610,116 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       timeframe: "1m",
       days: 14,
     });
+
+    useChartSettingsStore.getState().reset();
+  });
+
+  it("reverts cleared empty lookback draft back to explicit 7d override on Enter and Blur without mutating store or fetching (P1-001)", async () => {
+    /**
+     * Contract: Clearing the lookback input to "" when an explicit override (7d) is active and
+     * pressing Enter or Blur must revert lookbackDraft to "7" without setting historyLookbackDays
+     * to null or firing PUT /api/chart-settings or GET /api/bars (Auto button resets to null).
+     * Defect caught: Accidentally wiping an explicit lookback override to Auto on empty Enter/Blur.
+     */
+    const putPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            history_lookback_days: 7,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        putPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            history_lookback_days: 7,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    useChartSettingsStore.getState().reset();
+    await useChartSettingsStore.getState().hydrateFromServer();
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(7);
+
+    fetchBarsMock.mockResolvedValue(
+      makeBarsResponse("CON.F.US.MES.Z26", [makeBar(1000, 6000)]),
+    );
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-7d",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.Z26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const callsInitial = fetchBarsMock.mock.calls.length;
+    const lookbackInput = screen.getByRole("spinbutton", {
+      name: "pane-7d lookback days",
+    }) as HTMLInputElement;
+    expect(lookbackInput.value).toBe("7");
+
+    // Clear input to "" and press Enter while focused -> reverts to "7", blurs, zero PUT/fetchBars.
+    await act(async () => {
+      lookbackInput.focus();
+      expect(document.activeElement).toBe(lookbackInput);
+      fireEvent.change(lookbackInput, { target: { value: "" } });
+      fireEvent.keyDown(lookbackInput, { key: "Enter" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.activeElement).not.toBe(lookbackInput);
+    expect(lookbackInput.value).toBe("7");
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(7);
+    expect(putPayloads).toHaveLength(0);
+    expect(fetchBarsMock.mock.calls.length).toBe(callsInitial);
+
+    // Clear input to "" and blur -> also reverts to "7", zero PUT/fetchBars.
+    await act(async () => {
+      lookbackInput.focus();
+      fireEvent.change(lookbackInput, { target: { value: "" } });
+      fireEvent.blur(lookbackInput);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(lookbackInput.value).toBe("7");
+    expect(useChartSettingsStore.getState().historyLookbackDays).toBe(7);
+    expect(putPayloads).toHaveLength(0);
+    expect(fetchBarsMock.mock.calls.length).toBe(callsInitial);
 
     useChartSettingsStore.getState().reset();
   });

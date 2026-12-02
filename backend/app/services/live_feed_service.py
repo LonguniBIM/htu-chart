@@ -548,12 +548,20 @@ class LiveFeedService:
                     elif (
                         added_or_mode_changed or removed or needs_bootstrap
                     ) and not self._hub.has_pending_subscriptions:
-                        # Kick recovery non-blockingly so cancelling _scanner_refresh_task
-                        # never aborts shared recovery for remaining browser/manual contracts.
-                        self._bump_generation_and_cancel_live_tasks()
-                        self._recovery_overflowed = False
-                        self._transition_all_contracts("RECOVERING")
-                        self._start_recovery_task()
+                        if self._is_rate_limit_cooldown_active():
+                            prev_feed_state = self._feed_state
+                            for c_state in self._contracts.values():
+                                if c_state.state != "RECOVERING":
+                                    c_state.state = "DEGRADED"
+                            self._recompute_aggregate_state()
+                            self._mark_degraded_timestamp(prev_feed_state)
+                        else:
+                            # Kick recovery non-blockingly so cancelling _scanner_refresh_task
+                            # never aborts shared recovery for remaining browser/manual contracts.
+                            self._bump_generation_and_cancel_live_tasks()
+                            self._recovery_overflowed = False
+                            self._transition_all_contracts("RECOVERING")
+                            self._start_recovery_task()
                 self._recompute_aggregate_state()
                 self._broadcast_status()
                 return dict(resolved)
@@ -636,6 +644,7 @@ class LiveFeedService:
                             and self._auth.is_connected
                             and self._hub.is_connected
                             and (self._recovery_task is None or self._recovery_task.done())
+                            and not self._is_rate_limit_cooldown_active()
                             and any(c.state == "RECOVERING" for c in self._contracts.values())
                         ):
                             self._start_recovery_task()
@@ -709,9 +718,15 @@ class LiveFeedService:
                     if not self._hub.is_connected:
                         self._hub.start()
                     elif newly_added and not self._hub.has_pending_subscription(cid):
-                        self._bump_generation_and_cancel_live_tasks()
-                        self._transition_all_contracts("RECOVERING", broadcast=False)
-                        self._start_recovery_task()
+                        if self._is_rate_limit_cooldown_active():
+                            prev_feed_state = self._feed_state
+                            c_state.state = "DEGRADED"
+                            self._recompute_aggregate_state()
+                            self._mark_degraded_timestamp(prev_feed_state)
+                        else:
+                            self._bump_generation_and_cancel_live_tasks()
+                            self._transition_all_contracts("RECOVERING", broadcast=False)
+                            self._start_recovery_task()
             except BaseException:
                 if not was_in_ws:
                     self._ws_contracts.discard(cid)
@@ -1086,8 +1101,11 @@ class LiveFeedService:
                         ts_hint=ovf_ts,
                         eff_now=self._clock(),
                     )
-            self._transition_all_contracts("RECOVERING")
-            self._start_recovery_task()
+            if self._is_rate_limit_cooldown_active():
+                self._transition_all_contracts("DEGRADED")
+            else:
+                self._transition_all_contracts("RECOVERING")
+                self._start_recovery_task()
             return
 
         if isinstance(event, SignalRDisconnectedEvent):
@@ -1176,6 +1194,16 @@ class LiveFeedService:
     @staticmethod
     def _is_rate_limit_error(exc: BaseException) -> bool:
         return isinstance(exc, UpstreamHTTPError) and exc.status_code == 429
+
+    def _is_rate_limit_cooldown_active(self, now_mono: float | None = None) -> bool:
+        until = self._rate_limit_cooldown_until_mono
+        if until is None:
+            return False
+        eff_mono = self._mono_clock() if now_mono is None else now_mono
+        if eff_mono < until:
+            return True
+        self._rate_limit_cooldown_until_mono = None
+        return False
 
     @staticmethod
     def _record_gap_bucket(c_state: ContractFeedRuntime, tf: str, bucket_ts: int) -> None:
@@ -1602,7 +1630,14 @@ class LiveFeedService:
         self._replayed_tick_tfs.clear()
         self._pending_recovery_ticks_count = 0
 
-    def _start_recovery_task(self, *, now_utc: int | None = None) -> asyncio.Task[None]:
+    def _start_recovery_task(
+        self,
+        *,
+        now_utc: int | None = None,
+        respect_cooldown: bool = True,
+    ) -> asyncio.Task[None] | None:
+        if respect_cooldown and self._is_rate_limit_cooldown_active():
+            return None
         if self._recovery_task is not None and not self._recovery_task.done():
             self._recovery_task.cancel()
         self._recovery_task = asyncio.create_task(
@@ -1616,8 +1651,9 @@ class LiveFeedService:
         self._bump_generation_and_cancel_live_tasks()
         self._recovery_overflowed = False
         self._transition_all_contracts("RECOVERING")
-        task = self._start_recovery_task(now_utc=now_utc)
-        await task
+        task = self._start_recovery_task(now_utc=now_utc, respect_cooldown=False)
+        if task is not None:
+            await task
 
     def _drain_into_contract_buckets(
         self,
@@ -3004,6 +3040,7 @@ class LiveFeedService:
             and self._settings.signalr_enabled
             and self._auth.is_connected
             and self._hub.is_connected
+            and not self._is_rate_limit_cooldown_active()
             and (self._recovery_task is None or self._recovery_task.done())
         ):
             self._bump_generation_and_cancel_live_tasks()
@@ -3817,12 +3854,7 @@ class LiveFeedService:
                 self._transition_all_contracts("DISCONNECTED")
             return
 
-        cooldown_active = (
-            self._rate_limit_cooldown_until_mono is not None
-            and now_mono < self._rate_limit_cooldown_until_mono
-        )
-        if self._rate_limit_cooldown_until_mono is not None and not cooldown_active:
-            self._rate_limit_cooldown_until_mono = None
+        cooldown_active = self._is_rate_limit_cooldown_active(now_mono)
 
         if (
             self._feed_state == "DEGRADED"

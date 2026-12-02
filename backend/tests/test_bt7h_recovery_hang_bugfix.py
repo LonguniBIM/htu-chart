@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
+import pytest
 from argon2 import PasswordHasher
 
 from app.config import Settings
 from app.engine.bar_aggregator import BarAggregator
 from app.engine.instruments import StorageDatasetKey
-from app.engine.session_calendar import NY_TZ
+from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import NY_TZ, bucket_bounds, has_open_session_in_range
 from app.main import create_app
-from app.services.live_feed_service import ContractFeedRuntime, LiveFeedService
+from app.services.live_feed_service import (
+    ContractFeedRuntime,
+    LiveFeedService,
+    _StaleGenerationAbort,
+)
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
@@ -50,14 +58,82 @@ class _StubHub:
         self.is_connected = False
 
 
-async def test_recovery_hang_and_lookback_cap_red_repro(tmp_path: Path) -> None:
-    """Contract: Enforce 180d chart-settings cap, 14d 1m GET /api/bars clamp, 429 short-circuit,
-    and bounded <= 10,080 bucket restore on 280d 1m PROVIDER_GAP rows.
+async def test_gap_restore_bound_red_repro(tmp_path: Path) -> None:
+    """Contract: _restore_persisted_gap_buckets bounds 1m PROVIDER_GAP buckets to <= 10,080
+    and completes in < 0.5s.
 
-    Defect caught: Accepting 181d lookback, requesting 90d of 1m bars, continuing 429 recovery
-    across remaining contracts/bootstrap, and expanding ~403k 1m gap buckets on the event loop.
+    Defect caught: Unbounded expansion of multi-week/280d 1m PROVIDER_GAP rows blocking the
+    event loop and exploding unhealed_gap_buckets['1m'].
     """
-    pw = "secret-red-repro-pass"
+    cid_mes = "CON.F.US.MES.Z26"
+    now_ts = _et_ts(2026, 11, 11, 10, 0, 0)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta_gap.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet_gap", sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-gap"})
+            )
+        ) as auth_client:
+            auth = TopstepAuthService(settings, auth_client)
+            await auth.login("alice", "api-key")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1m",)),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m",),
+                degraded_retry_interval_sec=0.05,
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: 100.0,
+            )
+            gap_end = now_ts - (now_ts % 60)
+            # 14d (20,160 1m buckets) triggers unbounded >10,080 expansion on pre-fix code
+            # without stalling the RED test runner for minutes.
+            gap_start = gap_end - (14 * 86400)
+            gap_key = StorageDatasetKey("topstepx", False, cid_mes, "1m")
+            await sqlite_store.record_coverage(
+                gap_key,
+                gap_start,
+                gap_end,
+                status="PROVIDER_GAP",
+                provider_gap=True,
+            )
+            c_state = ContractFeedRuntime(contract_id=cid_mes, live_mode=False, root_symbol="MES")
+            t0 = time.perf_counter()
+            await svc._restore_persisted_gap_buckets(
+                c_state,
+                "1m",
+                closed_end=gap_end,
+                expected_gen=svc._generation,
+            )
+            elapsed = time.perf_counter() - t0
+            restored = c_state.unhealed_gap_buckets.get("1m", set())
+            assert 0 < len(restored) <= 10_080, (
+                f"Expected 1..10,080 restored 1m gap buckets, got {len(restored)}"
+            )
+            assert elapsed < 0.5, f"_restore_persisted_gap_buckets took {elapsed:.3f}s (>= 0.5s)"
+            await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_lookback_cap_and_tf_clamp_red_repro(tmp_path: Path) -> None:
+    """Contract: PUT /api/chart-settings rejects history_lookback_days=181 with 422 and
+    GET /api/bars clamps 1m lookback span to <= 14 * 86400 when start_time is omitted.
+
+    Defect caught: Accepting 181d lookback and allowing 90d 1m bar queries.
+    """
+    pw = "secret-red-lookback-pass"
     settings = Settings(
         data_dir=tmp_path / "data",
         app_password_hash=PasswordHasher().hash(pw),
@@ -93,7 +169,6 @@ async def test_recovery_hang_and_lookback_cap_red_repro(tmp_path: Path) -> None:
                 )
                 assert conn.status_code == 200
 
-                # 1) PUT /api/chart-settings must reject history_lookback_days=181 with 422.
                 put_181 = await client.put(
                     "/api/chart-settings",
                     json={
@@ -106,7 +181,6 @@ async def test_recovery_hang_and_lookback_cap_red_repro(tmp_path: Path) -> None:
                     f"Expected 422 for history_lookback_days=181, got {put_181.status_code}"
                 )
 
-                # 2) GET /api/bars 1m days=90 must clamp start_time span to <= 14 * 86400.
                 bars_resp = await client.get(
                     "/api/bars",
                     params={
@@ -125,7 +199,13 @@ async def test_recovery_hang_and_lookback_cap_red_repro(tmp_path: Path) -> None:
         await upstream.aclose()
         await tg_client.aclose()
 
-    # 3) _run_recovery must short-circuit on the very first HTTP 429 across contracts & bootstrap.
+
+async def test_recovery_429_short_circuit_red_repro(tmp_path: Path) -> None:
+    """Contract: _run_recovery short-circuits immediately on the first HTTP 429 without
+    hitting remaining contracts or scanner 15m bootstrap in that pass.
+
+    Defect caught: Continuing multi-contract recovery and scanner bootstrap after HTTP 429.
+    """
     cid_mes = "CON.F.US.MES.Z26"
     cid_mnq = "CON.F.US.MNQ.Z26"
     now_ts = _et_ts(2026, 11, 11, 10, 0, 0)
@@ -137,13 +217,18 @@ async def test_recovery_hang_and_lookback_cap_red_repro(tmp_path: Path) -> None:
             retrieve_calls += 1
             raise UpstreamHTTPError("429 Too Many Requests", status_code=429)
 
-    sqlite_store = SqliteStore(tmp_path / "meta_repro.db")
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta_429.db")
     sqlite_store.initialize()
     try:
-        parquet_store = ParquetStore(tmp_path / "parquet_repro", sqlite_store=sqlite_store)
+        parquet_store = ParquetStore(tmp_path / "parquet_429", sqlite_store=sqlite_store)
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(
-                lambda _req: httpx.Response(200, json={"success": True, "token": "jwt-repro"})
+                lambda _req: httpx.Response(200, json={"success": True, "token": "jwt-429"})
             )
         ) as auth_client:
             auth = TopstepAuthService(settings, auth_client)
@@ -172,33 +257,6 @@ async def test_recovery_hang_and_lookback_cap_red_repro(tmp_path: Path) -> None:
                 f"Expected immediate 429 short-circuit after 1 call, got {retrieve_calls}"
             )
             assert svc.feed_state == "DEGRADED"
-
-            # 4) _restore_persisted_gap_buckets on a 280-day 1m PROVIDER_GAP row finishes in <0.5s
-            # and bounds unhealed_gap_buckets["1m"] <= 10_080.
-            gap_end = now_ts - (now_ts % 60)
-            gap_start = gap_end - (280 * 86400)
-            gap_key = StorageDatasetKey("topstepx", False, cid_mes, "1m")
-            await sqlite_store.record_coverage(
-                gap_key,
-                gap_start,
-                gap_end,
-                status="PROVIDER_GAP",
-                provider_gap=True,
-            )
-            c_state = ContractFeedRuntime(contract_id=cid_mes, live_mode=False, root_symbol="MES")
-            t0 = time.perf_counter()
-            await svc._restore_persisted_gap_buckets(
-                c_state,
-                "1m",
-                closed_end=gap_end,
-                expected_gen=svc._generation,
-            )
-            elapsed = time.perf_counter() - t0
-            assert elapsed < 0.5, f"_restore_persisted_gap_buckets took {elapsed:.3f}s (>= 0.5s)"
-            restored = c_state.unhealed_gap_buckets.get("1m", set())
-            assert 0 < len(restored) <= 10_080, (
-                f"Expected 1..10,080 restored 1m gap buckets, got {len(restored)}"
-            )
             await svc.stop()
     finally:
         sqlite_store.close()
@@ -208,14 +266,11 @@ async def test_restore_persisted_gap_buckets_bounds_and_authoritative_cached_bar
     tmp_path: Path,
 ) -> None:
     """Contract: _restore_persisted_gap_buckets skips stale intervals and caps <= 10,080 newest
-    buckets per (cid, tf), while _load_authoritative_cached_bars excludes unhealed 1m/TF gaps
-    via O(N log M) bisect_left in < 0.5s.
+    buckets per (cid, tf) on 280d 1m PROVIDER_GAP, while _load_authoritative_cached_bars excludes
+    unhealed 1m/TF gaps via O(N log M) bisect_left in < 0.5s.
 
     Defect caught: Unbounded 280d gap expansion or O(N*M) synchronous scan stalling the event loop.
     """
-    from app.engine.ohlcv import OHLCVBar
-    from app.engine.session_calendar import bucket_bounds, has_open_session_in_range
-
     cid = "CON.F.US.MES.Z26"
     now_ts = _et_ts(2026, 11, 12, 12, 0, 0)
     closed_end = now_ts - (now_ts % 60)
@@ -236,8 +291,6 @@ async def test_restore_persisted_gap_buckets_bounds_and_authoritative_cached_bar
         ) as auth_client:
             auth = TopstepAuthService(settings, auth_client)
             await auth.login("alice", "api-key")
-            rest = httpx.AsyncClient()
-            await rest.aclose()
             svc = LiveFeedService(
                 settings,
                 auth,
@@ -308,8 +361,6 @@ async def test_restore_persisted_gap_buckets_bounds_and_authoritative_cached_bar
                 key_15m, cov_start, cov_end, status="COMPLETE", heal_existing=True
             )
 
-            # Pick 3 specific 15m bars to taint via 1m unhealed buckets + 1 direct 15m gap bucket,
-            # plus 10,080 total 1m gap buckets outside those bars to exercise M=10,080 scaling.
             tainted_1m_bars = {bars_15m[10].time, bars_15m[250].time, bars_15m[450].time}
             tainted_15m_direct = bars_15m[100].time
             unhealed_1m: set[int] = {
@@ -317,7 +368,6 @@ async def test_restore_persisted_gap_buckets_bounds_and_authoritative_cached_bar
                 bars_15m[250].time,
                 bars_15m[450].time + 840,
             }
-            # Pad with 10,077 1m timestamps well after cov_end so total M == 10,080.
             pad_base = cov_end + 3600
             for idx in range(10_080 - len(unhealed_1m)):
                 unhealed_1m.add(pad_base + idx * 60)
@@ -354,7 +404,7 @@ async def test_429_circuit_breaker_and_watchdog_cooldown_suppression(tmp_path: P
     cid_mnq = "CON.F.US.MNQ.Z26"
     now_ts = _et_ts(2026, 11, 12, 12, 0, 0)
     mono_ref = [100.0]
-    mode_ref = ["429_recovery"]  # "429_recovery" -> "429_bootstrap" -> "ok"
+    mode_ref = ["429_recovery"]
     calls: list[tuple[str, str]] = []
 
     class _ModeRest:
@@ -423,7 +473,6 @@ async def test_429_circuit_breaker_and_watchdog_cooldown_suppression(tmp_path: P
             svc._running = True
             svc._last_scanner_refresh_mono = mono_ref[0]
 
-            # 1) 429 on first contract recovery stops before MNQ or 15m scanner bootstrap.
             await svc._run_recovery(now_utc=now_ts)
             assert calls == [(cid_mes, "1m")]
             assert svc.feed_state == "DEGRADED"
@@ -431,14 +480,11 @@ async def test_429_circuit_breaker_and_watchdog_cooldown_suppression(tmp_path: P
             assert svc._contracts[cid_mnq].state == "DEGRADED"
             assert svc._rate_limit_cooldown_until_mono == 105.0
 
-            # 2) Watchdog tick past degraded_retry_interval_sec (0.05s) but inside 5.0s cooldown
-            # must NOT start a new recovery attempt.
             mono_ref[0] = 102.0
             await svc.run_watchdog_tick()
             assert svc._recovery_task is None
             assert calls == [(cid_mes, "1m")]
 
-            # 3) 429 during _bootstrap_scanner_15m_history on first contract also breaks before MNQ.
             calls.clear()
             mode_ref[0] = "429_bootstrap"
             mono_ref[0] = 106.0
@@ -451,7 +497,6 @@ async def test_429_circuit_breaker_and_watchdog_cooldown_suppression(tmp_path: P
             assert svc._contracts[cid_mnq].state == "DEGRADED"
             assert svc._rate_limit_cooldown_until_mono == 111.0
 
-            # 4) Once cooldown expires and upstream recovers, feed returns LIVE and clears cooldown.
             calls.clear()
             mode_ref[0] = "ok"
             mono_ref[0] = 112.0
@@ -461,6 +506,183 @@ async def test_429_circuit_breaker_and_watchdog_cooldown_suppression(tmp_path: P
             assert svc.feed_state == "LIVE"
             assert svc._rate_limit_cooldown_until_mono is None
             assert (cid_mes, "1m") in calls and (cid_mnq, "1m") in calls
+            await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_stale_local_bucket_does_not_launch_recovery_during_429_cooldown(
+    tmp_path: Path,
+) -> None:
+    """Contract: _handle_stale_local_buckets(trigger_reconcile=True) and _start_recovery_task()
+    suppress recovery launches while 429 cooldown is active, while still recording gap state.
+
+    Defect caught: Late SignalR trades bypassing watchdog 429 cooldown and spawning REST recovery.
+    """
+    cid_mes = "CON.F.US.MES.Z26"
+    now_ts = _et_ts(2026, 11, 12, 12, 0, 0)
+    mono_ref = [100.0]
+    retrieve_calls = 0
+
+    class _RateLimitRest:
+        async def retrieve_bars_paginated(self, **_kw: Any) -> Any:
+            nonlocal retrieve_calls
+            retrieve_calls += 1
+            raise UpstreamHTTPError("429", status_code=429)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        alert_scanner_enabled=False,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta_stale_429.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet_stale_429", sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-stale"})
+            )
+        ) as auth_client:
+            auth = TopstepAuthService(settings, auth_client)
+            await auth.login("alice", "api-key")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _RateLimitRest(),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1m",)),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m",),
+                rate_limit_cooldown_sec=5.0,
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: mono_ref[0],
+            )
+            await svc.set_active_contracts([cid_mes], live_mode=False)
+            svc._running = True
+
+            await svc._run_recovery(now_utc=now_ts)
+            assert retrieve_calls == 1
+            assert svc.feed_state == "DEGRADED"
+            assert svc._rate_limit_cooldown_until_mono == 105.0
+
+            # During active cooldown (mono=102.0), late-tick stale bucket must NOT start recovery.
+            mono_ref[0] = 102.0
+            stale_ts = now_ts - 120
+            svc._handle_stale_local_buckets(
+                cid_mes,
+                [("1m", stale_ts)],
+                trigger_reconcile=True,
+            )
+            assert svc._recovery_task is None
+            assert svc._start_recovery_task() is None
+            assert retrieve_calls == 1
+            assert svc.feed_state == "DEGRADED"
+            assert stale_ts in svc._contracts[cid_mes].unhealed_gap_buckets["1m"]
+
+            # Drain quarantine worker cleanly before shutdown.
+            await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_find_missing_open_buckets_offload_respects_generation_change_and_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Large (>500 bucket) _find_missing_open_buckets offloads to asyncio.to_thread
+    and aborts cleanly on generation supersession or task cancellation.
+
+    Defect caught: Stale generation continuing Parquet/coverage writes or hanging after offload.
+    """
+    cid_mes = "CON.F.US.MES.Z26"
+    now_ts = _et_ts(2026, 11, 12, 12, 0, 0)
+
+    class _OkRest:
+        async def retrieve_bars_paginated(self, **_kw: Any) -> Any:
+            return type("R", (), {"raw_bars": [], "truncated": False, "provider_gap": False})()
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta_offload.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet_offload", sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-off"})
+            )
+        ) as auth_client:
+            auth = TopstepAuthService(settings, auth_client)
+            await auth.login("alice", "api-key")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _OkRest(),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1m",)),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m",),
+                initial_backfill_bars=600,
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: 100.0,
+            )
+            await svc.set_active_contracts([cid_mes], live_mode=False)
+            c_state = svc._contracts[cid_mes]
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _blocking_find(**_kw: Any) -> list[int]:
+                entered.set()
+                release.wait(timeout=2.0)
+                return []
+
+            monkeypatch.setattr(svc, "_find_missing_open_buckets", _blocking_find)
+
+            # 1) Generation bump while _find_missing_open_buckets runs in thread raises abort.
+            gen_1 = svc._generation
+            task1 = asyncio.create_task(
+                svc._recover_single_timeframe_rest(
+                    cid=cid_mes,
+                    c_state=c_state,
+                    tf="1m",
+                    eff_now=now_ts,
+                    expected_gen=gen_1,
+                    pending_by_contract={},
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            svc._generation += 1
+            release.set()
+            with pytest.raises(_StaleGenerationAbort):
+                await task1
+
+            # 2) Task cancellation while _find_missing_open_buckets runs raises CancelledError.
+            entered.clear()
+            release.clear()
+            gen_2 = svc._generation
+            task2 = asyncio.create_task(
+                svc._recover_single_timeframe_rest(
+                    cid=cid_mes,
+                    c_state=c_state,
+                    tf="1m",
+                    eff_now=now_ts,
+                    expected_gen=gen_2,
+                    pending_by_contract={},
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            task2.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task2
+
             await svc.stop()
     finally:
         sqlite_store.close()
@@ -508,7 +730,6 @@ async def test_chart_settings_180_cap_and_bars_per_timeframe_clamping(tmp_path: 
                 )
                 assert conn.status_code == 200
 
-                # Legacy 365 value in SQLite must sanitize to null on GET.
                 await app.state.sqlite_store.upsert_user_preference(
                     "chart_settings_state",
                     {
@@ -520,7 +741,6 @@ async def test_chart_settings_180_cap_and_bars_per_timeframe_clamping(tmp_path: 
                 assert legacy_get.status_code == 200
                 assert legacy_get.json()["history_lookback_days"] is None
 
-                # 180 accepted, 181 rejected with 422.
                 put_180 = await client.put(
                     "/api/chart-settings",
                     json={"settings": {}, "history_lookback_days": 180},
@@ -536,7 +756,6 @@ async def test_chart_settings_180_cap_and_bars_per_timeframe_clamping(tmp_path: 
                 )
                 assert put_181.status_code == 422
 
-                # GET /api/bars rejects days=181 with 422 and clamps 1m<=14d, 5m<=45d, 405m<=180d.
                 bad_bars = await client.get(
                     "/api/bars",
                     params={"contract_id": "CON.F.US.MES.Z26", "timeframe": "405m", "days": 181},

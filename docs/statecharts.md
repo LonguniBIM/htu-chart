@@ -22,7 +22,7 @@ stateDiagram-v2
 - Live Telegram Strategy Scanner only emits actionable alerts in `LIVE` state.
 - Signals detected while reconciling `RECOVERING` history are tagged `RECOVERED_HISTORICAL` and suppressed from live Telegram alerts.
 - **Bounded Gap Restore & `bisect_left` Cache Filtering**: `_restore_persisted_gap_buckets` skips stale non-`COMPLETE` coverage older than `max(7d, initial_backfill_bars * tf_sec)` and caps restored buckets at `_MAX_RESTORED_GAP_BUCKETS = 10_080` per `(cid, tf)`, while `_load_authoritative_cached_bars` filters `1m` unhealed gaps via O(N log M) `bisect_left` and large `_find_missing_open_buckets` spans (> 500 buckets) offload via `asyncio.to_thread`.
-- **`HTTP 429` Circuit-Breaker & Watchdog Cooldown**: On `UpstreamHTTPError(status_code=429)` during contract recovery or scanner `15m` bootstrap, `_run_recovery` sets `_rate_limit_cooldown_until_mono = mono + rate_limit_cooldown_sec` (default `60s`), marks current and remaining contracts `DEGRADED`, and short-circuits immediately; `run_watchdog_tick` suppresses `DEGRADED` retries and scanner refreshes until cooldown expires.
+- **`HTTP 429` Circuit-Breaker & Shared Cooldown**: On `UpstreamHTTPError(status_code=429)` during contract recovery or scanner `15m` bootstrap, `_run_recovery` sets `_rate_limit_cooldown_until_mono = mono + rate_limit_cooldown_sec` (default `60s`), marks current and remaining contracts `DEGRADED`, and short-circuits immediately; `run_watchdog_tick` and automated recovery launch paths (`_start_recovery_task`, `_handle_stale_local_buckets`) suppress retries until cooldown expires.
 
 ---
 

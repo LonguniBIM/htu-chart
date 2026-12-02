@@ -613,19 +613,11 @@ export function ChartPane({
   }, [syncedLookbackDraft]);
   const commitLookbackDraft = useCallback(() => {
     const trimmed = lookbackDraft.trim();
-    const current = useChartSettingsStore.getState().historyLookbackDays;
-    if (trimmed === "") {
-      if (current !== null) {
-        useChartSettingsStore.getState().setHistoryLookbackDays(null);
-      } else {
-        setLookbackDraft("");
-      }
-      return;
-    }
     const parsed = /^\d+$/.test(trimmed)
       ? normalizeHistoryLookbackDays(Number(trimmed))
       : null;
     if (parsed !== null) {
+      const current = useChartSettingsStore.getState().historyLookbackDays;
       if (parsed !== current) {
         useChartSettingsStore.getState().setHistoryLookbackDays(parsed);
       }
