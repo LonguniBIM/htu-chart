@@ -46,13 +46,15 @@ from app.services.bt7h_dataset_service import (
     format_bt7h_events_csv,
     sanitize_csv_cell,
 )
-from app.services.history_service import HistoryQueryResult
+from app.services.history_service import HistoryBackfillService, HistoryQueryResult
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import (
     Bt7hHistoricalEventInput,
     Bt7hWriteAbortedError,
     SqliteStore,
 )
+from app.topstep.auth import TopstepAuthService
+from app.topstep.rest_client import TopstepRestClient
 
 TEST_PASSWORD = "wp4-dataset-passphrase"
 TEST_PASSWORD_HASH = PasswordHasher().hash(TEST_PASSWORD)
@@ -3147,3 +3149,357 @@ async def test_coalesce_upgrades_already_running_backfill_false_to_true(
             release_pass1.set()
             await svc.stop()
             app.state.bt7h_dataset_service = orig_svc
+
+
+async def test_real_history_service_cancellation_and_stop_joins_sqlite_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Real HistoryBackfillService joins SQLite to_thread calls & halts REST on cancel.
+
+    Defect caught: Unjoined SqliteStore to_thread calls inside HistoryBackfillService continuing
+    after timeout/stop() or firing subsequent missing_closed REST calls (BT7H-P1-001, P2-001).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=16, base_price=6000.0)
+        now_ts = bars_15m[-1].time + 1800
+        # Pre-seed middle interval COMPLETE so compute_missing_ranges yields 2 separate gaps.
+        key_15 = StorageDatasetKey("topstepx", False, cid, "15m")
+        await sqlite_store.record_coverage(
+            key_15,
+            bars_15m[4].time,
+            bars_15m[8].time,
+            status="COMPLETE",
+        )
+
+        rest_requests = 0
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal rest_requests
+            if request.url.path == "/api/Auth/loginKey":
+                return httpx.Response(200, json={"success": True, "token": "jwt-ok"})
+            if request.url.path == "/api/History/retrieveBars":
+                rest_requests += 1
+                payload = json.loads(request.content.decode("utf-8"))
+                req_start = int(datetime.fromisoformat(str(payload["startTime"])).timestamp())
+                req_end = int(datetime.fromisoformat(str(payload["endTime"])).timestamp())
+                wire = [
+                    {
+                        "t": b.time,
+                        "o": b.open,
+                        "h": b.high,
+                        "l": b.low,
+                        "c": b.close,
+                        "v": b.volume,
+                    }
+                    for b in bars_15m
+                    if req_start <= b.time <= req_end
+                ]
+                return httpx.Response(200, json={"success": True, "bars": wire})
+            return httpx.Response(404)
+
+        settings = Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            auth = TopstepAuthService(settings, http_client)
+            await auth.login("alice", "key-1")
+            rest_client = TopstepRestClient(settings, auth, http_client)
+            history_svc = HistoryBackfillService(settings, rest_client, parquet_store, sqlite_store)
+
+            orig_rec_cov = sqlite_store._record_coverage_sync
+            cov_entered = threading.Event()
+            cov_exited = threading.Event()
+            stall_rec = True
+
+            def _slow_rec_cov(*args: Any, **kwargs: Any) -> Any:
+                nonlocal stall_rec
+                if stall_rec:
+                    stall_rec = False
+                    cov_entered.set()
+                    try:
+                        time.sleep(0.14)
+                        return orig_rec_cov(*args, **kwargs)
+                    finally:
+                        cov_exited.set()
+                return orig_rec_cov(*args, **kwargs)
+
+            monkeypatch.setattr(sqlite_store, "_record_coverage_sync", _slow_rec_cov)
+
+            svc = Bt7hDatasetService(
+                settings,
+                parquet_store=parquet_store,
+                sqlite_store=sqlite_store,
+                history_service=history_svc,
+                clock=lambda: now_ts,
+                job_timeout_sec=0.05,
+            )
+            await svc.start()
+            try:
+                j_to = svc.submit_scan_job(
+                    contract_id=cid,
+                    live_mode=False,
+                    start_ts=bars_15m[0].time,
+                    end_ts=bars_15m[-1].time,
+                    backfill=True,
+                )
+                for _ in range(100):
+                    if j_to.status in {"COMPLETED", "FAILED"}:
+                        break
+                    await asyncio.sleep(0.01)
+                assert j_to.status == "FAILED"
+                assert cov_entered.is_set()
+                assert cov_exited.is_set()
+                # Only 1st missing interval ran; 2nd missing interval REST call was cancelled.
+                assert rest_requests == 1
+
+                # Repeat under svc.stop(): stop() must wait until SQLite thread finishes exiting.
+                cov_entered.clear()
+                cov_exited.clear()
+                stall_rec = True
+                rest_requests = 0
+                svc._job_timeout_sec = 5.0
+                j_stop = svc.submit_scan_job(
+                    contract_id=cid,
+                    live_mode=False,
+                    start_ts=bars_15m[0].time,
+                    end_ts=bars_15m[-1].time,
+                    backfill=True,
+                )
+                for _ in range(100):
+                    if cov_entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert cov_entered.is_set()
+                assert not cov_exited.is_set()
+                await svc.stop()
+                assert cov_exited.is_set()
+                assert j_stop.status == "FAILED"
+                assert rest_requests == 1
+            finally:
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_real_history_service_large_batch_validation_off_event_loop(tmp_path: Path) -> None:
+    """Contract: Validating 20_000 raw bars in real HistoryBackfillService stays off-event-loop.
+
+    Defect caught: Synchronous _validate_and_quarantine starving concurrent asyncio tasks when
+    backfilling large bar histories, or ignoring stop_event during validation (P2-002).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        raw_bars = [
+            {
+                "t": t0 + i * 60,
+                "o": 6000.0 + (i % 5) * 0.25,
+                "h": 6002.0 + (i % 5) * 0.25,
+                "l": 5999.0 + (i % 5) * 0.25,
+                "c": 6001.0 + (i % 5) * 0.25,
+                "v": 25.0,
+            }
+            for i in range(20_000)
+        ]
+        start_ts = t0
+        end_ts = t0 + 20_000 * 60
+        now_ts = end_ts + 300
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/Auth/loginKey":
+                return httpx.Response(200, json={"success": True, "token": "jwt-ok"})
+            if request.url.path == "/api/History/retrieveBars":
+                payload = json.loads(request.content.decode("utf-8"))
+                req_start = int(datetime.fromisoformat(str(payload["startTime"])).timestamp())
+                req_end = int(datetime.fromisoformat(str(payload["endTime"])).timestamp())
+                limit = int(payload["limit"])
+                page = [b for b in raw_bars if req_start <= int(b["t"]) <= req_end][-limit:]
+                return httpx.Response(200, json={"success": True, "bars": page})
+            return httpx.Response(404)
+
+        settings = Settings(
+            app_password_hash=TEST_PASSWORD_HASH,
+            data_dir=tmp_path,
+            history_page_limit=20_000,
+            history_max_pages=3,
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            auth = TopstepAuthService(settings, http_client)
+            await auth.login("alice", "key-1")
+            rest_client = TopstepRestClient(settings, auth, http_client)
+            history_svc = HistoryBackfillService(settings, rest_client, parquet_store, sqlite_store)
+
+            done = asyncio.Event()
+            tick_times: list[float] = []
+
+            async def _heartbeat() -> None:
+                loop = asyncio.get_running_loop()
+                while not done.is_set():
+                    tick_times.append(loop.time())
+                    await asyncio.sleep(0.005)
+
+            hb_task = asyncio.create_task(_heartbeat())
+            try:
+                res = await history_svc.sync_and_read_bars(
+                    contract_id=cid,
+                    live=False,
+                    timeframe="1m",
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    root_symbol="MES",
+                    now_utc=now_ts,
+                    allow_upstream=True,
+                )
+            finally:
+                done.set()
+                await hb_task
+
+            assert len(res.bars) > 10_000
+            assert len(tick_times) >= 5
+            max_gap = max(b - a for a, b in zip(tick_times[:-1], tick_times[1:], strict=True))
+            assert max_gap < 0.25
+
+            # Mid-validation stop_event aborts cleanly with CancelledError.
+            stop_ev = threading.Event()
+            stop_ev.set()
+            with pytest.raises(asyncio.CancelledError):
+                await history_svc.sync_and_read_bars(
+                    contract_id=cid,
+                    live=False,
+                    timeframe="15m",
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    root_symbol="MES",
+                    now_utc=now_ts,
+                    allow_upstream=True,
+                    stop_event=stop_ev,
+                )
+    finally:
+        sqlite_store.close()
+
+
+async def test_end_to_end_bt7h_high_short_mfe_mae_persistence_and_query(tmp_path: Path) -> None:
+    """Contract: End-to-end BT_7H_HIGH historical scan persists short +1/+3/+6 MFE/MAE ticks.
+
+    Defect caught: Polarity inversion on HIGH zones, wrong reference price, or unintended live
+    alert claims during end-to-end HIGH zone historical scan.
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=32, base_price=6000.0)
+        # Keep 0..20 strictly green so no prior zones form, then 21 red -> HIGH zone [6000, 6016].
+        for idx in range(21):
+            bars_405m[idx] = _bar(
+                bars_405m[idx].time, 6012.0, 6018.0, 6011.0, 6016.0, volume=900.0
+            )
+        b20_t = bars_405m[20].time
+        b21_t = bars_405m[21].time
+        bars_405m[21] = _bar(b21_t, 6015.0, 6017.0, 5998.0, 6000.0, volume=1100.0)
+        for idx in range(22, len(bars_405m)):
+            bars_405m[idx] = _bar(
+                bars_405m[idx].time, 5998.0, 5999.0, 5992.0, 5994.0, volume=850.0
+            )
+        _, b21_end = bucket_bounds(b21_t, "405m", root_symbol="MES")
+
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=140, base_price=5996.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=420, base_price=5996.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=1260, base_price=5996.0)
+
+        for idx in range(len(bars_135m)):
+            bars_135m[idx] = _bar(
+                bars_135m[idx].time, 5997.0, 5999.0, 5993.0, 5995.0, volume=200.0
+            )
+
+        trig_idx = next(i for i, b in enumerate(bars_135m) if b.time >= b21_end + 8100)
+        # Trigger bar sweeps up >= mid (6008.0) and closes bearish at 6002.0 < open (6006.0).
+        bars_135m[trig_idx - 1] = _bar(
+            bars_135m[trig_idx - 1].time, 5998.0, 5999.0, 5994.0, 5996.0, volume=220.0
+        )
+        bars_135m[trig_idx] = _bar(
+            bars_135m[trig_idx].time, 6006.0, 6012.0, 5999.0, 6002.0, volume=500.0
+        )
+        # Subsequent 6 bars never reach mid (6008.0); track hand-derived short MFE/MAE ticks.
+        horizons = [
+            (6001.5, 6004.0, 5997.0, 5998.0),  # +1: MFE=20.0, MAE=8.0
+            (5998.0, 6005.0, 5996.0, 5997.0),  # +2
+            (5997.0, 6003.0, 5994.0, 5995.0),  # +3: MFE=32.0, MAE=12.0
+            (5995.0, 6001.0, 5994.5, 5996.0),  # +4
+            (5996.0, 6002.0, 5995.0, 5997.0),  # +5
+            (5997.0, 6006.5, 5991.0, 5993.0),  # +6: MFE=44.0, MAE=18.0
+        ]
+        for offset, (ho, hh, hl, hc) in enumerate(horizons, start=1):
+            bars_135m[trig_idx + offset] = _bar(
+                bars_135m[trig_idx + offset].time, ho, hh, hl, hc, volume=240.0
+            )
+
+        now_ts = bars_135m[-1].time + 9000
+        for tf, seq in (
+            ("15m", bars_15m),
+            ("45m", bars_45m),
+            ("135m", bars_135m),
+            ("405m", bars_405m),
+        ):
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, tf),
+                seq,
+                root_symbol="MES",
+                now_utc=now_ts,
+            )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+        )
+        scan_res = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=bars_135m[trig_idx].time,
+            end_ts=bars_135m[trig_idx].time + 1,
+        )
+        assert scan_res["events_detected"] == 1
+        assert scan_res["events_inserted"] == 1
+
+        page = await svc.query_events(contract_id=cid, live_mode=False, zone_kind="HIGH")
+        assert page.total_count == 1
+        ev = page.items[0]
+        assert ev.zone_kind == "HIGH"
+        assert ev.zone_id == compute_bt7h_zone_id(
+            provider="topstepx",
+            live_mode=False,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            kind="HIGH",
+            bar1_time_utc=b20_t,
+            bar2_time_utc=b21_t,
+        )
+        assert ev.case_type == "CASE_1_SUPER_REVERSE"
+        assert ev.observed_historical is True
+        assert ev.observed_live is False
+        assert ev.mfe_1bar_ticks == pytest.approx(20.0)
+        assert ev.mae_1bar_ticks == pytest.approx(8.0)
+        assert ev.horizon_1bar_complete is True
+        assert ev.mfe_3bar_ticks == pytest.approx(32.0)
+        assert ev.mae_3bar_ticks == pytest.approx(12.0)
+        assert ev.horizon_3bar_complete is True
+        assert ev.mfe_6bar_ticks == pytest.approx(44.0)
+        assert ev.mae_6bar_ticks == pytest.approx(18.0)
+        assert ev.horizon_6bar_complete is True
+
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            assert conn.execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0] == 0
+    finally:
+        sqlite_store.close()

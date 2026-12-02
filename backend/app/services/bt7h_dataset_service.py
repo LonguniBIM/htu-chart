@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import csv
+import inspect
 import io
 import json
 import logging
@@ -1615,18 +1616,26 @@ class Bt7hDatasetService:
             if history_svc is None:
                 raise RuntimeError("HistoryBackfillService is not configured for backfill=True")
             backfill_end = max(end_ts, max_horizon_end)
+            sync_fn = history_svc.sync_and_read_bars
+            sync_params = inspect.signature(sync_fn).parameters
+            accepts_stop = "stop_event" in sync_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sync_params.values()
+            )
+            sync_kwargs: dict[str, Any] = {
+                "contract_id": contract_id,
+                "live": live_mode,
+                "timeframe": "15m",
+                "start_ts": DEFAULT_MIN_BAR_TIMESTAMP,
+                "end_ts": backfill_end,
+                "include_partial": False,
+                "root_symbol": root_symbol,
+                "now_utc": now_utc,
+                "allow_upstream": True,
+            }
+            if accepts_stop:
+                sync_kwargs["stop_event"] = eff_stop
             backfill_res = await _run_cancellable_coro(
-                lambda: history_svc.sync_and_read_bars(
-                    contract_id=contract_id,
-                    live=live_mode,
-                    timeframe="15m",
-                    start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
-                    end_ts=backfill_end,
-                    include_partial=False,
-                    root_symbol=root_symbol,
-                    now_utc=now_utc,
-                    allow_upstream=True,
-                ),
+                lambda: sync_fn(**sync_kwargs),
                 stop_event=eff_stop,
                 deadline_monotonic=eff_deadline,
             )

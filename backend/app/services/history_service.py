@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from app.config import Settings
 from app.engine.instruments import StorageDatasetKey, validate_root_symbol
@@ -38,6 +42,30 @@ from app.topstep.rest_client import PaginatedBarsResult, TopstepRestClient
 
 _SQLITE_INT64_MIN = -(2**63)
 _SQLITE_INT64_MAX = 2**63 - 1
+_VALIDATE_STOP_CHECK_INTERVAL = 512
+
+
+class _BackfillAbortedError(RuntimeError):
+    """Internal signal that offloaded backfill validation aborted on stop_event."""
+
+
+def _check_backfill_stop(stop_event: threading.Event | None) -> None:
+    if stop_event is not None and stop_event.is_set():
+        raise asyncio.CancelledError("History backfill cancelled by stop_event")
+
+
+async def _await_thread_joined[T](
+    coro_factory: Callable[[], Coroutine[Any, Any, T]],
+) -> T:
+    """Await a to_thread-backed call and shield-join the worker thread on cancellation."""
+    task = asyncio.create_task(coro_factory())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(task)
+        raise
 
 
 @dataclass(frozen=True)
@@ -102,13 +130,20 @@ class HistoryBackfillService:
         interval_start: int,
         interval_end: int,
         redaction_secrets: Iterable[str] = (),
+        stop_event: threading.Event | None = None,
     ) -> tuple[list[OHLCVBar], list[QualityIssueInput]]:
         valid_bars: list[OHLCVBar] = []
         issues: list[QualityIssueInput] = []
         max_valid_ts = eff_now + DEFAULT_MAX_FUTURE_SKEW_SEC
         valid_window_start = bucket_open_utc(interval_start, source_tf)
 
-        for raw in page_result.raw_bars:
+        for idx, raw in enumerate(page_result.raw_bars):
+            if (
+                stop_event is not None
+                and idx % _VALIDATE_STOP_CHECK_INTERVAL == 0
+                and stop_event.is_set()
+            ):
+                raise _BackfillAbortedError("History validation aborted by stop_event")
             if not isinstance(raw, Mapping):
                 val = validate_ohlcv_bar(raw, is_closed=False, now_utc=eff_now)
                 issues.append(
@@ -188,6 +223,35 @@ class HistoryBackfillService:
 
         return valid_bars, issues
 
+    async def _validate_and_quarantine_offloop(
+        self,
+        page_result: PaginatedBarsResult,
+        *,
+        source_tf: str,
+        eff_now: int,
+        eff_root: str | None,
+        interval_start: int,
+        interval_end: int,
+        redaction_secrets: Iterable[str] = (),
+        stop_event: threading.Event | None = None,
+    ) -> tuple[list[OHLCVBar], list[QualityIssueInput]]:
+        try:
+            return await _await_thread_joined(
+                lambda: asyncio.to_thread(
+                    self._validate_and_quarantine,
+                    page_result,
+                    source_tf=source_tf,
+                    eff_now=eff_now,
+                    eff_root=eff_root,
+                    interval_start=interval_start,
+                    interval_end=interval_end,
+                    redaction_secrets=redaction_secrets,
+                    stop_event=stop_event,
+                )
+            )
+        except _BackfillAbortedError as exc:
+            raise asyncio.CancelledError("History validation aborted") from exc
+
     async def sync_and_read_bars(
         self,
         *,
@@ -202,8 +266,10 @@ class HistoryBackfillService:
         root_symbol: str | None = None,
         now_utc: int | None = None,
         allow_upstream: bool = True,
+        stop_event: threading.Event | None = None,
     ) -> HistoryQueryResult:
         """Backfill missing closed intervals, preserve provisional tail, and read bars."""
+        _check_backfill_stop(stop_event)
         validate_query_timestamp(start_ts, "start_ts")
         validate_query_timestamp(end_ts, "end_ts")
         if start_ts >= end_ts:
@@ -219,7 +285,10 @@ class HistoryBackfillService:
             validate_resample_path(source_tf, tf)
 
         source_key = StorageDatasetKey("topstepx", bool(live), contract_id, source_tf)
-        dataset_meta = await self._sqlite.get_dataset_metadata(source_key)
+        dataset_meta = await _await_thread_joined(
+            lambda: self._sqlite.get_dataset_metadata(source_key)
+        )
+        _check_backfill_stop(stop_event)
         stored_root = dataset_meta["root_symbol"] if dataset_meta else None
         eff_root = validate_root_symbol(
             contract_id,
@@ -240,10 +309,15 @@ class HistoryBackfillService:
         )
 
         missing_closed = (
-            await self._sqlite.compute_missing_ranges(source_key, fetch_start, closed_horizon)
+            await _await_thread_joined(
+                lambda: self._sqlite.compute_missing_ranges(
+                    source_key, fetch_start, closed_horizon
+                )
+            )
             if closed_horizon > fetch_start
             else []
         )
+        _check_backfill_stop(stop_event)
         need_live_tail = bool(include_partial and fetch_end > closed_horizon)
 
         if (missing_closed or need_live_tail) and not allow_upstream:
@@ -256,6 +330,7 @@ class HistoryBackfillService:
 
         with self._rest.redaction_scope() as redaction_scope:
             for r_start, r_end in missing_closed:
+                _check_backfill_stop(stop_event)
                 page_res = await self._rest.retrieve_bars_paginated(
                     contract_id=contract_id,
                     live=bool(live),
@@ -266,7 +341,8 @@ class HistoryBackfillService:
                     root_symbol=eff_root,
                 )
                 upstream_requests += page_res.pages_fetched
-                valid_bars, issues = self._validate_and_quarantine(
+                _check_backfill_stop(stop_event)
+                valid_bars, issues = await self._validate_and_quarantine_offloop(
                     page_res,
                     source_tf=source_tf,
                     eff_now=eff_now,
@@ -274,16 +350,24 @@ class HistoryBackfillService:
                     interval_start=r_start,
                     interval_end=r_end,
                     redaction_secrets=redaction_scope.secrets(),
+                    stop_event=stop_event,
                 )
 
-                await self._parquet.upsert_bars(
-                    source_key,
-                    valid_bars,
-                    root_symbol=eff_root,
-                    now_utc=eff_now,
+                _check_backfill_stop(stop_event)
+                await _await_thread_joined(
+                    lambda valid_bars=valid_bars: self._parquet.upsert_bars(
+                        source_key,
+                        valid_bars,
+                        root_symbol=eff_root,
+                        now_utc=eff_now,
+                    )
                 )
                 if issues:
-                    await self._sqlite.record_quality_issues(source_key, issues)
+                    await _await_thread_joined(
+                        lambda issues=issues: self._sqlite.record_quality_issues(
+                            source_key, issues
+                        )
+                    )
 
                 q_count = len(issues)
                 total_quarantined += q_count
@@ -293,14 +377,18 @@ class HistoryBackfillService:
                     any_provider_gap = True
 
                 if q_count > 0:
-                    await self._sqlite.record_coverage(
-                        source_key,
-                        r_start,
-                        r_end,
-                        status="CORRUPTED",
-                        quarantined_count=q_count,
-                        truncated=page_res.truncated,
-                        provider_gap=page_res.provider_gap,
+                    await _await_thread_joined(
+                        lambda r_start=r_start, r_end=r_end, q_count=q_count, page_res=page_res: (
+                            self._sqlite.record_coverage(
+                                source_key,
+                                r_start,
+                                r_end,
+                                status="CORRUPTED",
+                                quarantined_count=q_count,
+                                truncated=page_res.truncated,
+                                provider_gap=page_res.provider_gap,
+                            )
+                        )
                     )
                 elif page_res.truncated:
                     earliest_valid_ts = min(b.time for b in valid_bars) if valid_bars else None
@@ -309,36 +397,50 @@ class HistoryBackfillService:
                         and r_start < earliest_valid_ts < r_end
                         and not page_res.provider_gap
                     ):
-                        await self._sqlite.record_coverage(
-                            source_key,
-                            r_start,
-                            earliest_valid_ts,
-                            status="TRUNCATED",
-                            truncated=True,
+                        await _await_thread_joined(
+                            lambda r_start=r_start, earliest_valid_ts=earliest_valid_ts: (
+                                self._sqlite.record_coverage(
+                                    source_key,
+                                    r_start,
+                                    earliest_valid_ts,
+                                    status="TRUNCATED",
+                                    truncated=True,
+                                )
+                            )
                         )
-                        await self._sqlite.record_coverage(
-                            source_key,
-                            earliest_valid_ts,
-                            r_end,
-                            status="COMPLETE",
-                            heal_existing=True,
+                        await _await_thread_joined(
+                            lambda earliest_valid_ts=earliest_valid_ts, r_end=r_end: (
+                                self._sqlite.record_coverage(
+                                    source_key,
+                                    earliest_valid_ts,
+                                    r_end,
+                                    status="COMPLETE",
+                                    heal_existing=True,
+                                )
+                            )
                         )
                     else:
-                        await self._sqlite.record_coverage(
+                        await _await_thread_joined(
+                            lambda r_start=r_start, r_end=r_end, page_res=page_res: (
+                                self._sqlite.record_coverage(
+                                    source_key,
+                                    r_start,
+                                    r_end,
+                                    status="TRUNCATED",
+                                    truncated=True,
+                                    provider_gap=page_res.provider_gap,
+                                )
+                            )
+                        )
+                elif page_res.provider_gap:
+                    await _await_thread_joined(
+                        lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
                             source_key,
                             r_start,
                             r_end,
-                            status="TRUNCATED",
-                            truncated=True,
-                            provider_gap=page_res.provider_gap,
+                            status="PROVIDER_GAP",
+                            provider_gap=True,
                         )
-                elif page_res.provider_gap:
-                    await self._sqlite.record_coverage(
-                        source_key,
-                        r_start,
-                        r_end,
-                        status="PROVIDER_GAP",
-                        provider_gap=True,
                     )
                 else:
                     first_open = first_bucket_open_at_or_after(r_start, source_tf)
@@ -349,26 +451,31 @@ class HistoryBackfillService:
                     )
                     if not has_in_range_bar and expects_in_range_bar:
                         any_provider_gap = True
-                        await self._sqlite.record_coverage(
-                            source_key,
-                            r_start,
-                            r_end,
-                            status="PROVIDER_GAP",
-                            provider_gap=True,
+                        await _await_thread_joined(
+                            lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
+                                source_key,
+                                r_start,
+                                r_end,
+                                status="PROVIDER_GAP",
+                                provider_gap=True,
+                            )
                         )
                     else:
-                        await self._sqlite.record_coverage(
-                            source_key,
-                            r_start,
-                            r_end,
-                            status="COMPLETE",
-                            heal_existing=True,
+                        await _await_thread_joined(
+                            lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
+                                source_key,
+                                r_start,
+                                r_end,
+                                status="COMPLETE",
+                                heal_existing=True,
+                            )
                         )
 
             tail_truncated = False
             tail_provider_gap = False
             tail_quarantined = 0
             if need_live_tail:
+                _check_backfill_stop(stop_event)
                 tail_start = max(fetch_start, closed_horizon)
                 tail_res = await self._rest.retrieve_bars_paginated(
                     contract_id=contract_id,
@@ -380,7 +487,8 @@ class HistoryBackfillService:
                     root_symbol=eff_root,
                 )
                 upstream_requests += tail_res.pages_fetched
-                valid_tail, tail_issues = self._validate_and_quarantine(
+                _check_backfill_stop(stop_event)
+                valid_tail, tail_issues = await self._validate_and_quarantine_offloop(
                     tail_res,
                     source_tf=source_tf,
                     eff_now=eff_now,
@@ -388,23 +496,35 @@ class HistoryBackfillService:
                     interval_start=tail_start,
                     interval_end=fetch_end,
                     redaction_secrets=redaction_scope.secrets(),
+                    stop_event=stop_event,
                 )
-                await self._parquet.upsert_bars(
-                    source_key,
-                    valid_tail,
-                    root_symbol=eff_root,
-                    now_utc=eff_now,
+                _check_backfill_stop(stop_event)
+                await _await_thread_joined(
+                    lambda valid_tail=valid_tail: self._parquet.upsert_bars(
+                        source_key,
+                        valid_tail,
+                        root_symbol=eff_root,
+                        now_utc=eff_now,
+                    )
                 )
                 if tail_issues:
-                    await self._sqlite.record_quality_issues(source_key, tail_issues)
-                    await self._sqlite.record_coverage(
-                        source_key,
-                        tail_start,
-                        fetch_end,
-                        status="CORRUPTED",
-                        quarantined_count=len(tail_issues),
-                        truncated=tail_res.truncated,
-                        provider_gap=tail_res.provider_gap,
+                    await _await_thread_joined(
+                        lambda tail_issues=tail_issues: self._sqlite.record_quality_issues(
+                            source_key, tail_issues
+                        )
+                    )
+                    await _await_thread_joined(
+                        lambda tail_start=tail_start, tail_issues=tail_issues, tail_res=tail_res: (
+                            self._sqlite.record_coverage(
+                                source_key,
+                                tail_start,
+                                fetch_end,
+                                status="CORRUPTED",
+                                quarantined_count=len(tail_issues),
+                                truncated=tail_res.truncated,
+                                provider_gap=tail_res.provider_gap,
+                            )
+                        )
                     )
 
                 tail_quarantined = len(tail_issues)
@@ -414,68 +534,86 @@ class HistoryBackfillService:
                 any_truncated = any_truncated or tail_truncated
                 any_provider_gap = any_provider_gap or tail_provider_gap
 
+            _check_backfill_stop(stop_event)
             resample_issues = []
             if is_resampled:
-                resample_res = await self._parquet.resample_with_issues(
-                    source_key,
-                    tf,
-                    start_ts=start_ts,
-                    end_ts=end_ts,
-                    include_provisional=include_partial,
-                    now_utc=eff_now,
-                    root_symbol=eff_root,
-                    limit=limit,
+                resample_res = await _await_thread_joined(
+                    lambda: self._parquet.resample_with_issues(
+                        source_key,
+                        tf,
+                        start_ts=start_ts,
+                        end_ts=end_ts,
+                        include_provisional=include_partial,
+                        now_utc=eff_now,
+                        root_symbol=eff_root,
+                        limit=limit,
+                    )
                 )
                 bars = resample_res.bars
                 resample_issues = resample_res.issues
                 if resample_issues:
                     target_key = StorageDatasetKey("topstepx", bool(live), contract_id, tf)
                     scope_secrets = redaction_scope.secrets()
-                    await self._sqlite.record_quality_issues(
-                        target_key,
-                        [
-                            QualityIssueInput(
-                                bar_time=issue.bar_time,
-                                interval_start=issue.interval_start,
-                                interval_end=issue.interval_end,
-                                issue_code=issue.issue_code,
-                                detail=self._redact(issue.detail, scope_secrets),
-                                raw_payload=self._redact(issue.raw_payload, scope_secrets)[:2048],
+                    resamp_q_inputs = [
+                        QualityIssueInput(
+                            bar_time=issue.bar_time,
+                            interval_start=issue.interval_start,
+                            interval_end=issue.interval_end,
+                            issue_code=issue.issue_code,
+                            detail=self._redact(issue.detail, scope_secrets),
+                            raw_payload=self._redact(issue.raw_payload, scope_secrets)[:2048],
+                        )
+                        for issue in resample_issues
+                    ]
+                    await _await_thread_joined(
+                        lambda target_key=target_key, resamp_q_inputs=resamp_q_inputs: (
+                            self._sqlite.record_quality_issues(
+                                target_key,
+                                resamp_q_inputs,
+                                deduplicate=True,
                             )
-                            for issue in resample_issues
-                        ],
-                        deduplicate=True,
+                        )
                     )
                     for issue in resample_issues:
-                        await self._sqlite.record_coverage(
-                            target_key,
-                            issue.interval_start,
-                            issue.interval_end,
-                            status="CORRUPTED",
-                            quarantined_count=1,
+                        await _await_thread_joined(
+                            lambda target_key=target_key, issue=issue: (
+                                self._sqlite.record_coverage(
+                                    target_key,
+                                    issue.interval_start,
+                                    issue.interval_end,
+                                    status="CORRUPTED",
+                                    quarantined_count=1,
+                                )
+                            )
                         )
                     total_quarantined += len(resample_issues)
             else:
-                bars = await self._parquet.read_bars(
-                    source_key,
-                    start_ts=start_ts,
-                    end_ts=end_ts,
-                    include_provisional=include_partial,
-                    limit=limit,
+                bars = await _await_thread_joined(
+                    lambda: self._parquet.read_bars(
+                        source_key,
+                        start_ts=start_ts,
+                        end_ts=end_ts,
+                        include_provisional=include_partial,
+                        limit=limit,
+                    )
                 )
 
         has_resample_issues = bool(resample_issues)
         if fetch_end <= closed_horizon:
             is_complete = (
                 not has_resample_issues
-                and await self._sqlite.is_interval_complete(source_key, fetch_start, fetch_end)
+                and await _await_thread_joined(
+                    lambda: self._sqlite.is_interval_complete(source_key, fetch_start, fetch_end)
+                )
             )
         else:
             is_complete = (
                 not has_resample_issues
                 and closed_horizon > fetch_start
-                and await self._sqlite.is_interval_complete(
-                    source_key, fetch_start, closed_horizon
+                and await _await_thread_joined(
+                    lambda: self._sqlite.is_interval_complete(
+                        source_key, fetch_start, closed_horizon
+                    )
                 )
                 and not tail_truncated
                 and not tail_provider_gap
