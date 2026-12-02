@@ -2566,3 +2566,361 @@ async def test_sqlite_batch_rollback_mid_transaction_before_commit(
         assert page.total_count == 0
     finally:
         sqlite_store.close()
+
+
+async def test_coalesce_upgrades_queued_backfill_false_to_true_even_when_queue_full(
+    tmp_path: Path,
+) -> None:
+    """Contract: 4-field coalescing upgrades QUEUED backfill=False->True even at max_queued_jobs.
+
+    Defect caught: Including backfill in the coalescing key or blocking backfill=True behind a
+    QUEUED backfill=False request with 429 when max_queued_jobs=1 (P1-002).
+    """
+    cid = "CON.F.US.MES.Z26"
+    t0 = _et_ts(2026, 11, 2, 18, 0)
+    template_405m = _closed_series(start_ts=t0, tf="405m", count=10, base_price=6000.0)
+    b3_t = template_405m[3].time
+    _, b3_end = bucket_bounds(b3_t, "405m", root_symbol="MES")
+    trig_135_open = first_bucket_open_at_or_after(b3_end, "135m")
+    _, trig_135_end = bucket_bounds(trig_135_open, "135m", root_symbol="MES")
+
+    bars_15m: list[OHLCVBar] = []
+    for idx, b405 in enumerate(template_405m):
+        _, b405_end = bucket_bounds(b405.time, "405m", root_symbol="MES")
+        if idx == 2:
+            o_val, h_val, l_val, c_val = 6010.0, 6012.0, 5995.0, 5998.0
+        elif idx == 3:
+            o_val, h_val, l_val, c_val = 5999.0, 6022.0, 5998.0, 6020.0
+        else:
+            o_val, c_val = 6015.0, 6017.0 + (idx % 3) * 0.5
+            h_val, l_val = c_val + 1.5, o_val - 1.0
+
+        cur_15 = b405.time
+        sub_opens: list[int] = []
+        while cur_15 < b405_end:
+            s_open, s_end = bucket_bounds(cur_15, "15m", root_symbol="MES")
+            if has_open_session_in_range(s_open, s_end, root_symbol="MES"):
+                sub_opens.append(s_open)
+            cur_15 = s_end
+
+        for s_idx, s_open in enumerate(sub_opens):
+            if trig_135_open <= s_open < trig_135_end:
+                sub_o = 6010.0 if s_idx == 0 else 6011.0
+                sub_c = 6012.0 if s_open + 900 >= trig_135_end else 6010.5
+                sub_l = 6007.5 if s_open == trig_135_open else 6010.0
+                sub_h = 6014.0
+            else:
+                sub_o = o_val if s_idx == 0 else (o_val + c_val) / 2.0
+                sub_c = c_val if s_idx == len(sub_opens) - 1 else (o_val + c_val) / 2.0
+                sub_h, sub_l = h_val, l_val
+            bars_15m.append(_bar(s_open, sub_o, sub_h, sub_l, sub_c, volume=100.0))
+
+    now_ts = bars_15m[-1].time + 1800
+
+    async with _async_client(tmp_path) as (client, app):
+        csrf = await _login(client)
+        parquet_store: ParquetStore = app.state.parquet_store
+        sqlite_store: SqliteStore = app.state.sqlite_store
+        orig_svc: Bt7hDatasetService = app.state.bt7h_dataset_service
+        await orig_svc.stop()
+
+        sync_calls: list[int] = []
+
+        class _StubHistory:
+            async def sync_and_read_bars(
+                self,
+                *,
+                contract_id: str,
+                live: bool,
+                timeframe: str,
+                start_ts: int,
+                end_ts: int,
+                include_partial: bool = False,
+                root_symbol: str | None = None,
+                now_utc: int | None = None,
+                allow_upstream: bool = True,
+            ) -> HistoryQueryResult:
+                sync_calls.append(start_ts)
+                in_slice = [b for b in bars_15m if start_ts <= b.time <= end_ts]
+                key = StorageDatasetKey("topstepx", live, contract_id, "15m")
+                await parquet_store.upsert_bars(
+                    key, in_slice, root_symbol=root_symbol, now_utc=now_utc
+                )
+                return HistoryQueryResult(
+                    key=key,
+                    timeframe="15m",
+                    root_symbol=root_symbol or "MES",
+                    bars=in_slice,
+                    is_complete=True,
+                    truncated=False,
+                    provider_gap=False,
+                    quarantined_count=0,
+                    upstream_requests=1,
+                )
+
+        bounded_svc = Bt7hDatasetService(
+            app.state.settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            history_service=cast(Any, _StubHistory()),
+            clock=lambda: now_ts,
+            max_queued_jobs=1,
+        )
+        # Leave dispatcher stopped initially so job stays QUEUED and queue is full (1/1).
+        app.state.bt7h_dataset_service = bounded_svc
+        try:
+            r1 = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": trig_135_open,
+                    "end_ts": trig_135_end,
+                    "backfill": False,
+                },
+            )
+            assert r1.status_code == 202
+            j1 = r1.json()
+            assert j1["status"] == "QUEUED"
+            assert j1["backfill"] is False
+            assert j1["coalesced_count"] == 0
+
+            # A distinct window hits 429, proving queue is genuinely at capacity.
+            r_other = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": trig_135_open - 8100,
+                    "end_ts": trig_135_end,
+                    "backfill": False,
+                },
+            )
+            assert r_other.status_code == 429
+
+            # Same 4-field key with backfill=True coalesces to job_id and upgrades backfill=True!
+            r2 = await client.post(
+                "/api/bt7h/scan",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": cid,
+                    "live_mode": False,
+                    "start_ts": trig_135_open,
+                    "end_ts": trig_135_end,
+                    "backfill": True,
+                },
+            )
+            assert r2.status_code == 202
+            j2 = r2.json()
+            assert j2["job_id"] == j1["job_id"]
+            assert j2["status"] == "QUEUED"
+            assert j2["backfill"] is True
+            assert j2["coalesced_count"] == 1
+
+            # Start dispatcher and verify the upgraded backfill=True executes on empty cache.
+            await bounded_svc.start()
+            final_job: dict[str, Any] = {}
+            for _ in range(100):
+                poll = await client.get(f"/api/bt7h/scan/{j1['job_id']}")
+                assert poll.status_code == 200
+                final_job = poll.json()
+                if final_job["status"] in {"COMPLETED", "FAILED"}:
+                    break
+                await asyncio.sleep(0.02)
+
+            assert final_job["status"] == "COMPLETED"
+            assert final_job["backfill"] is True
+            assert len(sync_calls) == 1
+            assert sync_calls[0] == DEFAULT_MIN_BAR_TIMESTAMP
+            assert final_job["events_detected"] == 1
+            assert final_job["events_inserted"] == 1
+        finally:
+            await bounded_svc.stop()
+            app.state.bt7h_dataset_service = orig_svc
+
+
+async def test_timeout_and_stop_join_stalled_sqlite_coverage_and_history_backfill_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Deadline timeout & stop() join in-flight coverage and backfill to_thread readers.
+
+    Defect caught: Raw asyncio.wait_for returning while sqlite_store.get_coverage_intervals or
+    history_service.sync_and_read_bars threads are still active or holding SQLite locks (P1-001).
+    """
+    cid = "CON.F.US.MES.Z26"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    try:
+        t0 = _et_ts(2026, 11, 2, 18, 0)
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=10, base_price=6014.0)
+        now_ts = bars_135m[-1].time + 9000
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", False, cid, "135m"),
+            bars_135m,
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+
+        # Part A: Stall SqliteStore._get_coverage_intervals_sync inside asyncio.to_thread.
+        orig_cov_sync = sqlite_store._get_coverage_intervals_sync
+        cov_entered = threading.Event()
+        cov_exited = threading.Event()
+        stall_cov = True
+
+        def _slow_cov_sync(key: StorageDatasetKey) -> Any:
+            nonlocal stall_cov
+            if stall_cov:
+                stall_cov = False
+                cov_entered.set()
+                try:
+                    time.sleep(0.14)
+                    return orig_cov_sync(key)
+                finally:
+                    cov_exited.set()
+            return orig_cov_sync(key)
+
+        monkeypatch.setattr(sqlite_store, "_get_coverage_intervals_sync", _slow_cov_sync)
+
+        svc_timeout = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+            job_timeout_sec=0.05,
+        )
+        await svc_timeout.start()
+        try:
+            j_cov_to = svc_timeout.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[0].time,
+                end_ts=bars_135m[-1].time,
+            )
+            for _ in range(100):
+                if j_cov_to.status in {"COMPLETED", "FAILED"}:
+                    break
+                await asyncio.sleep(0.01)
+            assert j_cov_to.status == "FAILED"
+            assert cov_entered.is_set()
+            assert cov_exited.is_set()
+
+            # Stall coverage read again, then stop() before it finishes -> must join thread.
+            cov_entered.clear()
+            cov_exited.clear()
+            stall_cov = True
+            svc_timeout._job_timeout_sec = 5.0
+            j_cov_stop = svc_timeout.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[0].time,
+                end_ts=bars_135m[-1].time,
+            )
+            for _ in range(100):
+                if cov_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert cov_entered.is_set()
+            assert not cov_exited.is_set()
+            await svc_timeout.stop()
+            assert cov_exited.is_set()
+            assert j_cov_stop.status == "FAILED"
+        finally:
+            await svc_timeout.stop()
+
+        # Part B: Stall HistoryService.sync_and_read_bars inside asyncio.to_thread.
+        hist_entered = threading.Event()
+        hist_exited = threading.Event()
+        stall_hist = True
+
+        class _SlowThreadHistory:
+            async def sync_and_read_bars(
+                self,
+                *,
+                contract_id: str,
+                live: bool,
+                timeframe: str,
+                start_ts: int,
+                end_ts: int,
+                include_partial: bool = False,
+                root_symbol: str | None = None,
+                now_utc: int | None = None,
+                allow_upstream: bool = True,
+            ) -> HistoryQueryResult:
+                key = StorageDatasetKey("topstepx", live, contract_id, timeframe)
+
+                def _blocking_fetch() -> HistoryQueryResult:
+                    nonlocal stall_hist
+                    if stall_hist:
+                        stall_hist = False
+                        hist_entered.set()
+                        try:
+                            time.sleep(0.14)
+                        finally:
+                            hist_exited.set()
+                    return HistoryQueryResult(
+                        key=key,
+                        timeframe=timeframe,
+                        root_symbol=root_symbol or "MES",
+                        bars=[],
+                        is_complete=True,
+                        truncated=False,
+                        provider_gap=False,
+                        quarantined_count=0,
+                        upstream_requests=1,
+                    )
+
+                return await asyncio.to_thread(_blocking_fetch)
+
+        svc_hist = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            history_service=cast(Any, _SlowThreadHistory()),
+            clock=lambda: now_ts,
+            job_timeout_sec=0.05,
+        )
+        await svc_hist.start()
+        try:
+            j_hist_to = svc_hist.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[0].time,
+                end_ts=bars_135m[-1].time,
+                backfill=True,
+            )
+            for _ in range(100):
+                if j_hist_to.status in {"COMPLETED", "FAILED"}:
+                    break
+                await asyncio.sleep(0.01)
+            assert j_hist_to.status == "FAILED"
+            assert hist_entered.is_set()
+            assert hist_exited.is_set()
+
+            hist_entered.clear()
+            hist_exited.clear()
+            stall_hist = True
+            svc_hist._job_timeout_sec = 5.0
+            j_hist_stop = svc_hist.submit_scan_job(
+                contract_id=cid,
+                live_mode=False,
+                start_ts=bars_135m[0].time,
+                end_ts=bars_135m[-1].time,
+                backfill=True,
+            )
+            for _ in range(100):
+                if hist_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert hist_entered.is_set()
+            assert not hist_exited.is_set()
+            await svc_hist.stop()
+            assert hist_exited.is_set()
+            assert j_hist_stop.status == "FAILED"
+        finally:
+            await svc_hist.stop()
+    finally:
+        sqlite_store.close()

@@ -1155,7 +1155,7 @@ class Bt7hDatasetService:
             )
         )
 
-        # Coalesce duplicate active (QUEUED/RUNNING) jobs before enforcing queue capacity.
+        # Coalesce duplicate active (QUEUED/RUNNING) jobs on the 4-field key.
         for existing in self._jobs.values():
             if existing.status not in {"QUEUED", "RUNNING"}:
                 continue
@@ -1164,8 +1164,9 @@ class Bt7hDatasetService:
                 and existing.live_mode == clean_live
                 and existing.start_ts == safe_start
                 and existing.end_ts == safe_end
-                and (existing.backfill == clean_backfill or existing.backfill)
             ):
+                if clean_backfill and not existing.backfill and existing.status == "QUEUED":
+                    existing.backfill = True
                 existing.coalesced_count += 1
                 return existing
 
@@ -1221,38 +1222,37 @@ class Bt7hDatasetService:
         start_ts: int,
         end_ts: int,
         limit: int,
+        stop_event: threading.Event | None = None,
         deadline_monotonic: float | None = None,
     ) -> list[OHLCVBar]:
         if start_ts > end_ts:
             return []
-        coro = self._parquet.read_bars(
-            key,
-            start_ts=start_ts,
-            end_ts=end_ts,
-            include_provisional=False,
-            limit=limit,
+        eff_stop = stop_event or threading.Event()
+        return await _run_cancellable_awaitable(
+            lambda: self._parquet.read_bars(
+                key,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                include_provisional=False,
+                limit=limit,
+            ),
+            stop_event=eff_stop,
+            deadline_monotonic=deadline_monotonic,
         )
-        if deadline_monotonic is not None:
-            rem = deadline_monotonic - asyncio.get_running_loop().time()
-            if rem <= 0.0:
-                raise TimeoutError("BT_7H data load exceeded deadline")
-            return await asyncio.wait_for(coro, timeout=rem)
-        return await coro
 
     async def _read_defective_ranges(
         self,
         key: StorageDatasetKey,
         *,
+        stop_event: threading.Event | None = None,
         deadline_monotonic: float | None = None,
     ) -> tuple[list[tuple[int, int]], bool]:
-        coro = self._sqlite.get_coverage_intervals(key)
-        if deadline_monotonic is not None:
-            rem = deadline_monotonic - asyncio.get_running_loop().time()
-            if rem <= 0.0:
-                raise TimeoutError("BT_7H coverage load exceeded deadline")
-            cov_rows = await asyncio.wait_for(coro, timeout=rem)
-        else:
-            cov_rows = await coro
+        eff_stop = stop_event or threading.Event()
+        cov_rows = await _run_cancellable_awaitable(
+            lambda: self._sqlite.get_coverage_intervals(key),
+            stop_event=eff_stop,
+            deadline_monotonic=deadline_monotonic,
+        )
         defective = [
             (cov.start_ts, cov.end_ts)
             for cov in cov_rows
@@ -1340,6 +1340,7 @@ class Bt7hDatasetService:
         dict[str, Any],
         bool,
     ]:
+        eff_stop = stop_event or threading.Event()
         tfs_to_read = ("1m", "5m", "15m", "45m", "135m", "405m")
         raw_by_tf: dict[str, list[OHLCVBar]] = {}
         defective_by_tf: dict[str, list[tuple[int, int]]] = {}
@@ -1352,13 +1353,14 @@ class Bt7hDatasetService:
                 ("15m", self._max_15m_bars),
                 ("1m", self._max_15m_bars * 15),
             ):
-                _check_stop(stop_event)
+                _check_stop(eff_stop)
                 key = StorageDatasetKey("topstepx", live_mode, contract_id, check_tf)
                 target_bars = await self._read_bounded_slice(
                     key,
                     start_ts=target_start_ts,
                     end_ts=target_end_ts,
                     limit=max_allowed + 1,
+                    stop_event=eff_stop,
                     deadline_monotonic=deadline_monotonic,
                 )
                 if len(target_bars) > max_allowed:
@@ -1370,7 +1372,7 @@ class Bt7hDatasetService:
 
         # 2. Load canonical HTF history (405m/135m/45m) from earliest cache timestamp (P1-001).
         for tf in ("405m", "135m", "45m"):
-            _check_stop(stop_event)
+            _check_stop(eff_stop)
             key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
             read_limit = self._tf_read_limit(tf)
             cap = read_limit - 1
@@ -1379,6 +1381,7 @@ class Bt7hDatasetService:
                 start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
                 end_ts=horizon_close_utc,
                 limit=read_limit,
+                stop_event=eff_stop,
                 deadline_monotonic=deadline_monotonic,
             )
             if len(bars) > cap:
@@ -1386,7 +1389,9 @@ class Bt7hDatasetService:
                 prefix_truncated = True
             raw_by_tf[tf] = bars
             defective, has_trunc = await self._read_defective_ranges(
-                key, deadline_monotonic=deadline_monotonic
+                key,
+                stop_event=eff_stop,
+                deadline_monotonic=deadline_monotonic,
             )
             defective_by_tf[tf] = defective
             if has_trunc and tf == "405m":
@@ -1394,7 +1399,7 @@ class Bt7hDatasetService:
 
         # 3. Load LTF bars (15m/5m/1m), keeping target+horizon intact when capping prefix.
         for tf in ("15m", "5m", "1m"):
-            _check_stop(stop_event)
+            _check_stop(eff_stop)
             key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
             read_limit = self._tf_read_limit(tf)
             cap = read_limit - 1
@@ -1407,6 +1412,7 @@ class Bt7hDatasetService:
                         start_ts=target_start_ts,
                         end_ts=target_end_ts,
                         limit=read_limit,
+                        stop_event=eff_stop,
                         deadline_monotonic=deadline_monotonic,
                     )
                 )
@@ -1416,6 +1422,7 @@ class Bt7hDatasetService:
                         start_ts=target_end_ts + 1,
                         end_ts=horizon_close_utc,
                         limit=read_limit,
+                        stop_event=eff_stop,
                         deadline_monotonic=deadline_monotonic,
                     )
                     if horizon_close_utc > target_end_ts
@@ -1427,6 +1434,7 @@ class Bt7hDatasetService:
                         start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
                         end_ts=target_start_ts - 1,
                         limit=read_limit,
+                        stop_event=eff_stop,
                         deadline_monotonic=deadline_monotonic,
                     )
                     if target_start_ts > DEFAULT_MIN_BAR_TIMESTAMP
@@ -1446,6 +1454,7 @@ class Bt7hDatasetService:
                     start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
                     end_ts=horizon_close_utc,
                     limit=read_limit,
+                    stop_event=eff_stop,
                     deadline_monotonic=deadline_monotonic,
                 )
                 if len(bars) > cap:
@@ -1454,7 +1463,9 @@ class Bt7hDatasetService:
                 raw_by_tf[tf] = bars
 
             defective, _ = await self._read_defective_ranges(
-                key, deadline_monotonic=deadline_monotonic
+                key,
+                stop_event=eff_stop,
+                deadline_monotonic=deadline_monotonic,
             )
             defective_by_tf[tf] = defective
 
@@ -1465,8 +1476,6 @@ class Bt7hDatasetService:
         for src_tf in ("1m", "5m"):
             if defective_by_tf[src_tf]:
                 flags[f"defective_{src_tf}_source_coverage"] = True
-
-        eff_stop = stop_event or threading.Event()
 
         def _filter_and_merge_sync() -> dict[str, list[OHLCVBar]]:
             clean_by_tf: dict[str, list[OHLCVBar]] = {}
@@ -1565,24 +1574,24 @@ class Bt7hDatasetService:
 
         backfill_truncated = False
         if backfill:
-            if self._history_service is None:
+            history_svc = self._history_service
+            if history_svc is None:
                 raise RuntimeError("HistoryBackfillService is not configured for backfill=True")
-            rem = eff_deadline - loop.time()
-            if rem <= 0.0:
-                raise TimeoutError("Historical scan timed out before backfill")
-            backfill_res = await asyncio.wait_for(
-                self._history_service.sync_and_read_bars(
+            backfill_end = max(end_ts, max_horizon_end)
+            backfill_res = await _run_cancellable_awaitable(
+                lambda: history_svc.sync_and_read_bars(
                     contract_id=contract_id,
                     live=live_mode,
                     timeframe="15m",
                     start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
-                    end_ts=max(end_ts, max_horizon_end),
+                    end_ts=backfill_end,
                     include_partial=False,
                     root_symbol=root_symbol,
                     now_utc=now_utc,
                     allow_upstream=True,
                 ),
-                timeout=rem,
+                stop_event=eff_stop,
+                deadline_monotonic=eff_deadline,
             )
             if bool(getattr(backfill_res, "truncated", False)):
                 backfill_truncated = True
