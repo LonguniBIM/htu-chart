@@ -134,12 +134,12 @@ def classify_ny_research_session_bucket(ts_utc: int) -> BT7HSessionBucket:
     return "NY_PM"
 
 
-def classify_bt7h_135m_case(
+def _matching_bt7h_135m_cases(
     zone: BT7HZone,
     prev_135m: OHLCVBar,
     curr_135m: OHLCVBar,
-) -> BT7HCaseType | None:
-    """Classify closed 135m revert against an eligible BT_7H zone across Cases 1-4."""
+) -> tuple[BT7HCaseType, ...]:
+    """Evaluate all four BT_7H Case 1-4 predicates independently without short-circuiting."""
     if not isinstance(zone, BT7HZone):
         raise ValueError("zone must be a BT7HZone")
     if not isinstance(prev_135m, OHLCVBar):
@@ -148,7 +148,7 @@ def classify_bt7h_135m_case(
         raise ValueError("curr_135m must be an OHLCVBar")
 
     if not prev_135m.is_closed or not curr_135m.is_closed:
-        return None
+        return ()
     if prev_135m.time >= curr_135m.time:
         raise ValueError(
             f"prev_135m.time ({prev_135m.time}) must be strictly < "
@@ -162,33 +162,46 @@ def classify_bt7h_135m_case(
     curr_low = float(curr_135m.low)
     curr_close = float(curr_135m.close)
 
+    matches: list[BT7HCaseType] = []
     if zone.kind == "LOW":
         opened_above_mid = (curr_open > mid) or (curr_open == mid and prev_close >= mid)
         swept_from_above = opened_above_mid and curr_low <= mid
         if swept_from_above and curr_close > mid and curr_close > curr_open:
-            return "CASE_1_SUPER_REVERSE"
+            matches.append("CASE_1_SUPER_REVERSE")
         if swept_from_above and curr_close > mid and curr_close <= curr_open:
-            return "CASE_2_STRONG_REVERSE"
+            matches.append("CASE_2_STRONG_REVERSE")
         if (prev_close < mid or curr_open < mid) and not swept_from_above and curr_close > mid:
-            return "CASE_3_MEDIUM_REVERSE"
+            matches.append("CASE_3_MEDIUM_REVERSE")
         if prev_close < mid and curr_open <= mid and curr_close > curr_open and curr_close <= mid:
-            return "CASE_4_WEAK_REVERSE"
-        return None
+            matches.append("CASE_4_WEAK_REVERSE")
+        return tuple(matches)
 
     if zone.kind == "HIGH":
         opened_below_mid = (curr_open < mid) or (curr_open == mid and prev_close <= mid)
         swept_from_below = opened_below_mid and curr_high >= mid
         if swept_from_below and curr_close < mid and curr_close < curr_open:
-            return "CASE_1_SUPER_REVERSE"
+            matches.append("CASE_1_SUPER_REVERSE")
         if swept_from_below and curr_close < mid and curr_close >= curr_open:
-            return "CASE_2_STRONG_REVERSE"
+            matches.append("CASE_2_STRONG_REVERSE")
         if (prev_close > mid or curr_open > mid) and not swept_from_below and curr_close < mid:
-            return "CASE_3_MEDIUM_REVERSE"
+            matches.append("CASE_3_MEDIUM_REVERSE")
         if prev_close > mid and curr_open >= mid and curr_close < curr_open and curr_close >= mid:
-            return "CASE_4_WEAK_REVERSE"
-        return None
+            matches.append("CASE_4_WEAK_REVERSE")
+        return tuple(matches)
 
     raise ValueError(f"Unsupported zone.kind: {zone.kind!r}")
+
+
+def classify_bt7h_135m_case(
+    zone: BT7HZone,
+    prev_135m: OHLCVBar,
+    curr_135m: OHLCVBar,
+) -> BT7HCaseType | None:
+    """Classify closed 135m revert against an eligible BT_7H zone across Cases 1-4."""
+    matches = _matching_bt7h_135m_cases(zone, prev_135m, curr_135m)
+    if len(matches) > 1:
+        raise RuntimeError(f"Overlapping BT_7H Case 1-4 predicates matched: {matches}")
+    return matches[0] if matches else None
 
 
 def compute_bt7h_event_id(

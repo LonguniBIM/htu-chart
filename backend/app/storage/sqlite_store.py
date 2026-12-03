@@ -4348,6 +4348,7 @@ class SqliteStore:
             provider, live_mode, contract_id, calculation_version,
             zone_id, bar_135m_time_utc
         ) DO UPDATE SET
+            case_type = excluded.case_type,
             observed_live = 1,
             outbox_id = COALESCE(bt7h_signal_events.outbox_id, excluded.outbox_id),
             is_first_in_zone = CASE
@@ -4885,6 +4886,60 @@ class SqliteStore:
                 if claim_row is None:
                     raise RuntimeError("Failed to read bt7h_zone_alert_claims after insert")
 
+                if (
+                    not claimed_now
+                    and safe_bar_time >= zone.activated_at_close_utc
+                    and int(claim_row["first_bar_135m_time_utc"]) < zone.activated_at_close_utc
+                ):
+                    legacy_first_event_id = str(claim_row["first_event_id"])
+                    reclaim_cursor = conn.execute(
+                        """
+                        UPDATE bt7h_zone_alert_claims
+                        SET first_event_id = ?,
+                            first_bar_135m_time_utc = ?,
+                            outbox_id = NULL,
+                            claimed_at_utc = ?
+                        WHERE id = ? AND first_bar_135m_time_utc < ?
+                        """,
+                        (
+                            clean_event_id,
+                            safe_bar_time,
+                            safe_created,
+                            int(claim_row["id"]),
+                            zone.activated_at_close_utc,
+                        ),
+                    )
+                    if reclaim_cursor.rowcount == 1:
+                        claimed_now = True
+                        conn.execute(
+                            """
+                            UPDATE bt7h_signal_events
+                            SET is_first_in_zone = 0,
+                                updated_at_utc = ?
+                            WHERE event_id = ?
+                              AND bar_135m_time_utc < ?
+                            """,
+                            (
+                                safe_created,
+                                legacy_first_event_id,
+                                zone.activated_at_close_utc,
+                            ),
+                        )
+                        claim_row = conn.execute(
+                            """
+                            SELECT id, provider, live_mode, contract_id, calculation_version,
+                                   zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
+                                   outbox_id, claimed_at_utc
+                            FROM bt7h_zone_alert_claims
+                            WHERE id = ?
+                            """,
+                            (int(claim_row["id"]),),
+                        ).fetchone()
+                        if claim_row is None:
+                            raise RuntimeError(
+                                "Failed to re-read bt7h_zone_alert_claims after reclaim"
+                            )
+
                 is_first_in_zone = str(claim_row["first_event_id"]) == clean_event_id
                 outbox_id: int | None = None
                 outbox_result: EnqueueAlertResult | None = None
@@ -5379,6 +5434,7 @@ class SqliteStore:
                             """
                             UPDATE bt7h_signal_events
                             SET observed_historical = 1,
+                                case_type = ?,
                                 quality_flags_json = ?,
                                 mfe_1bar_ticks = ?,
                                 mae_1bar_ticks = ?,
@@ -5393,6 +5449,7 @@ class SqliteStore:
                             WHERE id = ?
                             """,
                             (
+                                prepared["case_type"],
                                 merged_flags_json,
                                 *outcomes,
                                 safe_updated,

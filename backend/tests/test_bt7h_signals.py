@@ -16,6 +16,7 @@ from app.engine.bt7h_signals import (
     BT7HCaseType,
     BT7HMtfSnapshot,
     BT7HTfSnapshot,
+    _matching_bt7h_135m_cases,
     build_mtf_feature_snapshot,
     classify_bt7h_135m_case,
     classify_ny_research_session_bucket,
@@ -205,9 +206,93 @@ def test_classify_bt7h_135m_case_rejects_unclosed_bars() -> None:
     assert classify_bt7h_135m_case(zone, open_prev, closed_curr) is None
 
 
+def _assert_low_regime_invariants(
+    result: BT7HCaseType | None,
+    *,
+    mid: float,
+    prev_close: float,
+    curr_open: float,
+    curr_low: float,
+    curr_close: float,
+) -> None:
+    if result == "CASE_1_SUPER_REVERSE":
+        assert curr_close > mid
+        assert curr_close > curr_open
+        assert curr_low <= mid
+        assert curr_open >= mid
+        if curr_open == mid:
+            assert prev_close >= mid
+    elif result == "CASE_2_STRONG_REVERSE":
+        assert curr_close > mid
+        assert curr_close <= curr_open
+        assert curr_low <= mid
+        assert curr_open >= mid
+        if curr_open == mid:
+            assert prev_close >= mid
+    elif result == "CASE_3_MEDIUM_REVERSE":
+        assert curr_close > mid
+        assert prev_close < mid or curr_open < mid
+        if curr_open > mid:
+            assert curr_low > mid
+    elif result == "CASE_4_WEAK_REVERSE":
+        assert prev_close < mid
+        assert curr_open <= mid
+        assert curr_close > curr_open
+        assert curr_close <= mid
+    else:
+        assert result is None
+        if curr_close > mid:
+            assert prev_close >= mid and curr_open >= mid and curr_low > mid
+        else:
+            assert not (prev_close < mid and curr_open <= mid and curr_close > curr_open)
+
+
+def _assert_high_regime_invariants(
+    result: BT7HCaseType | None,
+    *,
+    mid: float,
+    prev_close: float,
+    curr_open: float,
+    curr_high: float,
+    curr_close: float,
+) -> None:
+    if result == "CASE_1_SUPER_REVERSE":
+        assert curr_close < mid
+        assert curr_close < curr_open
+        assert curr_high >= mid
+        assert curr_open <= mid
+        if curr_open == mid:
+            assert prev_close <= mid
+    elif result == "CASE_2_STRONG_REVERSE":
+        assert curr_close < mid
+        assert curr_close >= curr_open
+        assert curr_high >= mid
+        assert curr_open <= mid
+        if curr_open == mid:
+            assert prev_close <= mid
+    elif result == "CASE_3_MEDIUM_REVERSE":
+        assert curr_close < mid
+        assert prev_close > mid or curr_open > mid
+        if curr_open < mid:
+            assert curr_high < mid
+    elif result == "CASE_4_WEAK_REVERSE":
+        assert prev_close > mid
+        assert curr_open >= mid
+        assert curr_close < curr_open
+        assert curr_close >= mid
+    else:
+        assert result is None
+        if curr_close < mid:
+            assert prev_close <= mid and curr_open <= mid and curr_high < mid
+        else:
+            assert not (prev_close > mid and curr_open >= mid and curr_close < curr_open)
+
+
 def test_classify_bt7h_135m_case_exhaustive_disjointness_reachability_and_symmetry() -> None:
-    """Contract: Across a complete Cartesian grid around mid (including == mid and doji), Cases 1-4
-    are pairwise disjoint, all 4 are reachable without gaps, and HIGH mirrors LOW cleanly.
+    """Contract: Across the 525-bar Cartesian grid around mid (including == mid and doji),
+    _matching_bt7h_135m_cases returns <= 1 match per bar, classify_bt7h_135m_case satisfies
+    independent OHLC regime invariants for LOW & HIGH, all 4 cases are reachable without gaps,
+    and HIGH mirrors LOW cleanly.
 
     Defect caught: Overlapping case predicates, unreachable cases without gaps, or HIGH/LOW drift.
     """
@@ -229,45 +314,49 @@ def test_classify_bt7h_135m_case_exhaustive_disjointness_reachability_and_symmet
 
         prev_bar = _bar(t_prev, prev_close, prev_close, prev_close, prev_close, is_closed=True)
         curr_bar = _bar(t_curr, curr_open, curr_high, curr_low, curr_close, is_closed=True)
+        low_matches = _matching_bt7h_135m_cases(low_zone, prev_bar, curr_bar)
+        assert len(low_matches) <= 1
         low_res = classify_bt7h_135m_case(low_zone, prev_bar, curr_bar)
-
-        # Pairwise disjointness check across independent semantic partitions for LOW
-        opened_above = curr_open > mid or (curr_open == mid and prev_close >= mid)
-        swept_above = opened_above and curr_low <= mid
-        matches = []
-        if swept_above and curr_close > mid and curr_close > curr_open:
-            matches.append("CASE_1_SUPER_REVERSE")
-        if swept_above and curr_close > mid and curr_close <= curr_open:
-            matches.append("CASE_2_STRONG_REVERSE")
-        if (prev_close < mid or curr_open < mid) and not swept_above and curr_close > mid:
-            matches.append("CASE_3_MEDIUM_REVERSE")
-        if prev_close < mid and curr_open <= mid and curr_close > curr_open and curr_close <= mid:
-            matches.append("CASE_4_WEAK_REVERSE")
-        assert len(matches) <= 1
-        assert low_res == (matches[0] if matches else None)
+        assert low_res == (low_matches[0] if low_matches else None)
+        _assert_low_regime_invariants(
+            low_res,
+            mid=mid,
+            prev_close=prev_close,
+            curr_open=curr_open,
+            curr_low=curr_low,
+            curr_close=curr_close,
+        )
 
         # Exact algebraic reflection symmetry: reflect(x) = 2*mid - x, swap high<->low
         def _reflect(x: float) -> float:
             return 2.0 * mid - x
 
         r_prev = _reflect(prev_close)
+        r_open = _reflect(curr_open)
+        r_high = _reflect(curr_low)
+        r_low = _reflect(curr_high)
+        r_close = _reflect(curr_close)
         r_prev_bar = _bar(t_prev, r_prev, r_prev, r_prev, r_prev, is_closed=True)
-        r_curr_bar = _bar(
-            t_curr,
-            _reflect(curr_open),
-            _reflect(curr_low),
-            _reflect(curr_high),
-            _reflect(curr_close),
-            is_closed=True,
-        )
+        r_curr_bar = _bar(t_curr, r_open, r_high, r_low, r_close, is_closed=True)
+        high_matches = _matching_bt7h_135m_cases(high_zone, r_prev_bar, r_curr_bar)
+        assert len(high_matches) <= 1
         high_res = classify_bt7h_135m_case(high_zone, r_prev_bar, r_curr_bar)
+        assert high_res == (high_matches[0] if high_matches else None)
+        _assert_high_regime_invariants(
+            high_res,
+            mid=mid,
+            prev_close=r_prev,
+            curr_open=r_open,
+            curr_high=r_high,
+            curr_close=r_close,
+        )
         assert high_res == low_res
 
         if prev_close == curr_open:
             seen_low_no_gap.add(low_res)
             seen_high_no_gap.add(high_res)
 
-    assert checked > 0
+    assert checked == 525
     expected_all = {
         "CASE_1_SUPER_REVERSE",
         "CASE_2_STRONG_REVERSE",
@@ -277,6 +366,30 @@ def test_classify_bt7h_135m_case_exhaustive_disjointness_reachability_and_symmet
     }
     assert seen_low_no_gap == expected_all
     assert seen_high_no_gap == expected_all
+
+
+def test_classify_bt7h_135m_case_fails_closed_on_overlapping_predicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: classify_bt7h_135m_case raises RuntimeError if >1 case predicate matches.
+
+    Defect caught: Silently picking a higher-numbered/lower-numbered case if predicates overlap.
+    """
+    from app.engine import bt7h_signals
+
+    zone = _sample_zone("LOW", mid=6000.0)
+    t_prev = _et_ts(2026, 11, 10, 18, 0)
+    t_curr = _et_ts(2026, 11, 10, 20, 15)
+    prev_bar = _bar(t_prev, 6001, 6002, 6000, 6001, is_closed=True)
+    curr_bar = _bar(t_curr, 6001, 6004, 5999, 6003, is_closed=True)
+
+    monkeypatch.setattr(
+        bt7h_signals,
+        "_matching_bt7h_135m_cases",
+        lambda _z, _p, _c: ("CASE_1_SUPER_REVERSE", "CASE_3_MEDIUM_REVERSE"),
+    )
+    with pytest.raises(RuntimeError, match="Overlapping BT_7H Case 1-4 predicates matched"):
+        classify_bt7h_135m_case(zone, prev_bar, curr_bar)
 
 
 def test_ny_research_session_buckets_and_event_id_determinism() -> None:

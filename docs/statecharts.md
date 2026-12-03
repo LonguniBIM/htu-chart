@@ -349,14 +349,14 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
     [*] --> DETECTED: "Closed 135m bar matches mutually exclusive open-side-guarded CASE_1..CASE_4 against post-zone eligible 405m zone"
-    DETECTED --> CLAIMED_FIRST: "Live non-recovery path: INSERT OR IGNORE bt7h_zone_alert_claims wins"
-    DETECTED --> LOGGED_FOLLOWUP: "Live path: zone already claimed -> is_first_in_zone=0, outbox_id=NULL"
+    DETECTED --> CLAIMED_FIRST: "Live non-recovery path: INSERT OR IGNORE wins OR atomic reclaim replaces legacy formation claim (first_bar_135m_time_utc < zone.activated_at_close_utc)"
+    DETECTED --> LOGGED_FOLLOWUP: "Live path: valid post-zone claim already exists -> is_first_in_zone=0, outbox_id=NULL"
     DETECTED --> HIST_ENRICHED: "Historical scan: upsert_bt7h_historical_events_batch (never claims/notifies)"
-    CLAIMED_FIRST --> OUTBOX_PENDING: "Same SQLite transaction inserts alert_outbox + links outbox_id"
+    CLAIMED_FIRST --> OUTBOX_PENDING: "Same SQLite transaction demotes legacy formation event (if reclaimed), inserts alert_outbox, and links outbox_id"
     OUTBOX_PENDING --> OUTBOX_DELIVERED: "Confirmed Telegram HTTP 200 -> telegram_sent=true"
     OUTBOX_PENDING --> OUTBOX_TERMINAL: "Retries exhausted or TTL expired -> FAILED or EXPIRED"
-    LOGGED_FOLLOWUP --> HIST_ENRICHED: "Historical conflict updates observed_historical=1 & MFE/MAE only"
-    OUTBOX_DELIVERED --> HIST_ENRICHED: "Historical conflict preserves observed_live, is_first_in_zone, outbox_id"
+    LOGGED_FOLLOWUP --> HIST_ENRICHED: "Historical conflict updates observed_historical=1, case_type, & MFE/MAE only"
+    OUTBOX_DELIVERED --> HIST_ENRICHED: "Historical conflict refreshes case_type & MFE/MAE while preserving observed_live, is_first_in_zone, outbox_id"
 ```
 
 ### §10.3 Bounded Historical Scan Job Lifecycle (`Bt7hDatasetService`, `POST /api/bt7h/scan`)
@@ -375,7 +375,7 @@ stateDiagram-v2
 
 **Invariants**:
 - **Causal & Gap-Safe `405m` State + Strict Post-Zone `135m` Eligibility (`F-02`, `F-03`, `R04`, `R05`)**: Zones activate only at `activated_at_close_utc` on closed `405m` bars (`[activated_at_close_utc, invalidated_at_close_utc)`), and any missing or defective (`CORRUPTED`, `PROVIDER_GAP`, `TRUNCATED`) `405m` interval expires unverified active zones cleanly so live and historical runs agree. Both `AlertService` and `Bt7hDatasetService` filter candidate zones through `eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=curr_135m.time, bar_close_utc=trigger_close_utc)` (`activated_at_close_utc <= bar_open_utc` and `bar_close_utc < invalidated_at_close_utc`), preventing 3rd `135m` formation sub-candles and same-bar gap-invalidated zones from self-triggering, and evaluate mutually exclusive open-side-guarded `Case 1–4` rules (`classify_bt7h_135m_case`). In `ChartContextService`, closed `405m` source/direct quality checks (`_load_resampled_405m_from_source`, `_load_canonical_405m_closed_bars`) bound coverage inspection to half-open `[0, closed_405m_end)` (or `[0, min(effective_cursor, closed_405m_end))` in replay) using `latest_closed_bucket_end_utc(..., "405m", root_symbol=root_symbol)` so open forming `1m` minutes cannot falsely fail closed `405m` `BT_7H` evaluation while corrupted coverage inside `[0, q_end)` still fails closed with `DataQualityError`.
-- **Atomic 1st-per-Zone Reservation vs Non-Destructive Historical Upsert (`F-04`, `F-05`, `F-07`)**: Live `135m` signals reserve `bt7h_zone_alert_claims`, enqueue `alert_outbox`, and upsert `bt7h_signal_events` inside one SQLite transaction (`telegram_sent` derived solely from `alert_outbox.status == 'DELIVERED'`). Historical scans never write `bt7h_zone_alert_claims` or `alert_outbox` and on conflict enrich only `observed_historical = 1`, `+1/+3/+6` `MFE/MAE`, merged `quality_flags_json`, and `updated_at_utc`.
+- **Atomic 1st-per-Zone Reservation, Self-Healing Upgrade Reclaim & Non-Destructive Historical Upsert (`F-04`, `F-05`, `F-07`)**: Live `135m` signals reserve `bt7h_zone_alert_claims`, enqueue `alert_outbox`, and upsert `bt7h_signal_events` inside one SQLite transaction (`telegram_sent` derived solely from `alert_outbox.status == 'DELIVERED'`). When an upgraded database contains a legacy pre-upgrade formation-bar claim (`first_bar_135m_time_utc < zone.activated_at_close_utc`), the first post-zone retest (`bar_135m_time_utc >= zone.activated_at_close_utc`) atomically reclaims the `bt7h_zone_alert_claims` row (`WHERE id = ? AND first_bar_135m_time_utc < zone.activated_at_close_utc`), demotes the legacy formation `bt7h_signal_events` row (`is_first_in_zone = 0`), and enqueues the genuine first-touch Telegram alert without ever overwriting valid post-zone claims (`first_bar_135m_time_utc >= zone.activated_at_close_utc`). Historical scans never write `bt7h_zone_alert_claims` or `alert_outbox`, and on conflict refresh `observed_historical = 1`, `case_type`, `+1/+3/+6` `MFE/MAE`, merged `quality_flags_json`, and `updated_at_utc` while preserving `observed_live`, `is_first_in_zone`, and `outbox_id` non-destructively.
 - **Null-Safe Forward Excursions (`D-02`, `F-08`)**: `compute_forward_excursions` measures non-negative ticks from trigger `curr_135m.close` (`LOW` long, `HIGH` short) strictly across contiguous open-session clean closed `135m` bars at `+1/+3/+6`; incomplete or defective horizons remain `NULL` with `horizon_*_complete = False`.
 - **Bounded API & Formula-Safe Export (`F01`, `F-06`)**: `/api/bt7h/zones`, `/api/bt7h/events` (`limit <= 1000` JSON, `<= 10_000` CSV with `Content-Disposition: attachment` and leading `=`, `+`, `-`, `@`, `\t`, `\r` neutralization), and `/api/bt7h/scan/{job_id}` enforce `require_session`, while `POST /api/bt7h/scan` (`202 Accepted`, `429` queue full, `400` validation) enforces `require_csrf`.
 
