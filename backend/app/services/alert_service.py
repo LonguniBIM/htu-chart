@@ -724,7 +724,7 @@ class AlertService:
         if not candidate_zones:
             return []
 
-        bars_135m, flags_135m, _ = await self._load_causal_tf_bars(
+        bars_135m, flags_135m, defective_135m = await self._load_causal_tf_bars(
             contract_id=contract_id,
             live_mode=live_mode,
             root_symbol=root_symbol,
@@ -733,6 +733,8 @@ class AlertService:
             direct_limit=None,
             fallback_sources=("1m", "5m", "15m"),
         )
+        if bar_intersects_ranges(event.bar.time, trigger_close_utc, defective_135m):
+            return []
         by_135m_time = {b.time: b for b in bars_135m}
         if event.bar.time not in by_135m_time:
             by_135m_time[event.bar.time] = event.bar
@@ -749,6 +751,8 @@ class AlertService:
         # Enforce exact adjacent open-session prev_135m and zero defective coverage on prev_135m.
         _, prev_close_utc = bucket_bounds(prev_135m.time, "135m", root_symbol=root_symbol)
         if has_open_session_in_range(prev_close_utc, curr_135m.time, root_symbol=root_symbol):
+            return []
+        if bar_intersects_ranges(prev_135m.time, prev_close_utc, defective_135m):
             return []
         if await self._bucket_intersects_defective_coverage(
             live_mode=live_mode,

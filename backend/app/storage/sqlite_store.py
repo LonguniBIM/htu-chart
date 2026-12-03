@@ -1262,17 +1262,47 @@ class SqliteStore:
         self,
         key: StorageDatasetKey,
         complete_ranges: Sequence[tuple[int, int]],
+        *,
+        require_complete_key: StorageDatasetKey | None = None,
     ) -> int:
-        normalized = _coalesce_intervals(
-            [(int(s), int(e)) for s, e in complete_ranges if int(s) < int(e)]
-        )
-        if not normalized:
+        raw_spans = [(int(s), int(e)) for s, e in complete_ranges if int(s) < int(e)]
+        if not raw_spans:
             return 0
         now_ts = self._now_utc()
         key_params = self._key_params(key)
         modified = 0
         with self._lock:
             conn = self._ensure_conn_locked()
+            if require_complete_key is not None:
+                src_rows = conn.execute(
+                    """
+                    SELECT start_ts, end_ts, status
+                    FROM coverage_intervals
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                    """,
+                    self._key_params(require_complete_key),
+                ).fetchall()
+                src_complete = _coalesce_intervals(
+                    [
+                        (int(r["start_ts"]), int(r["end_ts"]))
+                        for r in src_rows
+                        if r["status"] == "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+                    ]
+                )
+                src_non_complete = [
+                    (int(r["start_ts"]), int(r["end_ts"]))
+                    for r in src_rows
+                    if r["status"] != "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+                ]
+                raw_spans = [
+                    (s, e)
+                    for s, e in raw_spans
+                    if any(cs <= s and e <= ce for cs, ce in src_complete)
+                    and not any(ns < e and ne > s for ns, ne in src_non_complete)
+                ]
+            normalized = _coalesce_intervals(raw_spans)
+            if not normalized:
+                return 0
             rows = conn.execute(
                 """
                 SELECT id, start_ts, end_ts, quarantined_count, truncated, provider_gap
@@ -1363,12 +1393,15 @@ class SqliteStore:
         self,
         key: StorageDatasetKey,
         complete_ranges: Sequence[tuple[int, int]],
+        *,
+        require_complete_key: StorageDatasetKey | None = None,
     ) -> int:
         """Subtract complete_ranges from PROVIDER_GAP rows for key without altering other rows."""
         return await asyncio.to_thread(
             self._clear_provider_gap_intervals_sync,
             key,
             complete_ranges,
+            require_complete_key=require_complete_key,
         )
 
     def _get_coverage_intervals_sync(self, key: StorageDatasetKey) -> list[CoverageInterval]:
