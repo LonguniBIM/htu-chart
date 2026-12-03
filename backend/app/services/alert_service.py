@@ -51,7 +51,6 @@ from app.engine.instruments import (
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import (
     bucket_bounds,
-    bucket_open_utc,
     has_open_session_in_range,
     latest_closed_bucket_end_utc,
 )
@@ -128,17 +127,15 @@ def _filter_unresolved_pgap_spans(
         return valid_pgaps
     unresolved: list[tuple[int, int]] = []
     for g_s, g_e in valid_pgaps:
-        cur = bucket_open_utc(g_s, target_tf)
-        while cur < g_e:
-            tb_s, tb_e = bucket_bounds(cur, target_tf, root_symbol=root_symbol)
-            if tb_e <= cur:
+        cursor = g_s
+        while cursor < g_e:
+            tb_s, tb_e = bucket_bounds(cursor, target_tf, root_symbol=root_symbol)
+            if tb_e <= cursor:
                 break
-            if tb_e > g_s and not _spans_cover(coalesced_15m, tb_s, tb_e):
-                sub_s = max(g_s, tb_s)
-                sub_e = min(g_e, tb_e)
-                if sub_s < sub_e:
-                    unresolved.append((sub_s, sub_e))
-            cur = tb_e
+            seg_e = min(g_e, tb_e)
+            if not _spans_cover(coalesced_15m, tb_s, tb_e):
+                unresolved.append((cursor, seg_e))
+            cursor = tb_e
     return _coalesce_spans(unresolved)
 
 
@@ -426,13 +423,6 @@ class AlertService:
             if cov.status == "PROVIDER_GAP"
         ]
         all_target_defective = hard_target_defective + pgap_target
-        complete_target_ranges = _coalesce_spans(
-            [
-                (cov.start_ts, cov.end_ts)
-                for cov in cov_target
-                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
-            ]
-        )
         direct_bars = (
             filter_clean_closed_bars(
                 raw_direct,
@@ -474,6 +464,8 @@ class AlertService:
         # Always merge lowest-to-highest fidelity complete buckets underneath direct bars so
         # historical/reconnect gaps in direct bars are healed without losing direct fidelity.
         protected_15m_times: set[int] = set()
+        defective_15m_latest: list[tuple[int, int]] = []
+        verified_15m_spans: list[tuple[int, int]] = []
         for src_tf in fallback_sources:
             key_src = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
             src_bars, src_defective = await self._read_clean_closed_bars(
@@ -484,15 +476,23 @@ class AlertService:
             )
             if src_defective:
                 flags[f"defective_{src_tf}_for_{target_tf}"] = True
+            if src_tf == "15m":
+                defective_15m_latest = list(src_defective)
             if not src_bars:
-                if (
-                    src_tf == "15m"
-                    and pgap_target
-                    and target_tf in ("45m", "135m", "405m")
-                ):
-                    effective_target_defective = all_target_defective
-                    if effective_target_defective:
-                        flags[f"defective_{target_tf}_coverage"] = True
+                if src_tf == "15m":
+                    cov_15m_after = await self._sqlite.get_coverage_intervals(key_src)
+                    defective_15m_after = [
+                        (c.start_ts, c.end_ts)
+                        for c in cov_15m_after
+                        if c.status in DEFECTIVE_COVERAGE_STATUSES
+                    ]
+                    defective_15m_latest = defective_15m_after
+                    if defective_15m_after:
+                        flags[f"defective_15m_for_{target_tf}"] = True
+                    if pgap_target and target_tf in ("45m", "135m", "405m"):
+                        effective_target_defective = all_target_defective
+                        if effective_target_defective:
+                            flags[f"defective_{target_tf}_coverage"] = True
                 continue
             defective_for_src = (
                 effective_target_defective if src_tf == "15m" else all_target_defective
@@ -514,6 +514,7 @@ class AlertService:
                     for c in cov_15m_after
                     if c.status in DEFECTIVE_COVERAGE_STATUSES
                 ]
+                defective_15m_latest = defective_15m_after
                 complete_15m_spans = _coalesce_spans(
                     [
                         (c.start_ts, c.end_ts)
@@ -541,7 +542,6 @@ class AlertService:
                         horizon_close_utc=trigger_close_utc,
                         defective_ranges=defective_15m_after + effective_target_defective,
                     )
-            verified_15m_spans: list[tuple[int, int]] = []
             for bar in resampled:
                 merged[bar.time] = bar
                 if src_tf == "15m" and complete_15m_spans:
@@ -549,29 +549,76 @@ class AlertService:
                     if _spans_cover(complete_15m_spans, bar.time, b_end):
                         protected_15m_times.add(bar.time)
                         verified_15m_spans.append((bar.time, b_end))
-            if (
-                src_tf == "15m"
-                and pgap_target
-                and target_tf in ("45m", "135m", "405m")
-            ):
-                effective_target_defective = (
-                    hard_target_defective
-                    + _filter_unresolved_pgap_spans(
-                        pgap_target,
-                        verified_15m_spans,
-                        target_tf=target_tf,
-                        root_symbol=root_symbol,
-                    )
+
+        cov_target_after = await self._sqlite.get_coverage_intervals(key_target)
+        hard_target_after = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_target_after
+            if cov.status in ("CORRUPTED", "TRUNCATED")
+        ]
+        pgap_target_after = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_target_after
+            if cov.status == "PROVIDER_GAP"
+        ]
+        all_target_defective_after = hard_target_after + pgap_target_after
+        complete_target_after = _coalesce_spans(
+            [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_target_after
+                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+            ]
+        )
+        if (
+            pgap_target_after
+            and target_tf in ("45m", "135m", "405m")
+            and "15m" in fallback_sources
+        ):
+            effective_target_defective = (
+                hard_target_after
+                + _filter_unresolved_pgap_spans(
+                    pgap_target_after,
+                    verified_15m_spans,
+                    target_tf=target_tf,
+                    root_symbol=root_symbol,
                 )
-                if effective_target_defective:
-                    flags[f"defective_{target_tf}_coverage"] = True
-                else:
-                    flags.pop(f"defective_{target_tf}_coverage", None)
+            )
+        else:
+            effective_target_defective = all_target_defective_after
+
+        if effective_target_defective:
+            flags[f"defective_{target_tf}_coverage"] = True
+        else:
+            flags.pop(f"defective_{target_tf}_coverage", None)
+
+        if merged:
+            filtered_merged = filter_clean_closed_bars(
+                list(merged.values()),
+                timeframe=target_tf,
+                root_symbol=root_symbol,
+                horizon_close_utc=trigger_close_utc,
+                defective_ranges=effective_target_defective,
+            )
+            merged = {b.time: b for b in filtered_merged}
+
+        if direct_bars:
+            direct_bars = filter_clean_closed_bars(
+                direct_bars,
+                timeframe=target_tf,
+                root_symbol=root_symbol,
+                horizon_close_utc=trigger_close_utc,
+                defective_ranges=all_target_defective_after,
+            )
 
         for bar in direct_bars:
-            if bar.time in merged and bar.time in protected_15m_times:
-                _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
-                if not _spans_cover(complete_target_ranges, bar.time, b_end):
+            _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
+            target_complete = _spans_cover(complete_target_after, bar.time, b_end)
+            if not target_complete:
+                if bar.time in merged and bar.time in protected_15m_times:
+                    continue
+                if defective_15m_latest and bar_intersects_ranges(
+                    bar.time, b_end, defective_15m_latest
+                ):
                     continue
             merged[bar.time] = bar
 

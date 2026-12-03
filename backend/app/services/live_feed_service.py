@@ -24,6 +24,7 @@ from app.engine.bar_aggregator import (
 )
 from app.engine.bt7h_signals import (
     DEFECTIVE_COVERAGE_STATUSES,
+    bar_intersects_ranges,
     filter_clean_closed_bars,
     resample_complete_buckets,
 )
@@ -3289,29 +3290,28 @@ class LiveFeedService:
             include_provisional=False,
         )
         cov_405m = await self._sqlite.get_coverage_intervals(key_405m)
+        cov_15m_fresh = await self._sqlite.get_coverage_intervals(key_15m)
         self._ensure_generation(expected_gen)
         defective_405m_ranges = [
             (cov.start_ts, cov.end_ts)
             for cov in cov_405m
             if cov.status in DEFECTIVE_COVERAGE_STATUSES
         ]
-        complete_405m_spans = _coalesce_spans(
-            [
-                (cov.start_ts, cov.end_ts)
-                for cov in cov_405m
-                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
-            ]
-        )
-        clean_direct_405 = filter_clean_closed_bars(
-            raw_direct_405,
-            timeframe="405m",
+        defective_15m_fresh = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_15m_fresh
+            if cov.status in DEFECTIVE_COVERAGE_STATUSES
+        ]
+        clean_15m_fresh = filter_clean_closed_bars(
+            bars_15m,
+            timeframe="15m",
             root_symbol=c_state.root_symbol,
-            horizon_close_utc=closed_405m_end,
-            defective_ranges=defective_405m_ranges,
+            horizon_close_utc=closed_15m_end,
+            defective_ranges=defective_15m_fresh,
         )
         resampled_405 = await asyncio.to_thread(
             resample_complete_buckets,
-            clean_15m,
+            clean_15m_fresh,
             source_tf="15m",
             target_tf="405m",
             root_symbol=c_state.root_symbol,
@@ -3320,22 +3320,70 @@ class LiveFeedService:
         )
         self._ensure_generation(expected_gen)
 
+        cov_15m_post = await self._sqlite.get_coverage_intervals(key_15m)
+        cov_405m_post = await self._sqlite.get_coverage_intervals(key_405m)
+        self._ensure_generation(expected_gen)
+        defective_15m_post = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_15m_post
+            if cov.status in DEFECTIVE_COVERAGE_STATUSES
+        ]
+        complete_15m_post = _coalesce_spans(
+            [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_15m_post
+                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+            ]
+        )
+        defective_405m_post = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_405m_post
+            if cov.status in DEFECTIVE_COVERAGE_STATUSES
+        ]
+        complete_405m_post = _coalesce_spans(
+            [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_405m_post
+                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+            ]
+        )
+        if resampled_405:
+            resampled_405 = filter_clean_closed_bars(
+                resampled_405,
+                timeframe="405m",
+                root_symbol=c_state.root_symbol,
+                horizon_close_utc=closed_405m_end,
+                defective_ranges=defective_15m_post + defective_405m_post,
+            )
+        clean_direct_405 = filter_clean_closed_bars(
+            raw_direct_405,
+            timeframe="405m",
+            root_symbol=c_state.root_symbol,
+            horizon_close_utc=closed_405m_end,
+            defective_ranges=defective_405m_post,
+        )
+
         clean_complete_405m: dict[int, OHLCVBar] = {}
         protected_15m_times: set[int] = set()
         for bar in resampled_405:
             clean_complete_405m[bar.time] = bar
-            if complete_15m_spans:
+            if complete_15m_post:
                 _, b_end = bucket_bounds(
                     bar.time, "405m", root_symbol=c_state.root_symbol
                 )
-                if _spans_cover(complete_15m_spans, bar.time, b_end):
+                if _spans_cover(complete_15m_post, bar.time, b_end):
                     protected_15m_times.add(bar.time)
         for bar in clean_direct_405:
-            if bar.time in clean_complete_405m and bar.time in protected_15m_times:
-                _, b_end = bucket_bounds(
-                    bar.time, "405m", root_symbol=c_state.root_symbol
-                )
-                if not _spans_cover(complete_405m_spans, bar.time, b_end):
+            _, b_end = bucket_bounds(
+                bar.time, "405m", root_symbol=c_state.root_symbol
+            )
+            target_complete = _spans_cover(complete_405m_post, bar.time, b_end)
+            if not target_complete:
+                if bar.time in clean_complete_405m and bar.time in protected_15m_times:
+                    continue
+                if defective_15m_post and bar_intersects_ranges(
+                    bar.time, b_end, defective_15m_post
+                ):
                     continue
             clean_complete_405m[bar.time] = bar
 

@@ -1273,77 +1273,84 @@ class SqliteStore:
         modified = 0
         with self._lock:
             conn = self._ensure_conn_locked()
-            if require_complete_key is not None:
-                src_rows = conn.execute(
-                    """
-                    SELECT start_ts, end_ts, status
-                    FROM coverage_intervals
-                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                    """,
-                    self._key_params(require_complete_key),
-                ).fetchall()
-                src_complete = _coalesce_intervals(
-                    [
+            started_tx = False
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                    started_tx = True
+                if require_complete_key is not None:
+                    src_rows = conn.execute(
+                        """
+                        SELECT start_ts, end_ts, status
+                        FROM coverage_intervals
+                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                        """,
+                        self._key_params(require_complete_key),
+                    ).fetchall()
+                    src_complete = _coalesce_intervals(
+                        [
+                            (int(r["start_ts"]), int(r["end_ts"]))
+                            for r in src_rows
+                            if r["status"] == "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+                        ]
+                    )
+                    src_non_complete = [
                         (int(r["start_ts"]), int(r["end_ts"]))
                         for r in src_rows
-                        if r["status"] == "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+                        if r["status"] != "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
                     ]
-                )
-                src_non_complete = [
-                    (int(r["start_ts"]), int(r["end_ts"]))
-                    for r in src_rows
-                    if r["status"] != "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
-                ]
-                raw_spans = [
-                    (s, e)
-                    for s, e in raw_spans
-                    if any(cs <= s and e <= ce for cs, ce in src_complete)
-                    and not any(ns < e and ne > s for ns, ne in src_non_complete)
-                ]
-            normalized = _coalesce_intervals(raw_spans)
-            if not normalized:
-                return 0
-            rows = conn.execute(
-                """
-                SELECT id, start_ts, end_ts, quarantined_count, truncated, provider_gap
-                FROM coverage_intervals
-                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                  AND status = 'PROVIDER_GAP'
-                ORDER BY start_ts ASC, id ASC
-                """,
-                key_params,
-            ).fetchall()
-            planned_ops: list[tuple[str, Any]] = []
-            for row in rows:
-                orig_s = int(row["start_ts"])
-                orig_e = int(row["end_ts"])
-                rem: list[tuple[int, int]] = [(orig_s, orig_e)]
-                for c_s, c_e in normalized:
-                    rem = _subtract_interval(rem, c_s, c_e)
+                    raw_spans = [
+                        (s, e)
+                        for s, e in raw_spans
+                        if any(cs <= s and e <= ce for cs, ce in src_complete)
+                        and not any(ns < e and ne > s for ns, ne in src_non_complete)
+                    ]
+                normalized = _coalesce_intervals(raw_spans)
+                if not normalized:
+                    if started_tx and conn.in_transaction:
+                        conn.rollback()
+                    return 0
+                rows = conn.execute(
+                    """
+                    SELECT id, start_ts, end_ts, quarantined_count, truncated, provider_gap
+                    FROM coverage_intervals
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                      AND status = 'PROVIDER_GAP'
+                    ORDER BY start_ts ASC, id ASC
+                    """,
+                    key_params,
+                ).fetchall()
+                planned_ops: list[tuple[str, Any]] = []
+                for row in rows:
+                    orig_s = int(row["start_ts"])
+                    orig_e = int(row["end_ts"])
+                    rem: list[tuple[int, int]] = [(orig_s, orig_e)]
+                    for c_s, c_e in normalized:
+                        rem = _subtract_interval(rem, c_s, c_e)
+                        if not rem:
+                            break
                     if not rem:
-                        break
-                if not rem:
-                    planned_ops.append(("delete", int(row["id"])))
-                elif len(rem) == 1:
-                    if rem[0] != (orig_s, orig_e):
-                        planned_ops.append(("update", (rem[0][0], rem[0][1], int(row["id"]))))
-                else:
-                    planned_ops.append(
-                        (
-                            "split",
+                        planned_ops.append(("delete", int(row["id"])))
+                    elif len(rem) == 1:
+                        if rem[0] != (orig_s, orig_e):
+                            planned_ops.append(("update", (rem[0][0], rem[0][1], int(row["id"]))))
+                    else:
+                        planned_ops.append(
                             (
-                                int(row["id"]),
-                                rem,
-                                int(row["quarantined_count"]),
-                                int(row["truncated"]),
-                                int(row["provider_gap"]),
-                            ),
+                                "split",
+                                (
+                                    int(row["id"]),
+                                    rem,
+                                    int(row["quarantined_count"]),
+                                    int(row["truncated"]),
+                                    int(row["provider_gap"]),
+                                ),
+                            )
                         )
-                    )
-            if not planned_ops:
-                return 0
-            try:
-                self._begin_tx(conn)
+                if not planned_ops:
+                    if started_tx and conn.in_transaction:
+                        conn.rollback()
+                    return 0
                 for op, payload in planned_ops:
                     if op == "delete":
                         conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (payload,))
