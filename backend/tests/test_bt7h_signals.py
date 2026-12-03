@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from datetime import datetime
 from typing import Literal, cast
 from zoneinfo import ZoneInfo
@@ -113,40 +114,56 @@ def _closed_series(
     ("zone_kind", "prev_ohlc", "curr_ohlc", "expected"),
     [
         # BT_7H_LOW Cases 1-4 + boundaries
-        ("LOW", (6005, 6006, 6001, 6002), (5999, 6004, 5998, 6003), "CASE_1_SUPER_REVERSE"),
-        # LOW Case 1 boundary: low == mid, close > mid, close > open
+        ("LOW", (6005, 6006, 6001, 6002), (6001, 6004, 5998, 6003), "CASE_1_SUPER_REVERSE"),
+        # LOW Case 1 boundary: low == mid, open > mid, close > open > mid
         ("LOW", (6005, 6006, 6001, 6002), (6001, 6004, 6000, 6002), "CASE_1_SUPER_REVERSE"),
-        # LOW Case 1 takes priority over Case 3 when prev.close < mid also holds
-        ("LOW", (6001, 6002, 5997, 5998), (5999, 6004, 5998, 6003), "CASE_1_SUPER_REVERSE"),
-        # LOW Case 2: low <= mid, close > mid, bearish body
+        # LOW Case 1 boundary: open == mid with prev.close >= mid, low <= mid, close > open
+        ("LOW", (6005, 6006, 6000, 6000), (6000, 6004, 5999, 6002), "CASE_1_SUPER_REVERSE"),
+        # LOW Case 1 takes priority over prev.close < mid when gap-up open > mid sweeps mid
+        ("LOW", (6001, 6002, 5997, 5998), (6001, 6004, 5998, 6003), "CASE_1_SUPER_REVERSE"),
+        # LOW Case 2: open > mid, low <= mid, close > mid, bearish body
         ("LOW", (6005, 6006, 6001, 6002), (6004, 6005, 5999, 6001), "CASE_2_STRONG_REVERSE"),
-        # LOW Case 2 boundary: doji (close == open > mid, low == mid) + priority over Case 3
+        # LOW Case 2 boundary: doji (close == open > mid, low == mid) + prev.close < mid
         ("LOW", (6001, 6002, 5997, 5998), (6002, 6004, 6000, 6002), "CASE_2_STRONG_REVERSE"),
         # LOW Case 3: prev.close < mid, curr.low > mid, curr.close > mid
         ("LOW", (6000, 6001, 5995, 5996), (6001, 6005, 6000.25, 6004), "CASE_3_MEDIUM_REVERSE"),
-        # LOW Case 4: prev.close < mid, curr bullish, curr.close < mid
+        # LOW Case 3 non-gap reclaim: open < mid (even if low <= mid), close > mid
+        ("LOW", (6001, 6002, 5997, 5998), (5999, 6004, 5998, 6003), "CASE_3_MEDIUM_REVERSE"),
+        # LOW Case 3 gap-down reclaim: prev.close >= mid, open < mid, close > mid
+        ("LOW", (6005, 6006, 6001, 6002), (5999, 6004, 5998, 6003), "CASE_3_MEDIUM_REVERSE"),
+        # LOW Case 3 boundary: open == mid and prev.close < mid, close > mid
+        ("LOW", (6001, 6002, 5997, 5998), (6000, 6004, 5999, 6003), "CASE_3_MEDIUM_REVERSE"),
+        # LOW Case 4: prev.close < mid, curr.open <= mid, curr bullish, curr.close < mid
         ("LOW", (6000, 6001, 5995, 5996), (5996, 5999.5, 5995.5, 5999), "CASE_4_WEAK_REVERSE"),
-        # LOW Case 4 boundary: prev.close < mid, curr bullish, curr.close == mid
+        # LOW Case 4 boundary: prev.close < mid, curr.open < mid, curr bullish, curr.close == mid
         ("LOW", (6000, 6001, 5995, 5996), (5997, 6000.5, 5996.5, 6000), "CASE_4_WEAK_REVERSE"),
         # LOW non-match: prev.close == mid (not < mid), curr.low > mid
         ("LOW", (5998, 6001, 5997, 6000), (6001, 6004, 6000.5, 6003), None),
         # LOW non-match: prev.close < mid, curr bearish with close <= mid
         ("LOW", (6000, 6001, 5995, 5996), (5999, 6000, 5994, 5995), None),
         # BT_7H_HIGH Cases 1-4 + boundaries (symmetric mirror)
-        ("HIGH", (5995, 5999, 5994, 5998), (6001, 6002, 5996, 5997), "CASE_1_SUPER_REVERSE"),
-        # HIGH Case 1 boundary: high == mid, close < mid, close < open
+        ("HIGH", (5995, 5999, 5994, 5998), (5999, 6002, 5996, 5997), "CASE_1_SUPER_REVERSE"),
+        # HIGH Case 1 boundary: high == mid, open < mid, close < open < mid
         ("HIGH", (5995, 5999, 5994, 5998), (5999, 6000, 5996, 5998), "CASE_1_SUPER_REVERSE"),
-        # HIGH Case 1 priority over Case 3
-        ("HIGH", (5999, 6003, 5998, 6002), (6001, 6002, 5996, 5997), "CASE_1_SUPER_REVERSE"),
-        # HIGH Case 2: high >= mid, close < mid, bullish body
+        # HIGH Case 1 boundary: open == mid with prev.close <= mid, high >= mid, close < open
+        ("HIGH", (5995, 6000, 5994, 6000), (6000, 6001, 5996, 5998), "CASE_1_SUPER_REVERSE"),
+        # HIGH Case 1 takes priority over prev.close > mid when gap-down open < mid sweeps mid
+        ("HIGH", (5999, 6003, 5998, 6002), (5999, 6002, 5996, 5997), "CASE_1_SUPER_REVERSE"),
+        # HIGH Case 2: open < mid, high >= mid, close < mid, bullish body
         ("HIGH", (5995, 5999, 5994, 5998), (5996, 6001, 5995, 5999), "CASE_2_STRONG_REVERSE"),
-        # HIGH Case 2 boundary: doji (close == open < mid, high == mid) + priority over Case 3
+        # HIGH Case 2 boundary: doji (close == open < mid, high == mid) + prev.close > mid
         ("HIGH", (5999, 6003, 5998, 6002), (5998, 6000, 5996, 5998), "CASE_2_STRONG_REVERSE"),
         # HIGH Case 3: prev.close > mid, curr.high < mid, curr.close < mid
         ("HIGH", (6000, 6005, 5999, 6004), (5999, 5999.75, 5995, 5996), "CASE_3_MEDIUM_REVERSE"),
-        # HIGH Case 4: prev.close > mid, curr bearish, curr.close > mid
+        # HIGH Case 3 non-gap reclaim: open > mid (even if high >= mid), close < mid
+        ("HIGH", (5999, 6003, 5998, 6002), (6001, 6002, 5996, 5997), "CASE_3_MEDIUM_REVERSE"),
+        # HIGH Case 3 gap-up reclaim: prev.close <= mid, open > mid, close < mid
+        ("HIGH", (5995, 5999, 5994, 5998), (6001, 6002, 5996, 5997), "CASE_3_MEDIUM_REVERSE"),
+        # HIGH Case 3 boundary: open == mid and prev.close > mid, close < mid
+        ("HIGH", (5999, 6003, 5998, 6002), (6000, 6001, 5996, 5997), "CASE_3_MEDIUM_REVERSE"),
+        # HIGH Case 4: prev.close > mid, curr.open >= mid, curr bearish, curr.close > mid
         ("HIGH", (6000, 6005, 5999, 6004), (6004, 6004.5, 6000.5, 6001), "CASE_4_WEAK_REVERSE"),
-        # HIGH Case 4 boundary: prev.close > mid, curr bearish, curr.close == mid
+        # HIGH Case 4 boundary: prev.close > mid, curr.open > mid, curr bearish, curr.close == mid
         ("HIGH", (6000, 6005, 5999, 6004), (6003, 6003.5, 5999.5, 6000), "CASE_4_WEAK_REVERSE"),
         # HIGH non-match: prev.close == mid (not > mid), curr.high < mid
         ("HIGH", (6002, 6003, 5999, 6000), (5999, 5999.5, 5996, 5997), None),
@@ -186,6 +203,80 @@ def test_classify_bt7h_135m_case_rejects_unclosed_bars() -> None:
     closed_curr = _bar(t_curr, 5999, 6004, 5998, 6003, is_closed=True)
     assert classify_bt7h_135m_case(zone, closed_prev, open_curr) is None
     assert classify_bt7h_135m_case(zone, open_prev, closed_curr) is None
+
+
+def test_classify_bt7h_135m_case_exhaustive_disjointness_reachability_and_symmetry() -> None:
+    """Contract: Across a complete Cartesian grid around mid (including == mid and doji), Cases 1-4
+    are pairwise disjoint, all 4 are reachable without gaps, and HIGH mirrors LOW cleanly.
+
+    Defect caught: Overlapping case predicates, unreachable cases without gaps, or HIGH/LOW drift.
+    """
+    mid = 6000.0
+    low_zone = _sample_zone("LOW", mid=mid)
+    high_zone = _sample_zone("HIGH", mid=mid)
+    t_prev = _et_ts(2026, 11, 10, 18, 0)
+    t_curr = _et_ts(2026, 11, 10, 20, 15)
+    grid = (5998.0, 5999.0, 6000.0, 6001.0, 6002.0)
+
+    seen_low_no_gap: set[BT7HCaseType | None] = set()
+    seen_high_no_gap: set[BT7HCaseType | None] = set()
+    checked = 0
+
+    for prev_close, curr_open, curr_low, curr_high, curr_close in itertools.product(grid, repeat=5):
+        if curr_low > min(curr_open, curr_close) or curr_high < max(curr_open, curr_close):
+            continue
+        checked += 1
+
+        prev_bar = _bar(t_prev, prev_close, prev_close, prev_close, prev_close, is_closed=True)
+        curr_bar = _bar(t_curr, curr_open, curr_high, curr_low, curr_close, is_closed=True)
+        low_res = classify_bt7h_135m_case(low_zone, prev_bar, curr_bar)
+
+        # Pairwise disjointness check across independent semantic partitions for LOW
+        opened_above = curr_open > mid or (curr_open == mid and prev_close >= mid)
+        swept_above = opened_above and curr_low <= mid
+        matches = []
+        if swept_above and curr_close > mid and curr_close > curr_open:
+            matches.append("CASE_1_SUPER_REVERSE")
+        if swept_above and curr_close > mid and curr_close <= curr_open:
+            matches.append("CASE_2_STRONG_REVERSE")
+        if (prev_close < mid or curr_open < mid) and not swept_above and curr_close > mid:
+            matches.append("CASE_3_MEDIUM_REVERSE")
+        if prev_close < mid and curr_open <= mid and curr_close > curr_open and curr_close <= mid:
+            matches.append("CASE_4_WEAK_REVERSE")
+        assert len(matches) <= 1
+        assert low_res == (matches[0] if matches else None)
+
+        # Exact algebraic reflection symmetry: reflect(x) = 2*mid - x, swap high<->low
+        def _reflect(x: float) -> float:
+            return 2.0 * mid - x
+
+        r_prev = _reflect(prev_close)
+        r_prev_bar = _bar(t_prev, r_prev, r_prev, r_prev, r_prev, is_closed=True)
+        r_curr_bar = _bar(
+            t_curr,
+            _reflect(curr_open),
+            _reflect(curr_low),
+            _reflect(curr_high),
+            _reflect(curr_close),
+            is_closed=True,
+        )
+        high_res = classify_bt7h_135m_case(high_zone, r_prev_bar, r_curr_bar)
+        assert high_res == low_res
+
+        if prev_close == curr_open:
+            seen_low_no_gap.add(low_res)
+            seen_high_no_gap.add(high_res)
+
+    assert checked > 0
+    expected_all = {
+        "CASE_1_SUPER_REVERSE",
+        "CASE_2_STRONG_REVERSE",
+        "CASE_3_MEDIUM_REVERSE",
+        "CASE_4_WEAK_REVERSE",
+        None,
+    }
+    assert seen_low_no_gap == expected_all
+    assert seen_high_no_gap == expected_all
 
 
 def test_ny_research_session_buckets_and_event_id_determinism() -> None:

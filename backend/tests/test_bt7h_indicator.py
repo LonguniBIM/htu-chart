@@ -17,6 +17,7 @@ from app.engine.bt7h import (
     bt7h_zones_to_overlay_boxes,
     compute_bt7h_zone_id,
     compute_bt7h_zones,
+    eligible_bt7h_zones_for_ltf_bar,
     step_bt7h_state,
 )
 from app.engine.indicators import evaluate_rule_spec, validate_rule_spec
@@ -600,3 +601,92 @@ def test_bt7h_v2_overlay_2_above_2_below_cap_vs_all_active_zones() -> None:
     low_mids = sorted(b["midpoint"] for b in boxes if b["kind"] == "bt7h_low")
     assert high_mids == [pytest.approx(6110.0), pytest.approx(6150.0)]
     assert low_mids == [pytest.approx(6050.0), pytest.approx(6070.0)]
+
+
+def test_eligible_bt7h_zones_for_ltf_bar_bounds_and_validation() -> None:
+    """Contract: eligible_bt7h_zones_for_ltf_bar enforces activated <= bar_open_utc and
+    bar_close_utc < invalidated (excluding formation sub-candles and same-bar gap invalidations)
+    while validating strict int timestamps and bar_open_utc < bar_close_utc.
+
+    Defect caught: Self-triggering on 3rd 135m formation sub-candle, leaking zones across
+    invalidation boundaries, or accepting bool / inverted bounds.
+    """
+    b0_open = _et_ts(2025, 1, 15, 18, 0)
+    _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
+    _, b1_end = bucket_bounds(b1_open, "405m", root_symbol="MES")
+    _, b2_end = bucket_bounds(b1_end, "405m", root_symbol="MES")
+
+    # 3rd formation 135m sub-candle inside b1: [f2_open, b1_end)
+    _, f1_open = bucket_bounds(b1_open, "135m", root_symbol="MES")
+    _, f2_open = bucket_bounds(f1_open, "135m", root_symbol="MES")
+    _, f2_end = bucket_bounds(f2_open, "135m", root_symbol="MES")
+    assert f2_open < b1_end == f2_end
+
+    # Post-zone 135m bars: [b1_end, r0_end) and [r_last_open, b2_end)
+    _, r0_end = bucket_bounds(b1_end, "135m", root_symbol="MES")
+    _, r1_end = bucket_bounds(r0_end, "135m", root_symbol="MES")
+    r_last_open = r1_end
+    _, r_last_end = bucket_bounds(r_last_open, "135m", root_symbol="MES")
+    assert r_last_end == b2_end
+
+    def _zone(
+        zid: str,
+        kind: Literal["HIGH", "LOW"],
+        activated: int,
+        invalidated: int | None,
+    ) -> BT7HZone:
+        return BT7HZone(
+            zone_id=zid,
+            kind=kind,
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.H25",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=b0_open,
+            bar2_time_utc=b1_open,
+            activated_at_close_utc=activated,
+            invalidated_at_close_utc=invalidated,
+            closed_by_bar_time_utc=b1_end if invalidated is not None else None,
+            bot=6000.0,
+            mid=6010.0,
+            top=6020.0,
+            status="ACTIVE" if invalidated is None else "CLOSED",
+        )
+
+    z_high_b = _zone("z-high-b", "HIGH", b1_end, b2_end)
+    z_high_a = _zone("z-high-a", "HIGH", b1_end, None)
+    z_low = _zone("z-low", "LOW", b1_end, b2_end)
+    z_same_bar_gap = _zone("z-gap-same-bar", "LOW", b1_end, b1_end)
+    z_later_high = _zone("z-high-later", "HIGH", b2_end, None)
+    zones = [z_high_b, z_high_a, z_low, z_same_bar_gap, z_later_high]
+
+    # Formation sub-candle [f2_open, b1_end): activated == b1_end > f2_open -> NO zones eligible
+    assert eligible_bt7h_zones_for_ltf_bar(
+        zones, bar_open_utc=f2_open, bar_close_utc=b1_end
+    ) == ([], [])
+
+    # First post-zone 135m bar [b1_end, r0_end): z_high_a, z_high_b, z_low eligible;
+    # z_same_bar_gap (activated == invalidated == b1_end) and z_later_high excluded.
+    highs, lows = eligible_bt7h_zones_for_ltf_bar(
+        zones, bar_open_utc=b1_end, bar_close_utc=r0_end
+    )
+    assert highs == [z_high_a, z_high_b]
+    assert lows == [z_low]
+
+    # Last 135m bar of b2 [r_last_open, b2_end): bar_close_utc == b2_end == invalidated ->
+    # z_high_b and z_low excluded, only uninvalidated z_high_a remains eligible.
+    highs_end, lows_end = eligible_bt7h_zones_for_ltf_bar(
+        zones, bar_open_utc=r_last_open, bar_close_utc=b2_end
+    )
+    assert highs_end == [z_high_a]
+    assert lows_end == []
+
+    # Input validation: reject bool and bar_open_utc >= bar_close_utc
+    with pytest.raises(ValueError, match="bar_open_utc"):
+        eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=True, bar_close_utc=r0_end)
+    with pytest.raises(ValueError, match="bar_close_utc"):
+        eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=b1_end, bar_close_utc=False)
+    with pytest.raises(ValueError, match="strictly <"):
+        eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=b1_end, bar_close_utc=b1_end)
+    with pytest.raises(ValueError, match="strictly <"):
+        eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=r0_end, bar_close_utc=b1_end)

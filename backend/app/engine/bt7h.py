@@ -513,6 +513,42 @@ def active_bt7h_zones_at(
     )
 
 
+def eligible_bt7h_zones_for_ltf_bar(
+    zones: Sequence[BT7HZone],
+    *,
+    bar_open_utc: int,
+    bar_close_utc: int,
+) -> tuple[list[BT7HZone], list[BT7HZone]]:
+    """Return (active_highs, active_lows) eligible for LTF bar [bar_open_utc, bar_close_utc)."""
+    if isinstance(bar_open_utc, bool) or not isinstance(bar_open_utc, int):
+        raise ValueError("bar_open_utc must be an integer Unix timestamp")
+    if isinstance(bar_close_utc, bool) or not isinstance(bar_close_utc, int):
+        raise ValueError("bar_close_utc must be an integer Unix timestamp")
+    if bar_open_utc >= bar_close_utc:
+        raise ValueError(
+            f"bar_open_utc ({bar_open_utc}) must be strictly < bar_close_utc ({bar_close_utc})"
+        )
+
+    active_highs: list[BT7HZone] = []
+    active_lows: list[BT7HZone] = []
+    for zone in zones:
+        if zone.activated_at_close_utc > bar_open_utc:
+            continue
+        if (
+            zone.invalidated_at_close_utc is not None
+            and bar_close_utc >= zone.invalidated_at_close_utc
+        ):
+            continue
+        if zone.kind == "HIGH":
+            active_highs.append(zone)
+        else:
+            active_lows.append(zone)
+
+    active_highs.sort(key=lambda z: (z.activated_at_close_utc, z.zone_id))
+    active_lows.sort(key=lambda z: (z.activated_at_close_utc, z.zone_id))
+    return active_highs, active_lows
+
+
 def _select_active_zones_for_side(
     side_zones: Sequence[BT7HZone],
     *,

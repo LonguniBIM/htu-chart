@@ -27,7 +27,7 @@ from app.engine.bt7h import (
     BT7H_CALCULATION_VERSION,
     BT7HState,
     BT7HZone,
-    all_active_bt7h_zones_at,
+    eligible_bt7h_zones_for_ltf_bar,
     step_bt7h_state,
 )
 from app.engine.bt7h_signals import (
@@ -885,7 +885,11 @@ class AlertService:
             defective_405_ranges=defective_405,
             horizon_405_end_utc=horizon_405_end,
         )
-        active_highs, active_lows = all_active_bt7h_zones_at(zones, trigger_close_utc)
+        active_highs, active_lows = eligible_bt7h_zones_for_ltf_bar(
+            zones,
+            bar_open_utc=event.bar.time,
+            bar_close_utc=trigger_close_utc,
+        )
         candidate_zones = [*active_lows, *active_highs]
         if not candidate_zones:
             return []

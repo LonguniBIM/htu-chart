@@ -46,27 +46,42 @@ On each closed `405m` bar `b`:
 4. **Chart Display Cap vs. Uncapped `135m` Scanners & Clean Cross-TF Overlay:**
    - Chart overlay (`bt7h_zones_to_overlay_boxes` + `AGENT_RULE_PRESETS.bt7h`) defaults to `show_closed = False`, projects `start_time = bar1_time_utc` with compact `8px` `BT7H_H` / `BT7H_L` badges (borderless purple `#a855f7` `0.2` fill + dashed `50%` midline, no `[Agent]`/`[Preview]`/`(inv)`/`(mit)` clutter), dynamically extends active zone right edges to the latest loaded or live-streamed candle (`applyLiveBarUpdate` -> `BacktestOverlayPrimitive`), keeps closed zones anchored at `end_time`, and exposes `Closed BT7H: Off/On` toggles in both `AgentPanel` and `ChartPane` header (`GET /api/agent/indicators?show_closed_bt7h=true` non-destructive override).
    - Active indicators persist across timeframe-only switches (`405m -> 135m -> 45m -> 15m`) via `(root_symbol, contract_id, live_mode)` indicator binding scope (`PaneState.indicator_scope_key`, `buildIndicatorBindingScopeKey`) and auto-re-evaluate on the active pane timeframe, while symbol/contract/live-mode changes clear active indicators and captures clear on any `scope_key()` change.
-   - Live `135m` scanner (`AlertService`) and historical dataset scan (`Bt7hDatasetService`) evaluate **all** active zones (`all_active_bt7h_zones_at`) without a 2-per-side cap, and SQLite `alert_outbox` scopes `strategy_version = f"{strategy_version}:{zone_id}"` so multiple stacked zones triggering on the same `135m` bar enqueue distinct outbox rows without collision.
+   - Live `135m` scanner (`AlertService`) and historical dataset scan (`Bt7hDatasetService`) evaluate **all** strictly post-zone eligible zones via `eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=curr_135m.time, bar_close_utc=trigger_close_utc)` (requiring BOTH `zone.activated_at_close_utc <= bar_open_utc` and `zone.invalidated_at_close_utc is None or bar_close_utc < zone.invalidated_at_close_utc`, so a `135m` formation sub-candle whose open precedes `activated_at_close_utc` and same-bar gap-invalidated zones never self-trigger) without a 2-per-side cap, while `all_active_bt7h_zones_at` / `active_bt7h_zones_at` remain intact for point-in-time chart overlays. SQLite `alert_outbox` scopes `strategy_version = f"{strategy_version}:{zone_id}"` so multiple stacked zones triggering on the same `135m` bar enqueue distinct outbox rows without collision.
 
 ---
 
-### 2.2 `135m` LTF Revert Confirmation Cases (Numbered `1`–`4`)
+### 2.2 `135m` LTF Revert Confirmation Cases (Numbered `1`–`4`, Mutually Exclusive)
 
-Every time a **`135m`** bar closes (`curr`, with prior closed `135m` bar `prev`), it is evaluated against any currently `ACTIVE` `405m` `BT_7H` zone (`LOW` and/or `HIGH`) as of `curr`'s close time (`bar_135m_close_utc`), anchored strictly to **`mid = 50%`** of that zone.
+Every time a **`135m`** bar closes (`curr`, with prior contiguous closed `135m` bar `prev`), it is evaluated against any `405m` `BT_7H` zone (`LOW` and/or `HIGH`) returned by `eligible_bt7h_zones_for_ltf_bar` (`activated_at_close_utc <= curr.time` and `curr_close_utc < invalidated_at_close_utc`), anchored strictly to **`mid = 50%`** of that zone. All four cases are **algebraically pairwise disjoint** via explicit `curr.open`-side guards:
 
 #### Against `BT_7H_LOW` (Bullish Revert off `mid`)
-Evaluated in priority order `1 -> 2 -> 3 -> 4` (at most one case per `135m` bar per zone):
-1. **`CASE_1_SUPER_REVERSE`**: `curr.low <= mid` **AND** `curr.close > mid` **AND** `curr.close > curr.open` (sweeps into/below `mid` and closes bullish back above `mid`).
-2. **`CASE_2_STRONG_REVERSE`**: `curr.low <= mid` **AND** `curr.close > mid` **AND** `curr.close <= curr.open` (sweeps into/below `mid` and rejects back above `mid`, but candle body is bearish or doji).
-3. **`CASE_3_MEDIUM_REVERSE`**: `prev.close < mid` **AND** `curr.close > mid` (prior `135m` bar closed below `mid`; current `135m` bar reverses and closes back above `mid`).
-4. **`CASE_4_WEAK_REVERSE`**: `prev.close < mid` **AND** `curr.close > curr.open` **AND** `curr.close <= mid` (prior `135m` bar closed below `mid`; current `135m` bar is bullish but still closes at or below `mid`).
+Let `opened_above_mid = (curr.open > mid) or (curr.open == mid and prev.close >= mid)` and `swept_from_above = opened_above_mid and curr.low <= mid`:
+1. **`CASE_1_SUPER_REVERSE`**: `swept_from_above` **AND** `curr.close > mid` **AND** `curr.close > curr.open` (opens on/above `mid`, sweeps into/below `mid`, and closes bullish back above `mid`).
+2. **`CASE_2_STRONG_REVERSE`**: `swept_from_above` **AND** `curr.close > mid` **AND** `curr.close <= curr.open` (opens on/above `mid`, sweeps into/below `mid`, and rejects back above `mid` with a bearish or doji body).
+3. **`CASE_3_MEDIUM_REVERSE`**: `(prev.close < mid or curr.open < mid)` **AND** `not swept_from_above` **AND** `curr.close > mid` (reclaims `mid` from below via non-gap breached-side open, `curr.open == mid` after `prev.close < mid`, gap-up without touching `mid`, or gap-down open below `mid` closing back above `mid`).
+4. **`CASE_4_WEAK_REVERSE`**: `prev.close < mid` **AND** `curr.open <= mid` **AND** `curr.close > curr.open` **AND** `curr.close <= mid` (prior `135m` bar closed below `mid`; current bar opens at/below `mid` and closes bullish without reclaiming above `mid`).
 
-#### Against `BT_7H_HIGH` (Bearish Revert off `mid` — Symmetric Mirror)
-Evaluated in priority order `1 -> 2 -> 3 -> 4`:
-1. **`CASE_1_SUPER_REVERSE`**: `curr.high >= mid` **AND** `curr.close < mid` **AND** `curr.close < curr.open` (sweeps into/above `mid` and closes bearish back below `mid`).
-2. **`CASE_2_STRONG_REVERSE`**: `curr.high >= mid` **AND** `curr.close < mid` **AND** `curr.close >= curr.open` (sweeps into/above `mid` and rejects back below `mid`, but candle body is bullish or doji).
-3. **`CASE_3_MEDIUM_REVERSE`**: `prev.close > mid` **AND** `curr.close < mid` (prior `135m` bar closed above `mid`; current `135m` bar reverses and closes back below `mid`).
-4. **`CASE_4_WEAK_REVERSE`**: `prev.close > mid` **AND** `curr.close < curr.open` **AND** `curr.close >= mid` (prior `135m` bar closed above `mid`; current `135m` bar is bearish but still closes at or above `mid`).
+#### Against `BT_7H_HIGH` (Bearish Revert off `mid` — Exact Algebraic Mirror)
+Let `opened_below_mid = (curr.open < mid) or (curr.open == mid and prev.close <= mid)` and `swept_from_below = opened_below_mid and curr.high >= mid`:
+1. **`CASE_1_SUPER_REVERSE`**: `swept_from_below` **AND** `curr.close < mid` **AND** `curr.close < curr.open` (opens on/below `mid`, sweeps into/above `mid`, and closes bearish back below `mid`).
+2. **`CASE_2_STRONG_REVERSE`**: `swept_from_below` **AND** `curr.close < mid` **AND** `curr.close >= curr.open` (opens on/below `mid`, sweeps into/above `mid`, and rejects back below `mid` with a bullish or doji body).
+3. **`CASE_3_MEDIUM_REVERSE`**: `(prev.close > mid or curr.open > mid)` **AND** `not swept_from_below` **AND** `curr.close < mid` (reclaims `mid` from above via non-gap breached-side open, `curr.open == mid` after `prev.close > mid`, gap-down without touching `mid`, or gap-up open above `mid` closing back below `mid`).
+4. **`CASE_4_WEAK_REVERSE`**: `prev.close > mid` **AND** `curr.open >= mid` **AND** `curr.close < curr.open` **AND** `curr.close >= mid` (prior `135m` bar closed above `mid`; current bar opens at/above `mid` and closes bearish without reclaiming below `mid`).
+
+#### Complete Truth Table (`BT_7H_LOW`; `BT_7H_HIGH` is Exact Reflection `x -> 2*mid - x`, `low <-> high`)
+
+| `prev.close` | `curr.open` | Sweep (`curr.low <= mid`) | `curr.close` vs `mid` & `curr.open` | Classification |
+| :--- | :--- | :--- | :--- | :--- |
+| Any | `> mid` | Yes | `close > mid` and `close > open` | `CASE_1_SUPER_REVERSE` |
+| `>= mid` | `== mid` | Yes | `close > mid` and `close > open` | `CASE_1_SUPER_REVERSE` |
+| Any | `> mid` | Yes | `close > mid` and `close <= open` | `CASE_2_STRONG_REVERSE` |
+| `>= mid` | `== mid` | Yes | `close > mid` and `close <= open` | `CASE_2_STRONG_REVERSE` |
+| `< mid` | `< mid` | Yes / No | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `< mid` | `== mid` | Yes / No | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `< mid` | `> mid` | No (`low > mid`) | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `>= mid` | `< mid` (gap-down) | Yes / No | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `< mid` | `<= mid` | Yes / No | `open < close <= mid` | `CASE_4_WEAK_REVERSE` |
+| All other combinations | — | — | — | `None` |
 
 ---
 
@@ -125,10 +140,10 @@ Evaluated in priority order `1 -> 2 -> 3 -> 4`:
    - **When** `BT_7H` evaluates the series and a subsequent `405m` bar sweeps below `bot` without closing `< mid`,
    - **Then** `bot = min(bar1.close, bar2.open)`, `top = bar2.close`, the zone stays `ACTIVE`, and the identical zone box + dashed `50%` line renders on `405m`, `135m`, `45m`, and `15m`.
 4. **Cases `1–4` Classification & 1st-per-zone Telegram Gating**
-   - **Given** an `ACTIVE` `BT_7H_LOW` zone with `mid = 7028.5` and background `AlertService` enabled,
-   - **When** a closed `135m` bar satisfies `low <= 7028.5`, `close > 7028.5`, `close > open` (`CASE_1_SUPER_REVERSE`) while the user is viewing a `5m` chart,
+   - **Given** an `ACTIVE` `BT_7H_LOW` zone with `mid = 7028.5` (`activated_at_close_utc <= curr.time`) and background `AlertService` enabled,
+   - **When** a post-zone closed `135m` bar satisfies `open > 7028.5`, `low <= 7028.5`, `close > 7028.5`, `close > open` (`CASE_1_SUPER_REVERSE`) while the user is viewing a `5m` chart (and never on the 3rd `135m` formation sub-candle where `bar_open_utc < activated_at_close_utc`),
    - **Then** `AlertService` enqueues 1 Telegram message containing the `Case 1` label and `15m/45m/135m/405m` `Trend Magic` summary, and writes 1 row to `bt7h_signal_events` with `is_first_in_zone=True, telegram_sent=True`.
-   - **When** a later `135m` bar on the same zone triggers `CASE_3_MEDIUM_REVERSE`,
+   - **When** a later `135m` bar on the same zone triggers `CASE_3_MEDIUM_REVERSE` (e.g. `open < 7028.5` and `close > 7028.5`),
    - **Then** `bt7h_signal_events` logs a second row (`is_first_in_zone=False, telegram_sent=False`) and **no** second Telegram message is sent.
 5. **Historical Backfill Scan & Export**
    - **Given** stored historical bars for `CON.F.US.MES.Z26`,

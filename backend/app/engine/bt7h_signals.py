@@ -139,7 +139,7 @@ def classify_bt7h_135m_case(
     prev_135m: OHLCVBar,
     curr_135m: OHLCVBar,
 ) -> BT7HCaseType | None:
-    """Classify closed 135m revert against an active BT_7H zone in strict 1->2->3->4 priority."""
+    """Classify closed 135m revert against an eligible BT_7H zone across Cases 1-4."""
     if not isinstance(zone, BT7HZone):
         raise ValueError("zone must be a BT7HZone")
     if not isinstance(prev_135m, OHLCVBar):
@@ -163,24 +163,28 @@ def classify_bt7h_135m_case(
     curr_close = float(curr_135m.close)
 
     if zone.kind == "LOW":
-        if curr_low <= mid and curr_close > mid and curr_close > curr_open:
+        opened_above_mid = (curr_open > mid) or (curr_open == mid and prev_close >= mid)
+        swept_from_above = opened_above_mid and curr_low <= mid
+        if swept_from_above and curr_close > mid and curr_close > curr_open:
             return "CASE_1_SUPER_REVERSE"
-        if curr_low <= mid and curr_close > mid and curr_close <= curr_open:
+        if swept_from_above and curr_close > mid and curr_close <= curr_open:
             return "CASE_2_STRONG_REVERSE"
-        if prev_close < mid and curr_close > mid:
+        if (prev_close < mid or curr_open < mid) and not swept_from_above and curr_close > mid:
             return "CASE_3_MEDIUM_REVERSE"
-        if prev_close < mid and curr_close > curr_open and curr_close <= mid:
+        if prev_close < mid and curr_open <= mid and curr_close > curr_open and curr_close <= mid:
             return "CASE_4_WEAK_REVERSE"
         return None
 
     if zone.kind == "HIGH":
-        if curr_high >= mid and curr_close < mid and curr_close < curr_open:
+        opened_below_mid = (curr_open < mid) or (curr_open == mid and prev_close <= mid)
+        swept_from_below = opened_below_mid and curr_high >= mid
+        if swept_from_below and curr_close < mid and curr_close < curr_open:
             return "CASE_1_SUPER_REVERSE"
-        if curr_high >= mid and curr_close < mid and curr_close >= curr_open:
+        if swept_from_below and curr_close < mid and curr_close >= curr_open:
             return "CASE_2_STRONG_REVERSE"
-        if prev_close > mid and curr_close < mid:
+        if (prev_close > mid or curr_open > mid) and not swept_from_below and curr_close < mid:
             return "CASE_3_MEDIUM_REVERSE"
-        if prev_close > mid and curr_close < curr_open and curr_close >= mid:
+        if prev_close > mid and curr_open >= mid and curr_close < curr_open and curr_close >= mid:
             return "CASE_4_WEAK_REVERSE"
         return None
 
