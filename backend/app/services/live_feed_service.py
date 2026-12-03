@@ -122,6 +122,13 @@ def _coalesce_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _spans_cover(spans: Sequence[tuple[int, int]], start_ts: int, end_ts: int) -> bool:
+    """Return True iff coalesced [s, e) spans fully cover [start_ts, end_ts)."""
+    if start_ts >= end_ts:
+        return False
+    return any(s <= start_ts and end_ts <= e for s, e in spans)
+
+
 def _persisted_non_blocking_1m_spans(
     cov_intervals: Sequence[Any],
     *,
@@ -3160,11 +3167,13 @@ class LiveFeedService:
 
         cov_15m = await self._sqlite.get_coverage_intervals(key_15m)
         self._ensure_generation(expected_gen)
-        complete_15m_spans = [
-            (cov.start_ts, cov.end_ts)
-            for cov in cov_15m
-            if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
-        ]
+        complete_15m_spans = _coalesce_spans(
+            [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_15m
+                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+            ]
+        )
         if complete_15m_spans:
             for derived_htf in _SCANNER_15M_DERIVED_HTFS:
                 await self._clear_provider_gap_intervals_locked(
@@ -3198,6 +3207,13 @@ class LiveFeedService:
             for cov in cov_405m
             if cov.status in DEFECTIVE_COVERAGE_STATUSES
         ]
+        complete_405m_spans = _coalesce_spans(
+            [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_405m
+                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+            ]
+        )
         clean_direct_405 = filter_clean_closed_bars(
             raw_direct_405,
             timeframe="405m",
@@ -3216,8 +3232,23 @@ class LiveFeedService:
         )
         self._ensure_generation(expected_gen)
 
-        clean_complete_405m = {bar.time: bar for bar in resampled_405}
+        clean_complete_405m: dict[int, OHLCVBar] = {}
+        protected_15m_times: set[int] = set()
+        for bar in resampled_405:
+            clean_complete_405m[bar.time] = bar
+            if complete_15m_spans:
+                _, b_end = bucket_bounds(
+                    bar.time, "405m", root_symbol=c_state.root_symbol
+                )
+                if _spans_cover(complete_15m_spans, bar.time, b_end):
+                    protected_15m_times.add(bar.time)
         for bar in clean_direct_405:
+            if bar.time in clean_complete_405m and bar.time in protected_15m_times:
+                _, b_end = bucket_bounds(
+                    bar.time, "405m", root_symbol=c_state.root_symbol
+                )
+                if not _spans_cover(complete_405m_spans, bar.time, b_end):
+                    continue
             clean_complete_405m[bar.time] = bar
 
         ready = len(clean_complete_405m) >= 2

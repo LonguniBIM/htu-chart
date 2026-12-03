@@ -92,6 +92,25 @@ def _subtract_spans(
     return result
 
 
+def _coalesce_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort and merge overlapping or adjacent [start, end) spans."""
+    ordered = sorted((s, e) for s, e in spans if s < e)
+    merged: list[tuple[int, int]] = []
+    for s, e in ordered:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _spans_cover(spans: Sequence[tuple[int, int]], start_ts: int, end_ts: int) -> bool:
+    """Return True iff coalesced [s, e) spans fully cover [start_ts, end_ts)."""
+    if start_ts >= end_ts:
+        return False
+    return any(s <= start_ts and end_ts <= e for s, e in spans)
+
+
 class TelegramNotConfiguredError(RuntimeError):
     """Raised when a manual Telegram test alert is requested without bot configuration."""
 
@@ -354,6 +373,16 @@ class AlertService:
         merged: dict[int, OHLCVBar] = {}
         flags: dict[str, Any] = {}
         key_target = StorageDatasetKey("topstepx", live_mode, contract_id, target_tf)
+        raw_direct = (
+            await self._parquet.read_bars(
+                key_target,
+                end_ts=trigger_close_utc,
+                include_provisional=False,
+                limit=direct_limit,
+            )
+            if self._parquet is not None
+            else []
+        )
         cov_target = await self._sqlite.get_coverage_intervals(key_target)
         hard_target_defective = [
             (cov.start_ts, cov.end_ts)
@@ -366,23 +395,24 @@ class AlertService:
             if cov.status == "PROVIDER_GAP"
         ]
         all_target_defective = hard_target_defective + pgap_target
-
-        if self._parquet is not None:
-            raw_direct = await self._parquet.read_bars(
-                key_target,
-                end_ts=trigger_close_utc,
-                include_provisional=False,
-                limit=direct_limit,
-            )
-            direct_bars = filter_clean_closed_bars(
+        complete_target_ranges = _coalesce_spans(
+            [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_target
+                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+            ]
+        )
+        direct_bars = (
+            filter_clean_closed_bars(
                 raw_direct,
                 timeframe=target_tf,
                 root_symbol=root_symbol,
                 horizon_close_utc=trigger_close_utc,
                 defective_ranges=all_target_defective,
             )
-        else:
-            direct_bars = []
+            if raw_direct
+            else []
+        )
 
         if (
             pgap_target
@@ -407,6 +437,7 @@ class AlertService:
 
         # Always merge lowest-to-highest fidelity complete buckets underneath direct bars so
         # historical/reconnect gaps in direct bars are healed without losing direct fidelity.
+        protected_15m_times: set[int] = set()
         for src_tf in fallback_sources:
             key_src = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
             src_bars, src_defective = await self._read_clean_closed_bars(
@@ -431,10 +462,28 @@ class AlertService:
                 horizon_close_utc=trigger_close_utc,
                 defective_target_ranges=defective_for_src,
             )
+            complete_15m_spans: list[tuple[int, int]] = []
+            if src_tf == "15m" and resampled:
+                cov_15m_after = await self._sqlite.get_coverage_intervals(key_src)
+                complete_15m_spans = _coalesce_spans(
+                    [
+                        (c.start_ts, c.end_ts)
+                        for c in cov_15m_after
+                        if c.status == "COMPLETE" and c.start_ts < c.end_ts
+                    ]
+                )
             for bar in resampled:
                 merged[bar.time] = bar
+                if src_tf == "15m" and complete_15m_spans:
+                    _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
+                    if _spans_cover(complete_15m_spans, bar.time, b_end):
+                        protected_15m_times.add(bar.time)
 
         for bar in direct_bars:
+            if bar.time in merged and bar.time in protected_15m_times:
+                _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
+                if not _spans_cover(complete_target_ranges, bar.time, b_end):
+                    continue
             merged[bar.time] = bar
 
         return [merged[ts] for ts in sorted(merged)], flags, effective_target_defective
