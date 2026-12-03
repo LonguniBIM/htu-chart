@@ -149,11 +149,13 @@ async def test_p1_01_p2_01_dataset_service_parity_with_stale_htf_and_1m_pgap_red
             now_utc=clock.now,
         )
 
-        # Un-cleared PROVIDER_GAP rows across 405m, 135m, 45m, and 1m covered by 15m COMPLETE.
+        # Un-cleared PROVIDER_GAP rows across 405m, 135m, 45m, 5m, and 1m covered by 15m COMPLETE.
         for tf, g_s, g_e in (
             ("405m", b_zone_405_prev, zone_405_curr_end),
             ("135m", b_prev_135, curr_135_end),
             ("45m", b_prev_135, curr_135_end),
+            ("5m", b_prev_135 + 300, b_prev_135 + 600),
+            ("5m", b_curr_135 + 300, b_curr_135 + 600),
             ("1m", b_prev_135 + 60, b_prev_135 + 120),
             ("1m", b_curr_135 + 60, b_curr_135 + 120),
         ):
@@ -241,6 +243,7 @@ async def test_p1_01_p2_01_dataset_service_parity_with_stale_htf_and_1m_pgap_red
                 "defective_405m_coverage",
                 "defective_135m_coverage",
                 "defective_45m_coverage",
+                "defective_5m_source_coverage",
                 "defective_1m_source_coverage",
             ):
                 assert flag_name not in hist_flags
@@ -471,6 +474,7 @@ async def test_p1_03_alert_service_concurrent_15m_corrupted_after_resample_red_r
 
 async def test_sqlite_get_coverage_intervals_batch_atomic_snapshot_and_dedup(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Contract: get_coverage_intervals_batch preserves all deduplicated keys (mapping empty
     keys to []), returns sorted CoverageIntervals, leaves conn.in_transaction False, and reads
@@ -505,23 +509,29 @@ async def test_sqlite_get_coverage_intervals_batch_atomic_snapshot_and_dedup(
         assert batch[key_405m][0].status == "PROVIDER_GAP"
         assert store_a._ensure_conn_locked().in_transaction is False
 
-        # Prove single-snapshot isolation under BEGIN DEFERRED with concurrent writer store_b:
-        conn_a = store_a._ensure_conn_locked()
-        conn_a.execute("BEGIN DEFERRED")
-        snap_15m = store_a._fetch_coverage_intervals_locked(conn_a, key_15m)
-        assert len(snap_15m) == 1
+        # Prove single-snapshot isolation during a real get_coverage_intervals_batch call:
+        # store_b commits CORRUPTED on key_405m right after key_15m is SELECTed inside
+        # store_a's live BEGIN DEFERRED batch transaction.
+        orig_fetch = store_a._fetch_coverage_intervals_locked
+        injected = False
 
-        # store_b commits CORRUPTED on key_405m while store_a holds only a deferred read snapshot.
-        await store_b.record_coverage(
-            key_405m, 900, 1800, status="CORRUPTED", quarantined_count=1
-        )
+        def racing_fetch(conn: sqlite3.Connection, key: StorageDatasetKey) -> list[Any]:
+            nonlocal injected
+            rows = orig_fetch(conn, key)
+            if key == key_15m and not injected:
+                injected = True
+                store_b._record_coverage_sync(
+                    key_405m, 900, 1800, status="CORRUPTED", quarantined_count=1
+                )
+            return rows
 
-        # Within the same deferred read snapshot, store_a still sees pre-commit key_405m!
-        snap_405m = store_a._fetch_coverage_intervals_locked(conn_a, key_405m)
-        assert len(snap_405m) == 1
-        assert snap_405m[0].status == "PROVIDER_GAP"
-        conn_a.rollback()
-        assert conn_a.in_transaction is False
+        monkeypatch.setattr(store_a, "_fetch_coverage_intervals_locked", racing_fetch)
+        snap_batch = await store_a.get_coverage_intervals_batch([key_15m, key_405m])
+        assert injected is True
+        assert len(snap_batch[key_15m]) == 1
+        assert len(snap_batch[key_405m]) == 1
+        assert snap_batch[key_405m][0].status == "PROVIDER_GAP"
+        assert store_a._ensure_conn_locked().in_transaction is False
 
         # Fresh batch read after snapshot end sees store_b's committed CORRUPTED row.
         after = await store_a.get_coverage_intervals_batch([key_15m, key_405m])
@@ -537,8 +547,8 @@ async def test_sqlite_record_coverage_skip_if_source_complete_key_and_begin_imme
 ) -> None:
     """Contract: record_coverage with skip_if_source_complete_key skips PROVIDER_GAP with zero
     commits and in_transaction == False when source_key is COMPLETE and free of non-COMPLETE
-    overlaps, still writes when source_key is partial/defective, ignores the guard for COMPLETE
-    writes, and serializes behind concurrent BEGIN IMMEDIATE writers.
+    overlaps, writes only uncovered/defective sub-spans when source_key is partial/defective,
+    ignores the guard for COMPLETE writes, and serializes behind concurrent BEGIN IMMEDIATE writers.
     """
     db_path = tmp_path / "meta.db"
     store_a = SqliteStore(db_path)
@@ -552,21 +562,28 @@ async def test_sqlite_record_coverage_skip_if_source_complete_key_and_begin_imme
 
         conn_a = store_a._ensure_conn_locked()
         changes_before = conn_a.total_changes
-        # 1) Fully covered by 15m COMPLETE -> skipped with zero changes and no open tx.
-        await store_a.record_coverage(
-            key_405m,
-            1000,
-            5000,
-            status="PROVIDER_GAP",
-            provider_gap=True,
-            skip_if_complete=True,
-            skip_if_source_complete_key=key_15m,
-        )
+        traced_sql: list[str] = []
+        conn_a.set_trace_callback(traced_sql.append)
+        try:
+            # 1) Covered by 15m COMPLETE -> skipped with zero changes, zero COMMIT, only ROLLBACK.
+            await store_a.record_coverage(
+                key_405m,
+                1000,
+                5000,
+                status="PROVIDER_GAP",
+                provider_gap=True,
+                skip_if_complete=True,
+                skip_if_source_complete_key=key_15m,
+            )
+        finally:
+            conn_a.set_trace_callback(None)
         assert await store_a.get_coverage_intervals(key_405m) == []
         assert conn_a.total_changes == changes_before
         assert conn_a.in_transaction is False
+        assert any("ROLLBACK" in sql.upper() for sql in traced_sql)
+        assert not any("COMMIT" in sql.upper() for sql in traced_sql)
 
-        # 2) Partial 15m COMPLETE (end_ts exceeds 5000) -> NOT skipped.
+        # 2) Partial 15m COMPLETE [1000, 5000) -> atomic HTF PROVIDER_GAP writes full [1000, 6000).
         await store_a.record_coverage(
             key_405m,
             1000,
@@ -593,7 +610,7 @@ async def test_sqlite_record_coverage_skip_if_source_complete_key_and_begin_imme
         )
         assert await store_a.is_interval_complete(key_405m, 1000, 6000)
 
-        # 4) Overlapping non-COMPLETE on source_key -> NOT skipped.
+        # 4) Overlapping non-COMPLETE on source_key -> atomic HTF PROVIDER_GAP writes [1000, 5000).
         key_135m = StorageDatasetKey("topstepx", False, CID_MYM, "135m")
         await store_a.record_coverage(
             key_15m, 2000, 2900, status="CORRUPTED", quarantined_count=1
@@ -608,7 +625,9 @@ async def test_sqlite_record_coverage_skip_if_source_complete_key_and_begin_imme
             skip_if_source_complete_key=key_15m,
         )
         cov_135_after = await store_a.get_coverage_intervals(key_135m)
-        assert len(cov_135_after) == 1 and cov_135_after[0].status == "PROVIDER_GAP"
+        assert len(cov_135_after) == 1
+        assert cov_135_after[0].status == "PROVIDER_GAP"
+        assert (cov_135_after[0].start_ts, cov_135_after[0].end_ts) == (1000, 5000)
 
         # 5) Two-connection BEGIN IMMEDIATE serialization: store_a commits COMPLETE on key_15m
         # while holding BEGIN IMMEDIATE; store_b waits on BEGIN IMMEDIATE, then sees COMPLETE
@@ -716,13 +735,14 @@ async def test_bt7h_dataset_historical_scan_two_month_1m_pgap_healed_by_15m_comp
 
     try:
         key_15m = StorageDatasetKey("topstepx", live_mode, cid, "15m")
+        key_5m = StorageDatasetKey("topstepx", live_mode, cid, "5m")
         key_1m = StorageDatasetKey("topstepx", live_mode, cid, "1m")
         await parquet_store.upsert_bars(key_15m, bars_15m, root_symbol="MYM", now_utc=clock.now)
         await sqlite_store.record_coverage(
             key_15m, bars_15m[0].time, horizon_end, status="COMPLETE"
         )
 
-        # Scatter 1m PROVIDER_GAP intervals across month 1, month 2, trigger, and forward bars.
+        # Scatter 1m and 5m PROVIDER_GAP intervals across month 1, month 2, trigger, and forward.
         for g_s, g_e in (
             (_et_ts(2026, 9, 21, 9, 30, 0), _et_ts(2026, 9, 21, 9, 32, 0)),
             (_et_ts(2026, 10, 20, 14, 0, 0), _et_ts(2026, 10, 20, 14, 3, 0)),
@@ -733,6 +753,17 @@ async def test_bt7h_dataset_historical_scan_two_month_1m_pgap_healed_by_15m_comp
         ):
             await sqlite_store.record_coverage(
                 key_1m, g_s, g_e, status="PROVIDER_GAP", provider_gap=True
+            )
+        for g_s, g_e in (
+            (_et_ts(2026, 9, 22, 10, 0, 0), _et_ts(2026, 9, 22, 10, 5, 0)),
+            (_et_ts(2026, 10, 21, 11, 0, 0), _et_ts(2026, 10, 21, 11, 5, 0)),
+            (b_zone_405_curr + 300, b_zone_405_curr + 600),
+            (b_prev_135 + 300, b_prev_135 + 600),
+            (b_curr_135 + 300, b_curr_135 + 600),
+            (curr_135_end + 300, curr_135_end + 600),
+        ):
+            await sqlite_store.record_coverage(
+                key_5m, g_s, g_e, status="PROVIDER_GAP", provider_gap=True
             )
 
         dataset_svc = Bt7hDatasetService(
@@ -764,6 +795,7 @@ async def test_bt7h_dataset_historical_scan_two_month_1m_pgap_healed_by_15m_comp
         assert ev.mfe_1bar_ticks is not None and ev.mfe_1bar_ticks > 0
         flags = json.loads(ev.quality_flags_json)
         assert "defective_1m_source_coverage" not in flags
+        assert "defective_5m_source_coverage" not in flags
         assert "defective_135m_coverage" not in flags
         assert "defective_405m_coverage" not in flags
     finally:
@@ -934,13 +966,13 @@ async def test_bt7h_dataset_and_alert_strict_blocking_corrupted_truncated_and_un
         sqlite_store.close()
 
 
-async def test_alert_service_p1_03_preserves_5m_fallback_and_blocks_15m_only_no_pgap(
+async def test_alert_service_p1_03_p2_02_blocks_15m_corrupted_even_with_5m_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract (P1-03): When 15m becomes CORRUPTED after cov_15m_after even without a 405m
-    PROVIDER_GAP row, a 15m-only 405m bar is dropped cleanly, whereas if clean 5m bars exist
-    for that bucket, _load_causal_tf_bars falls back to the clean 5m-resampled bar.
+    """Contract (P1-03 & P2-02): When 15m becomes CORRUPTED after cov_15m_after even without a
+    405m PROVIDER_GAP row, BOTH a 15m-only 405m bar AND any 5m fallback bar intersecting
+    defective_15m_latest are dropped (bars == [] and defective_15m_for_405m is True).
     """
     cid = CID_MYM
     live_mode = False
@@ -1028,7 +1060,8 @@ async def test_alert_service_p1_03_preserves_5m_fallback_and_blocks_15m_only_no_
             assert bars_a == []
             assert flags_a.get("defective_15m_for_405m") is True
 
-            # Reset 15m COMPLETE, add clean 5m bars + COMPLETE, repeat race -> 5m fallback wins.
+            # Reset 15m COMPLETE, add clean 5m bars + COMPLETE, repeat race -> Packet §1.2 strictly
+            # filters all merged fallback bars against defective_15m_latest (bars == []).
             await sqlite_store.record_coverage(
                 key_15m, b_405, b_405 + 900, status="COMPLETE", heal_existing=True
             )
@@ -1043,9 +1076,302 @@ async def test_alert_service_p1_03_preserves_5m_fallback_and_blocks_15m_only_no_
                 target_tf="405m",
                 trigger_close_utc=b_405_end,
             )
-            assert len(bars_b) == 1
-            assert bars_b[0].open == 42001.0 and bars_b[0].close == 42004.0
+            assert bars_b == []
             assert flags_b.get("defective_15m_for_405m") is True
+        finally:
+            await up_http.aclose()
+            await tg_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_sqlite_record_coverage_partial_overlap_preserves_complete_quarantined_and_truncated(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-01/P2-01): Guarded PROVIDER_GAP write over a partial-overlap range preserves
+    existing COMPLETE, CORRUPTED, and TRUNCATED intervals untouched, keeps atomic HTF
+    PROVIDER_GAP whole when skip_if_source_complete_key only partially covers pending_pieces,
+    and skips with ROLLBACK and zero COMMITs when target + source COMPLETE cover all pieces.
+    """
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        key_15m = StorageDatasetKey("topstepx", False, CID_MYM, "15m")
+        key_405m = StorageDatasetKey("topstepx", False, CID_MYM, "405m")
+        key_135m = StorageDatasetKey("topstepx", False, CID_MYM, "135m")
+        key_45m = StorageDatasetKey("topstepx", False, CID_MYM, "45m")
+
+        await store.record_coverage(key_405m, 100, 150, status="COMPLETE")
+        await store.record_coverage(key_405m, 160, 170, status="CORRUPTED", quarantined_count=2)
+        await store.record_coverage(key_405m, 175, 185, status="TRUNCATED", truncated=True)
+
+        await store.record_coverage(
+            key_405m,
+            100,
+            200,
+            status="PROVIDER_GAP",
+            provider_gap=True,
+            skip_if_complete=True,
+            skip_if_source_complete_key=key_15m,
+        )
+        rows = await store.get_coverage_intervals(key_405m)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows] == [
+            (100, 150, "COMPLETE"),
+            (150, 160, "PROVIDER_GAP"),
+            (160, 170, "CORRUPTED"),
+            (170, 175, "PROVIDER_GAP"),
+            (175, 185, "TRUNCATED"),
+            (185, 200, "PROVIDER_GAP"),
+        ]
+        assert rows[2].quarantined_count == 2
+        assert rows[4].truncated is True
+
+        # Atomic HTF invariant: 15m only partially covers [100, 200) (COMPLETE [100, 150) +
+        # PROVIDER_GAP [150, 200)) -> key_135m keeps full [100, 200) PROVIDER_GAP.
+        await store.record_coverage(key_15m, 100, 150, status="COMPLETE")
+        await store.record_coverage(key_15m, 150, 200, status="PROVIDER_GAP", provider_gap=True)
+        await store.record_coverage(
+            key_135m,
+            100,
+            200,
+            status="PROVIDER_GAP",
+            provider_gap=True,
+            skip_if_complete=True,
+            skip_if_source_complete_key=key_15m,
+        )
+        rows_135m = await store.get_coverage_intervals(key_135m)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows_135m] == [
+            (100, 200, "PROVIDER_GAP"),
+        ]
+
+        # Combined coverage: target COMPLETE [100, 150) + 15m COMPLETE [150, 200) cover all
+        # remaining pending_pieces -> skips cleanly with ROLLBACK and zero COMMITs.
+        await store.record_coverage(key_45m, 100, 150, status="COMPLETE")
+        await store.record_coverage(key_15m, 150, 200, status="COMPLETE", heal_existing=True)
+        conn = store._ensure_conn_locked()
+        changes_before = conn.total_changes
+        traced_sql: list[str] = []
+        conn.set_trace_callback(traced_sql.append)
+        try:
+            await store.record_coverage(
+                key_45m,
+                100,
+                200,
+                status="PROVIDER_GAP",
+                provider_gap=True,
+                skip_if_complete=True,
+                skip_if_source_complete_key=key_15m,
+            )
+        finally:
+            conn.set_trace_callback(None)
+        assert conn.total_changes == changes_before
+        assert conn.in_transaction is False
+        assert any("ROLLBACK" in sql.upper() for sql in traced_sql)
+        assert not any("COMMIT" in sql.upper() for sql in traced_sql)
+        rows_45m = await store.get_coverage_intervals(key_45m)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows_45m] == [
+            (100, 150, "COMPLETE"),
+        ]
+    finally:
+        store.close()
+
+
+async def test_sqlite_record_coverage_before_insert_trigger_abort_rolls_back_trimmed_rows(
+    tmp_path: Path,
+) -> None:
+    """Contract: A mid-transaction failure after deleting/trimming existing coverage_intervals
+    rolls back cleanly so pre-existing rows remain 100% intact and conn.in_transaction is False.
+    """
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        key_45m = StorageDatasetKey("topstepx", False, CID_MYM, "45m")
+        await store.record_coverage(key_45m, 100, 150, status="COMPLETE")
+        await store.record_coverage(key_45m, 150, 200, status="PROVIDER_GAP", provider_gap=True)
+        await store.record_coverage(key_45m, 210, 260, status="PROVIDER_GAP", provider_gap=True)
+
+        conn = store._ensure_conn_locked()
+        conn.execute(
+            """
+            CREATE TEMP TRIGGER abort_cov_insert
+            BEFORE INSERT ON coverage_intervals
+            WHEN NEW.timeframe = '45m' AND NEW.status = 'PROVIDER_GAP'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected insert abort');
+            END;
+            """
+        )
+        try:
+            with pytest.raises(sqlite3.IntegrityError, match="injected insert abort"):
+                await store.record_coverage(
+                    key_45m,
+                    100,
+                    220,
+                    status="PROVIDER_GAP",
+                    provider_gap=True,
+                    skip_if_complete=True,
+                )
+        finally:
+            conn.execute("DROP TRIGGER IF EXISTS abort_cov_insert")
+
+        assert conn.in_transaction is False
+        rows = await store.get_coverage_intervals(key_45m)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows] == [
+            (100, 150, "COMPLETE"),
+            (150, 200, "PROVIDER_GAP"),
+            (210, 260, "PROVIDER_GAP"),
+        ]
+    finally:
+        store.close()
+
+
+async def test_p1_02_missing_15m_sub_bar_blocks_live_and_historical_with_direct_135m(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-02): When 15m metadata is COMPLETE, one 15m sub-bar is missing from Parquet,
+    1m and 5m have PROVIDER_GAP, and a direct 135m bar exists in Parquet, BOTH Live
+    (AlertService._bucket_intersects_defective_coverage / handle_bar_signal) AND Historical
+    (Bt7hDatasetService._load_all_causal_bars / _run_scan_pipeline) block the bucket.
+    """
+    from app.engine.bt7h_signals import bar_intersects_ranges
+
+    cid = CID_MYM
+    live_mode = False
+    b_curr_135 = _et_ts(2026, 11, 16, 7, 30, 0)
+    b_prev_135 = _et_ts(2026, 11, 16, 5, 15, 0)
+    b_zone_405_prev = _et_ts(2026, 11, 15, 18, 0, 0)
+    b_zone_405_curr = _et_ts(2026, 11, 16, 0, 45, 0)
+    _, curr_135_end = bucket_bounds(b_curr_135, "135m", root_symbol="MYM")
+    t_now = curr_135_end + 60
+    missing_15m_slot = b_curr_135 + 900
+
+    history_start = _et_ts(2026, 11, 2, 18, 0, 0)
+    bars_15m: list[OHLCVBar] = []
+    cursor = first_bucket_open_at_or_after(history_start, "15m")
+    while cursor + 900 <= curr_135_end:
+        if has_open_session_in_range(cursor, cursor + 900, root_symbol="MYM"):
+            if cursor != missing_15m_slot:
+                o_p, h_p, l_p, c_p = 42002.0, 42005.0, 42000.5, 42004.0
+                if b_zone_405_prev <= cursor < b_zone_405_curr:
+                    o_p, h_p, l_p, c_p = 42010.0, 42011.0, 41989.0, 41990.0
+                elif b_zone_405_curr <= cursor < b_curr_135:
+                    if cursor >= b_prev_135:
+                        o_p, h_p, l_p, c_p = 42002.0, 42011.0, 42001.0, 42010.0
+                    else:
+                        o_p, h_p, l_p, c_p = 41992.0, 42008.0, 41991.0, 42006.0
+                elif b_curr_135 <= cursor < curr_135_end:
+                    o_p, h_p, l_p, c_p = 42001.0, 42005.0, 41999.0, 42004.0
+                bars_15m.append(OHLCVBar(cursor, o_p, h_p, l_p, c_p, 25.0, is_closed=True))
+        cursor += 900
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-p102-missing15m",
+        telegram_chat_id="-10099887766",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    clock = _MutableClock(t_now)
+
+    try:
+        key_15m = StorageDatasetKey("topstepx", live_mode, cid, "15m")
+        key_135m = StorageDatasetKey("topstepx", live_mode, cid, "135m")
+        key_5m = StorageDatasetKey("topstepx", live_mode, cid, "5m")
+        key_1m = StorageDatasetKey("topstepx", live_mode, cid, "1m")
+
+        await parquet_store.upsert_bars(key_15m, bars_15m, root_symbol="MYM", now_utc=clock.now)
+        await sqlite_store.record_coverage(
+            key_15m, bars_15m[0].time, curr_135_end, status="COMPLETE"
+        )
+
+        # Direct 135m bar exists (and 135m metadata is COMPLETE), while 1m & 5m have PROVIDER_GAP.
+        prev_135 = OHLCVBar(b_prev_135, 42002.0, 42011.0, 42001.0, 42010.0, 225.0, is_closed=True)
+        curr_135 = OHLCVBar(b_curr_135, 42001.0, 42005.0, 41999.0, 42004.0, 225.0, is_closed=True)
+        await parquet_store.upsert_bars(
+            key_135m, [prev_135, curr_135], root_symbol="MYM", now_utc=clock.now
+        )
+        await sqlite_store.record_coverage(key_135m, b_prev_135, curr_135_end, status="COMPLETE")
+        await sqlite_store.record_coverage(
+            key_1m,
+            missing_15m_slot,
+            missing_15m_slot + 60,
+            status="PROVIDER_GAP",
+            provider_gap=True,
+        )
+        await sqlite_store.record_coverage(
+            key_5m,
+            missing_15m_slot,
+            missing_15m_slot + 300,
+            status="PROVIDER_GAP",
+            provider_gap=True,
+        )
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-missing15m"})
+            )
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            assert (
+                await alert_svc._bucket_intersects_defective_coverage(
+                    live_mode=live_mode,
+                    contract_id=cid,
+                    start_ts=b_curr_135,
+                    end_ts=curr_135_end,
+                    timeframes=("135m", "15m", "5m", "1m"),
+                    root_symbol="MYM",
+                )
+                is True
+            )
+            assert (
+                await alert_svc.handle_bar_signal(
+                    AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
+                    tag=None,
+                )
+                == []
+            )
+
+            dataset_svc = Bt7hDatasetService(
+                settings,
+                parquet_store=parquet_store,
+                sqlite_store=sqlite_store,
+                clock=clock,
+            )
+            _, _, defective_135_all, _, _ = await dataset_svc._load_all_causal_bars(
+                contract_id=cid,
+                live_mode=live_mode,
+                root_symbol="MYM",
+                horizon_close_utc=curr_135_end,
+                target_start_ts=b_curr_135,
+                target_end_ts=curr_135_end,
+            )
+            assert bar_intersects_ranges(b_curr_135, curr_135_end, defective_135_all) is True
+            _, batch_res, _ = await dataset_svc._run_scan_pipeline(
+                contract_id=cid,
+                root_symbol="MYM",
+                live_mode=live_mode,
+                start_ts=b_curr_135,
+                end_ts=curr_135_end,
+                backfill=False,
+            )
+            assert batch_res.inserted == 0
         finally:
             await up_http.aclose()
             await tg_http.aclose()

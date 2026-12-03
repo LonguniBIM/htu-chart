@@ -548,6 +548,18 @@ def _coalesce_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int
     return merged
 
 
+def _subtract_intervals_many(
+    base: list[tuple[int, int]],
+    cutouts: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    remaining = [(s, e) for s, e in base if s < e]
+    for c_s, c_e in cutouts:
+        if not remaining:
+            break
+        remaining = _subtract_interval(remaining, c_s, c_e)
+    return _coalesce_intervals(remaining)
+
+
 class SqliteStore:
     """Thread-safe SQLite metadata, coverage, and quarantine store using WAL mode."""
 
@@ -1049,22 +1061,22 @@ class SqliteStore:
         conn: sqlite3.Connection,
         key_params: tuple[str, int, str, str],
         non_complete_rows: list[sqlite3.Row],
-        cut_start: int,
-        cut_end: int,
+        cutouts: Sequence[tuple[int, int]],
         now_ts: int,
     ) -> None:
-        if cut_start >= cut_end:
+        valid_cutouts = [(c_s, c_e) for c_s, c_e in cutouts if c_s < c_e]
+        if not valid_cutouts or not non_complete_rows:
             return
         for row in non_complete_rows:
-            rem = _subtract_interval(
-                [(int(row["start_ts"]), int(row["end_ts"]))],
-                cut_start,
-                cut_end,
-            )
+            orig_s = int(row["start_ts"])
+            orig_e = int(row["end_ts"])
+            if not any(c_s < orig_e and c_e > orig_s for c_s, c_e in valid_cutouts):
+                continue
+            rem = _subtract_intervals_many([(orig_s, orig_e)], valid_cutouts)
             if not rem:
                 conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row["id"],))
             elif len(rem) == 1:
-                if rem[0] != (int(row["start_ts"]), int(row["end_ts"])):
+                if rem[0] != (orig_s, orig_e):
                     conn.execute(
                         """
                         UPDATE coverage_intervals
@@ -1156,7 +1168,11 @@ class SqliteStore:
                 if status == "COMPLETE":
                     if heal_existing:
                         self._trim_non_complete_rows_locked(
-                            conn, key_params, non_complete_rows, start_ts, end_ts, now_ts
+                            conn,
+                            key_params,
+                            non_complete_rows,
+                            [(start_ts, end_ts)] if start_ts < end_ts else [],
+                            now_ts,
                         )
                         candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
                     else:
@@ -1189,71 +1205,87 @@ class SqliteStore:
                             (*key_params, c_s, c_e, now_ts),
                         )
                 else:
+                    pending_pieces: list[tuple[int, int]] = (
+                        [(start_ts, end_ts)] if start_ts < end_ts else []
+                    )
                     if use_immediate:
                         if skip_if_complete:
-                            uncovered = [(start_ts, end_ts)]
-                            for c_s, c_e in complete_ranges:
-                                uncovered = _subtract_interval(uncovered, c_s, c_e)
-                                if not uncovered:
-                                    if started_tx and conn.in_transaction:
-                                        conn.rollback()
-                                    return
-                        if (
-                            skip_if_source_complete_key is not None
-                            and self._filter_spans_covered_by_complete_source_locked(
-                                conn, skip_if_source_complete_key, [(start_ts, end_ts)]
+                            pending_pieces = _subtract_intervals_many(
+                                pending_pieces, complete_ranges
                             )
-                        ):
+                        if status == "PROVIDER_GAP" and pending_pieces:
+                            protected_non_complete = [
+                                (int(row["start_ts"]), int(row["end_ts"]))
+                                for row in non_complete_rows
+                                if row["status"] in ("CORRUPTED", "TRUNCATED")
+                            ]
+                            pending_pieces = _subtract_intervals_many(
+                                pending_pieces, protected_non_complete
+                            )
+                        pending_pieces = _coalesce_intervals(pending_pieces)
+                        if not pending_pieces:
                             if started_tx and conn.in_transaction:
                                 conn.rollback()
                             return
+                        if skip_if_source_complete_key is not None:
+                            src_verified_complete = self._get_verified_complete_spans_locked(
+                                conn, skip_if_source_complete_key
+                            )
+                            if not _subtract_intervals_many(
+                                pending_pieces, src_verified_complete
+                            ):
+                                if started_tx and conn.in_transaction:
+                                    conn.rollback()
+                                return
+                    if not pending_pieces:
+                        return
                     self._trim_non_complete_rows_locked(
-                        conn, key_params, non_complete_rows, start_ts, end_ts, now_ts
+                        conn, key_params, non_complete_rows, pending_pieces, now_ts
                     )
-                    trimmed_complete: list[tuple[int, int]] = []
-                    for c_s, c_e in complete_ranges:
-                        trimmed_complete.extend(
-                            _subtract_interval([(c_s, c_e)], start_ts, end_ts)
+                    if complete_ranges and not (use_immediate and skip_if_complete):
+                        coalesced_complete = _subtract_intervals_many(
+                            complete_ranges, pending_pieces
                         )
-                    coalesced_complete = _coalesce_intervals(trimmed_complete)
-                    conn.execute(
-                        """
-                        DELETE FROM coverage_intervals
-                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                          AND status = 'COMPLETE'
-                        """,
-                        key_params,
-                    )
-                    for c_s, c_e in coalesced_complete:
+                        conn.execute(
+                            """
+                            DELETE FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND status = 'COMPLETE'
+                            """,
+                            key_params,
+                        )
+                        for c_s, c_e in coalesced_complete:
+                            conn.execute(
+                                """
+                                INSERT INTO coverage_intervals (
+                                    provider, live_mode, contract_id, timeframe,
+                                    start_ts, end_ts, status, quarantined_count,
+                                    truncated, provider_gap, updated_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
+                                """,
+                                (*key_params, c_s, c_e, now_ts),
+                            )
+                    for p_s, p_e in pending_pieces:
                         conn.execute(
                             """
                             INSERT INTO coverage_intervals (
                                 provider, live_mode, contract_id, timeframe,
                                 start_ts, end_ts, status, quarantined_count,
                                 truncated, provider_gap, updated_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (*key_params, c_s, c_e, now_ts),
+                            (
+                                *key_params,
+                                p_s,
+                                p_e,
+                                status,
+                                int(quarantined_count),
+                                int(truncated),
+                                int(provider_gap),
+                                now_ts,
+                            ),
                         )
-                    conn.execute(
-                        """
-                        INSERT INTO coverage_intervals (
-                            provider, live_mode, contract_id, timeframe,
-                            start_ts, end_ts, status, quarantined_count,
-                            truncated, provider_gap, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            *key_params,
-                            start_ts,
-                            end_ts,
-                            status,
-                            int(quarantined_count),
-                            int(truncated),
-                            int(provider_gap),
-                            now_ts,
-                        ),
-                    )
 
                 conn.commit()
             except BaseException:
@@ -1290,6 +1322,33 @@ class SqliteStore:
             skip_if_source_complete_key=skip_if_source_complete_key,
         )
 
+    def _get_verified_complete_spans_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+    ) -> list[tuple[int, int]]:
+        src_rows = conn.execute(
+            """
+            SELECT start_ts, end_ts, status
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+            """,
+            self._key_params(key),
+        ).fetchall()
+        complete_spans = [
+            (int(r["start_ts"]), int(r["end_ts"]))
+            for r in src_rows
+            if r["status"] == "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+        ]
+        if not complete_spans:
+            return []
+        non_complete_spans = [
+            (int(r["start_ts"]), int(r["end_ts"]))
+            for r in src_rows
+            if r["status"] != "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+        ]
+        return _subtract_intervals_many(complete_spans, non_complete_spans)
+
     def _filter_spans_covered_by_complete_source_locked(
         self,
         conn: sqlite3.Connection,
@@ -1297,31 +1356,13 @@ class SqliteStore:
         spans: Sequence[tuple[int, int]],
     ) -> list[tuple[int, int]]:
         """Return only spans fully covered by source_key COMPLETE with zero non-COMPLETE overlap."""
-        src_rows = conn.execute(
-            """
-            SELECT start_ts, end_ts, status
-            FROM coverage_intervals
-            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-            """,
-            self._key_params(source_key),
-        ).fetchall()
-        src_complete = _coalesce_intervals(
-            [
-                (int(r["start_ts"]), int(r["end_ts"]))
-                for r in src_rows
-                if r["status"] == "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
-            ]
-        )
-        src_non_complete = [
-            (int(r["start_ts"]), int(r["end_ts"]))
-            for r in src_rows
-            if r["status"] != "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
-        ]
+        verified_complete = self._get_verified_complete_spans_locked(conn, source_key)
+        if not verified_complete:
+            return []
         return [
             (s, e)
             for s, e in spans
-            if any(cs <= s and e <= ce for cs, ce in src_complete)
-            and not any(ns < e and ne > s for ns, ne in src_non_complete)
+            if any(vs <= s and e <= ve for vs, ve in verified_complete)
         ]
 
     def _plan_provider_gap_ops_locked(
@@ -1527,6 +1568,9 @@ class SqliteStore:
                     conn.execute("BEGIN DEFERRED")
                     started_tx = True
                 for key in unique_keys:
+                    # Route via _get_coverage_intervals_sync (re-entering RLock onto the same
+                    # BEGIN DEFERRED conn and calling _fetch_coverage_intervals_locked) so
+                    # existing stall hooks on _get_coverage_intervals_sync remain compatible.
                     result[key] = self._get_coverage_intervals_sync(key)
             finally:
                 if started_tx and conn.in_transaction:

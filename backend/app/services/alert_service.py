@@ -139,6 +139,34 @@ def _filter_unresolved_pgap_spans(
     return _coalesce_spans(unresolved)
 
 
+def _has_clean_complete_15m_coverage(
+    cov_15m: Sequence[Any],
+    start_ts: int,
+    end_ts: int,
+) -> tuple[bool, list[tuple[int, int]]]:
+    """Verify 15m COMPLETE spans cover [start_ts, end_ts) with zero defective overlap."""
+    if start_ts >= end_ts:
+        return False, []
+    defective_15m = [
+        (c.start_ts, c.end_ts)
+        for c in cov_15m
+        if c.status in DEFECTIVE_COVERAGE_STATUSES
+        and c.start_ts < end_ts
+        and c.end_ts > start_ts
+    ]
+    if defective_15m:
+        return False, defective_15m
+    complete_15m = _coalesce_spans(
+        [
+            (c.start_ts, c.end_ts)
+            for c in cov_15m
+            if c.status == "COMPLETE" and c.start_ts < c.end_ts
+        ]
+    )
+    uncovered = _subtract_spans([(start_ts, end_ts)], complete_15m)
+    return not uncovered, defective_15m
+
+
 class TelegramNotConfiguredError(RuntimeError):
     """Raised when a manual Telegram test alert is requested without bot configuration."""
 
@@ -336,12 +364,19 @@ class AlertService:
         start_ts: int,
         end_ts: int,
         timeframes: Sequence[str],
+        root_symbol: str | None = None,
+        bucket_tf: str = "135m",
     ) -> bool:
         key_15m = StorageDatasetKey("topstepx", live_mode, contract_id, "15m")
+        tf_keys = {
+            tf: StorageDatasetKey("topstepx", live_mode, contract_id, tf)
+            for tf in timeframes
+        }
+        cov_batch = await self._sqlite.get_coverage_intervals_batch([key_15m, *tf_keys.values()])
+
+        has_non_15m_pgap = False
         for tf in timeframes:
-            key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
-            cov_rows = await self._sqlite.get_coverage_intervals(key)
-            for cov in cov_rows:
+            for cov in cov_batch[tf_keys[tf]]:
                 if (
                     cov.status not in DEFECTIVE_COVERAGE_STATUSES
                     or cov.start_ts >= end_ts
@@ -350,11 +385,48 @@ class AlertService:
                     continue
                 if cov.status in ("CORRUPTED", "TRUNCATED") or tf == "15m":
                     return True
-                ov_start = max(cov.start_ts, start_ts)
-                ov_end = min(cov.end_ts, end_ts)
-                if not await self._sqlite.is_interval_complete(key_15m, ov_start, ov_end):
-                    return True
-        return False
+                has_non_15m_pgap = True
+
+        if not has_non_15m_pgap:
+            return False
+
+        ok_15m_before, _ = _has_clean_complete_15m_coverage(
+            cov_batch[key_15m], start_ts, end_ts
+        )
+        if not ok_15m_before:
+            return True
+
+        eff_root = (
+            root_symbol.strip().upper()
+            if root_symbol and root_symbol.strip()
+            else infer_root_symbol(contract_id)
+        )
+        if self._parquet is None or eff_root is None:
+            return True
+
+        raw_15m = await self._parquet.read_bars(key_15m, start_ts=start_ts, end_ts=end_ts)
+        cov_15m_after = await self._sqlite.get_coverage_intervals(key_15m)
+        ok_15m_after, defective_15m_after = _has_clean_complete_15m_coverage(
+            cov_15m_after, start_ts, end_ts
+        )
+        if not ok_15m_after:
+            return True
+
+        clean_15m = filter_clean_closed_bars(
+            raw_15m,
+            timeframe="15m",
+            root_symbol=eff_root,
+            horizon_close_utc=end_ts,
+            defective_ranges=defective_15m_after,
+        )
+        resampled = resample_complete_buckets(
+            clean_15m,
+            source_tf="15m",
+            target_tf=bucket_tf,
+            root_symbol=eff_root,
+            horizon_close_utc=end_ts,
+        )
+        return not any(b.time == start_ts for b in resampled)
 
     async def _read_clean_closed_bars(
         self,
@@ -466,8 +538,6 @@ class AlertService:
         protected_15m_times: set[int] = set()
         defective_15m_latest: list[tuple[int, int]] = []
         verified_15m_spans: list[tuple[int, int]] = []
-        non_15m_merged: dict[int, OHLCVBar] = {}
-        sourced_from_15m: set[int] = set()
         for src_tf in fallback_sources:
             key_src = StorageDatasetKey("topstepx", live_mode, contract_id, src_tf)
             src_bars, src_defective = await self._read_clean_closed_bars(
@@ -546,15 +616,11 @@ class AlertService:
                     )
             for bar in resampled:
                 merged[bar.time] = bar
-                if src_tf == "15m":
-                    sourced_from_15m.add(bar.time)
-                    if complete_15m_spans:
-                        _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
-                        if _spans_cover(complete_15m_spans, bar.time, b_end):
-                            protected_15m_times.add(bar.time)
-                            verified_15m_spans.append((bar.time, b_end))
-                else:
-                    non_15m_merged[bar.time] = bar
+                if src_tf == "15m" and complete_15m_spans:
+                    _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
+                    if _spans_cover(complete_15m_spans, bar.time, b_end):
+                        protected_15m_times.add(bar.time)
+                        verified_15m_spans.append((bar.time, b_end))
 
         has_15m_fallback = "15m" in fallback_sources
         if has_15m_fallback:
@@ -628,23 +694,13 @@ class AlertService:
         else:
             flags.pop(f"defective_{target_tf}_coverage", None)
 
-        if has_15m_fallback and defective_15m_latest and sourced_from_15m:
-            for ts in list(sourced_from_15m):
-                _, b_end = bucket_bounds(ts, target_tf, root_symbol=root_symbol)
-                if bar_intersects_ranges(ts, b_end, defective_15m_latest):
-                    if ts in non_15m_merged:
-                        merged[ts] = non_15m_merged[ts]
-                    else:
-                        merged.pop(ts, None)
-                    sourced_from_15m.discard(ts)
-
         if merged:
             filtered_merged = filter_clean_closed_bars(
                 list(merged.values()),
                 timeframe=target_tf,
                 root_symbol=root_symbol,
                 horizon_close_utc=trigger_close_utc,
-                defective_ranges=effective_target_defective,
+                defective_ranges=effective_target_defective + defective_15m_latest,
             )
             merged = {b.time: b for b in filtered_merged}
 
@@ -784,6 +840,7 @@ class AlertService:
             start_ts=event.bar.time,
             end_ts=trigger_close_utc,
             timeframes=("135m", "15m", "5m", "1m"),
+            root_symbol=root_symbol,
         ):
             return []
 
@@ -835,6 +892,7 @@ class AlertService:
             start_ts=event.bar.time,
             end_ts=trigger_close_utc,
             timeframes=("135m", "15m", "5m", "1m"),
+            root_symbol=root_symbol,
         ):
             return []
         by_135m_time = {b.time: b for b in bars_135m}
@@ -862,6 +920,7 @@ class AlertService:
             start_ts=prev_135m.time,
             end_ts=prev_close_utc,
             timeframes=("135m", "15m", "5m", "1m"),
+            root_symbol=root_symbol,
         ):
             return []
 
