@@ -1232,7 +1232,7 @@ class SqliteStore:
                                 conn, skip_if_source_complete_key
                             )
                             if not _subtract_intervals_many(
-                                pending_pieces, src_verified_complete
+                                [(start_ts, end_ts)], src_verified_complete
                             ):
                                 if started_tx and conn.in_transaction:
                                     conn.rollback()

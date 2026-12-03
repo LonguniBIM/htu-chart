@@ -1329,6 +1329,8 @@ class Bt7hDatasetService:
         target_tf: str,
         target_defective_ranges: Sequence[tuple[int, int]],
         target_15m_defective_ranges: Sequence[tuple[int, int]] | None = None,
+        hard_target_defective_ranges: Sequence[tuple[int, int]] = (),
+        pgap_target_ranges: Sequence[tuple[int, int]] = (),
         source_bars_by_tf: Mapping[str, Sequence[OHLCVBar]],
         fallback_sources: Sequence[str],
         root_symbol: str,
@@ -1337,7 +1339,7 @@ class Bt7hDatasetService:
         complete_target_ranges: Sequence[tuple[int, int]] = (),
         complete_15m_ranges: Sequence[tuple[int, int]] = (),
         defective_15m_ranges: Sequence[tuple[int, int]] = (),
-    ) -> tuple[list[OHLCVBar], list[tuple[int, int]]]:
+    ) -> tuple[list[OHLCVBar], list[tuple[int, int]], list[tuple[int, int]]]:
         coalesced_15m = _coalesce_spans(complete_15m_ranges) if complete_15m_ranges else []
         coalesced_target = (
             _coalesce_spans(complete_target_ranges) if complete_target_ranges else []
@@ -1376,6 +1378,29 @@ class Bt7hDatasetService:
                     ):
                         protected_15m_times.add(bar.time)
                         verified_15m_spans.append((bar.time, b_end))
+        coalesced_verified_15m = _coalesce_spans(verified_15m_spans)
+        effective_defective = (
+            list(hard_target_defective_ranges)
+            + _filter_unresolved_pgap_spans(
+                pgap_target_ranges,
+                coalesced_verified_15m,
+                target_tf=target_tf,
+                root_symbol=root_symbol,
+            )
+        )
+        fallback_defective = effective_defective + (
+            list(defective_15m_ranges) if "15m" in fallback_sources else []
+        )
+        if merged and fallback_defective:
+            filtered_fallback = Bt7hDatasetService._filter_clean_closed_bars_chunked(
+                list(merged.values()),
+                timeframe=target_tf,
+                root_symbol=root_symbol,
+                horizon_close_utc=horizon_close_utc,
+                defective_ranges=fallback_defective,
+                stop_event=stop_event,
+            )
+            merged = {b.time: b for b in filtered_fallback}
         is_htf = target_tf in ("45m", "135m", "405m")
         for idx, bar in enumerate(direct_bars):
             if idx % _FILTER_CHUNK_SIZE == 0:
@@ -1391,7 +1416,11 @@ class Bt7hDatasetService:
                     ):
                         continue
             merged[bar.time] = bar
-        return [merged[ts] for ts in sorted(merged)], _coalesce_spans(verified_15m_spans)
+        return (
+            [merged[ts] for ts in sorted(merged)],
+            coalesced_verified_15m,
+            effective_defective,
+        )
 
     @staticmethod
     def _merge_tf_bars_sync(
@@ -1408,7 +1437,7 @@ class Bt7hDatasetService:
         complete_15m_ranges: Sequence[tuple[int, int]] = (),
         defective_15m_ranges: Sequence[tuple[int, int]] = (),
     ) -> list[OHLCVBar]:
-        bars, _ = Bt7hDatasetService._merge_tf_bars_with_verified_sync(
+        bars, _, _ = Bt7hDatasetService._merge_tf_bars_with_verified_sync(
             direct_bars=direct_bars,
             target_tf=target_tf,
             target_defective_ranges=target_defective_ranges,
@@ -1672,38 +1701,24 @@ class Bt7hDatasetService:
                         root_symbol=root_symbol,
                     )
                 )
-                merged_bars, verified_spans = self._merge_tf_bars_with_verified_sync(
-                    direct_bars=clean_by_tf[tf],
-                    target_tf=tf,
-                    target_defective_ranges=defective_by_tf[tf],
-                    target_15m_defective_ranges=effective_15m_target_defective,
-                    source_bars_by_tf=clean_by_tf,
-                    fallback_sources=("1m", "5m", "15m"),
-                    root_symbol=root_symbol,
-                    horizon_close_utc=horizon_close_utc,
-                    stop_event=eff_stop,
-                    complete_target_ranges=complete_by_tf[tf],
-                    complete_15m_ranges=complete_by_tf["15m"],
-                    defective_15m_ranges=defective_by_tf["15m"],
-                )
-                effective_defective = (
-                    hard_defective_by_tf[tf]
-                    + _filter_unresolved_pgap_spans(
-                        pgap_by_tf[tf],
-                        verified_spans,
+                merged_bars, verified_spans, effective_defective = (
+                    self._merge_tf_bars_with_verified_sync(
+                        direct_bars=clean_by_tf[tf],
                         target_tf=tf,
-                        root_symbol=root_symbol,
-                    )
-                )
-                if effective_defective:
-                    merged_bars = self._filter_clean_closed_bars_chunked(
-                        merged_bars,
-                        timeframe=tf,
+                        target_defective_ranges=defective_by_tf[tf],
+                        target_15m_defective_ranges=effective_15m_target_defective,
+                        hard_target_defective_ranges=hard_defective_by_tf[tf],
+                        pgap_target_ranges=pgap_by_tf[tf],
+                        source_bars_by_tf=clean_by_tf,
+                        fallback_sources=("1m", "5m", "15m"),
                         root_symbol=root_symbol,
                         horizon_close_utc=horizon_close_utc,
-                        defective_ranges=effective_defective,
                         stop_event=eff_stop,
+                        complete_target_ranges=complete_by_tf[tf],
+                        complete_15m_ranges=complete_by_tf["15m"],
+                        defective_15m_ranges=defective_by_tf["15m"],
                     )
+                )
                 merged_out[tf] = merged_bars
                 verified_15m_spans[tf] = verified_spans
                 effective_defective_by_tf[tf] = effective_defective

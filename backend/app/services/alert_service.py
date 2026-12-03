@@ -8,7 +8,7 @@ import inspect
 import logging
 import math
 import secrets
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -60,6 +60,7 @@ from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import (
     AlertOutboxRecord,
     AlertStatus,
+    CoverageInterval,
     EnqueueAlertResult,
     SqliteStore,
 )
@@ -372,21 +373,29 @@ class AlertService:
             tf: StorageDatasetKey("topstepx", live_mode, contract_id, tf)
             for tf in timeframes
         }
-        cov_batch = await self._sqlite.get_coverage_intervals_batch([key_15m, *tf_keys.values()])
+        all_keys = list(dict.fromkeys([key_15m, *tf_keys.values()]))
 
-        has_non_15m_pgap = False
-        for tf in timeframes:
-            for cov in cov_batch[tf_keys[tf]]:
-                if (
-                    cov.status not in DEFECTIVE_COVERAGE_STATUSES
-                    or cov.start_ts >= end_ts
-                    or cov.end_ts <= start_ts
-                ):
-                    continue
-                if cov.status in ("CORRUPTED", "TRUNCATED") or tf == "15m":
-                    return True
-                has_non_15m_pgap = True
+        def _inspect_batch(
+            batch: Mapping[StorageDatasetKey, list[CoverageInterval]],
+        ) -> tuple[bool, bool]:
+            has_non_15m_pgap = False
+            for tf in timeframes:
+                for cov in batch[tf_keys[tf]]:
+                    if (
+                        cov.status not in DEFECTIVE_COVERAGE_STATUSES
+                        or cov.start_ts >= end_ts
+                        or cov.end_ts <= start_ts
+                    ):
+                        continue
+                    if cov.status in ("CORRUPTED", "TRUNCATED") or tf == "15m":
+                        return True, False
+                    has_non_15m_pgap = True
+            return False, has_non_15m_pgap
 
+        cov_batch = await self._sqlite.get_coverage_intervals_batch(all_keys)
+        blocked_before, has_non_15m_pgap = _inspect_batch(cov_batch)
+        if blocked_before:
+            return True
         if not has_non_15m_pgap:
             return False
 
@@ -405,9 +414,15 @@ class AlertService:
             return True
 
         raw_15m = await self._parquet.read_bars(key_15m, start_ts=start_ts, end_ts=end_ts)
-        cov_15m_after = await self._sqlite.get_coverage_intervals(key_15m)
+        cov_batch_after = await self._sqlite.get_coverage_intervals_batch(all_keys)
+        blocked_after, has_non_15m_pgap_after = _inspect_batch(cov_batch_after)
+        if blocked_after:
+            return True
+        if not has_non_15m_pgap_after:
+            return False
+
         ok_15m_after, defective_15m_after = _has_clean_complete_15m_coverage(
-            cov_15m_after, start_ts, end_ts
+            cov_batch_after[key_15m], start_ts, end_ts
         )
         if not ok_15m_after:
             return True
