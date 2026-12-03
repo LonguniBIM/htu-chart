@@ -106,6 +106,39 @@ def _subtract_spans(
     return result
 
 
+def _coalesce_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort and merge overlapping or adjacent [start, end) spans."""
+    ordered = sorted((s, e) for s, e in spans if s < e)
+    merged: list[tuple[int, int]] = []
+    for s, e in ordered:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _persisted_non_blocking_1m_spans(
+    cov_intervals: Sequence[Any],
+    *,
+    closed_1m_end: int,
+    window_start: int | None = None,
+) -> list[tuple[int, int]]:
+    """Return persisted ancient (>15m) non-truncated 1m PROVIDER_GAP spans."""
+    recent_cutoff = closed_1m_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
+    spans: list[tuple[int, int]] = []
+    for iv in cov_intervals:
+        if iv.status != "PROVIDER_GAP" or iv.truncated or iv.end_ts > recent_cutoff:
+            continue
+        start_ts = (
+            max(iv.start_ts, window_start) if window_start is not None else iv.start_ts
+        )
+        end_ts = min(iv.end_ts, closed_1m_end)
+        if start_ts < end_ts:
+            spans.append((start_ts, end_ts))
+    return spans
+
+
 def _group_contiguous_bucket_spans(
     buckets: Sequence[int],
     tf: str,
@@ -2224,15 +2257,22 @@ class LiveFeedService:
 
         if tf == "1m" and align_for_higher_tfs:
             for htf in align_for_higher_tfs:
+                htf_sec = timeframe_seconds(htf)
+                if htf_sec > 14_400:
+                    continue
                 htf_key = StorageDatasetKey("topstepx", c_state.live_mode, cid, htf)
                 wm_htf = await self._sqlite.get_watermark(htf_key)
                 self._ensure_generation(expected_gen)
                 if wm_htf is not None:
-                    htf_overlap = max(
-                        DEFAULT_MIN_BAR_TIMESTAMP,
-                        wm_htf.last_closed_bar_time - (2 * timeframe_seconds(htf)),
+                    htf_closed_end = latest_closed_bucket_end_utc(
+                        eff_now, htf, root_symbol=c_state.root_symbol
                     )
-                    backfill_start = min(backfill_start, htf_overlap)
+                    if wm_htf.last_closed_bar_time >= htf_closed_end - (3 * htf_sec):
+                        htf_overlap = max(
+                            DEFAULT_MIN_BAR_TIMESTAMP,
+                            wm_htf.last_closed_bar_time - (2 * htf_sec),
+                        )
+                        backfill_start = min(backfill_start, htf_overlap)
 
             unhealed_htf_starts = [
                 bucket_open_utc(c_state.unhealed_gap_starts[htf], htf)
@@ -2253,7 +2293,17 @@ class LiveFeedService:
                 )
                 self._ensure_generation(expected_gen)
                 if missing_ranges:
-                    backfill_start = min(backfill_start, missing_ranges[0][0])
+                    cov_1m = await self._sqlite.get_coverage_intervals(key)
+                    self._ensure_generation(expected_gen)
+                    non_blocking_cov_spans = _persisted_non_blocking_1m_spans(
+                        cov_1m,
+                        closed_1m_end=closed_end,
+                    )
+                    unexcused_missing = _subtract_spans(
+                        missing_ranges, non_blocking_cov_spans
+                    )
+                    if unexcused_missing:
+                        backfill_start = min(backfill_start, unexcused_missing[0][0])
 
         unhealed_start = c_state.unhealed_gap_starts.get(tf)
         open_bucket_unhealed = unhealed_start is not None and unhealed_start >= closed_end
@@ -2666,16 +2716,48 @@ class LiveFeedService:
         closed_1m_end = latest_closed_bucket_end_utc(
             eff_now, "1m", root_symbol=c_state.root_symbol
         )
+        cov_1m = await self._sqlite.get_coverage_intervals(key_1m)
+        self._ensure_generation(expected_gen)
+        persisted_non_blocking_1m_spans = _persisted_non_blocking_1m_spans(
+            cov_1m,
+            closed_1m_end=closed_1m_end,
+            window_start=min_htf_start,
+        )
+        effective_non_blocking_1m_spans = _coalesce_spans(
+            [*non_blocking_1m_gap_spans, *persisted_non_blocking_1m_spans]
+        )
+
         if had_1m_gap:
             covered_start_utc = eff_now + 1
-        elif await self._sqlite.is_interval_complete(
-            key_1m,
-            min_htf_start,
-            max(min_htf_start, closed_1m_end),
-        ):
-            covered_start_utc = min_htf_start
         else:
-            covered_start_utc = backfill_start_1m
+            missing_full = await self._sqlite.compute_missing_ranges(
+                key_1m,
+                min_htf_start,
+                max(min_htf_start, closed_1m_end),
+            )
+            self._ensure_generation(expected_gen)
+            unexcused_missing = _subtract_spans(
+                missing_full, effective_non_blocking_1m_spans
+            )
+            if not unexcused_missing:
+                covered_start_utc = min_htf_start
+            else:
+                missing_backfill = await self._sqlite.compute_missing_ranges(
+                    key_1m,
+                    backfill_start_1m,
+                    max(backfill_start_1m, closed_1m_end),
+                )
+                self._ensure_generation(expected_gen)
+                backfill_missing = _subtract_spans(
+                    missing_backfill, effective_non_blocking_1m_spans
+                )
+                if not backfill_missing:
+                    covered_start_utc = max(
+                        (r_end for _, r_end in unexcused_missing if r_end <= backfill_start_1m),
+                        default=backfill_start_1m,
+                    )
+                else:
+                    covered_start_utc = eff_now + 1
 
         recovered_any_closed = False
         for htf in higher_tfs:
@@ -2709,18 +2791,19 @@ class LiveFeedService:
                 now_utc=eff_now,
                 root_symbol=c_state.root_symbol,
                 covered_start_utc=covered_start_utc,
+                excused_1m_gap_spans=effective_non_blocking_1m_spans,
             )
             htf_closed_end = latest_closed_bucket_end_utc(
                 eff_now, htf, root_symbol=c_state.root_symbol
             )
             overlapping_htf_buckets, overlapping_htf_spans = (
                 _overlapping_htf_bucket_spans(
-                    non_blocking_1m_gap_spans,
+                    effective_non_blocking_1m_spans,
                     htf,
                     horizon_end=htf_closed_end,
                     root_symbol=c_state.root_symbol,
                 )
-                if non_blocking_1m_gap_spans
+                if effective_non_blocking_1m_spans
                 else (set(), [])
             )
             real_rejected_bars = [

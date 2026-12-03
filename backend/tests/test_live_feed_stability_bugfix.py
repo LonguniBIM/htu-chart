@@ -13,8 +13,13 @@ from argon2 import PasswordHasher
 
 from app.config import Settings
 from app.engine.alert_engine import AlertCandidate
-from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
+from app.engine.bar_aggregator import (
+    DEFAULT_AGGREGATION_TIMEFRAMES,
+    AggregatedBarEvent,
+    BarAggregator,
+)
 from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import has_open_session_in_range
 from app.main import create_app
 from app.services.alert_service import AlertService
@@ -99,12 +104,13 @@ async def _run_forming_1d_normalization_scenarios(
                             str(payload["endTime"]).replace("Z", "+00:00")
                         ).timestamp()
                     )
+                    include_partial = bool(payload.get("includePartialBar"))
                     bars: list[dict[str, Any]] = []
                     if req_start <= prev_start < req_end:
                         bars.append(
                             _wire_bar(prev_start, 5940.0, 5945.0, 5938.0, 5944.0, 100.0)
                         )
-                    if req_start < open_end and req_end >= open_start:
+                    if include_partial and req_start < open_end and req_end > open_start:
                         bars.append(
                             _wire_bar(midnight_iso, 5944.0, 5955.0, 5942.0, 5952.0, 42.0)
                         )
@@ -431,6 +437,118 @@ async def test_bug1_dst_and_early_close_1d_guards(tmp_path: Path) -> None:
             )
             assert h_valid == []
             assert len(h_issues) == 2
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_bug1_forming_1d_closed_horizon_include_partial_false_quirk(
+    tmp_path: Path,
+) -> None:
+    """Contract: When TopstepX leaks an active midnight-UTC forming 1d bar despite
+    includePartialBar=False on closed-horizon 1d recovery (HistoryBackfillService and
+    LiveFeedService), it normalizes to open_start (is_closed=False) without quarantine or
+    CORRUPTED coverage.
+
+    Defect caught: Rejecting or corrupting closed-horizon 1d recovery when upstream ignores
+    includePartialBar=False and returns the forming session bar.
+    """
+    prev_start = int(datetime(2026, 12, 1, 23, 0, tzinfo=UTC).timestamp())
+    open_start = int(datetime(2026, 12, 2, 23, 0, tzinfo=UTC).timestamp())
+    eff_now = int(datetime(2026, 12, 3, 1, 0, tzinfo=UTC).timestamp())
+    midnight_iso = "2026-12-03T00:00:00+00:00"
+    include_partial_flags: list[bool] = []
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite_store)
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/Auth/loginKey":
+                return httpx.Response(200, json={"success": True, "token": "jwt-1d-quirk"})
+            if request.url.path == "/api/History/retrieveBars":
+                payload = json.loads(request.content.decode("utf-8"))
+                include_partial_flags.append(bool(payload.get("includePartialBar")))
+                # Simulate TopstepX quirk: returns forming midnight-UTC bar even when
+                # includePartialBar=False on closed-horizon [prev_start, open_start] or
+                # LiveFeedService 1d recovery.
+                bars = [
+                    _wire_bar(prev_start, 5940.0, 5945.0, 5938.0, 5944.0, 100.0),
+                    _wire_bar(midnight_iso, 5944.0, 5955.0, 5942.0, 5952.0, 42.0),
+                ]
+                return httpx.Response(200, json={"success": True, "bars": bars})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-1d-quirk")
+            rest = TopstepRestClient(settings, auth, client)
+            key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+
+            rest_res = await rest.retrieve_bars_paginated(
+                contract_id=CID_MES,
+                live=False,
+                timeframe="1d",
+                start_ts=prev_start,
+                end_ts=eff_now,
+                include_partial_bar=False,
+                root_symbol="MES",
+            )
+            assert include_partial_flags == [False]
+            assert rest_res.provider_gap is False
+            assert rest_res.truncated is False
+            assert rest_res.latest_bar_time == open_start
+
+            history_svc = HistoryBackfillService(settings, rest, parquet_store, sqlite_store)
+            hist_res = await history_svc.sync_and_read_bars(
+                contract_id=CID_MES,
+                live=False,
+                timeframe="1d",
+                start_ts=prev_start,
+                end_ts=open_start,
+                include_partial=False,
+                root_symbol="MES",
+                now_utc=eff_now,
+            )
+            assert include_partial_flags == [False, False]
+            assert hist_res.quarantined_count == 0
+            assert [b.time for b in hist_res.bars] == [prev_start]
+            assert await sqlite_store.is_interval_complete(key_1d, prev_start, open_start)
+            assert all(
+                iv.status != "CORRUPTED"
+                for iv in await sqlite_store.get_coverage_intervals(key_1d)
+            )
+
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1d",)),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1d",),
+                initial_backfill_bars=2,
+                clock=lambda: eff_now,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await live_feed.set_active_contracts([CID_MES], live_mode=False)
+                live_feed._last_connected_utc = eff_now - 60
+                live_feed._contracts[CID_MES].subscribed_at_utc = eff_now - 60
+                await live_feed.trigger_recovery(now_utc=eff_now)
+                assert include_partial_flags == [False, False, False]
+                assert live_feed.feed_state == "LIVE"
+                assert live_feed._contracts[CID_MES].unresolved_gaps == 0
+                assert live_feed._contracts[CID_MES].watermarks.get("1d") == prev_start
+                assert all(
+                    iv.status != "CORRUPTED"
+                    for iv in await sqlite_store.get_coverage_intervals(key_1d)
+                )
+            finally:
+                await live_feed.stop()
     finally:
         sqlite_store.close()
 
@@ -891,6 +1009,263 @@ async def test_bug3_recent_900s_1m_gap_boundary_behavior(tmp_path: Path) -> None
                     await svc_restart.stop()
         finally:
             sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_bug3_nonblocking_1m_gap_inside_open_htf_survives_rollover_and_135m_signal(
+    tmp_path: Path,
+) -> None:
+    """Contract: A non-blocking (>15m) zero-trade 1m PROVIDER_GAP inside open 405m/1d
+    buckets must not poison BarAggregator._incomplete_open_bars, allowing LIVE rollover at
+    19:15 UTC and clean tag=None 135m signaling.
+
+    Defect caught: reconcile_from_1m_bars marking open 405m/1d buckets incomplete across a
+    non-blocking 1m PROVIDER_GAP and discarding them on rollover -> DEGRADED + suppressed
+    135m alerts (P1-001).
+    """
+    session_open = int(datetime(2026, 11, 9, 23, 0, tzinfo=UTC).timestamp())
+    old_gap = int(datetime(2026, 11, 10, 12, 32, tzinfo=UTC).timestamp())
+    t_135m_open = int(datetime(2026, 11, 10, 17, 0, tzinfo=UTC).timestamp())
+    t_405m_open = int(datetime(2026, 11, 10, 12, 30, tzinfo=UTC).timestamp())
+    clock_ref = [int(datetime(2026, 11, 10, 19, 14, 10, tzinfo=UTC).timestamp())]
+    closed_1m_end = int(datetime(2026, 11, 10, 19, 14, 0, tzinfo=UTC).timestamp())
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite_store)
+
+        class _OpenGapRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                bars = [
+                    _wire_bar(ts, 5950.0, 5952.0, 5949.0, 5951.0, 2.0)
+                    for ts in range(s_ts - (s_ts % 60), min(e_ts, closed_1m_end), 60)
+                    if ts != old_gap
+                    and has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+                ]
+                return type(
+                    "R",
+                    (),
+                    {"raw_bars": bars, "truncated": False, "provider_gap": False},
+                )()
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1-001"})
+            )
+        ) as auth_client:
+            auth = TopstepAuthService(settings, auth_client)
+            await auth.login("alice", "key-p1-001")
+            agg = BarAggregator(timeframes=DEFAULT_AGGREGATION_TIMEFRAMES)
+            signaled: list[tuple[str, int, str | None]] = []
+
+            async def _spy_signal(evt: AggregatedBarEvent, tag: str | None) -> None:
+                signaled.append((evt.timeframe, evt.bar.time, tag))
+
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _OpenGapRest(),
+                parquet_store,
+                sqlite_store,
+                aggregator=agg,
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=DEFAULT_AGGREGATION_TIMEFRAMES,
+                initial_backfill_bars=1220,
+                on_bar_signal=_spy_signal,
+                clock=lambda: clock_ref[0],
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                svc._last_connected_utc = clock_ref[0] - 60
+                svc._contracts[CID_MES].subscribed_at_utc = clock_ref[0] - 60
+                await svc.trigger_recovery(now_utc=clock_ref[0])
+
+                c_state = svc._contracts[CID_MES]
+                assert svc.feed_state == "LIVE"
+                assert c_state.unresolved_gaps == 0
+                assert (CID_MES, False, "405m") not in agg._incomplete_open_bars
+                assert (CID_MES, False, "1d") not in agg._incomplete_open_bars
+                assert (CID_MES, False, "135m") not in agg._incomplete_open_bars
+                assert not await sqlite_store.is_interval_complete(
+                    StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+                    old_gap,
+                    old_gap + 60,
+                )
+
+                signaled.clear()
+                tick1_ts = int(datetime(2026, 11, 10, 19, 14, 30, tzinfo=UTC).timestamp())
+                clock_ref[0] = tick1_ts
+                svc.handle_hub_event(
+                    SignalRTickEvent(CID_MES, False, tick1_ts, 5955.0, 3.0, "GatewayTrade", 101.0)
+                )
+                tick2_ts = int(datetime(2026, 11, 10, 19, 15, 2, tzinfo=UTC).timestamp())
+                clock_ref[0] = tick2_ts
+                svc.handle_hub_event(
+                    SignalRTickEvent(CID_MES, False, tick2_ts, 5956.0, 2.0, "GatewayTrade", 102.0)
+                )
+                await svc.flush_pending_tasks()
+
+                assert svc.feed_state == "LIVE"
+                assert c_state.unresolved_gaps == 0
+                assert ("135m", t_135m_open, None) in signaled
+                assert ("405m", t_405m_open, None) in signaled
+                assert session_open < old_gap < t_135m_open
+            finally:
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_bug3_restart_with_1d_watermark_and_healed_overnight_1m_gap_no_rewind(
+    tmp_path: Path,
+) -> None:
+    """Contract: Restarting with DEFAULT_AGGREGATION_TIMEFRAMES, a clean prior-week 1d
+    watermark, and a persisted overnight >15m 1m PROVIDER_GAP must NOT rewind 1m REST
+    backfill_start to the overnight gap or prior-week 1d watermark, and stays LIVE.
+
+    Defect caught: Unclamped 1d/405m watermark overlap and raw compute_missing_ranges
+    treating persisted non-blocking 1m PROVIDER_GAPs as unbackfilled gaps (P1-002).
+    """
+    prior_week_1d_open = int(datetime(2026, 11, 2, 23, 0, tzinfo=UTC).timestamp())
+    prior_week_1d_end = int(datetime(2026, 11, 3, 22, 0, tzinfo=UTC).timestamp())
+    session_open = int(datetime(2026, 11, 9, 23, 0, tzinfo=UTC).timestamp())
+    overnight_gap = int(datetime(2026, 11, 10, 0, 5, tzinfo=UTC).timestamp())
+    seeded_1m_end = int(datetime(2026, 11, 10, 19, 19, tzinfo=UTC).timestamp())
+    seeded_1m_wm = seeded_1m_end - 60
+    now_ts = int(datetime(2026, 11, 10, 19, 20, 10, tzinfo=UTC).timestamp())
+    closed_end = int(datetime(2026, 11, 10, 19, 20, 0, tzinfo=UTC).timestamp())
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite_store)
+        key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+        key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+
+        await parquet_store.upsert_bars(
+            key_1d,
+            [
+                OHLCVBar(
+                    time=prior_week_1d_open,
+                    open=5900.0,
+                    high=5910.0,
+                    low=5895.0,
+                    close=5905.0,
+                    volume=500.0,
+                    is_closed=True,
+                )
+            ],
+            root_symbol="MES",
+            now_utc=now_ts,
+        )
+        await sqlite_store.record_coverage(
+            key_1d,
+            prior_week_1d_open,
+            prior_week_1d_end,
+            status="COMPLETE",
+        )
+        await sqlite_store.upsert_watermark(key_1d, prior_week_1d_open)
+
+        seeded_1m_bars = [
+            OHLCVBar(
+                time=ts,
+                open=5950.0,
+                high=5952.0,
+                low=5949.0,
+                close=5951.0,
+                volume=2.0,
+                is_closed=True,
+            )
+            for ts in range(session_open, seeded_1m_end, 60)
+            if ts != overnight_gap
+            and has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+        ]
+        await parquet_store.upsert_bars(
+            key_1m, seeded_1m_bars, root_symbol="MES", now_utc=now_ts
+        )
+        await sqlite_store.record_coverage(
+            key_1m, session_open, overnight_gap, status="COMPLETE"
+        )
+        await sqlite_store.record_coverage(
+            key_1m,
+            overnight_gap,
+            overnight_gap + 60,
+            status="PROVIDER_GAP",
+            provider_gap=True,
+        )
+        await sqlite_store.record_coverage(
+            key_1m, overnight_gap + 60, seeded_1m_end, status="COMPLETE"
+        )
+        await sqlite_store.upsert_watermark(key_1m, seeded_1m_wm)
+
+        rest_calls: list[tuple[str, int, int]] = []
+
+        class _TailRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                rest_calls.append((tf, s_ts, e_ts))
+                bars = [
+                    _wire_bar(ts, 5950.0, 5952.0, 5949.0, 5951.0, 2.0)
+                    for ts in range(s_ts - (s_ts % 60), min(e_ts, closed_end), 60)
+                    if ts != overnight_gap
+                    and has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+                ]
+                return type(
+                    "R",
+                    (),
+                    {"raw_bars": bars, "truncated": False, "provider_gap": False},
+                )()
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1-002"})
+            )
+        ) as auth_client:
+            auth = TopstepAuthService(settings, auth_client)
+            await auth.login("alice", "key-p1-002")
+            agg = BarAggregator(timeframes=DEFAULT_AGGREGATION_TIMEFRAMES)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _TailRest(),
+                parquet_store,
+                sqlite_store,
+                aggregator=agg,
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=DEFAULT_AGGREGATION_TIMEFRAMES,
+                initial_backfill_bars=10,
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                svc._last_connected_utc = now_ts - 60
+                svc._contracts[CID_MES].subscribed_at_utc = now_ts - 60
+                await svc.trigger_recovery(now_utc=now_ts)
+
+                m1_starts = [s for tf, s, _ in rest_calls if tf == "1m"]
+                assert m1_starts
+                assert all(s >= seeded_1m_wm - 120 for s in m1_starts), (
+                    f"1m backfill rewound unexpectedly: {rest_calls}"
+                )
+                assert all(s > overnight_gap and s > prior_week_1d_open for s in m1_starts)
+                assert svc.feed_state == "LIVE"
+                assert svc._contracts[CID_MES].unresolved_gaps == 0
+                assert (CID_MES, False, "1d") not in agg._incomplete_open_bars
+                assert (CID_MES, False, "405m") not in agg._incomplete_open_bars
+            finally:
+                await svc.stop()
+    finally:
+        sqlite_store.close()
 
 
 @pytest.mark.asyncio

@@ -859,6 +859,7 @@ class BarAggregator:
         root_symbol: str | None = None,
         covered_start_utc: int | None = None,
         mark_open_incomplete: bool = False,
+        excused_1m_gap_spans: Sequence[tuple[int, int]] = (),
     ) -> ReconciliationResult:
         """Deterministically rebuild a higher timeframe from recovered 1m closed + open bars."""
         cid = _normalize_contract_id(contract_id)
@@ -1047,8 +1048,11 @@ class BarAggregator:
                 closed_times = {b.time for b in members if b.is_closed}
                 all_elapsed_1m_present = (
                     all(
-                        (htf_open + (idx * 60)) in closed_times
-                        for idx in range(expected_closed_count)
+                        ts_min in closed_times
+                        or any(g_s <= ts_min < g_e for g_s, g_e in excused_1m_gap_spans)
+                        for ts_min in (
+                            htf_open + (idx * 60) for idx in range(expected_closed_count)
+                        )
                     )
                     if expected_closed_count > 0
                     else (members[0].time == htf_open)
