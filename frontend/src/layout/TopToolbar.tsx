@@ -38,7 +38,12 @@ function formatScannerStatusSummary(statusData: StatusResponse | null): {
   tooltip: string;
 } {
   const scanner = statusData?.scanner;
-  const enabled = scanner?.enabled ?? statusData?.alerts?.scanner_enabled ?? false;
+  const alerts = statusData?.alerts;
+  const hasScannerInfo = scanner !== undefined || alerts !== undefined;
+  const enabled =
+    hasScannerInfo &&
+    (scanner?.enabled ?? true) &&
+    (alerts?.scanner_enabled ?? true);
   const symbols = scanner?.symbols ?? [];
   const contracts = Object.values(scanner?.contracts ?? {});
   const symbolErrors = scanner?.symbol_errors ?? {};

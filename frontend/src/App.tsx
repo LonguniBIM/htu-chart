@@ -170,6 +170,13 @@ export function App() {
     inFlightLayoutControllersRef.current.clear();
   }, []);
 
+  const abortScannerAndTelegramRequests = useCallback(() => {
+    abortAndClearController(scannerAbortControllerRef);
+    abortAndClearController(testTelegramAbortControllerRef);
+    setScannerToggleInFlight(false);
+    setTestTelegramInFlight(false);
+  }, [abortAndClearController]);
+
   useEffect(() => {
     if (activeLayout !== null) {
       syncController.setSyncConfig(activeLayout.sync_config);
@@ -214,8 +221,7 @@ export function App() {
       activeAuthControllerRef.current?.abort();
       activeAuthControllerRef.current = null;
       abortAndClearController(retryAbortControllerRef);
-      abortAndClearController(scannerAbortControllerRef);
-      abortAndClearController(testTelegramAbortControllerRef);
+      abortScannerAndTelegramRequests();
       abortAllLayoutControllers();
       inFlightContractControllersRef.current.clear();
       contractsRetryNeededRef.current = false;
@@ -223,8 +229,6 @@ export function App() {
       resolvedModesRef.current.clear();
       prevFeedStateRef.current = "DISCONNECTED";
       setIsRetryingContracts(false);
-      setScannerToggleInFlight(false);
-      setTestTelegramInFlight(false);
       setTestTelegramFeedback(null);
       setRetrySchedule((prev) => ({ attempt: 0, nonce: prev.nonce + 1 }));
       setContractsPendingRetry(false);
@@ -245,7 +249,13 @@ export function App() {
       setAuthStage("unauthenticated");
       setAuthError(errorMessage ?? null);
     },
-    [abortAllLayoutControllers, abortAndClearController, coordinator, wsClient],
+    [
+      abortAllLayoutControllers,
+      abortAndClearController,
+      abortScannerAndTelegramRequests,
+      coordinator,
+      wsClient,
+    ],
   );
 
   useEffect(() => {
@@ -376,8 +386,7 @@ export function App() {
   const retryUnresolvedContracts = useCallback(
     async (options?: { countAsAutoAttempt?: boolean; resetAttempt?: boolean }) => {
       abortAndClearController(retryAbortControllerRef);
-      abortAndClearController(scannerAbortControllerRef);
-      abortAndClearController(testTelegramAbortControllerRef);
+      abortScannerAndTelegramRequests();
       abortAllLayoutControllers();
       const controller = new AbortController();
       retryAbortControllerRef.current = controller;
@@ -483,6 +492,7 @@ export function App() {
     [
       abortAllLayoutControllers,
       abortAndClearController,
+      abortScannerAndTelegramRequests,
       applyContractResolutionError,
       applyContractResolutionResult,
       fetchContractsForModes,
@@ -593,8 +603,7 @@ export function App() {
       prevActiveLayoutIdRef.current = null;
       setLoadError(null);
       abortAndClearController(retryAbortControllerRef);
-      abortAndClearController(scannerAbortControllerRef);
-      abortAndClearController(testTelegramAbortControllerRef);
+      abortScannerAndTelegramRequests();
       abortAllLayoutControllers();
       const layoutGeneration = layoutResolveGenerationRef.current;
       inFlightContractControllersRef.current.clear();
@@ -698,6 +707,7 @@ export function App() {
     [
       abortAllLayoutControllers,
       abortAndClearController,
+      abortScannerAndTelegramRequests,
       applyContractResolutionError,
       fetchContractsForModes,
       wsClient,

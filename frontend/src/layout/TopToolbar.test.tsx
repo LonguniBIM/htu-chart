@@ -108,6 +108,7 @@ describe("TopToolbar Scanner & Telegram controls", () => {
 
     const badge = screen.getByTestId("scanner-status-badge");
     expect(badge.textContent).toBe("Scanner: OFF");
+    expect(badge.className).toContain("terminal-badge--off");
     expect(screen.getByTestId("scanner-toggle-btn").textContent).toBe("Scanner On");
 
     rerender(
@@ -123,11 +124,11 @@ describe("TopToolbar Scanner & Telegram controls", () => {
         onTestTelegram={onTestTelegram}
       />,
     );
-    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: LIVE (4/4)");
+    const liveBadge = screen.getByTestId("scanner-status-badge");
+    expect(liveBadge.textContent).toBe("Scanner: LIVE (4/4)");
+    expect(liveBadge.className).toContain("terminal-badge--live");
     expect(screen.getByTestId("scanner-toggle-btn").textContent).toBe("Scanner Off");
-    expect(screen.getByTestId("scanner-status-badge").getAttribute("title")).toContain(
-      "MES: LIVE (ready)",
-    );
+    expect(liveBadge.getAttribute("title")).toContain("MES: LIVE (ready)");
 
     const partialStatus = makeBaseStatus();
     if (partialStatus.scanner) {
@@ -162,8 +163,86 @@ describe("TopToolbar Scanner & Telegram controls", () => {
     );
     const degBadge = screen.getByTestId("scanner-status-badge");
     expect(degBadge.textContent).toBe("Scanner: DEGRADED (2/4)");
+    expect(degBadge.className).toContain("terminal-badge--degraded");
     expect(degBadge.getAttribute("title")).toContain("MNQ: DEGRADED (not ready)");
     expect(degBadge.getAttribute("title")).toContain("MGC: LIVE (not ready)");
+  });
+
+  it("renders Scanner OFF with muted badge when scanner.enabled=true conflicts with alerts.scanner_enabled=false (P1-002)", () => {
+    /**
+     * Contract: Any false flag in either scanner.enabled or alerts.scanner_enabled (or missing
+     * both) forces Scanner: OFF with terminal-badge--off and Scanner On action.
+     * Defect caught: scanner.enabled=true masking alerts.scanner_enabled=false during drift.
+     */
+    const onToggleScanner = vi.fn();
+    const conflictingAlertsOff = makeBaseStatus({
+      alerts: {
+        telegram_configured: true,
+        scanner_enabled: false,
+        alert_ttl_seconds: 180,
+        outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+        suppressed_signals: 0,
+        recovered_historical_skipped: 0,
+        last_error: null,
+      },
+    });
+
+    const { rerender } = render(
+      <TopToolbar
+        wsState="connected"
+        statusData={conflictingAlertsOff}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+        onToggleScanner={onToggleScanner}
+      />,
+    );
+
+    const badge = screen.getByTestId("scanner-status-badge");
+    const toggleBtn = screen.getByTestId("scanner-toggle-btn");
+    expect(badge.textContent).toBe("Scanner: OFF");
+    expect(badge.className).toContain("terminal-badge--off");
+    expect(toggleBtn.textContent).toBe("Scanner On");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+
+    const conflictingScannerOff = makeBaseStatus({
+      scanner: {
+        enabled: false,
+        symbols: ["MES", "MNQ", "MYM", "MGC"],
+        contracts: {},
+      },
+    });
+    rerender(
+      <TopToolbar
+        wsState="connected"
+        statusData={conflictingScannerOff}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+        onToggleScanner={onToggleScanner}
+      />,
+    );
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: OFF");
+    expect(screen.getByTestId("scanner-status-badge").className).toContain("terminal-badge--off");
+
+    rerender(
+      <TopToolbar
+        wsState="connected"
+        statusData={null}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+        onToggleScanner={onToggleScanner}
+      />,
+    );
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: OFF");
+    expect(screen.getByTestId("scanner-status-badge").className).toContain("terminal-badge--off");
   });
 
   it("handles Scanner toggle, Test TG disabled/in-flight guards, and inline feedback", () => {

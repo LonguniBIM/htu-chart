@@ -12,6 +12,7 @@ import pytest
 from argon2 import PasswordHasher
 
 from app.config import Settings
+from app.engine.alert_engine import AlertCandidate
 from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
 from app.engine.instruments import StorageDatasetKey
 from app.engine.session_calendar import (
@@ -22,7 +23,10 @@ from app.engine.session_calendar import (
 from app.main import create_app
 from app.services.alert_service import AlertService
 from app.services.history_service import HistoryBackfillService
-from app.services.live_feed_service import LiveFeedService
+from app.services.live_feed_service import (
+    _RECENT_1M_GAP_BLOCK_WINDOW_SEC,
+    LiveFeedService,
+)
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
@@ -458,11 +462,16 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
     Defect caught: Monolithic [missing_buckets[0], closed_end) PROVIDER_GAP coverage blocking
     LIVE forever on old zero-trade 1m gaps and preventing trailing COMPLETE/watermark updates.
     """
-    t0 = int(datetime(2026, 11, 10, 14, 0, tzinfo=UTC).timestamp())
-    old_gap = t0 + 120  # 14:02 (inside [14:00, 14:05) 5m and [14:00, 14:15) 15m)
-    # 15:01:10 (old_gap is 58m old; wm_15m=14:45 -> overlap 14:15 > 14:02)
-    now_ts = t0 + (61 * 60) + 10
-    closed_end = t0 + (61 * 60)
+    t0 = int(datetime(2026, 11, 9, 12, 30, tzinfo=UTC).timestamp())
+    old_gap = t0 + 120  # 2026-11-09 12:32 (inside [12:30, 14:45) 135m and [12:30, 19:15) 405m)
+    # 2026-11-10 19:20:10 -> closed_end = 19:20 (>2*405m after old_gap so restart won't rewind)
+    now_ts = int(datetime(2026, 11, 10, 19, 20, 10, tzinfo=UTC).timestamp())
+    closed_end = int(datetime(2026, 11, 10, 19, 20, 0, tzinfo=UTC).timestamp())
+    wm_135m_expected = int(datetime(2026, 11, 10, 17, 0, tzinfo=UTC).timestamp())
+    wm_405m_expected = int(datetime(2026, 11, 10, 12, 30, tzinfo=UTC).timestamp())
+    t135_clean_start = int(datetime(2026, 11, 9, 14, 45, tzinfo=UTC).timestamp())
+    t405_clean_start = int(datetime(2026, 11, 9, 19, 15, tzinfo=UTC).timestamp())
+    tfs = ("1m", "5m", "15m", "135m", "405m")
 
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
     sqlite_store = SqliteStore(tmp_path / "meta.db")
@@ -503,10 +512,10 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
                 _ZeroTradeGapRest(),
                 parquet_store,
                 sqlite_store,
-                aggregator=BarAggregator(timeframes=("1m", "5m", "15m")),
+                aggregator=BarAggregator(timeframes=tfs),
                 signalr_hub=cast(Any, _StubHub()),
-                recovery_timeframes=("1m", "5m", "15m"),
-                initial_backfill_bars=62,
+                recovery_timeframes=tfs,
+                initial_backfill_bars=1852,
                 clock=lambda: now_ts,
                 monotonic_clock=lambda: 100.0,
             )
@@ -525,8 +534,10 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
                 key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
                 key_5m = StorageDatasetKey("topstepx", False, CID_MES, "5m")
                 key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+                key_135m = StorageDatasetKey("topstepx", False, CID_MES, "135m")
+                key_405m = StorageDatasetKey("topstepx", False, CID_MES, "405m")
 
-                # Contiguous PROVIDER_GAP only at [14:02, 14:03); clean spans are COMPLETE
+                # Contiguous PROVIDER_GAP only at [05:47, 05:48); clean spans are COMPLETE
                 assert not await sqlite_store.is_interval_complete(
                     key_1m, old_gap, old_gap + 60
                 )
@@ -536,20 +547,38 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
                 wm_1m = await sqlite_store.get_watermark(key_1m)
                 assert wm_1m is not None and wm_1m.last_closed_bar_time == closed_end - 60
 
-                # Overlapping 5m [14:00, 14:05) & 15m [14:00, 14:15) are PROVIDER_GAP
+                # Overlapping 5m, 15m, 135m, 405m buckets at t0 are PROVIDER_GAP
                 assert not await sqlite_store.is_interval_complete(key_5m, t0, t0 + 300)
                 assert not await sqlite_store.is_interval_complete(key_15m, t0, t0 + 900)
-                # Trailing clean 5m [14:05, 15:01) & 15m [14:15, 15:00) COMPLETE & watermarked
+                assert not await sqlite_store.is_interval_complete(
+                    key_135m, t0, t135_clean_start
+                )
+                assert not await sqlite_store.is_interval_complete(
+                    key_405m, t0, t405_clean_start
+                )
+                # Trailing clean 5m, 15m, 135m, 405m buckets are COMPLETE & watermarked
                 assert await sqlite_store.is_interval_complete(
-                    key_5m, t0 + 300, closed_end - 60
+                    key_5m, t0 + 300, closed_end
                 )
                 wm_5m = await sqlite_store.get_watermark(key_5m)
-                assert wm_5m is not None and wm_5m.last_closed_bar_time == t0 + (55 * 60)
+                assert wm_5m is not None and wm_5m.last_closed_bar_time == closed_end - 300
                 assert await sqlite_store.is_interval_complete(
-                    key_15m, t0 + 900, t0 + (60 * 60)
+                    key_15m, t0 + 900, wm_135m_expected + (135 * 60)
                 )
                 wm_15m = await sqlite_store.get_watermark(key_15m)
-                assert wm_15m is not None and wm_15m.last_closed_bar_time == t0 + (45 * 60)
+                assert wm_15m is not None and wm_15m.last_closed_bar_time == closed_end - (20 * 60)
+                assert await sqlite_store.is_interval_complete(
+                    key_135m, t135_clean_start, wm_135m_expected + (135 * 60)
+                )
+                wm_135m = await sqlite_store.get_watermark(key_135m)
+                assert wm_135m is not None and wm_135m.last_closed_bar_time == wm_135m_expected
+                assert c_state.watermarks["135m"] == wm_135m_expected
+                assert await sqlite_store.is_interval_complete(
+                    key_405m, wm_405m_expected, wm_405m_expected + (405 * 60)
+                )
+                wm_405m = await sqlite_store.get_watermark(key_405m)
+                assert wm_405m is not None and wm_405m.last_closed_bar_time == wm_405m_expected
+                assert c_state.watermarks["405m"] == wm_405m_expected
             finally:
                 await svc1.stop()
 
@@ -561,9 +590,9 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
                 _ZeroTradeGapRest(),
                 parquet_store,
                 sqlite_store,
-                aggregator=BarAggregator(timeframes=("1m", "5m", "15m")),
+                aggregator=BarAggregator(timeframes=tfs),
                 signalr_hub=cast(Any, _StubHub()),
-                recovery_timeframes=("1m", "5m", "15m"),
+                recovery_timeframes=tfs,
                 initial_backfill_bars=5,
                 clock=lambda: now_ts,
                 monotonic_clock=lambda: 100.0,
@@ -587,9 +616,9 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
                 _ZeroTradeGapRest(),
                 parquet_store,
                 sqlite_store,
-                aggregator=BarAggregator(timeframes=("1m", "5m", "15m")),
+                aggregator=BarAggregator(timeframes=tfs),
                 signalr_hub=cast(Any, _StubHub()),
-                recovery_timeframes=("1m", "5m", "15m"),
+                recovery_timeframes=tfs,
                 initial_backfill_bars=5,
                 clock=lambda: now_ts,
                 monotonic_clock=lambda: 100.0,
@@ -602,8 +631,142 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
                 assert svc3._contracts[CID_MES].unresolved_gaps >= 1
             finally:
                 await svc3.stop()
+
+            # Ancient TRUNCATED 1m gap MUST also block LIVE
+            await sqlite_store.record_coverage(
+                key_1m,
+                old_gap,
+                old_gap + 60,
+                status="TRUNCATED",
+                truncated=True,
+                quarantined_count=0,
+            )
+            svc4 = LiveFeedService(
+                settings,
+                auth,
+                _ZeroTradeGapRest(),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=tfs),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=tfs,
+                initial_backfill_bars=5,
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc4.set_active_contracts([CID_MES], live_mode=False)
+                svc4._last_connected_utc = now_ts - 60
+                await svc4.trigger_recovery(now_utc=now_ts)
+                assert svc4.feed_state == "DEGRADED"
+                assert svc4._contracts[CID_MES].unresolved_gaps >= 1
+            finally:
+                await svc4.stop()
     finally:
         sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_bug3_recent_900s_1m_gap_boundary_behavior(tmp_path: Path) -> None:
+    """Contract: Exact _RECENT_1M_GAP_BLOCK_WINDOW_SEC (900s) boundary separates blocking
+    gaps (b >= closed_end - 900 -> DEGRADED) from non-blocking gaps (b < closed_end - 900 -> LIVE).
+
+    Defect caught: Off-by-one boundary error around 900s recent-gap cutoff.
+    """
+    assert _RECENT_1M_GAP_BLOCK_WINDOW_SEC == 900
+    t0 = int(datetime(2026, 11, 10, 14, 0, tzinfo=UTC).timestamp())
+    closed_end = t0 + (30 * 60)
+    now_ts = closed_end + 10
+    boundary_blocking_gap = closed_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC  # b == recent_cutoff
+    boundary_nonblocking_gap = closed_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC - 60
+
+    scenarios = [
+        ("at_900s_blocking", boundary_blocking_gap, "DEGRADED"),
+        ("beyond_900s_nonblocking", boundary_nonblocking_gap, "LIVE"),
+    ]
+    for label, missing_ts, expected_state in scenarios:
+        sub = tmp_path / label
+        settings = Settings(data_dir=sub / "data", signalr_enabled=True)
+        sqlite_store = SqliteStore(sub / "meta.db")
+        sqlite_store.initialize()
+        try:
+            parquet_store = ParquetStore(sub / "parquet", sqlite_store=sqlite_store)
+
+            class _BoundaryRest:
+                def __init__(self, gap_ts: int) -> None:
+                    self._gap_ts = gap_ts
+
+                async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                    s_ts = int(kw["start_ts"])
+                    e_ts = int(kw["end_ts"])
+                    bars = [
+                        _wire_bar(ts, 5950.0, 5952.0, 5949.0, 5951.0, 2.0)
+                        for ts in range(s_ts - (s_ts % 60), min(e_ts, closed_end), 60)
+                        if ts != self._gap_ts
+                        and has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+                    ]
+                    return type(
+                        "R",
+                        (),
+                        {"raw_bars": bars, "truncated": False, "provider_gap": False},
+                    )()
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-900s"})
+                )
+            ) as auth_client:
+                auth = TopstepAuthService(settings, auth_client)
+                await auth.login("alice", "key-900s")
+
+                svc = LiveFeedService(
+                    settings,
+                    auth,
+                    _BoundaryRest(missing_ts),
+                    parquet_store,
+                    sqlite_store,
+                    aggregator=BarAggregator(timeframes=("1m",)),
+                    signalr_hub=cast(Any, _StubHub()),
+                    recovery_timeframes=("1m",),
+                    initial_backfill_bars=32,
+                    clock=lambda: now_ts,
+                    monotonic_clock=lambda: 100.0,
+                )
+                try:
+                    await svc.set_active_contracts([CID_MES], live_mode=False)
+                    svc._last_connected_utc = now_ts - 60
+                    await svc.trigger_recovery(now_utc=now_ts)
+                    assert svc.feed_state == expected_state
+                    if expected_state == "DEGRADED":
+                        assert svc._contracts[CID_MES].unresolved_gaps >= 1
+                    else:
+                        assert svc._contracts[CID_MES].unresolved_gaps == 0
+                finally:
+                    await svc.stop()
+
+                # Restart verification: beyond 900s stays LIVE; at 900s stays DEGRADED
+                svc_restart = LiveFeedService(
+                    settings,
+                    auth,
+                    _BoundaryRest(missing_ts),
+                    parquet_store,
+                    sqlite_store,
+                    aggregator=BarAggregator(timeframes=("1m",)),
+                    signalr_hub=cast(Any, _StubHub()),
+                    recovery_timeframes=("1m",),
+                    initial_backfill_bars=5,
+                    clock=lambda: now_ts,
+                    monotonic_clock=lambda: 100.0,
+                )
+                try:
+                    await svc_restart.set_active_contracts([CID_MES], live_mode=False)
+                    svc_restart._last_connected_utc = now_ts - 60
+                    await svc_restart.trigger_recovery(now_utc=now_ts)
+                    assert svc_restart.feed_state == expected_state
+                finally:
+                    await svc_restart.stop()
+        finally:
+            sqlite_store.close()
 
 
 @pytest.mark.asyncio
@@ -657,16 +820,43 @@ async def test_bug4_per_contract_live_alerts_isolated_from_other_degraded_red_re
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
 
     tg_client = httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler))
-    app = create_app(settings=settings, http_client=upstream, telegram_http_client=tg_client)
+    app = create_app(
+        settings=settings,
+        http_client=upstream,
+        telegram_http_client=tg_client,
+        clock=lambda: clock_ref[0],
+    )
     try:
         async with app.router.lifespan_context(app):
             live_feed: LiveFeedService = app.state.live_feed_service
             alert_svc: AlertService = app.state.alert_service
             sqlite_store: SqliteStore = app.state.sqlite_store
+            # Stop background dispatcher so process_once() runs deterministically
+            await alert_svc.stop()
 
-            # Swap rest client & clock cleanly on app services for deterministic test
+            # Swap rest client cleanly on app services for deterministic test
             live_feed._rest = _SelectiveRest()
-            live_feed._clock = lambda: clock_ref[0]
+            alert_svc.engine.register_evaluator(
+                "per-contract-live-check",
+                lambda evt: (
+                    [
+                        AlertCandidate(
+                            strategy_id="per-contract-live-check",
+                            strategy_version="1",
+                            live_mode=evt.live_mode,
+                            contract_id=evt.contract_id,
+                            root_symbol=evt.root_symbol,
+                            timeframe=evt.timeframe,
+                            bar_time=evt.bar.time,
+                            direction="LONG",
+                            entry_price=evt.bar.close,
+                            reason="LIVE contract alert check",
+                        )
+                    ]
+                    if evt.timeframe == "1m" and evt.bar.is_closed
+                    else []
+                ),
+            )
             emitted: list[tuple[str, int, str | None]] = []
 
             async def _spy_signal(evt: AggregatedBarEvent, tag: str | None) -> None:
@@ -709,7 +899,16 @@ async def test_bug4_per_contract_live_alerts_isolated_from_other_degraded_red_re
                 f"Expected tag=None for healthy LIVE CID_MES, got {mes_closed[0][2]!r}"
             )
 
-            # And degraded CID_MNQ remains SUPPRESSED
+            await alert_svc.process_once()
+            outbox_after_mes = await sqlite_store.list_outbox_alerts()
+            assert len(outbox_after_mes) == 1
+            assert outbox_after_mes[0].contract_id == CID_MES
+            assert outbox_after_mes[0].bar_time == t0 + 120
+            assert outbox_after_mes[0].status == "DELIVERED"
+            assert len(tg_calls) == 1
+            assert CID_MES in json.loads(tg_calls[0])["text"]
+
+            # And degraded CID_MNQ remains SUPPRESSED (no outbox row, no Telegram send)
             clock_ref[0] = t0 + 195
             live_feed.handle_hub_event(
                 SignalRTickEvent(CID_MNQ, False, t0 + 195, 20000.0, 1.0, "GatewayTrade", 104.0)
@@ -722,7 +921,12 @@ async def test_bug4_per_contract_live_alerts_isolated_from_other_degraded_red_re
             mnq_closed = [item for item in emitted if item[0] == CID_MNQ and item[1] == t0 + 180]
             assert len(mnq_closed) == 1
             assert mnq_closed[0][2] == "SUPPRESSED"
-            _ = sqlite_store
+
+            await alert_svc.process_once()
+            outbox_after_mnq = await sqlite_store.list_outbox_alerts()
+            assert len(outbox_after_mnq) == 1
+            assert all(row.contract_id == CID_MES for row in outbox_after_mnq)
+            assert len(tg_calls) == 1
     finally:
         await upstream.aclose()
         await tg_client.aclose()

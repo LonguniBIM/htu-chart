@@ -4426,4 +4426,300 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     expect(sendTestTelegramAlertMock).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("test-telegram-feedback").textContent).toBe("TG Sent");
   });
+
+  it("re-enables Scanner and Test TG buttons when retryUnresolvedContracts aborts in-flight requests (P1-001, P2-001)", async () => {
+    /**
+     * Contract: Aborting pending Scanner toggle or Test TG requests inside retryUnresolvedContracts
+     * (via manual Retry Contracts or WS feed_status recovery) immediately resets both in-flight
+     * flags so buttons never stay permanently disabled, and stale aborted completions neither
+     * surface spurious errors nor clobber a subsequent click's in-flight state.
+     * Defect caught: abortAndClearController nulling ref.current before abort(), causing finally()
+     * guards to skip resetting scannerToggleInFlight / testTelegramInFlight.
+     */
+    const disabledStatus: StatusResponse = {
+      connected: true,
+      live: false,
+      feed_state: "DISCONNECTED",
+      scanner: {
+        enabled: false,
+        symbols: ["MES", "MNQ", "MYM", "MGC"],
+        contracts: {},
+      },
+      alerts: {
+        telegram_configured: true,
+        scanner_enabled: false,
+        alert_ttl_seconds: 180,
+        outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+        suppressed_signals: 0,
+        recovered_historical_skipped: 0,
+        last_error: null,
+      },
+    };
+    const enabledStatus: StatusResponse = {
+      ...disabledStatus,
+      feed_state: "LIVE",
+      scanner: {
+        enabled: true,
+        symbols: ["MES", "MNQ", "MYM", "MGC"],
+        contracts: {},
+      },
+      alerts: {
+        ...disabledStatus.alerts!,
+        scanner_enabled: true,
+      },
+    };
+
+    fetchSessionMock.mockResolvedValue({
+      authenticated: true,
+      csrf_token: "csrf-token-1234567890",
+    });
+    fetchStatusMock.mockResolvedValue(disabledStatus);
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock
+      .mockRejectedValueOnce(new ApiError(503, "TopstepX is not connected"))
+      .mockRejectedValueOnce(new ApiError(503, "Still connecting"))
+      .mockResolvedValue({
+        live: false,
+        contracts: {
+          MES: {
+            selected: { id: "CON.F.US.MES.H26" },
+            error_type: null,
+            error: null,
+          },
+        },
+      });
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1000,
+      end_time: 1000,
+      count: 1,
+      include_partial: true,
+      quality: {
+        is_complete: true,
+        truncated: false,
+        provider_gap: false,
+        quarantined_count: 0,
+      },
+      bars: [
+        { time: 1000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true },
+      ],
+    });
+
+    type Deferred<T> = {
+      promise: Promise<T>;
+      resolve: (value: T) => void;
+      reject: (reason?: unknown) => void;
+    };
+    const defer = <T,>(): Deferred<T> => {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const scannerSignals: AbortSignal[] = [];
+    const tgSignals: AbortSignal[] = [];
+    const scannerCalls: Deferred<AlertsStatusSnapshot>[] = [];
+    const tgCalls: Deferred<TestTelegramAlertResponse>[] = [];
+
+    setScannerEnabledMock.mockImplementation((_enabled, signal) => {
+      if (signal) scannerSignals.push(signal);
+      const d = defer<AlertsStatusSnapshot>();
+      scannerCalls.push(d);
+      return d.promise;
+    });
+    sendTestTelegramAlertMock.mockImplementation((signal) => {
+      if (signal) tgSignals.push(signal);
+      const d = defer<TestTelegramAlertResponse>();
+      tgCalls.push(d);
+      return d.promise;
+    });
+
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const scannerBtn = () => screen.getByTestId("scanner-toggle-btn") as HTMLButtonElement;
+    const tgBtn = () => screen.getByTestId("test-telegram-btn") as HTMLButtonElement;
+    expect(screen.getByRole("button", { name: "Retry Contracts" })).toBeTruthy();
+
+    // 1) Start both requests and leave them pending -> both buttons disabled
+    fireEvent.click(scannerBtn());
+    fireEvent.click(tgBtn());
+    expect(scannerBtn().disabled).toBe(true);
+    expect(tgBtn().disabled).toBe(true);
+    expect(scannerSignals[0]?.aborted).toBe(false);
+    expect(tgSignals[0]?.aborted).toBe(false);
+
+    // 2) Manual Retry Contracts aborts both and immediately re-enables both buttons
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry Contracts" }));
+      await flushMicrotasks();
+    });
+    expect(scannerSignals[0]?.aborted).toBe(true);
+    expect(tgSignals[0]?.aborted).toBe(true);
+    expect(scannerBtn().disabled).toBe(false);
+    expect(tgBtn().disabled).toBe(false);
+
+    // 3) Start a second round of requests BEFORE settling the first aborted promises
+    fireEvent.click(scannerBtn());
+    fireEvent.click(tgBtn());
+    expect(scannerBtn().disabled).toBe(true);
+    expect(tgBtn().disabled).toBe(true);
+
+    // Settle the stale aborted promises -> must NOT clear the active 2nd clicks or show errors
+    await act(async () => {
+      scannerCalls[0]!.reject(new DOMException("Aborted", "AbortError"));
+      tgCalls[0]!.reject(new DOMException("Aborted", "AbortError"));
+      await flushMicrotasks();
+    });
+    expect(scannerBtn().disabled).toBe(true);
+    expect(tgBtn().disabled).toBe(true);
+    expect(screen.queryByTestId("test-telegram-feedback")).toBeNull();
+
+    // 4) Trigger retryUnresolvedContracts via WS feed_status while 2nd requests are pending
+    await act(async () => {
+      for (const listener of feedStatusListeners) {
+        listener({
+          type: "feed_status",
+          feed_state: "LIVE",
+          connected: true,
+          live: false,
+        });
+      }
+      await flushMicrotasks();
+    });
+    expect(scannerSignals[1]?.aborted).toBe(true);
+    expect(tgSignals[1]?.aborted).toBe(true);
+    expect(scannerBtn().disabled).toBe(false);
+    expect(tgBtn().disabled).toBe(false);
+
+    // Resolve stale 2nd promises after abort -> ignored cleanly
+    await act(async () => {
+      scannerCalls[1]!.resolve(enabledStatus.alerts!);
+      tgCalls[1]!.resolve({
+        ok: true,
+        alert: {
+          id: 9,
+          strategy_id: "test",
+          strategy_version: "1",
+          live_mode: false,
+          contract_id: "TEST",
+          timeframe: "135m",
+          bar_time: 1700000000,
+          direction: "TEST",
+          alert_kind: "TEST",
+          payload_text: "Test",
+          status: "DELIVERED",
+          attempt_count: 1,
+          max_attempts: 3,
+          created_at_utc: 1700000000,
+          expires_at_utc: 1700000180,
+          next_attempt_at_utc: null,
+          delivered_at_utc: 1700000001,
+          updated_at_utc: 1700000001,
+          last_error: null,
+        },
+      });
+      await flushMicrotasks();
+    });
+    expect(screen.queryByTestId("test-telegram-feedback")).toBeNull();
+    expect(scannerBtn().disabled).toBe(false);
+    expect(tgBtn().disabled).toBe(false);
+  });
+
+  it("surfaces API rejection feedback for Test TG and Scanner toggle and re-enables buttons", async () => {
+    /**
+     * Contract: When sendTestTelegramAlert or setScannerEnabled rejects with a non-abort ApiError,
+     * App surfaces TG Failed / loadError feedback and resets the respective in-flight flag.
+     * Defect caught: Unhandled rejection leaving in-flight flag true or swallowing API error feedback.
+     */
+    fetchSessionMock.mockResolvedValue({
+      authenticated: true,
+      csrf_token: "csrf-token-1234567890",
+    });
+    fetchStatusMock.mockResolvedValue({
+      connected: true,
+      live: false,
+      feed_state: "LIVE",
+      scanner: {
+        enabled: false,
+        symbols: ["MES", "MNQ", "MYM", "MGC"],
+        contracts: {},
+      },
+      alerts: {
+        telegram_configured: true,
+        scanner_enabled: false,
+        alert_ttl_seconds: 180,
+        outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+        suppressed_signals: 0,
+        recovered_historical_skipped: 0,
+        last_error: null,
+      },
+    });
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: {
+          selected: { id: "CON.F.US.MES.H26" },
+          error_type: null,
+          error: null,
+        },
+      },
+    });
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1000,
+      end_time: 1000,
+      count: 1,
+      include_partial: true,
+      quality: {
+        is_complete: true,
+        truncated: false,
+        provider_gap: false,
+        quarantined_count: 0,
+      },
+      bars: [
+        { time: 1000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true },
+      ],
+    });
+    sendTestTelegramAlertMock.mockRejectedValue(new ApiError(502, "Telegram gateway timeout"));
+    setScannerEnabledMock.mockRejectedValue(new ApiError(500, "Scanner toggle failed"));
+
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("test-telegram-btn"));
+      await flushMicrotasks();
+    });
+
+    const feedback = screen.getByTestId("test-telegram-feedback");
+    expect(feedback.textContent).toBe("TG Failed");
+    expect(feedback.getAttribute("title")).toBe("API error 502: Telegram gateway timeout");
+    expect((screen.getByTestId("test-telegram-btn") as HTMLButtonElement).disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("scanner-toggle-btn"));
+      await flushMicrotasks();
+    });
+
+    expect(screen.getByText("API error 500: Scanner toggle failed")).toBeTruthy();
+    expect((screen.getByTestId("scanner-toggle-btn") as HTMLButtonElement).disabled).toBe(false);
+  });
 });
