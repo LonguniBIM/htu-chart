@@ -15,18 +15,11 @@ from app.config import Settings
 from app.engine.alert_engine import AlertCandidate
 from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
 from app.engine.instruments import StorageDatasetKey
-from app.engine.session_calendar import (
-    bucket_bounds,
-    bucket_open_utc,
-    has_open_session_in_range,
-)
+from app.engine.session_calendar import has_open_session_in_range
 from app.main import create_app
 from app.services.alert_service import AlertService
 from app.services.history_service import HistoryBackfillService
-from app.services.live_feed_service import (
-    _RECENT_1M_GAP_BLOCK_WINDOW_SEC,
-    LiveFeedService,
-)
+from app.services.live_feed_service import LiveFeedService
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
@@ -72,33 +65,17 @@ def _wire_bar(
     return {"t": ts, "o": open_p, "h": high_p, "l": low_p, "c": close_p, "v": vol}
 
 
-@pytest.mark.asyncio
-async def test_bug1_forming_1d_midnight_utc_rest_normalized_red_repro(
+async def _run_forming_1d_normalization_scenarios(
     tmp_path: Path,
+    *,
+    prev_start: int,
+    open_start: int,
+    open_end: int,
+    midnight_iso: str,
+    scenarios: list[tuple[str, int]],
+    jwt_token: str,
 ) -> None:
-    """Contract: Forming 1d REST bar stamped at trade-date midnight UTC inside an open
-    CME Globex session [open_start, open_end) normalizes to open_start (is_closed=False)
-    across TopstepRestClient._paginate_bars_loop, LiveFeedService._validate_rest_bars,
-    and HistoryBackfillService._validate_and_quarantine during both 23:00-23:55 UTC and
-    00:00-22:00 UTC without quarantine or CORRUPTED coverage.
-
-    Defect caught: Rejecting active forming 1d bars stamped at 00:00 UTC with
-    timestamp_out_of_bounds / unaligned_bar_timestamp and marking daily coverage CORRUPTED.
-    """
-    # 2026-12-02 23:00 UTC == 18:00 EST (Globex session open for 2026-12-03 trade date)
-    open_start, open_end = bucket_bounds(
-        int(datetime(2026, 12, 2, 23, 10, tzinfo=UTC).timestamp()),
-        "1d",
-        root_symbol="MES",
-    )
-    prev_start = bucket_open_utc(open_start - 3600, "1d")
-    midnight_iso = "2026-12-03T00:00:00+00:00"
-
-    scenarios = [
-        ("evening_23_10_utc", int(datetime(2026, 12, 2, 23, 10, tzinfo=UTC).timestamp())),
-        ("daytime_01_00_utc", int(datetime(2026, 12, 3, 1, 0, tzinfo=UTC).timestamp())),
-    ]
-
+    """Verify forming 1d REST bar normalization across REST, LiveFeed, and History services."""
     for label, eff_now in scenarios:
         sub = tmp_path / label
         settings = Settings(data_dir=sub / "data", signalr_enabled=False)
@@ -109,7 +86,7 @@ async def test_bug1_forming_1d_midnight_utc_rest_normalized_red_repro(
 
             async def handler(request: httpx.Request) -> httpx.Response:
                 if request.url.path == "/api/Auth/loginKey":
-                    return httpx.Response(200, json={"success": True, "token": "jwt-1d"})
+                    return httpx.Response(200, json={"success": True, "token": jwt_token})
                 if request.url.path == "/api/History/retrieveBars":
                     payload = json.loads(request.content.decode("utf-8"))
                     req_start = int(
@@ -177,7 +154,9 @@ async def test_bug1_forming_1d_midnight_utc_rest_normalized_red_repro(
                         interval_start=prev_start,
                         interval_end=eff_now,
                     )
-                    assert issues == [], f"{label}: unexpected _validate_rest_bars issues: {issues}"
+                    assert issues == [], (
+                        f"{label}: unexpected _validate_rest_bars issues: {issues}"
+                    )
                     forming = [b for b in valid_bars if b.time == open_start]
                     assert len(forming) == 1, f"{label}: missing normalized forming 1d bar"
                     assert forming[0].is_closed is False
@@ -210,6 +189,37 @@ async def test_bug1_forming_1d_midnight_utc_rest_normalized_red_repro(
 
 
 @pytest.mark.asyncio
+async def test_bug1_forming_1d_midnight_utc_rest_normalized_red_repro(
+    tmp_path: Path,
+) -> None:
+    """Contract: Forming 1d REST bar stamped at trade-date midnight UTC inside an open
+    CME Globex session [open_start, open_end) normalizes to open_start (is_closed=False)
+    across TopstepRestClient._paginate_bars_loop, LiveFeedService._validate_rest_bars,
+    and HistoryBackfillService._validate_and_quarantine during both 23:00-23:55 UTC and
+    00:00-22:00 UTC without quarantine or CORRUPTED coverage.
+
+    Defect caught: Rejecting active forming 1d bars stamped at 00:00 UTC with
+    timestamp_out_of_bounds / unaligned_bar_timestamp and marking daily coverage CORRUPTED.
+    """
+    # EST (UTC-5): 2026-12-02 18:00 EST = 2026-12-02 23:00 UTC .. 2026-12-03 17:00 EST = 22:00 UTC
+    prev_start = int(datetime(2026, 12, 1, 23, 0, tzinfo=UTC).timestamp())
+    open_start = int(datetime(2026, 12, 2, 23, 0, tzinfo=UTC).timestamp())
+    open_end = int(datetime(2026, 12, 3, 22, 0, tzinfo=UTC).timestamp())
+    await _run_forming_1d_normalization_scenarios(
+        tmp_path,
+        prev_start=prev_start,
+        open_start=open_start,
+        open_end=open_end,
+        midnight_iso="2026-12-03T00:00:00+00:00",
+        scenarios=[
+            ("evening_23_10_utc", int(datetime(2026, 12, 2, 23, 10, tzinfo=UTC).timestamp())),
+            ("daytime_01_00_utc", int(datetime(2026, 12, 3, 1, 0, tzinfo=UTC).timestamp())),
+        ],
+        jwt_token="jwt-1d",
+    )
+
+
+@pytest.mark.asyncio
 async def test_bug1_1d_edge_guards_still_quarantine(tmp_path: Path) -> None:
     """Contract: Forming 1d normalization never accepts out-of-session future bars,
     unaligned historical closed 1d bars, non-1d unaligned bars, or invalid OHLC/volume.
@@ -217,8 +227,9 @@ async def test_bug1_1d_edge_guards_still_quarantine(tmp_path: Path) -> None:
     Defect caught: Over-broad normalization masking genuine corrupted or out-of-session bars.
     """
     eff_now = int(datetime(2026, 12, 3, 1, 0, tzinfo=UTC).timestamp())
-    open_start, open_end = bucket_bounds(eff_now, "1d", root_symbol="MES")
-    prev_start = bucket_open_utc(open_start - 3600, "1d")
+    prev_start = int(datetime(2026, 12, 1, 23, 0, tzinfo=UTC).timestamp())
+    open_start = int(datetime(2026, 12, 2, 23, 0, tzinfo=UTC).timestamp())
+    open_end = int(datetime(2026, 12, 3, 22, 0, tzinfo=UTC).timestamp())
 
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
     sqlite_store = SqliteStore(tmp_path / "meta.db")
@@ -306,6 +317,120 @@ async def test_bug1_1d_edge_guards_still_quarantine(tmp_path: Path) -> None:
             )
             assert h_valid == []
             assert len(h_issues) == 3
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_bug1_dst_and_early_close_1d_guards(tmp_path: Path) -> None:
+    """Contract: EDT DST forming 1d bars (18:00-04:00 == 22:00 UTC) normalize midnight UTC
+    to 22:00 UTC, and Day-After-Thanksgiving 13:15 ET early-close clamps open_1d_end so
+    out-of-session timestamps >= 13:15 ET still quarantine.
+
+    Defect caught: Hardcoding EST 23:00 UTC offset or ignoring CME early-close 13:15 ET clamp.
+    """
+    # EDT (UTC-4): 2026-06-15 18:00 EDT = 2026-06-15 22:00 UTC .. 2026-06-16 17:00 EDT = 21:00 UTC
+    await _run_forming_1d_normalization_scenarios(
+        tmp_path / "edt_dst",
+        prev_start=int(datetime(2026, 6, 14, 22, 0, tzinfo=UTC).timestamp()),
+        open_start=int(datetime(2026, 6, 15, 22, 0, tzinfo=UTC).timestamp()),
+        open_end=int(datetime(2026, 6, 16, 21, 0, tzinfo=UTC).timestamp()),
+        midnight_iso="2026-06-16T00:00:00+00:00",
+        scenarios=[
+            ("edt_22_10_utc", int(datetime(2026, 6, 15, 22, 10, tzinfo=UTC).timestamp())),
+            ("edt_01_00_utc", int(datetime(2026, 6, 16, 1, 0, tzinfo=UTC).timestamp())),
+        ],
+        jwt_token="jwt-1d-edt",
+    )
+
+    # Day After Thanksgiving 2026-11-27 (EST UTC-5): early close 13:15 EST = 18:15 UTC
+    tg_sub = tmp_path / "early_close_1315_et"
+    tg_open_start = int(datetime(2026, 11, 26, 23, 0, tzinfo=UTC).timestamp())
+    tg_early_close = int(datetime(2026, 11, 27, 18, 15, tzinfo=UTC).timestamp())
+    tg_eff_now = int(datetime(2026, 11, 27, 18, 14, 30, tzinfo=UTC).timestamp())
+    tg_post_close = int(datetime(2026, 11, 27, 19, 0, tzinfo=UTC).timestamp())
+
+    settings = Settings(data_dir=tg_sub / "data", signalr_enabled=False)
+    sqlite_store = SqliteStore(tg_sub / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tg_sub / "parquet", sqlite_store=sqlite_store)
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/Auth/loginKey":
+                return httpx.Response(200, json={"success": True, "token": "jwt-1d-early"})
+            return httpx.Response(200, json={"success": True, "bars": []})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-1d-early")
+            rest = TopstepRestClient(settings, auth, client)
+            live_feed = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1d",)),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1d",),
+                clock=lambda: tg_eff_now,
+            )
+            try:
+                key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+                forming_ok, forming_issues = live_feed._validate_rest_bars(
+                    [_wire_bar("2026-11-27T00:00:00+00:00", 5950.0, 5955.0, 5949.0, 5954.0, 10.0)],
+                    key=key_1d,
+                    tf="1d",
+                    eff_now=tg_eff_now,
+                    eff_root="MES",
+                    interval_start=tg_open_start,
+                    interval_end=tg_eff_now,
+                )
+                assert forming_issues == []
+                assert len(forming_ok) == 1
+                assert forming_ok[0].time == tg_open_start
+                assert forming_ok[0].is_closed is False
+
+                bad_early_bars = [
+                    _wire_bar(tg_early_close, 5950.0, 5952.0, 5949.0, 5951.0, 5.0),
+                    _wire_bar(tg_post_close, 5950.0, 5952.0, 5949.0, 5951.0, 5.0),
+                ]
+                bad_valid, bad_issues = live_feed._validate_rest_bars(
+                    bad_early_bars,
+                    key=key_1d,
+                    tf="1d",
+                    eff_now=tg_eff_now,
+                    eff_root="MES",
+                    interval_start=tg_open_start,
+                    interval_end=tg_post_close + 3600,
+                )
+                assert bad_valid == []
+                assert len(bad_issues) == 2
+            finally:
+                await live_feed.stop()
+
+            history_svc = HistoryBackfillService(settings, rest, parquet_store, sqlite_store)
+            fake_page = type(
+                "P",
+                (),
+                {
+                    "raw_bars": [
+                        _wire_bar(tg_early_close, 5950.0, 5952.0, 5949.0, 5951.0, 5.0),
+                        _wire_bar(tg_post_close, 5950.0, 5952.0, 5949.0, 5951.0, 5.0),
+                    ]
+                },
+            )()
+            h_valid, h_issues = history_svc._validate_and_quarantine(
+                cast(Any, fake_page),
+                source_tf="1d",
+                eff_now=tg_eff_now,
+                eff_root="MES",
+                interval_start=tg_open_start,
+                interval_end=tg_post_close + 3600,
+            )
+            assert h_valid == []
+            assert len(h_issues) == 2
     finally:
         sqlite_store.close()
 
@@ -668,17 +793,16 @@ async def test_bug3_contiguous_provider_gap_and_nonblocking_old_1m_gap_red_repro
 
 @pytest.mark.asyncio
 async def test_bug3_recent_900s_1m_gap_boundary_behavior(tmp_path: Path) -> None:
-    """Contract: Exact _RECENT_1M_GAP_BLOCK_WINDOW_SEC (900s) boundary separates blocking
-    gaps (b >= closed_end - 900 -> DEGRADED) from non-blocking gaps (b < closed_end - 900 -> LIVE).
+    """Contract: Exact 900s recent-gap cutoff separates blocking gaps
+    (b >= closed_end - 900 -> DEGRADED) from non-blocking gaps (b < closed_end - 900 -> LIVE).
 
     Defect caught: Off-by-one boundary error around 900s recent-gap cutoff.
     """
-    assert _RECENT_1M_GAP_BLOCK_WINDOW_SEC == 900
     t0 = int(datetime(2026, 11, 10, 14, 0, tzinfo=UTC).timestamp())
     closed_end = t0 + (30 * 60)
     now_ts = closed_end + 10
-    boundary_blocking_gap = closed_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC  # b == recent_cutoff
-    boundary_nonblocking_gap = closed_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC - 60
+    boundary_blocking_gap = closed_end - 900  # b == closed_end - 900 (blocking)
+    boundary_nonblocking_gap = closed_end - 960  # b < closed_end - 900 (non-blocking)
 
     scenarios = [
         ("at_900s_blocking", boundary_blocking_gap, "DEGRADED"),

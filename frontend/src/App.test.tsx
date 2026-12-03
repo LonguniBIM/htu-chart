@@ -4722,4 +4722,124 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     expect(screen.getByText("API error 500: Scanner toggle failed")).toBeTruthy();
     expect((screen.getByTestId("scanner-toggle-btn") as HTMLButtonElement).disabled).toBe(false);
   });
+
+  it("syncs alerts.scanner_enabled when WS feed_status enables scanner from OFF (P1-001)", async () => {
+    /**
+     * Contract: When initial HTTP /api/status has scanner.enabled=false and
+     * alerts.scanner_enabled=false, a WS feed_status update with scanner.enabled=true syncs
+     * alerts.scanner_enabled so TopToolbar flips to Scanner: LIVE (1/1) / Scanner Off and
+     * clicking the toggle calls setScannerEnabled(false).
+     * Defect caught: WS feed_status updating only statusData.scanner while leaving stale
+     * alerts.scanner_enabled=false and inverting the toggle target.
+     */
+    fetchSessionMock.mockResolvedValue({
+      authenticated: true,
+      csrf_token: "csrf-token-1234567890",
+    });
+    fetchStatusMock.mockResolvedValue({
+      connected: true,
+      live: false,
+      feed_state: "LIVE",
+      scanner: {
+        enabled: false,
+        symbols: ["MES"],
+        contracts: {},
+      },
+      alerts: {
+        telegram_configured: true,
+        scanner_enabled: false,
+        alert_ttl_seconds: 180,
+        outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+        suppressed_signals: 0,
+        recovered_historical_skipped: 0,
+        last_error: null,
+      },
+    });
+    setScannerEnabledMock.mockResolvedValue({
+      telegram_configured: true,
+      scanner_enabled: false,
+      alert_ttl_seconds: 180,
+      outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+      suppressed_signals: 0,
+      recovered_historical_skipped: 0,
+      last_error: null,
+    });
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: {
+          selected: { id: "CON.F.US.MES.H26" },
+          error_type: null,
+          error: null,
+        },
+      },
+    });
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1000,
+      end_time: 1000,
+      count: 1,
+      include_partial: true,
+      quality: {
+        is_complete: true,
+        truncated: false,
+        provider_gap: false,
+        quarantined_count: 0,
+      },
+      bars: [
+        { time: 1000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true },
+      ],
+    });
+
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: OFF");
+    expect(screen.getByTestId("scanner-toggle-btn").textContent).toBe("Scanner On");
+
+    await act(async () => {
+      for (const listener of feedStatusListeners) {
+        listener({
+          type: "feed_status",
+          feed_state: "LIVE",
+          connected: true,
+          live: false,
+          scanner: {
+            enabled: true,
+            symbols: ["MES"],
+            contracts: {
+              "CON.F.US.MES.H26": {
+                contract_id: "CON.F.US.MES.H26",
+                root_symbol: "MES",
+                state: "LIVE",
+                ready: true,
+                last_135m_close_utc: 1700000000,
+              },
+            },
+          },
+        });
+      }
+      await flushMicrotasks();
+    });
+
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: LIVE (1/1)");
+    const toggleBtn = screen.getByTestId("scanner-toggle-btn");
+    expect(toggleBtn.textContent).toBe("Scanner Off");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+      await flushMicrotasks();
+    });
+
+    expect(setScannerEnabledMock).toHaveBeenCalledTimes(1);
+    expect(setScannerEnabledMock).toHaveBeenCalledWith(false, expect.any(AbortSignal));
+  });
 });

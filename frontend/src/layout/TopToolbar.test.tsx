@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  clearCsrfToken,
+  fetchSession,
+  login,
+  sendTestTelegramAlert,
+  setScannerEnabled,
+} from "../api/client";
 import type { StatusResponse } from "../api/types";
 import { useLayoutStore } from "../store/layoutStore";
 import { TopToolbar } from "./TopToolbar";
@@ -346,5 +353,140 @@ describe("TopToolbar Scanner & Telegram controls", () => {
     const failFeedback = screen.getByTestId("test-telegram-feedback");
     expect(failFeedback.textContent).toBe("TG Failed");
     expect(failFeedback.getAttribute("title")).toBe("HTTP 503");
+  });
+});
+
+describe("api/client real HTTP + CSRF verification for alert scanner and test endpoints", () => {
+  beforeEach(() => {
+    clearCsrfToken();
+  });
+
+  afterEach(() => {
+    clearCsrfToken();
+    vi.unstubAllGlobals();
+  });
+
+  it("sends POST /api/alerts/scanner with JSON enabled body and X-CSRF-Token after login", async () => {
+    /**
+     * Contract: Real client.login() captures csrf_token and real setScannerEnabled(true/false)
+     * sends POST /api/alerts/scanner with JSON {"enabled":...} and X-CSRF-Token header.
+     * Defect caught: Missing X-CSRF-Token header, wrong HTTP method, or malformed JSON body.
+     */
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      calls.push({ url, init });
+      if (url === "/api/auth/login") {
+        return new Response(
+          JSON.stringify({ authenticated: true, csrf_token: "csrf-login-token-abc" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const parsedBody = init?.body ? (JSON.parse(String(init.body)) as { enabled: boolean }) : null;
+      return new Response(
+        JSON.stringify({
+          telegram_configured: true,
+          scanner_enabled: Boolean(parsedBody?.enabled),
+          alert_ttl_seconds: 180,
+          outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+          suppressed_signals: 0,
+          recovered_historical_skipped: 0,
+          last_error: null,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await login("secret-password");
+    const enabledRes = await setScannerEnabled(true);
+    const disabledRes = await setScannerEnabled(false);
+
+    expect(enabledRes.scanner_enabled).toBe(true);
+    expect(disabledRes.scanner_enabled).toBe(false);
+    expect(calls).toHaveLength(3);
+
+    const enableCall = calls[1]!;
+    expect(enableCall.url).toBe("/api/alerts/scanner");
+    expect(enableCall.init?.method).toBe("POST");
+    expect(enableCall.init?.credentials).toBe("same-origin");
+    expect(enableCall.init?.body).toBe('{"enabled":true}');
+    expect(enableCall.init?.headers).toEqual({
+      "Content-Type": "application/json",
+      "X-CSRF-Token": "csrf-login-token-abc",
+    });
+
+    const disableCall = calls[2]!;
+    expect(disableCall.url).toBe("/api/alerts/scanner");
+    expect(disableCall.init?.method).toBe("POST");
+    expect(disableCall.init?.credentials).toBe("same-origin");
+    expect(disableCall.init?.body).toBe('{"enabled":false}');
+    expect(disableCall.init?.headers).toEqual({
+      "Content-Type": "application/json",
+      "X-CSRF-Token": "csrf-login-token-abc",
+    });
+  });
+
+  it("sends POST /api/alerts/test with X-CSRF-Token after fetchSession", async () => {
+    /**
+     * Contract: Real client.fetchSession() populates csrf_token and real sendTestTelegramAlert()
+     * sends POST /api/alerts/test with X-CSRF-Token header.
+     * Defect caught: Missing X-CSRF-Token header or wrong endpoint/method on Test TG request.
+     */
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      calls.push({ url, init });
+      if (url === "/api/auth/session") {
+        return new Response(
+          JSON.stringify({ authenticated: true, csrf_token: "csrf-session-token-xyz" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          alert: {
+            id: 42,
+            strategy_id: "test",
+            strategy_version: "1",
+            live_mode: false,
+            contract_id: "TEST",
+            timeframe: "135m",
+            bar_time: 1700000000,
+            direction: "TEST",
+            alert_kind: "TEST",
+            payload_text: "Test",
+            status: "DELIVERED",
+            attempt_count: 1,
+            max_attempts: 3,
+            created_at_utc: 1700000000,
+            expires_at_utc: 1700000180,
+            next_attempt_at_utc: null,
+            delivered_at_utc: 1700000001,
+            updated_at_utc: 1700000001,
+            last_error: null,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchSession();
+    const res = await sendTestTelegramAlert();
+
+    expect(res.ok).toBe(true);
+    expect(res.alert.id).toBe(42);
+    expect(calls).toHaveLength(2);
+
+    const testCall = calls[1]!;
+    expect(testCall.url).toBe("/api/alerts/test");
+    expect(testCall.init?.method).toBe("POST");
+    expect(testCall.init?.credentials).toBe("same-origin");
+    expect(testCall.init?.body).toBeUndefined();
+    expect(testCall.init?.headers).toEqual({
+      "X-CSRF-Token": "csrf-session-token-xyz",
+    });
   });
 });

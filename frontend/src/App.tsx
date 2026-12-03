@@ -546,6 +546,14 @@ export function App() {
         ...(prev ?? {}),
         ...(nextFeedState !== undefined ? { feed_state: nextFeedState } : {}),
         ...(nextScanner !== undefined ? { scanner: nextScanner } : {}),
+        ...(nextScanner !== undefined && prev?.alerts !== undefined
+          ? {
+              alerts: {
+                ...prev.alerts,
+                scanner_enabled: Boolean(nextScanner.enabled),
+              },
+            }
+          : {}),
       }));
 
       const hasUnresolved =
