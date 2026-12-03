@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal, cast
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from app.engine.alert_engine import format_vn_timestamp
 from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone, compute_bt7h_zone_id
 from app.engine.bt7h_signals import (
     BT7H_SESSION_BUCKET_VERSION,
     BT7HCaseType,
+    BT7HMtfSnapshot,
+    BT7HTfSnapshot,
     build_mtf_feature_snapshot,
     classify_bt7h_135m_case,
     classify_ny_research_session_bucket,
     compute_bt7h_event_id,
     format_bt7h_telegram_message,
+    format_ny_timestamp,
 )
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import bucket_bounds, first_bucket_open_at_or_after
@@ -393,7 +398,14 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
         trigger_close_utc=trigger_close_utc,
         snapshot=stale_snap,
     )
-    assert "15m: N/A | 45m: N/A | 135m: N/A | 405m: " in stale_msg
+    stale_dir = stale_snap.by_timeframe["405m"].tm_dir
+    assert stale_dir in ("BULL", "BEAR")
+    stale_dir_prefix = "🟢 BULL(" if stale_dir == "BULL" else "🔴 BEAR("
+    assert f"15m: N/A | 45m: N/A | 135m: N/A | 405m: {stale_dir_prefix}" in stale_msg
+    stale_lines = stale_msg.splitlines()
+    assert len(stale_lines) == 5
+    for line, prefix in zip(stale_lines, ("🤖 ", "🎯 ", "📊 ", "⏳ ", "⚠️ "), strict=True):
+        assert line.startswith(prefix)
 
     # Telegram formatter includes required fields & 4-TF Trend Magic summary.
     event_id = compute_bt7h_event_id(
@@ -415,8 +427,12 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
         trigger_close_utc=trigger_close_utc,
         snapshot=clean_snap,
     )
+    msg_lines = msg.splitlines()
+    assert len(msg_lines) == 5
+    for line, prefix in zip(msg_lines, ("🤖 ", "🎯 ", "📊 ", "⏳ ", "⚠️ "), strict=True):
+        assert line.startswith(prefix)
     for token in (
-        "[LIVE]",
+        "🤖 [LIVE]",
         "MES (CON.F.US.MES.Z26)",
         "BT_7H_LOW",
         "Case 1",
@@ -426,7 +442,8 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
         "45m:",
         "135m:",
         "405m:",
-        "ICT (UTC+7)",
+        f"NY: {format_ny_timestamp(trigger_close_utc)}",
+        f"VN: {format_vn_timestamp(trigger_close_utc)}",
         event_id,
     ):
         assert token in msg
@@ -553,3 +570,156 @@ def test_build_mtf_feature_snapshot_hand_derived_metrics_and_wick_symmetry() -> 
     )
     assert snap_zero.wick_ratio == pytest.approx(0.0)
     assert snap_zero.body_ratio == pytest.approx(0.0)
+
+
+def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
+    """Contract: Telegram formatter renders 5 exact emoji lines, BULL/BEAR icons, and N/A TFs.
+
+    Defect caught: Missing line prefixes, swapped BULL/BEAR colors, or broken N/A fallback.
+    """
+    trigger_close_utc = _et_ts(2026, 11, 10, 11, 15)
+    zone = BT7HZone(
+        zone_id="zone-emoji-test",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=False,
+        contract_id="CON.F.US.MES.Z26",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=trigger_close_utc - 48_600,
+        bar2_time_utc=trigger_close_utc - 24_300,
+        activated_at_close_utc=trigger_close_utc - 8_100,
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=7359.0,
+        mid=7382.125,
+        top=7405.25,
+        status="ACTIVE",
+    )
+    curr_135m = _bar(trigger_close_utc - 8_100, 7380.0, 7395.0, 7378.0, 7392.75)
+
+    def _tf_snap(
+        tf: str,
+        tm_dir: Literal["BULL", "BEAR"] | None,
+        tm_value: float | None,
+    ) -> BT7HTfSnapshot:
+        return BT7HTfSnapshot(
+            timeframe=tf,
+            tm_value=tm_value,
+            tm_dir=tm_dir,
+            tm_dist_ticks=None,
+            tm_bars_since_flip=None,
+            cci_20=None,
+            atr_5=None,
+            volume=None,
+            vol_sma20=None,
+            vol_ratio=None,
+            bar_dir=None,
+            source_bar_close_utc=None,
+        )
+
+    mixed_snap = BT7HMtfSnapshot(
+        by_timeframe={
+            "15m": _tf_snap("15m", "BULL", 7388.5),
+            "45m": _tf_snap("45m", "BULL", 7385.25),
+            "135m": _tf_snap("135m", "BULL", 7379.0),
+            "405m": _tf_snap("405m", "BEAR", 7412.5),
+        },
+        zone_width_ticks=185.0,
+        sweep_depth_ticks=12.0,
+        wick_ratio=0.4,
+        body_ratio=0.5,
+        ny_session_bucket="NY_RTH",
+        session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+        quality_flags={},
+        quality_flags_json="{}",
+    )
+    msg_mixed = format_bt7h_telegram_message(
+        event_id="bt7h-evt-sample-test",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=False,
+        zone=zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=curr_135m,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=mixed_snap,
+    )
+    expected_lines = [
+        "🤖 [SIM] BT_7H_LOW Case 1 (CASE_1_SUPER_REVERSE) | MES (CON.F.US.MES.Z26)",
+        "🎯 Zone: 7359 - 7405.25 (50% mid: 7382.125) | 135m Close: 7392.75",
+        (
+            "📊 TM(20,5,1): 15m: 🟢 BULL(7388.5) | 45m: 🟢 BULL(7385.25) "
+            "| 135m: 🟢 BULL(7379) | 405m: 🔴 BEAR(7412.5)"
+        ),
+        (
+            f"⏳ Session: NY_RTH | NY: {format_ny_timestamp(trigger_close_utc)} "
+            f"| VN: {format_vn_timestamp(trigger_close_utc)}"
+        ),
+        "⚠️ Event: bt7h-evt-sample-test",
+    ]
+    assert msg_mixed.splitlines() == expected_lines
+
+    missing_lower_snap = BT7HMtfSnapshot(
+        by_timeframe={
+            "405m": _tf_snap("405m", "BEAR", 7412.5),
+        },
+        zone_width_ticks=185.0,
+        sweep_depth_ticks=12.0,
+        wick_ratio=0.4,
+        body_ratio=0.5,
+        ny_session_bucket="NY_RTH",
+        session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+        quality_flags={},
+        quality_flags_json="{}",
+    )
+    msg_missing = format_bt7h_telegram_message(
+        event_id="bt7h-evt-missing-tfs",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=zone,
+        case_type="CASE_2_STRONG_REVERSE",
+        curr_135m=curr_135m,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=missing_lower_snap,
+    )
+    missing_lines = msg_missing.splitlines()
+    assert len(missing_lines) == 5
+    for line, prefix in zip(missing_lines, ("🤖 ", "🎯 ", "📊 ", "⏳ ", "⚠️ "), strict=True):
+        assert line.startswith(prefix)
+    assert (
+        missing_lines[2]
+        == "📊 TM(20,5,1): 15m: N/A | 45m: N/A | 135m: N/A | 405m: 🔴 BEAR(7412.5)"
+    )
+
+    unexpected_dir_snap = BT7HMtfSnapshot(
+        by_timeframe={
+            "15m": _tf_snap("15m", cast(Literal["BULL", "BEAR"], "FLAT"), 7380.0),
+            "45m": _tf_snap("45m", None, 7385.0),
+            "135m": _tf_snap("135m", "BULL", None),
+            "405m": _tf_snap("405m", "BULL", 7412.5),
+        },
+        zone_width_ticks=185.0,
+        sweep_depth_ticks=12.0,
+        wick_ratio=0.4,
+        body_ratio=0.5,
+        ny_session_bucket="NY_RTH",
+        session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+        quality_flags={},
+        quality_flags_json="{}",
+    )
+    msg_fallback = format_bt7h_telegram_message(
+        event_id="bt7h-evt-fallback",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=zone,
+        case_type="CASE_3_MEDIUM_REVERSE",
+        curr_135m=curr_135m,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=unexpected_dir_snap,
+    )
+    assert (
+        msg_fallback.splitlines()[2]
+        == "📊 TM(20,5,1): 15m: FLAT(7380) | 45m: N/A | 135m: N/A | 405m: 🟢 BULL(7412.5)"
+    )

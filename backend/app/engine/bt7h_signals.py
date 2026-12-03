@@ -49,6 +49,11 @@ _CASE_SHORT_LABELS: dict[BT7HCaseType, str] = {
     "CASE_4_WEAK_REVERSE": "Case 4",
 }
 
+_TM_DIR_LABELS: dict[str, str] = {
+    "BULL": "🟢 BULL",
+    "BEAR": "🔴 BEAR",
+}
+
 
 @dataclass(frozen=True)
 class BT7HTfSnapshot:
@@ -104,10 +109,14 @@ def _format_price(value: float | None) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".")
 
 
-def _format_ny_timestamp(ts_utc: int) -> str:
-    ny_dt = datetime.fromtimestamp(ts_utc, tz=UTC).astimezone(NY_TZ)
+def format_ny_timestamp(utc_sec: int) -> str:
+    """Format UTC Unix seconds in America/New_York (ET) display format."""
+    ny_dt = datetime.fromtimestamp(utc_sec, tz=UTC).astimezone(NY_TZ)
     tz_abbr = ny_dt.tzname() or "ET"
     return f"{ny_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_abbr}"
+
+
+_format_ny_timestamp = format_ny_timestamp
 
 
 def classify_ny_research_session_bucket(ts_utc: int) -> BT7HSessionBucket:
@@ -480,20 +489,22 @@ def format_bt7h_telegram_message(
         if tf_snap is None or tf_snap.tm_dir is None or tf_snap.tm_value is None:
             tm_parts.append(f"{tf}: N/A")
         else:
-            tm_parts.append(f"{tf}: {tf_snap.tm_dir}({_format_price(tf_snap.tm_value)})")
+            dir_label = _TM_DIR_LABELS.get(tf_snap.tm_dir, tf_snap.tm_dir)
+            tm_parts.append(f"{tf}: {dir_label}({_format_price(tf_snap.tm_value)})")
 
-    ny_str = _format_ny_timestamp(trigger_close_utc)
+    ny_str = format_ny_timestamp(trigger_close_utc)
     vn_str = format_vn_timestamp(trigger_close_utc)
 
     lines = [
-        f"[{mode_label}] {zone_label} {short_case} ({case_type}) | {symbol_label}",
+        f"🤖 [{mode_label}] {zone_label} {short_case} ({case_type}) | {symbol_label}",
         (
-            f"Zone: {_format_price(zone.bot)} - {_format_price(zone.top)} "
-            f"(50% mid: {_format_price(zone.mid)}) | 135m Close: {_format_price(curr_135m.close)}"
+            f"🎯 Zone: {_format_price(zone.bot)} - {_format_price(zone.top)} "
+            f"(50% mid: {_format_price(zone.mid)}) | "
+            f"135m Close: {_format_price(curr_135m.close)}"
         ),
-        f"TM(20,5,1): {' | '.join(tm_parts)}",
-        f"Session: {snapshot.ny_session_bucket} | NY: {ny_str} | VN: {vn_str}",
-        f"Event: {event_id}",
+        f"📊 TM(20,5,1): {' | '.join(tm_parts)}",
+        f"⏳ Session: {snapshot.ny_session_bucket} | NY: {ny_str} | VN: {vn_str}",
+        f"⚠️ Event: {event_id}",
     ]
     return "\n".join(lines)
 
@@ -627,5 +638,6 @@ __all__ = [
     "expected_open_sub_buckets",
     "filter_clean_closed_bars",
     "format_bt7h_telegram_message",
+    "format_ny_timestamp",
     "resample_complete_buckets",
 ]

@@ -985,7 +985,7 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
             await alert_svc.process_once()
             assert len(sent_texts) == 1
             assert "405m: N/A" not in sent_texts[0]
-            assert "405m: BULL(5996)" in sent_texts[0]
+            assert "405m: 🟢 BULL(5996)" in sent_texts[0]
 
             # Independently derive the 405m Trend Magic oracle from the 405m OHLC schedule.
             oracle_405: list[OHLCVBar] = []

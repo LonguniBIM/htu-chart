@@ -23,9 +23,11 @@ from app.engine.alert_engine import (
     AlertEngine,
     cme_weekend_window_bounds,
     format_entry_alert_message,
+    format_vn_timestamp,
     is_cme_weekend_window,
 )
 from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
+from app.engine.bt7h_signals import format_ny_timestamp
 from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import (
@@ -1093,6 +1095,32 @@ async def test_f07_redacts_chat_id_straddling_truncation_boundary_in_502_body(
         assert chat_id[:prefix_len] not in result.error
 
 
+def _assert_test_alert_preview_format(
+    text: str,
+    *,
+    utc_sec: int,
+    live_mode: bool,
+) -> None:
+    mode_label = "LIVE" if live_mode else "SIM"
+    lines = text.splitlines()
+    assert len(lines) == 6
+    assert lines[0] == "🧪 [TEST FORMAT] TopstepX Chart Terminal: Telegram test alert OK"
+    assert lines[1] == (
+        f"🤖 [{mode_label}] BT_7H_LOW Case 1 (CASE_1_SUPER_REVERSE) | MES (CON.F.US.MES.Z26)"
+    )
+    assert lines[2] == "🎯 Zone: 7359 - 7405.25 (50% mid: 7382.125) | 135m Close: 7392.75"
+    assert lines[3] == (
+        "📊 TM(20,5,1): 15m: 🟢 BULL(7388.5) | 45m: 🟢 BULL(7385.25) "
+        "| 135m: 🟢 BULL(7379) | 405m: 🔴 BEAR(7412.5)"
+    )
+    expected_ts_line = (
+        f"⏳ Session: NY_RTH | NY: {format_ny_timestamp(utc_sec)} "
+        f"| VN: {format_vn_timestamp(utc_sec)}"
+    )
+    assert lines[4] == expected_ts_line
+    assert lines[5] == "⚠️ Event: bt7h-evt-sample-test"
+
+
 async def test_f07_send_test_alert_bypasses_backlog_and_paused_dispatcher(
     tmp_path: Path,
 ) -> None:
@@ -1130,6 +1158,11 @@ async def test_f07_send_test_alert_bypasses_backlog_and_paused_dispatcher(
         assert test_record.alert_kind == "TEST"
         assert len(sent_texts) == 1
         assert "Telegram test alert OK" in sent_texts[0]
+        _assert_test_alert_preview_format(
+            sent_texts[0],
+            utc_sec=1_762_783_260,
+            live_mode=svc._auth.live,
+        )
 
         for bid in backlog_ids:
             row = await store.get_outbox_alert(bid)
@@ -1652,6 +1685,7 @@ async def test_f07_send_test_alert_cuts_in_and_uses_post_lock_clock(tmp_path: Pa
     clock = _MutableClock(t0)
     settings = _make_settings(tmp_path, alert_ttl_seconds=90)
     send_order: list[str] = []
+    sent_test_texts: list[str] = []
     first_in_flight = asyncio.Event()
     release_first = asyncio.Event()
 
@@ -1659,6 +1693,7 @@ async def test_f07_send_test_alert_cuts_in_and_uses_post_lock_clock(tmp_path: Pa
         text = json.loads(request.content.decode("utf-8"))["text"]
         if "Telegram test alert OK" in text:
             send_order.append("TEST")
+            sent_test_texts.append(text)
         else:
             send_order.append("BATCH")
             if len(send_order) == 1:
@@ -1693,6 +1728,12 @@ async def test_f07_send_test_alert_cuts_in_and_uses_post_lock_clock(tmp_path: Pa
         assert test_record.attempt_count == 1
         assert test_record.created_at_utc == t0 + 98
         assert send_order[:2] == ["BATCH", "TEST"]
+        assert len(sent_test_texts) == 1
+        _assert_test_alert_preview_format(
+            sent_test_texts[0],
+            utc_sec=t0 + 98,
+            live_mode=svc._auth.live,
+        )
         assert stats.delivered == 1
         assert stats.expired == 7
 

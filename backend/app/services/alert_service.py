@@ -40,6 +40,7 @@ from app.engine.bt7h_signals import (
     compute_bt7h_event_id,
     filter_clean_closed_bars,
     format_bt7h_telegram_message,
+    format_ny_timestamp,
     resample_complete_buckets,
 )
 from app.engine.instruments import (
@@ -832,6 +833,9 @@ class AlertService:
 
         async with self._dispatch_lock:
             now_utc = self._clock()
+            mode_label = "LIVE" if self._auth.live else "SIM"
+            ny_str = format_ny_timestamp(now_utc)
+            vn_str = format_vn_timestamp(now_utc)
             candidate = AlertCandidate(
                 strategy_id=f"__manual_test__:{secrets.token_hex(8)}",
                 strategy_version="1",
@@ -844,8 +848,14 @@ class AlertService:
                 alert_kind="TEST",
                 reason="Manual Telegram connectivity test",
                 message_text=(
-                    "TopstepX Chart Terminal: Telegram test alert OK "
-                    f"({format_vn_timestamp(now_utc)})"
+                    "🧪 [TEST FORMAT] TopstepX Chart Terminal: Telegram test alert OK\n"
+                    f"🤖 [{mode_label}] BT_7H_LOW Case 1 (CASE_1_SUPER_REVERSE) "
+                    "| MES (CON.F.US.MES.Z26)\n"
+                    "🎯 Zone: 7359 - 7405.25 (50% mid: 7382.125) | 135m Close: 7392.75\n"
+                    "📊 TM(20,5,1): 15m: 🟢 BULL(7388.5) | 45m: 🟢 BULL(7385.25) "
+                    "| 135m: 🟢 BULL(7379) | 405m: 🔴 BEAR(7412.5)\n"
+                    f"⏳ Session: NY_RTH | NY: {ny_str} | VN: {vn_str}\n"
+                    "⚠️ Event: bt7h-evt-sample-test"
                 ),
                 ttl_seconds=self._settings.alert_ttl_seconds,
             )
