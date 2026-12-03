@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api/client";
 import type {
+  AlertsStatusSnapshot,
   BarsResponse,
   ContractsResponse,
   DrawingCommandRequest,
@@ -12,6 +13,7 @@ import type {
   LayoutRecord,
   RootSymbol,
   StatusResponse,
+  TestTelegramAlertResponse,
   Timeframe,
   WsBarUpdateMessage,
   WsDrawingsUpdateMessage,
@@ -252,6 +254,12 @@ const postDrawingCommandMock = vi.fn<
 const undoDrawingCommandMock = vi.fn();
 const redoDrawingCommandMock = vi.fn();
 const clearDrawingsMock = vi.fn();
+const setScannerEnabledMock = vi.fn<
+  (enabled: boolean, signal?: AbortSignal) => Promise<AlertsStatusSnapshot>
+>();
+const sendTestTelegramAlertMock = vi.fn<
+  (signal?: AbortSignal) => Promise<TestTelegramAlertResponse>
+>();
 
 vi.mock("./api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api/client")>();
@@ -297,6 +305,9 @@ vi.mock("./api/client", async (importOriginal) => {
       redoDrawingCommandMock(symbol, request, signal),
     clearDrawings: (symbol: RootSymbol, params: unknown, signal?: AbortSignal) =>
       clearDrawingsMock(symbol, params, signal),
+    setScannerEnabled: (enabled: boolean, signal?: AbortSignal) =>
+      setScannerEnabledMock(enabled, signal),
+    sendTestTelegramAlert: (signal?: AbortSignal) => sendTestTelegramAlertMock(signal),
     fetchChartSettings: () =>
       Promise.resolve({
         settings: null,
@@ -373,6 +384,8 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     undoDrawingCommandMock.mockReset();
     redoDrawingCommandMock.mockReset();
     clearDrawingsMock.mockReset();
+    setScannerEnabledMock.mockReset();
+    sendTestTelegramAlertMock.mockReset();
     fetchDrawingsMock.mockResolvedValue({
       symbol: "MES",
       contract_id: "CON.F.US.MES.H26",
@@ -4217,5 +4230,200 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
 
     expect(useReplayStore.getState().isOpen).toBe(false);
     expect(useBacktestStore.getState().isOpen).toBe(false);
+  });
+
+  it("toggles alert scanner with status refresh and sends Test Telegram alert cleanly", async () => {
+    /**
+     * Contract: Clicking Scanner Off/On calls setScannerEnabled(!enabled) + refreshes fetchStatus,
+     * and clicking Test TG calls sendTestTelegramAlert() and shows inline TG Sent feedback.
+     * Defect caught: Missing status refresh after scanner toggle or missing Test TG wiring.
+     */
+    fetchSessionMock.mockResolvedValue({
+      authenticated: true,
+      csrf_token: "csrf-token-1234567890",
+    });
+    fetchStatusMock
+      .mockResolvedValueOnce({
+        connected: true,
+        live: false,
+        feed_state: "LIVE",
+        scanner: {
+          enabled: false,
+          symbols: ["MES", "MNQ", "MYM", "MGC"],
+          contracts: {},
+        },
+        alerts: {
+          telegram_configured: true,
+          scanner_enabled: false,
+          alert_ttl_seconds: 180,
+          outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+          suppressed_signals: 0,
+          recovered_historical_skipped: 0,
+          last_error: null,
+        },
+      })
+      .mockResolvedValueOnce({
+        connected: true,
+        live: false,
+        feed_state: "LIVE",
+        scanner: {
+          enabled: true,
+          symbols: ["MES", "MNQ", "MYM", "MGC"],
+          contracts: {
+            "CON.F.US.MES.H26": {
+              contract_id: "CON.F.US.MES.H26",
+              root_symbol: "MES",
+              state: "LIVE",
+              ready: true,
+              last_135m_close_utc: null,
+            },
+          },
+        },
+        alerts: {
+          telegram_configured: true,
+          scanner_enabled: true,
+          alert_ttl_seconds: 180,
+          outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+          suppressed_signals: 0,
+          recovered_historical_skipped: 0,
+          last_error: null,
+        },
+      });
+    setScannerEnabledMock.mockResolvedValue({
+      telegram_configured: true,
+      scanner_enabled: true,
+      alert_ttl_seconds: 180,
+      outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+      suppressed_signals: 0,
+      recovered_historical_skipped: 0,
+      last_error: null,
+    });
+    sendTestTelegramAlertMock.mockResolvedValue({
+      ok: true,
+      alert: {
+        id: 1,
+        strategy_id: "test",
+        strategy_version: "1",
+        live_mode: false,
+        contract_id: "TEST",
+        timeframe: "135m",
+        bar_time: 1700000000,
+        direction: "TEST",
+        alert_kind: "TEST",
+        payload_text: "Test",
+        status: "DELIVERED",
+        attempt_count: 1,
+        max_attempts: 3,
+        created_at_utc: 1700000000,
+        expires_at_utc: 1700000180,
+        next_attempt_at_utc: null,
+        delivered_at_utc: 1700000001,
+        updated_at_utc: 1700000001,
+        last_error: null,
+      },
+    });
+    listLayoutsMock.mockResolvedValue([
+      {
+        id: "layout-1",
+        name: "Default",
+        template_id: "1-single",
+        panes: [
+          {
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            timeframe: "5m",
+            live_mode: false,
+            playback_mode: "live",
+          },
+        ],
+        sync_config: {
+          symbol: false,
+          interval: false,
+          crosshair: false,
+          time: false,
+          dateRange: false,
+        },
+        is_default: true,
+        created_at_utc: 1700000000,
+        updated_at_utc: 1700000000,
+      },
+    ]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: {
+          selected: { id: "CON.F.US.MES.H26" },
+          error_type: null,
+          error: null,
+        },
+      },
+    });
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1700000000,
+      end_time: 1700000300,
+      count: 2,
+      include_partial: true,
+      quality: {
+        is_complete: true,
+        truncated: false,
+        provider_gap: false,
+        quarantined_count: 0,
+      },
+      bars: [
+        { time: 1700000000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true },
+        { time: 1700000300, open: 5001, high: 5003, low: 5000, close: 5002, volume: 12, is_closed: true },
+      ],
+    });
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES",
+        name: "Micro E-mini S&P 500",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: 0,
+      can_undo: false,
+      can_redo: false,
+      drawings: [],
+    });
+
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: OFF");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("scanner-toggle-btn"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(setScannerEnabledMock).toHaveBeenCalledWith(true, expect.any(AbortSignal));
+    expect(fetchStatusMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: DEGRADED (1/4)");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("test-telegram-btn"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(sendTestTelegramAlertMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("test-telegram-feedback").textContent).toBe("TG Sent");
   });
 });

@@ -166,6 +166,37 @@ body,
   font-size: 11px;
 }
 
+.terminal-badge--live {
+  background: #064e3b;
+  color: #6ee7b7;
+  border: 1px solid #047857;
+}
+
+.terminal-badge--degraded {
+  background: #451a03;
+  color: #fcd34d;
+  border: 1px solid #b45309;
+}
+
+.terminal-badge--off {
+  background: #1e293b;
+  color: #94a3b8;
+  border: 1px solid #334155;
+}
+
+.terminal-tg-feedback {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.terminal-tg-feedback--ok {
+  color: #6ee7b7;
+}
+
+.terminal-tg-feedback--err {
+  color: #f87171;
+}
+
 .terminal-button {
   background: #1e293b;
   color: #e2e8f0;

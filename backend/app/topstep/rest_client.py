@@ -20,9 +20,11 @@ from app.engine.ohlcv import (
     validate_query_timestamp,
 )
 from app.engine.session_calendar import (
+    bucket_bounds,
     bucket_open_utc,
     first_bucket_open_at_or_after,
     has_open_session_in_range,
+    is_bar_closed,
     normalize_timeframe,
     timeframe_to_topstep_unit,
 )
@@ -245,14 +247,33 @@ class TopstepRestClient:
             pages_fetched += 1
             raw_bars.extend(page_bars)
 
+            open_1d_start: int | None = None
+            open_1d_end: int | None = None
+            if tf == "1d":
+                cand_start, cand_end = bucket_bounds(cursor_end, "1d", root_symbol=root_symbol)
+                if not is_bar_closed(cand_start, "1d", cursor_end, root_symbol=root_symbol):
+                    open_1d_start = cand_start
+                    open_1d_end = cand_end
+
             max_page_ts = end_ts + DEFAULT_MAX_FUTURE_SKEW_SEC
-            page_times = [
-                ts
-                for item in page_bars
-                if isinstance(item, Mapping)
-                and (ts := extract_raw_bar_timestamp(item)) is not None
-                and DEFAULT_MIN_BAR_TIMESTAMP <= ts <= max_page_ts
-            ]
+            page_times: list[int] = []
+            for item in page_bars:
+                if not isinstance(item, Mapping):
+                    continue
+                ts = extract_raw_bar_timestamp(item)
+                if ts is None:
+                    continue
+                eff_ts = (
+                    open_1d_start
+                    if (
+                        open_1d_start is not None
+                        and open_1d_end is not None
+                        and open_1d_start <= ts < open_1d_end
+                    )
+                    else ts
+                )
+                if DEFAULT_MIN_BAR_TIMESTAMP <= eff_ts <= max_page_ts:
+                    page_times.append(eff_ts)
             if page_times:
                 page_min_ts = min(page_times)
                 page_max_ts = max(page_times)

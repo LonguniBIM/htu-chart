@@ -136,6 +136,13 @@ class HistoryBackfillService:
         issues: list[QualityIssueInput] = []
         max_valid_ts = eff_now + DEFAULT_MAX_FUTURE_SKEW_SEC
         valid_window_start = bucket_open_utc(interval_start, source_tf)
+        open_1d_start: int | None = None
+        open_1d_end: int | None = None
+        if source_tf == "1d":
+            cand_start, cand_end = bucket_bounds(eff_now, "1d", root_symbol=eff_root)
+            if not is_bar_closed(cand_start, "1d", eff_now, root_symbol=eff_root):
+                open_1d_start = cand_start
+                open_1d_end = cand_end
 
         for idx, raw in enumerate(page_result.raw_bars):
             if (
@@ -166,13 +173,47 @@ class HistoryBackfillService:
 
             parsed = parse_topstep_bar(raw)
             bar_ts = extract_raw_bar_timestamp(parsed)
-            if bar_ts is not None and DEFAULT_MIN_BAR_TIMESTAMP <= bar_ts <= max_valid_ts:
-                bar_closed = is_bar_closed(bar_ts, source_tf, eff_now, root_symbol=eff_root)
-            else:
+            if (
+                open_1d_start is not None
+                and open_1d_end is not None
+                and bar_ts is not None
+                and open_1d_start <= bar_ts < open_1d_end
+            ):
+                parsed_for_val = dict(parsed)
+                parsed_for_val["time"] = open_1d_start
                 bar_closed = False
-            val = validate_ohlcv_bar(parsed, is_closed=bar_closed, now_utc=eff_now)
+            else:
+                parsed_for_val = parsed
+                if bar_ts is not None and DEFAULT_MIN_BAR_TIMESTAMP <= bar_ts <= max_valid_ts:
+                    bar_closed = is_bar_closed(bar_ts, source_tf, eff_now, root_symbol=eff_root)
+                else:
+                    bar_closed = False
+            val = validate_ohlcv_bar(parsed_for_val, is_closed=bar_closed, now_utc=eff_now)
             if val.is_valid and val.bar is not None:
-                if val.bar.time < valid_window_start or val.bar.time > interval_end:
+                if val.bar.time != bucket_open_utc(val.bar.time, source_tf):
+                    safe_bar_time = (
+                        val.bar.time
+                        if _SQLITE_INT64_MIN <= val.bar.time <= _SQLITE_INT64_MAX
+                        else None
+                    )
+                    detail = self._redact(
+                        f"History bar timestamp {val.bar.time} not aligned to {source_tf}",
+                        redaction_secrets,
+                    )
+                    issues.append(
+                        QualityIssueInput(
+                            bar_time=safe_bar_time,
+                            interval_start=interval_start,
+                            interval_end=interval_end,
+                            issue_code="unaligned_bar_timestamp",
+                            detail=detail,
+                            raw_payload=self._redact(
+                                json.dumps(raw, default=str),
+                                redaction_secrets,
+                            )[:2048],
+                        )
+                    )
+                elif val.bar.time < valid_window_start or val.bar.time > interval_end:
                     safe_bar_time = (
                         val.bar.time
                         if _SQLITE_INT64_MIN <= val.bar.time <= _SQLITE_INT64_MAX

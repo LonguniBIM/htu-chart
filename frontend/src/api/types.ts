@@ -230,6 +230,67 @@ export interface AgentStatusSnapshot {
   active_indicators_count?: number | undefined;
 }
 
+export interface ScannerContractStatus {
+  contract_id: string;
+  root_symbol: string | null;
+  live_mode?: boolean;
+  state: string;
+  ready: boolean;
+  last_135m_close_utc: number | null;
+}
+
+export interface ScannerStatusSnapshot {
+  enabled: boolean;
+  symbols: string[];
+  contracts: Record<string, ScannerContractStatus>;
+  symbol_errors?: Record<string, string>;
+}
+
+export interface AlertOutboxSummary {
+  pending: number;
+  delivered: number;
+  expired: number;
+  failed: number;
+  total: number;
+}
+
+export interface AlertsStatusSnapshot {
+  telegram_configured: boolean;
+  scanner_enabled: boolean;
+  alert_ttl_seconds: number;
+  outbox: AlertOutboxSummary;
+  suppressed_signals: number;
+  recovered_historical_skipped: number;
+  last_error: string | null;
+}
+
+export interface AlertOutboxRecord {
+  id: number;
+  strategy_id: string;
+  strategy_version: string;
+  live_mode: boolean;
+  contract_id: string;
+  timeframe: string;
+  bar_time: number;
+  direction: string;
+  alert_kind: string;
+  payload_text: string;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+  created_at_utc: number;
+  expires_at_utc: number;
+  next_attempt_at_utc: number | null;
+  delivered_at_utc: number | null;
+  updated_at_utc: number;
+  last_error: string | null;
+}
+
+export interface TestTelegramAlertResponse {
+  ok: boolean;
+  alert: AlertOutboxRecord;
+}
+
 export interface StatusResponse {
   connected?: boolean;
   live?: boolean;
@@ -237,6 +298,8 @@ export interface StatusResponse {
   key_age_days?: number | null;
   key_rotation_days?: number;
   key_rotation_due?: boolean;
+  scanner?: ScannerStatusSnapshot | undefined;
+  alerts?: AlertsStatusSnapshot | undefined;
   agent?: AgentStatusSnapshot | undefined;
   [key: string]: unknown;
 }
@@ -254,6 +317,7 @@ export interface WsBarUpdateMessage {
 export interface WsFeedStatusMessage {
   type: "feed_status";
   feed_state?: string;
+  scanner?: ScannerStatusSnapshot;
   [key: string]: unknown;
 }
 

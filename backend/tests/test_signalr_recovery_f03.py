@@ -21,7 +21,11 @@ from app.config import Settings
 from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator, NormalizedTick
 from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
-from app.engine.session_calendar import first_bucket_open_at_or_after, has_open_session_in_range
+from app.engine.session_calendar import (
+    bucket_open_utc,
+    first_bucket_open_at_or_after,
+    has_open_session_in_range,
+)
 from app.main import create_app
 from app.services.history_service import HistoryBackfillService
 from app.services.live_feed_service import LiveFeedService
@@ -11273,11 +11277,11 @@ async def test_f03_missing_parquet_bar_with_complete_sqlite_degrades_and_heals_o
 async def test_f03_mixed_contract_states_suppress_signals_when_aggregate_degraded(
     tmp_path: Path,
 ) -> None:
-    """Contract: P1-002 suppresses closed-bar live signals when aggregate feed is DEGRADED.
+    """Contract: Per-contract live alert isolation lets LIVE CID_MES emit tag=None while
+    DEGRADED cid_mnq emits tag=SUPPRESSED when aggregate feed_state == DEGRADED.
 
-    Defect caught: _persist_and_signal_events gating signal tag only on
-    is_contract_live_alerts_enabled(cid) instead of aggregate live_alerts_enabled, emitting tag=None
-    actionable signals for LIVE contract MES while MNQ failed recovery (feed_state == DEGRADED).
+    Defect caught: Aggregate feed_state == DEGRADED suppressing healthy LIVE contract MES
+    or failing to suppress DEGRADED contract MNQ.
     """
     t0 = BASE_T
     cid_mnq = "CON.F.US.MNQ.Z26"
@@ -11373,7 +11377,27 @@ async def test_f03_mixed_contract_states_suppress_signals_when_aggregate_degrade
                     s for s in emitted_signals if s[0] == CID_MES and s[2] == t0 + 120
                 ]
                 assert len(mes_closed) == 1
-                assert mes_closed[0][3] == "SUPPRESSED"
+                assert mes_closed[0][3] is None
+
+                clock_ref[0] = t0 + 195
+                svc.handle_hub_event(
+                    SignalRTickEvent(
+                        cid_mnq, False, t0 + 195, 20010.0, 2.0, "GatewayTrade", 103.0
+                    )
+                )
+                clock_ref[0] = t0 + 245
+                svc.handle_hub_event(
+                    SignalRTickEvent(
+                        cid_mnq, False, t0 + 245, 20012.0, 1.0, "GatewayTrade", 104.0
+                    )
+                )
+                await svc.flush_pending_tasks()
+
+                mnq_closed = [
+                    s for s in emitted_signals if s[0] == cid_mnq and s[2] == t0 + 180
+                ]
+                assert len(mnq_closed) == 1
+                assert mnq_closed[0][3] == "SUPPRESSED"
             finally:
                 await svc.stop()
     finally:
@@ -11524,11 +11548,12 @@ async def test_f03_custom_45m_135m_405m_suppresses_degraded_and_recovery_alerts(
             req_end = int(
                 datetime.fromisoformat(str(payload["endTime"]).replace("Z", "+00:00")).timestamp()
             )
-            # Omit one 1m bar (b_start + 60) to keep feed DEGRADED after recovery.
+            # Omit one recent (<15m) 1m bar to keep feed DEGRADED after recovery.
+            recent_missing_1m = bucket_open_utc(clock_now, "1m") - 120
             bars: list[dict[str, Any]] = []
             ts = max(b_start, req_start - (req_start % 60))
             while ts < req_end:
-                if ts != b_start + 60:
+                if ts != recent_missing_1m:
                     bars.append(_wire_bar(ts, 5950.0, 5952.0, 5949.0, 5951.0, 2.0))
                 ts += 60
             return httpx.Response(200, json={"success": True, "bars": bars})

@@ -4,6 +4,12 @@ import { useLayoutStore } from "../store/layoutStore";
 import { LayoutPicker } from "./LayoutPicker";
 import { SyncControls } from "./SyncControls";
 
+export interface TestTelegramFeedback {
+  ok: boolean;
+  message: string;
+  detail?: string;
+}
+
 export interface TopToolbarProps {
   wsState: WsConnectionState;
   statusData: StatusResponse | null;
@@ -18,6 +24,73 @@ export interface TopToolbarProps {
   onToggleBacktest?: (() => void) | undefined;
   isAgentOpen?: boolean | undefined;
   onToggleAgent?: (() => void) | undefined;
+  onToggleScanner?: ((nextEnabled: boolean) => void) | undefined;
+  scannerToggleInFlight?: boolean | undefined;
+  onTestTelegram?: (() => void) | undefined;
+  testTelegramInFlight?: boolean | undefined;
+  testTelegramFeedback?: TestTelegramFeedback | null | undefined;
+}
+
+function formatScannerStatusSummary(statusData: StatusResponse | null): {
+  enabled: boolean;
+  label: string;
+  className: string;
+  tooltip: string;
+} {
+  const scanner = statusData?.scanner;
+  const enabled = scanner?.enabled ?? statusData?.alerts?.scanner_enabled ?? false;
+  const symbols = scanner?.symbols ?? [];
+  const contracts = Object.values(scanner?.contracts ?? {});
+  const symbolErrors = scanner?.symbol_errors ?? {};
+  const totalCount = symbols.length > 0 ? symbols.length : contracts.length;
+  const readyCount = contracts.filter((c) => c.ready && c.state === "LIVE").length;
+
+  const lines: string[] = [];
+  if (symbols.length > 0) {
+    for (const sym of symbols) {
+      const match = contracts.find(
+        (c) => (c.root_symbol ?? "").toUpperCase() === sym.toUpperCase(),
+      );
+      if (match !== undefined) {
+        lines.push(`${sym}: ${match.state}${match.ready ? " (ready)" : " (not ready)"}`);
+      } else if (symbolErrors[sym] !== undefined) {
+        lines.push(`${sym}: ERROR (${symbolErrors[sym]})`);
+      } else {
+        lines.push(`${sym}: ${enabled ? "PENDING" : "OFF"}`);
+      }
+    }
+  } else if (contracts.length > 0) {
+    for (const c of contracts) {
+      lines.push(
+        `${c.root_symbol ?? c.contract_id}: ${c.state}${c.ready ? " (ready)" : " (not ready)"}`,
+      );
+    }
+  } else {
+    lines.push(enabled ? "Scanner active (no contracts tracked)" : "Scanner disabled");
+  }
+
+  if (!enabled) {
+    return {
+      enabled: false,
+      label: "Scanner: OFF",
+      className: "terminal-badge terminal-badge--off",
+      tooltip: lines.join("\n"),
+    };
+  }
+  if (totalCount > 0 && readyCount === totalCount) {
+    return {
+      enabled: true,
+      label: `Scanner: LIVE (${readyCount}/${totalCount})`,
+      className: "terminal-badge terminal-badge--live",
+      tooltip: lines.join("\n"),
+    };
+  }
+  return {
+    enabled: true,
+    label: `Scanner: DEGRADED (${readyCount}/${totalCount})`,
+    className: "terminal-badge terminal-badge--degraded",
+    tooltip: lines.join("\n"),
+  };
 }
 
 export function TopToolbar({
@@ -34,9 +107,16 @@ export function TopToolbar({
   onToggleBacktest,
   isAgentOpen = false,
   onToggleAgent,
+  onToggleScanner,
+  scannerToggleInFlight = false,
+  onTestTelegram,
+  testTelegramInFlight = false,
+  testTelegramFeedback = null,
 }: TopToolbarProps) {
   const layouts = useLayoutStore((state) => state.layouts);
   const activeLayout = useLayoutStore((state) => state.activeLayout);
+  const scannerSummary = formatScannerStatusSummary(statusData);
+  const telegramConfigured = statusData?.alerts?.telegram_configured === true;
 
   return (
     <header className="terminal-topbar">
@@ -101,6 +181,56 @@ export function TopToolbar({
         )}
         <span>WS: {wsState}</span>
         <span>Feed: {String(statusData?.feed_state ?? "DISCONNECTED")}</span>
+        <span
+          data-testid="scanner-status-badge"
+          className={scannerSummary.className}
+          title={scannerSummary.tooltip}
+        >
+          {scannerSummary.label}
+        </span>
+        {onToggleScanner !== undefined && (
+          <button
+            type="button"
+            data-testid="scanner-toggle-btn"
+            className={`terminal-button ${scannerSummary.enabled ? "terminal-button--active" : ""}`}
+            aria-pressed={scannerSummary.enabled}
+            disabled={scannerToggleInFlight}
+            onClick={() => {
+              onToggleScanner(!scannerSummary.enabled);
+            }}
+          >
+            {scannerSummary.enabled ? "Scanner Off" : "Scanner On"}
+          </button>
+        )}
+        {onTestTelegram !== undefined && (
+          <button
+            type="button"
+            data-testid="test-telegram-btn"
+            className="terminal-button"
+            disabled={testTelegramInFlight || !telegramConfigured}
+            title={
+              telegramConfigured
+                ? "Send a test Telegram alert"
+                : "Telegram credentials not configured"
+            }
+            onClick={onTestTelegram}
+          >
+            Test TG
+          </button>
+        )}
+        {testTelegramFeedback !== null && (
+          <span
+            data-testid="test-telegram-feedback"
+            className={`terminal-tg-feedback ${
+              testTelegramFeedback.ok
+                ? "terminal-tg-feedback--ok"
+                : "terminal-tg-feedback--err"
+            }`}
+            title={testTelegramFeedback.detail}
+          >
+            {testTelegramFeedback.message}
+          </span>
+        )}
         {statusData?.key_rotation_due === true && (
           <span className="chart-pane__quality-warning">
             Key age: {statusData.key_age_days ?? "?"}d

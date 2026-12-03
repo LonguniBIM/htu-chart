@@ -17,6 +17,7 @@ import type {
   AgentValidateIndicatorRequest,
   AgentValidateIndicatorResponse,
   AgentWorkspaceSnapshot,
+  AlertsStatusSnapshot,
   BacktestJobDetail,
   BacktestJobListResponse,
   BacktestJobStatus,
@@ -39,6 +40,7 @@ import type {
   PersistedDrawingType,
   RootSymbol,
   StatusResponse,
+  TestTelegramAlertResponse,
   Timeframe,
   UndoRedoRequest,
 } from "./types";
@@ -207,6 +209,32 @@ export async function fetchStatus(signal?: AbortSignal): Promise<StatusResponse>
     opts.signal = signal;
   }
   return apiRequest<StatusResponse>("/api/status", opts);
+}
+
+export async function setScannerEnabled(
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<AlertsStatusSnapshot> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: { enabled },
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AlertsStatusSnapshot>("/api/alerts/scanner", opts);
+}
+
+export async function sendTestTelegramAlert(
+  signal?: AbortSignal,
+): Promise<TestTelegramAlertResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<TestTelegramAlertResponse>("/api/alerts/test", opts);
 }
 
 export async function fetchContracts(

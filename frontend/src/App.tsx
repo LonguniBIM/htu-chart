@@ -10,6 +10,8 @@ import {
   listLayouts,
   login,
   logout,
+  sendTestTelegramAlert,
+  setScannerEnabled,
 } from "./api/client";
 import type {
   AgentContextPaneUpdateInput,
@@ -28,7 +30,7 @@ import { useChartSettingsStore } from "./chart/chartSettingsStore";
 import { PaneFetchCoordinator } from "./chart/fetchGuard";
 import { DrawingToolbar } from "./drawings/DrawingToolbar";
 import { LayoutSyncController } from "./layout/syncController";
-import { TopToolbar } from "./layout/TopToolbar";
+import { TopToolbar, type TestTelegramFeedback } from "./layout/TopToolbar";
 import { WorkspaceGrid } from "./layout/WorkspaceGrid";
 import { ReplayControlBar } from "./replay/ReplayControlBar";
 import { useReplayStore, type ReplayTarget } from "./replay/replayStore";
@@ -78,6 +80,11 @@ export function App() {
   const [contracts, setContracts] = useState<Record<string, ContractResolutionEntry>>({});
   const [wsState, setWsState] = useState<WsConnectionState>("disconnected");
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [scannerToggleInFlight, setScannerToggleInFlight] = useState<boolean>(false);
+  const [testTelegramInFlight, setTestTelegramInFlight] = useState<boolean>(false);
+  const [testTelegramFeedback, setTestTelegramFeedback] = useState<TestTelegramFeedback | null>(
+    null,
+  );
 
   const activeLayout = useLayoutStore((state) => state.activeLayout);
   const activePaneId = useLayoutStore((state) => state.activePaneId);
@@ -122,6 +129,8 @@ export function App() {
   const activeAuthControllerRef = useRef<AbortController | null>(null);
   const pendingLogoutPromiseRef = useRef<Promise<void> | null>(null);
   const retryAbortControllerRef = useRef<AbortController | null>(null);
+  const scannerAbortControllerRef = useRef<AbortController | null>(null);
+  const testTelegramAbortControllerRef = useRef<AbortController | null>(null);
   const inFlightLayoutControllersRef = useRef<Set<AbortController>>(new Set());
   const sessionEpochRef = useRef<number>(0);
   const retryGenerationRef = useRef<number>(0);
@@ -176,6 +185,8 @@ export function App() {
       activeAuthControllerRef.current?.abort();
       activeAuthControllerRef.current = null;
       abortAndClearController(retryAbortControllerRef);
+      abortAndClearController(scannerAbortControllerRef);
+      abortAndClearController(testTelegramAbortControllerRef);
       abortAllLayoutControllers();
       inFlightControllers.clear();
       wsClient.disconnect();
@@ -203,6 +214,8 @@ export function App() {
       activeAuthControllerRef.current?.abort();
       activeAuthControllerRef.current = null;
       abortAndClearController(retryAbortControllerRef);
+      abortAndClearController(scannerAbortControllerRef);
+      abortAndClearController(testTelegramAbortControllerRef);
       abortAllLayoutControllers();
       inFlightContractControllersRef.current.clear();
       contractsRetryNeededRef.current = false;
@@ -210,6 +223,9 @@ export function App() {
       resolvedModesRef.current.clear();
       prevFeedStateRef.current = "DISCONNECTED";
       setIsRetryingContracts(false);
+      setScannerToggleInFlight(false);
+      setTestTelegramInFlight(false);
+      setTestTelegramFeedback(null);
       setRetrySchedule((prev) => ({ attempt: 0, nonce: prev.nonce + 1 }));
       setContractsPendingRetry(false);
       setLoadError(null);
@@ -360,6 +376,8 @@ export function App() {
   const retryUnresolvedContracts = useCallback(
     async (options?: { countAsAutoAttempt?: boolean; resetAttempt?: boolean }) => {
       abortAndClearController(retryAbortControllerRef);
+      abortAndClearController(scannerAbortControllerRef);
+      abortAndClearController(testTelegramAbortControllerRef);
       abortAllLayoutControllers();
       const controller = new AbortController();
       retryAbortControllerRef.current = controller;
@@ -506,6 +524,10 @@ export function App() {
     const removeStateListener = wsClient.onConnectionState(setWsState);
     const removeStatusListener = wsClient.onFeedStatus((msg) => {
       const nextFeedState = typeof msg.feed_state === "string" ? msg.feed_state : undefined;
+      const nextScanner =
+        msg.scanner !== undefined && msg.scanner !== null && typeof msg.scanner === "object"
+          ? msg.scanner
+          : undefined;
       const prevFeedState = prevFeedStateRef.current;
       if (nextFeedState !== undefined) {
         prevFeedStateRef.current = nextFeedState;
@@ -513,6 +535,7 @@ export function App() {
       setStatusData((prev) => ({
         ...(prev ?? {}),
         ...(nextFeedState !== undefined ? { feed_state: nextFeedState } : {}),
+        ...(nextScanner !== undefined ? { scanner: nextScanner } : {}),
       }));
 
       const hasUnresolved =
@@ -570,6 +593,8 @@ export function App() {
       prevActiveLayoutIdRef.current = null;
       setLoadError(null);
       abortAndClearController(retryAbortControllerRef);
+      abortAndClearController(scannerAbortControllerRef);
+      abortAndClearController(testTelegramAbortControllerRef);
       abortAllLayoutControllers();
       const layoutGeneration = layoutResolveGenerationRef.current;
       inFlightContractControllersRef.current.clear();
@@ -798,6 +823,103 @@ export function App() {
     },
     [invalidateSessionLocally],
   );
+
+  const handleToggleScanner = useCallback(
+    async (nextEnabled: boolean) => {
+      abortAndClearController(scannerAbortControllerRef);
+      const controller = new AbortController();
+      scannerAbortControllerRef.current = controller;
+      const requestEpoch = sessionEpochRef.current;
+      setScannerToggleInFlight(true);
+      setLoadError(null);
+      try {
+        const updatedAlerts = await setScannerEnabled(nextEnabled, controller.signal);
+        if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
+          return;
+        }
+        setStatusData((prev) => ({
+          ...(prev ?? {}),
+          alerts: updatedAlerts,
+          ...(prev?.scanner !== undefined
+            ? { scanner: { ...prev.scanner, enabled: updatedAlerts.scanner_enabled } }
+            : {}),
+        }));
+        const freshStatus = await fetchStatus(controller.signal);
+        if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
+          return;
+        }
+        setStatusData(freshStatus);
+        if (freshStatus.feed_state !== undefined) {
+          prevFeedStateRef.current = String(freshStatus.feed_state);
+        }
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          requestEpoch !== sessionEpochRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          invalidateSessionLocally(err.status === 403 ? err.message : null);
+          return;
+        }
+        setLoadError(err instanceof Error ? err.message : "Failed to toggle scanner");
+      } finally {
+        if (scannerAbortControllerRef.current === controller) {
+          scannerAbortControllerRef.current = null;
+          setScannerToggleInFlight(false);
+        }
+      }
+    },
+    [abortAndClearController, invalidateSessionLocally],
+  );
+
+  const handleTestTelegram = useCallback(async () => {
+    abortAndClearController(testTelegramAbortControllerRef);
+    const controller = new AbortController();
+    testTelegramAbortControllerRef.current = controller;
+    const requestEpoch = sessionEpochRef.current;
+    setTestTelegramInFlight(true);
+    setTestTelegramFeedback(null);
+    try {
+      const result = await sendTestTelegramAlert(controller.signal);
+      if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
+        return;
+      }
+      if (result.ok) {
+        setTestTelegramFeedback({ ok: true, message: "TG Sent" });
+      } else {
+        setTestTelegramFeedback({
+          ok: false,
+          message: "TG Failed",
+          detail: result.alert.last_error ?? "Telegram delivery failed",
+        });
+      }
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        requestEpoch !== sessionEpochRef.current ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        invalidateSessionLocally(err.status === 403 ? err.message : null);
+        return;
+      }
+      setTestTelegramFeedback({
+        ok: false,
+        message: "TG Failed",
+        detail: err instanceof Error ? err.message : "Telegram test failed",
+      });
+    } finally {
+      if (testTelegramAbortControllerRef.current === controller) {
+        testTelegramAbortControllerRef.current = null;
+        setTestTelegramInFlight(false);
+      }
+    }
+  }, [abortAndClearController, invalidateSessionLocally]);
 
   const handlePaneSymbolChange = useCallback((paneId: string, nextSymbol: RootSymbol) => {
     useLayoutStore.getState().setPaneSymbol(paneId, nextSymbol);
@@ -1217,6 +1339,11 @@ export function App() {
         onToggleBacktest={() => useBacktestStore.getState().togglePanel()}
         isAgentOpen={isAgentOpen}
         onToggleAgent={() => useAgentStore.getState().togglePanel()}
+        onToggleScanner={(nextEnabled) => void handleToggleScanner(nextEnabled)}
+        scannerToggleInFlight={scannerToggleInFlight}
+        onTestTelegram={() => void handleTestTelegram()}
+        testTelegramInFlight={testTelegramInFlight}
+        testTelegramFeedback={testTelegramFeedback}
       />
       <ReplayControlBar activeTarget={activeReplayTarget} />
       <div className="terminal-body">
