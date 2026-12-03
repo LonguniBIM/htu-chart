@@ -1618,7 +1618,7 @@ def test_run_review_gate_step_outer_timeout_handles_late_quota_and_sequential_ag
             {
                 "excluded_model_prefixes": list(task_runner.DEFAULT_EXCLUDED_MODEL_PREFIXES),
                 "roles": {
-                    "independent_reviewer": {"primary": "gpt-6.1-sol"},
+                    "independent_reviewer": {"primary": "gpt-6.2-sol"},
                     "independent_reviewer_fallbacks": {
                         "qualified_routes": ["gemini-4-carbon-high"]
                     },
@@ -1781,7 +1781,7 @@ def test_g4_retry_count_matches_ledger_override_across_wrapper_and_reviewer(
             {
                 "excluded_model_prefixes": list(task_runner.DEFAULT_EXCLUDED_MODEL_PREFIXES),
                 "roles": {
-                    "independent_reviewer": {"primary": "gpt-6.1-sol"},
+                    "independent_reviewer": {"primary": "gpt-6.2-sol"},
                     "independent_reviewer_fallbacks": {
                         "qualified_routes": ["gemini-4-carbon-high"]
                     },
@@ -2391,7 +2391,7 @@ def test_reclaim_stage_a_crash_consistency_on_save_ledger_and_save_tracker_failu
 def test_reconcile_raw_logs_codex_uses_gpt_rate_even_with_agy_provenance(
     tmp_path: Path,
 ) -> None:
-    """Codex raw logs bill at gpt-6.1-sol ($2.50/1M) even if pass1.provenance.json is AGY."""
+    """Codex raw logs bill at gpt-6.2-sol ($2.50/1M) even if pass1.provenance.json is AGY."""
     base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=50.0)
     ledger_path = tmp_path / "harness" / "runs" / "T-RUN-01" / "ledger.json"
     led = task_runner.init_or_load_ledger(
@@ -3749,7 +3749,7 @@ def test_h4b_reclaim_p1_001_idempotent_autolink_preflight_and_terminal_clear(
             {
                 "excluded_model_prefixes": list(task_runner.DEFAULT_EXCLUDED_MODEL_PREFIXES),
                 "roles": {
-                    "independent_reviewer": {"primary": "gpt-6.1-sol"},
+                    "independent_reviewer": {"primary": "gpt-6.2-sol"},
                     "independent_reviewer_fallbacks": {
                         "qualified_routes": ["gemini-4-carbon-high"]
                     },

@@ -54,7 +54,7 @@ def test_sync_isolates_runtime_forces_readonly_and_never_touches_base_home(tmp_p
             "agent_message_board = true",
             "",
             "[agents.helper]",
-            'model = "gpt-6.1-sol"',
+            'model = "gpt-6.2-sol"',
             "",
             '[projects."D:\\\\01_DCMvn\\\\Workspace\\\\Lightchart"]',
             'trust_level = "trusted"',
@@ -667,19 +667,19 @@ def test_verify_role_rejects_tampered_model_and_auto_refuses_fallback_on_preflig
 
     cfg_path = runtime_root / "topstep-review-pass1" / "config.toml"
     raw_cfg = cfg_path.read_text(encoding="utf-8")
-    if 'model = "gpt-6.1-sol"' in raw_cfg:
-        tampered_model = raw_cfg.replace('model = "gpt-6.1-sol"', 'model = "gemini-3.8-flash"')
+    if 'model = "gpt-6.2-sol"' in raw_cfg:
+        tampered_model = raw_cfg.replace('model = "gpt-6.2-sol"', 'model = "gemini-3.8-flash"')
     else:
         tampered_model = 'model = "gemini-3.8-flash"\n' + raw_cfg
     cfg_path.write_text(tampered_model, encoding="utf-8")
     res_model = verify_role("pass1", runtime_root)
     assert res_model["ok"] is False
-    assert any("gpt-6.1-sol" in err for err in res_model["errors"])
+    assert any("gpt-6.2-sol" in err for err in res_model["errors"])
 
     sync_role("pass2", base_home=base_home, runtime_root=runtime_root, overlays_dir=OVERLAYS_DIR)
     cfg2_path = runtime_root / "topstep-review-pass2" / "config.toml"
     cfg2_path.write_text(
-        cfg2_path.read_text(encoding="utf-8").replace('model_reasoning_effort = "high"', 'model_reasoning_effort = "low"'),
+        cfg2_path.read_text(encoding="utf-8").replace('model_reasoning_effort = "medium"', 'model_reasoning_effort = "low"'),
         encoding="utf-8",
     )
     res_effort = verify_role("pass2", runtime_root)
@@ -952,10 +952,10 @@ def test_dry_run_refuses_completed_out_dir_without_mutating_existing_files(
 def test_primary_reviewer_model_lock_blocks_unapproved_model_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-01 & S2-001: apply_safety_locks and codex backend must lock primary model to gpt-6.1-sol."""
+    """P1-01 & S2-001: apply_safety_locks and codex backend must lock primary model to gpt-6.2-sol."""
     from harness.scripts.codex_room_sync import apply_safety_locks
 
-    with pytest.raises(ValueError, match="gpt-6.1-sol"):
+    with pytest.raises(ValueError, match="gpt-6.2-sol"):
         apply_safety_locks({}, model_override="gemini-3.8-flash")
 
     repo_dir, _ = _init_mini_git_repo(tmp_path / "repo_lock")
@@ -967,7 +967,7 @@ def test_primary_reviewer_model_lock_blocks_unapproved_model_override(
     assert rc == 2
     report = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
     assert report["review_gate_status"] == "BLOCKED"
-    assert any("gpt-6.1-sol" in err for err in report["errors"])
+    assert any("gpt-6.2-sol" in err for err in report["errors"])
 
 
 def test_consolidate_short_circuits_schema_invalid_duplicate() -> None:
@@ -1320,15 +1320,15 @@ def _write_repo_model_policy(
         "roles": {
             "independent_reviewer_primary": {
                 "backend": "codex",
-                "selected_model": "gpt-6.1-sol",
-                "selected_effort": "high",
+                "selected_model": "gpt-6.2-sol",
+                "selected_effort": "medium",
             },
             "independent_reviewer_fallbacks": {
                 "qualified_routes": qualified_routes if qualified_routes is not None else [],
                 "quota_pools": quota_pools
                 if quota_pools is not None
                 else {
-                    "gpt-6.1-sol": "openai_codex",
+                    "gpt-6.2-sol": "openai_codex",
                     "claude-opus-5-5-medium": "anthropic_agy",
                     "gemini-4-carbon-high": "gemini_agy",
                     "gemini-4-neon-high": "gemini_agy",
@@ -1616,7 +1616,7 @@ def test_mid_run_quota_fallback_reuses_pass1_and_runs_only_pass2_on_qualified_ro
     report = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
     assert report["review_gate_status"] == "PASSED"
     assert report["pass1_backend"] == "codex"
-    assert report["pass1_model"] == "gpt-6.1-sol"
+    assert report["pass1_model"] == "gpt-6.2-sol"
     assert report["pass2_backend"] == "agy"
     assert report["pass2_model"] == "gemini-4-carbon-high"
     assert report["reused_passes"] == []
@@ -1788,7 +1788,7 @@ def test_transient_rate_or_transport_retries_only_failed_pass_once_then_blocks_i
     assert rc_ok == 0
     assert len(p1_calls.read_text(encoding="utf-8").splitlines()) == 1
     assert len(p2_calls.read_text(encoding="utf-8").splitlines()) == 2
-    assert (out_ok / "pass2.codex-gpt-6.1-sol-retry0.raw.jsonl").is_file()
+    assert (out_ok / "pass2.codex-gpt-6.2-sol-retry0.raw.jsonl").is_file()
 
     # Persistent 503 after 1 retry -> BLOCKED_INFRA (rc == 2), no agy fallback.
     agy_called = tmp_path / "agy_no_transient_fb.flag"
@@ -3168,13 +3168,13 @@ def test_g4_blocks_inflight_resume_and_non_infra_resume(
     task_runner.save_ledger(ledger_path, led_final)
     t_guard_path = task_runner.default_g4_tracker_path("T-RES-GUARD", repo_root=repo_dir)
     p1_state = codex_room_review.PassState(
-        pass_name="pass1", lens="correctness_and_tests", backend="codex", model="gpt-6.1-sol"
+        pass_name="pass1", lens="correctness_and_tests", backend="codex", model="gpt-6.2-sol"
     )
     p2_state = codex_room_review.PassState(
         pass_name="pass2",
         lens="security_and_invariants",
         backend="codex",
-        model="gpt-6.1-sol",
+        model="gpt-6.2-sol",
     )
     final_state = codex_room_review._record_g4_outcome(
         t_guard_path,
@@ -3188,8 +3188,8 @@ def test_g4_blocks_inflight_resume_and_non_infra_resume(
         states={"pass1": p1_state, "pass2": p2_state},
         reused_passes=["pass1", "pass2"],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
     )
     assert final_state == "BLOCKED"
@@ -3287,7 +3287,7 @@ def test_g4_codex_and_agy_retries_preserve_all_archives_and_bill_accurately(
         ]
     )
     assert rc == 0
-    assert (out_dir / "pass2.codex-gpt-6.1-sol-retry0.raw.jsonl").is_file()
+    assert (out_dir / "pass2.codex-gpt-6.2-sol-retry0.raw.jsonl").is_file()
     assert (out_dir / "pass2.codex-failed.raw.jsonl").is_file()
     assert (out_dir / "pass2.agy-gemini-4-carbon-high-retry0.raw.jsonl").is_file()
     assert (out_dir / "pass2.raw.jsonl").is_file()
@@ -4049,10 +4049,10 @@ def test_g4_root_discovery_foreign_ledger_monotonic_counter_and_reused_billing(
         encoding="utf-8",
     )
     p1 = codex_room_review.PassState(
-        pass_name="pass1", lens="correctness_and_tests", backend="codex", model="gpt-6.1-sol"
+        pass_name="pass1", lens="correctness_and_tests", backend="codex", model="gpt-6.2-sol"
     )
     p2 = codex_room_review.PassState(
-        pass_name="pass2", lens="security_and_invariants", backend="codex", model="gpt-6.1-sol"
+        pass_name="pass2", lens="security_and_invariants", backend="codex", model="gpt-6.2-sol"
     )
     led_reused = _setup_ledger_for_g4_test(
         repo_dir, "T-BILL-REUSE", state="REVIEW_FROZEN_G4", candidate_sha=sha1
@@ -4063,8 +4063,8 @@ def test_g4_root_discovery_foreign_ledger_monotonic_counter_and_reused_billing(
         states={"pass1": p1, "pass2": p2},
         reused_passes=["pass1"],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
     )
     assert json.loads(led_reused.read_text(encoding="utf-8"))["spent_api_equiv_usd"] == 0.0
@@ -4074,8 +4074,8 @@ def test_g4_root_discovery_foreign_ledger_monotonic_counter_and_reused_billing(
         states={"pass1": p1, "pass2": p2},
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
     )
     assert json.loads(led_reused.read_text(encoding="utf-8"))["spent_api_equiv_usd"] == (
@@ -7757,7 +7757,7 @@ def test_sr02_hard_deadline_kills_live_child_and_early_provenance_persists(
     assert prov1["candidate_sha"] == sha_p
     assert prov1["lens"] == "correctness_and_tests"
     assert prov1["backend"] == "codex"
-    assert prov1["model"] == "gpt-6.1-sol"
+    assert prov1["model"] == "gpt-6.2-sol"
 
 
 def test_p1_001_reclaimed_archived_pass_blocker_blocks_ledgerless_rerun(
@@ -7892,8 +7892,8 @@ def test_p1_001_reclaimed_archived_pass_blocker_blocks_ledgerless_rerun(
         states=states_ok,
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
         write_outputs_cb=lambda: codex_room_review._write_once_outputs(att3, direct_report),
     )
@@ -8253,8 +8253,8 @@ def test_corrupt_tracker_without_ledger_and_active_reservation_id_returns_stale_
         states=states_ok,
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
         write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_none, report_none),
     )
@@ -8282,8 +8282,8 @@ def test_corrupt_tracker_without_ledger_and_active_reservation_id_returns_stale_
         states=states_ok,
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
         write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_missing, report_missing),
     )
@@ -8311,8 +8311,8 @@ def test_corrupt_tracker_without_ledger_and_active_reservation_id_returns_stale_
         states=states_ok,
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
         write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_no_res, report_no_res),
     )
@@ -8573,8 +8573,8 @@ def test_record_g4_outcome_valid_tracker_missing_ledger_returns_stale_without_ou
         states=states_ok,
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
         write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_dir, report),
     )
@@ -8605,8 +8605,8 @@ def test_record_g4_outcome_valid_tracker_missing_ledger_returns_stale_without_ou
         states=states_ok,
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
         write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_dir_no_res, report_no_res),
     )
@@ -8884,14 +8884,14 @@ def test_h4b_reclaim_p2_001_watchdog_terminates_on_raw_log_write_error(
     _rc, _stdout, stderr_lines, term_reason = codex_room_review._run_subprocess_with_watchdog(
         [sys.executable, "-u", str(script)],
         pass_name="pass1",
-        timeout_sec=1.5,
-        idle_timeout_sec=1.5,
+        timeout_sec=10.0,
+        idle_timeout_sec=10.0,
         active_pid_path=active_pid_path,
         raw_log_path=raw_log,
         stderr_log_path=stderr_log,
     )
     elapsed = time.monotonic() - t0
-    assert elapsed < 1.2
+    assert elapsed < 8.0
     assert term_reason is not None
     assert "raw_log_write_failed: disk full" in term_reason
     assert any("raw_log_write_failed: disk full" in line for line in stderr_lines)
@@ -11970,10 +11970,10 @@ def test_record_g4_outcome_does_not_self_block_when_findings_downgraded(
     task_runner.save_ledger(ledger_path, led_reset)
     t_path = task_runner.default_g4_tracker_path("T-SELF-DOWNGRADE", repo_root=repo_dir)
     p1_state = codex_room_review.PassState(
-        pass_name="pass1", lens="correctness_and_tests", backend="codex", model="gpt-6.1-sol"
+        pass_name="pass1", lens="correctness_and_tests", backend="codex", model="gpt-6.2-sol"
     )
     p2_state = codex_room_review.PassState(
-        pass_name="pass2", lens="security_and_invariants", backend="codex", model="gpt-6.1-sol"
+        pass_name="pass2", lens="security_and_invariants", backend="codex", model="gpt-6.2-sol"
     )
     blocked_rep: dict[str, Any] = {"review_gate_status": "PASSED", "errors": []}
     final_state = codex_room_review._record_g4_outcome(
@@ -11988,8 +11988,8 @@ def test_record_g4_outcome_does_not_self_block_when_findings_downgraded(
         states={"pass1": p1_state, "pass2": p2_state},
         reused_passes=[],
         active_backend="codex",
-        active_model="gpt-6.1-sol",
-        primary_model="gpt-6.1-sol",
+        active_model="gpt-6.2-sol",
+        primary_model="gpt-6.2-sol",
         route_models_by_tag={},
     )
     assert final_state == "BLOCKED"

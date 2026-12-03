@@ -15,7 +15,7 @@ Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing b
   - Default Peer dispatch: `swarm(action="add", name="<role>", model="gemini-4-hydrogen-high", workspace="share", brief="...")`, communicating via `post_message` / swarm board.
   - Constrained low-risk Peer (`gemini-4-hydrogen-low`): allowed only when `brief_gate.py` (`G0.5`) classifies the packet as `zero-risk pure domain` (`Is Bugfix: No`, `Risk Tags: None`, pure domain paths only).
   - Legacy `peer-coder` subagent and `invoke_subagent(..., Model="flash")` / `flash_lite` tiers are discontinued and forbidden (`MOD-001`).
-- **Independent Reviewer (`codex-room`)**: 2 independent read-only passes (`topstep-review-pass1`, `topstep-review-pass2`) via `codex_room_review.py` on `gpt-6.1-sol` `high` primary (or canary-qualified `agy` fallback per `harness/model-policy.json`) against the materialized `frozen-src` snapshot of the exact candidate SHA.
+- **Independent Reviewer (`codex-room`)**: 2 independent read-only passes (`topstep-review-pass1`, `topstep-review-pass2`) via `codex_room_review.py` on `gpt-6.2-sol` `medium` primary (or canary-qualified `agy` fallback per `harness/model-policy.json`) against the materialized `frozen-src` snapshot of the exact candidate SHA.
 
 ## 2. Execution Loop (`G0` → `G5`)
 1. **G0 — Intake & Task Packet**:

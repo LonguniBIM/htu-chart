@@ -466,6 +466,7 @@ DEFAULT_PRICING_PER_1M: dict[str, dict[str, float]] = {
     "gemini-4-hydrogen-": {"input": 0.50, "output": 3.00, "cache_read": 0.05},
     "claude-opus-5-5-": {"input": 5.00, "output": 25.00, "cache_read": 0.50},
     "gpt-6.1-sol": {"input": 2.50, "output": 12.00, "cache_read": 0.25},
+    "gpt-6.2-sol": {"input": 2.50, "output": 12.00, "cache_read": 0.25},
 }
 
 OPAQUE_MODEL_ALIASES = frozenset({"flash", "flash_lite", "pro", "inherit"})
@@ -2746,7 +2747,7 @@ def _reconcile_raw_logs_for_reclaim(
             if prov_model
             and (
                 prov_backend == "codex"
-                or prov_model == "gpt-6.1-sol"
+                or prov_model == "gpt-6.2-sol"
                 or prov_model.lower().startswith("gpt-")
             )
             else None
@@ -2754,7 +2755,7 @@ def _reconcile_raw_logs_for_reclaim(
         for raw_path in sorted(attempt_dir.glob(f"{pass_name}*.raw.jsonl")):
             codex_deltas = extract_codex_usage_deltas(raw_path)
             if codex_deltas:
-                priced = _first_priceable_model_name([codex_prov_model, "gpt-6.1-sol"])
+                priced = _first_priceable_model_name([codex_prov_model, "gpt-6.2-sol"])
                 if priced is None:
                     continue
                 apply_usage_to_ledger_dict(

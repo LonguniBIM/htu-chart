@@ -1524,7 +1524,7 @@ def test_g5_receipt_evaluates_and_writes_atomically_under_ledger_lock(
     def _run_over_budget() -> None:
         barrier.wait(timeout=5.0)
         task_runner.record_usage(
-            ledger_race, model="gpt-6.1-sol", input_tokens=1_000_000, counter_mode="delta"
+            ledger_race, model="gpt-6.2-sol", input_tokens=1_000_000, counter_mode="delta"
         )
 
     t_g5 = threading.Thread(target=_run_g5)
@@ -3418,7 +3418,7 @@ def _publish_verified_frozen_fixture(
         "commands_summary": ["pytest -q"],
         "review_summary": {
             "review_backend": "codex",
-            "review_model": "gpt-6.1-sol",
+            "review_model": "gpt-6.2-sol",
             "passes_completed": 2,
             "unresolved_blocking": [],
         },

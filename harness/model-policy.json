@@ -43,8 +43,8 @@
     },
     "independent_reviewer_primary": {
       "backend": "codex",
-      "selected_model": "gpt-6.1-sol",
-      "selected_effort": "high",
+      "selected_model": "gpt-6.2-sol",
+      "selected_effort": "medium",
       "qualification_status": "production_qualified",
       "fallback_on_5h_window_exhausted": true,
       "primary_window_exhausted_percent": 90.0
@@ -62,6 +62,7 @@
       },
       "quota_pools": {
         "gpt-6.1-sol": "openai_codex",
+        "gpt-6.2-sol": "openai_codex",
         "claude-opus-5-5-medium": "anthropic_agy",
         "claude-opus-5-5-high": "anthropic_agy",
         "gemini-4-carbon-high": "gemini_agy",

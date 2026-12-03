@@ -28,8 +28,8 @@ ROLE_MAP: dict[str, tuple[str, str]] = {
     "pass1": ("topstep-review-pass1", "review-pass1-correctness.config.toml"),
     "pass2": ("topstep-review-pass2", "review-pass2-security.config.toml"),
 }
-EXPECTED_REVIEW_MODEL = "gpt-6.1-sol"
-EXPECTED_REASONING_EFFORT = "high"
+EXPECTED_REVIEW_MODEL = "gpt-6.2-sol"
+EXPECTED_REASONING_EFFORT = "medium"
 MANDATORY_EXCLUDED_MODEL_PREFIXES = (
     "gemini-3.8-flash",
     "gemini-4-argon",

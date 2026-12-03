@@ -31,7 +31,7 @@ python topstep-chart-app/harness/scripts/codex_room_review.py `
 ```
 
 ### Backend Priority & Policy-Governed Fallback (`--backend auto`, default)
-- **`--backend auto` (default)** always prioritizes **Codex CLI** (`gpt-6.1-sol`, `high` reasoning effort) first.
+- **`--backend auto` (default)** always prioritizes **Codex CLI** (`gpt-6.2-sol`, `medium` reasoning effort) first.
 - Fallback to **Antigravity CLI (`agy`)** is governed by `harness/model-policy.json`: check `roles.independent_reviewer_fallbacks.qualified_routes` for canary-qualified fallback routes (none are qualified until `reviewer_canary.py` promotes a candidate). Excluded models (`MOD-001`) are rejected fail-closed with exit `2` (`BLOCKED`).
 - When a fallback route runs, `codex_room_review.py` verifies `git status --porcelain` and `frozen-src` tree hashes are unchanged before/after, and records `review_backend`, `review_model`, `fallback_used`, and `fallback_reason` in `consolidated-review.json` and `receipt.json`.
 - Use `--backend codex` to require Codex CLI strictly, or `--backend agy --fallback-model <QUALIFIED_ROUTE>` when Codex CLI quota is exhausted and a canary-qualified fallback exists.

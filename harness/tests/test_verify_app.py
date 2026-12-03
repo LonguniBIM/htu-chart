@@ -239,7 +239,7 @@ def _valid_model_policy_dict() -> dict:
         "roles": {
             "cli_coordinator": {"selected_model": "gemini-4-neon-medium"},
             "peer_default": {"dispatch_tool": "swarm", "selected_model": "gemini-4-hydrogen-high"},
-            "independent_reviewer_primary": {"backend": "codex", "selected_model": "gpt-6.1-sol"},
+            "independent_reviewer_primary": {"backend": "codex", "selected_model": "gpt-6.2-sol"},
             "independent_reviewer_fallbacks": {"qualified_routes": []},
         },
     }

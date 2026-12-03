@@ -1,7 +1,7 @@
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 sandbox_mode = "read-only"
 approval_policy = "never"
-model_reasoning_effort = "high"
+model_reasoning_effort = "medium"
 
 developer_instructions = """
 You are Codex Room Pass 2 (Lead Review — Security, Prop Firm Compliance & Reliability Invariants) for topstep-chart-app.
