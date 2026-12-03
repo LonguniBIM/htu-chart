@@ -2200,6 +2200,22 @@ class SqliteStore:
                 """,
                 (safe_now, safe_now),
             )
+            conn.execute(
+                """
+                UPDATE alert_outbox
+                SET status = 'EXPIRED',
+                    updated_at_utc = ?,
+                    last_error = 'Suppressed pre-activation BT_7H formation alert'
+                WHERE status = 'PENDING'
+                  AND id IN (
+                      SELECT outbox_id
+                      FROM bt7h_signal_events
+                      WHERE outbox_id IS NOT NULL
+                        AND bar_135m_time_utc < zone_activated_at_close_utc
+                  )
+                """,
+                (safe_now,),
+            )
             if clean_excludes:
                 excludes_json = json.dumps(clean_excludes)
                 rows = conn.execute(
@@ -4410,6 +4426,7 @@ class SqliteStore:
           AND (? IS NULL OR e.bar_135m_time_utc <= ?)
           AND (? IS NULL OR e.observed_live = ?)
           AND (? IS NULL OR e.observed_historical = ?)
+          AND e.bar_135m_time_utc >= e.zone_activated_at_close_utc
     """
     _BT7H_FILTER_QUERY_ASC_SQL = """
         SELECT e.*, ao.status AS outbox_status
@@ -4425,6 +4442,7 @@ class SqliteStore:
           AND (? IS NULL OR e.bar_135m_time_utc <= ?)
           AND (? IS NULL OR e.observed_live = ?)
           AND (? IS NULL OR e.observed_historical = ?)
+          AND e.bar_135m_time_utc >= e.zone_activated_at_close_utc
         ORDER BY e.bar_135m_time_utc ASC, e.id ASC
         LIMIT ? OFFSET ?
     """
@@ -4442,6 +4460,7 @@ class SqliteStore:
           AND (? IS NULL OR e.bar_135m_time_utc <= ?)
           AND (? IS NULL OR e.observed_live = ?)
           AND (? IS NULL OR e.observed_historical = ?)
+          AND e.bar_135m_time_utc >= e.zone_activated_at_close_utc
         ORDER BY e.bar_135m_time_utc DESC, e.id DESC
         LIMIT ? OFFSET ?
     """
@@ -4892,6 +4911,7 @@ class SqliteStore:
                     and int(claim_row["first_bar_135m_time_utc"]) < zone.activated_at_close_utc
                 ):
                     legacy_first_event_id = str(claim_row["first_event_id"])
+                    legacy_outbox_id = claim_row["outbox_id"]
                     reclaim_cursor = conn.execute(
                         """
                         UPDATE bt7h_zone_alert_claims
@@ -4925,6 +4945,17 @@ class SqliteStore:
                                 zone.activated_at_close_utc,
                             ),
                         )
+                        if legacy_outbox_id is not None:
+                            conn.execute(
+                                """
+                                UPDATE alert_outbox
+                                SET status = 'EXPIRED',
+                                    updated_at_utc = ?,
+                                    last_error = 'Superseded by post-zone BT_7H claim reclaim'
+                                WHERE id = ? AND status = 'PENDING'
+                                """,
+                                (safe_created, int(legacy_outbox_id)),
+                            )
                         claim_row = conn.execute(
                             """
                             SELECT id, provider, live_mode, contract_id, calculation_version,
@@ -5144,6 +5175,7 @@ class SqliteStore:
                 WHERE (? IS NULL OR e.symbol = ?)
                   AND (? IS NULL OR e.contract_id = ?)
                   AND (? IS NULL OR e.zone_id = ?)
+                  AND e.bar_135m_time_utc >= e.zone_activated_at_close_utc
                 ORDER BY e.bar_135m_time_utc ASC, e.id ASC
                 LIMIT ?
                 """,
