@@ -61,7 +61,11 @@ from app.engine.session_calendar import (
     normalize_timeframe,
 )
 from app.security import redact_secrets
-from app.services.alert_service import _coalesce_spans, _spans_cover
+from app.services.alert_service import (
+    _coalesce_spans,
+    _filter_unresolved_pgap_spans,
+    _spans_cover,
+)
 from app.services.history_service import HistoryBackfillService
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import (
@@ -1319,11 +1323,12 @@ class Bt7hDatasetService:
         return defective, has_truncated
 
     @staticmethod
-    def _merge_tf_bars_sync(
+    def _merge_tf_bars_with_verified_sync(
         *,
         direct_bars: Sequence[OHLCVBar],
         target_tf: str,
         target_defective_ranges: Sequence[tuple[int, int]],
+        target_15m_defective_ranges: Sequence[tuple[int, int]] | None = None,
         source_bars_by_tf: Mapping[str, Sequence[OHLCVBar]],
         fallback_sources: Sequence[str],
         root_symbol: str,
@@ -1332,25 +1337,31 @@ class Bt7hDatasetService:
         complete_target_ranges: Sequence[tuple[int, int]] = (),
         complete_15m_ranges: Sequence[tuple[int, int]] = (),
         defective_15m_ranges: Sequence[tuple[int, int]] = (),
-    ) -> list[OHLCVBar]:
+    ) -> tuple[list[OHLCVBar], list[tuple[int, int]]]:
         coalesced_15m = _coalesce_spans(complete_15m_ranges) if complete_15m_ranges else []
         coalesced_target = (
             _coalesce_spans(complete_target_ranges) if complete_target_ranges else []
         )
         merged: dict[int, OHLCVBar] = {}
         protected_15m_times: set[int] = set()
+        verified_15m_spans: list[tuple[int, int]] = []
         for src_tf in fallback_sources:
             _check_stop(stop_event)
             src_bars = source_bars_by_tf.get(src_tf)
             if not src_bars:
                 continue
+            eff_target_defective = (
+                target_15m_defective_ranges
+                if src_tf == "15m" and target_15m_defective_ranges is not None
+                else target_defective_ranges
+            )
             resampled = resample_complete_buckets(
                 src_bars,
                 source_tf=src_tf,
                 target_tf=target_tf,
                 root_symbol=root_symbol,
                 horizon_close_utc=horizon_close_utc,
-                defective_target_ranges=target_defective_ranges,
+                defective_target_ranges=eff_target_defective,
             )
             _check_stop(stop_event)
             for idx, bar in enumerate(resampled):
@@ -1359,8 +1370,12 @@ class Bt7hDatasetService:
                 merged[bar.time] = bar
                 if src_tf == "15m" and coalesced_15m:
                     _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
-                    if _spans_cover(coalesced_15m, bar.time, b_end):
+                    if _spans_cover(coalesced_15m, bar.time, b_end) and not (
+                        defective_15m_ranges
+                        and bar_intersects_ranges(bar.time, b_end, defective_15m_ranges)
+                    ):
                         protected_15m_times.add(bar.time)
+                        verified_15m_spans.append((bar.time, b_end))
         is_htf = target_tf in ("45m", "135m", "405m")
         for idx, bar in enumerate(direct_bars):
             if idx % _FILTER_CHUNK_SIZE == 0:
@@ -1376,7 +1391,37 @@ class Bt7hDatasetService:
                     ):
                         continue
             merged[bar.time] = bar
-        return [merged[ts] for ts in sorted(merged)]
+        return [merged[ts] for ts in sorted(merged)], _coalesce_spans(verified_15m_spans)
+
+    @staticmethod
+    def _merge_tf_bars_sync(
+        *,
+        direct_bars: Sequence[OHLCVBar],
+        target_tf: str,
+        target_defective_ranges: Sequence[tuple[int, int]],
+        source_bars_by_tf: Mapping[str, Sequence[OHLCVBar]],
+        fallback_sources: Sequence[str],
+        root_symbol: str,
+        horizon_close_utc: int,
+        stop_event: threading.Event | None = None,
+        complete_target_ranges: Sequence[tuple[int, int]] = (),
+        complete_15m_ranges: Sequence[tuple[int, int]] = (),
+        defective_15m_ranges: Sequence[tuple[int, int]] = (),
+    ) -> list[OHLCVBar]:
+        bars, _ = Bt7hDatasetService._merge_tf_bars_with_verified_sync(
+            direct_bars=direct_bars,
+            target_tf=target_tf,
+            target_defective_ranges=target_defective_ranges,
+            source_bars_by_tf=source_bars_by_tf,
+            fallback_sources=fallback_sources,
+            root_symbol=root_symbol,
+            horizon_close_utc=horizon_close_utc,
+            stop_event=stop_event,
+            complete_target_ranges=complete_target_ranges,
+            complete_15m_ranges=complete_15m_ranges,
+            defective_15m_ranges=defective_15m_ranges,
+        )
+        return bars
 
     @staticmethod
     def _filter_clean_closed_bars_chunked(
@@ -1451,8 +1496,9 @@ class Bt7hDatasetService:
                     )
                 pre_read_target[check_tf] = target_bars
 
-        # 2. Load canonical HTF history (405m/135m/45m) from earliest cache timestamp (P1-001).
-        for tf in ("405m", "135m", "45m"):
+        # 2 & 3. Load canonical HTF (405m/135m/45m) and LTF (15m/5m/1m) Parquet slices
+        # concurrently across timeframes so bounded-timeout scans reach Step 4 promptly.
+        async def _load_htf_raw(tf: str) -> tuple[str, list[OHLCVBar], bool]:
             _check_stop(eff_stop)
             key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
             read_limit = self._tf_read_limit(tf)
@@ -1465,26 +1511,27 @@ class Bt7hDatasetService:
                 stop_event=eff_stop,
                 deadline_monotonic=deadline_monotonic,
             )
+            truncated = False
             if len(bars) > cap:
                 bars = bars[-cap:]
-                prefix_truncated = True
-            raw_by_tf[tf] = bars
-            defective, complete, has_trunc = await self._read_coverage_summary(
-                key,
-                stop_event=eff_stop,
-                deadline_monotonic=deadline_monotonic,
-            )
-            defective_by_tf[tf] = defective
-            complete_by_tf[tf] = complete
-            if has_trunc and tf == "405m":
-                prefix_truncated = True
+                truncated = True
+            return tf, bars, truncated
 
-        # 3. Load LTF bars (15m/5m/1m), keeping target+horizon intact when capping prefix.
-        for tf in ("15m", "5m", "1m"):
+        async def _load_ltf_raw(tf: str) -> tuple[str, list[OHLCVBar], bool]:
             _check_stop(eff_stop)
             key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
             read_limit = self._tf_read_limit(tf)
             cap = read_limit - 1
+            bars = await self._read_bounded_slice(
+                key,
+                start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
+                end_ts=horizon_close_utc,
+                limit=read_limit,
+                stop_event=eff_stop,
+                deadline_monotonic=deadline_monotonic,
+            )
+            if len(bars) <= cap:
+                return tf, bars, False
             if target_start_ts is not None and target_end_ts is not None:
                 target_bars = (
                     pre_read_target[tf]
@@ -1498,8 +1545,8 @@ class Bt7hDatasetService:
                         deadline_monotonic=deadline_monotonic,
                     )
                 )
-                horizon_bars = (
-                    await self._read_bounded_slice(
+                horizon_bars, prefix_bars = await asyncio.gather(
+                    self._read_bounded_slice(
                         key,
                         start_ts=target_end_ts + 1,
                         end_ts=horizon_close_utc,
@@ -1508,10 +1555,8 @@ class Bt7hDatasetService:
                         deadline_monotonic=deadline_monotonic,
                     )
                     if horizon_close_utc > target_end_ts
-                    else []
-                )
-                prefix_bars = (
-                    await self._read_bounded_slice(
+                    else asyncio.sleep(0, result=[]),
+                    self._read_bounded_slice(
                         key,
                         start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
                         end_ts=target_start_ts - 1,
@@ -1520,7 +1565,7 @@ class Bt7hDatasetService:
                         deadline_monotonic=deadline_monotonic,
                     )
                     if target_start_ts > DEFAULT_MIN_BAR_TIMESTAMP
-                    else []
+                    else asyncio.sleep(0, result=[]),
                 )
                 rem_after_target = max(0, cap - len(target_bars))
                 if len(horizon_bars) > rem_after_target:
@@ -1528,39 +1573,70 @@ class Bt7hDatasetService:
                 rem_prefix = max(0, cap - len(target_bars) - len(horizon_bars))
                 if len(prefix_bars) > rem_prefix:
                     prefix_bars = prefix_bars[-rem_prefix:] if rem_prefix > 0 else []
-                    prefix_truncated = True
-                raw_by_tf[tf] = [*prefix_bars, *target_bars, *horizon_bars]
-            else:
-                bars = await self._read_bounded_slice(
-                    key,
-                    start_ts=DEFAULT_MIN_BAR_TIMESTAMP,
-                    end_ts=horizon_close_utc,
-                    limit=read_limit,
-                    stop_event=eff_stop,
-                    deadline_monotonic=deadline_monotonic,
+                return tf, [*prefix_bars, *target_bars, *horizon_bars], True
+            return tf, bars[-cap:], True
+
+        async def _load_all_parquet_raw() -> list[tuple[str, list[OHLCVBar], bool]]:
+            return list(
+                await asyncio.gather(
+                    *(_load_htf_raw(tf) for tf in ("405m", "135m", "45m")),
+                    *(_load_ltf_raw(tf) for tf in ("15m", "5m", "1m")),
                 )
-                if len(bars) > cap:
-                    bars = bars[-cap:]
-                    prefix_truncated = True
-                raw_by_tf[tf] = bars
-
-            defective, complete, _ = await self._read_coverage_summary(
-                key,
-                stop_event=eff_stop,
-                deadline_monotonic=deadline_monotonic,
             )
-            defective_by_tf[tf] = defective
-            complete_by_tf[tf] = complete
 
-        flags: dict[str, Any] = {}
-        for tf in ("405m", "135m", "45m", "15m"):
-            if defective_by_tf[tf]:
-                flags[f"defective_{tf}_coverage"] = True
-        for src_tf in ("1m", "5m"):
-            if defective_by_tf[src_tf]:
-                flags[f"defective_{src_tf}_source_coverage"] = True
+        loaded_raw = await _run_cancellable_coro(
+            _load_all_parquet_raw,
+            stop_event=eff_stop,
+            deadline_monotonic=deadline_monotonic,
+        )
+        for tf, bars, truncated in loaded_raw:
+            raw_by_tf[tf] = bars
+            if truncated:
+                prefix_truncated = True
 
-        def _filter_and_merge_sync() -> dict[str, list[OHLCVBar]]:
+        # 4. Read all 6 coverage keys in ONE atomic SQLite WAL snapshot AFTER Parquet reads.
+        all_keys = [
+            StorageDatasetKey("topstepx", live_mode, contract_id, tf)
+            for tf in tfs_to_read
+        ]
+        cov_batch = await _join_thread_coro(
+            lambda: self._sqlite.get_coverage_intervals_batch(all_keys),
+            stop_event=eff_stop,
+            deadline_monotonic=deadline_monotonic,
+        )
+        hard_defective_by_tf: dict[str, list[tuple[int, int]]] = {}
+        pgap_by_tf: dict[str, list[tuple[int, int]]] = {}
+        for tf in tfs_to_read:
+            key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
+            cov_rows = cov_batch[key]
+            hard = [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_rows
+                if cov.status in ("CORRUPTED", "TRUNCATED")
+            ]
+            pgap = [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_rows
+                if cov.status == "PROVIDER_GAP"
+            ]
+            hard_defective_by_tf[tf] = hard
+            pgap_by_tf[tf] = pgap
+            defective_by_tf[tf] = hard + pgap
+            complete_by_tf[tf] = _coalesce_spans(
+                [
+                    (cov.start_ts, cov.end_ts)
+                    for cov in cov_rows
+                    if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+                ]
+            )
+            if tf == "405m" and any(cov.status == "TRUNCATED" for cov in cov_rows):
+                prefix_truncated = True
+
+        def _filter_and_merge_sync() -> tuple[
+            dict[str, list[OHLCVBar]],
+            dict[str, list[tuple[int, int]]],
+            dict[str, list[tuple[int, int]]],
+        ]:
             clean_by_tf: dict[str, list[OHLCVBar]] = {}
             for tf in tfs_to_read:
                 clean_by_tf[tf] = self._filter_clean_closed_bars_chunked(
@@ -1571,7 +1647,8 @@ class Bt7hDatasetService:
                     defective_ranges=defective_by_tf[tf],
                     stop_event=eff_stop,
                 )
-            return {
+
+            merged_out: dict[str, list[OHLCVBar]] = {
                 "15m": self._merge_tf_bars_sync(
                     direct_bars=clean_by_tf["15m"],
                     target_tf="15m",
@@ -1581,57 +1658,103 @@ class Bt7hDatasetService:
                     root_symbol=root_symbol,
                     horizon_close_utc=horizon_close_utc,
                     stop_event=eff_stop,
-                ),
-                "45m": self._merge_tf_bars_sync(
-                    direct_bars=clean_by_tf["45m"],
-                    target_tf="45m",
-                    target_defective_ranges=defective_by_tf["45m"],
-                    source_bars_by_tf=clean_by_tf,
-                    fallback_sources=("1m", "5m", "15m"),
-                    root_symbol=root_symbol,
-                    horizon_close_utc=horizon_close_utc,
-                    stop_event=eff_stop,
-                    complete_target_ranges=complete_by_tf["45m"],
-                    complete_15m_ranges=complete_by_tf["15m"],
-                    defective_15m_ranges=defective_by_tf["15m"],
-                ),
-                "135m": self._merge_tf_bars_sync(
-                    direct_bars=clean_by_tf["135m"],
-                    target_tf="135m",
-                    target_defective_ranges=defective_by_tf["135m"],
-                    source_bars_by_tf=clean_by_tf,
-                    fallback_sources=("1m", "5m", "15m"),
-                    root_symbol=root_symbol,
-                    horizon_close_utc=horizon_close_utc,
-                    stop_event=eff_stop,
-                    complete_target_ranges=complete_by_tf["135m"],
-                    complete_15m_ranges=complete_by_tf["15m"],
-                    defective_15m_ranges=defective_by_tf["15m"],
-                ),
-                "405m": self._merge_tf_bars_sync(
-                    direct_bars=clean_by_tf["405m"],
-                    target_tf="405m",
-                    target_defective_ranges=defective_by_tf["405m"],
-                    source_bars_by_tf=clean_by_tf,
-                    fallback_sources=("1m", "5m", "15m"),
-                    root_symbol=root_symbol,
-                    horizon_close_utc=horizon_close_utc,
-                    stop_event=eff_stop,
-                    complete_target_ranges=complete_by_tf["405m"],
-                    complete_15m_ranges=complete_by_tf["15m"],
-                    defective_15m_ranges=defective_by_tf["15m"],
-                ),
+                )
             }
+            verified_15m_spans: dict[str, list[tuple[int, int]]] = {}
+            effective_defective_by_tf: dict[str, list[tuple[int, int]]] = {}
+            for tf in ("45m", "135m", "405m"):
+                effective_15m_target_defective = (
+                    hard_defective_by_tf[tf]
+                    + _filter_unresolved_pgap_spans(
+                        pgap_by_tf[tf],
+                        complete_by_tf["15m"],
+                        target_tf=tf,
+                        root_symbol=root_symbol,
+                    )
+                )
+                merged_bars, verified_spans = self._merge_tf_bars_with_verified_sync(
+                    direct_bars=clean_by_tf[tf],
+                    target_tf=tf,
+                    target_defective_ranges=defective_by_tf[tf],
+                    target_15m_defective_ranges=effective_15m_target_defective,
+                    source_bars_by_tf=clean_by_tf,
+                    fallback_sources=("1m", "5m", "15m"),
+                    root_symbol=root_symbol,
+                    horizon_close_utc=horizon_close_utc,
+                    stop_event=eff_stop,
+                    complete_target_ranges=complete_by_tf[tf],
+                    complete_15m_ranges=complete_by_tf["15m"],
+                    defective_15m_ranges=defective_by_tf["15m"],
+                )
+                effective_defective = (
+                    hard_defective_by_tf[tf]
+                    + _filter_unresolved_pgap_spans(
+                        pgap_by_tf[tf],
+                        verified_spans,
+                        target_tf=tf,
+                        root_symbol=root_symbol,
+                    )
+                )
+                if effective_defective:
+                    merged_bars = self._filter_clean_closed_bars_chunked(
+                        merged_bars,
+                        timeframe=tf,
+                        root_symbol=root_symbol,
+                        horizon_close_utc=horizon_close_utc,
+                        defective_ranges=effective_defective,
+                        stop_event=eff_stop,
+                    )
+                merged_out[tf] = merged_bars
+                verified_15m_spans[tf] = verified_spans
+                effective_defective_by_tf[tf] = effective_defective
 
-        merged_by_tf = await _run_cancellable_thread(
-            _filter_and_merge_sync,
-            stop_event=eff_stop,
-            deadline_monotonic=deadline_monotonic,
+            return merged_out, verified_15m_spans, effective_defective_by_tf
+
+        merged_by_tf, verified_15m_spans, effective_defective_by_tf = (
+            await _run_cancellable_thread(
+                _filter_and_merge_sync,
+                stop_event=eff_stop,
+                deadline_monotonic=deadline_monotonic,
+            )
         )
+
+        flags: dict[str, Any] = {}
+        for tf in ("405m", "135m", "45m"):
+            if effective_defective_by_tf[tf]:
+                flags[f"defective_{tf}_coverage"] = True
+        if defective_by_tf["15m"]:
+            flags["defective_15m_coverage"] = True
+
         defective_135_all: list[tuple[int, int]] = []
         for tf in ("135m", "15m", "5m", "1m"):
-            defective_135_all.extend(defective_by_tf[tf])
-        return merged_by_tf, defective_by_tf["405m"], defective_135_all, flags, prefix_truncated
+            defective_135_all.extend(hard_defective_by_tf[tf])
+        defective_135_all.extend(pgap_by_tf["15m"])
+        for tf in ("135m", "5m", "1m"):
+            defective_135_all.extend(
+                _filter_unresolved_pgap_spans(
+                    pgap_by_tf[tf],
+                    verified_15m_spans["135m"],
+                    target_tf="135m",
+                    root_symbol=root_symbol,
+                )
+            )
+        for src_tf in ("1m", "5m"):
+            src_effective = hard_defective_by_tf[src_tf] + _filter_unresolved_pgap_spans(
+                pgap_by_tf[src_tf],
+                verified_15m_spans["135m"],
+                target_tf="135m",
+                root_symbol=root_symbol,
+            )
+            if src_effective:
+                flags[f"defective_{src_tf}_source_coverage"] = True
+
+        return (
+            merged_by_tf,
+            effective_defective_by_tf["405m"],
+            defective_135_all,
+            flags,
+            prefix_truncated,
+        )
 
     async def _run_scan_pipeline(
         self,

@@ -2034,6 +2034,7 @@ class LiveFeedService:
         provider_gap: bool = False,
         heal_existing: bool = False,
         skip_if_complete: bool = False,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         async with self._coverage_write_lock:
             self._ensure_generation(expected_gen)
@@ -2048,6 +2049,7 @@ class LiveFeedService:
                     provider_gap=provider_gap,
                     heal_existing=heal_existing,
                     skip_if_complete=skip_if_complete,
+                    skip_if_source_complete_key=skip_if_source_complete_key,
                 )
             )
             if increment_heal_seq and c_state is not None:
@@ -2763,19 +2765,6 @@ class LiveFeedService:
         effective_non_blocking_1m_spans = _coalesce_spans(
             [*non_blocking_1m_gap_spans, *persisted_non_blocking_1m_spans]
         )
-        complete_15m_spans: list[tuple[int, int]] = []
-        if effective_non_blocking_1m_spans:
-            cov_15m = await self._sqlite.get_coverage_intervals(
-                StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
-            )
-            self._ensure_generation(expected_gen)
-            complete_15m_spans = _coalesce_spans(
-                [
-                    (iv.start_ts, iv.end_ts)
-                    for iv in cov_15m
-                    if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
-                ]
-            )
 
         if had_1m_gap:
             covered_start_utc = eff_now + 1
@@ -2919,37 +2908,60 @@ class LiveFeedService:
             )
             if htf_clean:
                 if overlapping_htf_spans:
-                    cov_htf = await self._sqlite.get_coverage_intervals(key_htf)
+                    is_15m_aligned = htf in _HTF_15M_ALIGNED_TFS
+                    key_15m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
+                    keys_to_read = [key_htf, key_15m] if is_15m_aligned else [key_htf]
+                    cov_batch = await self._sqlite.get_coverage_intervals_batch(keys_to_read)
                     self._ensure_generation(expected_gen)
+                    cov_htf = cov_batch[key_htf]
                     defective_htf = [
                         (iv.start_ts, iv.end_ts)
                         for iv in cov_htf
                         if iv.status in ("CORRUPTED", "TRUNCATED")
                     ]
-                    covered_htf_bucket_spans = (
+                    complete_htf = _coalesce_spans(
+                        [
+                            (iv.start_ts, iv.end_ts)
+                            for iv in cov_htf
+                            if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
+                        ]
+                    )
+                    complete_15m_spans_fresh = (
                         _coalesce_spans(
                             [
-                                (b_ts, b_end)
-                                for b_ts in overlapping_htf_buckets
-                                for _, b_end in (
-                                    bucket_bounds(b_ts, htf, root_symbol=c_state.root_symbol),
-                                )
-                                if _spans_cover(complete_15m_spans, b_ts, b_end)
+                                (iv.start_ts, iv.end_ts)
+                                for iv in cov_batch[key_15m]
+                                if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
                             ]
                         )
-                        if (htf in _HTF_15M_ALIGNED_TFS and complete_15m_spans)
+                        if is_15m_aligned
                         else []
                     )
-                    non_pgap_spans = defective_htf + covered_htf_bucket_spans
-                    for g_s, g_e in _subtract_spans(overlapping_htf_spans, non_pgap_spans):
-                        await self._record_coverage_locked(
-                            key_htf,
-                            g_s,
-                            g_e,
-                            status="PROVIDER_GAP",
-                            expected_gen=expected_gen,
-                            provider_gap=True,
+                    for b_ts in sorted(overlapping_htf_buckets):
+                        b_s, b_e = bucket_bounds(
+                            b_ts, htf, root_symbol=c_state.root_symbol
                         )
+                        if (
+                            is_15m_aligned
+                            and complete_15m_spans_fresh
+                            and _spans_cover(complete_15m_spans_fresh, b_s, b_e)
+                        ):
+                            continue
+                        for g_s, g_e in _subtract_spans(
+                            [(b_s, b_e)], defective_htf + complete_htf
+                        ):
+                            await self._record_coverage_locked(
+                                key_htf,
+                                g_s,
+                                g_e,
+                                status="PROVIDER_GAP",
+                                expected_gen=expected_gen,
+                                provider_gap=True,
+                                skip_if_complete=True,
+                                skip_if_source_complete_key=(
+                                    key_15m if is_15m_aligned else None
+                                ),
+                            )
                     for g_s, g_e in _subtract_spans(overlapping_htf_spans, defective_htf):
                         self._clear_healed_gap_buckets(c_state, htf, g_s, g_e)
                     clean_htf_spans = _subtract_spans(

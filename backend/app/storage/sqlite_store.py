@@ -553,7 +553,7 @@ class SqliteStore:
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
 
     def initialize(self) -> None:
@@ -1108,6 +1108,7 @@ class SqliteStore:
         provider_gap: bool = False,
         heal_existing: bool = False,
         skip_if_complete: bool = False,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
@@ -1120,116 +1121,145 @@ class SqliteStore:
 
         now_ts = self._now_utc()
         key_params = self._key_params(key)
+        use_immediate = (
+            status != "COMPLETE"
+            and start_ts < end_ts
+            and (skip_if_complete or skip_if_source_complete_key is not None)
+        )
 
         with self._lock:
             conn = self._ensure_conn_locked()
-            rows = conn.execute(
-                """
-                SELECT id, start_ts, end_ts, status, quarantined_count, truncated, provider_gap
-                FROM coverage_intervals
-                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                ORDER BY start_ts ASC, id ASC
-                """,
-                key_params,
-            ).fetchall()
+            started_tx = False
+            try:
+                if use_immediate and not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                    started_tx = True
 
-            complete_ranges: list[tuple[int, int]] = []
-            non_complete_rows: list[sqlite3.Row] = []
-            for row in rows:
-                if row["status"] == "COMPLETE":
-                    complete_ranges.append((int(row["start_ts"]), int(row["end_ts"])))
+                rows = conn.execute(
+                    """
+                    SELECT id, start_ts, end_ts, status, quarantined_count, truncated, provider_gap
+                    FROM coverage_intervals
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                    ORDER BY start_ts ASC, id ASC
+                    """,
+                    key_params,
+                ).fetchall()
+
+                complete_ranges: list[tuple[int, int]] = []
+                non_complete_rows: list[sqlite3.Row] = []
+                for row in rows:
+                    if row["status"] == "COMPLETE":
+                        complete_ranges.append((int(row["start_ts"]), int(row["end_ts"])))
+                    else:
+                        non_complete_rows.append(row)
+
+                if status == "COMPLETE":
+                    if heal_existing:
+                        self._trim_non_complete_rows_locked(
+                            conn, key_params, non_complete_rows, start_ts, end_ts, now_ts
+                        )
+                        candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
+                    else:
+                        candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
+                        for row in non_complete_rows:
+                            candidate_pieces = _subtract_interval(
+                                candidate_pieces,
+                                int(row["start_ts"]),
+                                int(row["end_ts"]),
+                            )
+
+                    coalesced = _coalesce_intervals(complete_ranges + candidate_pieces)
+                    conn.execute(
+                        """
+                        DELETE FROM coverage_intervals
+                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                          AND status = 'COMPLETE'
+                        """,
+                        key_params,
+                    )
+                    for c_s, c_e in coalesced:
+                        conn.execute(
+                            """
+                            INSERT INTO coverage_intervals (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, status, quarantined_count,
+                                truncated, provider_gap, updated_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
+                            """,
+                            (*key_params, c_s, c_e, now_ts),
+                        )
                 else:
-                    non_complete_rows.append(row)
-
-            if status == "COMPLETE":
-                if heal_existing:
+                    if use_immediate:
+                        if skip_if_complete:
+                            uncovered = [(start_ts, end_ts)]
+                            for c_s, c_e in complete_ranges:
+                                uncovered = _subtract_interval(uncovered, c_s, c_e)
+                                if not uncovered:
+                                    if started_tx and conn.in_transaction:
+                                        conn.rollback()
+                                    return
+                        if (
+                            skip_if_source_complete_key is not None
+                            and self._filter_spans_covered_by_complete_source_locked(
+                                conn, skip_if_source_complete_key, [(start_ts, end_ts)]
+                            )
+                        ):
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return
                     self._trim_non_complete_rows_locked(
                         conn, key_params, non_complete_rows, start_ts, end_ts, now_ts
                     )
-                    candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
-                else:
-                    candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
-                    for row in non_complete_rows:
-                        candidate_pieces = _subtract_interval(
-                            candidate_pieces,
-                            int(row["start_ts"]),
-                            int(row["end_ts"]),
-                        )
-
-                coalesced = _coalesce_intervals(complete_ranges + candidate_pieces)
-                conn.execute(
-                    """
-                    DELETE FROM coverage_intervals
-                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                      AND status = 'COMPLETE'
-                    """,
-                    key_params,
-                )
-                for c_s, c_e in coalesced:
-                    conn.execute(
-                        """
-                        INSERT INTO coverage_intervals (
-                            provider, live_mode, contract_id, timeframe,
-                            start_ts, end_ts, status, quarantined_count,
-                            truncated, provider_gap, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
-                        """,
-                        (*key_params, c_s, c_e, now_ts),
-                    )
-            else:
-                if skip_if_complete and start_ts < end_ts:
-                    uncovered = [(start_ts, end_ts)]
+                    trimmed_complete: list[tuple[int, int]] = []
                     for c_s, c_e in complete_ranges:
-                        uncovered = _subtract_interval(uncovered, c_s, c_e)
-                        if not uncovered:
-                            return
-                self._trim_non_complete_rows_locked(
-                    conn, key_params, non_complete_rows, start_ts, end_ts, now_ts
-                )
-                trimmed_complete: list[tuple[int, int]] = []
-                for c_s, c_e in complete_ranges:
-                    trimmed_complete.extend(_subtract_interval([(c_s, c_e)], start_ts, end_ts))
-                coalesced_complete = _coalesce_intervals(trimmed_complete)
-                conn.execute(
-                    """
-                    DELETE FROM coverage_intervals
-                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                      AND status = 'COMPLETE'
-                    """,
-                    key_params,
-                )
-                for c_s, c_e in coalesced_complete:
+                        trimmed_complete.extend(
+                            _subtract_interval([(c_s, c_e)], start_ts, end_ts)
+                        )
+                    coalesced_complete = _coalesce_intervals(trimmed_complete)
+                    conn.execute(
+                        """
+                        DELETE FROM coverage_intervals
+                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                          AND status = 'COMPLETE'
+                        """,
+                        key_params,
+                    )
+                    for c_s, c_e in coalesced_complete:
+                        conn.execute(
+                            """
+                            INSERT INTO coverage_intervals (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, status, quarantined_count,
+                                truncated, provider_gap, updated_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
+                            """,
+                            (*key_params, c_s, c_e, now_ts),
+                        )
                     conn.execute(
                         """
                         INSERT INTO coverage_intervals (
                             provider, live_mode, contract_id, timeframe,
                             start_ts, end_ts, status, quarantined_count,
                             truncated, provider_gap, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (*key_params, c_s, c_e, now_ts),
+                        (
+                            *key_params,
+                            start_ts,
+                            end_ts,
+                            status,
+                            int(quarantined_count),
+                            int(truncated),
+                            int(provider_gap),
+                            now_ts,
+                        ),
                     )
-                conn.execute(
-                    """
-                    INSERT INTO coverage_intervals (
-                        provider, live_mode, contract_id, timeframe,
-                        start_ts, end_ts, status, quarantined_count,
-                        truncated, provider_gap, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        *key_params,
-                        start_ts,
-                        end_ts,
-                        status,
-                        int(quarantined_count),
-                        int(truncated),
-                        int(provider_gap),
-                        now_ts,
-                    ),
-                )
 
-            conn.commit()
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
 
     async def record_coverage(
         self,
@@ -1243,6 +1273,7 @@ class SqliteStore:
         provider_gap: bool = False,
         heal_existing: bool = False,
         skip_if_complete: bool = False,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
         await asyncio.to_thread(
@@ -1256,7 +1287,42 @@ class SqliteStore:
             provider_gap=provider_gap,
             heal_existing=heal_existing,
             skip_if_complete=skip_if_complete,
+            skip_if_source_complete_key=skip_if_source_complete_key,
         )
+
+    def _filter_spans_covered_by_complete_source_locked(
+        self,
+        conn: sqlite3.Connection,
+        source_key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        """Return only spans fully covered by source_key COMPLETE with zero non-COMPLETE overlap."""
+        src_rows = conn.execute(
+            """
+            SELECT start_ts, end_ts, status
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+            """,
+            self._key_params(source_key),
+        ).fetchall()
+        src_complete = _coalesce_intervals(
+            [
+                (int(r["start_ts"]), int(r["end_ts"]))
+                for r in src_rows
+                if r["status"] == "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+            ]
+        )
+        src_non_complete = [
+            (int(r["start_ts"]), int(r["end_ts"]))
+            for r in src_rows
+            if r["status"] != "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
+        ]
+        return [
+            (s, e)
+            for s, e in spans
+            if any(cs <= s and e <= ce for cs, ce in src_complete)
+            and not any(ns < e and ne > s for ns, ne in src_non_complete)
+        ]
 
     def _plan_provider_gap_ops_locked(
         self,
@@ -1267,32 +1333,9 @@ class SqliteStore:
     ) -> list[tuple[str, Any]]:
         spans = list(raw_spans)
         if require_complete_key is not None:
-            src_rows = conn.execute(
-                """
-                SELECT start_ts, end_ts, status
-                FROM coverage_intervals
-                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                """,
-                self._key_params(require_complete_key),
-            ).fetchall()
-            src_complete = _coalesce_intervals(
-                [
-                    (int(r["start_ts"]), int(r["end_ts"]))
-                    for r in src_rows
-                    if r["status"] == "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
-                ]
+            spans = self._filter_spans_covered_by_complete_source_locked(
+                conn, require_complete_key, spans
             )
-            src_non_complete = [
-                (int(r["start_ts"]), int(r["end_ts"]))
-                for r in src_rows
-                if r["status"] != "COMPLETE" and int(r["start_ts"]) < int(r["end_ts"])
-            ]
-            spans = [
-                (s, e)
-                for s, e in spans
-                if any(cs <= s and e <= ce for cs, ce in src_complete)
-                and not any(ns < e and ne > s for ns, ne in src_non_complete)
-            ]
         normalized = _coalesce_intervals(spans)
         if not normalized:
             return []
@@ -1429,40 +1472,72 @@ class SqliteStore:
             require_complete_key=require_complete_key,
         )
 
+    def _fetch_coverage_intervals_locked(
+        self, conn: sqlite3.Connection, key: StorageDatasetKey
+    ) -> list[CoverageInterval]:
+        rows = conn.execute(
+            """
+            SELECT provider, live_mode, contract_id, timeframe,
+                   start_ts, end_ts, status, quarantined_count,
+                   truncated, provider_gap, updated_at_utc
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+            ORDER BY start_ts ASC, end_ts ASC, id ASC
+            """,
+            self._key_params(key),
+        ).fetchall()
+        return [
+            CoverageInterval(
+                provider=row["provider"],
+                live_mode=bool(row["live_mode"]),
+                contract_id=row["contract_id"],
+                timeframe=row["timeframe"],
+                start_ts=int(row["start_ts"]),
+                end_ts=int(row["end_ts"]),
+                status=row["status"],
+                quarantined_count=int(row["quarantined_count"]),
+                truncated=bool(row["truncated"]),
+                provider_gap=bool(row["provider_gap"]),
+                updated_at_utc=int(row["updated_at_utc"]),
+            )
+            for row in rows
+        ]
+
     def _get_coverage_intervals_sync(self, key: StorageDatasetKey) -> list[CoverageInterval]:
         with self._lock:
             conn = self._ensure_conn_locked()
-            rows = conn.execute(
-                """
-                SELECT provider, live_mode, contract_id, timeframe,
-                       start_ts, end_ts, status, quarantined_count,
-                       truncated, provider_gap, updated_at_utc
-                FROM coverage_intervals
-                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                ORDER BY start_ts ASC, end_ts ASC, id ASC
-                """,
-                self._key_params(key),
-            ).fetchall()
-            return [
-                CoverageInterval(
-                    provider=row["provider"],
-                    live_mode=bool(row["live_mode"]),
-                    contract_id=row["contract_id"],
-                    timeframe=row["timeframe"],
-                    start_ts=int(row["start_ts"]),
-                    end_ts=int(row["end_ts"]),
-                    status=row["status"],
-                    quarantined_count=int(row["quarantined_count"]),
-                    truncated=bool(row["truncated"]),
-                    provider_gap=bool(row["provider_gap"]),
-                    updated_at_utc=int(row["updated_at_utc"]),
-                )
-                for row in rows
-            ]
+            return self._fetch_coverage_intervals_locked(conn, key)
 
     async def get_coverage_intervals(self, key: StorageDatasetKey) -> list[CoverageInterval]:
         """Return sorted coverage intervals for the dataset key."""
         return await asyncio.to_thread(self._get_coverage_intervals_sync, key)
+
+    def _get_coverage_intervals_batch_sync(
+        self, keys: Sequence[StorageDatasetKey]
+    ) -> dict[StorageDatasetKey, list[CoverageInterval]]:
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        result: dict[StorageDatasetKey, list[CoverageInterval]] = {k: [] for k in unique_keys}
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            started_tx = False
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN DEFERRED")
+                    started_tx = True
+                for key in unique_keys:
+                    result[key] = self._get_coverage_intervals_sync(key)
+            finally:
+                if started_tx and conn.in_transaction:
+                    conn.rollback()
+        return result
+
+    async def get_coverage_intervals_batch(
+        self, keys: Sequence[StorageDatasetKey]
+    ) -> dict[StorageDatasetKey, list[CoverageInterval]]:
+        """Return sorted coverage intervals for all keys from one atomic read snapshot."""
+        return await asyncio.to_thread(self._get_coverage_intervals_batch_sync, keys)
 
     def _compute_missing_ranges_sync(
         self,
