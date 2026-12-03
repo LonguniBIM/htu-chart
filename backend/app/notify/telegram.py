@@ -108,7 +108,12 @@ class TelegramClient:
                 headers={"Accept": "application/json", "Content-Type": "application/json"},
             )
 
-    async def send_message(self, text: str) -> TelegramSendResult:
+    async def send_message(
+        self,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+    ) -> TelegramSendResult:
         """Send a single Telegram message within bounded concurrency and total deadline."""
         bot_token = self._settings.telegram_bot_token.strip()
         chat_id = self._settings.telegram_chat_id.strip()
@@ -122,11 +127,13 @@ class TelegramClient:
 
         base_url = self._settings.telegram_api_base_url.rstrip("/")
         url = f"{base_url}/bot{bot_token}/sendMessage"
-        payload = {
+        payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
             "disable_web_page_preview": True,
         }
+        if isinstance(parse_mode, str) and parse_mode.strip():
+            payload["parse_mode"] = parse_mode.strip()
 
         try:
             resp = await asyncio.wait_for(

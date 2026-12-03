@@ -1102,31 +1102,44 @@ def _assert_test_alert_preview_format(
     live_mode: bool,
 ) -> None:
     mode_label = "LIVE" if live_mode else "SIM"
-    lines = text.splitlines()
-    assert len(lines) == 6
-    assert lines[0] == "🧪 [TEST FORMAT] TopstepX Chart Terminal: Telegram test alert OK"
-    assert lines[1] == (
-        f"🤖 [{mode_label}] BT_7H_LOW Case 1 (CASE_1_SUPER_REVERSE) | MES (CON.F.US.MES.Z26)"
-    )
-    assert lines[2] == "🎯 Zone: 7359 - 7405.25 (50% mid: 7382.125) | 135m Close: 7392.75"
-    assert lines[3] == (
-        "📊 TM(20,5,1): 15m: 🟢 BULL(7388.5) | 45m: 🟢 BULL(7385.25) "
-        "| 135m: 🟢 BULL(7379) | 405m: 🔴 BEAR(7412.5)"
-    )
-    expected_ts_line = (
-        f"⏳ Session: NY_RTH | NY: {format_ny_timestamp(utc_sec)} "
-        f"| VN: {format_vn_timestamp(utc_sec)}"
-    )
-    assert lines[4] == expected_ts_line
-    assert lines[5] == "⚠️ Event: bt7h-evt-sample-test"
+    expected_lines = [
+        "🧪 <b>[TEST FORMAT]</b> TopstepX Chart Terminal: Telegram test alert OK",
+        f"🤖 <b>[{mode_label}] MES · BT_7H_LOW</b>",
+        "🔴 CASE_1_SUPER_REVERSE · <code>CON.F.US.MES.Z26</code>",
+        "",
+        "🎯 <b>ZONE (135m Close: 7392.75)</b>",
+        "<pre>┌──────┬──────────┐",
+        "│ Bot  │ 7359     │",
+        "│ Mid  │ 7382.125 │",
+        "│ Top  │ 7405.25  │",
+        "└──────┴──────────┘</pre>",
+        "",
+        "📊 <b>TREND MAGIC (20,5,1)</b>",
+        "<pre>┌──────┬──────────┬──────┐",
+        "│  TF  │ Level    │ Dir  │",
+        "├──────┼──────────┼──────┤",
+        "│  15m │ 7388.5   │  🟢  │",
+        "│  45m │ 7385.25  │  🟢  │",
+        "│ 135m │ 7379     │  🟢  │",
+        "│ 405m │ 7412.5   │  🔴  │",
+        "└──────┴──────────┴──────┘</pre>",
+        "",
+        "⏳ <b>TIMEZONE</b>",
+        f"NY: {format_ny_timestamp(utc_sec)}",
+        f"VN: {format_vn_timestamp(utc_sec)}",
+        "⚠️ <code>bt7h-evt-sample-test</code>",
+    ]
+    assert text.splitlines() == expected_lines
+    assert "· Case 1" not in text
+    assert "· NY_RTH" not in text
 
 
 async def test_f07_send_test_alert_bypasses_backlog_and_paused_dispatcher(
     tmp_path: Path,
 ) -> None:
-    """Contract: send_test_alert dispatches only TEST even with backlog & paused worker.
+    """Contract: send_test_alert dispatches only TEST with HTML parse_mode & omits on ENTRY.
 
-    Defect caught: Test button starving behind backlog or flushing paused strategy alerts.
+    Defect caught: Test button starving, missing parse_mode=HTML, or breaking plain ENTRY alerts.
     """
     clock = _MutableClock(1_762_783_260)
     settings = Settings(
@@ -1136,10 +1149,10 @@ async def test_f07_send_test_alert_bypasses_backlog_and_paused_dispatcher(
         telegram_chat_id="-1001234567890",
         alert_dispatcher_enabled=False,
     )
-    sent_texts: list[str] = []
+    sent_payloads: list[dict[str, Any]] = []
 
     async def tg_handler(request: httpx.Request) -> httpx.Response:
-        sent_texts.append(json.loads(request.content.decode("utf-8"))["text"])
+        sent_payloads.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, json={"ok": True})
 
     store, up, tg, _, svc = _build_service_stack(
@@ -1156,10 +1169,11 @@ async def test_f07_send_test_alert_bypasses_backlog_and_paused_dispatcher(
         test_record = await svc.send_test_alert()
         assert test_record.status == "DELIVERED"
         assert test_record.alert_kind == "TEST"
-        assert len(sent_texts) == 1
-        assert "Telegram test alert OK" in sent_texts[0]
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0].get("parse_mode") == "HTML"
+        assert "Telegram test alert OK" in sent_payloads[0]["text"]
         _assert_test_alert_preview_format(
-            sent_texts[0],
+            sent_payloads[0]["text"],
             utc_sec=1_762_783_260,
             live_mode=svc._auth.live,
         )
@@ -1169,6 +1183,79 @@ async def test_f07_send_test_alert_bypasses_backlog_and_paused_dispatcher(
             assert row is not None
             assert row.status == "PENDING"
             assert row.attempt_count == 0
+    finally:
+        store.close()
+        await tg.aclose()
+        await up.aclose()
+
+
+async def test_f07_non_bt7h_entry_with_angle_brackets_omits_parse_mode(
+    tmp_path: Path,
+) -> None:
+    """Contract: Non-BT7H ENTRY alerts containing '<' omit parse_mode from outbound HTTP JSON.
+
+    Defect caught: Applying parse_mode=HTML globally and failing Telegram delivery on '<' text.
+    """
+    clock = _MutableClock(1_762_783_260)
+    settings = _make_settings(tmp_path)
+    sent_payloads: list[dict[str, Any]] = []
+
+    async def tg_handler(request: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"ok": True})
+
+    store, up, tg, _, svc = _build_service_stack(
+        tmp_path, settings=settings, tg_handler=tg_handler, clock=clock
+    )
+    try:
+        plain_entry = AlertCandidate(
+            strategy_id="fvg_sweep",
+            strategy_version="1.0.0",
+            live_mode=True,
+            contract_id=CID_MES,
+            root_symbol="MES",
+            timeframe="5m",
+            bar_time=1_762_789_900,
+            direction="LONG",
+            alert_kind="ENTRY",
+            reason="Trigger when price < 6000 & <b>raw</b>",
+            entry_price=5995.0,
+        )
+        enq_plain = await svc.enqueue_candidate(plain_entry)
+        assert enq_plain.inserted is True
+        stats = await svc.process_once(limit=1)
+        assert stats.delivered == 1
+        assert len(sent_payloads) == 1
+        assert "parse_mode" not in sent_payloads[0]
+        assert "price < 6000" in sent_payloads[0]["text"]
+
+        # Legacy plain BT7H payload (without <pre> or <b>) also omits parse_mode.
+        legacy_bt7h = AlertCandidate(
+            strategy_id="bt7h_135m_revert",
+            strategy_version="1.0.0",
+            live_mode=True,
+            contract_id=CID_MES,
+            root_symbol="MES",
+            timeframe="135m",
+            bar_time=1_762_798_000,
+            direction="LONG",
+            alert_kind="ENTRY",
+            reason="Legacy plain BT7H",
+            message_text="🤖 [LIVE] BT_7H_LOW Case 1 | price < 6000",
+        )
+        enq_legacy = await svc.enqueue_candidate(legacy_bt7h)
+        assert enq_legacy.inserted is True
+        stats_legacy = await svc.process_once(limit=1)
+        assert stats_legacy.delivered == 1
+        assert len(sent_payloads) == 2
+        assert "parse_mode" not in sent_payloads[1]
+
+        # Direct TelegramClient.send_message strips parse_mode and omits whitespace/None.
+        await svc._telegram.send_message("whitespace parse mode", parse_mode="   ")
+        await svc._telegram.send_message("<b>trimmed</b>", parse_mode=" HTML ")
+        assert len(sent_payloads) == 4
+        assert "parse_mode" not in sent_payloads[2]
+        assert sent_payloads[3].get("parse_mode") == "HTML"
     finally:
         store.close()
         await tg.aclose()

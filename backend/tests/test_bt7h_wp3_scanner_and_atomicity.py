@@ -642,9 +642,12 @@ async def test_wp3_alert_service_complete_405m_validation_and_1st_per_zone_teleg
     sqlite_store.initialize()
     parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
     sent_texts: list[str] = []
+    sent_payloads: list[dict[str, Any]] = []
 
     async def tg_handler(request: httpx.Request) -> httpx.Response:
-        sent_texts.append(json.loads(request.content.decode("utf-8"))["text"])
+        payload = json.loads(request.content.decode("utf-8"))
+        sent_payloads.append(payload)
+        sent_texts.append(payload["text"])
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
 
     try:
@@ -693,9 +696,11 @@ async def test_wp3_alert_service_complete_405m_validation_and_1st_per_zone_teleg
             stats1 = await alert_svc.process_once()
             assert stats1.delivered == 1
             assert len(sent_texts) == 1
+            assert sent_payloads[0].get("parse_mode") == "HTML"
             assert "BT_7H_LOW" in sent_texts[0]
-            assert "Case 1" in sent_texts[0]
-            assert "15m:" in sent_texts[0] and "405m:" in sent_texts[0]
+            assert "CASE_1_SUPER_REVERSE" in sent_texts[0]
+            assert "<pre>" in sent_texts[0]
+            assert "│  15m │" in sent_texts[0] and "│ 405m │" in sent_texts[0]
 
             # Event 2: While b2_open only has partial_15m (missing closed 405m at b2_open),
             # P2-R04-001 blocks carrying pre-gap LOW zone across missing b2_open -> empty result.
@@ -902,9 +907,12 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
     sqlite_store.initialize()
     parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
     sent_texts: list[str] = []
+    sent_payloads: list[dict[str, Any]] = []
 
     async def tg_handler(request: httpx.Request) -> httpx.Response:
-        sent_texts.append(json.loads(request.content.decode("utf-8"))["text"])
+        payload = json.loads(request.content.decode("utf-8"))
+        sent_payloads.append(payload)
+        sent_texts.append(payload["text"])
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
 
     async def ws_factory(*_args: Any, **_kwargs: Any) -> _MockSignalRTransport:
@@ -984,8 +992,12 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
             assert len(res) == 1
             await alert_svc.process_once()
             assert len(sent_texts) == 1
-            assert "405m: N/A" not in sent_texts[0]
-            assert "405m: 🟢 BULL(5996)" in sent_texts[0]
+            row_405m = next(
+                line for line in sent_texts[0].splitlines() if "│ 405m │" in line
+            )
+            assert "5996" in row_405m
+            assert "🟢" in row_405m
+            assert "N/A" not in row_405m
 
             # Independently derive the 405m Trend Magic oracle from the 405m OHLC schedule.
             oracle_405: list[OHLCVBar] = []

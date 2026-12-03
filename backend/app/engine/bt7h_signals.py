@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import math
 from collections import OrderedDict
@@ -12,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from app.engine.alert_engine import format_vn_timestamp
-from app.engine.bt7h import BT7HZone
+from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone
 from app.engine.indicators import TrendMagicPoint, TrendMagicState, step_trend_magic
 from app.engine.instruments import infer_root_symbol
 from app.engine.ohlcv import DEFAULT_MAX_FUTURE_SKEW_SEC, OHLCVBar, validate_ohlcv_bar
@@ -42,16 +43,16 @@ DEFECTIVE_COVERAGE_STATUSES: frozenset[str] = frozenset(
     {"CORRUPTED", "PROVIDER_GAP", "TRUNCATED"}
 )
 
-_CASE_SHORT_LABELS: dict[BT7HCaseType, str] = {
-    "CASE_1_SUPER_REVERSE": "Case 1",
-    "CASE_2_STRONG_REVERSE": "Case 2",
-    "CASE_3_MEDIUM_REVERSE": "Case 3",
-    "CASE_4_WEAK_REVERSE": "Case 4",
+_CASE_COLOR_ICONS: dict[BT7HCaseType, str] = {
+    "CASE_1_SUPER_REVERSE": "🔴",
+    "CASE_2_STRONG_REVERSE": "🟠",
+    "CASE_3_MEDIUM_REVERSE": "🟢",
+    "CASE_4_WEAK_REVERSE": "🔵",
 }
 
-_TM_DIR_LABELS: dict[str, str] = {
-    "BULL": "🟢 BULL",
-    "BEAR": "🔴 BEAR",
+_TM_DIR_CELLS: dict[str, str] = {
+    "BULL": "  🟢  ",
+    "BEAR": "  🔴  ",
 }
 
 
@@ -455,6 +456,51 @@ def build_mtf_feature_snapshot(
     )
 
 
+def _format_escaped_price(value: float | None) -> str:
+    return html.escape(_format_price(value), quote=False)
+
+
+def _build_zone_table(zone: BT7HZone) -> str:
+    bot_s = _format_escaped_price(zone.bot)
+    mid_s = _format_escaped_price(zone.mid)
+    top_s = _format_escaped_price(zone.top)
+    zone_val_w = max(8, len(bot_s), len(mid_s), len(top_s))
+    top_border = f"┌{'─' * 6}┬{'─' * (zone_val_w + 2)}┐"
+    bot_border = f"└{'─' * 6}┴{'─' * (zone_val_w + 2)}┘"
+    rows = [
+        f"│ Bot  │ {bot_s.ljust(zone_val_w)} │",
+        f"│ Mid  │ {mid_s.ljust(zone_val_w)} │",
+        f"│ Top  │ {top_s.ljust(zone_val_w)} │",
+    ]
+    return "\n".join([top_border, *rows, bot_border])
+
+
+def _build_tm_table(snapshot: BT7HMtfSnapshot) -> str:
+    tm_rows: list[tuple[str, str, str]] = []
+    for tf in BT7H_MTF_TIMEFRAMES:
+        tf_snap = snapshot.by_timeframe.get(tf)
+        if tf_snap is None or tf_snap.tm_dir is None or tf_snap.tm_value is None:
+            tm_rows.append((tf, "N/A", "  N/A "))
+        else:
+            level_s = _format_escaped_price(tf_snap.tm_value)
+            dir_cell = _TM_DIR_CELLS.get(tf_snap.tm_dir)
+            if dir_cell is None:
+                safe_dir = html.escape(str(tf_snap.tm_dir), quote=False)
+                dir_cell = f" {safe_dir:<4} "
+            tm_rows.append((tf, level_s, dir_cell))
+
+    tm_val_w = max(8, *(len(level_s) for _, level_s, _ in tm_rows))
+    top_border = f"┌{'─' * 6}┬{'─' * (tm_val_w + 2)}┬{'─' * 6}┐"
+    header_row = f"│  TF  │ {'Level'.ljust(tm_val_w)} │ Dir  │"
+    mid_border = f"├{'─' * 6}┼{'─' * (tm_val_w + 2)}┼{'─' * 6}┤"
+    bot_border = f"└{'─' * 6}┴{'─' * (tm_val_w + 2)}┴{'─' * 6}┘"
+    body_rows = [
+        f"│ {tf:>4} │ {level_s.ljust(tm_val_w)} │{dir_cell}│"
+        for tf, level_s, dir_cell in tm_rows
+    ]
+    return "\n".join([top_border, header_row, mid_border, *body_rows, bot_border])
+
+
 def format_bt7h_telegram_message(
     *,
     event_id: str,
@@ -467,46 +513,124 @@ def format_bt7h_telegram_message(
     trigger_close_utc: int,
     snapshot: BT7HMtfSnapshot,
 ) -> str:
-    """Format a concise, secret-free BT_7H 135m revert Telegram notification (D-01)."""
+    """Format a secret-free BT_7H 135m revert Telegram HTML grid notification (D-01)."""
     clean_contract = contract_id.strip().upper()
     clean_symbol = (
         symbol.strip().upper()
         if symbol and symbol.strip()
         else infer_root_symbol(clean_contract)
     )
-    symbol_label = (
-        f"{clean_symbol} ({clean_contract})"
-        if clean_symbol and clean_symbol != clean_contract
-        else clean_contract
+    header_symbol = (
+        clean_symbol if clean_symbol and clean_symbol != clean_contract else clean_contract
     )
     mode_label = "LIVE" if live_mode else "SIM"
     zone_label = f"BT_7H_{zone.kind}"
-    short_case = _CASE_SHORT_LABELS[case_type]
+    case_icon = _CASE_COLOR_ICONS.get(case_type, "⚪")
 
-    tm_parts: list[str] = []
-    for tf in BT7H_MTF_TIMEFRAMES:
-        tf_snap = snapshot.by_timeframe.get(tf)
-        if tf_snap is None or tf_snap.tm_dir is None or tf_snap.tm_value is None:
-            tm_parts.append(f"{tf}: N/A")
-        else:
-            dir_label = _TM_DIR_LABELS.get(tf_snap.tm_dir, tf_snap.tm_dir)
-            tm_parts.append(f"{tf}: {dir_label}({_format_price(tf_snap.tm_value)})")
+    safe_header_symbol = html.escape(header_symbol, quote=False)
+    safe_contract = html.escape(clean_contract, quote=False)
+    safe_case_type = html.escape(case_type, quote=False)
+    safe_zone_label = html.escape(zone_label, quote=False)
+    safe_close = _format_escaped_price(curr_135m.close)
+    safe_ny = html.escape(format_ny_timestamp(trigger_close_utc), quote=False)
+    safe_vn = html.escape(format_vn_timestamp(trigger_close_utc), quote=False)
+    safe_event_id = html.escape(event_id, quote=False)
 
-    ny_str = format_ny_timestamp(trigger_close_utc)
-    vn_str = format_vn_timestamp(trigger_close_utc)
+    zone_table = _build_zone_table(zone)
+    tm_table = _build_tm_table(snapshot)
 
-    lines = [
-        f"🤖 [{mode_label}] {zone_label} {short_case} ({case_type}) | {symbol_label}",
-        (
-            f"🎯 Zone: {_format_price(zone.bot)} - {_format_price(zone.top)} "
-            f"(50% mid: {_format_price(zone.mid)}) | "
-            f"135m Close: {_format_price(curr_135m.close)}"
-        ),
-        f"📊 TM(20,5,1): {' | '.join(tm_parts)}",
-        f"⏳ Session: {snapshot.ny_session_bucket} | NY: {ny_str} | VN: {vn_str}",
-        f"⚠️ Event: {event_id}",
-    ]
-    return "\n".join(lines)
+    return "\n".join(
+        [
+            f"🤖 <b>[{mode_label}] {safe_header_symbol} · {safe_zone_label}</b>",
+            f"{case_icon} {safe_case_type} · <code>{safe_contract}</code>",
+            "",
+            f"🎯 <b>ZONE (135m Close: {safe_close})</b>",
+            f"<pre>{zone_table}</pre>",
+            "",
+            "📊 <b>TREND MAGIC (20,5,1)</b>",
+            f"<pre>{tm_table}</pre>",
+            "",
+            "⏳ <b>TIMEZONE</b>",
+            f"NY: {safe_ny}",
+            f"VN: {safe_vn}",
+            f"⚠️ <code>{safe_event_id}</code>",
+        ]
+    )
+
+
+def format_bt7h_test_telegram_message(*, live_mode: bool, now_utc: int) -> str:
+    """Format the sample BT_7H HTML grid message for manual Telegram connectivity tests."""
+    sample_zone = BT7HZone(
+        zone_id="bt7h-sample-test-zone",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=live_mode,
+        contract_id="CON.F.US.MES.Z26",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=now_utc - 48_600,
+        bar2_time_utc=now_utc - 24_300,
+        activated_at_close_utc=now_utc - 8_100,
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=7359.0,
+        mid=7382.125,
+        top=7405.25,
+        status="ACTIVE",
+    )
+    sample_curr_135m = OHLCVBar(
+        time=now_utc - 8_100,
+        open=7380.0,
+        high=7395.0,
+        low=7378.0,
+        close=7392.75,
+        volume=100.0,
+        is_closed=True,
+    )
+
+    def _sample_tf(tf: str, tm_dir: Literal["BULL", "BEAR"], tm_value: float) -> BT7HTfSnapshot:
+        return BT7HTfSnapshot(
+            timeframe=tf,
+            tm_value=tm_value,
+            tm_dir=tm_dir,
+            tm_dist_ticks=None,
+            tm_bars_since_flip=None,
+            cci_20=None,
+            atr_5=None,
+            volume=None,
+            vol_sma20=None,
+            vol_ratio=None,
+            bar_dir=None,
+            source_bar_close_utc=None,
+        )
+
+    sample_snapshot = BT7HMtfSnapshot(
+        by_timeframe={
+            "15m": _sample_tf("15m", "BULL", 7388.5),
+            "45m": _sample_tf("45m", "BULL", 7385.25),
+            "135m": _sample_tf("135m", "BULL", 7379.0),
+            "405m": _sample_tf("405m", "BEAR", 7412.5),
+        },
+        zone_width_ticks=185.0,
+        sweep_depth_ticks=12.0,
+        wick_ratio=0.4,
+        body_ratio=0.5,
+        ny_session_bucket="NY_RTH",
+        session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+        quality_flags={},
+        quality_flags_json="{}",
+    )
+    body = format_bt7h_telegram_message(
+        event_id="bt7h-evt-sample-test",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=live_mode,
+        zone=sample_zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=sample_curr_135m,
+        trigger_close_utc=now_utc,
+        snapshot=sample_snapshot,
+    )
+    return f"🧪 <b>[TEST FORMAT]</b> TopstepX Chart Terminal: Telegram test alert OK\n{body}"
 
 
 def bar_intersects_ranges(
@@ -638,6 +762,7 @@ __all__ = [
     "expected_open_sub_buckets",
     "filter_clean_closed_bars",
     "format_bt7h_telegram_message",
+    "format_bt7h_test_telegram_message",
     "format_ny_timestamp",
     "resample_complete_buckets",
 ]
