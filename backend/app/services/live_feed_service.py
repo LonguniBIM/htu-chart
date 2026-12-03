@@ -2758,11 +2758,13 @@ class LiveFeedService:
                 StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
             )
             self._ensure_generation(expected_gen)
-            complete_15m_spans = [
-                (iv.start_ts, iv.end_ts)
-                for iv in cov_15m
-                if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
-            ]
+            complete_15m_spans = _coalesce_spans(
+                [
+                    (iv.start_ts, iv.end_ts)
+                    for iv in cov_15m
+                    if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
+                ]
+            )
 
         if had_1m_gap:
             covered_start_utc = eff_now + 1
@@ -2913,11 +2915,16 @@ class LiveFeedService:
                         for iv in cov_htf
                         if iv.status in ("CORRUPTED", "TRUNCATED")
                     ]
-                    non_pgap_spans = (
-                        defective_htf + complete_15m_spans
+                    covered_overlapping_15m = (
+                        [
+                            (o_s, o_e)
+                            for o_s, o_e in overlapping_htf_spans
+                            if _spans_cover(complete_15m_spans, o_s, o_e)
+                        ]
                         if (htf in _HTF_15M_ALIGNED_TFS and complete_15m_spans)
-                        else defective_htf
+                        else []
                     )
+                    non_pgap_spans = defective_htf + covered_overlapping_15m
                     for g_s, g_e in _subtract_spans(overlapping_htf_spans, non_pgap_spans):
                         await self._record_coverage_locked(
                             key_htf,
@@ -3174,13 +3181,6 @@ class LiveFeedService:
                 if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
             ]
         )
-        if complete_15m_spans:
-            for derived_htf in _SCANNER_15M_DERIVED_HTFS:
-                await self._clear_provider_gap_intervals_locked(
-                    StorageDatasetKey("topstepx", c_state.live_mode, cid, derived_htf),
-                    complete_15m_spans,
-                    expected_gen=expected_gen,
-                )
         defective_15m_ranges = [
             (cov.start_ts, cov.end_ts)
             for cov in cov_15m
@@ -3193,6 +3193,45 @@ class LiveFeedService:
             horizon_close_utc=closed_15m_end,
             defective_ranges=defective_15m_ranges,
         )
+        if complete_15m_spans and clean_15m:
+            for derived_htf in _SCANNER_15M_DERIVED_HTFS:
+                key_derived = StorageDatasetKey(
+                    "topstepx", c_state.live_mode, cid, derived_htf
+                )
+                cov_derived = await self._sqlite.get_coverage_intervals(key_derived)
+                self._ensure_generation(expected_gen)
+                if not any(cov.status == "PROVIDER_GAP" for cov in cov_derived):
+                    continue
+                hard_defective_derived = [
+                    (cov.start_ts, cov.end_ts)
+                    for cov in cov_derived
+                    if cov.status in ("CORRUPTED", "TRUNCATED")
+                ]
+                resampled_derived = await asyncio.to_thread(
+                    resample_complete_buckets,
+                    clean_15m,
+                    source_tf="15m",
+                    target_tf=derived_htf,
+                    root_symbol=c_state.root_symbol,
+                    horizon_close_utc=latest_closed_bucket_end_utc(
+                        eff_now, derived_htf, root_symbol=c_state.root_symbol
+                    ),
+                    defective_target_ranges=hard_defective_derived,
+                )
+                self._ensure_generation(expected_gen)
+                verified_spans: list[tuple[int, int]] = []
+                for bar in resampled_derived:
+                    _, b_end = bucket_bounds(
+                        bar.time, derived_htf, root_symbol=c_state.root_symbol
+                    )
+                    if _spans_cover(complete_15m_spans, bar.time, b_end):
+                        verified_spans.append((bar.time, b_end))
+                if verified_spans:
+                    await self._clear_provider_gap_intervals_locked(
+                        key_derived,
+                        verified_spans,
+                        expected_gen=expected_gen,
+                    )
 
         key_405m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "405m")
         raw_direct_405 = await self._parquet.read_bars(

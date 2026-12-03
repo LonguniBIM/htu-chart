@@ -1273,43 +1273,66 @@ class SqliteStore:
         modified = 0
         with self._lock:
             conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT id, start_ts, end_ts, quarantined_count, truncated, provider_gap
+                FROM coverage_intervals
+                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                  AND status = 'PROVIDER_GAP'
+                ORDER BY start_ts ASC, id ASC
+                """,
+                key_params,
+            ).fetchall()
+            planned_ops: list[tuple[str, Any]] = []
+            for row in rows:
+                orig_s = int(row["start_ts"])
+                orig_e = int(row["end_ts"])
+                rem: list[tuple[int, int]] = [(orig_s, orig_e)]
+                for c_s, c_e in normalized:
+                    rem = _subtract_interval(rem, c_s, c_e)
+                    if not rem:
+                        break
+                if not rem:
+                    planned_ops.append(("delete", int(row["id"])))
+                elif len(rem) == 1:
+                    if rem[0] != (orig_s, orig_e):
+                        planned_ops.append(("update", (rem[0][0], rem[0][1], int(row["id"]))))
+                else:
+                    planned_ops.append(
+                        (
+                            "split",
+                            (
+                                int(row["id"]),
+                                rem,
+                                int(row["quarantined_count"]),
+                                int(row["truncated"]),
+                                int(row["provider_gap"]),
+                            ),
+                        )
+                    )
+            if not planned_ops:
+                return 0
             try:
                 self._begin_tx(conn)
-                rows = conn.execute(
-                    """
-                    SELECT id, start_ts, end_ts, status, quarantined_count, truncated, provider_gap
-                    FROM coverage_intervals
-                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                      AND status = 'PROVIDER_GAP'
-                    ORDER BY start_ts ASC, id ASC
-                    """,
-                    key_params,
-                ).fetchall()
-                for row in rows:
-                    orig_s = int(row["start_ts"])
-                    orig_e = int(row["end_ts"])
-                    rem: list[tuple[int, int]] = [(orig_s, orig_e)]
-                    for c_s, c_e in normalized:
-                        rem = _subtract_interval(rem, c_s, c_e)
-                        if not rem:
-                            break
-                    if not rem:
-                        conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row["id"],))
+                for op, payload in planned_ops:
+                    if op == "delete":
+                        conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (payload,))
                         modified += 1
-                    elif len(rem) == 1:
-                        if rem[0] != (orig_s, orig_e):
-                            conn.execute(
-                                """
-                                UPDATE coverage_intervals
-                                SET start_ts = ?, end_ts = ?, updated_at_utc = ?
-                                WHERE id = ?
-                                """,
-                                (rem[0][0], rem[0][1], now_ts, row["id"]),
-                            )
-                            modified += 1
+                    elif op == "update":
+                        new_s, new_e, row_id = payload
+                        conn.execute(
+                            """
+                            UPDATE coverage_intervals
+                            SET start_ts = ?, end_ts = ?, updated_at_utc = ?
+                            WHERE id = ?
+                            """,
+                            (new_s, new_e, now_ts, row_id),
+                        )
+                        modified += 1
                     else:
-                        conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row["id"],))
-                        for r_s, r_e in rem:
+                        row_id, rem_spans, q_count, trunc, pgap = payload
+                        conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row_id,))
+                        for r_s, r_e in rem_spans:
                             conn.execute(
                                 """
                                 INSERT INTO coverage_intervals (
@@ -1322,9 +1345,9 @@ class SqliteStore:
                                     *key_params,
                                     r_s,
                                     r_e,
-                                    int(row["quarantined_count"]),
-                                    int(row["truncated"]),
-                                    int(row["provider_gap"]),
+                                    q_count,
+                                    trunc,
+                                    pgap,
                                     now_ts,
                                 ),
                             )
