@@ -782,6 +782,14 @@ class AlertService:
         )
         if bar_intersects_ranges(event.bar.time, trigger_close_utc, defective_135m):
             return []
+        if await self._bucket_intersects_defective_coverage(
+            live_mode=live_mode,
+            contract_id=contract_id,
+            start_ts=event.bar.time,
+            end_ts=trigger_close_utc,
+            timeframes=("135m", "15m", "5m", "1m"),
+        ):
+            return []
         by_135m_time = {b.time: b for b in bars_135m}
         if event.bar.time not in by_135m_time:
             by_135m_time[event.bar.time] = event.bar

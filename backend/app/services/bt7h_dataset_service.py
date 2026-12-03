@@ -61,6 +61,7 @@ from app.engine.session_calendar import (
     normalize_timeframe,
 )
 from app.security import redact_secrets
+from app.services.alert_service import _coalesce_spans, _spans_cover
 from app.services.history_service import HistoryBackfillService
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import (
@@ -1275,13 +1276,13 @@ class Bt7hDatasetService:
             deadline_monotonic=deadline_monotonic,
         )
 
-    async def _read_defective_ranges(
+    async def _read_coverage_summary(
         self,
         key: StorageDatasetKey,
         *,
         stop_event: threading.Event | None = None,
         deadline_monotonic: float | None = None,
-    ) -> tuple[list[tuple[int, int]], bool]:
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], bool]:
         eff_stop = stop_event or threading.Event()
         cov_rows = await _join_thread_coro(
             lambda: self._sqlite.get_coverage_intervals(key),
@@ -1293,7 +1294,28 @@ class Bt7hDatasetService:
             for cov in cov_rows
             if cov.status in DEFECTIVE_COVERAGE_STATUSES
         ]
+        complete = _coalesce_spans(
+            [
+                (cov.start_ts, cov.end_ts)
+                for cov in cov_rows
+                if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+            ]
+        )
         has_truncated = any(cov.status == "TRUNCATED" for cov in cov_rows)
+        return defective, complete, has_truncated
+
+    async def _read_defective_ranges(
+        self,
+        key: StorageDatasetKey,
+        *,
+        stop_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> tuple[list[tuple[int, int]], bool]:
+        defective, _, has_truncated = await self._read_coverage_summary(
+            key,
+            stop_event=stop_event,
+            deadline_monotonic=deadline_monotonic,
+        )
         return defective, has_truncated
 
     @staticmethod
@@ -1307,8 +1329,16 @@ class Bt7hDatasetService:
         root_symbol: str,
         horizon_close_utc: int,
         stop_event: threading.Event | None = None,
+        complete_target_ranges: Sequence[tuple[int, int]] = (),
+        complete_15m_ranges: Sequence[tuple[int, int]] = (),
+        defective_15m_ranges: Sequence[tuple[int, int]] = (),
     ) -> list[OHLCVBar]:
+        coalesced_15m = _coalesce_spans(complete_15m_ranges) if complete_15m_ranges else []
+        coalesced_target = (
+            _coalesce_spans(complete_target_ranges) if complete_target_ranges else []
+        )
         merged: dict[int, OHLCVBar] = {}
+        protected_15m_times: set[int] = set()
         for src_tf in fallback_sources:
             _check_stop(stop_event)
             src_bars = source_bars_by_tf.get(src_tf)
@@ -1327,9 +1357,24 @@ class Bt7hDatasetService:
                 if idx % _FILTER_CHUNK_SIZE == 0:
                     _check_stop(stop_event)
                 merged[bar.time] = bar
+                if src_tf == "15m" and coalesced_15m:
+                    _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
+                    if _spans_cover(coalesced_15m, bar.time, b_end):
+                        protected_15m_times.add(bar.time)
+        is_htf = target_tf in ("45m", "135m", "405m")
         for idx, bar in enumerate(direct_bars):
             if idx % _FILTER_CHUNK_SIZE == 0:
                 _check_stop(stop_event)
+            if is_htf:
+                _, b_end = bucket_bounds(bar.time, target_tf, root_symbol=root_symbol)
+                target_complete = _spans_cover(coalesced_target, bar.time, b_end)
+                if not target_complete:
+                    if bar.time in merged and bar.time in protected_15m_times:
+                        continue
+                    if defective_15m_ranges and bar_intersects_ranges(
+                        bar.time, b_end, defective_15m_ranges
+                    ):
+                        continue
             merged[bar.time] = bar
         return [merged[ts] for ts in sorted(merged)]
 
@@ -1379,6 +1424,7 @@ class Bt7hDatasetService:
         tfs_to_read = ("1m", "5m", "15m", "45m", "135m", "405m")
         raw_by_tf: dict[str, list[OHLCVBar]] = {}
         defective_by_tf: dict[str, list[tuple[int, int]]] = {}
+        complete_by_tf: dict[str, list[tuple[int, int]]] = {}
         prefix_truncated = False
 
         # 1. Validate target window bar limits BEFORE reading prefix/horizon or resampling (P1-003).
@@ -1423,12 +1469,13 @@ class Bt7hDatasetService:
                 bars = bars[-cap:]
                 prefix_truncated = True
             raw_by_tf[tf] = bars
-            defective, has_trunc = await self._read_defective_ranges(
+            defective, complete, has_trunc = await self._read_coverage_summary(
                 key,
                 stop_event=eff_stop,
                 deadline_monotonic=deadline_monotonic,
             )
             defective_by_tf[tf] = defective
+            complete_by_tf[tf] = complete
             if has_trunc and tf == "405m":
                 prefix_truncated = True
 
@@ -1497,12 +1544,13 @@ class Bt7hDatasetService:
                     prefix_truncated = True
                 raw_by_tf[tf] = bars
 
-            defective, _ = await self._read_defective_ranges(
+            defective, complete, _ = await self._read_coverage_summary(
                 key,
                 stop_event=eff_stop,
                 deadline_monotonic=deadline_monotonic,
             )
             defective_by_tf[tf] = defective
+            complete_by_tf[tf] = complete
 
         flags: dict[str, Any] = {}
         for tf in ("405m", "135m", "45m", "15m"):
@@ -1543,6 +1591,9 @@ class Bt7hDatasetService:
                     root_symbol=root_symbol,
                     horizon_close_utc=horizon_close_utc,
                     stop_event=eff_stop,
+                    complete_target_ranges=complete_by_tf["45m"],
+                    complete_15m_ranges=complete_by_tf["15m"],
+                    defective_15m_ranges=defective_by_tf["15m"],
                 ),
                 "135m": self._merge_tf_bars_sync(
                     direct_bars=clean_by_tf["135m"],
@@ -1553,6 +1604,9 @@ class Bt7hDatasetService:
                     root_symbol=root_symbol,
                     horizon_close_utc=horizon_close_utc,
                     stop_event=eff_stop,
+                    complete_target_ranges=complete_by_tf["135m"],
+                    complete_15m_ranges=complete_by_tf["15m"],
+                    defective_15m_ranges=defective_by_tf["15m"],
                 ),
                 "405m": self._merge_tf_bars_sync(
                     direct_bars=clean_by_tf["405m"],
@@ -1563,6 +1617,9 @@ class Bt7hDatasetService:
                     root_symbol=root_symbol,
                     horizon_close_utc=horizon_close_utc,
                     stop_event=eff_stop,
+                    complete_target_ranges=complete_by_tf["405m"],
+                    complete_15m_ranges=complete_by_tf["15m"],
+                    defective_15m_ranges=defective_by_tf["15m"],
                 ),
             }
 

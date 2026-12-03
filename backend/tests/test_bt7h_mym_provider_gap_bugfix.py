@@ -37,7 +37,7 @@ from app.engine.session_calendar import (
     latest_closed_bucket_end_utc,
 )
 from app.notify.telegram import TelegramClient
-from app.services.alert_service import AlertService, _filter_unresolved_pgap_spans
+from app.services.alert_service import AlertService
 from app.services.live_feed_service import LiveFeedService
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
@@ -699,7 +699,9 @@ async def test_sqlite_clear_provider_gap_intervals_cases(tmp_path: Path) -> None
         assert conn.in_transaction is False
         assert conn.total_changes == before_changes
         assert not any(
-            stmt.strip().upper().startswith(("COMMIT", "DELETE", "UPDATE", "INSERT"))
+            stmt.strip().upper().startswith(
+                ("BEGIN", "COMMIT", "ROLLBACK", "DELETE", "UPDATE", "INSERT")
+            )
             for stmt in traced_non_overlap
         )
 
@@ -2353,6 +2355,8 @@ def test_v2_p1_02_pgap_crossing_daily_close_preserves_verified_1415_1700_bucket(
     the daily 17:00-18:00 ET CME close so a 15m-COMPLETE [14:15, 17:00 ET) bucket is never
     re-clipped into unresolved defective spans.
     """
+    from app.services.alert_service import _filter_unresolved_pgap_spans
+
     b_1415 = _et_ts(2026, 11, 16, 14, 15, 0)
     b_1645 = _et_ts(2026, 11, 16, 16, 45, 0)
     b_1700 = _et_ts(2026, 11, 16, 17, 0, 0)
@@ -2571,9 +2575,10 @@ async def test_v2_p1_03_p2_03_bootstrap_observes_concurrent_15m_corrupted_during
 def test_v2_p2_01_sqlite_begin_immediate_blocks_second_connection_corrupted_race(
     tmp_path: Path,
 ) -> None:
-    """Contract (P2-01): _clear_provider_gap_intervals_sync acquires BEGIN IMMEDIATE before
-    reading source COMPLETE rows, serializing multi-connection WAL writes so a second SqliteStore
-    connection cannot slip a CORRUPTED commit between validation and PROVIDER_GAP deletion.
+    """Contract (P2-01 / P2-02): No-op _clear_provider_gap_intervals_sync acquires zero SQLite
+    write locks even while another connection holds BEGIN IMMEDIATE; mutating calls enter
+    BEGIN IMMEDIATE and re-validate against live SQLite state so a concurrent CORRUPTED commit
+    preserves the affected PROVIDER_GAP.
     """
     db_path = tmp_path / "wal.db"
     store_a = SqliteStore(db_path)
@@ -2590,54 +2595,49 @@ def test_v2_p2_01_sqlite_begin_immediate_blocks_second_connection_corrupted_race
         conn_a = store_a._ensure_conn_locked()
         conn_b = store_b._ensure_conn_locked()
 
-        # Phase 1: While store_a is inside _clear_provider_gap_intervals_sync at src_rows read,
-        # BEGIN IMMEDIATE is already active and blocks store_b's concurrent CORRUPTED write.
-        conn_b.execute("PRAGMA busy_timeout=0")
-        probed_lock = False
-        saw_tx_on_src_read = False
-
-        def _trace_probe(stmt: str) -> None:
-            nonlocal probed_lock, saw_tx_on_src_read
-            if "FROM coverage_intervals" in stmt and not probed_lock:
-                probed_lock = True
-                saw_tx_on_src_read = conn_a.in_transaction
-                with pytest.raises(sqlite3.OperationalError, match="locked"):
-                    store_b._record_coverage_sync(
-                        key_15m, 0, 100, status="CORRUPTED", quarantined_count=1
-                    )
-                if conn_b.in_transaction:
-                    conn_b.rollback()
-
-        # Verify rollback when a second writer commits CORRUPTED before store_a gets the lock:
-        # first confirm store_a holds the lock during src_rows read (with a non-overlapping span
-        # so [0, 600) PROVIDER_GAP remains for Phase 2).
-        conn_a.set_trace_callback(_trace_probe)
-        try:
-            assert (
-                store_a._clear_provider_gap_intervals_sync(
-                    key_405m, [(1000, 2000)], require_complete_key=key_15m
-                )
-                == 0
-            )
-        finally:
-            conn_a.set_trace_callback(None)
-        assert probed_lock is True
-        assert saw_tx_on_src_read is True
-        assert conn_a.in_transaction is False
-
-        # Phase 2: store_b acquires BEGIN IMMEDIATE first, writes CORRUPTED while store_a waits
-        # in _clear_provider_gap_intervals_sync, then commits; store_a observes CORRUPTED and
-        # preserves [0, 600) PROVIDER_GAP.
-        conn_b.execute("PRAGMA busy_timeout=5000")
+        # Phase 1: conn_b holds BEGIN IMMEDIATE while store_a runs a non-overlapping no-op
+        # with busy_timeout=0 -> must return 0 cleanly without raising OperationalError.
         b_holding_lock = threading.Event()
         b_release_lock = threading.Event()
-        store_a_result: list[int] = []
 
-        def _writer_b() -> None:
+        def _hold_write_lock_p1() -> None:
             with store_b._lock:
                 conn_b.execute("BEGIN IMMEDIATE")
                 b_holding_lock.set()
                 b_release_lock.wait(timeout=5.0)
+                if conn_b.in_transaction:
+                    conn_b.rollback()
+
+        t_b1 = threading.Thread(target=_hold_write_lock_p1)
+        t_b1.start()
+        try:
+            assert b_holding_lock.wait(timeout=5.0)
+            conn_a.execute("PRAGMA busy_timeout=0")
+            noop_res = store_a._clear_provider_gap_intervals_sync(
+                key_405m, [(1000, 2000)], require_complete_key=key_15m
+            )
+        finally:
+            b_release_lock.set()
+            t_b1.join(timeout=5.0)
+
+        assert noop_res == 0
+        assert conn_a.in_transaction is False
+
+        # Phase 2: conn_b holds BEGIN IMMEDIATE first, store_a starts mutating clear (waits on
+        # BEGIN IMMEDIATE), conn_b inserts CORRUPTED [0, 100) on key_15m and commits; store_a
+        # re-validates inside BEGIN IMMEDIATE, observes CORRUPTED, and preserves [0, 600).
+        conn_a.execute("PRAGMA busy_timeout=5000")
+        conn_b.execute("PRAGMA busy_timeout=5000")
+        b_holding_lock2 = threading.Event()
+        b_release_lock2 = threading.Event()
+        a_entering_immediate = threading.Event()
+        store_a_result: list[int] = []
+
+        def _writer_b2() -> None:
+            with store_b._lock:
+                conn_b.execute("BEGIN IMMEDIATE")
+                b_holding_lock2.set()
+                b_release_lock2.wait(timeout=5.0)
                 conn_b.execute(
                     """
                     INSERT INTO coverage_intervals (
@@ -2650,10 +2650,13 @@ def test_v2_p2_01_sqlite_begin_immediate_blocks_second_connection_corrupted_race
                 )
                 conn_b.commit()
 
-        t_b = threading.Thread(target=_writer_b)
-        t_b.start()
+        conn_a.set_trace_callback(
+            lambda stmt: a_entering_immediate.set() if "BEGIN IMMEDIATE" in stmt else None
+        )
+        t_b2 = threading.Thread(target=_writer_b2)
+        t_b2.start()
         try:
-            assert b_holding_lock.wait(timeout=5.0)
+            assert b_holding_lock2.wait(timeout=5.0)
             t_a = threading.Thread(
                 target=lambda: store_a_result.append(
                     store_a._clear_provider_gap_intervals_sync(
@@ -2662,14 +2665,15 @@ def test_v2_p2_01_sqlite_begin_immediate_blocks_second_connection_corrupted_race
                 )
             )
             t_a.start()
-            # Ensure store_a is blocked waiting on SQLite lock before store_b writes & commits
+            assert a_entering_immediate.wait(timeout=5.0)
             assert t_a.is_alive()
-            b_release_lock.set()
+            b_release_lock2.set()
             t_a.join(timeout=5.0)
             assert not t_a.is_alive()
         finally:
-            b_release_lock.set()
-            t_b.join(timeout=5.0)
+            conn_a.set_trace_callback(None)
+            b_release_lock2.set()
+            t_b2.join(timeout=5.0)
 
         assert store_a_result == [0]
         assert conn_a.in_transaction is False
@@ -2680,3 +2684,270 @@ def test_v2_p2_01_sqlite_begin_immediate_blocks_second_connection_corrupted_race
     finally:
         store_b.close()
         store_a.close()
+
+
+async def test_v3_p1_03_bt7h_dataset_service_get_zones_prefers_15m_over_stale_direct(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-03): After 405m PROVIDER_GAP is cleared by bootstrap (leaving unverified
+    direct 405m Parquet bars without 405m COMPLETE coverage), Bt7hDatasetService.get_zones matches
+    AlertService by preferring COMPLETE 15m-resampled bars over stale direct 405m bars, and
+    drops stale direct 405m bars if 15m later becomes CORRUPTED.
+    """
+    from app.services.bt7h_dataset_service import Bt7hDatasetService
+
+    cid = CID_MYM
+    live_mode = False
+    b_zone_405_prev = _et_ts(2026, 11, 15, 18, 0, 0)
+    b_zone_405_curr = _et_ts(2026, 11, 16, 0, 45, 0)
+    b_prev_135 = _et_ts(2026, 11, 16, 5, 15, 0)
+    _, zone_405_curr_end = bucket_bounds(b_zone_405_curr, "405m", root_symbol="MYM")
+    history_start = _et_ts(2026, 11, 13, 18, 0, 0)
+    t_now = zone_405_curr_end + 60
+
+    bars_15m: list[OHLCVBar] = []
+    cursor = first_bucket_open_at_or_after(history_start, "15m")
+    while cursor + 900 <= zone_405_curr_end:
+        if has_open_session_in_range(cursor, cursor + 900, root_symbol="MYM"):
+            o_p, h_p, l_p, c_p = 42002.0, 42005.0, 42000.5, 42004.0
+            if b_zone_405_prev <= cursor < b_zone_405_curr:
+                o_p, h_p, l_p, c_p = 42010.0, 42011.0, 41989.0, 41990.0
+            elif b_zone_405_curr <= cursor < zone_405_curr_end:
+                if cursor >= b_prev_135:
+                    o_p, h_p, l_p, c_p = 42002.0, 42011.0, 42001.0, 42010.0
+                else:
+                    o_p, h_p, l_p, c_p = 41992.0, 42008.0, 41991.0, 42006.0
+            bars_15m.append(
+                OHLCVBar(cursor, o_p, h_p, l_p, c_p, 25.0, is_closed=True)
+            )
+        cursor += 900
+
+    settings = Settings(data_dir=tmp_path / "data", app_password_hash=TEST_PASSWORD_HASH)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    clock = _MutableClock(t_now)
+
+    try:
+        key_15m = StorageDatasetKey("topstepx", live_mode, cid, "15m")
+        key_405m = StorageDatasetKey("topstepx", live_mode, cid, "405m")
+        await parquet_store.upsert_bars(key_15m, bars_15m, root_symbol="MYM", now_utc=clock.now)
+        await sqlite_store.record_coverage(
+            key_15m, bars_15m[0].time, zone_405_curr_end, status="COMPLETE"
+        )
+        # Stale direct 405m bar with wildly different prices; PROVIDER_GAP cleared after bootstrap.
+        await parquet_store.upsert_bars(
+            key_405m,
+            [OHLCVBar(b_zone_405_curr, 43000.0, 43025.0, 42990.0, 43020.0, 1.0, is_closed=True)],
+            root_symbol="MYM",
+            now_utc=clock.now,
+        )
+        await sqlite_store.record_coverage(
+            key_405m, b_zone_405_curr, zone_405_curr_end, status="PROVIDER_GAP", provider_gap=True
+        )
+        cleared = await sqlite_store.clear_provider_gap_intervals(
+            key_405m, [(b_zone_405_curr, zone_405_curr_end)], require_complete_key=key_15m
+        )
+        assert cleared == 1
+        assert await sqlite_store.get_coverage_intervals(key_405m) == []
+
+        dataset_svc = Bt7hDatasetService(
+            settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=clock,
+        )
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-v3-p103"})
+            )
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+
+            bars_405_alert, _, defective_405_alert = await alert_svc._load_causal_tf_bars(
+                contract_id=cid,
+                live_mode=live_mode,
+                root_symbol="MYM",
+                target_tf="405m",
+                trigger_close_utc=zone_405_curr_end,
+                direct_limit=None,
+                fallback_sources=("1m", "5m", "15m"),
+            )
+            alert_zones, _ = alert_svc._compute_contiguous_bt7h_zones(
+                bars_405_alert,
+                live_mode=live_mode,
+                contract_id=cid,
+                root_symbol="MYM",
+                defective_405_ranges=defective_405_alert,
+                horizon_405_end_utc=zone_405_curr_end,
+            )
+            ds_resp = await dataset_svc.get_zones(
+                contract_id=cid,
+                live_mode=live_mode,
+                symbol="MYM",
+                as_of_ts=zone_405_curr_end,
+            )
+            assert len(alert_zones) == 1
+            assert ds_resp["count"] == 1
+            ds_zone = ds_resp["zones"][0]
+            assert (ds_zone["bot"], ds_zone["mid"], ds_zone["top"]) == (
+                alert_zones[0].bot,
+                alert_zones[0].mid,
+                alert_zones[0].top,
+            )
+            assert (ds_zone["bot"], ds_zone["mid"], ds_zone["top"]) == (41992.0, 42001.0, 42010.0)
+
+            # Now mark a 15m sub-bar inside b_zone_405_curr as CORRUPTED: stale direct 405m bar
+            # must also be dropped (never leaked into get_zones).
+            await sqlite_store.record_coverage(
+                key_15m,
+                b_zone_405_curr,
+                b_zone_405_curr + 900,
+                status="CORRUPTED",
+                quarantined_count=1,
+            )
+            ds_after_corrupt = await dataset_svc.get_zones(
+                contract_id=cid,
+                live_mode=live_mode,
+                symbol="MYM",
+                as_of_ts=zone_405_curr_end,
+            )
+            assert ds_after_corrupt["count"] == 0
+            assert ds_after_corrupt["quality_flags"].get("defective_15m_coverage") is True
+        finally:
+            await up_http.aclose()
+            await tg_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_v3_p1_04_p2_01_concurrent_15m_corrupted_on_trigger_blocks_event_bar_reinjection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P1-04 & P2-01): If 15m becomes CORRUPTED inside the trigger 135m bucket after
+    the initial _bucket_intersects_defective_coverage check (with zero PROVIDER_GAP on 135m),
+    _evaluate_bt7h_135m_signal re-checks coverage before re-injecting event.bar, returns [],
+    and leaves bt7h_signal_events and alert_outbox empty.
+    """
+    cid = CID_MYM
+    live_mode = False
+    t_now = _et_ts(2026, 11, 16, 9, 46, 0)
+    b_curr_135 = _et_ts(2026, 11, 16, 7, 30, 0)
+    b_prev_135 = _et_ts(2026, 11, 16, 5, 15, 0)
+    b_zone_405_prev = _et_ts(2026, 11, 15, 18, 0, 0)
+    b_zone_405_curr = _et_ts(2026, 11, 16, 0, 45, 0)
+    _, curr_135_end = bucket_bounds(b_curr_135, "135m", root_symbol="MYM")
+    history_start = _et_ts(2026, 11, 13, 18, 0, 0)
+
+    bars_15m: list[OHLCVBar] = []
+    cursor = first_bucket_open_at_or_after(history_start, "15m")
+    while cursor + 900 <= curr_135_end:
+        if has_open_session_in_range(cursor, cursor + 900, root_symbol="MYM"):
+            o_p, h_p, l_p, c_p = 42002.0, 42005.0, 42000.5, 42004.0
+            if b_zone_405_prev <= cursor < b_zone_405_curr:
+                o_p, h_p, l_p, c_p = 42010.0, 42011.0, 41989.0, 41990.0
+            elif b_zone_405_curr <= cursor < b_curr_135:
+                if cursor >= b_prev_135:
+                    o_p, h_p, l_p, c_p = 42002.0, 42011.0, 42001.0, 42010.0
+                else:
+                    o_p, h_p, l_p, c_p = 41992.0, 42008.0, 41991.0, 42006.0
+            elif b_curr_135 <= cursor < curr_135_end:
+                o_p, h_p, l_p, c_p = 42001.0, 42005.0, 41999.0, 42004.0
+            bars_15m.append(
+                OHLCVBar(cursor, o_p, h_p, l_p, c_p, 25.0, is_closed=True)
+            )
+        cursor += 900
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-mym-v3-p104",
+        telegram_chat_id="-10099887766",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    clock = _MutableClock(t_now)
+
+    try:
+        key_15m = StorageDatasetKey("topstepx", live_mode, cid, "15m")
+        key_135m = StorageDatasetKey("topstepx", live_mode, cid, "135m")
+        await parquet_store.upsert_bars(key_15m, bars_15m, root_symbol="MYM", now_utc=clock.now)
+        await sqlite_store.record_coverage(
+            key_15m, bars_15m[0].time, curr_135_end, status="COMPLETE"
+        )
+
+        orig_read_bars = parquet_store.read_bars
+        injected = False
+
+        async def racing_read_bars(
+            key: StorageDatasetKey, **kwargs: Any
+        ) -> list[OHLCVBar]:
+            nonlocal injected
+            bars = await orig_read_bars(key, **kwargs)
+            if key == key_135m and not injected:
+                injected = True
+                await sqlite_store.record_coverage(
+                    key_15m,
+                    b_curr_135,
+                    b_curr_135 + 900,
+                    status="CORRUPTED",
+                    quarantined_count=1,
+                )
+            return bars
+
+        monkeypatch.setattr(parquet_store, "read_bars", racing_read_bars)
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-v3-p104"})
+            )
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            curr_135 = OHLCVBar(
+                b_curr_135, 42001.0, 42005.0, 41999.0, 42004.0, 225.0, is_closed=True
+            )
+            results = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
+                tag=None,
+            )
+            assert injected is True
+            assert results == []
+            assert await sqlite_store.list_bt7h_signal_events(contract_id=cid) == []
+            assert await sqlite_store.list_outbox_alerts(limit=50) == []
+        finally:
+            await up_http.aclose()
+            await tg_http.aclose()
+    finally:
+        sqlite_store.close()
