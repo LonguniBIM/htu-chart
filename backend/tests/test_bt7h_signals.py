@@ -650,7 +650,7 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
         snapshot=mixed_snap,
     )
     expected_lines = [
-        "🤖 <b>[SIM] MES · BT_7H_LOW</b>",
+        "🤖 <b>[LIVE] MES · BT_7H_LOW</b>",
         "🔴 CASE_1_SUPER_REVERSE · <code>CON.F.US.MES.Z26</code>",
         "",
         "🎯 <b>ZONE (135m Close: 7392.75)</b>",

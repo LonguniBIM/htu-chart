@@ -1,0 +1,805 @@
+"""Regression and unit tests for MYM/MGC 15m-complete HTF PROVIDER_GAP healing and [LIVE] label."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, cast
+
+import httpx
+from argon2 import PasswordHasher
+
+from app.config import Settings
+from app.engine.alert_engine import AlertEngine
+from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
+from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone
+from app.engine.bt7h_signals import (
+    BT7H_SESSION_BUCKET_VERSION,
+    BT7HMtfSnapshot,
+    BT7HTfSnapshot,
+    compute_bt7h_event_id,
+    format_bt7h_telegram_message,
+    format_bt7h_test_telegram_message,
+)
+from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import (
+    NY_TZ,
+    bucket_bounds,
+    bucket_open_utc,
+    first_bucket_open_at_or_after,
+    has_open_session_in_range,
+    latest_closed_bucket_end_utc,
+)
+from app.notify.telegram import TelegramClient
+from app.services.alert_service import AlertService
+from app.services.live_feed_service import LiveFeedService
+from app.storage.parquet_store import ParquetStore
+from app.storage.sqlite_store import SqliteStore
+from app.topstep.auth import TopstepAuthService
+from app.topstep.rest_client import TopstepRestClient
+from app.topstep.signalr_hub import SIGNALR_RECORD_SEPARATOR, SignalRMarketHub
+
+TEST_PASSWORD_HASH = PasswordHasher().hash("mym-pgap-bugfix-pass")
+CID_MYM = "CON.F.US.MYM.Z26"
+
+
+def _et_ts(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=NY_TZ).timestamp())
+
+
+class _MutableClock:
+    def __init__(self, initial_utc: int) -> None:
+        self.now = initial_utc
+
+    def __call__(self) -> int:
+        return self.now
+
+
+class _StubHub:
+    def __init__(self) -> None:
+        self.is_connected = True
+        self.last_event_monotonic: float | None = 100.0
+        self.queue_overflow_count = 0
+        self.connected_token_digest: str | None = None
+        self._on_event: Any = None
+
+    def has_pending_subscription(self, _cid: str) -> bool:
+        return False
+
+    async def update_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+        return None
+
+    async def sync_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+        return None
+
+    async def trigger_reconnect(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        self.is_connected = False
+
+
+class _MockSignalRTransport:
+    def __init__(self) -> None:
+        self.sent_frames: list[dict[str, Any]] = []
+        self.incoming: asyncio.Queue[str | Exception] = asyncio.Queue()
+        self.closed = False
+
+    async def send(self, data: str) -> None:
+        for chunk in data.split(SIGNALR_RECORD_SEPARATOR):
+            if chunk.strip():
+                frame = json.loads(chunk)
+                self.sent_frames.append(frame)
+                if frame.get("protocol") == "json":
+                    await self.incoming.put("{}" + SIGNALR_RECORD_SEPARATOR)
+                elif (
+                    frame.get("target") in {"SubscribeContractQuotes", "SubscribeContractTrades"}
+                    and frame.get("invocationId") is not None
+                ):
+                    comp = {"type": 3, "invocationId": frame["invocationId"]}
+                    await self.incoming.put(json.dumps(comp) + SIGNALR_RECORD_SEPARATOR)
+
+    async def recv(self) -> str:
+        item = await self.incoming.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        self.closed = True
+        await self.incoming.put(ConnectionError("mock socket closed"))
+
+
+def _wire_bar(
+    ts: int | str,
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    vol: float = 5.0,
+) -> dict[str, Any]:
+    return {"t": ts, "o": open_p, "h": high_p, "l": low_p, "c": close_p, "v": vol}
+
+
+async def test_bug1_mym_15m_complete_heals_htf_provider_gap_and_fires_bt7h_red_repro(
+    tmp_path: Path,
+) -> None:
+    """Contract: When 15m REST coverage is COMPLETE, stale PROVIDER_GAP on 45m/135m/405m/1m
+    must not block AlertService or wipe resampled 405m BT_7H zones.
+
+    Defect caught: Illiquid zero-trade 1m minutes stamped PROVIDER_GAP on HTFs, causing
+    AlertService._bucket_intersects_defective_coverage and _load_causal_tf_bars to drop
+    MYM BT_7H alerts even though 15m coverage was 100% COMPLETE.
+    """
+    cid = CID_MYM
+    live_mode = False
+    t_now = _et_ts(2026, 11, 16, 9, 46, 0)
+    b_curr_135 = _et_ts(2026, 11, 16, 7, 30, 0)
+    b_prev_135 = _et_ts(2026, 11, 16, 5, 15, 0)
+    b_zone_405_prev = _et_ts(2026, 11, 15, 18, 0, 0)
+    b_zone_405_curr = _et_ts(2026, 11, 16, 0, 45, 0)
+    _, curr_135_end = bucket_bounds(b_curr_135, "135m", root_symbol="MYM")
+    _, prev_135_end = bucket_bounds(b_prev_135, "135m", root_symbol="MYM")
+    _, zone_405_curr_end = bucket_bounds(b_zone_405_curr, "405m", root_symbol="MYM")
+    history_start = _et_ts(2026, 11, 13, 18, 0, 0)
+
+    bars_15m: list[OHLCVBar] = []
+    cursor = first_bucket_open_at_or_after(history_start, "15m")
+    while cursor + 900 <= curr_135_end:
+        if has_open_session_in_range(cursor, cursor + 900, root_symbol="MYM"):
+            o_p, h_p, l_p, c_p = 42002.0, 42005.0, 42000.5, 42004.0
+            if b_zone_405_prev <= cursor < b_zone_405_curr:
+                o_p, h_p, l_p, c_p = 42010.0, 42011.0, 41989.0, 41990.0
+            elif b_zone_405_curr <= cursor < b_curr_135:
+                if cursor >= b_prev_135:
+                    o_p, h_p, l_p, c_p = 42002.0, 42011.0, 42001.0, 42010.0
+                else:
+                    o_p, h_p, l_p, c_p = 41992.0, 42008.0, 41991.0, 42006.0
+            elif b_curr_135 <= cursor < curr_135_end:
+                o_p, h_p, l_p, c_p = 42001.0, 42005.0, 41999.0, 42004.0
+            bars_15m.append(
+                OHLCVBar(cursor, o_p, h_p, l_p, c_p, 25.0, is_closed=True)
+            )
+        cursor += 900
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-mym-secret",
+        telegram_chat_id="-10099887766",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    clock = _MutableClock(t_now)
+
+    try:
+        key_15m = StorageDatasetKey("topstepx", live_mode, cid, "15m")
+        await parquet_store.upsert_bars(key_15m, bars_15m, root_symbol="MYM", now_utc=clock.now)
+        await sqlite_store.record_coverage(
+            key_15m,
+            bars_15m[0].time,
+            curr_135_end,
+            status="COMPLETE",
+        )
+
+        # Simulate stale PROVIDER_GAP stamped by zero-trade 1m recovery on 405m, 135m, 45m, and 1m
+        for tf, g_s, g_e in (
+            ("405m", b_zone_405_prev, zone_405_curr_end),
+            ("135m", b_prev_135, curr_135_end),
+            ("45m", b_prev_135, curr_135_end),
+            ("1m", b_prev_135 + 60, b_prev_135 + 120),
+        ):
+            await sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", live_mode, cid, tf),
+                g_s,
+                g_e,
+                status="PROVIDER_GAP",
+                provider_gap=True,
+            )
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            curr_135 = OHLCVBar(
+                b_curr_135, 42001.0, 42005.0, 41999.0, 42004.0, 225.0, is_closed=True
+            )
+            results = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
+                tag=None,
+            )
+            assert len(results) == 1
+            events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+            assert len(events) == 1
+            assert "defective_405m_coverage" not in events[0].quality_flags_json
+            assert "defective_135m_coverage" not in events[0].quality_flags_json
+            assert "defective_45m_coverage" not in events[0].quality_flags_json
+        finally:
+            await up_http.aclose()
+            await tg_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_bug1_live_feed_1m_recovery_and_scanner_bootstrap_heal_15m_aligned_htf_pgap_red_repro(
+    tmp_path: Path,
+) -> None:
+    """Contract: (1) _recover_higher_timeframes_from_1m skips writing PROVIDER_GAP on 15m-aligned
+    HTFs where 15m is already COMPLETE (without writing fake COMPLETE on HTF); (2)
+    _bootstrap_scanner_15m_history clears pre-existing PROVIDER_GAP on _SCANNER_15M_DERIVED_HTFS
+    when 15m is COMPLETE before checking 405m readiness.
+
+    Defect caught: 1m recovery stamped PROVIDER_GAP onto 15m-aligned HTFs despite COMPLETE 15m
+    coverage, and scanner 15m bootstrap left stale HTF PROVIDER_GAP intervals blocking readiness.
+    """
+    # Part 1: _recover_higher_timeframes_from_1m with COMPLETE 15m coverage
+    t0 = int(datetime(2026, 11, 9, 12, 30, tzinfo=UTC).timestamp())
+    old_gap = t0 + 120
+    now_ts = int(datetime(2026, 11, 10, 19, 20, 10, tzinfo=UTC).timestamp())
+    closed_end = int(datetime(2026, 11, 10, 19, 20, 0, tzinfo=UTC).timestamp())
+    tfs = ("1m", "5m", "15m", "45m", "135m", "405m")
+
+    sub1 = tmp_path / "part1"
+    settings1 = Settings(data_dir=sub1 / "data", signalr_enabled=True)
+    sqlite1 = SqliteStore(sub1 / "meta.db")
+    sqlite1.initialize()
+    try:
+        parquet1 = ParquetStore(sub1 / "parquet", sqlite_store=sqlite1)
+        key_15m_p1 = StorageDatasetKey("topstepx", False, CID_MYM, "15m")
+        await sqlite1.record_coverage(key_15m_p1, t0, closed_end, status="COMPLETE")
+
+        class _ZeroTradeGapRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                bars = [
+                    _wire_bar(ts, 42000.0, 42002.0, 41999.0, 42001.0, 2.0)
+                    for ts in range(s_ts - (s_ts % 60), min(e_ts, closed_end), 60)
+                    if ts != old_gap
+                    and has_open_session_in_range(ts, ts + 60, root_symbol="MYM")
+                ]
+                return type(
+                    "R",
+                    (),
+                    {"raw_bars": bars, "truncated": False, "provider_gap": False},
+                )()
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1"})
+            )
+        ) as auth_http1:
+            auth1 = TopstepAuthService(settings1, auth_http1)
+            await auth1.login("alice", "key-p1")
+            svc1 = LiveFeedService(
+                settings1,
+                auth1,
+                _ZeroTradeGapRest(),
+                parquet1,
+                sqlite1,
+                aggregator=BarAggregator(timeframes=tfs),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=tfs,
+                initial_backfill_bars=1852,
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc1.set_active_contracts([CID_MYM], live_mode=False)
+                svc1._last_connected_utc = now_ts - 60
+                await svc1.trigger_recovery(now_utc=now_ts)
+
+                # 15m-aligned HTFs must have ZERO PROVIDER_GAP intervals over COMPLETE 15m
+                for aligned_tf in ("45m", "135m", "405m"):
+                    cov_rows = await sqlite1.get_coverage_intervals(
+                        StorageDatasetKey("topstepx", False, CID_MYM, aligned_tf)
+                    )
+                    assert not any(c.status == "PROVIDER_GAP" for c in cov_rows), (
+                        f"Unexpected PROVIDER_GAP on {aligned_tf}: {cov_rows}"
+                    )
+                    # Also must NOT fabricate COMPLETE over the skipped [t0, t0+bucket) range
+                    _, first_end = bucket_bounds(t0, aligned_tf, root_symbol="MYM")
+                    assert not await sqlite1.is_interval_complete(
+                        StorageDatasetKey("topstepx", False, CID_MYM, aligned_tf),
+                        t0,
+                        first_end,
+                    )
+
+                # 5m is NOT 15m-aligned, so overlapping 5m bucket still records PROVIDER_GAP
+                cov_5m = await sqlite1.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MYM, "5m")
+                )
+                assert any(c.status == "PROVIDER_GAP" for c in cov_5m)
+            finally:
+                await svc1.stop()
+    finally:
+        sqlite1.close()
+
+    # Part 2: _bootstrap_scanner_15m_history clears pre-existing PROVIDER_GAP on
+    # _SCANNER_15M_DERIVED_HTFS when 15m is COMPLETE
+    sub2 = tmp_path / "part2"
+    t_boot_now = _et_ts(2026, 11, 16, 9, 46, 0)
+    b_zone_prev = _et_ts(2026, 11, 15, 18, 0, 0)
+    b_zone_curr = _et_ts(2026, 11, 16, 0, 45, 0)
+    _, b_zone_curr_end = bucket_bounds(b_zone_curr, "405m", root_symbol="MYM")
+    boot_start = max(0, bucket_open_utc(t_boot_now - 14 * 86400, "405m"))
+    closed_405m_end = latest_closed_bucket_end_utc(t_boot_now, "405m", root_symbol="MYM")
+
+    def rest_handler_p2(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-p2"})
+        if request.url.path == "/api/Contract/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "contracts": [
+                        {"id": CID_MYM, "symbolId": "F.US.MYM", "activeContract": True}
+                    ],
+                },
+            )
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            unit = int(payload["unit"])
+            unit_num = int(payload["unitNumber"])
+            step = unit_num * 60 if unit == 2 else unit_num * 3600
+            tf = f"{unit_num}m" if unit == 2 else ("1d" if unit == 4 else f"{unit_num}h")
+            raw_start = str(payload["startTime"]).replace("Z", "+00:00")
+            raw_end = str(payload["endTime"]).replace("Z", "+00:00")
+            req_start = int(datetime.fromisoformat(raw_start).timestamp())
+            req_end = int(datetime.fromisoformat(raw_end).timestamp())
+            cursor = first_bucket_open_at_or_after(req_start, tf)
+            bars: list[dict[str, Any]] = []
+            while cursor + step <= req_end:
+                if has_open_session_in_range(cursor, cursor + step, root_symbol="MYM"):
+                    bars.append(
+                        {
+                            "t": datetime.fromtimestamp(cursor, tz=UTC).isoformat(),
+                            "o": 42000.0,
+                            "h": 42005.0,
+                            "l": 41998.0,
+                            "c": 42003.0,
+                            "v": 20.0,
+                        }
+                    )
+                cursor += step
+            limit = int(payload.get("limit", 5000))
+            return httpx.Response(200, json={"success": True, "bars": bars[-limit:]})
+        return httpx.Response(404)
+
+    settings2 = Settings(
+        data_dir=sub2 / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        upstream_max_retries=0,
+        signalr_reconnect_initial_delay_sec=0.02,
+        signalr_reconnect_max_delay_sec=0.05,
+    )
+    sqlite2 = SqliteStore(sub2 / "meta.db")
+    sqlite2.initialize()
+    try:
+        parquet2 = ParquetStore(settings2.data_dir, sqlite_store=sqlite2)
+        for derived_htf in ("45m", "1h", "135m", "4h", "405m", "1d"):
+            await sqlite2.record_coverage(
+                StorageDatasetKey("topstepx", False, CID_MYM, derived_htf),
+                boot_start,
+                closed_405m_end,
+                status="PROVIDER_GAP",
+                provider_gap=True,
+            )
+        # Keep an unrelated 135m span outside 15m bootstrap window to confirm only
+        # complete 15m spans clear
+        await sqlite2.record_coverage(
+            StorageDatasetKey("topstepx", False, CID_MYM, "135m"),
+            boot_start - 8100,
+            boot_start,
+            status="PROVIDER_GAP",
+            provider_gap=True,
+        )
+        assert b_zone_prev < b_zone_curr_end
+
+        async def ws_factory(*_args: Any, **_kwargs: Any) -> _MockSignalRTransport:
+            return _MockSignalRTransport()
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(rest_handler_p2)
+        ) as up_http2:
+            auth2 = TopstepAuthService(settings2, up_http2)
+            await auth2.login("alice", "key-p2", live=False)
+            rest2 = TopstepRestClient(settings2, auth2, up_http2)
+            hub2 = SignalRMarketHub(
+                settings2,
+                auth_service=auth2,
+                ws_factory=ws_factory,
+                reconnect_initial_delay_sec=0.02,
+                reconnect_max_delay_sec=0.05,
+            )
+            svc2 = LiveFeedService(
+                settings2,
+                auth2,
+                rest2,
+                parquet2,
+                sqlite2,
+                signalr_hub=hub2,
+                recovery_timeframes=("1m",),
+                clock=lambda: t_boot_now,
+                scanner_symbols=("MYM",),
+                scanner_bootstrap_days=14,
+                scanner_retry_interval_sec=0.05,
+            )
+            try:
+                await svc2.start()
+                await svc2.on_auth_connected()
+                for _ in range(100):
+                    if svc2.get_status_snapshot()["scanner"]["contracts"].get(CID_MYM, {}).get(
+                        "ready"
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+
+                assert (
+                    svc2.get_status_snapshot()["scanner"]["contracts"][CID_MYM]["ready"]
+                    is True
+                )
+                for derived_htf in ("45m", "1h", "135m", "4h", "405m", "1d"):
+                    rows = await sqlite2.get_coverage_intervals(
+                        StorageDatasetKey("topstepx", False, CID_MYM, derived_htf)
+                    )
+                    if derived_htf == "135m":
+                        assert [(r.start_ts, r.end_ts, r.status) for r in rows] == [
+                            (boot_start - 8100, boot_start, "PROVIDER_GAP")
+                        ]
+                    else:
+                        assert not any(r.status == "PROVIDER_GAP" for r in rows), (
+                            f"Stale PROVIDER_GAP remained on {derived_htf}: {rows}"
+                        )
+                assert (
+                    await parquet2.read_bars(
+                        StorageDatasetKey("topstepx", False, CID_MYM, "405m")
+                    )
+                    == []
+                )
+            finally:
+                await svc2.stop()
+    finally:
+        sqlite2.close()
+
+
+def test_bug2_bt7h_telegram_displays_live_label_even_when_live_mode_false_red_repro() -> None:
+    """Contract: format_bt7h_telegram_message and format_bt7h_test_telegram_message display
+    [LIVE] even when live_mode=False (Combine/Practice API mode).
+
+    Defect caught: Telegram alerts displayed [SIM] instead of [LIVE] when TOPSTEPX_LIVE=false.
+    """
+    trigger_close_utc = _et_ts(2026, 11, 10, 11, 15)
+    zone = BT7HZone(
+        zone_id="zone-live-label-test",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=False,
+        contract_id="CON.F.US.MES.Z26",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=trigger_close_utc - 48_600,
+        bar2_time_utc=trigger_close_utc - 24_300,
+        activated_at_close_utc=trigger_close_utc - 8_100,
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=7359.0,
+        mid=7382.125,
+        top=7405.25,
+        status="ACTIVE",
+    )
+    curr_135m = OHLCVBar(
+        trigger_close_utc - 8_100, 7380.0, 7395.0, 7378.0, 7392.75, 10.0, is_closed=True
+    )
+
+    def _tf_snap(
+        tf: str,
+        tm_dir: Literal["BULL", "BEAR"] | None,
+        tm_value: float | None,
+    ) -> BT7HTfSnapshot:
+        return BT7HTfSnapshot(
+            timeframe=tf,
+            tm_value=tm_value,
+            tm_dir=tm_dir,
+            tm_dist_ticks=None,
+            tm_bars_since_flip=None,
+            cci_20=None,
+            atr_5=None,
+            volume=None,
+            vol_sma20=None,
+            vol_ratio=None,
+            bar_dir=None,
+            source_bar_close_utc=None,
+        )
+
+    snap = BT7HMtfSnapshot(
+        by_timeframe={
+            "15m": _tf_snap("15m", "BULL", 7388.5),
+            "45m": _tf_snap("45m", "BULL", 7385.25),
+            "135m": _tf_snap("135m", "BULL", 7379.0),
+            "405m": _tf_snap("405m", "BEAR", 7412.5),
+        },
+        zone_width_ticks=185.0,
+        sweep_depth_ticks=12.0,
+        wick_ratio=0.4,
+        body_ratio=0.5,
+        ny_session_bucket="NY_RTH",
+        session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+        quality_flags={},
+        quality_flags_json="{}",
+    )
+    event_id = compute_bt7h_event_id(
+        provider="topstepx",
+        live_mode=False,
+        contract_id="CON.F.US.MES.Z26",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        zone_id=zone.zone_id,
+        bar_135m_time_utc=curr_135m.time,
+    )
+    msg = format_bt7h_telegram_message(
+        event_id=event_id,
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=False,
+        zone=zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=curr_135m,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=snap,
+    )
+    assert "🤖 <b>[LIVE] MES · BT_7H_LOW</b>" in msg
+    assert "[SIM]" not in msg
+
+    test_msg = format_bt7h_test_telegram_message(live_mode=False, now_utc=trigger_close_utc)
+    assert "🤖 <b>[LIVE] MES · BT_7H_LOW</b>" in test_msg
+    assert "[SIM]" not in test_msg
+
+
+async def test_sqlite_clear_provider_gap_intervals_cases(tmp_path: Path) -> None:
+    """Contract: SqliteStore.clear_provider_gap_intervals subtracts complete_ranges only from
+    PROVIDER_GAP rows (full delete, left/right trim, split into 2+ pieces), preserves
+    CORRUPTED/TRUNCATED/COMPLETE rows, and never inserts synthetic COMPLETE rows.
+
+    Defect caught: Deleting non-PROVIDER_GAP rows, corrupting flags on split, or fabricating
+    COMPLETE coverage rows.
+    """
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        key = StorageDatasetKey("topstepx", False, CID_MYM, "405m")
+        # 1. Full removal
+        await store.record_coverage(key, 1000, 2000, status="PROVIDER_GAP", provider_gap=True)
+        # 2. Left trim
+        await store.record_coverage(key, 3000, 4000, status="PROVIDER_GAP", provider_gap=True)
+        # 3. Right trim
+        await store.record_coverage(key, 5000, 6000, status="PROVIDER_GAP", provider_gap=True)
+        # 4. Split into 2 pieces (preserve metadata flags)
+        await store.record_coverage(
+            key,
+            7000,
+            10000,
+            status="PROVIDER_GAP",
+            quarantined_count=2,
+            truncated=True,
+            provider_gap=True,
+        )
+        # 5. Untouched CORRUPTED, TRUNCATED, and COMPLETE rows
+        await store.record_coverage(
+            key, 11000, 12000, status="CORRUPTED", quarantined_count=3
+        )
+        await store.record_coverage(key, 13000, 14000, status="TRUNCATED", truncated=True)
+        await store.record_coverage(key, 15000, 16000, status="COMPLETE")
+
+        # Empty/invalid ranges must be a no-op
+        assert await store.clear_provider_gap_intervals(key, [(500, 500), (900, 800)]) == 0
+
+        modified = await store.clear_provider_gap_intervals(
+            key,
+            [
+                (900, 2100),      # removes [1000, 2000)
+                (2900, 3400),     # left trims [3000, 4000) -> [3400, 4000)
+                (5600, 6100),     # right trims [5000, 6000) -> [5000, 5600)
+                (8000, 9000),     # splits [7000, 10000) -> [7000, 8000), [9000, 10000)
+                (11000, 14500),   # overlaps CORRUPTED & TRUNCATED -> must NOT touch them
+            ],
+        )
+        assert modified == 4
+
+        intervals = await store.get_coverage_intervals(key)
+        by_status = [(iv.start_ts, iv.end_ts, iv.status) for iv in intervals]
+        assert by_status == [
+            (3400, 4000, "PROVIDER_GAP"),
+            (5000, 5600, "PROVIDER_GAP"),
+            (7000, 8000, "PROVIDER_GAP"),
+            (9000, 10000, "PROVIDER_GAP"),
+            (11000, 12000, "CORRUPTED"),
+            (13000, 14000, "TRUNCATED"),
+            (15000, 16000, "COMPLETE"),
+        ]
+        split_pieces = [iv for iv in intervals if iv.start_ts in (7000, 9000)]
+        assert len(split_pieces) == 2
+        for piece in split_pieces:
+            assert piece.quarantined_count == 2
+            assert piece.truncated is True
+            assert piece.provider_gap is True
+
+        # Zero synthetic COMPLETE rows were added over cleared [1000, 2000)
+        assert not await store.is_interval_complete(key, 1000, 2000)
+    finally:
+        store.close()
+
+
+async def test_alert_service_preserves_corrupted_truncated_and_uncovered_15m_blocking(
+    tmp_path: Path,
+) -> None:
+    """Contract: Even when 15m is COMPLETE, CORRUPTED/TRUNCATED on HTFs or 1m, or partial/missing
+    15m COMPLETE coverage under a PROVIDER_GAP, must continue blocking AlertService and invalidating
+    405m zones; direct HTF bars inside PROVIDER_GAP must never be trusted over 15m resampled bars.
+
+    Defect caught: Over-broad PROVIDER_GAP bypass allowing CORRUPTED/TRUNCATED, uncovered 15m gaps,
+    or corrupted direct Parquet bars inside PROVIDER_GAP to leak into BT_7H alerts.
+    """
+    cid = CID_MYM
+    live_mode = False
+    t_now = _et_ts(2026, 11, 16, 9, 46, 0)
+    b_curr_135 = _et_ts(2026, 11, 16, 7, 30, 0)
+    b_prev_135 = _et_ts(2026, 11, 16, 5, 15, 0)
+    b_zone_405_prev = _et_ts(2026, 11, 15, 18, 0, 0)
+    b_zone_405_curr = _et_ts(2026, 11, 16, 0, 45, 0)
+    _, curr_135_end = bucket_bounds(b_curr_135, "135m", root_symbol="MYM")
+    _, prev_135_end = bucket_bounds(b_prev_135, "135m", root_symbol="MYM")
+    _, zone_405_curr_end = bucket_bounds(b_zone_405_curr, "405m", root_symbol="MYM")
+    history_start = _et_ts(2026, 11, 13, 18, 0, 0)
+
+    bars_15m: list[OHLCVBar] = []
+    cursor = first_bucket_open_at_or_after(history_start, "15m")
+    while cursor + 900 <= curr_135_end:
+        if has_open_session_in_range(cursor, cursor + 900, root_symbol="MYM"):
+            o_p, h_p, l_p, c_p = 42002.0, 42005.0, 42000.5, 42004.0
+            if b_zone_405_prev <= cursor < b_zone_405_curr:
+                o_p, h_p, l_p, c_p = 42010.0, 42011.0, 41989.0, 41990.0
+            elif b_zone_405_curr <= cursor < b_curr_135:
+                if cursor >= b_prev_135:
+                    o_p, h_p, l_p, c_p = 42002.0, 42011.0, 42001.0, 42010.0
+                else:
+                    o_p, h_p, l_p, c_p = 41992.0, 42008.0, 41991.0, 42006.0
+            elif b_curr_135 <= cursor < curr_135_end:
+                o_p, h_p, l_p, c_p = 42001.0, 42005.0, 41999.0, 42004.0
+            bars_15m.append(
+                OHLCVBar(cursor, o_p, h_p, l_p, c_p, 25.0, is_closed=True)
+            )
+        cursor += 900
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-mym-strict",
+        telegram_chat_id="-10099887766",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    clock = _MutableClock(t_now)
+
+    try:
+        key_15m = StorageDatasetKey("topstepx", live_mode, cid, "15m")
+        key_135m = StorageDatasetKey("topstepx", live_mode, cid, "135m")
+        key_405m = StorageDatasetKey("topstepx", live_mode, cid, "405m")
+        await parquet_store.upsert_bars(key_15m, bars_15m, root_symbol="MYM", now_utc=clock.now)
+        # Leave last 15m of b_prev_135..prev_135_end uncovered first -> partial 15m COMPLETE!
+        await sqlite_store.record_coverage(
+            key_15m, bars_15m[0].time, prev_135_end - 900, status="COMPLETE"
+        )
+        await sqlite_store.record_coverage(
+            key_135m, b_prev_135, prev_135_end, status="PROVIDER_GAP", provider_gap=True
+        )
+        # Also write a bogus direct 405m bar inside a 405m PROVIDER_GAP
+        # (would break zone if trusted)
+        await parquet_store.upsert_bars(
+            key_405m,
+            [OHLCVBar(b_zone_405_curr, 43000.0, 43010.0, 42990.0, 42995.0, 1.0, is_closed=True)],
+            root_symbol="MYM",
+            now_utc=clock.now,
+        )
+        await sqlite_store.record_coverage(
+            key_405m, b_zone_405_prev, zone_405_curr_end, status="PROVIDER_GAP", provider_gap=True
+        )
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"ok": True}))
+        )
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+            curr_135 = OHLCVBar(
+                b_curr_135, 42001.0, 42005.0, 41999.0, 42004.0, 225.0, is_closed=True
+            )
+
+            # 1) Partial 15m COMPLETE leaves 135m PROVIDER_GAP uncovered -> MUST block
+            res_partial = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
+                tag=None,
+            )
+            assert res_partial == []
+
+            # Complete 15m coverage, then add TRUNCATED on 135m prev bar -> MUST still block
+            await sqlite_store.record_coverage(
+                key_15m, prev_135_end - 900, curr_135_end, status="COMPLETE", heal_existing=True
+            )
+            await sqlite_store.record_coverage(
+                key_135m, b_prev_135, b_prev_135 + 900, status="TRUNCATED", truncated=True
+            )
+            res_trunc = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
+                tag=None,
+            )
+            assert res_trunc == []
+
+            # Heal TRUNCATED on 135m, then add CORRUPTED on 405m zone bar -> MUST block zone
+            await sqlite_store.record_coverage(
+                key_135m, b_prev_135, b_prev_135 + 900, status="COMPLETE", heal_existing=True
+            )
+            await sqlite_store.record_coverage(
+                key_405m,
+                b_zone_405_curr,
+                b_zone_405_curr + 900,
+                status="CORRUPTED",
+                quarantined_count=1,
+            )
+            res_corrupt_405 = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
+                tag=None,
+            )
+            assert res_corrupt_405 == []
+
+            # Clear 405m CORRUPTED via COMPLETE heal -> remaining 405m PROVIDER_GAP is healed
+            # by 15m COMPLETE, and bogus direct 405m bar inside PROVIDER_GAP is ignored.
+            await sqlite_store.record_coverage(
+                key_405m,
+                b_zone_405_curr,
+                b_zone_405_curr + 900,
+                status="COMPLETE",
+                heal_existing=True,
+            )
+            res_ok = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
+                tag=None,
+            )
+            assert len(res_ok) == 1
+        finally:
+            await up_http.aclose()
+            await tg_http.aclose()
+    finally:
+        sqlite_store.close()

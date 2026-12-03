@@ -1258,6 +1258,91 @@ class SqliteStore:
             skip_if_complete=skip_if_complete,
         )
 
+    def _clear_provider_gap_intervals_sync(
+        self,
+        key: StorageDatasetKey,
+        complete_ranges: Sequence[tuple[int, int]],
+    ) -> int:
+        normalized = _coalesce_intervals(
+            [(int(s), int(e)) for s, e in complete_ranges if int(s) < int(e)]
+        )
+        if not normalized:
+            return 0
+        now_ts = self._now_utc()
+        key_params = self._key_params(key)
+        modified = 0
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT id, start_ts, end_ts, status, quarantined_count, truncated, provider_gap
+                FROM coverage_intervals
+                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                  AND status = 'PROVIDER_GAP'
+                ORDER BY start_ts ASC, id ASC
+                """,
+                key_params,
+            ).fetchall()
+            for row in rows:
+                orig_s = int(row["start_ts"])
+                orig_e = int(row["end_ts"])
+                rem: list[tuple[int, int]] = [(orig_s, orig_e)]
+                for c_s, c_e in normalized:
+                    rem = _subtract_interval(rem, c_s, c_e)
+                    if not rem:
+                        break
+                if not rem:
+                    conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row["id"],))
+                    modified += 1
+                elif len(rem) == 1:
+                    if rem[0] != (orig_s, orig_e):
+                        conn.execute(
+                            """
+                            UPDATE coverage_intervals
+                            SET start_ts = ?, end_ts = ?, updated_at_utc = ?
+                            WHERE id = ?
+                            """,
+                            (rem[0][0], rem[0][1], now_ts, row["id"]),
+                        )
+                        modified += 1
+                else:
+                    conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row["id"],))
+                    for r_s, r_e in rem:
+                        conn.execute(
+                            """
+                            INSERT INTO coverage_intervals (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, status, quarantined_count,
+                                truncated, provider_gap, updated_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'PROVIDER_GAP', ?, ?, ?, ?)
+                            """,
+                            (
+                                *key_params,
+                                r_s,
+                                r_e,
+                                int(row["quarantined_count"]),
+                                int(row["truncated"]),
+                                int(row["provider_gap"]),
+                                now_ts,
+                            ),
+                        )
+                    modified += 1
+            if modified > 0:
+                conn.commit()
+        return modified
+
+    async def clear_provider_gap_intervals(
+        self,
+        key: StorageDatasetKey,
+        complete_ranges: Sequence[tuple[int, int]],
+    ) -> int:
+        """Subtract complete_ranges from PROVIDER_GAP rows for key without altering other rows."""
+        return await asyncio.to_thread(
+            self._clear_provider_gap_intervals_sync,
+            key,
+            complete_ranges,
+        )
+
     def _get_coverage_intervals_sync(self, key: StorageDatasetKey) -> list[CoverageInterval]:
         with self._lock:
             conn = self._ensure_conn_locked()

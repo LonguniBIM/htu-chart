@@ -80,6 +80,10 @@ _MAX_SYNC_FIND_MISSING_BUCKETS = 500
 _QUOTE_ROLLOVER_GRACE_SEC = 5
 _ACTIVE_TRADE_WINDOW_SEC = 120
 _RECENT_1M_GAP_BLOCK_WINDOW_SEC = 15 * 60
+_HTF_15M_ALIGNED_TFS: frozenset[str] = frozenset(
+    {"15m", "45m", "1h", "135m", "4h", "405m", "1d"}
+)
+_SCANNER_15M_DERIVED_HTFS: tuple[str, ...] = ("45m", "1h", "135m", "4h", "405m", "1d")
 
 
 def _subtract_spans(
@@ -2036,6 +2040,21 @@ class LiveFeedService:
             if increment_heal_seq and c_state is not None:
                 c_state.coverage_heal_seq += 1
 
+    async def _clear_provider_gap_intervals_locked(
+        self,
+        key: StorageDatasetKey,
+        complete_ranges: Sequence[tuple[int, int]],
+        *,
+        expected_gen: int | None = None,
+    ) -> int:
+        async with self._coverage_write_lock:
+            self._ensure_generation(expected_gen)
+            return int(
+                await self._await_shielded(
+                    self._sqlite.clear_provider_gap_intervals(key, complete_ranges)
+                )
+            )
+
     async def _load_authoritative_cached_bars(
         self,
         *,
@@ -2726,6 +2745,17 @@ class LiveFeedService:
         effective_non_blocking_1m_spans = _coalesce_spans(
             [*non_blocking_1m_gap_spans, *persisted_non_blocking_1m_spans]
         )
+        complete_15m_spans: list[tuple[int, int]] = []
+        if effective_non_blocking_1m_spans:
+            cov_15m = await self._sqlite.get_coverage_intervals(
+                StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
+            )
+            self._ensure_generation(expected_gen)
+            complete_15m_spans = [
+                (iv.start_ts, iv.end_ts)
+                for iv in cov_15m
+                if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
+            ]
 
         if had_1m_gap:
             covered_start_utc = eff_now + 1
@@ -2876,7 +2906,12 @@ class LiveFeedService:
                         for iv in cov_htf
                         if iv.status in ("CORRUPTED", "TRUNCATED")
                     ]
-                    for g_s, g_e in _subtract_spans(overlapping_htf_spans, defective_htf):
+                    non_pgap_spans = (
+                        defective_htf + complete_15m_spans
+                        if (htf in _HTF_15M_ALIGNED_TFS and complete_15m_spans)
+                        else defective_htf
+                    )
+                    for g_s, g_e in _subtract_spans(overlapping_htf_spans, non_pgap_spans):
                         await self._record_coverage_locked(
                             key_htf,
                             g_s,
@@ -2885,6 +2920,7 @@ class LiveFeedService:
                             expected_gen=expected_gen,
                             provider_gap=True,
                         )
+                    for g_s, g_e in _subtract_spans(overlapping_htf_spans, defective_htf):
                         self._clear_healed_gap_buckets(c_state, htf, g_s, g_e)
                     clean_htf_spans = _subtract_spans(
                         [(covered_start_utc, htf_closed_end)]
@@ -3124,6 +3160,18 @@ class LiveFeedService:
 
         cov_15m = await self._sqlite.get_coverage_intervals(key_15m)
         self._ensure_generation(expected_gen)
+        complete_15m_spans = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_15m
+            if cov.status == "COMPLETE" and cov.start_ts < cov.end_ts
+        ]
+        if complete_15m_spans:
+            for derived_htf in _SCANNER_15M_DERIVED_HTFS:
+                await self._clear_provider_gap_intervals_locked(
+                    StorageDatasetKey("topstepx", c_state.live_mode, cid, derived_htf),
+                    complete_15m_spans,
+                    expected_gen=expected_gen,
+                )
         defective_15m_ranges = [
             (cov.start_ts, cov.end_ts)
             for cov in cov_15m

@@ -523,7 +523,8 @@ def format_bt7h_telegram_message(
     header_symbol = (
         clean_symbol if clean_symbol and clean_symbol != clean_contract else clean_contract
     )
-    mode_label = "LIVE" if live_mode else "SIM"
+    _ = live_mode
+    mode_label = "LIVE"
     zone_label = f"BT_7H_{zone.kind}"
     case_icon = _CASE_COLOR_ICONS.get(case_type, "⚪")
 

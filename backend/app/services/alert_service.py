@@ -68,6 +68,30 @@ from app.topstep.auth import TopstepAuthService
 logger = logging.getLogger("topstep_chart.alert_service")
 
 
+def _subtract_spans(
+    spans: Sequence[tuple[int, int]],
+    exclusions: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtract excluded [start, end) spans from base [start, end) spans."""
+    result = [(s, e) for s, e in spans if s < e]
+    for ex_s, ex_e in exclusions:
+        if ex_s >= ex_e:
+            continue
+        next_spans: list[tuple[int, int]] = []
+        for cur_s, cur_e in result:
+            if ex_e <= cur_s or ex_s >= cur_e:
+                next_spans.append((cur_s, cur_e))
+            else:
+                if cur_s < ex_s:
+                    next_spans.append((cur_s, ex_s))
+                if ex_e < cur_e:
+                    next_spans.append((ex_e, cur_e))
+        result = next_spans
+        if not result:
+            break
+    return result
+
+
 class TelegramNotConfiguredError(RuntimeError):
     """Raised when a manual Telegram test alert is requested without bot configuration."""
 
@@ -266,16 +290,23 @@ class AlertService:
         end_ts: int,
         timeframes: Sequence[str],
     ) -> bool:
+        key_15m = StorageDatasetKey("topstepx", live_mode, contract_id, "15m")
         for tf in timeframes:
             key = StorageDatasetKey("topstepx", live_mode, contract_id, tf)
             cov_rows = await self._sqlite.get_coverage_intervals(key)
-            if any(
-                cov.status in DEFECTIVE_COVERAGE_STATUSES
-                and cov.start_ts < end_ts
-                and cov.end_ts > start_ts
-                for cov in cov_rows
-            ):
-                return True
+            for cov in cov_rows:
+                if (
+                    cov.status not in DEFECTIVE_COVERAGE_STATUSES
+                    or cov.start_ts >= end_ts
+                    or cov.end_ts <= start_ts
+                ):
+                    continue
+                if cov.status in ("CORRUPTED", "TRUNCATED") or tf == "15m":
+                    return True
+                ov_start = max(cov.start_ts, start_ts)
+                ov_end = min(cov.end_ts, end_ts)
+                if not await self._sqlite.is_interval_complete(key_15m, ov_start, ov_end):
+                    return True
         return False
 
     async def _read_clean_closed_bars(
@@ -323,13 +354,55 @@ class AlertService:
         merged: dict[int, OHLCVBar] = {}
         flags: dict[str, Any] = {}
         key_target = StorageDatasetKey("topstepx", live_mode, contract_id, target_tf)
-        direct_bars, target_defective_ranges = await self._read_clean_closed_bars(
-            key_target,
-            root_symbol=root_symbol,
-            trigger_close_utc=trigger_close_utc,
-            limit=direct_limit,
-        )
-        if target_defective_ranges:
+        cov_target = await self._sqlite.get_coverage_intervals(key_target)
+        hard_target_defective = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_target
+            if cov.status in ("CORRUPTED", "TRUNCATED")
+        ]
+        pgap_target = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_target
+            if cov.status == "PROVIDER_GAP"
+        ]
+        all_target_defective = hard_target_defective + pgap_target
+
+        if self._parquet is not None:
+            raw_direct = await self._parquet.read_bars(
+                key_target,
+                end_ts=trigger_close_utc,
+                include_provisional=False,
+                limit=direct_limit,
+            )
+            direct_bars = filter_clean_closed_bars(
+                raw_direct,
+                timeframe=target_tf,
+                root_symbol=root_symbol,
+                horizon_close_utc=trigger_close_utc,
+                defective_ranges=all_target_defective,
+            )
+        else:
+            direct_bars = []
+
+        if (
+            pgap_target
+            and target_tf in ("45m", "135m", "405m")
+            and "15m" in fallback_sources
+        ):
+            key_15m = StorageDatasetKey("topstepx", live_mode, contract_id, "15m")
+            cov_15m = await self._sqlite.get_coverage_intervals(key_15m)
+            complete_15m = [
+                (c.start_ts, c.end_ts)
+                for c in cov_15m
+                if c.status == "COMPLETE" and c.start_ts < c.end_ts
+            ]
+            effective_target_defective = hard_target_defective + _subtract_spans(
+                pgap_target, complete_15m
+            )
+        else:
+            effective_target_defective = all_target_defective
+
+        if effective_target_defective:
             flags[f"defective_{target_tf}_coverage"] = True
 
         # Always merge lowest-to-highest fidelity complete buckets underneath direct bars so
@@ -346,6 +419,9 @@ class AlertService:
                 flags[f"defective_{src_tf}_for_{target_tf}"] = True
             if not src_bars:
                 continue
+            defective_for_src = (
+                effective_target_defective if src_tf == "15m" else all_target_defective
+            )
             resampled = await asyncio.to_thread(
                 resample_complete_buckets,
                 src_bars,
@@ -353,7 +429,7 @@ class AlertService:
                 target_tf=target_tf,
                 root_symbol=root_symbol,
                 horizon_close_utc=trigger_close_utc,
-                defective_target_ranges=target_defective_ranges,
+                defective_target_ranges=defective_for_src,
             )
             for bar in resampled:
                 merged[bar.time] = bar
@@ -361,7 +437,7 @@ class AlertService:
         for bar in direct_bars:
             merged[bar.time] = bar
 
-        return [merged[ts] for ts in sorted(merged)], flags, target_defective_ranges
+        return [merged[ts] for ts in sorted(merged)], flags, effective_target_defective
 
     @staticmethod
     def _compute_contiguous_bt7h_zones(

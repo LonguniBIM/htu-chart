@@ -1101,10 +1101,10 @@ def _assert_test_alert_preview_format(
     utc_sec: int,
     live_mode: bool,
 ) -> None:
-    mode_label = "LIVE" if live_mode else "SIM"
+    _ = live_mode
     expected_lines = [
         "🧪 <b>[TEST FORMAT]</b> TopstepX Chart Terminal: Telegram test alert OK",
-        f"🤖 <b>[{mode_label}] MES · BT_7H_LOW</b>",
+        "🤖 <b>[LIVE] MES · BT_7H_LOW</b>",
         "🔴 CASE_1_SUPER_REVERSE · <code>CON.F.US.MES.Z26</code>",
         "",
         "🎯 <b>ZONE (135m Close: 7392.75)</b>",
