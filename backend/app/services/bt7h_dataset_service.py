@@ -24,6 +24,7 @@ from app.engine.bt7h import (
     BT7H_CALCULATION_VERSION,
     BT7HState,
     BT7HZone,
+    eligible_bt7h_break_zones_for_ltf_bar,
     eligible_bt7h_zones_for_ltf_bar,
     step_bt7h_state,
 )
@@ -31,9 +32,13 @@ from app.engine.bt7h_signals import (
     BT7H_MTF_TIMEFRAMES,
     BT7H_SESSION_BUCKET_VERSION,
     DEFECTIVE_COVERAGE_STATUSES,
+    BT7HBreakTiming,
+    BT7HCaseType,
     BT7HMtfSnapshot,
     BT7HTfSnapshot,
     bar_intersects_ranges,
+    bt7h_direction_for_case,
+    classify_bt7h_135m_break_case,
     classify_bt7h_135m_case,
     classify_ny_research_session_bucket,
     compute_bt7h_event_id,
@@ -414,10 +419,17 @@ def compute_forward_excursions(
     tick_size: float,
     root_symbol: str | None,
     defective_ranges: Sequence[tuple[int, int]] = (),
+    direction: Literal["LONG", "SHORT"] | None = None,
 ) -> ForwardExcursionOutcome:
     """Compute +1/+3/+6 contiguous open-session forward MFE/MAE in ticks (D-02, F-08)."""
     if zone_kind not in {"HIGH", "LOW"}:
         raise ValueError(f"zone_kind must be 'HIGH' or 'LOW', got {zone_kind!r}")
+    if direction is None:
+        eff_dir: Literal["LONG", "SHORT"] = "LONG" if zone_kind == "LOW" else "SHORT"
+    elif direction in {"LONG", "SHORT"}:
+        eff_dir = direction
+    else:
+        raise ValueError(f"direction must be 'LONG', 'SHORT', or None, got {direction!r}")
     if not isinstance(curr_135m, OHLCVBar) or not curr_135m.is_closed:
         raise ValueError("curr_135m must be a closed OHLCVBar")
     if isinstance(tick_size, bool) or not isinstance(tick_size, (int, float)):
@@ -467,7 +479,7 @@ def compute_forward_excursions(
             window = contiguous_bars[:horizon]
             max_high = max(float(b.high) for b in window)
             min_low = min(float(b.low) for b in window)
-            if zone_kind == "LOW":
+            if eff_dir == "LONG":
                 mfe = max(0.0, (max_high - ref_price) / safe_tick)
                 mae = max(0.0, (ref_price - min_low) / safe_tick)
             else:
@@ -905,8 +917,19 @@ def _evaluate_historical_scan_sync(
             bar_open_utc=curr_135m.time,
             bar_close_utc=trigger_close_utc,
         )
-        candidate_zones = [*active_lows, *active_highs]
-        if not candidate_zones:
+        break_highs, break_lows = eligible_bt7h_break_zones_for_ltf_bar(
+            zones,
+            prev_bar_close_utc=prev_close_utc,
+            bar_open_utc=curr_135m.time,
+            bar_close_utc=trigger_close_utc,
+        )
+        candidates: list[tuple[BT7HZone, BT7HBreakTiming | None]] = [
+            *((z, None) for z in active_lows),
+            *((z, None) for z in active_highs),
+            *break_lows,
+            *break_highs,
+        ]
+        if not candidates:
             continue
 
         curr_open = float(curr_135m.open)
@@ -925,11 +948,18 @@ def _evaluate_historical_scan_sync(
 
         ny_session_bucket = classify_ny_research_session_bucket(trigger_close_utc)
 
-        for zone in candidate_zones:
-            case_type = classify_bt7h_135m_case(zone, prev_135m, curr_135m)
+        for zone, break_timing in candidates:
+            case_type: BT7HCaseType | None
+            if break_timing is None:
+                case_type = classify_bt7h_135m_case(zone, prev_135m, curr_135m)
+            else:
+                case_type = classify_bt7h_135m_break_case(
+                    zone, prev_135m, curr_135m, break_timing=break_timing
+                )
             if case_type is None:
                 continue
 
+            direction = bt7h_direction_for_case(zone.kind, case_type)
             excursions = compute_forward_excursions(
                 zone_kind=zone.kind,
                 curr_135m=curr_135m,
@@ -937,6 +967,7 @@ def _evaluate_historical_scan_sync(
                 tick_size=tick_size,
                 root_symbol=root_symbol,
                 defective_ranges=defective_135_all_ranges,
+                direction=direction,
             )
 
             if zone.kind == "LOW":
@@ -950,6 +981,13 @@ def _evaluate_historical_scan_sync(
 
             event_flags = dict(tf_flags_merged)
             event_flags.update(excursions.quality_flags)
+            if break_timing is not None:
+                event_flags["break_invalidation_timing"] = (
+                    "prev_405m_close"
+                    if case_type == "CASE_5_POST_BREAK"
+                    else "same_405m_close"
+                )
+                event_flags["signal_direction"] = direction
             quality_flags_json = json.dumps(
                 event_flags,
                 sort_keys=True,

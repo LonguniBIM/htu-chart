@@ -3588,3 +3588,189 @@ async def test_historical_scan_evaluates_three_plus_stacked_zones_and_serializes
         assert multi_candle[0]["start_time_utc"] != multi_candle[0]["bar2_time_utc"]
     finally:
         sqlite_store.close()
+
+
+def test_compute_forward_excursions_breakout_direction_polarity() -> None:
+    """Contract: compute_forward_excursions computes MFE/MAE using explicit direction when
+    provided (LOW BREAK -> SHORT, HIGH BREAK -> LONG) while preserving legacy default polarity
+    when direction=None and rejecting invalid direction strings.
+
+    Defect caught: Breakout CASE_5/CASE_6 events scored with REVERSE polarity instead of
+    breakout polarity, or backwards-compatibility regression when direction=None.
+    """
+    t0 = _et_ts(2025, 1, 13, 18, 0)
+    b0 = _bar(t0, 6000.0, 6002.0, 5998.0, 6000.0)
+    # Subsequent bar 1: high 6004.0 (+16 ticks), low 5995.0 (-20 ticks) from ref=6000.0 (tick=0.25)
+    b1_open = bucket_bounds(t0, "135m", root_symbol="MES")[1]
+    b1 = _bar(b1_open, 6000.0, 6004.0, 5995.0, 5996.0)
+
+    # Default (direction=None) on LOW -> LONG: mfe=16, mae=20
+    low_default = compute_forward_excursions(
+        zone_kind="LOW",
+        curr_135m=b0,
+        subsequent_bars_135m=[b1],
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert low_default.horizon_1bar_complete is True
+    assert low_default.mfe_1bar_ticks == pytest.approx(16.0)
+    assert low_default.mae_1bar_ticks == pytest.approx(20.0)
+
+    # LOW BREAK (direction="SHORT"): mfe=(6000-5995)/0.25=20, mae=(6004-6000)/0.25=16
+    low_short = compute_forward_excursions(
+        zone_kind="LOW",
+        curr_135m=b0,
+        subsequent_bars_135m=[b1],
+        tick_size=0.25,
+        root_symbol="MES",
+        direction="SHORT",
+    )
+    assert low_short.horizon_1bar_complete is True
+    assert low_short.mfe_1bar_ticks == pytest.approx(20.0)
+    assert low_short.mae_1bar_ticks == pytest.approx(16.0)
+
+    # HIGH BREAK (direction="LONG"): mfe=(6004-6000)/0.25=16, mae=(6000-5995)/0.25=20
+    high_long = compute_forward_excursions(
+        zone_kind="HIGH",
+        curr_135m=b0,
+        subsequent_bars_135m=[b1],
+        tick_size=0.25,
+        root_symbol="MES",
+        direction="LONG",
+    )
+    assert high_long.horizon_1bar_complete is True
+    assert high_long.mfe_1bar_ticks == pytest.approx(16.0)
+    assert high_long.mae_1bar_ticks == pytest.approx(20.0)
+
+    with pytest.raises(ValueError, match="direction"):
+        compute_forward_excursions(
+            zone_kind="LOW",
+            curr_135m=b0,
+            subsequent_bars_135m=[b1],
+            tick_size=0.25,
+            root_symbol="MES",
+            direction=cast(Any, "SIDEWAYS"),
+        )
+
+
+async def test_bt7h_historical_scan_case5_case6_and_breakout_mfe_mae(tmp_path: Path) -> None:
+    """Contract: Bt7hDatasetService.scan_historical detects CASE_6_CLOSE_BREAK (#3) and
+    CASE_5_POST_BREAK (#1), annotates quality_flags with break_invalidation_timing and
+    signal_direction, scores +1/+3/+6 MFE/MAE using breakout polarity, and supports filtering
+    both break case types via query_bt7h_signal_events.
+
+    Defect caught: Historical scan skipping invalidated zones, computing REVERSE polarity
+    MFE/MAE for break events, or omitting break quality flags.
+    """
+    t0 = _et_ts(2025, 1, 13, 18, 0)
+    cid = "CON.F.US.MES.H25"
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite_store)
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=6, base_price=6000.0)
+        # Bar 0 (Red): [6010 -> 6000], mid_body=6005
+        # Bar 1 (Green): [5995 -> 6015] -> confirms BT_7H_LOW [5995, 6015], mid=6005
+        # Bar 2 (neutral inside): stays above 6005
+        # Bar 3 (Red invalidating): close 5999 < mid 6005 -> invalidates LOW at bar 3 close!
+        # Bar 4..5: stay neutral
+        bars_405m[0] = _bar(bars_405m[0].time, 6010.0, 6012.0, 5998.0, 6000.0)
+        bars_405m[1] = _bar(bars_405m[1].time, 5995.0, 6016.0, 5994.0, 6015.0)
+        bars_405m[2] = _bar(bars_405m[2].time, 6012.0, 6016.0, 6006.0, 6010.0)
+        bars_405m[3] = _bar(bars_405m[3].time, 6010.0, 6011.0, 5997.0, 5999.0)
+        bars_405m[4] = _bar(bars_405m[4].time, 5999.0, 6003.0, 5990.0, 5992.0)
+        bars_405m[5] = _bar(bars_405m[5].time, 5992.0, 5995.0, 5985.0, 5988.0)
+
+        _, b3_end = bucket_bounds(bars_405m[3].time, "405m", root_symbol="MES")
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=24, base_price=6010.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=72, base_price=6010.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=216, base_price=6010.0)
+
+        # Set neutral non-triggering 135m candles before bar 3
+        for idx in range(len(bars_135m)):
+            bars_135m[idx] = _bar(bars_135m[idx].time, 6010.0, 6014.0, 6007.0, 6011.0)
+
+        # Find #3 of bar 3 (close == b3_end) and #1 of bar 4 (open == b3_end)
+        idx_c6 = next(
+            i
+            for i, b in enumerate(bars_135m)
+            if bucket_bounds(b.time, "135m", root_symbol="MES")[1] == b3_end
+        )
+        idx_c5 = idx_c6 + 1
+        assert bars_135m[idx_c5].time == bars_405m[4].time
+
+        # prev before #3 closes below mid (6005): 5999 < 6005
+        bars_135m[idx_c6 - 1] = _bar(bars_135m[idx_c6 - 1].time, 6010.0, 6011.0, 5997.0, 5999.0)
+        # #3 (CLOSE_BREAK): open 5998 <= 6005, close 6002 > open and < 6005, high 6003 >= bot 5995
+        bars_135m[idx_c6] = _bar(bars_135m[idx_c6].time, 5998.0, 6003.0, 5997.0, 6002.0)
+        # #1 (POST_BREAK): open 6001 <= 6005, close 6005 > open and <= 6005, high 6005 >= bot 5995
+        bars_135m[idx_c5] = _bar(bars_135m[idx_c5].time, 6001.0, 6005.0, 6000.0, 6005.0)
+        # Forward bars after #1 for MFE/MAE check (tick=0.25):
+        # idx_c5+1 (135m #2 of bar4): high 6006.0, low 5997.0
+        # For CASE_6 at idx_c6 (ref=6002.0, SHORT):
+        #   +1 [idx_c5]: min_low=6000 -> MFE=(6002-6000)/0.25=8.0, MAE=(6005-6002)/0.25=12.0
+        bars_135m[idx_c5 + 1] = _bar(bars_135m[idx_c5 + 1].time, 6004.0, 6006.0, 5997.0, 5998.0)
+        bars_135m[idx_c5 + 2] = _bar(bars_135m[idx_c5 + 2].time, 5998.0, 6001.0, 5991.0, 5992.0)
+        for k in range(idx_c5 + 3, len(bars_135m)):
+            bars_135m[k] = _bar(bars_135m[k].time, 5992.0, 5994.0, 5989.0, 5990.0)
+
+        now_ts = bars_135m[-1].time + 9000
+        for tf, seq in (
+            ("15m", bars_15m),
+            ("45m", bars_45m),
+            ("135m", bars_135m),
+            ("405m", bars_405m),
+        ):
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, tf),
+                seq,
+                root_symbol="MES",
+                now_utc=now_ts,
+            )
+
+        svc = Bt7hDatasetService(
+            Settings(app_password_hash=TEST_PASSWORD_HASH, data_dir=tmp_path),
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+        )
+        scan_res = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=bars_135m[idx_c6].time,
+            end_ts=bars_135m[idx_c5].time + 1,
+        )
+        assert scan_res["events_detected"] == 2
+        assert scan_res["events_inserted"] == 2
+
+        c6_page = await svc.query_events(
+            contract_id=cid, live_mode=False, case_type="CASE_6_CLOSE_BREAK"
+        )
+        c5_page = await svc.query_events(
+            contract_id=cid, live_mode=False, case_type="CASE_5_POST_BREAK"
+        )
+        assert c6_page.total_count == 1
+        assert c5_page.total_count == 1
+
+        c6 = c6_page.items[0]
+        c5 = c5_page.items[0]
+        assert c6.zone_kind == "LOW"
+        assert c6.bar_135m_time_utc == bars_135m[idx_c6].time
+        assert json.loads(c6.quality_flags_json)["break_invalidation_timing"] == "same_405m_close"
+        assert json.loads(c6.quality_flags_json)["signal_direction"] == "SHORT"
+        assert c6.mfe_1bar_ticks == pytest.approx(8.0)
+        assert c6.mae_1bar_ticks == pytest.approx(12.0)
+
+        assert c5.zone_kind == "LOW"
+        assert c5.bar_135m_time_utc == bars_135m[idx_c5].time
+        assert json.loads(c5.quality_flags_json)["break_invalidation_timing"] == "prev_405m_close"
+        assert json.loads(c5.quality_flags_json)["signal_direction"] == "SHORT"
+        # For CASE_5 at idx_c5 (ref=6005.0, SHORT):
+        # +1 [idx_c5+1]: min_low=5997.0 -> MFE=(6005-5997)/0.25=32.0, max_high=6006 -> MAE=4.0
+        # +3 [idx_c5+1..+3]: min_low=5989.0 -> MFE=(6005-5989)/0.25=64.0, max_high=6006 -> MAE=4.0
+        assert c5.mfe_1bar_ticks == pytest.approx(32.0)
+        assert c5.mae_1bar_ticks == pytest.approx(4.0)
+        assert c5.mfe_3bar_ticks == pytest.approx(64.0)
+        assert c5.mae_3bar_ticks == pytest.approx(4.0)
+    finally:
+        sqlite_store.close()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 from datetime import datetime
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -17,7 +17,10 @@ from app.engine.bt7h_signals import (
     BT7HMtfSnapshot,
     BT7HTfSnapshot,
     _matching_bt7h_135m_cases,
+    bt7h_claim_group_for_case,
+    bt7h_direction_for_case,
     build_mtf_feature_snapshot,
+    classify_bt7h_135m_break_case,
     classify_bt7h_135m_case,
     classify_ny_research_session_bucket,
     compute_bt7h_event_id,
@@ -1154,3 +1157,247 @@ def test_telegram_tm_table_open_right_no_jagged_border_red_repro() -> None:
         expected_val_w=9,
         expected_suffixes=("│  🔴", "│  🔴", "│  🟢", "│  🟢"),
     )
+
+
+def test_bt7h_claim_group_and_direction_helpers() -> None:
+    """Contract: bt7h_claim_group_for_case partitions CASE_1..4 into REVERSE and CASE_5..6
+    into BREAK, and bt7h_direction_for_case inverts polarity on BREAK vs REVERSE.
+
+    Defect caught: Breakout signals mapped to REVERSE claim group or inverted trade direction.
+    """
+    for rev_case in (
+        "CASE_1_SUPER_REVERSE",
+        "CASE_2_STRONG_REVERSE",
+        "CASE_3_MEDIUM_REVERSE",
+        "CASE_4_WEAK_REVERSE",
+    ):
+        c = cast(BT7HCaseType, rev_case)
+        assert bt7h_claim_group_for_case(c) == "REVERSE"
+        assert bt7h_direction_for_case("LOW", c) == "LONG"
+        assert bt7h_direction_for_case("HIGH", c) == "SHORT"
+
+    for brk_case in ("CASE_5_POST_BREAK", "CASE_6_CLOSE_BREAK"):
+        c = cast(BT7HCaseType, brk_case)
+        assert bt7h_claim_group_for_case(c) == "BREAK"
+        assert bt7h_direction_for_case("LOW", c) == "SHORT"
+        assert bt7h_direction_for_case("HIGH", c) == "LONG"
+
+    with pytest.raises(ValueError, match="Unsupported case_type"):
+        bt7h_claim_group_for_case(cast(BT7HCaseType, "CASE_99_BOGUS"))
+    with pytest.raises(ValueError, match="Unsupported zone_kind"):
+        bt7h_direction_for_case(cast(Literal["HIGH", "LOW"], "MID"), "CASE_5_POST_BREAK")
+
+
+def test_classify_bt7h_135m_break_case_truth_table_and_symmetry() -> None:
+    """Contract: classify_bt7h_135m_break_case enforces zone proximity (curr_high >= bot for
+    LOW, curr_low <= top for HIGH), strict CLOSE_BREAK close inequality (curr_close < mid vs
+    curr_close > mid), inclusive POST_BREAK mid equality, and exact LOW<->HIGH mirror symmetry.
+
+    Defect caught: Far-outside candles triggering false break alerts, CLOSE_BREAK accepting
+    curr_close == mid, or broken HIGH mirror symmetry.
+    """
+    # LOW zone: [5990, 6010], mid = 6000
+    low_zone = _sample_zone("LOW", mid=6000.0)
+    # HIGH mirror zone: [5990, 6010], mid = 6000
+    high_zone = _sample_zone("HIGH", mid=6000.0)
+    t0 = _et_ts(2025, 1, 13, 18, 0)
+    t1 = t0 + 8_100
+
+    # LOW: weak bullish pullback inside/touching zone, prev_close < 6000, open <= 6000, close > open
+    prev_below = _bar(t0, 5995.0, 5999.0, 5990.0, 5994.0)
+    curr_touch_eq_mid = _bar(t1, 5994.0, 6000.0, 5993.0, 6000.0)
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_touch_eq_mid, break_timing="POST_BREAK"
+        )
+        == "CASE_5_POST_BREAK"
+    )
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_touch_eq_mid, break_timing="CLOSE_BREAK"
+        )
+        is None
+    )
+
+    curr_close_below_mid = _bar(t1, 5992.0, 5999.0, 5991.0, 5998.0)
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_close_below_mid, break_timing="CLOSE_BREAK"
+        )
+        == "CASE_6_CLOSE_BREAK"
+    )
+
+    # Exact boundary curr_high == zone.bot (5990) passes; curr_high=5989.75 < 5990 rejected
+    curr_exact_bot = _bar(t1, 5985.0, 5990.0, 5984.0, 5989.0)
+    curr_far_below = _bar(t1, 5985.0, 5989.75, 5984.0, 5989.0)
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_exact_bot, break_timing="POST_BREAK"
+        )
+        == "CASE_5_POST_BREAK"
+    )
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_far_below, break_timing="POST_BREAK"
+        )
+        is None
+    )
+
+    # Non-bullish or close > mid rejected
+    curr_bear = _bar(t1, 5996.0, 5997.0, 5992.0, 5994.0)
+    curr_reclaim = _bar(t1, 5994.0, 6002.0, 5993.0, 6001.0)
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_bear, break_timing="POST_BREAK"
+        )
+        is None
+    )
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_reclaim, break_timing="POST_BREAK"
+        )
+        is None
+    )
+
+    # Exact HIGH mirror: reflection x -> 2*6000 - x, high <-> low
+    def _mirror(bar: OHLCVBar) -> OHLCVBar:
+        m2 = 2.0 * 6000.0
+        return _bar(
+            bar.time,
+            m2 - bar.open,
+            m2 - bar.low,
+            m2 - bar.high,
+            m2 - bar.close,
+            is_closed=bar.is_closed,
+        )
+
+    for cand in (
+        curr_touch_eq_mid,
+        curr_close_below_mid,
+        curr_exact_bot,
+        curr_far_below,
+        curr_bear,
+        curr_reclaim,
+    ):
+        for timing in ("POST_BREAK", "CLOSE_BREAK"):
+            low_res = classify_bt7h_135m_break_case(
+                low_zone, prev_below, cand, break_timing=cast(Any, timing)
+            )
+            high_res = classify_bt7h_135m_break_case(
+                high_zone,
+                _mirror(prev_below),
+                _mirror(cand),
+                break_timing=cast(Any, timing),
+            )
+            assert high_res == low_res
+
+    # Unclosed bar -> None; invalid break_timing or non-increasing times -> ValueError
+    unclosed = _bar(t1, 5992.0, 5999.0, 5991.0, 5998.0, is_closed=False)
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, unclosed, break_timing="POST_BREAK"
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="break_timing"):
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_close_below_mid, break_timing=cast(Any, "INVALID")
+        )
+    with pytest.raises(ValueError, match="strictly <"):
+        classify_bt7h_135m_break_case(
+            low_zone, curr_close_below_mid, prev_below, break_timing="POST_BREAK"
+        )
+
+
+def test_format_bt7h_telegram_message_case5_and_case6_formatting() -> None:
+    """Contract: format_bt7h_telegram_message renders CASE_5_POST_BREAK (🟣) and
+    CASE_6_CLOSE_BREAK (⚡) with trade direction and '(405m INVALIDATED)' on line 2 while
+    keeping CASE_1..4 line 2 unchanged.
+
+    Defect caught: Missing breakout direction / invalidation status on Telegram line 2 or
+    regression in CASE_1..4 formatting.
+    """
+    trigger_close_utc = _et_ts(2025, 1, 14, 11, 45)
+    curr = _bar(trigger_close_utc - 8_100, 5992.0, 5999.0, 5991.0, 5998.0)
+
+    def _tf_snap(
+        tf: str,
+        tm_dir: Literal["BULL", "BEAR"],
+        tm_value: float,
+    ) -> BT7HTfSnapshot:
+        return BT7HTfSnapshot(
+            timeframe=tf,
+            tm_value=tm_value,
+            tm_dir=tm_dir,
+            tm_dist_ticks=None,
+            tm_bars_since_flip=None,
+            cci_20=None,
+            atr_5=None,
+            volume=None,
+            vol_sma20=None,
+            vol_ratio=None,
+            bar_dir=None,
+            source_bar_close_utc=None,
+        )
+
+    snap = BT7HMtfSnapshot(
+        by_timeframe={
+            "15m": _tf_snap("15m", "BEAR", 6002.0),
+            "45m": _tf_snap("45m", "BEAR", 6005.0),
+            "135m": _tf_snap("135m", "BEAR", 6010.0),
+            "405m": _tf_snap("405m", "BEAR", 6015.0),
+        },
+        zone_width_ticks=80.0,
+        sweep_depth_ticks=0.0,
+        wick_ratio=0.1,
+        body_ratio=0.75,
+        ny_session_bucket="NY_RTH",
+        session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+        quality_flags={},
+        quality_flags_json="{}",
+    )
+    low_zone = _sample_zone("LOW", mid=6000.0)
+    high_zone = _sample_zone("HIGH", mid=6000.0)
+
+    msg_c5_low = format_bt7h_telegram_message(
+        event_id="bt7h-evt-c5-low",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=low_zone,
+        case_type="CASE_5_POST_BREAK",
+        curr_135m=curr,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=snap,
+    )
+    assert msg_c5_low.splitlines()[1] == (
+        "🟣 CASE_5_POST_BREAK · SHORT (405m INVALIDATED) · <code>CON.F.US.MES.Z26</code>"
+    )
+
+    msg_c6_high = format_bt7h_telegram_message(
+        event_id="bt7h-evt-c6-high",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=high_zone,
+        case_type="CASE_6_CLOSE_BREAK",
+        curr_135m=curr,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=snap,
+    )
+    assert msg_c6_high.splitlines()[1] == (
+        "⚡ CASE_6_CLOSE_BREAK · LONG (405m INVALIDATED) · <code>CON.F.US.MES.Z26</code>"
+    )
+
+    msg_c1 = format_bt7h_telegram_message(
+        event_id="bt7h-evt-c1",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=low_zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=curr,
+        trigger_close_utc=trigger_close_utc,
+        snapshot=snap,
+    )
+    assert msg_c1.splitlines()[1] == "🔴 CASE_1_SUPER_REVERSE · <code>CON.F.US.MES.Z26</code>"

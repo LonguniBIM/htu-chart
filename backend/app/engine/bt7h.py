@@ -549,6 +549,53 @@ def eligible_bt7h_zones_for_ltf_bar(
     return active_highs, active_lows
 
 
+def eligible_bt7h_break_zones_for_ltf_bar(
+    zones: Sequence[BT7HZone],
+    *,
+    prev_bar_close_utc: int,
+    bar_open_utc: int,
+    bar_close_utc: int,
+) -> tuple[
+    list[tuple[BT7HZone, Literal["POST_BREAK", "CLOSE_BREAK"]]],
+    list[tuple[BT7HZone, Literal["POST_BREAK", "CLOSE_BREAK"]]],
+]:
+    """Return break zones freshly invalidated at prev_bar_close_utc or bar_close_utc."""
+    if isinstance(prev_bar_close_utc, bool) or not isinstance(prev_bar_close_utc, int):
+        raise ValueError("prev_bar_close_utc must be an integer Unix timestamp")
+    if isinstance(bar_open_utc, bool) or not isinstance(bar_open_utc, int):
+        raise ValueError("bar_open_utc must be an integer Unix timestamp")
+    if isinstance(bar_close_utc, bool) or not isinstance(bar_close_utc, int):
+        raise ValueError("bar_close_utc must be an integer Unix timestamp")
+    if not (prev_bar_close_utc <= bar_open_utc < bar_close_utc):
+        raise ValueError(
+            "Timestamps must satisfy prev_bar_close_utc <= bar_open_utc < bar_close_utc: "
+            f"{prev_bar_close_utc}, {bar_open_utc}, {bar_close_utc}"
+        )
+
+    break_highs: list[tuple[BT7HZone, Literal["POST_BREAK", "CLOSE_BREAK"]]] = []
+    break_lows: list[tuple[BT7HZone, Literal["POST_BREAK", "CLOSE_BREAK"]]] = []
+    for zone in zones:
+        if zone.activated_at_close_utc > bar_open_utc:
+            continue
+        inv = zone.invalidated_at_close_utc
+        if inv is None or zone.activated_at_close_utc >= inv:
+            continue
+        if inv == prev_bar_close_utc:
+            timing: Literal["POST_BREAK", "CLOSE_BREAK"] = "POST_BREAK"
+        elif inv == bar_close_utc:
+            timing = "CLOSE_BREAK"
+        else:
+            continue
+        if zone.kind == "HIGH":
+            break_highs.append((zone, timing))
+        else:
+            break_lows.append((zone, timing))
+
+    break_highs.sort(key=lambda item: (item[0].activated_at_close_utc, item[0].zone_id))
+    break_lows.sort(key=lambda item: (item[0].activated_at_close_utc, item[0].zone_id))
+    return break_highs, break_lows
+
+
 def _select_active_zones_for_side(
     side_zones: Sequence[BT7HZone],
     *,
@@ -564,25 +611,29 @@ def _select_active_zones_for_side(
             key=lambda z: (-z.activated_at_close_utc, z.zone_id),
         )[:max_active_per_side]
 
+    containing = sorted(
+        (z for z in side_zones if z.bot <= reference_price <= z.top),
+        key=lambda z: (abs(z.mid - reference_price), -z.activated_at_close_utc, z.zone_id),
+    )
     if kind == "HIGH":
         primary = sorted(
-            (z for z in side_zones if z.mid >= reference_price),
+            (z for z in side_zones if z.bot > reference_price),
             key=lambda z: (z.mid - reference_price, -z.activated_at_close_utc, z.zone_id),
         )
         fallback = sorted(
-            (z for z in side_zones if z.mid < reference_price),
+            (z for z in side_zones if z.top < reference_price),
             key=lambda z: (reference_price - z.mid, -z.activated_at_close_utc, z.zone_id),
         )
     else:
         primary = sorted(
-            (z for z in side_zones if z.mid <= reference_price),
+            (z for z in side_zones if z.top < reference_price),
             key=lambda z: (reference_price - z.mid, -z.activated_at_close_utc, z.zone_id),
         )
         fallback = sorted(
-            (z for z in side_zones if z.mid > reference_price),
+            (z for z in side_zones if z.bot > reference_price),
             key=lambda z: (z.mid - reference_price, -z.activated_at_close_utc, z.zone_id),
         )
-    return (primary + fallback)[:max_active_per_side]
+    return (containing + primary + fallback)[:max_active_per_side]
 
 
 def bt7h_zones_to_overlay_boxes(

@@ -19,8 +19,10 @@ from app.engine.bt7h import BT7HZone
 from app.engine.bt7h_signals import (
     BT7H_MTF_TIMEFRAMES,
     BT7HCaseType,
+    BT7HClaimGroup,
     BT7HMtfSnapshot,
     BT7HSessionBucket,
+    bt7h_claim_group_for_case,
 )
 from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
@@ -35,8 +37,11 @@ _VALID_BT7H_CASE_TYPES = frozenset(
         "CASE_2_STRONG_REVERSE",
         "CASE_3_MEDIUM_REVERSE",
         "CASE_4_WEAK_REVERSE",
+        "CASE_5_POST_BREAK",
+        "CASE_6_CLOSE_BREAK",
     }
 )
+_VALID_BT7H_CLAIM_GROUPS = frozenset({"REVERSE", "BREAK"})
 _VALID_BT7H_ZONE_KINDS = frozenset({"HIGH", "LOW"})
 _VALID_BT7H_SESSION_BUCKETS = frozenset({"ASIA", "LONDON", "NY_RTH", "NY_PM"})
 BT7H_EXPORT_MAX_LIMIT = 10_000
@@ -194,7 +199,7 @@ class EnqueueAlertResult:
 
 @dataclass(frozen=True)
 class Bt7hZoneClaimRecord:
-    """Durable 1st-per-zone Telegram alert reservation record (F-04, D-01)."""
+    """Durable 1st-per-zone-and-claim-group Telegram alert reservation record (F-04, D-01)."""
 
     id: int
     provider: str
@@ -207,6 +212,7 @@ class Bt7hZoneClaimRecord:
     first_bar_135m_time_utc: int
     outbox_id: int | None
     claimed_at_utc: int
+    claim_group: BT7HClaimGroup = "REVERSE"
 
 
 @dataclass(frozen=True)
@@ -580,255 +586,124 @@ class SqliteStore:
                 self._conn.close()
                 self._conn = None
 
-    def _ensure_conn_locked(self) -> sqlite3.Connection:
-        if self._conn is not None:
-            return self._conn
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS datasets (
-                provider TEXT NOT NULL,
-                live_mode INTEGER NOT NULL,
-                contract_id TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                root_symbol TEXT,
-                parquet_rel_path TEXT NOT NULL,
-                row_count INTEGER NOT NULL,
-                min_bar_time INTEGER,
-                max_bar_time INTEGER,
-                last_closed_bar_time INTEGER,
-                updated_at_utc INTEGER NOT NULL,
-                PRIMARY KEY (provider, live_mode, contract_id, timeframe)
-            );
+    _BT7H_CLAIMS_SELECT_BY_KEY_SQL = """
+        SELECT id, provider, live_mode, contract_id, calculation_version,
+               zone_id, claim_group, zone_kind, first_event_id,
+               first_bar_135m_time_utc, outbox_id, claimed_at_utc
+        FROM bt7h_zone_alert_claims
+        WHERE provider = ? AND live_mode = ? AND contract_id = ?
+          AND calculation_version = ? AND zone_id = ? AND claim_group = ?
+    """
+    _BT7H_CLAIMS_SELECT_BY_ID_SQL = """
+        SELECT id, provider, live_mode, contract_id, calculation_version,
+               zone_id, claim_group, zone_kind, first_event_id,
+               first_bar_135m_time_utc, outbox_id, claimed_at_utc
+        FROM bt7h_zone_alert_claims
+        WHERE id = ?
+    """
+    _BT7H_EVENTS_MIGRATION_COPY_SQL = """
+        INSERT INTO bt7h_signal_events__new (
+            id, event_id, provider, live_mode, symbol, contract_id, calculation_version,
+            zone_id, zone_kind, zone_start_time_utc, zone_activated_at_close_utc,
+            zone_bot, zone_mid, zone_top, zone_width_ticks,
+            bar_135m_time_utc, bar_135m_close_utc,
+            session_bucket_version, ny_session_bucket, case_type,
+            is_first_in_zone, observed_live, observed_historical,
+            outbox_id, quality_flags_json,
+            bar_open, bar_high, bar_low, bar_close, bar_volume,
+            sweep_depth_ticks, wick_ratio, body_ratio,
+            tm_15m_value, tm_15m_dir, tm_15m_dist_ticks, tm_15m_bars_since_flip,
+            cci_15m, atr_15m, vol_15m, vol_sma20_15m, vol_ratio_15m,
+            bar_15m_dir, source_15m_bar_close_utc,
+            tm_45m_value, tm_45m_dir, tm_45m_dist_ticks, tm_45m_bars_since_flip,
+            cci_45m, atr_45m, vol_45m, vol_sma20_45m, vol_ratio_45m,
+            bar_45m_dir, source_45m_bar_close_utc,
+            tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
+            cci_135m, atr_135m, vol_135m, vol_sma20_135m, vol_ratio_135m,
+            bar_135m_dir, source_135m_bar_close_utc,
+            tm_405m_value, tm_405m_dir, tm_405m_dist_ticks, tm_405m_bars_since_flip,
+            cci_405m, atr_405m, vol_405m, vol_sma20_405m, vol_ratio_405m,
+            bar_405m_dir, source_405m_bar_close_utc,
+            mfe_1bar_ticks, mae_1bar_ticks, horizon_1bar_complete,
+            mfe_3bar_ticks, mae_3bar_ticks, horizon_3bar_complete,
+            mfe_6bar_ticks, mae_6bar_ticks, horizon_6bar_complete,
+            created_at_utc, updated_at_utc
+        )
+        SELECT
+            id, event_id, provider, live_mode, symbol, contract_id, calculation_version,
+            zone_id, zone_kind, zone_start_time_utc, zone_activated_at_close_utc,
+            zone_bot, zone_mid, zone_top, zone_width_ticks,
+            bar_135m_time_utc, bar_135m_close_utc,
+            session_bucket_version, ny_session_bucket, case_type,
+            is_first_in_zone, observed_live, observed_historical,
+            outbox_id, quality_flags_json,
+            bar_open, bar_high, bar_low, bar_close, bar_volume,
+            sweep_depth_ticks, wick_ratio, body_ratio,
+            tm_15m_value, tm_15m_dir, tm_15m_dist_ticks, tm_15m_bars_since_flip,
+            cci_15m, atr_15m, vol_15m, vol_sma20_15m, vol_ratio_15m,
+            bar_15m_dir, source_15m_bar_close_utc,
+            tm_45m_value, tm_45m_dir, tm_45m_dist_ticks, tm_45m_bars_since_flip,
+            cci_45m, atr_45m, vol_45m, vol_sma20_45m, vol_ratio_45m,
+            bar_45m_dir, source_45m_bar_close_utc,
+            tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
+            cci_135m, atr_135m, vol_135m, vol_sma20_135m, vol_ratio_135m,
+            bar_135m_dir, source_135m_bar_close_utc,
+            tm_405m_value, tm_405m_dir, tm_405m_dist_ticks, tm_405m_bars_since_flip,
+            cci_405m, atr_405m, vol_405m, vol_sma20_405m, vol_ratio_405m,
+            bar_405m_dir, source_405m_bar_close_utc,
+            mfe_1bar_ticks, mae_1bar_ticks, horizon_1bar_complete,
+            mfe_3bar_ticks, mae_3bar_ticks, horizon_3bar_complete,
+            mfe_6bar_ticks, mae_6bar_ticks, horizon_6bar_complete,
+            created_at_utc, updated_at_utc
+        FROM bt7h_signal_events
+    """
 
-            CREATE TABLE IF NOT EXISTS coverage_intervals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                provider TEXT NOT NULL,
-                live_mode INTEGER NOT NULL,
-                contract_id TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                start_ts INTEGER NOT NULL,
-                end_ts INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                quarantined_count INTEGER NOT NULL DEFAULT 0,
-                truncated INTEGER NOT NULL DEFAULT 0,
-                provider_gap INTEGER NOT NULL DEFAULT 0,
-                updated_at_utc INTEGER NOT NULL
-            );
+    _BT7H_EVENTS_INDEX_SQLS = (
+        """
+        CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_lookup
+            ON bt7h_signal_events (symbol, contract_id, bar_135m_time_utc DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_zone
+            ON bt7h_signal_events (
+                provider, live_mode, contract_id, calculation_version, zone_id
+            )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_outbox_id
+            ON bt7h_signal_events (outbox_id)
+            WHERE outbox_id IS NOT NULL
+        """,
+    )
 
-            CREATE INDEX IF NOT EXISTS idx_coverage_key
-                ON coverage_intervals (provider, live_mode, contract_id, timeframe, start_ts);
-
-            CREATE TABLE IF NOT EXISTS data_quality_issues (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                provider TEXT NOT NULL,
-                live_mode INTEGER NOT NULL,
-                contract_id TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                bar_time INTEGER,
-                interval_start INTEGER,
-                interval_end INTEGER,
-                issue_code TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                raw_payload TEXT NOT NULL,
-                created_at_utc INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_quality_key
-                ON data_quality_issues (
-                    provider, live_mode, contract_id, timeframe, created_at_utc
-                );
-
-            CREATE TABLE IF NOT EXISTS feed_watermarks (
-                provider TEXT NOT NULL,
-                live_mode INTEGER NOT NULL,
-                contract_id TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                last_closed_bar_time INTEGER NOT NULL,
-                updated_at_utc INTEGER NOT NULL,
-                PRIMARY KEY (provider, live_mode, contract_id, timeframe)
-            );
-
-            CREATE TABLE IF NOT EXISTS alert_outbox (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                strategy_id TEXT NOT NULL,
-                strategy_version TEXT NOT NULL,
-                live_mode INTEGER NOT NULL,
-                contract_id TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                bar_time INTEGER NOT NULL,
-                direction TEXT NOT NULL,
-                alert_kind TEXT NOT NULL DEFAULT 'ENTRY',
-                payload_text TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (
-                    status IN ('PENDING', 'DELIVERED', 'EXPIRED', 'FAILED')
-                ),
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL DEFAULT 4,
-                created_at_utc INTEGER NOT NULL,
-                expires_at_utc INTEGER NOT NULL,
-                next_attempt_at_utc INTEGER NOT NULL,
-                delivered_at_utc INTEGER,
-                updated_at_utc INTEGER NOT NULL,
-                last_error TEXT,
-                UNIQUE (
-                    strategy_id,
-                    strategy_version,
-                    live_mode,
-                    contract_id,
-                    timeframe,
-                    bar_time,
-                    direction
-                )
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_alert_outbox_status_next
-                ON alert_outbox (status, next_attempt_at_utc, id);
-
-            CREATE TABLE IF NOT EXISTS layouts (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                template_id TEXT NOT NULL,
-                panes_json TEXT NOT NULL,
-                sync_config_json TEXT NOT NULL,
-                is_default INTEGER NOT NULL DEFAULT 0,
-                created_at_utc INTEGER NOT NULL,
-                updated_at_utc INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_layouts_default_created
-                ON layouts (is_default DESC, created_at_utc ASC, id ASC);
-
-            CREATE TABLE IF NOT EXISTS drawing_scopes (
-                symbol TEXT NOT NULL,
-                contract_id TEXT NOT NULL,
-                pane_id TEXT NOT NULL,
-                scope_revision INTEGER NOT NULL DEFAULT 0,
-                undo_cursor INTEGER NOT NULL DEFAULT 0,
-                max_seq INTEGER NOT NULL DEFAULT 0,
-                updated_at_utc INTEGER NOT NULL,
-                PRIMARY KEY (symbol, contract_id, pane_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS drawings (
-                symbol TEXT NOT NULL,
-                contract_id TEXT NOT NULL,
-                pane_id TEXT NOT NULL,
-                id TEXT NOT NULL,
-                revision INTEGER NOT NULL,
-                drawing_type TEXT NOT NULL,
-                created_by TEXT NOT NULL CHECK (created_by IN ('user', 'agent')),
-                source_bar_refs_json TEXT NOT NULL,
-                coordinates_json TEXT NOT NULL,
-                style_json TEXT NOT NULL,
-                metadata_json TEXT NOT NULL,
-                created_at_utc INTEGER NOT NULL,
-                updated_at_utc INTEGER NOT NULL,
-                PRIMARY KEY (symbol, contract_id, pane_id, id)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_drawings_scope_created
-                ON drawings (symbol, contract_id, pane_id, created_at_utc ASC, id ASC);
-
-            CREATE TABLE IF NOT EXISTS drawing_history (
-                symbol TEXT NOT NULL,
-                contract_id TEXT NOT NULL,
-                pane_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                command_type TEXT NOT NULL,
-                actor TEXT NOT NULL CHECK (actor IN ('user', 'agent')),
-                before_json TEXT NOT NULL,
-                after_json TEXT NOT NULL,
-                created_at_utc INTEGER NOT NULL,
-                PRIMARY KEY (symbol, contract_id, pane_id, seq)
-            );
-
-            CREATE TABLE IF NOT EXISTS drawing_idempotency (
-                symbol TEXT NOT NULL,
-                contract_id TEXT NOT NULL,
-                pane_id TEXT NOT NULL,
-                idempotency_key TEXT NOT NULL,
-                request_fingerprint TEXT NOT NULL,
-                applied_revision INTEGER NOT NULL,
-                response_json TEXT NOT NULL,
-                created_at_utc INTEGER NOT NULL,
-                PRIMARY KEY (symbol, contract_id, pane_id, idempotency_key)
-            );
-
-            CREATE TABLE IF NOT EXISTS drawing_templates (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                drawing_type TEXT NOT NULL,
-                style_json TEXT NOT NULL,
-                metadata_json TEXT NOT NULL,
-                created_at_utc INTEGER NOT NULL,
-                updated_at_utc INTEGER NOT NULL,
-                UNIQUE(drawing_type, name)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_drawing_templates_type_name
-                ON drawing_templates (drawing_type ASC, name ASC);
-
-            CREATE TABLE IF NOT EXISTS user_preferences (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at_utc INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS chart_setting_templates (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL UNIQUE,
-                settings_json TEXT NOT NULL,
-                created_at_utc INTEGER NOT NULL,
-                updated_at_utc INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_chart_setting_templates_name
-                ON chart_setting_templates (name ASC);
-
-            CREATE TABLE IF NOT EXISTS agent_indicators (
-                workspace_id TEXT NOT NULL,
-                pane_id TEXT NOT NULL,
-                indicator_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                tier TEXT NOT NULL,
-                spec_digest TEXT NOT NULL,
-                confirmation_timing TEXT NOT NULL,
-                repaint_allowed INTEGER NOT NULL,
-                rule_spec_json TEXT,
-                code TEXT,
-                params_json TEXT NOT NULL,
-                cached_outputs_json TEXT NOT NULL,
-                scope_json TEXT NOT NULL,
-                resolved_contract_id TEXT,
-                applied_at_utc INTEGER NOT NULL,
-                PRIMARY KEY (workspace_id, pane_id, indicator_id)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_agent_indicators_ws
-                ON agent_indicators (workspace_id ASC, pane_id ASC, applied_at_utc ASC);
-
-            CREATE TABLE IF NOT EXISTS bt7h_zone_alert_claims (
+    @staticmethod
+    def _bt7h_claims_ddl(table_name: str, *, if_not_exists: bool = False) -> str:
+        clause = "IF NOT EXISTS " if if_not_exists else ""
+        return f"""
+            CREATE TABLE {clause}{table_name} (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider TEXT NOT NULL,
                 live_mode INTEGER NOT NULL,
                 contract_id TEXT NOT NULL,
                 calculation_version TEXT NOT NULL,
                 zone_id TEXT NOT NULL,
+                claim_group TEXT NOT NULL DEFAULT 'REVERSE' CHECK (
+                    claim_group IN ('REVERSE', 'BREAK')
+                ),
                 zone_kind TEXT NOT NULL CHECK (zone_kind IN ('HIGH', 'LOW')),
                 first_event_id TEXT NOT NULL,
                 first_bar_135m_time_utc INTEGER NOT NULL,
                 outbox_id INTEGER,
                 claimed_at_utc INTEGER NOT NULL,
-                UNIQUE (provider, live_mode, contract_id, calculation_version, zone_id)
-            );
+                UNIQUE (provider, live_mode, contract_id, calculation_version, zone_id, claim_group)
+            )
+        """
 
-            CREATE TABLE IF NOT EXISTS bt7h_signal_events (
+    @staticmethod
+    def _bt7h_events_ddl(table_name: str, *, if_not_exists: bool = False) -> str:
+        clause = "IF NOT EXISTS " if if_not_exists else ""
+        return f"""
+            CREATE TABLE {clause}{table_name} (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_id TEXT NOT NULL UNIQUE,
                 provider TEXT NOT NULL,
@@ -855,14 +730,16 @@ class SqliteStore:
                         'CASE_1_SUPER_REVERSE',
                         'CASE_2_STRONG_REVERSE',
                         'CASE_3_MEDIUM_REVERSE',
-                        'CASE_4_WEAK_REVERSE'
+                        'CASE_4_WEAK_REVERSE',
+                        'CASE_5_POST_BREAK',
+                        'CASE_6_CLOSE_BREAK'
                     )
                 ),
                 is_first_in_zone INTEGER NOT NULL,
                 observed_live INTEGER NOT NULL DEFAULT 0,
                 observed_historical INTEGER NOT NULL DEFAULT 0,
                 outbox_id INTEGER,
-                quality_flags_json TEXT NOT NULL DEFAULT '{}',
+                quality_flags_json TEXT NOT NULL DEFAULT '{{}}',
                 bar_open REAL NOT NULL,
                 bar_high REAL NOT NULL,
                 bar_low REAL NOT NULL,
@@ -934,22 +811,352 @@ class SqliteStore:
                     zone_id,
                     bar_135m_time_utc
                 )
-            );
+            )
+        """
 
-            CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_lookup
-                ON bt7h_signal_events (symbol, contract_id, bar_135m_time_utc DESC);
+    def _migrate_bt7h_tables_locked(self, conn: sqlite3.Connection) -> None:
+        """Atomically migrate legacy BT_7H claims & events schemas in-place if needed."""
+        claims_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(bt7h_zone_alert_claims)").fetchall()
+        }
+        claims_unique_has_group = False
+        for idx_row in conn.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall():
+            if int(idx_row["unique"]) == 1:
+                escaped_idx = str(idx_row["name"]).replace('"', '""')
+                idx_cols = [
+                    str(col_row["name"])
+                    for col_row in conn.execute(f'PRAGMA index_info("{escaped_idx}")').fetchall()
+                ]
+                if idx_cols == [
+                    "provider",
+                    "live_mode",
+                    "contract_id",
+                    "calculation_version",
+                    "zone_id",
+                    "claim_group",
+                ]:
+                    claims_unique_has_group = True
+                    break
 
-            CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_zone
-                ON bt7h_signal_events (
-                    provider, live_mode, contract_id, calculation_version, zone_id
+        if "claim_group" not in claims_cols or not claims_unique_has_group:
+            copy_claims_sql = (
+                """
+                INSERT INTO bt7h_zone_alert_claims__new (
+                    id, provider, live_mode, contract_id, calculation_version,
+                    zone_id, claim_group, zone_kind, first_event_id,
+                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
+                )
+                SELECT
+                    id, provider, live_mode, contract_id, calculation_version,
+                    zone_id,
+                    CASE
+                        WHEN claim_group IN ('REVERSE', 'BREAK') THEN claim_group
+                        ELSE 'REVERSE'
+                    END,
+                    zone_kind, first_event_id,
+                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
+                FROM bt7h_zone_alert_claims
+                """
+                if "claim_group" in claims_cols
+                else """
+                INSERT INTO bt7h_zone_alert_claims__new (
+                    id, provider, live_mode, contract_id, calculation_version,
+                    zone_id, claim_group, zone_kind, first_event_id,
+                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
+                )
+                SELECT
+                    id, provider, live_mode, contract_id, calculation_version,
+                    zone_id, 'REVERSE', zone_kind, first_event_id,
+                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
+                FROM bt7h_zone_alert_claims
+                """
+            )
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DROP TABLE IF EXISTS bt7h_zone_alert_claims__new")
+                conn.execute(self._bt7h_claims_ddl("bt7h_zone_alert_claims__new"))
+                conn.execute(copy_claims_sql)
+                conn.execute("DROP TABLE bt7h_zone_alert_claims")
+                conn.execute(
+                    "ALTER TABLE bt7h_zone_alert_claims__new RENAME TO bt7h_zone_alert_claims"
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+        events_ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bt7h_signal_events'"
+        ).fetchone()
+        events_ddl = (
+            str(events_ddl_row["sql"])
+            if events_ddl_row is not None and events_ddl_row["sql"] is not None
+            else ""
+        )
+        if "'CASE_5_POST_BREAK'" not in events_ddl or "'CASE_6_CLOSE_BREAK'" not in events_ddl:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DROP TABLE IF EXISTS bt7h_signal_events__new")
+                conn.execute(self._bt7h_events_ddl("bt7h_signal_events__new"))
+                conn.execute(self._BT7H_EVENTS_MIGRATION_COPY_SQL)
+                conn.execute("DROP TABLE bt7h_signal_events")
+                conn.execute("ALTER TABLE bt7h_signal_events__new RENAME TO bt7h_signal_events")
+                for idx_sql in self._BT7H_EVENTS_INDEX_SQLS:
+                    conn.execute(idx_sql)
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    def _ensure_conn_locked(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.executescript(
+                f"""
+                CREATE TABLE IF NOT EXISTS datasets (
+                    provider TEXT NOT NULL,
+                    live_mode INTEGER NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    root_symbol TEXT,
+                    parquet_rel_path TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    min_bar_time INTEGER,
+                    max_bar_time INTEGER,
+                    last_closed_bar_time INTEGER,
+                    updated_at_utc INTEGER NOT NULL,
+                    PRIMARY KEY (provider, live_mode, contract_id, timeframe)
                 );
 
-            CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_outbox_id
-                ON bt7h_signal_events (outbox_id)
-                WHERE outbox_id IS NOT NULL;
-            """
-        )
-        conn.commit()
+                CREATE TABLE IF NOT EXISTS coverage_intervals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    live_mode INTEGER NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    start_ts INTEGER NOT NULL,
+                    end_ts INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    quarantined_count INTEGER NOT NULL DEFAULT 0,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    provider_gap INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_coverage_key
+                    ON coverage_intervals (provider, live_mode, contract_id, timeframe, start_ts);
+
+                CREATE TABLE IF NOT EXISTS data_quality_issues (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    live_mode INTEGER NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    bar_time INTEGER,
+                    interval_start INTEGER,
+                    interval_end INTEGER,
+                    issue_code TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    raw_payload TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_quality_key
+                    ON data_quality_issues (
+                        provider, live_mode, contract_id, timeframe, created_at_utc
+                    );
+
+                CREATE TABLE IF NOT EXISTS feed_watermarks (
+                    provider TEXT NOT NULL,
+                    live_mode INTEGER NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    last_closed_bar_time INTEGER NOT NULL,
+                    updated_at_utc INTEGER NOT NULL,
+                    PRIMARY KEY (provider, live_mode, contract_id, timeframe)
+                );
+
+                CREATE TABLE IF NOT EXISTS alert_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_id TEXT NOT NULL,
+                    strategy_version TEXT NOT NULL,
+                    live_mode INTEGER NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    bar_time INTEGER NOT NULL,
+                    direction TEXT NOT NULL,
+                    alert_kind TEXT NOT NULL DEFAULT 'ENTRY',
+                    payload_text TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('PENDING', 'DELIVERED', 'EXPIRED', 'FAILED')
+                    ),
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 4,
+                    created_at_utc INTEGER NOT NULL,
+                    expires_at_utc INTEGER NOT NULL,
+                    next_attempt_at_utc INTEGER NOT NULL,
+                    delivered_at_utc INTEGER,
+                    updated_at_utc INTEGER NOT NULL,
+                    last_error TEXT,
+                    UNIQUE (
+                        strategy_id,
+                        strategy_version,
+                        live_mode,
+                        contract_id,
+                        timeframe,
+                        bar_time,
+                        direction
+                    )
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_alert_outbox_status_next
+                    ON alert_outbox (status, next_attempt_at_utc, id);
+
+                CREATE TABLE IF NOT EXISTS layouts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    template_id TEXT NOT NULL,
+                    panes_json TEXT NOT NULL,
+                    sync_config_json TEXT NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc INTEGER NOT NULL,
+                    updated_at_utc INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_layouts_default_created
+                    ON layouts (is_default DESC, created_at_utc ASC, id ASC);
+
+                CREATE TABLE IF NOT EXISTS drawing_scopes (
+                    symbol TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    pane_id TEXT NOT NULL,
+                    scope_revision INTEGER NOT NULL DEFAULT 0,
+                    undo_cursor INTEGER NOT NULL DEFAULT 0,
+                    max_seq INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc INTEGER NOT NULL,
+                    PRIMARY KEY (symbol, contract_id, pane_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS drawings (
+                    symbol TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    pane_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    drawing_type TEXT NOT NULL,
+                    created_by TEXT NOT NULL CHECK (created_by IN ('user', 'agent')),
+                    source_bar_refs_json TEXT NOT NULL,
+                    coordinates_json TEXT NOT NULL,
+                    style_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL,
+                    updated_at_utc INTEGER NOT NULL,
+                    PRIMARY KEY (symbol, contract_id, pane_id, id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_drawings_scope_created
+                    ON drawings (symbol, contract_id, pane_id, created_at_utc ASC, id ASC);
+
+                CREATE TABLE IF NOT EXISTS drawing_history (
+                    symbol TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    pane_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    command_type TEXT NOT NULL,
+                    actor TEXT NOT NULL CHECK (actor IN ('user', 'agent')),
+                    before_json TEXT NOT NULL,
+                    after_json TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL,
+                    PRIMARY KEY (symbol, contract_id, pane_id, seq)
+                );
+
+                CREATE TABLE IF NOT EXISTS drawing_idempotency (
+                    symbol TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    pane_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    request_fingerprint TEXT NOT NULL,
+                    applied_revision INTEGER NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL,
+                    PRIMARY KEY (symbol, contract_id, pane_id, idempotency_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS drawing_templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    drawing_type TEXT NOT NULL,
+                    style_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL,
+                    updated_at_utc INTEGER NOT NULL,
+                    UNIQUE(drawing_type, name)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_drawing_templates_type_name
+                    ON drawing_templates (drawing_type ASC, name ASC);
+
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at_utc INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chart_setting_templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    settings_json TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL,
+                    updated_at_utc INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chart_setting_templates_name
+                    ON chart_setting_templates (name ASC);
+
+                CREATE TABLE IF NOT EXISTS agent_indicators (
+                    workspace_id TEXT NOT NULL,
+                    pane_id TEXT NOT NULL,
+                    indicator_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    spec_digest TEXT NOT NULL,
+                    confirmation_timing TEXT NOT NULL,
+                    repaint_allowed INTEGER NOT NULL,
+                    rule_spec_json TEXT,
+                    code TEXT,
+                    params_json TEXT NOT NULL,
+                    cached_outputs_json TEXT NOT NULL,
+                    scope_json TEXT NOT NULL,
+                    resolved_contract_id TEXT,
+                    applied_at_utc INTEGER NOT NULL,
+                    PRIMARY KEY (workspace_id, pane_id, indicator_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_agent_indicators_ws
+                    ON agent_indicators (workspace_id ASC, pane_id ASC, applied_at_utc ASC);
+
+                {self._bt7h_claims_ddl("bt7h_zone_alert_claims", if_not_exists=True)};
+
+                {self._bt7h_events_ddl("bt7h_signal_events", if_not_exists=True)};
+
+                {"; ".join(self._BT7H_EVENTS_INDEX_SQLS)};
+                """
+            )
+            conn.commit()
+            self._migrate_bt7h_tables_locked(conn)
+        except BaseException:
+            conn.close()
+            raise
         self._conn = conn
         return conn
 
@@ -4696,6 +4903,10 @@ class SqliteStore:
     @staticmethod
     def _row_to_bt7h_zone_claim(row: sqlite3.Row) -> Bt7hZoneClaimRecord:
         outbox_raw = row["outbox_id"]
+        claim_group_raw = str(row["claim_group"])
+        if claim_group_raw not in _VALID_BT7H_CLAIM_GROUPS:
+            raise ValueError(f"Invalid bt7h_zone_alert_claims.claim_group: {claim_group_raw!r}")
+        claim_group: BT7HClaimGroup = "BREAK" if claim_group_raw == "BREAK" else "REVERSE"
         return Bt7hZoneClaimRecord(
             id=int(row["id"]),
             provider=str(row["provider"]),
@@ -4708,6 +4919,7 @@ class SqliteStore:
             first_bar_135m_time_utc=int(row["first_bar_135m_time_utc"]),
             outbox_id=int(outbox_raw) if outbox_raw is not None else None,
             claimed_at_utc=int(row["claimed_at_utc"]),
+            claim_group=claim_group,
         )
 
     @staticmethod
@@ -4873,7 +5085,12 @@ class SqliteStore:
 
         clean_strategy = _validate_non_empty_str(strategy_id, "strategy_id")
         clean_strategy_ver = _validate_non_empty_str(strategy_version, "strategy_version")
-        outbox_strategy_version = f"{clean_strategy_ver}:{clean_zone_id}"
+        claim_group = bt7h_claim_group_for_case(case_type)
+        outbox_strategy_version = (
+            f"{clean_strategy_ver}:{clean_zone_id}"
+            if claim_group == "REVERSE"
+            else f"{clean_strategy_ver}:{clean_zone_id}:break"
+        )
         clean_dir = _validate_non_empty_str(direction, "direction").upper()
         if not isinstance(payload_text, str) or not payload_text.strip():
             raise ValueError("payload_text must be a non-empty string")
@@ -4894,9 +5111,9 @@ class SqliteStore:
                     """
                     INSERT OR IGNORE INTO bt7h_zone_alert_claims (
                         provider, live_mode, contract_id, calculation_version, zone_id,
-                        zone_kind, first_event_id, first_bar_135m_time_utc,
+                        claim_group, zone_kind, first_event_id, first_bar_135m_time_utc,
                         outbox_id, claimed_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                     """,
                     (
                         clean_provider,
@@ -4904,6 +5121,7 @@ class SqliteStore:
                         clean_contract,
                         clean_version,
                         clean_zone_id,
+                        claim_group,
                         zone.kind,
                         clean_event_id,
                         safe_bar_time,
@@ -4912,27 +5130,22 @@ class SqliteStore:
                 )
                 claimed_now = claim_cursor.rowcount == 1
                 claim_row = conn.execute(
-                    """
-                    SELECT id, provider, live_mode, contract_id, calculation_version,
-                           zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
-                           outbox_id, claimed_at_utc
-                    FROM bt7h_zone_alert_claims
-                    WHERE provider = ? AND live_mode = ? AND contract_id = ?
-                      AND calculation_version = ? AND zone_id = ?
-                    """,
+                    self._BT7H_CLAIMS_SELECT_BY_KEY_SQL,
                     (
                         clean_provider,
                         int(live_mode),
                         clean_contract,
                         clean_version,
                         clean_zone_id,
+                        claim_group,
                     ),
                 ).fetchone()
                 if claim_row is None:
                     raise RuntimeError("Failed to read bt7h_zone_alert_claims after insert")
 
                 if (
-                    not claimed_now
+                    claim_group == "REVERSE"
+                    and not claimed_now
                     and safe_bar_time >= zone.activated_at_close_utc
                     and int(claim_row["first_bar_135m_time_utc"]) < zone.activated_at_close_utc
                 ):
@@ -4983,13 +5196,7 @@ class SqliteStore:
                                 (safe_created, int(legacy_outbox_id)),
                             )
                         claim_row = conn.execute(
-                            """
-                            SELECT id, provider, live_mode, contract_id, calculation_version,
-                                   zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
-                                   outbox_id, claimed_at_utc
-                            FROM bt7h_zone_alert_claims
-                            WHERE id = ?
-                            """,
+                            self._BT7H_CLAIMS_SELECT_BY_ID_SQL,
                             (int(claim_row["id"]),),
                         ).fetchone()
                         if claim_row is None:
@@ -5060,13 +5267,7 @@ class SqliteStore:
                         (outbox_id, int(claim_row["id"])),
                     )
                     claim_row = conn.execute(
-                        """
-                        SELECT id, provider, live_mode, contract_id, calculation_version,
-                               zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
-                               outbox_id, claimed_at_utc
-                        FROM bt7h_zone_alert_claims
-                        WHERE id = ?
-                        """,
+                        self._BT7H_CLAIMS_SELECT_BY_ID_SQL,
                         (int(claim_row["id"]),),
                     ).fetchone()
                     if claim_row is None:
@@ -5234,23 +5435,26 @@ class SqliteStore:
         contract_id: str,
         calculation_version: str,
         zone_id: str,
+        claim_group: BT7HClaimGroup = "REVERSE",
     ) -> Bt7hZoneClaimRecord | None:
         clean_provider = _validate_non_empty_str(provider, "provider").lower()
         clean_contract = _validate_non_empty_str(contract_id, "contract_id").upper()
         clean_version = _validate_non_empty_str(calculation_version, "calculation_version")
         clean_zone = _validate_non_empty_str(zone_id, "zone_id")
+        if claim_group not in _VALID_BT7H_CLAIM_GROUPS:
+            raise ValueError(f"Invalid claim_group: {claim_group!r}")
         with self._lock:
             conn = self._ensure_conn_locked()
             row = conn.execute(
-                """
-                SELECT id, provider, live_mode, contract_id, calculation_version,
-                       zone_id, zone_kind, first_event_id, first_bar_135m_time_utc,
-                       outbox_id, claimed_at_utc
-                FROM bt7h_zone_alert_claims
-                WHERE provider = ? AND live_mode = ? AND contract_id = ?
-                  AND calculation_version = ? AND zone_id = ?
-                """,
-                (clean_provider, int(bool(live_mode)), clean_contract, clean_version, clean_zone),
+                self._BT7H_CLAIMS_SELECT_BY_KEY_SQL,
+                (
+                    clean_provider,
+                    int(bool(live_mode)),
+                    clean_contract,
+                    clean_version,
+                    clean_zone,
+                    claim_group,
+                ),
             ).fetchone()
             return self._row_to_bt7h_zone_claim(row) if row is not None else None
 
@@ -5262,8 +5466,9 @@ class SqliteStore:
         contract_id: str,
         calculation_version: str,
         zone_id: str,
+        claim_group: BT7HClaimGroup = "REVERSE",
     ) -> Bt7hZoneClaimRecord | None:
-        """Fetch a durable 1st-per-zone Telegram alert claim, or None if unclaimed."""
+        """Fetch a durable 1st-per-zone-and-claim-group Telegram alert claim, or None."""
         return await asyncio.to_thread(
             self._get_bt7h_zone_claim_sync,
             provider=provider,
@@ -5271,6 +5476,7 @@ class SqliteStore:
             contract_id=contract_id,
             calculation_version=calculation_version,
             zone_id=zone_id,
+            claim_group=claim_group,
         )
 
     @staticmethod

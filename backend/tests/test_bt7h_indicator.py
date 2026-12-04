@@ -17,6 +17,7 @@ from app.engine.bt7h import (
     bt7h_zones_to_overlay_boxes,
     compute_bt7h_zone_id,
     compute_bt7h_zones,
+    eligible_bt7h_break_zones_for_ltf_bar,
     eligible_bt7h_zones_for_ltf_bar,
     step_bt7h_state,
 )
@@ -693,3 +694,214 @@ def test_eligible_bt7h_zones_for_ltf_bar_bounds_and_validation() -> None:
         eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=b1_end, bar_close_utc=b1_end)
     with pytest.raises(ValueError, match="strictly <"):
         eligible_bt7h_zones_for_ltf_bar(zones, bar_open_utc=r0_end, bar_close_utc=b1_end)
+
+
+def test_bt7h_overlay_selection_containing_tier_priority_and_outer_boundary() -> None:
+    """Contract: _select_active_zones_for_side ranks containing [bot, top] first, then
+    outer-boundary primary zones, then strictly past-boundary fallback zones, keeping
+    strictly-outside reference_price behavior unchanged.
+
+    Defect caught: Containing active zone dropped in favor of primary/fallback, or wrong
+    tier ordering between outer-boundary primary and past-boundary fallback zones.
+    """
+    t0 = _et_ts(2025, 1, 13, 18, 0)
+    t_bounds = [t0]
+    for _ in range(5):
+        t_bounds.append(bucket_bounds(t_bounds[-1], "405m", root_symbol="MES")[1])
+
+    def _mk(idx: int, kind: Literal["HIGH", "LOW"], bot: float, top: float) -> BT7HZone:
+        ts_bar = t_bounds[idx]
+        _, ts_close = bucket_bounds(ts_bar, "405m", root_symbol="MES")
+        return BT7HZone(
+            zone_id=f"z-{kind.lower()}-{idx}",
+            kind=kind,
+            provider="topstepx",
+            live_mode=False,
+            contract_id="CON.F.US.MES.H25",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=ts_bar,
+            bar2_time_utc=ts_bar,
+            activated_at_close_utc=ts_close,
+            invalidated_at_close_utc=None,
+            closed_by_bar_time_utc=None,
+            bot=bot,
+            mid=(bot + top) / 2.0,
+            top=top,
+            status="ACTIVE",
+        )
+
+    # LOW zones:
+    # - fallback (bot > ref=3718.1): [3730, 3750] (mid 3740)
+    # - containing (bot <= ref <= top, ref < mid): [3675.8, 3775.5] (mid 3725.65)
+    # - primary (top < ref): [3625.8, 3663.8] (mid 3644.8), [3550.1, 3575.8] (mid 3562.95)
+    low_zones = [
+        _mk(0, "LOW", 3550.1, 3575.8),
+        _mk(1, "LOW", 3625.8, 3663.8),
+        _mk(2, "LOW", 3675.8, 3775.5),
+        _mk(3, "LOW", 3730.0, 3750.0),
+    ]
+    low_boxes = bt7h_zones_to_overlay_boxes(
+        low_zones,
+        right_edge_time_utc=t_bounds[-1],
+        reference_price=3718.1,
+        max_active_per_side=2,
+    )
+    assert sorted(b["midpoint"] for b in low_boxes) == [
+        pytest.approx(3644.8),
+        pytest.approx(3725.65),
+    ]
+
+    # Boundary equality: reference_price == z.bot counts as containing for LOW,
+    # and primary beats fallback when only 1 containing zone exists.
+    low_boxes_eq = bt7h_zones_to_overlay_boxes(
+        [
+            _mk(0, "LOW", 3600.0, 3620.0),  # primary: mid 3610
+            _mk(1, "LOW", 3718.1, 3750.0),  # containing at bot==ref: mid 3734.05
+            # fallback (bot > ref): mid 3730 (closer mid, but fallback!)
+            _mk(2, "LOW", 3720.0, 3740.0),
+        ],
+        right_edge_time_utc=t_bounds[-1],
+        reference_price=3718.1,
+        max_active_per_side=2,
+    )
+    assert sorted(b["midpoint"] for b in low_boxes_eq) == [
+        pytest.approx(3610.0),
+        pytest.approx(3734.05),
+    ]
+
+    # HIGH zones: containing > primary (bot > ref) > fallback (top < ref)
+    high_zones = [
+        _mk(0, "HIGH", 3800.0, 3830.0),  # primary: mid 3815
+        _mk(1, "HIGH", 3750.0, 3780.0),  # primary: mid 3765
+        _mk(2, "HIGH", 3690.0, 3730.0),  # containing (ref=3718 > mid=3710): mid 3710
+        _mk(3, "HIGH", 3660.0, 3680.0),  # fallback (top < ref): mid 3670
+    ]
+    high_boxes = bt7h_zones_to_overlay_boxes(
+        high_zones,
+        right_edge_time_utc=t_bounds[-1],
+        reference_price=3718.0,
+        max_active_per_side=2,
+    )
+    assert sorted(b["midpoint"] for b in high_boxes) == [
+        pytest.approx(3710.0),
+        pytest.approx(3765.0),
+    ]
+
+
+def test_eligible_bt7h_break_zones_for_ltf_bar_bounds_and_cme_maintenance() -> None:
+    """Contract: eligible_bt7h_break_zones_for_ltf_bar selects strictly post-activation zones
+    with activated < invalidated and invalidated in {prev_bar_close_utc, bar_close_utc},
+    including across CME 17:00->18:00 ET daily and weekend maintenance breaks, remaining
+    strictly disjoint from eligible_bt7h_zones_for_ltf_bar.
+
+    Defect caught: Missing POST_BREAK across CME maintenance breaks, missing CLOSE_BREAK on
+    short 14:15-17:00 ET 405m bar, leaking same-bar gap zones or older dead zones.
+    """
+    # Friday 2025-01-17 07:30 ET (405m: 07:30->14:15 ET) & 14:15 ET (short: 14:15->17:00 ET)
+    fri_morning_open = _et_ts(2025, 1, 17, 7, 30)
+    _, fri_morning_end = bucket_bounds(fri_morning_open, "405m", root_symbol="MES")
+    fri_pm_open = fri_morning_end  # 14:15 ET
+    _, fri_pm_end = bucket_bounds(fri_pm_open, "405m", root_symbol="MES")
+    assert fri_pm_end == _et_ts(2025, 1, 17, 17, 0)
+
+    # Short 405m bar [14:15, 17:00) has 2 135m sub-candles: #1 [14:15, 16:30), #2 [16:30, 17:00)
+    _, fri_sub1_end = bucket_bounds(fri_pm_open, "135m", root_symbol="MES")
+    fri_sub2_open = fri_sub1_end
+    _, fri_sub2_end = bucket_bounds(fri_sub2_open, "135m", root_symbol="MES")
+    assert fri_sub2_end == fri_pm_end
+
+    # Weekend maintenance break -> Sunday 2025-01-19 18:00 ET (#1 [18:00, 20:15))
+    sun_open = _et_ts(2025, 1, 19, 18, 0)
+    _, sun_sub1_end = bucket_bounds(sun_open, "135m", root_symbol="MES")
+
+    def _zone(
+        zid: str,
+        kind: Literal["HIGH", "LOW"],
+        activated: int,
+        invalidated: int | None,
+    ) -> BT7HZone:
+        return BT7HZone(
+            zone_id=zid,
+            kind=kind,
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.H25",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=fri_morning_open,
+            bar2_time_utc=fri_morning_open,
+            activated_at_close_utc=activated,
+            invalidated_at_close_utc=invalidated,
+            closed_by_bar_time_utc=fri_pm_open if invalidated is not None else None,
+            bot=6000.0,
+            mid=6010.0,
+            top=6020.0,
+            status="ACTIVE" if invalidated is None else "CLOSED",
+        )
+
+    earlier_act = _et_ts(2025, 1, 17, 0, 45)
+    z_close_break_low = _zone("z-cb-low", "LOW", fri_morning_end, fri_pm_end)
+    z_same_bar_gap = _zone("z-gap-same", "LOW", fri_pm_end, fri_pm_end)
+    z_old_dead = _zone("z-old-dead", "HIGH", earlier_act, fri_morning_end)
+    z_still_active = _zone("z-active", "HIGH", fri_morning_end, None)
+    z_future = _zone("z-future", "LOW", sun_sub1_end, None)
+    zones = [z_close_break_low, z_same_bar_gap, z_old_dead, z_still_active, z_future]
+
+    # On Friday #2 [16:30, 17:00) (prev_close = 16:30): z_close_break_low is CLOSE_BREAK
+    rev_h2, rev_l2 = eligible_bt7h_zones_for_ltf_bar(
+        zones, bar_open_utc=fri_sub2_open, bar_close_utc=fri_sub2_end
+    )
+    brk_h2, brk_l2 = eligible_bt7h_break_zones_for_ltf_bar(
+        zones,
+        prev_bar_close_utc=fri_sub1_end,
+        bar_open_utc=fri_sub2_open,
+        bar_close_utc=fri_sub2_end,
+    )
+    assert brk_h2 == []
+    assert brk_l2 == [(z_close_break_low, "CLOSE_BREAK")]
+    assert {z.zone_id for z in (*rev_h2, *rev_l2)}.isdisjoint(
+        {z.zone_id for z, _ in (*brk_h2, *brk_l2)}
+    )
+
+    # Across weekend break on Sunday #1 [18:00, 20:15) (prev_close = Fri 17:00): POST_BREAK
+    rev_hs, rev_ls = eligible_bt7h_zones_for_ltf_bar(
+        zones, bar_open_utc=sun_open, bar_close_utc=sun_sub1_end
+    )
+    brk_hs, brk_ls = eligible_bt7h_break_zones_for_ltf_bar(
+        zones,
+        prev_bar_close_utc=fri_pm_end,
+        bar_open_utc=sun_open,
+        bar_close_utc=sun_sub1_end,
+    )
+    assert brk_hs == []
+    assert brk_ls == [(z_close_break_low, "POST_BREAK")]
+    assert {z.zone_id for z in (*rev_hs, *rev_ls)}.isdisjoint(
+        {z.zone_id for z, _ in (*brk_hs, *brk_ls)}
+    )
+
+    # Validation checks
+    with pytest.raises(ValueError, match="prev_bar_close_utc"):
+        eligible_bt7h_break_zones_for_ltf_bar(
+            zones, prev_bar_close_utc=True, bar_open_utc=sun_open, bar_close_utc=sun_sub1_end
+        )
+    with pytest.raises(ValueError, match="bar_open_utc"):
+        eligible_bt7h_break_zones_for_ltf_bar(
+            zones, prev_bar_close_utc=fri_pm_end, bar_open_utc=False, bar_close_utc=sun_sub1_end
+        )
+    with pytest.raises(ValueError, match="bar_close_utc"):
+        eligible_bt7h_break_zones_for_ltf_bar(
+            zones, prev_bar_close_utc=fri_pm_end, bar_open_utc=sun_open, bar_close_utc=True
+        )
+    with pytest.raises(ValueError, match="prev_bar_close_utc <= bar_open_utc < bar_close_utc"):
+        eligible_bt7h_break_zones_for_ltf_bar(
+            zones,
+            prev_bar_close_utc=sun_open + 1,
+            bar_open_utc=sun_open,
+            bar_close_utc=sun_sub1_end,
+        )
+    with pytest.raises(ValueError, match="prev_bar_close_utc <= bar_open_utc < bar_close_utc"):
+        eligible_bt7h_break_zones_for_ltf_bar(
+            zones,
+            prev_bar_close_utc=fri_pm_end,
+            bar_open_utc=sun_sub1_end,
+            bar_close_utc=sun_sub1_end,
+        )

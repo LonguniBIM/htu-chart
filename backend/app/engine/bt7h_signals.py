@@ -33,8 +33,27 @@ BT7HCaseType = Literal[
     "CASE_2_STRONG_REVERSE",
     "CASE_3_MEDIUM_REVERSE",
     "CASE_4_WEAK_REVERSE",
+    "CASE_5_POST_BREAK",
+    "CASE_6_CLOSE_BREAK",
 ]
+BT7HClaimGroup = Literal["REVERSE", "BREAK"]
+BT7HBreakTiming = Literal["POST_BREAK", "CLOSE_BREAK"]
 BT7HSessionBucket = Literal["ASIA", "LONDON", "NY_RTH", "NY_PM"]
+
+BT7H_REVERSE_CASES: frozenset[BT7HCaseType] = frozenset(
+    {
+        "CASE_1_SUPER_REVERSE",
+        "CASE_2_STRONG_REVERSE",
+        "CASE_3_MEDIUM_REVERSE",
+        "CASE_4_WEAK_REVERSE",
+    }
+)
+BT7H_BREAK_CASES: frozenset[BT7HCaseType] = frozenset(
+    {
+        "CASE_5_POST_BREAK",
+        "CASE_6_CLOSE_BREAK",
+    }
+)
 
 BT7H_SESSION_BUCKET_VERSION = "ny_research_v1"
 BT7H_MTF_TIMEFRAMES: tuple[str, ...] = ("15m", "45m", "135m", "405m")
@@ -48,6 +67,8 @@ _CASE_COLOR_ICONS: dict[BT7HCaseType, str] = {
     "CASE_2_STRONG_REVERSE": "🟠",
     "CASE_3_MEDIUM_REVERSE": "🟢",
     "CASE_4_WEAK_REVERSE": "🔵",
+    "CASE_5_POST_BREAK": "🟣",
+    "CASE_6_CLOSE_BREAK": "⚡",
 }
 
 _TM_DIR_CELLS: dict[str, str] = {
@@ -192,6 +213,28 @@ def _matching_bt7h_135m_cases(
     raise ValueError(f"Unsupported zone.kind: {zone.kind!r}")
 
 
+def bt7h_claim_group_for_case(case_type: BT7HCaseType) -> BT7HClaimGroup:
+    """Return the independent per-zone alert claim group ('REVERSE' or 'BREAK') for a case."""
+    if case_type in BT7H_REVERSE_CASES:
+        return "REVERSE"
+    if case_type in BT7H_BREAK_CASES:
+        return "BREAK"
+    raise ValueError(f"Unsupported case_type: {case_type!r}")
+
+
+def bt7h_direction_for_case(
+    zone_kind: Literal["HIGH", "LOW"],
+    case_type: BT7HCaseType,
+) -> Literal["LONG", "SHORT"]:
+    """Return trade direction ('LONG' or 'SHORT') for a zone_kind and BT_7H case_type."""
+    if zone_kind not in {"HIGH", "LOW"}:
+        raise ValueError(f"Unsupported zone_kind: {zone_kind!r}")
+    claim_group = bt7h_claim_group_for_case(case_type)
+    if claim_group == "REVERSE":
+        return "LONG" if zone_kind == "LOW" else "SHORT"
+    return "SHORT" if zone_kind == "LOW" else "LONG"
+
+
 def classify_bt7h_135m_case(
     zone: BT7HZone,
     prev_135m: OHLCVBar,
@@ -202,6 +245,64 @@ def classify_bt7h_135m_case(
     if len(matches) > 1:
         raise RuntimeError(f"Overlapping BT_7H Case 1-4 predicates matched: {matches}")
     return matches[0] if matches else None
+
+
+def classify_bt7h_135m_break_case(
+    zone: BT7HZone,
+    prev_135m: OHLCVBar,
+    curr_135m: OHLCVBar,
+    *,
+    break_timing: BT7HBreakTiming,
+) -> Literal["CASE_5_POST_BREAK", "CASE_6_CLOSE_BREAK"] | None:
+    """Classify closed 135m breakout pullback against a freshly invalidated 405m BT_7H zone."""
+    if not isinstance(zone, BT7HZone):
+        raise ValueError("zone must be a BT7HZone")
+    if not isinstance(prev_135m, OHLCVBar):
+        raise ValueError("prev_135m must be an OHLCVBar")
+    if not isinstance(curr_135m, OHLCVBar):
+        raise ValueError("curr_135m must be an OHLCVBar")
+    if break_timing not in {"POST_BREAK", "CLOSE_BREAK"}:
+        raise ValueError(f"Unsupported break_timing: {break_timing!r}")
+    if zone.kind not in {"HIGH", "LOW"}:
+        raise ValueError(f"Unsupported zone.kind: {zone.kind!r}")
+
+    if not prev_135m.is_closed or not curr_135m.is_closed:
+        return None
+    if prev_135m.time >= curr_135m.time:
+        raise ValueError(
+            f"prev_135m.time ({prev_135m.time}) must be strictly < "
+            f"curr_135m.time ({curr_135m.time})"
+        )
+
+    mid = float(zone.mid)
+    prev_close = float(prev_135m.close)
+    curr_open = float(curr_135m.open)
+    curr_high = float(curr_135m.high)
+    curr_low = float(curr_135m.low)
+    curr_close = float(curr_135m.close)
+
+    if zone.kind == "LOW":
+        close_ok = (curr_close <= mid) if break_timing == "POST_BREAK" else (curr_close < mid)
+        matched = (
+            prev_close < mid
+            and curr_open <= mid
+            and curr_close > curr_open
+            and close_ok
+            and curr_high >= float(zone.bot)
+        )
+    else:
+        close_ok = (curr_close >= mid) if break_timing == "POST_BREAK" else (curr_close > mid)
+        matched = (
+            prev_close > mid
+            and curr_open >= mid
+            and curr_close < curr_open
+            and close_ok
+            and curr_low <= float(zone.top)
+        )
+
+    if not matched:
+        return None
+    return "CASE_5_POST_BREAK" if break_timing == "POST_BREAK" else "CASE_6_CLOSE_BREAK"
 
 
 def compute_bt7h_event_id(
@@ -555,10 +656,19 @@ def format_bt7h_telegram_message(
     zone_table = _build_zone_table(zone)
     tm_table = _build_tm_table(snapshot)
 
+    if bt7h_claim_group_for_case(case_type) == "BREAK":
+        safe_direction = html.escape(bt7h_direction_for_case(zone.kind, case_type), quote=False)
+        case_line = (
+            f"{case_icon} {safe_case_type} · {safe_direction} (405m INVALIDATED)"
+            f" · <code>{safe_contract}</code>"
+        )
+    else:
+        case_line = f"{case_icon} {safe_case_type} · <code>{safe_contract}</code>"
+
     return "\n".join(
         [
             f"🤖 <b>[{mode_label}] {safe_header_symbol} · {safe_zone_label}</b>",
-            f"{case_icon} {safe_case_type} · <code>{safe_contract}</code>",
+            case_line,
             "",
             f"🎯 <b>ZONE (135m Close: {safe_close})</b>",
             f"<pre>{zone_table}</pre>",
@@ -762,16 +872,23 @@ def resample_complete_buckets(
 
 
 __all__ = [
+    "BT7H_BREAK_CASES",
     "BT7H_MTF_TIMEFRAMES",
+    "BT7H_REVERSE_CASES",
     "BT7H_SESSION_BUCKET_VERSION",
     "BT7H_STRATEGY_ID",
+    "BT7HBreakTiming",
     "BT7HCaseType",
+    "BT7HClaimGroup",
     "BT7HMtfSnapshot",
     "BT7HSessionBucket",
     "BT7HTfSnapshot",
     "DEFECTIVE_COVERAGE_STATUSES",
     "bar_intersects_ranges",
+    "bt7h_claim_group_for_case",
+    "bt7h_direction_for_case",
     "build_mtf_feature_snapshot",
+    "classify_bt7h_135m_break_case",
     "classify_bt7h_135m_case",
     "classify_ny_research_session_bucket",
     "compute_bt7h_event_id",

@@ -27,14 +27,19 @@ from app.engine.bt7h import (
     BT7H_CALCULATION_VERSION,
     BT7HState,
     BT7HZone,
+    eligible_bt7h_break_zones_for_ltf_bar,
     eligible_bt7h_zones_for_ltf_bar,
     step_bt7h_state,
 )
 from app.engine.bt7h_signals import (
     BT7H_STRATEGY_ID,
     DEFECTIVE_COVERAGE_STATUSES,
+    BT7HBreakTiming,
+    BT7HCaseType,
     bar_intersects_ranges,
+    bt7h_direction_for_case,
     build_mtf_feature_snapshot,
+    classify_bt7h_135m_break_case,
     classify_bt7h_135m_case,
     compute_bt7h_event_id,
     filter_clean_closed_bars,
@@ -885,13 +890,7 @@ class AlertService:
             defective_405_ranges=defective_405,
             horizon_405_end_utc=horizon_405_end,
         )
-        active_highs, active_lows = eligible_bt7h_zones_for_ltf_bar(
-            zones,
-            bar_open_utc=event.bar.time,
-            bar_close_utc=trigger_close_utc,
-        )
-        candidate_zones = [*active_lows, *active_highs]
-        if not candidate_zones:
+        if not zones:
             return []
 
         bars_135m, flags_135m, defective_135m = await self._load_causal_tf_bars(
@@ -943,6 +942,26 @@ class AlertService:
         ):
             return []
 
+        active_highs, active_lows = eligible_bt7h_zones_for_ltf_bar(
+            zones,
+            bar_open_utc=curr_135m.time,
+            bar_close_utc=trigger_close_utc,
+        )
+        break_highs, break_lows = eligible_bt7h_break_zones_for_ltf_bar(
+            zones,
+            prev_bar_close_utc=prev_close_utc,
+            bar_open_utc=curr_135m.time,
+            bar_close_utc=trigger_close_utc,
+        )
+        candidates: list[tuple[BT7HZone, BT7HBreakTiming | None]] = [
+            *((z, None) for z in active_lows),
+            *((z, None) for z in active_highs),
+            *break_lows,
+            *break_highs,
+        ]
+        if not candidates:
+            return []
+
         bars_45m, flags_45m, _ = await self._load_causal_tf_bars(
             contract_id=contract_id,
             live_mode=live_mode,
@@ -978,10 +997,26 @@ class AlertService:
         }
 
         enqueued_results: list[EnqueueAlertResult] = []
-        for zone in candidate_zones:
-            case_type = classify_bt7h_135m_case(zone, prev_135m, curr_135m)
+        for zone, break_timing in candidates:
+            case_type: BT7HCaseType | None
+            if break_timing is None:
+                case_type = classify_bt7h_135m_case(zone, prev_135m, curr_135m)
+            else:
+                case_type = classify_bt7h_135m_break_case(
+                    zone, prev_135m, curr_135m, break_timing=break_timing
+                )
             if case_type is None:
                 continue
+
+            direction = bt7h_direction_for_case(zone.kind, case_type)
+            zone_extra_flags = dict(extra_flags)
+            if break_timing is not None:
+                zone_extra_flags["break_invalidation_timing"] = (
+                    "prev_405m_close"
+                    if case_type == "CASE_5_POST_BREAK"
+                    else "same_405m_close"
+                )
+                zone_extra_flags["signal_direction"] = direction
 
             event_id = compute_bt7h_event_id(
                 provider="topstepx",
@@ -999,7 +1034,7 @@ class AlertService:
                 trigger_close_utc=trigger_close_utc,
                 tick_size=tick_size,
                 root_symbol=root_symbol,
-                extra_quality_flags=extra_flags,
+                extra_quality_flags=zone_extra_flags,
             )
             payload_text = format_bt7h_telegram_message(
                 event_id=event_id,
@@ -1016,7 +1051,6 @@ class AlertService:
             effective_ttl = max(1, int(self._settings.alert_ttl_seconds))
             expires_at_utc = created_at_utc + effective_ttl
             max_attempts = 1 + self._settings.alert_max_retries
-            direction = "LONG" if zone.kind == "LOW" else "SHORT"
 
             if not self._is_bt7h_write_eligible(contract_id, entry_toggle_seq):
                 return enqueued_results
