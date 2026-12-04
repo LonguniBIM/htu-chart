@@ -4518,6 +4518,219 @@ async def test_sqlite_bt7h_hybrid_schema_with_both_6col_and_5col_unique_migrates
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("case_label", "legacy_index_sql"),
+    [
+        (
+            "permuted_5col",
+            """
+            CREATE UNIQUE INDEX idx_legacy_permuted
+                ON bt7h_zone_alert_claims (
+                    zone_id, contract_id, provider, live_mode, calculation_version
+                )
+            """,
+        ),
+        (
+            "subset_4col",
+            """
+            CREATE UNIQUE INDEX idx_legacy_subset
+                ON bt7h_zone_alert_claims (
+                    provider, live_mode, contract_id, zone_id
+                )
+            """,
+        ),
+        (
+            "partial_5col",
+            """
+            CREATE UNIQUE INDEX idx_legacy_partial_5col
+                ON bt7h_zone_alert_claims (
+                    zone_id, contract_id, provider, live_mode, calculation_version
+                )
+                WHERE zone_kind = 'LOW'
+            """,
+        ),
+    ],
+)
+async def test_sqlite_bt7h_hybrid_schema_with_permuted_or_subset_legacy_unique_migrates_cleanly(
+    tmp_path: Path,
+    case_label: str,
+    legacy_index_sql: str,
+) -> None:
+    """Contract: If bt7h_zone_alert_claims has claim_group and a 6-col UNIQUE index PLUS any
+    permuted 5-col, subset, or partial legacy UNIQUE index blocking multi-group zone claims,
+    _inspect_bt7h_schema_locked detects it, initialize() drops the legacy index via table rebuild,
+    and both REVERSE and BREAK claims succeed on the same zone.
+
+    Defect caught: BT7H-P1-002 / BT7H-P2-R6-002 exact-ordered-list index matching missing
+    permuted 5-column or subset/partial unique indexes on bt7h_zone_alert_claims.
+    """
+    db_path = tmp_path / f"hybrid_permuted_{case_label}.db"
+    t0, b1_end, b2_end, _ = _seed_legacy_bt7h_db(
+        db_path,
+        include_claim_group_col=True,
+        include_claims_unique=False,
+        seeded_claim_group="REVERSE",
+        seeded_claim_id=4,
+    )
+    with sqlite3.connect(str(db_path)) as raw:
+        raw.execute(
+            """
+            CREATE UNIQUE INDEX idx_bt7h_claims_6col_permuted
+                ON bt7h_zone_alert_claims (
+                    claim_group, zone_id, calculation_version, contract_id, live_mode, provider
+                )
+            """
+        )
+        raw.execute(legacy_index_sql)
+        raw.commit()
+        pre_unique_sets = [
+            frozenset(
+                str(col_row[2])
+                for col_row in raw.execute(
+                    f'PRAGMA index_info("{str(idx_row[1]).replace(chr(34), chr(34) * 2)}")'
+                ).fetchall()
+            )
+            for idx_row in raw.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall()
+            if int(idx_row[2]) == 1
+        ]
+        assert len(pre_unique_sets) == 2
+        assert (
+            frozenset(
+                {
+                    "provider",
+                    "live_mode",
+                    "contract_id",
+                    "calculation_version",
+                    "zone_id",
+                    "claim_group",
+                }
+            )
+            in pre_unique_sets
+        )
+
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        with sqlite3.connect(str(db_path)) as post_raw:
+            post_unique_entries = [
+                (
+                    int(idx_row[4]),
+                    [
+                        str(col_row[2])
+                        for col_row in post_raw.execute(
+                            f'PRAGMA index_info("{str(idx_row[1]).replace(chr(34), chr(34) * 2)}")'
+                        ).fetchall()
+                    ],
+                )
+                for idx_row in post_raw.execute(
+                    "PRAGMA index_list(bt7h_zone_alert_claims)"
+                ).fetchall()
+                if int(idx_row[2]) == 1
+            ]
+        assert post_unique_entries == [
+            (
+                0,
+                [
+                    "provider",
+                    "live_mode",
+                    "contract_id",
+                    "calculation_version",
+                    "zone_id",
+                    "claim_group",
+                ],
+            )
+        ]
+
+        z_legacy = BT7HZone(
+            zone_id="z-legacy",
+            kind="LOW",
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=t0,
+            bar2_time_utc=t0,
+            activated_at_close_utc=b1_end,
+            invalidated_at_close_utc=b2_end,
+            closed_by_bar_time_utc=b1_end,
+            bot=5990.0,
+            mid=6000.0,
+            top=6010.0,
+            status="CLOSED",
+        )
+        b_prev = OHLCVBar(
+            time=b2_end - 16_200,
+            open=5998.0,
+            high=5999.0,
+            low=5994.0,
+            close=5996.0,
+            volume=100.0,
+            is_closed=True,
+        )
+        b_brk = OHLCVBar(
+            time=b2_end - 8_100,
+            open=5995.0,
+            high=5999.0,
+            low=5993.0,
+            close=5998.0,
+            volume=100.0,
+            is_closed=True,
+        )
+        snap = build_mtf_feature_snapshot(
+            bars_by_tf={"135m": [b_prev, b_brk]},
+            zone=z_legacy,
+            prev_135m=b_prev,
+            curr_135m=b_brk,
+            trigger_close_utc=b2_end,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        brk_res = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=f"bt7h-evt-hybrid-permuted-{case_label}-brk",
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=z_legacy,
+            case_type="CASE_6_CLOSE_BREAK",
+            curr_135m=b_brk,
+            bar_135m_close_utc=b2_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="hybrid permuted break alert",
+            created_at_utc=b2_end,
+            expires_at_utc=b2_end + 90,
+        )
+        assert brk_res.claimed_first_in_zone is True
+        assert brk_res.claim.claim_group == "BREAK"
+
+        rev_claim = await store.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="REVERSE",
+        )
+        brk_claim = await store.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="BREAK",
+        )
+        assert rev_claim is not None
+        assert rev_claim.id == 4
+        assert rev_claim.claim_group == "REVERSE"
+        assert brk_claim is not None
+        assert brk_claim.claim_group == "BREAK"
+    finally:
+        store.close()
+
+
 async def test_sqlite_bt7h_mid_migration_error_rolls_back_atomically(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

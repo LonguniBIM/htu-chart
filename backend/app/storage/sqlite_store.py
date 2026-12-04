@@ -42,6 +42,12 @@ _VALID_BT7H_CASE_TYPES = frozenset(
     }
 )
 _VALID_BT7H_CLAIM_GROUPS = frozenset({"REVERSE", "BREAK"})
+_BT7H_CLAIMS_6COL_SET = frozenset(
+    {"provider", "live_mode", "contract_id", "calculation_version", "zone_id", "claim_group"}
+)
+_BT7H_CLAIMS_5COL_SET = frozenset(
+    {"provider", "live_mode", "contract_id", "calculation_version", "zone_id"}
+)
 _VALID_BT7H_ZONE_KINDS = frozenset({"HIGH", "LOW"})
 _VALID_BT7H_SESSION_BUCKETS = frozenset({"ASIA", "LONDON", "NY_RTH", "NY_PM"})
 _BT7H_RECOVERABLE_MTF_FLAGS = frozenset(
@@ -832,7 +838,7 @@ class SqliteStore:
             for row in conn.execute("PRAGMA table_info(bt7h_zone_alert_claims)").fetchall()
         }
         claims_unique_has_group = False
-        has_legacy_5col_unique = False
+        has_blocking_legacy_unique = False
         for idx_row in conn.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall():
             if int(idx_row["unique"]) == 1:
                 is_partial = int(idx_row["partial"]) != 0
@@ -840,28 +846,21 @@ class SqliteStore:
                 idx_cols = [
                     str(col_row["name"])
                     for col_row in conn.execute(f'PRAGMA index_info("{escaped_idx}")').fetchall()
+                    if col_row["name"] is not None
                 ]
-                if not is_partial and idx_cols == [
-                    "provider",
-                    "live_mode",
-                    "contract_id",
-                    "calculation_version",
-                    "zone_id",
-                    "claim_group",
-                ]:
+                idx_col_set = frozenset(idx_cols)
+                if (
+                    not is_partial
+                    and len(idx_cols) == 6
+                    and idx_col_set == _BT7H_CLAIMS_6COL_SET
+                ):
                     claims_unique_has_group = True
-                elif idx_cols == [
-                    "provider",
-                    "live_mode",
-                    "contract_id",
-                    "calculation_version",
-                    "zone_id",
-                ]:
-                    has_legacy_5col_unique = True
+                elif idx_col_set and idx_col_set.issubset(_BT7H_CLAIMS_5COL_SET):
+                    has_blocking_legacy_unique = True
         needs_claims_migration = (
             ("claim_group" not in claims_cols)
             or (not claims_unique_has_group)
-            or has_legacy_5col_unique
+            or has_blocking_legacy_unique
         )
 
         events_ddl_row = conn.execute(
