@@ -623,6 +623,11 @@ async def test_p2_01_upgrade_reclaim_expires_pending_outbox_and_filters_legacy_r
             page_desc = await live_sqlite.query_bt7h_signal_events(contract_id=cid, order="desc")
             assert page_asc.total_count == 2
             assert page_desc.total_count == 2
+            assert len(page_asc.items) == 2
+            assert len(page_desc.items) == 2
+            assert page_asc.items[0].bar_135m_time_utc == retest_1.time
+            assert page_desc.items[0].bar_135m_time_utc == retest_2.time
+            assert page_desc.items[1].bar_135m_time_utc == retest_1.time
             assert all(
                 ev.bar_135m_time_utc >= ev.zone_activated_at_close_utc for ev in page_asc.items
             )
@@ -699,6 +704,7 @@ async def test_p2_01_upgrade_reclaim_expires_pending_outbox_and_filters_legacy_r
                 clock=clock_b,
             )
             stats_b = await alert_svc_b.process_once()
+            assert stats_b.expired == 1
             assert stats_b.delivered == 0
             assert sent_b == []
             with sqlite3.connect(pre_dir / "meta.db") as conn:
@@ -716,25 +722,20 @@ async def test_p2_01_upgrade_reclaim_expires_pending_outbox_and_filters_legacy_r
         pre_sqlite.close()
 
 
-async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_legacy_red_repro(
+async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_red_repro(
     tmp_path: Path,
 ) -> None:
     """Contract: Bt7hDatasetService.scan_historical refreshes misclassified CASE_1_SUPER_REVERSE
     reclaim rows to CASE_3_MEDIUM_REVERSE while preserving observed_live, is_first_in_zone, and
-    outbox_id, and query_events / export_events_csv exclude legacy pre-activation formation rows.
+    outbox_id.
 
-    Defect caught: Historical re-scan retaining stale CASE_1_SUPER_REVERSE labels on reclaim rows
-    or leaking pre-activation formation rows into dataset queries and CSV exports.
+    Defect caught: Historical re-scan retaining stale CASE_1_SUPER_REVERSE labels on reclaim rows.
     """
     cid = "CON.F.US.MES.Z26"
     b0_open = _et_ts(2026, 11, 10, 18, 0)
     _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
     _, b1_end = bucket_bounds(b1_open, "405m", root_symbol="MES")
 
-    t_f0 = b1_open
-    _, t_f1 = bucket_bounds(t_f0, "135m", root_symbol="MES")
-    _, t_f2 = bucket_bounds(t_f1, "135m", root_symbol="MES")
-    _, t_f2_end = bucket_bounds(t_f2, "135m", root_symbol="MES")
     t_prev = b1_end
     _, t_curr = bucket_bounds(t_prev, "135m", root_symbol="MES")
     _, t_curr_end = bucket_bounds(t_curr, "135m", root_symbol="MES")
@@ -748,9 +749,6 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_
         for z in compute_bt7h_zones(low_405, live_mode=False, contract_id=cid, root_symbol="MES")
         if z.kind == "LOW"
     ][0]
-    f0 = OHLCVBar(t_f0, 6000.0, 6006.0, 5999.0, 6004.0, 100.0, is_closed=True)
-    f1 = OHLCVBar(t_f1, 6004.0, 6009.0, 6002.0, 6006.0, 110.0, is_closed=True)
-    f2 = OHLCVBar(t_f2, 6011.0, 6021.0, 6006.0, 6020.0, 120.0, is_closed=True)
     # Post-zone reclaim: prev_close < mid=6010, curr_open=6008 < mid, curr_close=6014 -> CASE_3
     prev_135 = OHLCVBar(t_prev, 6012.0, 6013.0, 6004.0, 6005.0, 100.0, is_closed=True)
     curr_reclaim = OHLCVBar(t_curr, 6008.0, 6015.0, 6006.0, 6014.0, 120.0, is_closed=True)
@@ -783,12 +781,12 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_
         )
         await parquet_store.upsert_bars(
             StorageDatasetKey("topstepx", False, cid, "135m"),
-            [f0, f1, f2, prev_135, curr_reclaim],
+            [prev_135, curr_reclaim],
             root_symbol="MES",
             now_utc=now_ts,
         )
 
-        # 1) Seed misclassified post-zone CASE_1_SUPER_REVERSE reclaim row with live audit link
+        # Seed ONLY the misclassified post-zone CASE_1_SUPER_REVERSE reclaim row
         reclaim_evt_id = compute_bt7h_event_id(
             provider="topstepx",
             live_mode=False,
@@ -801,7 +799,7 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_
             bars_by_tf={
                 "15m": h_15m,
                 "45m": h_45m,
-                "135m": [f0, f1, f2, prev_135, curr_reclaim],
+                "135m": [prev_135, curr_reclaim],
                 "405m": low_405,
             },
             zone=low_zone,
@@ -838,7 +836,80 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_
             )
             conn.commit()
 
-        # 2) Seed legacy pre-activation formation row (bar_135m_time_utc < zone_activated_at_close)
+        dataset_svc = Bt7hDatasetService(
+            settings,
+            parquet_store=parquet_store,
+            sqlite_store=sqlite_store,
+            clock=lambda: now_ts,
+        )
+        scan_res = await dataset_svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=t_curr,
+            end_ts=t_curr_end,
+        )
+        assert scan_res["events_detected"] == 1
+        assert scan_res["events_updated"] == 1
+
+        page = await dataset_svc.query_events(contract_id=cid, live_mode=False)
+        assert page.total_count == 1
+        assert len(page.items) == 1
+        ev = page.items[0]
+        assert ev.event_id == reclaim_evt_id
+        assert ev.case_type == "CASE_3_MEDIUM_REVERSE"
+        assert ev.observed_live is True
+        assert ev.observed_historical is True
+        assert ev.is_first_in_zone is True
+        assert ev.outbox_id == legacy_reclaim_outbox_id
+        assert ev.telegram_sent is True
+    finally:
+        sqlite_store.close()
+
+
+async def test_p2_02_upgrade_queries_and_export_exclude_legacy_formation_rows_red_repro(
+    tmp_path: Path,
+) -> None:
+    """Contract: query_events, list_bt7h_signal_events, and export_events_csv exclude pre-existing
+    legacy pre-activation formation rows (bar_135m_time_utc < zone_activated_at_close_utc)
+    while get_bt7h_signal_event retains direct single-row audit lookup.
+
+    Defect caught: Pre-upgrade formation rows polluting research queries and CSV exports.
+    """
+    cid = "CON.F.US.MES.Z26"
+    b0_open = _et_ts(2026, 11, 10, 18, 0)
+    _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
+    _, b1_end = bucket_bounds(b1_open, "405m", root_symbol="MES")
+
+    t_f0 = b1_open
+    _, t_f1 = bucket_bounds(t_f0, "135m", root_symbol="MES")
+    _, t_f2 = bucket_bounds(t_f1, "135m", root_symbol="MES")
+    _, t_f2_end = bucket_bounds(t_f2, "135m", root_symbol="MES")
+    t_prev = b1_end
+    _, t_curr = bucket_bounds(t_prev, "135m", root_symbol="MES")
+    _, t_curr_end = bucket_bounds(t_curr, "135m", root_symbol="MES")
+
+    low_405 = [
+        OHLCVBar(b0_open, 6020.0, 6021.0, 5999.0, 6000.0, 400.0, is_closed=True),
+        OHLCVBar(b1_open, 6000.0, 6021.0, 5999.0, 6020.0, 500.0, is_closed=True),
+    ]
+    low_zone = [
+        z
+        for z in compute_bt7h_zones(low_405, live_mode=False, contract_id=cid, root_symbol="MES")
+        if z.kind == "LOW"
+    ][0]
+    f0 = OHLCVBar(t_f0, 6000.0, 6006.0, 5999.0, 6004.0, 100.0, is_closed=True)
+    f1 = OHLCVBar(t_f1, 6004.0, 6009.0, 6002.0, 6006.0, 110.0, is_closed=True)
+    f2 = OHLCVBar(t_f2, 6011.0, 6021.0, 6006.0, 6020.0, 120.0, is_closed=True)
+    prev_135 = OHLCVBar(t_prev, 6012.0, 6013.0, 6004.0, 6005.0, 100.0, is_closed=True)
+    curr_reclaim = OHLCVBar(t_curr, 6008.0, 6015.0, 6006.0, 6014.0, 120.0, is_closed=True)
+    h_15m = _seed_clean_sub_bars(b0_open, t_curr_end, "15m", 6010.0)
+    h_45m = _seed_clean_sub_bars(b0_open, t_curr_end, "45m", 6010.0)
+
+    settings = Settings(data_dir=tmp_path / "data", app_password_hash=TEST_PASSWORD_HASH)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    try:
         legacy_form_evt_id = compute_bt7h_event_id(
             provider="topstepx",
             live_mode=False,
@@ -856,6 +927,28 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_
             tick_size=0.25,
             root_symbol="MES",
         )
+        valid_evt_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=False,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=low_zone.zone_id,
+            bar_135m_time_utc=curr_reclaim.time,
+        )
+        valid_snap = build_mtf_feature_snapshot(
+            bars_by_tf={
+                "15m": h_15m,
+                "45m": h_45m,
+                "135m": [f0, f1, f2, prev_135, curr_reclaim],
+                "405m": low_405,
+            },
+            zone=low_zone,
+            prev_135m=prev_135,
+            curr_135m=curr_reclaim,
+            trigger_close_utc=t_curr_end,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
         await sqlite_store.upsert_bt7h_historical_events_batch(
             [
                 {
@@ -870,7 +963,20 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_
                     "bar_135m_close_utc": t_f2_end,
                     "snapshot": legacy_form_snap,
                     "updated_at_utc": t_f2_end + 1,
-                }
+                },
+                {
+                    "event_id": valid_evt_id,
+                    "provider": "topstepx",
+                    "live_mode": False,
+                    "symbol": "MES",
+                    "contract_id": cid,
+                    "zone": low_zone,
+                    "case_type": "CASE_3_MEDIUM_REVERSE",
+                    "curr_135m": curr_reclaim,
+                    "bar_135m_close_utc": t_curr_end,
+                    "snapshot": valid_snap,
+                    "updated_at_utc": t_curr_end + 1,
+                },
             ]
         )
 
@@ -878,36 +984,163 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_and_excludes_
             settings,
             parquet_store=parquet_store,
             sqlite_store=sqlite_store,
-            clock=lambda: now_ts,
+            clock=lambda: t_curr_end + 5,
         )
-        scan_res = await dataset_svc.scan_historical(
-            contract_id=cid,
-            live_mode=False,
-            start_ts=b0_open,
-            end_ts=t_curr_end,
-        )
-        assert scan_res["events_detected"] == 1
-        assert scan_res["events_updated"] == 1
-
         page = await dataset_svc.query_events(contract_id=cid, live_mode=False)
         assert page.total_count == 1
-        ev = page.items[0]
-        assert ev.event_id == reclaim_evt_id
-        assert ev.case_type == "CASE_3_MEDIUM_REVERSE"
-        assert ev.observed_live is True
-        assert ev.observed_historical is True
-        assert ev.is_first_in_zone is True
-        assert ev.outbox_id == legacy_reclaim_outbox_id
-        assert ev.telegram_sent is True
+        assert len(page.items) == 1
+        assert page.items[0].event_id == valid_evt_id
+
+        listed = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+        assert [ev.event_id for ev in listed] == [valid_evt_id]
 
         csv_text, csv_page = await dataset_svc.export_events_csv(
             contract_id=cid,
             live_mode=False,
         )
         assert csv_page.total_count == 1
-        assert reclaim_evt_id in csv_text
-        assert "CASE_3_MEDIUM_REVERSE" in csv_text
+        assert valid_evt_id in csv_text
         assert legacy_form_evt_id not in csv_text
+
+        # Single-row audit lookup remains intact
+        audit = await sqlite_store.get_bt7h_signal_event(legacy_form_evt_id)
+        assert audit is not None
+        assert audit.bar_135m_time_utc == f2.time
+    finally:
+        sqlite_store.close()
+
+
+def test_legacy_formation_outbox_expiry_uses_outbox_index_without_table_scan(
+    tmp_path: Path,
+) -> None:
+    """Contract: _expire_legacy_bt7h_formation_outbox_locked uses idx_bt7h_signal_events_outbox_id
+    without performing a full table scan on bt7h_signal_events.
+
+    Defect caught: Uncorrelated IN (...) subquery causing SCAN bt7h_signal_events under self._lock
+    every 1s dispatch tick.
+    """
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            plan_rows = conn.execute(
+                f"EXPLAIN QUERY PLAN {SqliteStore._EXPIRE_LEGACY_BT7H_FORMATION_OUTBOX_SQL}",
+                (1_700_000_000,),
+            ).fetchall()
+        plan_text = " | ".join(str(row[3]) for row in plan_rows)
+        assert "SCAN bt7h_signal_events" not in plan_text
+        assert "idx_bt7h_signal_events_outbox_id" in plan_text
+    finally:
+        sqlite_store.close()
+
+
+async def test_live_upsert_conflict_refreshes_case_type_preserving_outbox(
+    tmp_path: Path,
+) -> None:
+    """Contract: Live conflict upsert refreshes case_type (CASE_1_SUPER_REVERSE ->
+    CASE_3_MEDIUM_REVERSE) while preserving existing outbox_id, is_first_in_zone=True,
+    and single alert_outbox row.
+
+    Defect caught: _BT7H_LIVE_INSERT_SQL ON CONFLICT skipping case_type update or resetting outbox.
+    """
+    cid = "CON.F.US.MES.Z26"
+    b0_open = _et_ts(2026, 11, 10, 18, 0)
+    _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
+    _, b1_end = bucket_bounds(b1_open, "405m", root_symbol="MES")
+    t_prev = b1_end
+    _, t_curr = bucket_bounds(t_prev, "135m", root_symbol="MES")
+    _, t_curr_end = bucket_bounds(t_curr, "135m", root_symbol="MES")
+
+    low_405 = [
+        OHLCVBar(b0_open, 6020.0, 6021.0, 5999.0, 6000.0, 400.0, is_closed=True),
+        OHLCVBar(b1_open, 6000.0, 6021.0, 5999.0, 6020.0, 500.0, is_closed=True),
+    ]
+    low_zone = [
+        z
+        for z in compute_bt7h_zones(low_405, live_mode=True, contract_id=cid, root_symbol="MES")
+        if z.kind == "LOW"
+    ][0]
+    prev_135 = OHLCVBar(t_prev, 6012.0, 6013.0, 6004.0, 6005.0, 100.0, is_closed=True)
+    curr_reclaim = OHLCVBar(t_curr, 6008.0, 6015.0, 6006.0, 6014.0, 120.0, is_closed=True)
+    h_15m = _seed_clean_sub_bars(b0_open, t_curr_end, "15m", 6010.0)
+    h_45m = _seed_clean_sub_bars(b0_open, t_curr_end, "45m", 6010.0)
+    evt_id = compute_bt7h_event_id(
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        zone_id=low_zone.zone_id,
+        bar_135m_time_utc=curr_reclaim.time,
+    )
+    snap = build_mtf_feature_snapshot(
+        bars_by_tf={
+            "15m": h_15m,
+            "45m": h_45m,
+            "135m": [prev_135, curr_reclaim],
+            "405m": low_405,
+        },
+        zone=low_zone,
+        prev_135m=prev_135,
+        curr_135m=curr_reclaim,
+        trigger_close_utc=t_curr_end,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        first = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=low_zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=curr_reclaim,
+            bar_135m_close_utc=t_curr_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="BULL",
+            payload_text="initial alert",
+            created_at_utc=t_curr_end + 1,
+            expires_at_utc=t_curr_end + 3600,
+        )
+        assert first.outbox_result is not None
+        original_outbox_id = first.outbox_result.record.id
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            conn.execute(
+                "UPDATE alert_outbox SET status = 'DELIVERED', delivered_at_utc = ? WHERE id = ?",
+                (t_curr_end + 2, original_outbox_id),
+            )
+            conn.commit()
+
+        conflict = await sqlite_store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=low_zone,
+            case_type="CASE_3_MEDIUM_REVERSE",
+            curr_135m=curr_reclaim,
+            bar_135m_close_utc=t_curr_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="BULL",
+            payload_text="re-evaluated alert",
+            created_at_utc=t_curr_end + 10,
+            expires_at_utc=t_curr_end + 3600,
+        )
+        assert conflict.event.case_type == "CASE_3_MEDIUM_REVERSE"
+        assert conflict.event.outbox_id == original_outbox_id
+        assert conflict.event.is_first_in_zone is True
+        assert conflict.event.telegram_sent is True
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            assert conn.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0] == 1
     finally:
         sqlite_store.close()
 

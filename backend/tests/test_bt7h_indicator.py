@@ -653,32 +653,35 @@ def test_eligible_bt7h_zones_for_ltf_bar_bounds_and_validation() -> None:
             status="ACTIVE" if invalidated is None else "CLOSED",
         )
 
+    z_high_earlier = _zone("z-high-z-earlier", "HIGH", b0_open, None)
     z_high_b = _zone("z-high-b", "HIGH", b1_end, b2_end)
     z_high_a = _zone("z-high-a", "HIGH", b1_end, None)
     z_low = _zone("z-low", "LOW", b1_end, b2_end)
     z_same_bar_gap = _zone("z-gap-same-bar", "LOW", b1_end, b1_end)
     z_later_high = _zone("z-high-later", "HIGH", b2_end, None)
-    zones = [z_high_b, z_high_a, z_low, z_same_bar_gap, z_later_high]
+    zones = [z_high_b, z_high_a, z_high_earlier, z_low, z_same_bar_gap, z_later_high]
 
-    # Formation sub-candle [f2_open, b1_end): activated == b1_end > f2_open -> NO zones eligible
+    # Formation sub-candle [f2_open, b1_end): z_high_earlier (activated b0_open) is eligible,
+    # while b1_end zones (activated == b1_end > f2_open) are excluded.
     assert eligible_bt7h_zones_for_ltf_bar(
         zones, bar_open_utc=f2_open, bar_close_utc=b1_end
-    ) == ([], [])
+    ) == ([z_high_earlier], [])
 
-    # First post-zone 135m bar [b1_end, r0_end): z_high_a, z_high_b, z_low eligible;
+    # First post-zone 135m bar [b1_end, r0_end): primary sort by activated_at_close_utc puts
+    # z_high_earlier (larger zone_id, earlier activated) before z_high_a < z_high_b;
     # z_same_bar_gap (activated == invalidated == b1_end) and z_later_high excluded.
     highs, lows = eligible_bt7h_zones_for_ltf_bar(
         zones, bar_open_utc=b1_end, bar_close_utc=r0_end
     )
-    assert highs == [z_high_a, z_high_b]
+    assert highs == [z_high_earlier, z_high_a, z_high_b]
     assert lows == [z_low]
 
     # Last 135m bar of b2 [r_last_open, b2_end): bar_close_utc == b2_end == invalidated ->
-    # z_high_b and z_low excluded, only uninvalidated z_high_a remains eligible.
+    # z_high_b and z_low excluded, uninvalidated z_high_earlier and z_high_a remain eligible.
     highs_end, lows_end = eligible_bt7h_zones_for_ltf_bar(
         zones, bar_open_utc=r_last_open, bar_close_utc=b2_end
     )
-    assert highs_end == [z_high_a]
+    assert highs_end == [z_high_earlier, z_high_a]
     assert lows_end == []
 
     # Input validation: reject bool and bar_open_utc >= bar_close_utc

@@ -943,6 +943,10 @@ class SqliteStore:
                 ON bt7h_signal_events (
                     provider, live_mode, contract_id, calculation_version, zone_id
                 );
+
+            CREATE INDEX IF NOT EXISTS idx_bt7h_signal_events_outbox_id
+                ON bt7h_signal_events (outbox_id)
+                WHERE outbox_id IS NOT NULL;
             """
         )
         conn.commit()
@@ -2159,6 +2163,28 @@ class SqliteStore:
             next_attempt_at_utc=next_attempt_at_utc,
         )
 
+    _EXPIRE_LEGACY_BT7H_FORMATION_OUTBOX_SQL = """
+        UPDATE alert_outbox
+        SET status = 'EXPIRED',
+            updated_at_utc = ?,
+            last_error = 'Suppressed pre-activation BT_7H formation alert'
+        WHERE status = 'PENDING'
+          AND strategy_id = 'bt7h_135m_revert'
+          AND EXISTS (
+              SELECT 1
+              FROM bt7h_signal_events e
+              WHERE e.outbox_id = alert_outbox.id
+                AND e.outbox_id IS NOT NULL
+                AND e.bar_135m_time_utc < e.zone_activated_at_close_utc
+          )
+    """
+
+    def _expire_legacy_bt7h_formation_outbox_locked(
+        self, conn: sqlite3.Connection, now_utc: int
+    ) -> int:
+        cursor = conn.execute(self._EXPIRE_LEGACY_BT7H_FORMATION_OUTBOX_SQL, (now_utc,))
+        return int(cursor.rowcount)
+
     def _expire_stale_outbox_alerts_sync(self, now_utc: int) -> int:
         safe_now = _validate_sqlite_int64(now_utc, "now_utc")
         with self._lock:
@@ -2171,8 +2197,9 @@ class SqliteStore:
                 """,
                 (safe_now, safe_now),
             )
+            legacy_expired = self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
             conn.commit()
-            return int(cursor.rowcount)
+            return int(cursor.rowcount) + legacy_expired
 
     async def expire_stale_outbox_alerts(self, now_utc: int) -> int:
         """Atomically expire all PENDING outbox alerts whose TTL has elapsed."""
@@ -2200,22 +2227,7 @@ class SqliteStore:
                 """,
                 (safe_now, safe_now),
             )
-            conn.execute(
-                """
-                UPDATE alert_outbox
-                SET status = 'EXPIRED',
-                    updated_at_utc = ?,
-                    last_error = 'Suppressed pre-activation BT_7H formation alert'
-                WHERE status = 'PENDING'
-                  AND id IN (
-                      SELECT outbox_id
-                      FROM bt7h_signal_events
-                      WHERE outbox_id IS NOT NULL
-                        AND bar_135m_time_utc < zone_activated_at_close_utc
-                  )
-                """,
-                (safe_now,),
-            )
+            self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
             if clean_excludes:
                 excludes_json = json.dumps(clean_excludes)
                 rows = conn.execute(
