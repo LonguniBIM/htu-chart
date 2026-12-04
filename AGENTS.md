@@ -50,3 +50,17 @@
 - **Discuss with me in Vietnamese.** All conversation, explanations, questions and result reports to the user are in Vietnamese.
 - **Write all plan amendments, task packets, evidence records, and handoffs in English.** This includes every file in the
   repository: source comments, doc comments, scripts, commit messages, user-facing strings, SETUP.md and this file.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `LonguniBIM/htu-chart` via `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` + `docs/adr/` at repo root, created lazily). See `docs/agents/domain.md`.
