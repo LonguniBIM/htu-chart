@@ -20,6 +20,8 @@ import pytest
 from argon2 import PasswordHasher
 
 from app.config import Settings
+from app.engine.alert_engine import AlertEngine
+from app.engine.bar_aggregator import AggregatedBarEvent
 from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone, compute_bt7h_zone_id
 from app.engine.bt7h_signals import (
     BT7H_STRATEGY_ID,
@@ -37,7 +39,9 @@ from app.engine.session_calendar import (
     has_open_session_in_range,
 )
 from app.main import create_app
+from app.notify.telegram import TelegramClient
 from app.services import bt7h_dataset_service as dataset_mod
+from app.services.alert_service import AlertService
 from app.services.bt7h_dataset_service import (
     Bt7hDatasetService,
     Bt7hScanJobNotFoundError,
@@ -3774,3 +3778,164 @@ async def test_bt7h_historical_scan_case5_case6_and_breakout_mfe_mae(tmp_path: P
         assert c5.mae_3bar_ticks == pytest.approx(4.0)
     finally:
         sqlite_store.close()
+
+
+async def test_historical_scan_missing_405m_gap_emits_zero_break_signals_matching_live(
+    tmp_path: Path,
+) -> None:
+    """Contract: When a 405m candle is missing so compute_bt7h_zones_with_gaps._expire_active_at
+    expires unverified active zones with invalidated_at_close_utc=gap_close_utc and
+    closed_by_bar_time_utc=None while 135m pullback candles are intact, scan_historical must
+    produce 0 CASE_5_POST_BREAK and 0 CASE_6_CLOSE_BREAK events, matching live AlertService.
+
+    Defect caught: eligible_bt7h_break_zones_for_ltf_bar accepting gap-expired zones
+    (closed_by_bar_time_utc=None) and emitting false CASE_5_POST_BREAK / CASE_6_CLOSE_BREAK
+    signals in historical scan while AlertService clears state=None in live mode.
+    """
+    t0 = _et_ts(2025, 1, 13, 18, 0)
+    cid = "CON.F.US.MES.H25"
+    live_db = SqliteStore(tmp_path / "live.db")
+    hist_db = SqliteStore(tmp_path / "hist.db")
+    live_db.initialize()
+    hist_db.initialize()
+    up_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+    )
+    tg_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        )
+    )
+    try:
+        parquet_live = ParquetStore(tmp_path / "pq_live", sqlite_store=live_db)
+        parquet_hist = ParquetStore(tmp_path / "pq_hist", sqlite_store=hist_db)
+
+        bars_405m = _closed_series(start_ts=t0, tf="405m", count=6, base_price=6010.0)
+        # Bar 0 (Red): [6010 -> 6000], mid_body = 6005
+        # Bar 1 (Green): [5995 -> 6015] -> confirms BT_7H_LOW [5995, 6015], mid = 6005
+        # Bar 2 (Green): stays above 6005
+        # Bar 3: MISSING 405m candle! (14:15->17:00 ET, closes at gap_close_utc = 17:00 ET)
+        # Bar 4..5: present after the gap
+        bars_405m[0] = _bar(bars_405m[0].time, 6010.0, 6012.0, 5998.0, 6000.0)
+        bars_405m[1] = _bar(bars_405m[1].time, 5995.0, 6016.0, 5994.0, 6015.0)
+        bars_405m[2] = _bar(bars_405m[2].time, 6008.0, 6020.0, 6006.0, 6018.0)
+        gap_bar = bars_405m[3]
+        _, gap_close_utc = bucket_bounds(gap_bar.time, "405m", root_symbol="MES")
+        bars_405m[4] = _bar(bars_405m[4].time, 5999.0, 6003.0, 5990.0, 5992.0)
+        bars_405m[5] = _bar(bars_405m[5].time, 5992.0, 5995.0, 5985.0, 5988.0)
+        # Omit gap_bar from 405m storage so it is genuinely missing (not resampled either).
+        bars_405m_with_gap = [b for b in bars_405m if b.time != gap_bar.time]
+
+        bars_135m = _closed_series(start_ts=t0, tf="135m", count=24, base_price=6010.0)
+        bars_45m = _closed_series(start_ts=t0, tf="45m", count=72, base_price=6010.0)
+        bars_15m = _closed_series(start_ts=t0, tf="15m", count=216, base_price=6010.0)
+
+        # Keep all 135m bars neutral above mid until just before the missing 405m bar close.
+        for idx in range(len(bars_135m)):
+            bars_135m[idx] = _bar(bars_135m[idx].time, 6010.0, 6014.0, 6007.0, 6011.0)
+
+        idx_c6 = next(
+            i
+            for i, b in enumerate(bars_135m)
+            if bucket_bounds(b.time, "135m", root_symbol="MES")[1] == gap_close_utc
+        )
+        idx_c5 = idx_c6 + 1
+        assert bars_135m[idx_c5].time == bars_405m[4].time
+
+        # Remove 15m/45m bars inside the first 135m sub-candle of gap_bar (NOT idx_c6/idx_c5)
+        # so 405m cannot be resampled from 15m while idx_c6 & idx_c5 135m bars remain intact.
+        _, first_sub135_end = bucket_bounds(gap_bar.time, "135m", root_symbol="MES")
+        bars_15m_with_gap = [
+            b for b in bars_15m if not (gap_bar.time <= b.time < first_sub135_end)
+        ]
+        bars_45m_with_gap = [
+            b for b in bars_45m if not (gap_bar.time <= b.time < first_sub135_end)
+        ]
+
+        # Intact 135m pullback candles that would falsely trigger CASE_6_CLOSE_BREAK (idx_c6)
+        # and CASE_5_POST_BREAK (idx_c5) if the gap-expired LOW zone were accepted as broken.
+        bars_135m[idx_c6 - 1] = _bar(bars_135m[idx_c6 - 1].time, 6010.0, 6011.0, 5997.0, 5999.0)
+        bars_135m[idx_c6] = _bar(bars_135m[idx_c6].time, 5998.0, 6003.0, 5997.0, 6002.0)
+        bars_135m[idx_c5] = _bar(bars_135m[idx_c5].time, 6001.0, 6005.0, 6000.0, 6005.0)
+
+        now_ts = bars_135m[-1].time + 9000
+        for pq in (parquet_live, parquet_hist):
+            for tf, seq in (
+                ("15m", bars_15m_with_gap),
+                ("45m", bars_45m_with_gap),
+                ("135m", bars_135m),
+                ("405m", bars_405m_with_gap),
+            ):
+                await pq.upsert_bars(
+                    StorageDatasetKey("topstepx", False, cid, tf),
+                    seq,
+                    root_symbol="MES",
+                    now_utc=now_ts,
+                )
+
+        # Verify historical compute_bt7h_zones_with_gaps actually emits the gap-expired zone
+        # with invalidated_at_close_utc=gap_close_utc and closed_by_bar_time_utc=None.
+        zones_with_gap, gap_found = dataset_mod.compute_bt7h_zones_with_gaps(
+            bars_405m_with_gap,
+            live_mode=False,
+            contract_id=cid,
+            root_symbol="MES",
+        )
+        assert gap_found is True
+        gap_expired = [
+            z
+            for z in zones_with_gap
+            if z.invalidated_at_close_utc == gap_close_utc and z.closed_by_bar_time_utc is None
+        ]
+        assert len(gap_expired) == 1
+
+        settings = Settings(
+            app_password_hash=TEST_PASSWORD_HASH,
+            data_dir=tmp_path,
+            telegram_bot_token="bot-token-redacted",
+            telegram_chat_id="12345",
+            alert_ttl_seconds=3600,
+        )
+        alert_svc = AlertService(
+            settings,
+            AlertEngine(scanner_enabled=True),
+            live_db,
+            TelegramClient(settings, tg_http),
+            TopstepAuthService(settings, up_http),
+            parquet_store=parquet_live,
+            clock=lambda: bars_135m[idx_c5].time + 8_100,
+        )
+        for bar in (bars_135m[idx_c6], bars_135m[idx_c5]):
+            await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, False, "135m", bar, root_symbol="MES"),
+                tag=None,
+            )
+        live_events = await live_db.list_bt7h_signal_events(contract_id=cid)
+        assert live_events == []
+
+        svc = Bt7hDatasetService(
+            settings,
+            parquet_store=parquet_hist,
+            sqlite_store=hist_db,
+            clock=lambda: now_ts,
+        )
+        scan_res = await svc.scan_historical(
+            contract_id=cid,
+            live_mode=False,
+            start_ts=bars_135m[idx_c6].time,
+            end_ts=bars_135m[idx_c5].time + 1,
+        )
+        assert scan_res["events_detected"] == 0
+        c5_page = await svc.query_events(
+            contract_id=cid, live_mode=False, case_type="CASE_5_POST_BREAK"
+        )
+        c6_page = await svc.query_events(
+            contract_id=cid, live_mode=False, case_type="CASE_6_CLOSE_BREAK"
+        )
+        assert c5_page.total_count == 0
+        assert c6_page.total_count == 0
+    finally:
+        await tg_http.aclose()
+        await up_http.aclose()
+        live_db.close()
+        hist_db.close()

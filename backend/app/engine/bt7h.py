@@ -578,7 +578,11 @@ def eligible_bt7h_break_zones_for_ltf_bar(
         if zone.activated_at_close_utc > bar_open_utc:
             continue
         inv = zone.invalidated_at_close_utc
-        if inv is None or zone.activated_at_close_utc >= inv:
+        if (
+            inv is None
+            or zone.closed_by_bar_time_utc is None
+            or zone.activated_at_close_utc >= inv
+        ):
             continue
         if inv == prev_bar_close_utc:
             timing: Literal["POST_BREAK", "CLOSE_BREAK"] = "POST_BREAK"

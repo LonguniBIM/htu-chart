@@ -905,3 +905,74 @@ def test_eligible_bt7h_break_zones_for_ltf_bar_bounds_and_cme_maintenance() -> N
             bar_open_utc=sun_sub1_end,
             bar_close_utc=sun_sub1_end,
         )
+
+
+def test_eligible_bt7h_break_zones_rejects_gap_expired_unverified_zones() -> None:
+    """Contract: eligible_bt7h_break_zones_for_ltf_bar must reject gap-expired unverified
+    zones (invalidated_at_close_utc != None with closed_by_bar_time_utc=None) for both
+    POST_BREAK and CLOSE_BREAK, while keeping actual 405m-closed zones eligible.
+
+    Defect caught: compute_bt7h_zones_with_gaps._expire_active_at sets
+    invalidated_at_close_utc=gap_close_utc with closed_by_bar_time_utc=None; omitting the
+    closed_by_bar_time_utc is not None guard leaks false POST_BREAK / CLOSE_BREAK signals
+    in historical scans.
+    """
+    fri_morning_open = _et_ts(2025, 1, 17, 7, 30)
+    _, fri_morning_end = bucket_bounds(fri_morning_open, "405m", root_symbol="MES")
+    fri_pm_open = fri_morning_end  # 14:15 ET
+    _, fri_pm_end = bucket_bounds(fri_pm_open, "405m", root_symbol="MES")
+    _, fri_sub1_end = bucket_bounds(fri_pm_open, "135m", root_symbol="MES")
+    fri_sub2_open = fri_sub1_end
+    _, fri_sub2_end = bucket_bounds(fri_sub2_open, "135m", root_symbol="MES")
+    sun_open = _et_ts(2025, 1, 19, 18, 0)
+    _, sun_sub1_end = bucket_bounds(sun_open, "135m", root_symbol="MES")
+
+    def _make_closed_zone(
+        zid: str,
+        kind: Literal["HIGH", "LOW"],
+        *,
+        closed_by: int | None,
+    ) -> BT7HZone:
+        return BT7HZone(
+            zone_id=zid,
+            kind=kind,
+            provider="topstepx",
+            live_mode=False,
+            contract_id="CON.F.US.MES.H25",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=fri_morning_open,
+            bar2_time_utc=fri_morning_open,
+            activated_at_close_utc=fri_morning_end,
+            invalidated_at_close_utc=fri_pm_end,
+            closed_by_bar_time_utc=closed_by,
+            bot=6000.0,
+            mid=6010.0,
+            top=6020.0,
+            status="CLOSED",
+        )
+
+    gap_low = _make_closed_zone("z-gap-low", "LOW", closed_by=None)
+    gap_high = _make_closed_zone("z-gap-high", "HIGH", closed_by=None)
+    real_low = _make_closed_zone("z-real-low", "LOW", closed_by=fri_pm_open)
+    real_high = _make_closed_zone("z-real-high", "HIGH", closed_by=fri_pm_open)
+    zones = [gap_low, gap_high, real_low, real_high]
+
+    # CLOSE_BREAK on the 405m close 135m bar: only real 405m-closed zones are eligible.
+    cb_highs, cb_lows = eligible_bt7h_break_zones_for_ltf_bar(
+        zones,
+        prev_bar_close_utc=fri_sub1_end,
+        bar_open_utc=fri_sub2_open,
+        bar_close_utc=fri_sub2_end,
+    )
+    assert cb_highs == [(real_high, "CLOSE_BREAK")]
+    assert cb_lows == [(real_low, "CLOSE_BREAK")]
+
+    # POST_BREAK on the first 135m bar after gap_close_utc: only real 405m-closed zones qualify.
+    pb_highs, pb_lows = eligible_bt7h_break_zones_for_ltf_bar(
+        zones,
+        prev_bar_close_utc=fri_pm_end,
+        bar_open_utc=sun_open,
+        bar_close_utc=sun_sub1_end,
+    )
+    assert pb_highs == [(real_high, "POST_BREAK")]
+    assert pb_lows == [(real_low, "POST_BREAK")]
