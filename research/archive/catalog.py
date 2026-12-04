@@ -614,14 +614,88 @@ def project_manifest_to_catalog(
         )
 
 
+def project_finalization_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    """Idempotently project one immutable finalization record into ``contract_finalizations``."""
+    conn.execute(
+        """
+        INSERT INTO contract_finalizations (
+            provider, live_mode, contract_id, finalization_seq,
+            generation_id, finalization_status, terminal_target_utc,
+            terminal_policy, coverage_pct_1m, coverage_pct_15m,
+            reason, finalized_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (provider, live_mode, contract_id, finalization_seq)
+        DO UPDATE SET
+            generation_id = excluded.generation_id,
+            finalization_status = excluded.finalization_status,
+            terminal_target_utc = excluded.terminal_target_utc,
+            terminal_policy = excluded.terminal_policy,
+            coverage_pct_1m = excluded.coverage_pct_1m,
+            coverage_pct_15m = excluded.coverage_pct_15m,
+            reason = excluded.reason,
+            finalized_at_utc = excluded.finalized_at_utc
+        """,
+        [
+            str(record["provider"]),
+            bool(record["live_mode"]),
+            str(record["contract_id"]),
+            int(record["finalization_seq"]),
+            str(record["generation_id"]),
+            str(record["finalization_status"]),
+            int(record["terminal_target_utc"]),
+            str(record["terminal_policy"]),
+            record.get("coverage_pct_1m"),
+            record.get("coverage_pct_15m"),
+            str(record["reason"]),
+            int(record["finalized_at_utc"]),
+        ],
+    )
+
+
+def list_finalization_records(conn: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
+    """Return ordered rows from ``contract_finalizations``."""
+    rows = conn.execute(
+        """
+        SELECT provider, live_mode, contract_id, finalization_seq,
+               generation_id, finalization_status, terminal_target_utc,
+               terminal_policy, coverage_pct_1m, coverage_pct_15m,
+               reason, finalized_at_utc
+        FROM contract_finalizations
+        ORDER BY provider, live_mode, contract_id, finalization_seq
+        """
+    ).fetchall()
+    return [
+        {
+            "provider": str(r[0]),
+            "live_mode": bool(r[1]),
+            "contract_id": str(r[2]),
+            "finalization_seq": int(r[3]),
+            "generation_id": str(r[4]),
+            "finalization_status": str(r[5]),
+            "terminal_target_utc": int(r[6]),
+            "terminal_policy": str(r[7]),
+            "coverage_pct_1m": r[8],
+            "coverage_pct_15m": r[9],
+            "reason": str(r[10]),
+            "finalized_at_utc": int(r[11]),
+        }
+        for r in rows
+    ]
+
+
 def rebuild_catalog_from_manifests(
     config: ArchiveConfig,
     manifest_entries: Iterable[tuple[dict[str, Any], str, str]],
     *,
     active_generation_id: str | None,
     run_records: Iterable[dict[str, Any]] = (),
+    finalization_records: Iterable[dict[str, Any]] = (),
 ) -> None:
-    """Rebuild ``warehouse.duckdb`` purely from committed manifests and ``CURRENT.json``."""
+    """Rebuild ``warehouse.duckdb`` purely from committed manifests, finalizations, and ``CURRENT.json``."""
     config.catalog_dir.mkdir(parents=True, exist_ok=True)
     tmp_db = config.catalog_dir / f"warehouse.duckdb.rebuild.{os.getpid()}.tmp"
     tmp_wal = tmp_db.with_suffix(".tmp.wal")
@@ -654,6 +728,8 @@ def rebuild_catalog_from_manifests(
                 active_generation_id=active_generation_id,
                 run_record=runs_by_gen.get(gid),
             )
+        for fin in finalization_records:
+            project_finalization_to_catalog(conn, fin)
         if active_generation_id is not None:
             conn.execute(
                 "UPDATE archive_datasets SET active_generation_id = ?",

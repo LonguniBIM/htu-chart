@@ -491,10 +491,13 @@ def publish_generation(
                     "file_count": scratch_payload["file_count"],
                 }
 
+            if crash_after == "pre_stage_complete":
+                raise SimulatedCrashError("Simulated crash at pre_stage_complete boundary")
+
             config.generations_dir.mkdir(parents=True, exist_ok=True)
             shutil.move(str(stage_gen_dir), str(final_gen_dir))
         except BaseException:
-            if stage_gen_dir.exists():
+            if crash_after != "pre_stage_complete" and stage_gen_dir.exists():
                 shutil.rmtree(stage_gen_dir, ignore_errors=True)
             raise
 
@@ -627,6 +630,9 @@ def publish_generation(
         finally:
             conn.close()
 
+        if crash_after == "post_catalog_pre_ledger":
+            raise SimulatedCrashError("Simulated crash at post_catalog_pre_ledger boundary")
+
         config.manifests_dir.mkdir(parents=True, exist_ok=True)
         ledger_entry = {
             "generation_id": gen_id,
@@ -652,6 +658,27 @@ def publish_generation(
             total_bars_committed=total_bars,
             integrity_failure_count=total_failures,
         )
+
+
+def _read_finalization_records(config: ArchiveConfig) -> list[dict[str, Any]]:
+    if not config.finalizations_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for path in sorted(config.finalizations_dir.rglob("finalization_*.json")):
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            records.append(data)
+    records.sort(
+        key=lambda r: (
+            str(r["provider"]),
+            bool(r["live_mode"]),
+            str(r["contract_id"]),
+            int(r["finalization_seq"]),
+        )
+    )
+    return records
 
 
 def set_explicit_rollback(
@@ -680,6 +707,7 @@ def set_explicit_rollback(
         _atomic_write_json(config.current_pointer_path, pointer_payload)
 
         entries = _read_committed_manifests(config)
+        finalizations = _read_finalization_records(config)
         run_records = []
         for m, _, _ in entries:
             rs = m.get("run_summary")
@@ -690,6 +718,7 @@ def set_explicit_rollback(
             entries,
             active_generation_id=generation_id,
             run_records=run_records,
+            finalization_records=finalizations,
         )
         return pointer_payload
 
@@ -699,6 +728,7 @@ def recover_wp1a_state(config: ArchiveConfig) -> RecoveryReport:
     with WarehouseWriterLock(config.lock_path, timeout_sec=config.lock_timeout_sec):
         orphans = _cleanup_pre_manifest_orphans(config)
         entries = _read_committed_manifests(config)
+        finalizations = _read_finalization_records(config)
         committed_ids = tuple(str(m["generation_id"]) for m, _, _ in entries)
 
         existing_ptr = _read_current_pointer(config)
@@ -749,6 +779,7 @@ def recover_wp1a_state(config: ArchiveConfig) -> RecoveryReport:
             entries,
             active_generation_id=active_gen_id,
             run_records=run_records,
+            finalization_records=finalizations,
         )
         _rebuild_ledger_jsonl(config, entries)
 
@@ -865,6 +896,20 @@ def verify_warehouse(config: ArchiveConfig) -> VerifyReport:
                             f"DuckDB is_active mismatch for {gid} "
                             f"(expected {expected_active}, got {db_gens[gid][1]})"
                         )
+                fin_records = _read_finalization_records(config)
+                committed_set = set(committed_ids)
+                for fin in fin_records:
+                    if str(fin.get("generation_id")) not in committed_set:
+                        errors.append(
+                            f"Finalization record references uncommitted generation {fin.get('generation_id')}"
+                        )
+                db_fin_count = conn.execute(
+                    "SELECT COUNT(*) FROM contract_finalizations"
+                ).fetchone()[0]
+                if int(db_fin_count) != len(fin_records):
+                    errors.append(
+                        f"DuckDB contract_finalizations count mismatch ({db_fin_count} != {len(fin_records)})"
+                    )
         finally:
             conn.close()
 

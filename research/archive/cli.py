@@ -1,4 +1,4 @@
-"""CLI entrypoint for WP1A local research archive (init, sync, verify, status, rollback)."""
+"""CLI entrypoint for WP1A/WP1B local research archive, recovery, finalization, and backups."""
 
 from __future__ import annotations
 
@@ -11,6 +11,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from research.archive.backup import (
+    BackupError,
+    confirm_remote_gdrive,
+    export_to_gdrive,
+    mirror_warehouse_to_local,
+    restore_from_mirror,
+)
+from research.archive.catalog import (
+    init_catalog,
+    list_catalog_tables,
+    list_finalization_records,
+    open_catalog,
+)
 from research.archive.config import (
     ArchiveConfig,
     ConfigError,
@@ -18,9 +31,13 @@ from research.archive.config import (
     ensure_backend_engine_on_path,
     load_archive_config,
 )
-from research.archive.catalog import init_catalog, list_catalog_tables, open_catalog
 from research.archive.coverage import audit_coverage, check_timeframe_parity
 from research.archive.healer import heal_gaps, load_and_merge_staging_import
+from research.archive.lifecycle import (
+    LifecycleError,
+    finalize_contract,
+    supersede_generation,
+)
 from research.archive.lock import WarehouseLockBusyError, WarehouseWriterLock
 from research.archive.publisher import (
     PublishDatasetInput,
@@ -28,6 +45,11 @@ from research.archive.publisher import (
     publish_generation,
     set_explicit_rollback,
     verify_warehouse,
+)
+from research.archive.recover import (
+    RecoveryError,
+    rebuild_catalog_only,
+    recover_warehouse,
 )
 from research.archive.source_adapter import capture_parquet_dataset, snapshot_sqlite_metadata
 
@@ -89,48 +111,20 @@ def run_init(config: ArchiveConfig) -> dict[str, Any]:
     }
 
 
-def run_sync(
+def _prepare_sync_inputs(
     config: ArchiveConfig,
     *,
-    provider: str = "topstepx",
-    live_mode: bool = False,
-    contracts: Sequence[str] = DEFAULT_CONTRACTS,
-    timeframes: Sequence[str] = DEFAULT_TIMEFRAMES,
-    capture_horizon_utc: int | None = None,
-    staging_imports: Sequence[tuple[str, str, Path]] = (),
-    probe_report_path: Path | None = None,
-    scratch_dir: Path | None = None,
-    heal_gaps_requested: bool = False,
-    non_concurrent_verified: bool = False,
-) -> dict[str, Any]:
-    """Capture coherent read-only snapshots, optional staging merges, and commit atomically."""
-    _init_warehouse_dirs(config)
-    norm_tfs = tuple(normalize_timeframe(tf) for tf in timeframes)
-    eff_horizon = (
-        int(capture_horizon_utc)
-        if capture_horizon_utc is not None
-        else _default_capture_horizon(norm_tfs)
-    )
-
-    heal_status = "SKIPPED_NOT_REQUESTED"
-    heal_detail = "Gap healing not requested"
-    if heal_gaps_requested:
-        heal_probe = heal_gaps(
-            base_url="https://api.topstepx.com",
-            token=None,
-            contract_id=contracts[0],
-            live_mode=live_mode,
-            timeframe=norm_tfs[0],
-            start_ts=eff_horizon - 3600,
-            end_ts=eff_horizon,
-            capture_horizon_utc=eff_horizon,
-            non_concurrent_verified=non_concurrent_verified,
-        )
-        heal_status = heal_probe.status
-        heal_detail = heal_probe.detail
-
+    provider: str,
+    live_mode: bool,
+    contracts: Sequence[str],
+    timeframes: Sequence[str],
+    eff_horizon: int,
+    staging_imports: Sequence[tuple[str, str, Path]],
+    probe_report_path: Path | None,
+) -> tuple[list[PublishDatasetInput], dict[str, Any]]:
     sqlite_snap = snapshot_sqlite_metadata(config.source_metadata_db)
     staging_map = {(c.upper(), normalize_timeframe(tf)): p for c, tf, p in staging_imports}
+    norm_tfs = tuple(normalize_timeframe(tf) for tf in timeframes)
 
     publish_inputs: list[PublishDatasetInput] = []
     parity_summaries: dict[str, Any] = {}
@@ -274,15 +268,83 @@ def run_sync(
                 ],
             }
 
-    run_id = f"run_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
-    pub = publish_generation(
-        config,
-        datasets=publish_inputs,
-        capture_horizon_utc=eff_horizon,
-        run_id=run_id,
-        heal_status=heal_status,
-        scratch_dir=scratch_dir,
+    return publish_inputs, parity_summaries
+
+
+def run_sync(
+    config: ArchiveConfig,
+    *,
+    provider: str = "topstepx",
+    live_mode: bool = False,
+    contracts: Sequence[str] = DEFAULT_CONTRACTS,
+    timeframes: Sequence[str] = DEFAULT_TIMEFRAMES,
+    capture_horizon_utc: int | None = None,
+    staging_imports: Sequence[tuple[str, str, Path]] = (),
+    probe_report_path: Path | None = None,
+    scratch_dir: Path | None = None,
+    heal_gaps_requested: bool = False,
+    non_concurrent_verified: bool = False,
+    supersedes_generation_id: str | None = None,
+    supersede_reason: str | None = None,
+) -> dict[str, Any]:
+    """Capture coherent read-only snapshots, optional staging merges, and commit atomically."""
+    _init_warehouse_dirs(config)
+    norm_tfs = tuple(normalize_timeframe(tf) for tf in timeframes)
+    eff_horizon = (
+        int(capture_horizon_utc)
+        if capture_horizon_utc is not None
+        else _default_capture_horizon(norm_tfs)
     )
+
+    heal_status = "SKIPPED_NOT_REQUESTED"
+    heal_detail = "Gap healing not requested"
+    if heal_gaps_requested:
+        heal_probe = heal_gaps(
+            base_url="https://api.topstepx.com",
+            token=None,
+            contract_id=contracts[0],
+            live_mode=live_mode,
+            timeframe=norm_tfs[0],
+            start_ts=eff_horizon - 3600,
+            end_ts=eff_horizon,
+            capture_horizon_utc=eff_horizon,
+            non_concurrent_verified=non_concurrent_verified,
+        )
+        heal_status = heal_probe.status
+        heal_detail = heal_probe.detail
+
+    publish_inputs, parity_summaries = _prepare_sync_inputs(
+        config,
+        provider=provider,
+        live_mode=live_mode,
+        contracts=contracts,
+        timeframes=norm_tfs,
+        eff_horizon=eff_horizon,
+        staging_imports=staging_imports,
+        probe_report_path=probe_report_path,
+    )
+
+    run_id = f"run_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    if supersedes_generation_id is not None:
+        pub = supersede_generation(
+            config,
+            supersedes_generation_id=supersedes_generation_id,
+            reason=supersede_reason or "",
+            datasets=publish_inputs,
+            capture_horizon_utc=eff_horizon,
+            run_id=run_id,
+            heal_status=heal_status,
+            scratch_dir=scratch_dir,
+        )
+    else:
+        pub = publish_generation(
+            config,
+            datasets=publish_inputs,
+            capture_horizon_utc=eff_horizon,
+            run_id=run_id,
+            heal_status=heal_status,
+            scratch_dir=scratch_dir,
+        )
     return {
         "status": "COMMITTED",
         "run_id": run_id,
@@ -291,6 +353,7 @@ def run_sync(
         "current_pointer_action": pub.current_pointer_action,
         "manifest_path": str(pub.manifest_path),
         "manifest_sha256": pub.manifest_sha256,
+        "supersedes_generation_id": supersedes_generation_id,
         "capture_horizon_utc": eff_horizon,
         "heal_status": heal_status,
         "heal_detail": heal_detail,
@@ -306,6 +369,7 @@ def run_status(config: ArchiveConfig) -> dict[str, Any]:
     verify = verify_warehouse(config)
     datasets_out: list[dict[str, Any]] = []
     lifecycle_out: list[dict[str, Any]] = []
+    finalizations_out: list[dict[str, Any]] = []
     tables: list[str] = []
 
     if config.duckdb_path.is_file():
@@ -317,6 +381,8 @@ def run_status(config: ArchiveConfig) -> dict[str, Any]:
         )
         try:
             tables = list_catalog_tables(conn)
+            if "contract_finalizations" in tables:
+                finalizations_out = list_finalization_records(conn)
             if "archive_datasets" in tables:
                 rows = conn.execute(
                     """
@@ -384,15 +450,34 @@ def run_status(config: ArchiveConfig) -> dict[str, Any]:
         "duckdb_tables": tables,
         "datasets": datasets_out,
         "contract_lifecycle": lifecycle_out,
+        "contract_finalizations": finalizations_out,
     }
+
+
+def _add_sync_capture_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--provider", default="topstepx")
+    p.add_argument("--live-mode", choices=("sim", "live"), default="sim")
+    p.add_argument("--contracts", default=",".join(DEFAULT_CONTRACTS))
+    p.add_argument("--timeframes", default=",".join(DEFAULT_TIMEFRAMES))
+    p.add_argument("--capture-horizon-utc", type=int, default=None)
+    p.add_argument(
+        "--staging-import",
+        action="append",
+        default=[],
+        help="CONTRACT_ID:TIMEFRAME:PATH for validated recovery merge",
+    )
+    p.add_argument("--probe-report", default=None, help="Optional probe_report.json path")
+    p.add_argument("--scratch-dir", default=None, help="Optional scratch dir for provenance")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="research.archive.cli",
-        description="BT7H WP1A immutable research archive CLI (read-only against live data/).",
+        description="BT7H WP1A/WP1B immutable research archive CLI (read-only against live data/).",
     )
     parser.add_argument("--warehouse-dir", default=None, help="Override BT7H_WAREHOUSE_DIR")
+    parser.add_argument("--mirror-dir", default=None, help="Override BT7H_MIRROR_DIR")
+    parser.add_argument("--gdrive-dir", default=None, help="Override BT7H_GDRIVE_BACKUP_DIR")
     parser.add_argument("--source-data-dir", default=None, help="Override BT7H_SOURCE_DATA_DIR")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -401,25 +486,18 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init", help="Initialize warehouse directory layout and DuckDB schema")
 
     sync_p = sub.add_parser("sync", help="Capture coherent read-only snapshot and commit generation")
-    sync_p.add_argument("--provider", default="topstepx")
-    sync_p.add_argument("--live-mode", choices=("sim", "live"), default="sim")
-    sync_p.add_argument("--contracts", default=",".join(DEFAULT_CONTRACTS))
-    sync_p.add_argument("--timeframes", default=",".join(DEFAULT_TIMEFRAMES))
-    sync_p.add_argument("--capture-horizon-utc", type=int, default=None)
-    sync_p.add_argument(
-        "--staging-import",
-        action="append",
-        default=[],
-        help="CONTRACT_ID:TIMEFRAME:PATH for validated recovery merge",
-    )
-    sync_p.add_argument("--probe-report", default=None, help="Optional probe_report.json path")
-    sync_p.add_argument("--scratch-dir", default=None, help="Optional scratch dir for provenance")
+    _add_sync_capture_args(sync_p)
     sync_p.add_argument("--heal-gaps", action="store_true", help="Opt-in gap healing check")
     sync_p.add_argument(
         "--non-concurrent-verified",
         action="store_true",
         help="Operator assertion that live chart app is not running concurrently",
     )
+
+    sup_p = sub.add_parser("supersede", help="Commit an additive generation superseding a prior ID")
+    sup_p.add_argument("--supersedes", required=True, help="Prior committed generation_id")
+    sup_p.add_argument("--reason", required=True, help="Non-empty reason for superseding")
+    _add_sync_capture_args(sup_p)
 
     sub.add_parser("verify", help="Read-only SHA-256, Parquet, pointer, and DuckDB verification")
     sub.add_parser("status", help="Show active generation, dataset rows, and contract lifecycle")
@@ -428,6 +506,46 @@ def build_parser() -> argparse.ArgumentParser:
     rb_p.add_argument("--generation-id", required=True)
     rb_p.add_argument("--reason", required=True)
 
+    rec_p = sub.add_parser("recover", help="Run 5-boundary crash recovery and manifest rebuild")
+    rec_p.add_argument("--reason", default="Explicit WP1B 5-boundary recovery")
+
+    reb_p = sub.add_parser("rebuild-catalog", help="Rebuild DuckDB and ledger purely from manifests")
+    reb_p.add_argument("--reason", default="Manifest-only catalog rebuild")
+
+    fin_p = sub.add_parser("finalize", help="Record terminal contract finalization (R3, F04)")
+    fin_p.add_argument("--provider", default="topstepx")
+    fin_p.add_argument("--live-mode", choices=("sim", "live"), default="sim")
+    fin_p.add_argument("--contract", required=True)
+    fin_p.add_argument("--generation-id", default=None)
+    fin_p.add_argument("--terminal-policy", default=None)
+    fin_p.add_argument("--terminal-target-utc", type=int, default=None)
+    fin_p.add_argument("--reason", required=True)
+    fin_p.add_argument("--allow-unavailable-tail", action="store_true")
+    fin_p.add_argument("--as-of-utc", type=int, default=None)
+    fin_p.add_argument("--unresolved-conflicts", type=int, default=0)
+
+    mir_p = sub.add_parser("mirror", help="Mirror pinned committed generation from D: to E:")
+    mir_p.add_argument("--generation-id", default=None)
+    mir_p.add_argument("--retain-generations", type=int, default=2)
+
+    res_p = sub.add_parser("restore", help="Clean-directory restore from E: mirror")
+    res_p.add_argument("--target-dir", required=True)
+    res_p.add_argument("--generation-id", default=None)
+
+    gd_exp = sub.add_parser("export-gdrive", help="Stage LOCAL_EXPORT_READY bundle to Google Drive folder")
+    gd_exp.add_argument("--generation-id", default=None)
+
+    gd_conf = sub.add_parser(
+        "confirm-remote",
+        help="Verify remote Drive IDs + SHA-256 and restore independently into a clean dir",
+    )
+    gd_conf.add_argument("--generation-id", required=True)
+    gd_conf.add_argument("--remote-object-id", required=True)
+    gd_conf.add_argument("--remote-version-id", required=True)
+    gd_conf.add_argument("--verified-remote-sha256", required=True)
+    gd_conf.add_argument("--downloaded-bundle", required=True)
+    gd_conf.add_argument("--clean-restore-dir", required=True)
+
     return parser
 
 
@@ -435,14 +553,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        if args.command == "restore":
+            eff_mirror = (
+                Path(args.mirror_dir)
+                if args.mirror_dir
+                else load_archive_config(source_data_dir=args.source_data_dir).mirror_dir
+            )
+            r_res = restore_from_mirror(
+                eff_mirror,
+                Path(args.target_dir),
+                source_data_dir=Path(args.source_data_dir) if args.source_data_dir else None,
+                generation_id=args.generation_id,
+            )
+            result: dict[str, Any] = {
+                "status": "RESTORED",
+                "restored_generation_id": r_res.restored_generation_id,
+                "manifest_sha256": r_res.manifest_sha256,
+                "target_warehouse_dir": str(r_res.target_warehouse_dir),
+                "verified_files": r_res.verified_files,
+                "verify_ok": r_res.verify_ok,
+            }
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+
         config = load_archive_config(
             warehouse_dir=args.warehouse_dir,
+            mirror_dir=args.mirror_dir,
+            gdrive_backup_dir=args.gdrive_dir,
             source_data_dir=args.source_data_dir,
         )
         if args.command == "init":
             result = run_init(config)
             code = 0
-        elif args.command == "sync":
+        elif args.command in ("sync", "supersede"):
             contracts = [c.strip() for c in args.contracts.split(",") if c.strip()]
             timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip()]
             staging = [_parse_staging_import_arg(s) for s in args.staging_import]
@@ -458,8 +601,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 staging_imports=staging,
                 probe_report_path=probe_path,
                 scratch_dir=scratch_path,
-                heal_gaps_requested=bool(args.heal_gaps),
-                non_concurrent_verified=bool(args.non_concurrent_verified),
+                heal_gaps_requested=bool(getattr(args, "heal_gaps", False)),
+                non_concurrent_verified=bool(getattr(args, "non_concurrent_verified", False)),
+                supersedes_generation_id=getattr(args, "supersedes", None),
+                supersede_reason=getattr(args, "reason", None),
             )
             code = 0
         elif args.command == "verify":
@@ -484,6 +629,113 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             result = {"status": "ROLLED_BACK", "current_pointer": ptr}
             code = 0
+        elif args.command == "recover":
+            rec = recover_warehouse(config, reason=args.reason)
+            result = {
+                "status": "RECOVERED",
+                "orphans_removed": list(rec.orphans_removed),
+                "corrupt_tmp_removed": list(rec.corrupt_tmp_removed),
+                "committed_generations": list(rec.committed_generations),
+                "finalizations_loaded": rec.finalizations_loaded,
+                "active_generation_id": rec.active_generation_id,
+                "selection_mode": rec.selection_mode,
+                "current_pointer_action": rec.current_pointer_action,
+                "catalog_rebuilt": rec.catalog_rebuilt,
+                "ledger_rebuilt": rec.ledger_rebuilt,
+                "recovery_log_path": str(rec.recovery_log_path),
+            }
+            code = 0
+        elif args.command == "rebuild-catalog":
+            rec = rebuild_catalog_only(config, reason=args.reason)
+            result = {
+                "status": "REBUILT",
+                "committed_generations": list(rec.committed_generations),
+                "finalizations_loaded": rec.finalizations_loaded,
+                "active_generation_id": rec.active_generation_id,
+                "current_pointer_action": rec.current_pointer_action,
+                "recovery_log_path": str(rec.recovery_log_path),
+            }
+            code = 0
+        elif args.command == "finalize":
+            fin = finalize_contract(
+                config,
+                provider=args.provider,
+                live_mode=(args.live_mode == "live"),
+                contract_id=args.contract,
+                generation_id=args.generation_id,
+                terminal_policy=args.terminal_policy,
+                terminal_target_utc=args.terminal_target_utc,
+                reason=args.reason,
+                allow_unavailable_tail=bool(args.allow_unavailable_tail),
+                unresolved_provenance_conflicts=args.unresolved_conflicts,
+                as_of_utc=args.as_of_utc,
+            )
+            result = {
+                "status": "FINALIZED",
+                "contract_id": fin.contract_id,
+                "finalization_seq": fin.finalization_seq,
+                "generation_id": fin.generation_id,
+                "finalization_status": fin.finalization_status,
+                "terminal_target_utc": fin.terminal_target_utc,
+                "terminal_policy": fin.terminal_policy,
+                "coverage_pct_1m": fin.coverage_pct_1m,
+                "coverage_pct_15m": fin.coverage_pct_15m,
+                "record_path": str(fin.record_path),
+            }
+            code = 0
+        elif args.command == "mirror":
+            m_res = mirror_warehouse_to_local(
+                config,
+                generation_id=args.generation_id,
+                retain_generations=args.retain_generations,
+            )
+            result = {
+                "status": "MIRRORED",
+                "topology_class": m_res.topology_class,
+                "mirrored_generation_id": m_res.mirrored_generation_id,
+                "manifest_sha256": m_res.manifest_sha256,
+                "mirror_dir": str(m_res.mirror_dir),
+                "mirror_pointer_path": str(m_res.mirror_pointer_path),
+                "verified_files": m_res.verified_files,
+                "retained_generations": list(m_res.retained_generations),
+                "pruned_generations": list(m_res.pruned_generations),
+            }
+            code = 0
+        elif args.command == "export-gdrive":
+            g_res = export_to_gdrive(config, generation_id=args.generation_id)
+            result = {
+                "status": g_res.state,
+                "off_device_protected": g_res.off_device_protected,
+                "generation_id": g_res.generation_id,
+                "manifest_sha256": g_res.manifest_sha256,
+                "bundle_path": str(g_res.bundle_path),
+                "bundle_sha256": g_res.bundle_sha256,
+                "export_manifest_path": str(g_res.export_manifest_path),
+                "contains_duckdb": g_res.contains_duckdb,
+            }
+            code = 0
+        elif args.command == "confirm-remote":
+            c_res = confirm_remote_gdrive(
+                config,
+                generation_id=args.generation_id,
+                remote_object_id=args.remote_object_id,
+                remote_version_id=args.remote_version_id,
+                verified_remote_sha256=args.verified_remote_sha256,
+                downloaded_bundle_path=Path(args.downloaded_bundle),
+                clean_restore_dir=Path(args.clean_restore_dir),
+            )
+            result = {
+                "status": c_res.state,
+                "off_device_protected": c_res.off_device_protected,
+                "generation_id": c_res.generation_id,
+                "remote_object_id": c_res.remote_object_id,
+                "remote_version_id": c_res.remote_version_id,
+                "bundle_sha256": c_res.bundle_sha256,
+                "manifest_sha256": c_res.manifest_sha256,
+                "clean_restore_dir": str(c_res.clean_restore_dir),
+                "verified_files": c_res.verified_files,
+            }
+            code = 0
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2
@@ -496,7 +748,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     except WarehouseLockBusyError as exc:
         print(json.dumps({"error": "BUSY", "detail": str(exc)}), file=sys.stderr)
         return 3
-    except (ConfigError, ResourceGuardError, PublishError, FileNotFoundError, ValueError) as exc:
+    except (
+        ConfigError,
+        ResourceGuardError,
+        PublishError,
+        RecoveryError,
+        LifecycleError,
+        BackupError,
+        FileNotFoundError,
+        ValueError,
+    ) as exc:
         print(json.dumps({"error": type(exc).__name__, "detail": str(exc)}), file=sys.stderr)
         return 1
 

@@ -227,6 +227,18 @@ class ArchiveConfig:
         return self.warehouse_dir / "CURRENT.json"
 
     @property
+    def finalizations_dir(self) -> Path:
+        return self.warehouse_dir / "finalizations"
+
+    @property
+    def recovery_log_path(self) -> Path:
+        return self.manifests_dir / "recovery_log.jsonl"
+
+    @property
+    def offdevice_backup_state_path(self) -> Path:
+        return self.manifests_dir / "offdevice_backup_state.json"
+
+    @property
     def source_metadata_db(self) -> Path:
         return self.source_data_dir / "metadata.db"
 
