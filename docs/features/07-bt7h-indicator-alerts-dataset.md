@@ -70,17 +70,16 @@ Let `opened_below_mid = (curr.open < mid) or (curr.open == mid and prev.close <=
 
 #### Complete Truth Table (`BT_7H_LOW`; `BT_7H_HIGH` is Exact Reflection `x -> 2*mid - x`, `low <-> high`)
 
-| `prev.close` | `curr.open` | Sweep (`curr.low <= mid`) | `curr.close` vs `mid` & `curr.open` | Classification |
+| `prev.close` | `curr.open` | `swept_from_above` (`opened_above_mid and curr.low <= mid`) | `curr.close` vs `mid` & `curr.open` | Classification |
 | :--- | :--- | :--- | :--- | :--- |
-| Any | `> mid` | Yes | `close > mid` and `close > open` | `CASE_1_SUPER_REVERSE` |
-| `>= mid` | `== mid` | Yes | `close > mid` and `close > open` | `CASE_1_SUPER_REVERSE` |
-| Any | `> mid` | Yes | `close > mid` and `close <= open` | `CASE_2_STRONG_REVERSE` |
-| `>= mid` | `== mid` | Yes | `close > mid` and `close <= open` | `CASE_2_STRONG_REVERSE` |
-| `< mid` | `< mid` | Yes / No | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
-| `< mid` | `== mid` | Yes / No | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
-| `< mid` | `> mid` | No (`low > mid`) | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
-| `>= mid` | `< mid` (gap-down) | Yes / No | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
-| `< mid` | `<= mid` | Yes / No | `open < close <= mid` | `CASE_4_WEAK_REVERSE` |
+| Any | `> mid` | Yes (`curr.low <= mid`) | `close > mid` and `close > open` | `CASE_1_SUPER_REVERSE` |
+| `>= mid` | `== mid` | Yes (`curr.low <= mid`) | `close > mid` (excludes `CASE_2` since `close > mid == open`) | `CASE_1_SUPER_REVERSE` |
+| Any | `> mid` | Yes (`curr.low <= mid`) | `close > mid` and `close <= open` | `CASE_2_STRONG_REVERSE` |
+| `< mid` | `< mid` | No (`opened_above_mid` is False) | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `< mid` | `== mid` | No (`opened_above_mid` is False) | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `< mid` | `> mid` | No (`curr.low > mid`) | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `>= mid` | `< mid` (gap-down) | No (`opened_above_mid` is False) | `close > mid` | `CASE_3_MEDIUM_REVERSE` |
+| `< mid` | `<= mid` | No (`opened_above_mid` is False) | `open < close <= mid` (reachable for `open < mid`) | `CASE_4_WEAK_REVERSE` |
 | All other combinations | — | — | — | `None` |
 
 ---

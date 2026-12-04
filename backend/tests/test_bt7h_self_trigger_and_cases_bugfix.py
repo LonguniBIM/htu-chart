@@ -647,31 +647,27 @@ async def test_p2_01_upgrade_reclaim_expires_pending_outbox_and_filters_legacy_r
         live_sqlite.close()
 
 
-async def test_p2_04_upgrade_pre_retest_dispatch_and_claim_expire_formation_outbox_red_repro(
+async def test_p2_04_upgrade_pre_retest_process_once_expires_formation_outbox_red_repro(
     tmp_path: Path,
 ) -> None:
-    """Contract: Even before any retest arrives:
-    (1) AlertService.process_once() expires still-PENDING legacy formation outbox alerts
-        (counting them in stats.expired) with zero Telegram deliveries.
-    (2) Direct SqliteStore.claim_due_outbox_alerts() atomically expires legacy pre-activation
-        formation PENDING rows and returns ONLY valid post-zone PENDING rows.
+    """Contract: Before any retest arrives, AlertService.process_once() expires still-PENDING
+    legacy formation outbox alerts (counting them in stats.expired) with zero Telegram deliveries.
 
-    Defect caught: Stale PENDING formation outbox rows dispatched before a retest arrives or
-    returned by claim_due_outbox_alerts() without expiring.
+    Defect caught: Stale PENDING formation outbox rows dispatched before a retest arrives.
     """
     cid = "CON.F.US.MES.Z26"
     (
         _b0_open,
         t_f2_end,
-        t_retest_1,
-        t_retest_1_end,
+        _t_retest_1,
+        _t_retest_1_end,
         _b1_end,
         bars_405,
         bars_135_base,
         bars_15m,
         bars_45m,
     ) = _build_formation_and_retest_fixture("HIGH")
-    f0, f1, f2, retest_1 = bars_135_base
+    f0, f1, f2, _retest_1 = bars_135_base
 
     high_zone = [
         z
@@ -696,15 +692,13 @@ async def test_p2_04_upgrade_pre_retest_dispatch_and_claim_expire_formation_outb
         root_symbol="MES",
     )
 
-    # --- Part 1: process_once() expires still-PENDING formation outbox before any retest ---
-    pre_dir = tmp_path / "part1_process_once"
     pre_settings = Settings(
-        data_dir=pre_dir / "data",
+        data_dir=tmp_path / "data",
         app_password_hash=TEST_PASSWORD_HASH,
         telegram_bot_token="123456:tg-upgrade-p204",
         telegram_chat_id="-100123456789",
     )
-    pre_sqlite = SqliteStore(pre_dir / "meta.db")
+    pre_sqlite = SqliteStore(tmp_path / "meta.db")
     pre_sqlite.initialize()
     pre_parquet = ParquetStore(pre_settings.data_dir, sqlite_store=pre_sqlite)
     clock_1 = _MutableClock(t_f2_end + 10)
@@ -754,7 +748,7 @@ async def test_p2_04_upgrade_pre_retest_dispatch_and_claim_expire_formation_outb
             assert stats.expired == 1
             assert stats.delivered == 0
             assert sent_1 == []
-            with sqlite3.connect(pre_dir / "meta.db") as conn:
+            with sqlite3.connect(tmp_path / "meta.db") as conn:
                 row_1 = conn.execute(
                     "SELECT status, last_error FROM alert_outbox WHERE id = ?",
                     (pending_outbox_id,),
@@ -768,12 +762,56 @@ async def test_p2_04_upgrade_pre_retest_dispatch_and_claim_expire_formation_outb
     finally:
         pre_sqlite.close()
 
-    # --- Part 2 (P1-02): Direct claim_due_outbox_alerts() expires legacy, keeps valid ---
-    claim_dir = tmp_path / "part2_direct_claim"
-    claim_sqlite = SqliteStore(claim_dir / "meta.db")
+
+async def test_p2_04_upgrade_direct_claim_due_expires_formation_outbox_red_repro(
+    tmp_path: Path,
+) -> None:
+    """Contract: Direct SqliteStore.claim_due_outbox_alerts() atomically expires legacy
+    pre-activation formation PENDING rows and returns ONLY valid post-zone PENDING rows.
+
+    Defect caught: Direct claim_due_outbox_alerts() returning legacy formation PENDING rows
+    without expiring them first.
+    """
+    cid = "CON.F.US.MES.Z26"
+    (
+        _b0_open,
+        t_f2_end,
+        t_retest_1,
+        t_retest_1_end,
+        _b1_end,
+        bars_405,
+        bars_135_base,
+        bars_15m,
+        bars_45m,
+    ) = _build_formation_and_retest_fixture("HIGH")
+    f0, f1, f2, _retest_1 = bars_135_base
+
+    high_zone = [
+        z
+        for z in compute_bt7h_zones(bars_405, live_mode=True, contract_id=cid, root_symbol="MES")
+        if z.kind == "HIGH"
+    ][0]
+    legacy_evt_id = compute_bt7h_event_id(
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        zone_id=high_zone.zone_id,
+        bar_135m_time_utc=f2.time,
+    )
+    legacy_snap = build_mtf_feature_snapshot(
+        bars_by_tf={"15m": bars_15m, "45m": bars_45m, "135m": [f0, f1, f2], "405m": bars_405},
+        zone=high_zone,
+        prev_135m=f1,
+        curr_135m=f2,
+        trigger_close_utc=t_f2_end,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+
+    claim_sqlite = SqliteStore(tmp_path / "meta.db")
     claim_sqlite.initialize()
     try:
-        # 1) Legacy pre-activation formation PENDING row on high_zone
         seeded_legacy = await claim_sqlite.record_bt7h_live_event_and_claim_outbox(
             event_id=legacy_evt_id,
             provider="topstepx",
@@ -795,7 +833,6 @@ async def test_p2_04_upgrade_pre_retest_dispatch_and_claim_expire_formation_outb
         assert seeded_legacy.outbox_result is not None
         legacy_ob_id = seeded_legacy.outbox_result.record.id
 
-        # 2) Valid post-zone PENDING row on a distinct LOW zone
         low_405 = [
             OHLCVBar(
                 bars_405[0].time, 6020.0, 6021.0, 5999.0, 6000.0, 400.0, is_closed=True
@@ -860,7 +897,7 @@ async def test_p2_04_upgrade_pre_retest_dispatch_and_claim_expire_formation_outb
         assert len(due) == 1
         assert due[0].id == valid_ob_id
 
-        with sqlite3.connect(claim_dir / "meta.db") as conn:
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
             legacy_row = conn.execute(
                 "SELECT status, last_error FROM alert_outbox WHERE id = ?",
                 (legacy_ob_id,),
@@ -985,6 +1022,12 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_red_repro(
                 (t_curr_end + 2, legacy_reclaim_outbox_id),
             )
             conn.commit()
+            outbox_before = conn.execute(
+                "SELECT delivered_at_utc, attempt_count, payload_text "
+                "FROM alert_outbox WHERE id = ?",
+                (legacy_reclaim_outbox_id,),
+            ).fetchone()
+            assert outbox_before is not None
 
         dataset_svc = Bt7hDatasetService(
             settings,
@@ -1012,6 +1055,13 @@ async def test_p2_01_upgrade_historical_rescan_refreshes_case_type_red_repro(
         assert ev.is_first_in_zone is True
         assert ev.outbox_id == legacy_reclaim_outbox_id
         assert ev.telegram_sent is True
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            outbox_after = conn.execute(
+                "SELECT delivered_at_utc, attempt_count, payload_text "
+                "FROM alert_outbox WHERE id = ?",
+                (legacy_reclaim_outbox_id,),
+            ).fetchone()
+            assert outbox_after == outbox_before
     finally:
         sqlite_store.close()
 

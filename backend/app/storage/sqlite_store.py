@@ -2189,17 +2189,24 @@ class SqliteStore:
         safe_now = _validate_sqlite_int64(now_utc, "now_utc")
         with self._lock:
             conn = self._ensure_conn_locked()
-            cursor = conn.execute(
-                """
-                UPDATE alert_outbox
-                SET status = 'EXPIRED', updated_at_utc = ?
-                WHERE status = 'PENDING' AND expires_at_utc <= ?
-                """,
-                (safe_now, safe_now),
-            )
-            legacy_expired = self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
-            conn.commit()
-            return int(cursor.rowcount) + legacy_expired
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+                cursor = conn.execute(
+                    """
+                    UPDATE alert_outbox
+                    SET status = 'EXPIRED', updated_at_utc = ?
+                    WHERE status = 'PENDING' AND expires_at_utc <= ?
+                    """,
+                    (safe_now, safe_now),
+                )
+                legacy_expired = self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
+                conn.commit()
+                return int(cursor.rowcount) + legacy_expired
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
 
     async def expire_stale_outbox_alerts(self, now_utc: int) -> int:
         """Atomically expire all PENDING outbox alerts whose TTL has elapsed."""
@@ -2219,47 +2226,54 @@ class SqliteStore:
         )
         with self._lock:
             conn = self._ensure_conn_locked()
-            conn.execute(
-                """
-                UPDATE alert_outbox
-                SET status = 'EXPIRED', updated_at_utc = ?
-                WHERE status = 'PENDING' AND expires_at_utc <= ?
-                """,
-                (safe_now, safe_now),
-            )
-            self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
-            if clean_excludes:
-                excludes_json = json.dumps(clean_excludes)
-                rows = conn.execute(
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+                conn.execute(
                     """
-                    SELECT id, strategy_id, strategy_version, live_mode, contract_id, timeframe,
-                           bar_time, direction, alert_kind, payload_text, status, attempt_count,
-                           max_attempts, created_at_utc, expires_at_utc, next_attempt_at_utc,
-                           delivered_at_utc, updated_at_utc, last_error
-                    FROM alert_outbox
-                    WHERE status = 'PENDING'
-                      AND expires_at_utc > ?
-                      AND next_attempt_at_utc <= ?
-                      AND id NOT IN (SELECT value FROM json_each(?))
-                    ORDER BY next_attempt_at_utc ASC, id ASC
-                    LIMIT ?
+                    UPDATE alert_outbox
+                    SET status = 'EXPIRED', updated_at_utc = ?
+                    WHERE status = 'PENDING' AND expires_at_utc <= ?
                     """,
-                    (safe_now, safe_now, excludes_json, safe_limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    {self._ALERT_OUTBOX_SELECT}
-                    WHERE status = 'PENDING'
-                      AND expires_at_utc > ?
-                      AND next_attempt_at_utc <= ?
-                    ORDER BY next_attempt_at_utc ASC, id ASC
-                    LIMIT ?
-                    """,
-                    (safe_now, safe_now, safe_limit),
-                ).fetchall()
-            conn.commit()
-            return [self._row_to_alert_outbox_record(row) for row in rows]
+                    (safe_now, safe_now),
+                )
+                self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
+                if clean_excludes:
+                    excludes_json = json.dumps(clean_excludes)
+                    rows = conn.execute(
+                        """
+                        SELECT id, strategy_id, strategy_version, live_mode, contract_id, timeframe,
+                               bar_time, direction, alert_kind, payload_text, status, attempt_count,
+                               max_attempts, created_at_utc, expires_at_utc, next_attempt_at_utc,
+                               delivered_at_utc, updated_at_utc, last_error
+                        FROM alert_outbox
+                        WHERE status = 'PENDING'
+                          AND expires_at_utc > ?
+                          AND next_attempt_at_utc <= ?
+                          AND id NOT IN (SELECT value FROM json_each(?))
+                        ORDER BY next_attempt_at_utc ASC, id ASC
+                        LIMIT ?
+                        """,
+                        (safe_now, safe_now, excludes_json, safe_limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        {self._ALERT_OUTBOX_SELECT}
+                        WHERE status = 'PENDING'
+                          AND expires_at_utc > ?
+                          AND next_attempt_at_utc <= ?
+                        ORDER BY next_attempt_at_utc ASC, id ASC
+                        LIMIT ?
+                        """,
+                        (safe_now, safe_now, safe_limit),
+                    ).fetchall()
+                conn.commit()
+                return [self._row_to_alert_outbox_record(row) for row in rows]
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
 
     async def claim_due_outbox_alerts(
         self,
