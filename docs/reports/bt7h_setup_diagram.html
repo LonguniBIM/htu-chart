@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BT_7H Setup Anatomy (Best-Fit C5/C6 · NY Time)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div id="app-shell" class="py-2 space-y-2 min-w-0">
+    <!-- Single compact control row -->
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
+      <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Chế độ minh họa Best-Fit C5/C6">
+        <button data-tab="win" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] font-medium cursor-pointer">
+          Reversal Hạng A (C1 · +2.0R)
+        </button>
+        <button data-tab="c5_fade" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] font-medium cursor-pointer">
+          CASE_5 HIGH→SHORT (Fade · +2.0R)
+        </button>
+        <button data-tab="c6_fade" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] font-medium cursor-pointer">
+          CASE_6 LOW→LONG (Fade · +2.0R)
+        </button>
+        <button data-tab="c5_cont" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] font-medium cursor-pointer">
+          CASE_5 LOW→SHORT (Cont · +2.0R)
+        </button>
+        <button data-tab="arch" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] font-medium cursor-pointer">
+          Kiến trúc Best-Fit 6-Case (SVG)
+        </button>
+      </div>
+      <div class="flex items-center gap-2 min-w-0">
+        <span id="subtitle" class="text-xs text-[var(--muted-foreground)] font-mono truncate">BT_7H · 15m (NY Time)</span>
+        <button id="theme-toggle" class="hidden px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] text-xs cursor-pointer" title="Đổi giao diện Sáng/Tối">🌙 Tối</button>
+      </div>
+    </div>
+
+    <!-- Responsive SVG container -->
+    <div id="svg-host" class="w-full overflow-x-auto"></div>
+
+    <!-- Compact legend row -->
+    <div id="legend" class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted-foreground)] pt-1 border-t border-[var(--card-border)]">
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3 h-2.5 rounded-sm bg-[#a855f7]/30 border border-[#a855f7]"></span>BT_7H (405m) + 50% Mid</span>
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3 h-2.5 rounded-sm bg-[#6366f1]/20 border border-[#6366f1] border-dashed"></span>① Trigger 135m (9×15m)</span>
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3.5 h-0.5 bg-[#0ea5e9]"></span>TM 135m</span>
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3.5 h-0.5 bg-[#f59e0b]"></span>TM 405m</span>
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3 h-2.5 rounded-sm bg-[#22c55e]/25 border border-[#22c55e]"></span>Vùng TP (1:1.5 → 1:2.0)</span>
+      <span class="inline-flex items-center gap-1.5"><span class="inline-block w-3 h-2.5 rounded-sm bg-[#ef4444]/25 border border-[#ef4444]"></span>Vùng SL (BarSL / 1.0×ATR)</span>
+    </div>
+  </div>
+
+  <script>
+    const THEMES = {
+      dark: {
+        "--background": "#0f1117",
+        "--card": "#161a23",
+        "--card-border": "#262c3a",
+        "--border": "#30384a",
+        "--foreground": "#e6edf3",
+        "--muted-foreground": "#9ba3b4",
+        "--primary": "#6366f1",
+        "--primary-foreground": "#ffffff",
+        "--success": "#22c55e",
+        "--error": "#ef4444",
+        "--warning": "#f59e0b"
+      },
+      light: {
+        "--background": "#f8fafc",
+        "--card": "#ffffff",
+        "--card-border": "#e2e8f0",
+        "--border": "#cbd5e1",
+        "--foreground": "#0f172a",
+        "--muted-foreground": "#475569",
+        "--primary": "#4f46e5",
+        "--primary-foreground": "#ffffff",
+        "--success": "#16a34a",
+        "--error": "#dc2626",
+        "--warning": "#d97706"
+      }
+    };
+
+    const isStandalone = !getComputedStyle(document.documentElement).getPropertyValue("--foreground").trim();
+    let standaloneMode = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+
+    function applyStandaloneTheme() {
+      if (!isStandalone) return;
+      const pal = THEMES[standaloneMode];
+      Object.entries(pal).forEach(([k, v]) => document.body.style.setProperty(k, v));
+      document.body.style.backgroundColor = pal["--background"];
+      document.body.style.color = pal["--foreground"];
+      document.body.style.fontFamily = "system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+      document.getElementById("app-shell").className = "p-4 max-w-5xl mx-auto space-y-3 min-w-0";
+      const btn = document.getElementById("theme-toggle");
+      btn.classList.remove("hidden");
+      btn.textContent = standaloneMode === "dark" ? "☀️ Sáng" : "🌙 Tối";
+    }
+
+    function C(token, fallback) {
+      const v = getComputedStyle(document.body).getPropertyValue(token).trim();
+      return v || fallback;
+    }
+
+    const SHOWCASE = {"win":{"event_id":"bt7h-evt-47f4af67b5d50bf3","sym":"MNQ","ts_ny":"12-01 03:00 EST","zk":"LOW","dir":"LONG","grp":"REVERSE","case":"CASE_1_SUPER_REVERSE","sess":"LONDON","tm135_ok":true,"tm405_ok":true,"z_bot":27082.0,"z_mid":27118.25,"z_top":27154.5,"tm135_v":26950.8,"tm135_dir":"BULL","tm405_v":26735.9,"tm405_dir":"BULL","atr":152.55,"entry":27176.25,"trigStart":3,"trigEnd":11,"entryIdx":12,"tp15Idx":26,"exitIdx":43,"exitKind":"TP","rVal":2.0,"bars":[{"t":"00:15","o":27164.75,"h":27176.5,"l":27119.0,"c":27149.0},{"t":"00:30","o":27149.25,"h":27166.25,"l":27136.5,"c":27152.0},{"t":"00:45","o":27151.75,"h":27159.5,"l":27130.0,"c":27154.5},{"t":"01:00","o":27154.25,"h":27157.5,"l":27119.75,"c":27125.75},{"t":"01:15","o":27126.5,"h":27139.0,"l":27077.0,"c":27079.25},{"t":"01:30","o":27079.0,"h":27092.25,"l":27050.0,"c":27056.0},{"t":"01:45","o":27055.25,"h":27087.5,"l":27040.5,"c":27067.0},{"t":"02:00","o":27066.5,"h":27126.25,"l":27045.25,"c":27112.25},{"t":"02:15","o":27112.5,"h":27120.5,"l":27081.5,"c":27090.25},{"t":"02:30","o":27089.75,"h":27090.75,"l":27044.5,"c":27069.5},{"t":"02:45","o":27069.5,"h":27112.5,"l":27057.25,"c":27108.75},{"t":"03:00","o":27108.75,"h":27177.75,"l":27100.0,"c":27176.25},{"t":"03:15","o":27176.0,"h":27177.75,"l":27116.75,"c":27139.75},{"t":"03:30","o":27140.25,"h":27171.0,"l":27127.25,"c":27135.75},{"t":"03:45","o":27135.25,"h":27182.0,"l":27128.25,"c":27175.75},{"t":"04:00","o":27175.75,"h":27177.0,"l":27141.0,"c":27167.0},{"t":"04:15","o":27167.0,"h":27196.75,"l":27161.25,"c":27181.75},{"t":"04:30","o":27181.25,"h":27200.0,"l":27154.75,"c":27198.5},{"t":"04:45","o":27197.75,"h":27207.5,"l":27166.25,"c":27171.25},{"t":"05:00","o":27170.5,"h":27184.0,"l":27131.5,"c":27153.0},{"t":"05:15","o":27152.25,"h":27253.0,"l":27149.0,"c":27203.0},{"t":"05:30","o":27203.0,"h":27232.75,"l":27191.0,"c":27202.75},{"t":"05:45","o":27201.75,"h":27282.5,"l":27201.25,"c":27268.5},{"t":"06:00","o":27268.75,"h":27304.25,"l":27268.0,"c":27297.5},{"t":"06:15","o":27296.75,"h":27370.0,"l":27289.75,"c":27341.0},{"t":"06:30","o":27341.5,"h":27371.75,"l":27324.75,"c":27354.5},{"t":"06:45","o":27355.75,"h":27415.75,"l":27352.25,"c":27408.5},{"t":"07:00","o":27409.0,"h":27422.0,"l":27358.0,"c":27362.5},{"t":"07:15","o":27362.5,"h":27372.5,"l":27326.0,"c":27369.0},{"t":"07:30","o":27368.75,"h":27380.0,"l":27301.0,"c":27324.75},{"t":"07:45","o":27325.0,"h":27359.75,"l":27322.25,"c":27329.0},{"t":"08:00","o":27329.0,"h":27343.5,"l":27309.0,"c":27341.0},{"t":"08:15","o":27340.5,"h":27346.0,"l":27240.25,"c":27246.75},{"t":"08:30","o":27246.25,"h":27264.5,"l":27222.75,"c":27245.25},{"t":"08:45","o":27244.75,"h":27264.0,"l":27192.75,"c":27209.25},{"t":"09:00","o":27208.25,"h":27265.0,"l":27208.25,"c":27234.25},{"t":"09:15","o":27234.0,"h":27248.25,"l":27181.25,"c":27202.75},{"t":"09:30","o":27202.75,"h":27234.0,"l":27181.25,"c":27217.75},{"t":"09:45","o":27217.75,"h":27266.0,"l":27140.5,"c":27252.75},{"t":"10:00","o":27253.25,"h":27438.5,"l":27232.5,"c":27413.5},{"t":"10:15","o":27412.5,"h":27434.75,"l":27167.0,"c":27178.75},{"t":"10:30","o":27178.75,"h":27265.0,"l":27154.25,"c":27241.75},{"t":"10:45","o":27240.75,"h":27396.25,"l":27228.75,"c":27390.0},{"t":"11:00","o":27389.75,"h":27495.0,"l":27362.0,"c":27445.75},{"t":"11:15","o":27445.5,"h":27488.0,"l":27410.5,"c":27468.5},{"t":"11:30","o":27469.0,"h":27485.0,"l":27404.5,"c":27462.0}],"dec":0,"slLabel":"SL ATR","slDist":152.55},"c5_fade":{"subtitle":"MES 15m \u00b7 10-19 00:45\u201303:00 EDT \u00b7 LONDON \u00b7 CASE_5 HIGH\u2192SHORT (Bull Trap Fade) \u00b7 BarSL \u2192 +2.0R","zk":"HIGH","dir":"SHORT","grp":"BREAK_FADE","dec":2,"slLabel":"SL Bar","slDist":10.75,"z_bot":7700.5,"z_mid":7751.5,"z_top":7802.5,"tm135_v":7740.55,"tm405_v":7755.85,"atr":24.65,"entry":7757.75,"trigStart":3,"trigEnd":11,"entryIdx":12,"tp15Idx":19,"exitIdx":30,"exitKind":"TP","outcome":"+2.0R (TP 1:2.0)","note":"\u2460 CASE_5 b\u1eaby t\u0103ng tr\u00ean BT7H_H \u2192 \u2461 Entry SHORT 03:00 (BarSL 10.75\u0111) \u2192 \u2462 TP 1.5R (04:45) \u2192 \u2463 TP 2.0R (07:30 EDT)","bars":[{"t":"00:00","o":7766.5,"h":7768.5,"l":7765.75,"c":7767.0},{"t":"00:15","o":7767.0,"h":7768.25,"l":7763.75,"c":7764.0},{"t":"00:30","o":7764.25,"h":7765.75,"l":7762.0,"c":7762.75},{"t":"00:45","o":7762.5,"h":7768.25,"l":7762.25,"c":7768.0},{"t":"01:00","o":7768.0,"h":7768.25,"l":7764.75,"c":7765.0},{"t":"01:15","o":7765.0,"h":7766.5,"l":7762.0,"c":7763.75},{"t":"01:30","o":7763.75,"h":7766.25,"l":7763.5,"c":7764.0},{"t":"01:45","o":7763.75,"h":7767.25,"l":7763.75,"c":7766.5},{"t":"02:00","o":7766.5,"h":7766.75,"l":7757.25,"c":7759.0},{"t":"02:15","o":7759.0,"h":7763.5,"l":7758.75,"c":7761.5},{"t":"02:30","o":7761.5,"h":7763.25,"l":7757.75,"c":7758.25},{"t":"02:45","o":7758.5,"h":7758.75,"l":7753.75,"c":7757.75},{"t":"03:00","o":7758.0,"h":7762.5,"l":7752.5,"c":7753.5},{"t":"03:15","o":7753.5,"h":7757.0,"l":7753.0,"c":7755.75},{"t":"03:30","o":7755.5,"h":7759.25,"l":7752.25,"c":7752.5},{"t":"03:45","o":7752.5,"h":7753.75,"l":7747.0,"c":7747.0},{"t":"04:00","o":7747.0,"h":7750.25,"l":7746.25,"c":7747.0},{"t":"04:15","o":7746.5,"h":7750.5,"l":7744.5,"c":7749.5},{"t":"04:30","o":7750.0,"h":7751.5,"l":7745.5,"c":7745.75},{"t":"04:45","o":7745.5,"h":7745.75,"l":7739.75,"c":7740.0},{"t":"05:00","o":7740.0,"h":7742.75,"l":7737.25,"c":7741.0},{"t":"05:15","o":7740.75,"h":7743.75,"l":7739.75,"c":7742.0},{"t":"05:30","o":7742.25,"h":7745.25,"l":7741.0,"c":7743.5},{"t":"05:45","o":7743.25,"h":7746.0,"l":7742.5,"c":7743.25},{"t":"06:00","o":7743.5,"h":7746.0,"l":7742.0,"c":7744.0},{"t":"06:15","o":7744.0,"h":7744.25,"l":7739.5,"c":7742.75},{"t":"06:30","o":7742.5,"h":7752.5,"l":7739.5,"c":7747.5},{"t":"06:45","o":7747.75,"h":7752.0,"l":7745.5,"c":7749.5},{"t":"07:00","o":7749.5,"h":7749.5,"l":7738.75,"c":7740.75},{"t":"07:15","o":7741.0,"h":7743.5,"l":7738.0,"c":7738.25},{"t":"07:30","o":7738.25,"h":7739.0,"l":7733.0,"c":7734.5},{"t":"07:45","o":7734.5,"h":7739.25,"l":7734.5,"c":7736.5},{"t":"08:00","o":7736.5,"h":7744.0,"l":7733.75,"c":7743.75},{"t":"08:15","o":7743.75,"h":7745.0,"l":7739.5,"c":7743.5}]},"c6_fade":{"subtitle":"MNQ 15m \u00b7 11-18 14:15 EST \u00b7 NY_RTH \u00b7 CASE_6 LOW\u2192LONG (Sell Climax Fade) \u00b7 ATRSL \u2192 +2.0R","zk":"LOW","dir":"LONG","grp":"BREAK_FADE","dec":0,"slLabel":"SL ATR","slDist":265.4,"z_bot":27044.75,"z_mid":27213.0,"z_top":27381.25,"tm135_v":27462.45,"tm405_v":27712.1,"atr":265.4,"entry":27185.0,"trigStart":3,"trigEnd":11,"entryIdx":12,"tp15Idx":30,"exitIdx":55,"exitKind":"TP","outcome":"+2.0R (TP 1:2.0)","note":"\u2460 CASE_6 b\u00e1n th\u00e1o th\u1ee7ng BT7H_L \u2192 \u2461 Entry LONG 14:15 (ATRSL 265\u0111) \u2192 \u2462 TP 1.5R (19:45) \u2192 \u2463 TP 2.0R (02:00 EST)","bars":[{"t":"11:15","o":27056.5,"h":27079.75,"l":26921.5,"c":27022.25},{"t":"11:30","o":27022.0,"h":27088.75,"l":26953.75,"c":26976.75},{"t":"11:45","o":26977.25,"h":27054.75,"l":26927.0,"c":27050.75},{"t":"12:00","o":27050.75,"h":27144.25,"l":27034.25,"c":27076.5},{"t":"12:15","o":27075.25,"h":27297.25,"l":27065.0,"c":27273.25},{"t":"12:30","o":27273.75,"h":27322.0,"l":27154.25,"c":27172.25},{"t":"12:45","o":27172.25,"h":27221.75,"l":27143.25,"c":27165.75},{"t":"13:00","o":27166.25,"h":27175.75,"l":27088.5,"c":27111.0},{"t":"13:15","o":27110.75,"h":27210.5,"l":27110.5,"c":27193.25},{"t":"13:30","o":27193.0,"h":27301.0,"l":27187.0,"c":27292.75},{"t":"13:45","o":27293.25,"h":27296.5,"l":27230.25,"c":27262.5},{"t":"14:00","o":27262.5,"h":27265.5,"l":27119.5,"c":27185.0},{"t":"14:15","o":27185.0,"h":27222.5,"l":27156.25,"c":27199.25},{"t":"14:30","o":27200.25,"h":27203.25,"l":27116.75,"c":27163.75},{"t":"14:45","o":27163.25,"h":27166.75,"l":27105.25,"c":27142.75},{"t":"15:00","o":27142.25,"h":27191.5,"l":27126.0,"c":27169.5},{"t":"15:15","o":27168.75,"h":27181.0,"l":27091.75,"c":27118.25},{"t":"15:30","o":27117.75,"h":27197.5,"l":27096.25,"c":27167.75},{"t":"15:45","o":27167.75,"h":27242.25,"l":27149.5,"c":27190.75},{"t":"16:00","o":27190.25,"h":27194.75,"l":27133.0,"c":27190.75},{"t":"16:15","o":27190.0,"h":27258.5,"l":27186.25,"c":27246.75},{"t":"16:30","o":27246.0,"h":27252.75,"l":27196.0,"c":27198.0},{"t":"16:45","o":27197.75,"h":27200.0,"l":27155.5,"c":27176.5},{"t":"18:00","o":27174.25,"h":27389.5,"l":27165.75,"c":27352.0},{"t":"18:15","o":27352.0,"h":27421.0,"l":27330.75,"c":27413.25},{"t":"18:30","o":27413.0,"h":27481.5,"l":27386.5,"c":27471.0},{"t":"18:45","o":27470.25,"h":27484.0,"l":27415.0,"c":27424.0},{"t":"19:00","o":27422.75,"h":27468.25,"l":27411.25,"c":27423.5},{"t":"19:15","o":27424.0,"h":27472.5,"l":27407.0,"c":27465.25},{"t":"19:30","o":27465.0,"h":27583.0,"l":27460.75,"c":27555.75},{"t":"19:45","o":27556.75,"h":27585.75,"l":27546.75,"c":27574.75},{"t":"20:00","o":27575.0,"h":27590.25,"l":27522.75,"c":27541.0},{"t":"20:15","o":27540.5,"h":27540.75,"l":27387.25,"c":27393.25},{"t":"20:30","o":27394.0,"h":27417.0,"l":27321.75,"c":27409.5},{"t":"20:45","o":27408.0,"h":27478.0,"l":27381.75,"c":27462.25},{"t":"21:00","o":27462.5,"h":27496.5,"l":27406.75,"c":27493.25},{"t":"21:15","o":27493.0,"h":27510.0,"l":27455.0,"c":27459.0},{"t":"21:30","o":27458.25,"h":27461.5,"l":27398.75,"c":27405.0},{"t":"21:45","o":27405.25,"h":27463.0,"l":27401.0,"c":27422.0},{"t":"22:00","o":27421.25,"h":27435.5,"l":27317.0,"c":27327.75},{"t":"22:15","o":27327.5,"h":27381.75,"l":27302.75,"c":27371.5},{"t":"22:30","o":27371.25,"h":27442.0,"l":27353.5,"c":27429.0},{"t":"22:45","o":27428.25,"h":27526.25,"l":27424.0,"c":27507.0},{"t":"23:00","o":27507.0,"h":27563.0,"l":27504.0,"c":27524.25},{"t":"23:15","o":27524.0,"h":27524.0,"l":27476.25,"c":27485.5},{"t":"23:30","o":27485.5,"h":27510.5,"l":27453.25,"c":27456.5},{"t":"23:45","o":27456.0,"h":27478.0,"l":27426.75,"c":27459.75},{"t":"00:00","o":27460.75,"h":27494.0,"l":27433.25,"c":27448.5},{"t":"00:15","o":27448.0,"h":27498.25,"l":27441.75,"c":27485.25},{"t":"00:30","o":27484.5,"h":27509.5,"l":27470.0,"c":27497.25},{"t":"00:45","o":27497.5,"h":27509.5,"l":27448.75,"c":27506.0},{"t":"01:00","o":27507.0,"h":27561.75,"l":27501.5,"c":27544.5},{"t":"01:15","o":27545.0,"h":27586.0,"l":27536.0,"c":27562.25},{"t":"01:30","o":27562.25,"h":27635.5,"l":27555.75,"c":27631.25},{"t":"01:45","o":27630.5,"h":27697.5,"l":27605.75,"c":27695.5},{"t":"02:00","o":27695.5,"h":27743.0,"l":27646.25,"c":27670.0},{"t":"02:15","o":27669.0,"h":27718.75,"l":27663.5,"c":27694.0},{"t":"02:30","o":27693.5,"h":27699.5,"l":27659.5,"c":27671.5},{"t":"02:45","o":27670.5,"h":27705.25,"l":27643.75,"c":27699.0}]},"c5_cont":{"event_id":"bt7h-evt-9cf11de153d71ebc","sym":"MNQ","ts_ny":"10-20 03:00 EDT","zk":"LOW","dir":"SHORT","grp":"BREAK_CONT","case":"CASE_5_POST_BREAK","sess":"LONDON","tm135_ok":true,"tm405_ok":true,"z_bot":29697.75,"z_mid":29731.62,"z_top":29765.5,"tm135_v":29621.25,"tm135_dir":"BEAR","tm405_v":29773.05,"tm405_dir":"BEAR","atr":126.9,"entry":29706.0,"trigStart":3,"trigEnd":11,"entryIdx":12,"tp15Idx":30,"exitIdx":38,"exitKind":"TP","rVal":2.0,"bars":[{"t":"00:15","o":29716.0,"h":29716.0,"l":29677.25,"c":29694.0},{"t":"00:30","o":29693.5,"h":29711.5,"l":29652.25,"c":29653.0},{"t":"00:45","o":29652.75,"h":29686.75,"l":29638.25,"c":29664.25},{"t":"01:00","o":29664.0,"h":29681.25,"l":29649.5,"c":29660.75},{"t":"01:15","o":29660.75,"h":29661.25,"l":29612.75,"c":29637.75},{"t":"01:30","o":29638.25,"h":29641.0,"l":29605.5,"c":29621.25},{"t":"01:45","o":29621.25,"h":29637.25,"l":29585.75,"c":29631.75},{"t":"02:00","o":29632.0,"h":29667.0,"l":29597.75,"c":29600.5},{"t":"02:15","o":29600.5,"h":29614.5,"l":29585.5,"c":29595.25},{"t":"02:30","o":29595.5,"h":29660.5,"l":29582.5,"c":29657.75},{"t":"02:45","o":29657.5,"h":29714.5,"l":29641.0,"c":29708.0},{"t":"03:00","o":29708.5,"h":29738.75,"l":29697.5,"c":29706.0},{"t":"03:15","o":29705.75,"h":29719.0,"l":29666.75,"c":29673.5},{"t":"03:30","o":29674.0,"h":29677.25,"l":29626.5,"c":29637.75},{"t":"03:45","o":29637.75,"h":29646.25,"l":29606.75,"c":29622.75},{"t":"04:00","o":29623.0,"h":29633.75,"l":29588.25,"c":29629.0},{"t":"04:15","o":29629.0,"h":29634.5,"l":29598.0,"c":29627.5},{"t":"04:30","o":29628.5,"h":29662.25,"l":29624.5,"c":29654.0},{"t":"04:45","o":29654.25,"h":29694.5,"l":29640.75,"c":29674.0},{"t":"05:00","o":29674.0,"h":29677.0,"l":29592.75,"c":29607.25},{"t":"05:15","o":29607.5,"h":29619.5,"l":29530.5,"c":29539.75},{"t":"05:30","o":29540.0,"h":29606.0,"l":29527.0,"c":29602.5},{"t":"05:45","o":29601.5,"h":29625.75,"l":29588.25,"c":29588.75},{"t":"06:00","o":29588.0,"h":29646.0,"l":29573.5,"c":29622.25},{"t":"06:15","o":29622.5,"h":29636.75,"l":29593.25,"c":29627.5},{"t":"06:30","o":29628.0,"h":29633.75,"l":29591.75,"c":29601.25},{"t":"06:45","o":29601.75,"h":29608.0,"l":29567.5,"c":29581.0},{"t":"07:00","o":29581.25,"h":29600.75,"l":29570.75,"c":29581.5},{"t":"07:15","o":29582.25,"h":29585.25,"l":29534.75,"c":29560.25},{"t":"07:30","o":29561.0,"h":29569.0,"l":29523.75,"c":29533.25},{"t":"07:45","o":29533.0,"h":29571.5,"l":29509.75,"c":29551.75},{"t":"08:00","o":29552.0,"h":29552.25,"l":29510.0,"c":29525.0},{"t":"08:15","o":29524.5,"h":29542.25,"l":29492.0,"c":29504.25},{"t":"08:30","o":29503.5,"h":29541.75,"l":29481.75,"c":29490.75},{"t":"08:45","o":29491.25,"h":29610.25,"l":29478.25,"c":29601.75},{"t":"09:00","o":29601.5,"h":29620.5,"l":29563.0,"c":29593.5},{"t":"09:15","o":29594.0,"h":29631.5,"l":29575.5,"c":29607.25},{"t":"09:30","o":29607.0,"h":29635.75,"l":29591.25,"c":29594.0},{"t":"09:45","o":29594.0,"h":29605.75,"l":29403.5,"c":29405.0},{"t":"10:00","o":29405.5,"h":29633.0,"l":29391.25,"c":29627.25},{"t":"10:15","o":29627.0,"h":29739.0,"l":29603.75,"c":29734.25}],"dec":0,"slLabel":"SL ATR","slDist":126.9,"subtitle":"MNQ 15m \u00b7 10-20 03:00 EDT \u00b7 LONDON \u00b7 CASE_5 LOW\u2192SHORT (Breakout Cont) \u2192 +2.0R","note":"\u2460 CASE_5 g\u00e3y BT7H_L (KH\u00d4NG b\u1eaft \u0111\u00e1y) \u2192 \u2461 Entry SHORT 03:15 \u2192 \u2462 TP 1.5R (07:45) \u2192 \u2463 TP 2.0R (09:45 EDT)"}};
+
+    const host = document.getElementById("svg-host");
+    const subtitle = document.getElementById("subtitle");
+    const legend = document.getElementById("legend");
+    let currentTab = "c5_fade";
+
+    function renderCandleChart(d) {
+      const cFg = C("--foreground", "#e6edf3");
+      const cMut = C("--muted-foreground", "#9ba3b4");
+      const cCard = C("--card", "#161a23");
+      const cBorder = C("--card-border", "#262c3a");
+      const cPri = C("--primary", "#6366f1");
+      const cOk = C("--success", "#22c55e");
+      const cErr = C("--error", "#ef4444");
+
+      const W = 780, H = 318;
+      const pad = { l: 12, r: 156, t: 38, b: 26 };
+      const plotW = W - pad.l - pad.r;
+      const plotH = H - pad.t - pad.b;
+
+      const isLong = d.dir === "LONG";
+      const slDist = d.slDist || d.atr;
+      const slLabel = d.slLabel || "SL ATR";
+      const dec = d.dec ?? 0;
+      const sl = isLong ? d.entry - slDist : d.entry + slDist;
+      const tp15 = isLong ? d.entry + 1.5 * slDist : d.entry - 1.5 * slDist;
+      const tp20 = isLong ? d.entry + 2.0 * slDist : d.entry - 2.0 * slDist;
+
+      const prices = [
+        d.z_bot, d.z_top, d.tm135_v, d.tm405_v, sl, tp15, tp20, d.entry,
+        ...d.bars.flatMap(b => [b.h, b.l])
+      ];
+      let pMin = Math.min(...prices), pMax = Math.max(...prices);
+      const span = Math.max(pMax - pMin, 10);
+      pMin -= span * 0.06; pMax += span * 0.06;
+      const yOf = p => pad.t + ((pMax - p) / (pMax - pMin)) * plotH;
+
+      const step = plotW / d.bars.length;
+      const cw = Math.max(4, Math.min(13, step * 0.62));
+      const xOf = i => pad.l + (i + 0.5) * step;
+
+      const xTrigL = xOf(d.trigStart) - step * 0.48;
+      const xTrigR = xOf(d.trigEnd) + step * 0.48;
+      const xEntry = xOf(d.entryIdx);
+      const xExit = xOf(d.exitIdx);
+      const rrBoxW = Math.max(step, (xExit - xEntry) + step * 0.45);
+
+      const yEntry = yOf(d.entry);
+      const ySl = yOf(sl);
+      const yTp15 = yOf(tp15);
+      const yTp20 = yOf(tp20);
+      const zTopY = yOf(d.z_top);
+      const zBotY = yOf(d.z_bot);
+      const zMidY = yOf(d.z_mid);
+
+      const tags = [
+        { p: tp20, txt: `TP 2.0R · ${tp20.toFixed(dec)}`, col: cOk },
+        { p: tp15, txt: `TP 1.5R · ${tp15.toFixed(dec)}`, col: cOk },
+        { p: d.entry, txt: `Entry · ${d.entry.toFixed(dec)}`, col: cFg },
+        { p: d.z_mid, txt: `50% Mid · ${d.z_mid.toFixed(dec)}`, col: "#a855f7" },
+        { p: sl, txt: `${slLabel} · ${sl.toFixed(dec)}`, col: cErr },
+        { p: d.tm135_v, txt: `TM135 · ${d.tm135_v.toFixed(dec)}`, col: "#0ea5e9" },
+        { p: d.tm405_v, txt: `TM405 · ${d.tm405_v.toFixed(dec)}`, col: "#f59e0b" }
+      ].map(t => ({ ...t, y: yOf(t.p) })).sort((a, b) => a.y - b.y);
+      for (let i = 1; i < tags.length; i++) {
+        if (tags[i].y - tags[i - 1].y < 16) tags[i].y = tags[i - 1].y + 16;
+      }
+      if (tags[tags.length - 1].y > H - 10) {
+        tags[tags.length - 1].y = H - 10;
+        for (let i = tags.length - 2; i >= 0; i--) {
+          if (tags[i + 1].y - tags[i].y < 16) tags[i].y = tags[i + 1].y - 16;
+        }
+      }
+
+      const tickInterval = d.bars.length > 42 ? 10 : (d.bars.length > 30 ? 8 : 5);
+      let candlesSvg = "";
+      d.bars.forEach((b, i) => {
+        const cx = xOf(i);
+        const bull = b.c >= b.o;
+        const col = bull ? cOk : cErr;
+        const yh = yOf(b.h), yl = yOf(b.l), yo = yOf(b.o), yc = yOf(b.c);
+        const top = Math.min(yo, yc), bh = Math.max(Math.abs(yo - yc), 2);
+        const isMilestone = (i === d.trigStart || i === d.entryIdx || i === d.exitIdx);
+        const showTick = isMilestone || (i % tickInterval === 0 && Math.abs(i - d.entryIdx) > 3 && Math.abs(i - d.exitIdx) > 3 && Math.abs(i - d.trigStart) > 3);
+        candlesSvg += `
+          <line x1="${cx.toFixed(1)}" y1="${yh.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yl.toFixed(1)}" stroke="${col}" stroke-width="1.5" />
+          <rect x="${(cx - cw / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${cw.toFixed(1)}" height="${bh.toFixed(1)}" rx="1" fill="${col}" />
+          ${showTick ? `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="12" fill="${(i === d.entryIdx || i === d.exitIdx) ? cFg : cMut}" font-weight="${(i === d.entryIdx || i === d.exitIdx) ? "700" : "400"}">${b.t}</text>` : ""}
+        `;
+      });
+
+      const exitColor = d.exitKind === "TP" ? cOk : cErr;
+      const exitY = d.exitKind === "TP" ? yTp20 : ySl;
+      const exitLabel = d.exitKind === "TP" ? "④ TP 2.0R" : "③ CHẠM SL";
+
+      let tp15Svg = "";
+      if (d.tp15Idx !== null) {
+        const x15 = xOf(d.tp15Idx);
+        const yOffLbl = isLong ? (yTp15 - 9) : (yTp15 + 16);
+        tp15Svg = `
+          <polygon points="${x15},${yTp15 - 6} ${x15 + 6},${yTp15} ${x15},${yTp15 + 6} ${x15 - 6},${yTp15}" fill="${cOk}" stroke="${cCard}" stroke-width="1.5" />
+          <text x="${x15 - 8}" y="${yOffLbl}" text-anchor="end" font-size="12" font-weight="700" fill="${cOk}">③ TP 1.5R</text>
+        `;
+      }
+
+      const zShort = d.zk === "LOW" ? "L" : "H";
+      const zBadge = d.grp === "BREAK_FADE"
+        ? `BT7H_${zShort} (FAKEOUT → ${d.dir})`
+        : (d.grp === "BREAK_CONT" ? `BT7H_${zShort} (GÃY ĐÁY → ${d.dir})` : `BT7H_${zShort} (405m)`);
+
+      const outcomeCol = d.exitKind === "TP" ? cOk : cErr;
+      return `
+        <svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[640px] h-auto block select-none" role="img" aria-label="${d.subtitle}">
+          <text x="${pad.l}" y="15" font-size="12" font-weight="600" fill="${cFg}">${d.note}</text>
+          <text x="${W - 6}" y="15" text-anchor="end" font-size="12" font-weight="700" fill="${outcomeCol}">${d.outcome}</text>
+
+          <rect x="${pad.l}" y="${pad.t}" width="${plotW}" height="${plotH}" rx="4" fill="${cCard}" fill-opacity="0.55" stroke="${cBorder}" />
+
+          <rect x="${pad.l}" y="${zTopY.toFixed(1)}" width="${plotW}" height="${Math.max(zBotY - zTopY, 4).toFixed(1)}" fill="#a855f7" fill-opacity="0.18" />
+          <line x1="${pad.l}" y1="${zMidY.toFixed(1)}" x2="${pad.l + plotW}" y2="${zMidY.toFixed(1)}" stroke="#a855f7" stroke-width="1.5" stroke-dasharray="5 4" />
+          <text x="${pad.l + 6}" y="${(zTopY + 14).toFixed(1)}" font-size="12" font-weight="700" fill="#a855f7">${zBadge}</text>
+
+          <rect x="${xTrigL.toFixed(1)}" y="${pad.t}" width="${(xTrigR - xTrigL).toFixed(1)}" height="${plotH}" fill="${cPri}" fill-opacity="0.10" stroke="${cPri}" stroke-opacity="0.65" stroke-dasharray="4 3" />
+          <text x="${((xTrigL + xTrigR) / 2).toFixed(1)}" y="${pad.t - 6}" text-anchor="middle" font-size="12" font-weight="700" fill="${cPri}">① TRIGGER 135m (9×15m)</text>
+
+          <rect x="${xEntry.toFixed(1)}" y="${Math.min(yEntry, yTp20).toFixed(1)}" width="${rrBoxW.toFixed(1)}" height="${Math.abs(yEntry - yTp20).toFixed(1)}" fill="${cOk}" fill-opacity="0.12" />
+          <rect x="${xEntry.toFixed(1)}" y="${Math.min(yEntry, ySl).toFixed(1)}" width="${rrBoxW.toFixed(1)}" height="${Math.abs(ySl - yEntry).toFixed(1)}" fill="${cErr}" fill-opacity="0.12" />
+
+          <line x1="${pad.l}" y1="${yOf(d.tm135_v).toFixed(1)}" x2="${pad.l + plotW}" y2="${yOf(d.tm135_v).toFixed(1)}" stroke="#0ea5e9" stroke-width="2" />
+          <line x1="${pad.l}" y1="${yOf(d.tm405_v).toFixed(1)}" x2="${pad.l + plotW}" y2="${yOf(d.tm405_v).toFixed(1)}" stroke="#f59e0b" stroke-width="2" />
+          <line x1="${xEntry.toFixed(1)}" y1="${yTp20.toFixed(1)}" x2="${pad.l + plotW}" y2="${yTp20.toFixed(1)}" stroke="${cOk}" stroke-width="1.4" stroke-dasharray="4 3" />
+          <line x1="${xEntry.toFixed(1)}" y1="${yTp15.toFixed(1)}" x2="${pad.l + plotW}" y2="${yTp15.toFixed(1)}" stroke="${cOk}" stroke-width="1.1" stroke-dasharray="2 3" />
+          <line x1="${xEntry.toFixed(1)}" y1="${ySl.toFixed(1)}" x2="${pad.l + plotW}" y2="${ySl.toFixed(1)}" stroke="${cErr}" stroke-width="1.4" stroke-dasharray="4 3" />
+          <line x1="${xEntry.toFixed(1)}" y1="${yEntry.toFixed(1)}" x2="${pad.l + plotW}" y2="${yEntry.toFixed(1)}" stroke="${cFg}" stroke-width="1.2" stroke-dasharray="2 2" />
+
+          <line x1="${xEntry.toFixed(1)}" y1="${pad.t}" x2="${xEntry.toFixed(1)}" y2="${pad.t + plotH}" stroke="${cFg}" stroke-opacity="0.45" stroke-dasharray="2 2" />
+          <line x1="${xExit.toFixed(1)}" y1="${pad.t}" x2="${xExit.toFixed(1)}" y2="${pad.t + plotH}" stroke="${exitColor}" stroke-opacity="0.55" stroke-dasharray="2 2" />
+
+          ${candlesSvg}
+
+          <circle cx="${xEntry.toFixed(1)}" cy="${yEntry.toFixed(1)}" r="4.5" fill="${cFg}" stroke="${cCard}" stroke-width="1.5" />
+          <text x="${(xEntry + 6).toFixed(1)}" y="${pad.t - 6}" font-size="12" font-weight="700" fill="${cFg}">② ENTRY (${d.dir})</text>
+
+          ${tp15Svg}
+
+          <circle cx="${xExit.toFixed(1)}" cy="${exitY.toFixed(1)}" r="6" fill="${exitColor}" fill-opacity="0.28" stroke="${exitColor}" stroke-width="2" />
+          <circle cx="${xExit.toFixed(1)}" cy="${exitY.toFixed(1)}" r="2.8" fill="${exitColor}" />
+          <text x="${xExit.toFixed(1)}" y="${pad.t - 6}" text-anchor="middle" font-size="12" font-weight="700" fill="${exitColor}">${exitLabel}</text>
+
+          ${tags.map(t => `<text x="${pad.l + plotW + 7}" y="${(t.y + 4).toFixed(1)}" font-size="12" font-family="ui-monospace, monospace" font-weight="600" fill="${t.col}">${t.txt}</text>`).join("")}
+        </svg>
+      `;
+    }
+
+    function renderArchitectureDiagram() {
+      const cFg = C("--foreground", "#e6edf3");
+      const cMut = C("--muted-foreground", "#9ba3b4");
+      const cCard = C("--card", "#161a23");
+      const cBorder = C("--card-border", "#262c3a");
+      const cPri = C("--primary", "#6366f1");
+      const cOk = C("--success", "#22c55e");
+      const cErr = C("--error", "#ef4444");
+      const cWarn = C("--warning", "#f59e0b");
+
+      const W = 780, H = 324;
+      return `
+        <svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[640px] h-auto block select-none" role="img" aria-label="Kiến trúc Best-Fit 6-Case BT_7H">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="${cMut}" />
+            </marker>
+            <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="${cOk}" />
+            </marker>
+            <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="${cWarn}" />
+            </marker>
+          </defs>
+
+          <!-- Stage 1 -->
+          <rect x="10" y="14" width="174" height="172" rx="8" fill="${cCard}" stroke="#a855f7" stroke-width="1.6" />
+          <text x="97" y="36" text-anchor="middle" font-size="12" font-weight="700" fill="#a855f7">1. VÙNG BT_7H (405m)</text>
+          <line x1="22" y1="44" x2="172" y2="44" stroke="${cBorder}" />
+          <text x="22" y="64" font-size="12" font-weight="600" fill="${cOk}">• ACTIVE (Chưa gãy):</text>
+          <text x="22" y="82" font-size="12" fill="${cFg}">  REVERSE C1–C4 (n=209)</text>
+          <text x="22" y="108" font-size="12" font-weight="600" fill="#a855f7">• INVALIDATED (C5–C6):</text>
+          <text x="22" y="126" font-size="12" fill="${cFg}">  Best-Fit C5/C6 (n=38)</text>
+          <text x="22" y="148" font-size="12" fill="${cOk}">  AvgE: -0.31R → +0.57R</text>
+          <text x="22" y="170" font-size="12" fill="${cMut}">C5H·C6L·C6H Fade | C5L Cont</text>
+
+          <line x1="184" y1="98" x2="210" y2="98" stroke="${cMut}" stroke-width="1.8" marker-end="url(#arr)" />
+
+          <!-- Stage 2A: REVERSE C1-4 -->
+          <rect x="214" y="14" width="214" height="82" rx="8" fill="${cCard}" stroke="${cPri}" stroke-width="1.5" />
+          <text x="321" y="34" text-anchor="middle" font-size="12" font-weight="700" fill="${cPri}">2A. REVERSE C1–C4 (n=209)</text>
+          <text x="226" y="54" font-size="12" fill="${cFg}">LOW→LONG | HIGH→SHORT (+0.03R)</text>
+          <text x="226" y="74" font-size="12" font-weight="600" fill="${cOk}">✓ C3+45m: +0.62R · Sniper: +1.28R</text>
+
+          <!-- Stage 2B: BEST-FIT C5/C6 -->
+          <rect x="214" y="104" width="214" height="82" rx="8" fill="${cCard}" stroke="#a855f7" stroke-width="1.6" />
+          <text x="321" y="124" text-anchor="middle" font-size="12" font-weight="700" fill="#a855f7">2B. BEST-FIT C5/C6 (n=38)</text>
+          <text x="226" y="144" font-size="12" font-weight="600" fill="${cOk}">Bar2.0: 52.6% (+0.70R | +26.5R)</text>
+          <text x="226" y="164" font-size="12" fill="${cFg}">ATR2.0: 34.2% (+0.56R | +21.4R)</text>
+
+          <line x1="428" y1="55" x2="458" y2="55" stroke="${cOk}" stroke-width="1.8" marker-end="url(#arr-ok)" />
+          <line x1="428" y1="145" x2="458" y2="145" stroke="${cWarn}" stroke-width="1.8" marker-end="url(#arr-warn)" />
+
+          <!-- Stage 3: 3 FADE CELLS -->
+          <rect x="462" y="14" width="306" height="82" rx="8" fill="${cCard}" stroke="${cOk}" stroke-width="1.6" />
+          <text x="615" y="34" text-anchor="middle" font-size="12" font-weight="700" fill="${cOk}">3. 3 Ô FAKEOUT / FADE (n=31 · Đảo chiều)</text>
+          <text x="474" y="54" font-size="12" fill="${cFg}">• C5 HIGH→SHORT (n=13): +0.79R (Bar2.0 +1.04R)</text>
+          <text x="474" y="74" font-size="12" fill="${cFg}">• C6 LOW→LONG (n=9): +0.74R · C6 HIGH→SHORT (BarSL +0.67R)</text>
+
+          <!-- Stage 4: 1 CONT CELL -->
+          <rect x="462" y="104" width="306" height="82" rx="8" fill="${cCard}" stroke="${cWarn}" stroke-width="1.5" />
+          <text x="615" y="124" text-anchor="middle" font-size="12" font-weight="700" fill="${cWarn}">4. 1 Ô TIẾP DIỄN (n=7) &amp; CẢNH BÁO</text>
+          <text x="474" y="144" font-size="12" fill="${cOk}">• C5 LOW→SHORT (Breakout Cont): +0.37R (ATR2.0 +0.68R)</text>
+          <text x="474" y="164" font-size="12" fill="${cErr}">✗ Tuyệt đối KHÔNG bắt đáy LONG ở C5 LOW (-0.45R)</text>
+
+          <!-- Bottom summary -->
+          <rect x="10" y="202" width="758" height="108" rx="8" fill="${cCard}" stroke="${cBorder}" stroke-width="1.4" />
+          <text x="26" y="226" font-size="12" font-weight="700" fill="${cFg}">TỔNG HỢP TOÀN DANH MỤC 247 LỆNH (BEST-FIT C5/C6 · AMERICA/NEW_YORK):</text>
+          <text x="26" y="250" font-size="12" fill="${cFg}">• C5+C6 Cũ (All BREAK): AvgE -0.31R (-8.0R Bar2.0)   →   Best-Fit C5/C6: AvgE +0.57R (+26.5R Bar2.0 / +21.4R ATR2.0)</text>
+          <text x="26" y="272" font-size="12" font-weight="600" fill="${cOk}">• Toàn bộ 247 lệnh (Best-Fit): Bar1.5 +10.9R | Bar2.0 +33.6R (32.4%) | ATR1.5 +34.1R (37.7%) | ATR2.0 +33.1R (AvgE +0.11R)</text>
+          <text x="26" y="294" font-size="12" fill="${cMut}">Lưu ý Rule Best-Fit: C5H=SHORT (BarSL), C6L=LONG (ATRSL), C6H=SHORT (BarSL chặt), C5L=SHORT (Cont). Cỡ mẫu con 7–13 lệnh/ô.</text>
+        </svg>
+      `;
+    }
+
+    function render(tab) {
+      currentTab = tab;
+      document.querySelectorAll(".tab-btn").forEach(btn => {
+        const active = btn.dataset.tab === tab;
+        btn.className = active
+          ? "tab-btn px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--primary)] text-[var(--primary-foreground)] font-medium cursor-pointer"
+          : "tab-btn px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] font-medium cursor-pointer";
+      });
+      if (tab === "arch") {
+        subtitle.textContent = "Luồng Best-Fit 6-Case (C1–4 Reverse + C5H/C6 Fade + C5L Cont) · 247 lệnh";
+        legend.classList.add("hidden");
+        host.innerHTML = renderArchitectureDiagram();
+      } else {
+        const d = SHOWCASE[tab];
+        subtitle.textContent = d.subtitle;
+        legend.classList.remove("hidden");
+        host.innerHTML = renderCandleChart(d);
+      }
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => render(btn.dataset.tab)));
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      standaloneMode = standaloneMode === "dark" ? "light" : "dark";
+      applyStandaloneTheme();
+      render(currentTab);
+    });
+    window.addEventListener("themechange", () => render(currentTab));
+
+    applyStandaloneTheme();
+    render("c5_fade");
+  </script>
+</body>
+</html>
