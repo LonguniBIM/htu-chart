@@ -324,12 +324,22 @@ async def test_bt7h_live_alert_and_historical_scan_parity_for_case5_and_case6_br
         ] == [
             (e.event_id, e.case_type, e.zone_id, e.bar_135m_time_utc) for e in live_events
         ]
-        # Verify break quality_flags parity
-        for live_ev, hist_ev in zip(live_events[1:], hist_events[1:], strict=True):
+        # Verify break quality_flags parity with exact literal values
+        expected_break_flags = [
+            ("CASE_6_CLOSE_BREAK", "same_405m_close", "SHORT"),
+            ("CASE_5_POST_BREAK", "prev_405m_close", "SHORT"),
+        ]
+        for (expected_case, expected_timing, expected_dir), live_ev, hist_ev in zip(
+            expected_break_flags, live_events[1:], hist_events[1:], strict=True
+        ):
+            assert live_ev.case_type == expected_case
+            assert hist_ev.case_type == expected_case
             lf = json.loads(live_ev.quality_flags_json)
             hf = json.loads(hist_ev.quality_flags_json)
-            assert lf["break_invalidation_timing"] == hf["break_invalidation_timing"]
-            assert lf["signal_direction"] == hf["signal_direction"] == "SHORT"
+            assert lf["break_invalidation_timing"] == expected_timing
+            assert hf["break_invalidation_timing"] == expected_timing
+            assert lf["signal_direction"] == expected_dir
+            assert hf["signal_direction"] == expected_dir
     finally:
         await tg_http.aclose()
         await up_http.aclose()

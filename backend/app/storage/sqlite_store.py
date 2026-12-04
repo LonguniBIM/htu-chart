@@ -13,7 +13,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from app.engine.bt7h import BT7HZone
 from app.engine.bt7h_signals import (
@@ -4592,6 +4592,12 @@ class SqliteStore:
         ) DO UPDATE SET
             case_type = excluded.case_type,
             observed_live = 1,
+            observed_historical = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN 0
+                ELSE bt7h_signal_events.observed_historical
+            END,
             outbox_id = CASE
                 WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
                   != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
@@ -4607,6 +4613,60 @@ class SqliteStore:
                 WHEN bt7h_signal_events.outbox_id IS NOT NULL
                     THEN bt7h_signal_events.is_first_in_zone
                 ELSE excluded.is_first_in_zone
+            END,
+            mfe_1bar_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.mfe_1bar_ticks
+            END,
+            mae_1bar_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.mae_1bar_ticks
+            END,
+            horizon_1bar_complete = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.horizon_1bar_complete
+            END,
+            mfe_3bar_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.mfe_3bar_ticks
+            END,
+            mae_3bar_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.mae_3bar_ticks
+            END,
+            horizon_3bar_complete = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.horizon_3bar_complete
+            END,
+            mfe_6bar_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.mfe_6bar_ticks
+            END,
+            mae_6bar_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.mae_6bar_ticks
+            END,
+            horizon_6bar_complete = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN NULL
+                ELSE bt7h_signal_events.horizon_6bar_complete
             END,
             quality_flags_json = excluded.quality_flags_json,
             updated_at_utc = excluded.updated_at_utc
@@ -4750,13 +4810,20 @@ class SqliteStore:
         historical_json: str,
         *,
         horizon_complete: tuple[bool | None, bool | None, bool | None],
+        replace_group_flags: bool = False,
     ) -> str:
         """Merge historical quality flags into existing flags without dropping prior context."""
         merged = cls._parse_quality_flags_dict(existing_json)
         historical = cls._parse_quality_flags_dict(historical_json)
 
+        if replace_group_flags:
+            merged.pop("break_invalidation_timing", None)
+            merged.pop("signal_direction", None)
+
         for key, val in historical.items():
-            if key not in merged:
+            if key in {"break_invalidation_timing", "signal_direction"}:
+                merged[key] = val
+            elif key not in merged:
                 merged[key] = val
             elif key.startswith("horizon_"):
                 merged[key] = val
@@ -5645,7 +5712,8 @@ class SqliteStore:
                     )
                     existing = conn.execute(
                         """
-                        SELECT id, event_id, quality_flags_json
+                        SELECT id, event_id, case_type, outbox_id, is_first_in_zone,
+                               quality_flags_json
                         FROM bt7h_signal_events
                         WHERE provider = ?
                           AND live_mode = ?
@@ -5690,39 +5758,103 @@ class SqliteStore:
                         )
                         inserted += 1
                     else:
+                        old_case_type = str(existing["case_type"])
+                        if old_case_type not in _VALID_BT7H_CASE_TYPES:
+                            raise ValueError(f"Unsupported existing case_type: {old_case_type!r}")
+                        old_group = bt7h_claim_group_for_case(cast(BT7HCaseType, old_case_type))
+                        new_group = bt7h_claim_group_for_case(prepared["case_type"])
+                        group_changed = old_group != new_group
                         merged_flags_json = self._merge_bt7h_quality_flags_json(
                             str(existing["quality_flags_json"]),
                             prepared["quality_flags_json"],
                             horizon_complete=horizon_flags,
+                            replace_group_flags=group_changed,
                         )
-                        # Non-destructive F-05 enrichment: never overwrite observed_live,
-                        # is_first_in_zone, outbox_id, or alert_outbox audit columns.
-                        conn.execute(
-                            """
-                            UPDATE bt7h_signal_events
-                            SET observed_historical = 1,
-                                case_type = ?,
-                                quality_flags_json = ?,
-                                mfe_1bar_ticks = ?,
-                                mae_1bar_ticks = ?,
-                                horizon_1bar_complete = ?,
-                                mfe_3bar_ticks = ?,
-                                mae_3bar_ticks = ?,
-                                horizon_3bar_complete = ?,
-                                mfe_6bar_ticks = ?,
-                                mae_6bar_ticks = ?,
-                                horizon_6bar_complete = ?,
-                                updated_at_utc = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                prepared["case_type"],
-                                merged_flags_json,
-                                *outcomes,
-                                safe_updated,
-                                int(existing["id"]),
-                            ),
-                        )
+                        if group_changed:
+                            # Cross-group reclassification must relink outbox_id/is_first_in_zone
+                            # strictly from existing claims for new_group without creating claims.
+                            claim_row = conn.execute(
+                                self._BT7H_CLAIMS_SELECT_BY_KEY_SQL,
+                                (
+                                    prepared["provider"],
+                                    prepared["live_mode"],
+                                    prepared["contract_id"],
+                                    prepared["calculation_version"],
+                                    prepared["zone_id"],
+                                    new_group,
+                                ),
+                            ).fetchone()
+                            if claim_row is not None and str(claim_row["first_event_id"]) == str(
+                                existing["event_id"]
+                            ):
+                                next_outbox_id = (
+                                    int(claim_row["outbox_id"])
+                                    if claim_row["outbox_id"] is not None
+                                    else None
+                                )
+                                next_is_first_in_zone = 1
+                            else:
+                                next_outbox_id = None
+                                next_is_first_in_zone = 0
+                            conn.execute(
+                                """
+                                UPDATE bt7h_signal_events
+                                SET observed_historical = 1,
+                                    case_type = ?,
+                                    is_first_in_zone = ?,
+                                    outbox_id = ?,
+                                    quality_flags_json = ?,
+                                    mfe_1bar_ticks = ?,
+                                    mae_1bar_ticks = ?,
+                                    horizon_1bar_complete = ?,
+                                    mfe_3bar_ticks = ?,
+                                    mae_3bar_ticks = ?,
+                                    horizon_3bar_complete = ?,
+                                    mfe_6bar_ticks = ?,
+                                    mae_6bar_ticks = ?,
+                                    horizon_6bar_complete = ?,
+                                    updated_at_utc = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    prepared["case_type"],
+                                    next_is_first_in_zone,
+                                    next_outbox_id,
+                                    merged_flags_json,
+                                    *outcomes,
+                                    safe_updated,
+                                    int(existing["id"]),
+                                ),
+                            )
+                        else:
+                            # Non-destructive F-05 enrichment: never overwrite observed_live,
+                            # is_first_in_zone, outbox_id, or alert_outbox audit columns.
+                            conn.execute(
+                                """
+                                UPDATE bt7h_signal_events
+                                SET observed_historical = 1,
+                                    case_type = ?,
+                                    quality_flags_json = ?,
+                                    mfe_1bar_ticks = ?,
+                                    mae_1bar_ticks = ?,
+                                    horizon_1bar_complete = ?,
+                                    mfe_3bar_ticks = ?,
+                                    mae_3bar_ticks = ?,
+                                    horizon_3bar_complete = ?,
+                                    mfe_6bar_ticks = ?,
+                                    mae_6bar_ticks = ?,
+                                    horizon_6bar_complete = ?,
+                                    updated_at_utc = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    prepared["case_type"],
+                                    merged_flags_json,
+                                    *outcomes,
+                                    safe_updated,
+                                    int(existing["id"]),
+                                ),
+                            )
                         updated += 1
 
                 if stop_event is not None and stop_event.is_set():
