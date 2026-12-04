@@ -700,7 +700,7 @@ async def test_wp3_alert_service_complete_405m_validation_and_1st_per_zone_teleg
             assert "BT_7H_LOW" in sent_texts[0]
             assert "CASE_1_SUPER_REVERSE" in sent_texts[0]
             assert "<pre>" in sent_texts[0]
-            assert "│  15m │" in sent_texts[0] and "│ 405m │" in sent_texts[0]
+            assert "  15m │" in sent_texts[0] and " 405m │" in sent_texts[0]
 
             # Event 2: While b2_open only has partial_15m (missing closed 405m at b2_open),
             # P2-R04-001 blocks carrying pre-gap LOW zone across missing b2_open -> empty result.
@@ -993,7 +993,7 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
             await alert_svc.process_once()
             assert len(sent_texts) == 1
             row_405m = next(
-                line for line in sent_texts[0].splitlines() if "│ 405m │" in line
+                line for line in sent_texts[0].splitlines() if line.startswith(" 405m │")
             )
             assert "5996" in row_405m
             assert "🟢" in row_405m

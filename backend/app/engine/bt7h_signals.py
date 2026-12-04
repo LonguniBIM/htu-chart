@@ -51,8 +51,8 @@ _CASE_COLOR_ICONS: dict[BT7HCaseType, str] = {
 }
 
 _TM_DIR_CELLS: dict[str, str] = {
-    "BULL": "  🟢  ",
-    "BEAR": "  🔴  ",
+    "BULL": "  🟢",
+    "BEAR": "  🔴",
 }
 
 
@@ -497,25 +497,23 @@ def _build_tm_table(snapshot: BT7HMtfSnapshot) -> str:
     for tf in BT7H_MTF_TIMEFRAMES:
         tf_snap = snapshot.by_timeframe.get(tf)
         if tf_snap is None or tf_snap.tm_dir is None or tf_snap.tm_value is None:
-            tm_rows.append((tf, "N/A", "  N/A "))
+            tm_rows.append((tf, "N/A", "  N/A"))
         else:
             level_s = _format_escaped_price(tf_snap.tm_value)
             dir_cell = _TM_DIR_CELLS.get(tf_snap.tm_dir)
             if dir_cell is None:
                 safe_dir = html.escape(str(tf_snap.tm_dir), quote=False)
-                dir_cell = f" {safe_dir:<4} "
+                dir_cell = f"  {safe_dir}"
             tm_rows.append((tf, level_s, dir_cell))
 
     tm_val_w = max(8, *(len(level_s) for _, level_s, _ in tm_rows))
-    top_border = f"┌{'─' * 6}┬{'─' * (tm_val_w + 2)}┬{'─' * 6}┐"
-    header_row = f"│  TF  │ {'Level'.ljust(tm_val_w)} │ Dir  │"
-    mid_border = f"├{'─' * 6}┼{'─' * (tm_val_w + 2)}┼{'─' * 6}┤"
-    bot_border = f"└{'─' * 6}┴{'─' * (tm_val_w + 2)}┴{'─' * 6}┘"
+    header_row = f"  TF  │ {'Level'.ljust(tm_val_w)} │  Dir"
+    mid_border = f"{'─' * 6}┼{'─' * (tm_val_w + 2)}┼{'─' * 6}"
     body_rows = [
-        f"│ {tf:>4} │ {level_s.ljust(tm_val_w)} │{dir_cell}│"
+        f" {tf:>4} │ {level_s.ljust(tm_val_w)} │{dir_cell}"
         for tf, level_s, dir_cell in tm_rows
     ]
-    return "\n".join([top_border, header_row, mid_border, *body_rows, bot_border])
+    return "\n".join([header_row, mid_border, *body_rows])
 
 
 def format_bt7h_telegram_message(
