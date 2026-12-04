@@ -1291,6 +1291,28 @@ def test_classify_bt7h_135m_break_case_truth_table_and_symmetry() -> None:
             )
             assert high_res == low_res
 
+    # Explicit negative tests: prev_close on non-broken side (prev_close >= mid for LOW,
+    # prev_close <= mid for HIGH) while all curr_* predicates hold -> None for both break timings.
+    prev_low_eq_mid = _bar(t0, 5996.0, 6001.0, 5995.0, 6000.0)
+    prev_low_above_mid = _bar(t0, 6001.0, 6004.0, 5999.0, 6002.0)
+    for bad_prev in (prev_low_eq_mid, prev_low_above_mid):
+        for timing in ("POST_BREAK", "CLOSE_BREAK"):
+            assert (
+                classify_bt7h_135m_break_case(
+                    low_zone, bad_prev, curr_close_below_mid, break_timing=cast(Any, timing)
+                )
+                is None
+            )
+            assert (
+                classify_bt7h_135m_break_case(
+                    high_zone,
+                    _mirror(bad_prev),
+                    _mirror(curr_close_below_mid),
+                    break_timing=cast(Any, timing),
+                )
+                is None
+            )
+
     # Unclosed bar -> None; invalid break_timing or non-increasing times -> ValueError
     unclosed = _bar(t1, 5992.0, 5999.0, 5991.0, 5998.0, is_closed=False)
     assert (

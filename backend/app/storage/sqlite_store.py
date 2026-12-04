@@ -814,8 +814,9 @@ class SqliteStore:
             )
         """
 
-    def _migrate_bt7h_tables_locked(self, conn: sqlite3.Connection) -> None:
-        """Atomically migrate legacy BT_7H claims & events schemas in-place if needed."""
+    @staticmethod
+    def _inspect_bt7h_schema_locked(conn: sqlite3.Connection) -> tuple[bool, bool]:
+        """Return (needs_claims_migration, needs_events_migration) for BT_7H tables."""
         claims_cols = {
             str(row["name"])
             for row in conn.execute("PRAGMA table_info(bt7h_zone_alert_claims)").fetchall()
@@ -838,54 +839,7 @@ class SqliteStore:
                 ]:
                     claims_unique_has_group = True
                     break
-
-        if "claim_group" not in claims_cols or not claims_unique_has_group:
-            copy_claims_sql = (
-                """
-                INSERT INTO bt7h_zone_alert_claims__new (
-                    id, provider, live_mode, contract_id, calculation_version,
-                    zone_id, claim_group, zone_kind, first_event_id,
-                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
-                )
-                SELECT
-                    id, provider, live_mode, contract_id, calculation_version,
-                    zone_id,
-                    CASE
-                        WHEN claim_group IN ('REVERSE', 'BREAK') THEN claim_group
-                        ELSE 'REVERSE'
-                    END,
-                    zone_kind, first_event_id,
-                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
-                FROM bt7h_zone_alert_claims
-                """
-                if "claim_group" in claims_cols
-                else """
-                INSERT INTO bt7h_zone_alert_claims__new (
-                    id, provider, live_mode, contract_id, calculation_version,
-                    zone_id, claim_group, zone_kind, first_event_id,
-                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
-                )
-                SELECT
-                    id, provider, live_mode, contract_id, calculation_version,
-                    zone_id, 'REVERSE', zone_kind, first_event_id,
-                    first_bar_135m_time_utc, outbox_id, claimed_at_utc
-                FROM bt7h_zone_alert_claims
-                """
-            )
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DROP TABLE IF EXISTS bt7h_zone_alert_claims__new")
-                conn.execute(self._bt7h_claims_ddl("bt7h_zone_alert_claims__new"))
-                conn.execute(copy_claims_sql)
-                conn.execute("DROP TABLE bt7h_zone_alert_claims")
-                conn.execute(
-                    "ALTER TABLE bt7h_zone_alert_claims__new RENAME TO bt7h_zone_alert_claims"
-                )
-                conn.commit()
-            except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+        needs_claims_migration = "claim_group" not in claims_cols or not claims_unique_has_group
 
         events_ddl_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bt7h_signal_events'"
@@ -895,9 +849,47 @@ class SqliteStore:
             if events_ddl_row is not None and events_ddl_row["sql"] is not None
             else ""
         )
-        if "'CASE_5_POST_BREAK'" not in events_ddl or "'CASE_6_CLOSE_BREAK'" not in events_ddl:
-            try:
-                conn.execute("BEGIN IMMEDIATE")
+        needs_events_migration = (
+            "'CASE_5_POST_BREAK'" not in events_ddl or "'CASE_6_CLOSE_BREAK'" not in events_ddl
+        )
+        return needs_claims_migration, needs_events_migration
+
+    def _migrate_bt7h_tables_locked(self, conn: sqlite3.Connection) -> None:
+        """Atomically migrate legacy BT_7H claims & events schemas in-place if needed."""
+        needs_claims, needs_events = self._inspect_bt7h_schema_locked(conn)
+        if not needs_claims and not needs_events:
+            return
+
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            needs_claims, needs_events = self._inspect_bt7h_schema_locked(conn)
+            if not needs_claims and not needs_events:
+                conn.commit()
+                return
+
+            if needs_claims:
+                conn.execute("DROP TABLE IF EXISTS bt7h_zone_alert_claims__new")
+                conn.execute(self._bt7h_claims_ddl("bt7h_zone_alert_claims__new"))
+                conn.execute(
+                    """
+                    INSERT INTO bt7h_zone_alert_claims__new (
+                        id, provider, live_mode, contract_id, calculation_version,
+                        zone_id, claim_group, zone_kind, first_event_id,
+                        first_bar_135m_time_utc, outbox_id, claimed_at_utc
+                    )
+                    SELECT
+                        id, provider, live_mode, contract_id, calculation_version,
+                        zone_id, 'REVERSE', zone_kind, first_event_id,
+                        first_bar_135m_time_utc, outbox_id, claimed_at_utc
+                    FROM bt7h_zone_alert_claims
+                    """
+                )
+                conn.execute("DROP TABLE bt7h_zone_alert_claims")
+                conn.execute(
+                    "ALTER TABLE bt7h_zone_alert_claims__new RENAME TO bt7h_zone_alert_claims"
+                )
+
+            if needs_events:
                 conn.execute("DROP TABLE IF EXISTS bt7h_signal_events__new")
                 conn.execute(self._bt7h_events_ddl("bt7h_signal_events__new"))
                 conn.execute(self._BT7H_EVENTS_MIGRATION_COPY_SQL)
@@ -905,11 +897,12 @@ class SqliteStore:
                 conn.execute("ALTER TABLE bt7h_signal_events__new RENAME TO bt7h_signal_events")
                 for idx_sql in self._BT7H_EVENTS_INDEX_SQLS:
                     conn.execute(idx_sql)
-                conn.commit()
-            except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
     def _ensure_conn_locked(self) -> sqlite3.Connection:
         if self._conn is not None:
@@ -4599,8 +4592,18 @@ class SqliteStore:
         ) DO UPDATE SET
             case_type = excluded.case_type,
             observed_live = 1,
-            outbox_id = COALESCE(bt7h_signal_events.outbox_id, excluded.outbox_id),
+            outbox_id = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.outbox_id
+                ELSE COALESCE(excluded.outbox_id, bt7h_signal_events.outbox_id)
+            END,
             is_first_in_zone = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.is_first_in_zone
+                WHEN excluded.outbox_id IS NOT NULL
+                    THEN excluded.is_first_in_zone
                 WHEN bt7h_signal_events.outbox_id IS NOT NULL
                     THEN bt7h_signal_events.is_first_in_zone
                 ELSE excluded.is_first_in_zone

@@ -3709,14 +3709,18 @@ async def test_bt7h_historical_scan_case5_case6_and_breakout_mfe_mae(tmp_path: P
         bars_135m[idx_c6] = _bar(bars_135m[idx_c6].time, 5998.0, 6003.0, 5997.0, 6002.0)
         # #1 (POST_BREAK): open 6001 <= 6005, close 6005 > open and <= 6005, high 6005 >= bot 5995
         bars_135m[idx_c5] = _bar(bars_135m[idx_c5].time, 6001.0, 6005.0, 6000.0, 6005.0)
-        # Forward bars after #1 for MFE/MAE check (tick=0.25):
+        # Forward bars after #1 for MFE/MAE check across +1, +3, +6 (tick=0.25):
         # idx_c5+1 (135m #2 of bar4): high 6006.0, low 5997.0
-        # For CASE_6 at idx_c6 (ref=6002.0, SHORT):
-        #   +1 [idx_c5]: min_low=6000 -> MFE=(6002-6000)/0.25=8.0, MAE=(6005-6002)/0.25=12.0
+        # idx_c5+2 (135m #3 of bar4): high 6001.0, low 5991.0
+        # idx_c5+3 (135m #1 of bar5): high 5994.0, low 5989.0
+        # idx_c5+4 (135m #2 of bar5): high 6008.0, low 5987.0
+        # idx_c5+5.. (135m #3 of bar5+): high 5996.0, low 5990.0
         bars_135m[idx_c5 + 1] = _bar(bars_135m[idx_c5 + 1].time, 6004.0, 6006.0, 5997.0, 5998.0)
         bars_135m[idx_c5 + 2] = _bar(bars_135m[idx_c5 + 2].time, 5998.0, 6001.0, 5991.0, 5992.0)
-        for k in range(idx_c5 + 3, len(bars_135m)):
-            bars_135m[k] = _bar(bars_135m[k].time, 5992.0, 5994.0, 5989.0, 5990.0)
+        bars_135m[idx_c5 + 3] = _bar(bars_135m[idx_c5 + 3].time, 5992.0, 5994.0, 5989.0, 5990.0)
+        bars_135m[idx_c5 + 4] = _bar(bars_135m[idx_c5 + 4].time, 5990.0, 6008.0, 5987.0, 5995.0)
+        for k in range(idx_c5 + 5, len(bars_135m)):
+            bars_135m[k] = _bar(bars_135m[k].time, 5995.0, 5996.0, 5990.0, 5991.0)
 
         now_ts = bars_135m[-1].time + 9000
         for tf, seq in (
@@ -3762,20 +3766,37 @@ async def test_bt7h_historical_scan_case5_case6_and_breakout_mfe_mae(tmp_path: P
         assert c6.bar_135m_time_utc == bars_135m[idx_c6].time
         assert json.loads(c6.quality_flags_json)["break_invalidation_timing"] == "same_405m_close"
         assert json.loads(c6.quality_flags_json)["signal_direction"] == "SHORT"
+        # For CASE_6 at idx_c6 (ref=6002.0, SHORT):
+        #   +1 [idx_c5]: min_low=6000 -> MFE=(6002-6000)/0.25=8.0, MAE=(6005-6002)/0.25=12.0
+        #   +3 [idx_c5..+2]: min_low=5991 -> MFE=(6002-5991)/0.25=44.0, max_high=6006 -> MAE=16.0
+        #   +6 [idx_c5..+5]: min_low=5987 -> MFE=(6002-5987)/0.25=60.0, max_high=6008 -> MAE=24.0
+        assert c6.horizon_1bar_complete is True
         assert c6.mfe_1bar_ticks == pytest.approx(8.0)
         assert c6.mae_1bar_ticks == pytest.approx(12.0)
+        assert c6.horizon_3bar_complete is True
+        assert c6.mfe_3bar_ticks == pytest.approx(44.0)
+        assert c6.mae_3bar_ticks == pytest.approx(16.0)
+        assert c6.horizon_6bar_complete is True
+        assert c6.mfe_6bar_ticks == pytest.approx(60.0)
+        assert c6.mae_6bar_ticks == pytest.approx(24.0)
 
         assert c5.zone_kind == "LOW"
         assert c5.bar_135m_time_utc == bars_135m[idx_c5].time
         assert json.loads(c5.quality_flags_json)["break_invalidation_timing"] == "prev_405m_close"
         assert json.loads(c5.quality_flags_json)["signal_direction"] == "SHORT"
         # For CASE_5 at idx_c5 (ref=6005.0, SHORT):
-        # +1 [idx_c5+1]: min_low=5997.0 -> MFE=(6005-5997)/0.25=32.0, max_high=6006 -> MAE=4.0
-        # +3 [idx_c5+1..+3]: min_low=5989.0 -> MFE=(6005-5989)/0.25=64.0, max_high=6006 -> MAE=4.0
+        #   +1 [idx_c5+1]: min_low=5997 -> MFE=32.0, max_high=6006 -> MAE=4.0
+        #   +3 [idx_c5+1..+3]: min_low=5989 -> MFE=64.0, max_high=6006 -> MAE=4.0
+        #   +6 [idx_c5+1..+6]: min_low=5987 -> MFE=72.0, max_high=6008 -> MAE=12.0
+        assert c5.horizon_1bar_complete is True
         assert c5.mfe_1bar_ticks == pytest.approx(32.0)
         assert c5.mae_1bar_ticks == pytest.approx(4.0)
+        assert c5.horizon_3bar_complete is True
         assert c5.mfe_3bar_ticks == pytest.approx(64.0)
         assert c5.mae_3bar_ticks == pytest.approx(4.0)
+        assert c5.horizon_6bar_complete is True
+        assert c5.mfe_6bar_ticks == pytest.approx(72.0)
+        assert c5.mae_6bar_ticks == pytest.approx(12.0)
     finally:
         sqlite_store.close()
 

@@ -3886,3 +3886,708 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
         assert len(await store.list_bt7h_signal_events(zone_id=zone.zone_id)) == 3
     finally:
         store.close()
+
+
+def _seed_legacy_bt7h_db(
+    db_path: Path,
+    *,
+    include_claim_group_col: bool = False,
+    seeded_claim_group: str = "REVERSE",
+    seeded_claim_id: int = 1,
+) -> tuple[int, int, int, int]:
+    """Create a legacy BT_7H SQLite DB with 5-col claims UNIQUE and 4-case events CHECK."""
+    t0 = _et_ts(2026, 11, 9, 18, 0)
+    _, b1_end = bucket_bounds(t0, "405m", root_symbol="MES")
+    _, b2_end = bucket_bounds(b1_end, "405m", root_symbol="MES")
+    b135_0 = b1_end
+    _, b135_0_end = bucket_bounds(b135_0, "135m", root_symbol="MES")
+
+    claim_group_col_ddl = (
+        "claim_group TEXT NOT NULL DEFAULT 'REVERSE'," if include_claim_group_col else ""
+    )
+
+    legacy_conn = sqlite3.connect(str(db_path))
+    try:
+        legacy_conn.executescript(
+            f"""
+            CREATE TABLE alert_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                strategy_id TEXT NOT NULL,
+                strategy_version TEXT NOT NULL,
+                live_mode INTEGER NOT NULL,
+                contract_id TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                bar_time INTEGER NOT NULL,
+                direction TEXT NOT NULL,
+                alert_kind TEXT NOT NULL DEFAULT 'ENTRY',
+                payload_text TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('PENDING', 'DELIVERED', 'EXPIRED', 'FAILED')
+                ),
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 4,
+                created_at_utc INTEGER NOT NULL,
+                expires_at_utc INTEGER NOT NULL,
+                next_attempt_at_utc INTEGER NOT NULL,
+                delivered_at_utc INTEGER,
+                updated_at_utc INTEGER NOT NULL,
+                last_error TEXT,
+                UNIQUE (
+                    strategy_id, strategy_version, live_mode,
+                    contract_id, timeframe, bar_time, direction
+                )
+            );
+            CREATE TABLE bt7h_zone_alert_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                live_mode INTEGER NOT NULL,
+                contract_id TEXT NOT NULL,
+                calculation_version TEXT NOT NULL,
+                zone_id TEXT NOT NULL,
+                {claim_group_col_ddl}
+                zone_kind TEXT NOT NULL CHECK (zone_kind IN ('HIGH', 'LOW')),
+                first_event_id TEXT NOT NULL,
+                first_bar_135m_time_utc INTEGER NOT NULL,
+                outbox_id INTEGER,
+                claimed_at_utc INTEGER NOT NULL,
+                UNIQUE (provider, live_mode, contract_id, calculation_version, zone_id)
+            );
+            CREATE TABLE bt7h_signal_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL,
+                live_mode INTEGER NOT NULL,
+                symbol TEXT NOT NULL,
+                contract_id TEXT NOT NULL,
+                calculation_version TEXT NOT NULL,
+                zone_id TEXT NOT NULL,
+                zone_kind TEXT NOT NULL CHECK (zone_kind IN ('HIGH', 'LOW')),
+                zone_start_time_utc INTEGER NOT NULL,
+                zone_activated_at_close_utc INTEGER NOT NULL,
+                zone_bot REAL NOT NULL,
+                zone_mid REAL NOT NULL,
+                zone_top REAL NOT NULL,
+                zone_width_ticks REAL NOT NULL,
+                bar_135m_time_utc INTEGER NOT NULL,
+                bar_135m_close_utc INTEGER NOT NULL,
+                session_bucket_version TEXT NOT NULL,
+                ny_session_bucket TEXT NOT NULL CHECK (
+                    ny_session_bucket IN ('ASIA', 'LONDON', 'NY_RTH', 'NY_PM')
+                ),
+                case_type TEXT NOT NULL CHECK (
+                    case_type IN (
+                        'CASE_1_SUPER_REVERSE',
+                        'CASE_2_STRONG_REVERSE',
+                        'CASE_3_MEDIUM_REVERSE',
+                        'CASE_4_WEAK_REVERSE'
+                    )
+                ),
+                is_first_in_zone INTEGER NOT NULL,
+                observed_live INTEGER NOT NULL DEFAULT 0,
+                observed_historical INTEGER NOT NULL DEFAULT 0,
+                outbox_id INTEGER,
+                quality_flags_json TEXT NOT NULL DEFAULT '{{}}',
+                bar_open REAL NOT NULL,
+                bar_high REAL NOT NULL,
+                bar_low REAL NOT NULL,
+                bar_close REAL NOT NULL,
+                bar_volume REAL NOT NULL,
+                sweep_depth_ticks REAL NOT NULL,
+                wick_ratio REAL NOT NULL,
+                body_ratio REAL NOT NULL,
+                tm_15m_value REAL, tm_15m_dir TEXT, tm_15m_dist_ticks REAL,
+                tm_15m_bars_since_flip INTEGER,
+                cci_15m REAL, atr_15m REAL, vol_15m REAL,
+                vol_sma20_15m REAL, vol_ratio_15m REAL,
+                bar_15m_dir TEXT, source_15m_bar_close_utc INTEGER,
+                tm_45m_value REAL, tm_45m_dir TEXT, tm_45m_dist_ticks REAL,
+                tm_45m_bars_since_flip INTEGER,
+                cci_45m REAL, atr_45m REAL, vol_45m REAL,
+                vol_sma20_45m REAL, vol_ratio_45m REAL,
+                bar_45m_dir TEXT, source_45m_bar_close_utc INTEGER,
+                tm_135m_value REAL, tm_135m_dir TEXT, tm_135m_dist_ticks REAL,
+                tm_135m_bars_since_flip INTEGER,
+                cci_135m REAL, atr_135m REAL, vol_135m REAL,
+                vol_sma20_135m REAL, vol_ratio_135m REAL,
+                bar_135m_dir TEXT, source_135m_bar_close_utc INTEGER,
+                tm_405m_value REAL, tm_405m_dir TEXT, tm_405m_dist_ticks REAL,
+                tm_405m_bars_since_flip INTEGER,
+                cci_405m REAL, atr_405m REAL, vol_405m REAL,
+                vol_sma20_405m REAL, vol_ratio_405m REAL,
+                bar_405m_dir TEXT, source_405m_bar_close_utc INTEGER,
+                mfe_1bar_ticks REAL, mae_1bar_ticks REAL, horizon_1bar_complete INTEGER,
+                mfe_3bar_ticks REAL, mae_3bar_ticks REAL, horizon_3bar_complete INTEGER,
+                mfe_6bar_ticks REAL, mae_6bar_ticks REAL, horizon_6bar_complete INTEGER,
+                created_at_utc INTEGER NOT NULL,
+                updated_at_utc INTEGER NOT NULL,
+                UNIQUE (
+                    provider, live_mode, contract_id,
+                    calculation_version, zone_id, bar_135m_time_utc
+                )
+            );
+            CREATE INDEX idx_bt7h_signal_events_lookup
+                ON bt7h_signal_events (symbol, contract_id, bar_135m_time_utc DESC);
+            CREATE INDEX idx_bt7h_signal_events_zone
+                ON bt7h_signal_events (
+                    provider, live_mode, contract_id, calculation_version, zone_id
+                );
+            CREATE INDEX idx_bt7h_signal_events_outbox_id
+                ON bt7h_signal_events (outbox_id) WHERE outbox_id IS NOT NULL;
+            """
+        )
+        legacy_conn.execute(
+            """
+            INSERT INTO alert_outbox (
+                strategy_id, strategy_version, live_mode, contract_id, timeframe,
+                bar_time, direction, alert_kind, payload_text, status,
+                attempt_count, max_attempts, created_at_utc, expires_at_utc,
+                next_attempt_at_utc, delivered_at_utc, updated_at_utc, last_error
+            ) VALUES (
+                'bt7h_135m_revert', 'bt7h_v2:z-legacy', 1, 'CON.F.US.MES.Z26', '135m',
+                ?, 'LONG', 'ENTRY', 'legacy msg', 'DELIVERED',
+                1, 4, ?, ?, ?, ?, ?, NULL
+            )
+            """,
+            (b135_0, b135_0_end, b135_0_end + 90, b135_0_end, b135_0_end, b135_0_end),
+        )
+        if include_claim_group_col:
+            legacy_conn.execute(
+                """
+                INSERT INTO bt7h_zone_alert_claims (
+                    id, provider, live_mode, contract_id, calculation_version, zone_id,
+                    claim_group, zone_kind, first_event_id, first_bar_135m_time_utc,
+                    outbox_id, claimed_at_utc
+                ) VALUES (?, 'topstepx', 1, 'CON.F.US.MES.Z26', 'bt7h_v2', 'z-legacy',
+                          ?, 'LOW', 'bt7h-evt-legacy-rev', ?, 1, ?)
+                """,
+                (seeded_claim_id, seeded_claim_group, b135_0, b135_0_end),
+            )
+        else:
+            legacy_conn.execute(
+                """
+                INSERT INTO bt7h_zone_alert_claims (
+                    id, provider, live_mode, contract_id, calculation_version, zone_id,
+                    zone_kind, first_event_id, first_bar_135m_time_utc,
+                    outbox_id, claimed_at_utc
+                ) VALUES (?, 'topstepx', 1, 'CON.F.US.MES.Z26', 'bt7h_v2', 'z-legacy',
+                          'LOW', 'bt7h-evt-legacy-rev', ?, 1, ?)
+                """,
+                (seeded_claim_id, b135_0, b135_0_end),
+            )
+        legacy_conn.execute(
+            """
+            INSERT INTO bt7h_signal_events (
+                event_id, provider, live_mode, symbol, contract_id, calculation_version,
+                zone_id, zone_kind, zone_start_time_utc, zone_activated_at_close_utc,
+                zone_bot, zone_mid, zone_top, zone_width_ticks,
+                bar_135m_time_utc, bar_135m_close_utc, session_bucket_version,
+                ny_session_bucket, case_type, is_first_in_zone, observed_live,
+                observed_historical, outbox_id, quality_flags_json,
+                bar_open, bar_high, bar_low, bar_close, bar_volume,
+                sweep_depth_ticks, wick_ratio, body_ratio,
+                created_at_utc, updated_at_utc
+            ) VALUES (
+                'bt7h-evt-legacy-rev', 'topstepx', 1, 'MES', 'CON.F.US.MES.Z26', 'bt7h_v2',
+                'z-legacy', 'LOW', ?, ?,
+                5990.0, 6000.0, 6010.0, 80.0,
+                ?, ?, 'ny_research_v1',
+                'ASIA', 'CASE_1_SUPER_REVERSE', 1, 1,
+                0, 1, '{}',
+                6002.0, 6008.0, 5999.0, 6006.0, 100.0,
+                4.0, 0.2, 0.4,
+                ?, ?
+            )
+            """,
+            (t0, b1_end, b135_0, b135_0_end, b135_0_end, b135_0_end),
+        )
+        legacy_conn.commit()
+    finally:
+        legacy_conn.close()
+    return t0, b1_end, b2_end, b135_0
+
+
+async def test_sqlite_bt7h_concurrent_migration_race_preserves_break_claims(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: If connection A inspects legacy BT_7H schema before acquiring BEGIN IMMEDIATE
+    and connection B completes migration and commits a BREAK claim first, connection A re-checks
+    inside BEGIN IMMEDIATE, skips rebuild, and preserves both REVERSE and BREAK claims intact.
+
+    Defect caught: Check-then-act migration race (BT7H-P1-001) overwriting or colliding on
+    concurrently committed BREAK claims.
+    """
+    from app.engine.bt7h import BT7HZone
+
+    db_path = tmp_path / "race_meta.db"
+    t0, b1_end, b2_end, _ = _seed_legacy_bt7h_db(db_path)
+
+    z_legacy = BT7HZone(
+        zone_id="z-legacy",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=True,
+        contract_id="CON.F.US.MES.Z26",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=t0,
+        bar2_time_utc=t0,
+        activated_at_close_utc=b1_end,
+        invalidated_at_close_utc=b2_end,
+        closed_by_bar_time_utc=b1_end,
+        bot=5990.0,
+        mid=6000.0,
+        top=6010.0,
+        status="CLOSED",
+    )
+    b_c6 = OHLCVBar(
+        time=b2_end - 8_100,
+        open=5995.0,
+        high=5999.0,
+        low=5993.0,
+        close=5998.0,
+        volume=100.0,
+        is_closed=True,
+    )
+    b_prev = OHLCVBar(
+        time=b_c6.time - 8_100,
+        open=5998.0,
+        high=5999.0,
+        low=5994.0,
+        close=5996.0,
+        volume=100.0,
+        is_closed=True,
+    )
+    snap = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": [b_prev, b_c6]},
+        zone=z_legacy,
+        prev_135m=b_prev,
+        curr_135m=b_c6,
+        trigger_close_utc=b2_end,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+
+    real_connect = sqlite3.connect
+    race_injected = False
+
+    class _RaceHookConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            nonlocal race_injected
+            if sql.strip().upper() == "BEGIN IMMEDIATE" and not race_injected:
+                race_injected = True
+                monkeypatch.setattr(sqlite3, "connect", real_connect)
+                store_b = SqliteStore(db_path)
+                store_b.initialize()
+                try:
+                    brk_res = store_b._record_bt7h_live_event_and_claim_outbox_sync(
+                        event_id="bt7h-evt-race-brk",
+                        provider="topstepx",
+                        live_mode=True,
+                        symbol="MES",
+                        contract_id="CON.F.US.MES.Z26",
+                        zone=z_legacy,
+                        case_type="CASE_6_CLOSE_BREAK",
+                        curr_135m=b_c6,
+                        bar_135m_close_utc=b2_end,
+                        snapshot=snap,
+                        strategy_id=BT7H_STRATEGY_ID,
+                        strategy_version=BT7H_CALCULATION_VERSION,
+                        direction="SHORT",
+                        payload_text="race break msg",
+                        created_at_utc=b2_end,
+                        expires_at_utc=b2_end + 90,
+                    )
+                    assert brk_res.claim.claim_group == "BREAK"
+                    assert brk_res.claim.id == 2
+                    assert brk_res.claim.outbox_id == 2
+                finally:
+                    store_b.close()
+            return super().execute(sql, parameters)
+
+    def hooked_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        kwargs["factory"] = _RaceHookConnection
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", hooked_connect)
+    store_a = SqliteStore(db_path)
+    store_a.initialize()
+    try:
+        assert race_injected is True
+        rev_claim = await store_a.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="REVERSE",
+        )
+        brk_claim = await store_a.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="BREAK",
+        )
+        assert rev_claim is not None
+        assert rev_claim.claim_group == "REVERSE"
+        assert rev_claim.id == 1
+        assert rev_claim.outbox_id == 1
+        assert brk_claim is not None
+        assert brk_claim.claim_group == "BREAK"
+        assert brk_claim.id == 2
+        assert brk_claim.outbox_id == 2
+    finally:
+        store_a.close()
+
+
+async def test_sqlite_bt7h_legacy_5col_unique_with_claim_group_col_normalizes_to_reverse(
+    tmp_path: Path,
+) -> None:
+    """Contract: Legacy bt7h_zone_alert_claims with pre-existing claim_group column under the
+    5-column UNIQUE index normalizes all migrated rows to claim_group='REVERSE' while preserving
+    row id and outbox_id.
+
+    Defect caught: BT7H-P1-002 keeping non-REVERSE claim_group values from a partial/legacy
+    5-column UNIQUE schema.
+    """
+    db_path = tmp_path / "legacy_5col_with_col.db"
+    _seed_legacy_bt7h_db(
+        db_path,
+        include_claim_group_col=True,
+        seeded_claim_group="BREAK",
+        seeded_claim_id=7,
+    )
+
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        rev_claim = await store.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="REVERSE",
+        )
+        brk_claim = await store.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="BREAK",
+        )
+        assert rev_claim is not None
+        assert rev_claim.claim_group == "REVERSE"
+        assert rev_claim.id == 7
+        assert rev_claim.outbox_id == 1
+        assert brk_claim is None
+    finally:
+        store.close()
+
+
+async def test_sqlite_bt7h_mid_migration_error_rolls_back_atomically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Any error during BT_7H schema migration rolls back the entire BEGIN IMMEDIATE
+    transaction cleanly, leaving both legacy schemas, indexes, and seeded rows completely intact.
+
+    Defect caught: BT7H-P2-002 split-transaction migration committing claims rebuild before
+    events rebuild fails, leaving database half-migrated.
+    """
+    db_path = tmp_path / "rollback_meta.db"
+    _seed_legacy_bt7h_db(db_path, seeded_claim_id=5)
+
+    real_connect = sqlite3.connect
+
+    class _FailOnEventsDropConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            if sql.strip().upper() == "DROP TABLE BT7H_SIGNAL_EVENTS":
+                raise RuntimeError("injected mid-migration failure")
+            return super().execute(sql, parameters)
+
+    def fail_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        kwargs["factory"] = _FailOnEventsDropConnection
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", fail_connect)
+    store = SqliteStore(db_path)
+    with pytest.raises(RuntimeError, match="injected mid-migration failure"):
+        store.initialize()
+
+    monkeypatch.setattr(sqlite3, "connect", real_connect)
+    raw = sqlite3.connect(str(db_path))
+    raw.row_factory = sqlite3.Row
+    try:
+        claims_cols = {
+            str(r["name"])
+            for r in raw.execute("PRAGMA table_info(bt7h_zone_alert_claims)").fetchall()
+        }
+        assert "claim_group" not in claims_cols
+
+        events_ddl = str(
+            raw.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bt7h_signal_events'"
+            ).fetchone()["sql"]
+        )
+        assert "'CASE_5_POST_BREAK'" not in events_ddl
+        assert "'CASE_6_CLOSE_BREAK'" not in events_ddl
+
+        temp_tables = {
+            str(r["name"])
+            for r in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%__new'"
+            ).fetchall()
+        }
+        assert temp_tables == set()
+
+        claim_row = raw.execute(
+            "SELECT id, first_event_id, outbox_id FROM bt7h_zone_alert_claims"
+        ).fetchone()
+        assert claim_row is not None
+        assert int(claim_row["id"]) == 5
+        assert str(claim_row["first_event_id"]) == "bt7h-evt-legacy-rev"
+        assert int(claim_row["outbox_id"]) == 1
+
+        event_row = raw.execute(
+            "SELECT event_id, case_type, outbox_id FROM bt7h_signal_events"
+        ).fetchone()
+        assert event_row is not None
+        assert str(event_row["event_id"]) == "bt7h-evt-legacy-rev"
+        assert str(event_row["case_type"]) == "CASE_1_SUPER_REVERSE"
+        assert int(event_row["outbox_id"]) == 1
+    finally:
+        raw.close()
+
+
+async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_outbox_linkage(
+    tmp_path: Path,
+) -> None:
+    """Contract: Reclassifying an existing (zone_id, bar_135m_time_utc) row across claim groups
+    (REVERSE -> BREAK) replaces outbox_id and is_first_in_zone with the BREAK claim's outcome
+    (either the new BREAK outbox_id + True, or None + False if BREAK was already claimed by
+    another bar), never keeping the old REVERSE outbox_id.
+
+    Defect caught: BT7H-P1-003 COALESCE keeping REVERSE outbox_id=1 and is_first_in_zone=True
+    after reclassification to CASE_6_CLOSE_BREAK.
+    """
+    from app.engine.bt7h import BT7HZone
+
+    t0 = _et_ts(2026, 11, 9, 18, 0)
+    _, b1_end = bucket_bounds(t0, "405m", root_symbol="MES")
+    _, b2_end = bucket_bounds(b1_end, "405m", root_symbol="MES")
+    cid = "CON.F.US.MES.Z26"
+
+    zone1 = BT7HZone(
+        zone_id="z-reclass-1",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=t0,
+        bar2_time_utc=t0,
+        activated_at_close_utc=b1_end,
+        invalidated_at_close_utc=b2_end,
+        closed_by_bar_time_utc=b1_end,
+        bot=5990.0,
+        mid=6000.0,
+        top=6010.0,
+        status="CLOSED",
+    )
+    zone2 = BT7HZone(
+        zone_id="z-reclass-2",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=t0,
+        bar2_time_utc=b1_end,
+        activated_at_close_utc=b2_end,
+        invalidated_at_close_utc=b2_end + 24_300,
+        closed_by_bar_time_utc=b2_end,
+        bot=5990.0,
+        mid=6000.0,
+        top=6010.0,
+        status="CLOSED",
+    )
+    b_bar = OHLCVBar(
+        time=b2_end - 8_100,
+        open=5996.0,
+        high=6002.0,
+        low=5995.0,
+        close=5999.0,
+        volume=100.0,
+        is_closed=True,
+    )
+    b_other = OHLCVBar(
+        time=b2_end,
+        open=5996.0,
+        high=5999.0,
+        low=5994.0,
+        close=5998.0,
+        volume=100.0,
+        is_closed=True,
+    )
+    _, b_other_end = bucket_bounds(b_other.time, "135m", root_symbol="MES")
+    b_reclass2 = OHLCVBar(
+        time=b_other_end,
+        open=5996.0,
+        high=5999.0,
+        low=5994.0,
+        close=5998.0,
+        volume=100.0,
+        is_closed=True,
+    )
+    _, b_reclass2_end = bucket_bounds(b_reclass2.time, "135m", root_symbol="MES")
+
+    snap = build_mtf_feature_snapshot(
+        bars_by_tf={"135m": [b_bar, b_other]},
+        zone=zone1,
+        prev_135m=b_bar,
+        curr_135m=b_other,
+        trigger_close_utc=b_other_end,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+
+    store = SqliteStore(tmp_path / "reclass.db")
+    store.initialize()
+    try:
+        # Scenario A: same-key REVERSE (outbox_id=1) -> BREAK (claims outbox_id=2)
+        evt_id_1 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=zone1.zone_id,
+            bar_135m_time_utc=b_bar.time,
+        )
+        res1_rev = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id_1,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone1,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=b_bar,
+            bar_135m_close_utc=b2_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="LONG",
+            payload_text="rev 1",
+            created_at_utc=b2_end,
+            expires_at_utc=b2_end + 90,
+        )
+        assert res1_rev.event.outbox_id == 1
+        assert res1_rev.event.is_first_in_zone is True
+
+        res1_brk = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id_1,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone1,
+            case_type="CASE_6_CLOSE_BREAK",
+            curr_135m=b_bar,
+            bar_135m_close_utc=b2_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="brk 1",
+            created_at_utc=b2_end + 1,
+            expires_at_utc=b2_end + 91,
+        )
+        assert res1_brk.event.case_type == "CASE_6_CLOSE_BREAK"
+        assert res1_brk.event.outbox_id == 2
+        assert res1_brk.event.is_first_in_zone is True
+
+        # Scenario B: BREAK already claimed by b_other (outbox_id=3); b_reclass2 starts as
+        # REVERSE (outbox_id=4) then reclassifies to CASE_6_CLOSE_BREAK -> outbox_id=None, False
+        evt_other = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=zone2.zone_id,
+            bar_135m_time_utc=b_other.time,
+        )
+        res_other_brk = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_other,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone2,
+            case_type="CASE_6_CLOSE_BREAK",
+            curr_135m=b_other,
+            bar_135m_close_utc=b_other_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="other brk",
+            created_at_utc=b_other_end,
+            expires_at_utc=b_other_end + 90,
+        )
+        assert res_other_brk.event.outbox_id == 3
+
+        evt_reclass2 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=zone2.zone_id,
+            bar_135m_time_utc=b_reclass2.time,
+        )
+        res2_rev = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_reclass2,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone2,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=b_reclass2,
+            bar_135m_close_utc=b_reclass2_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="LONG",
+            payload_text="rev 2",
+            created_at_utc=b_reclass2_end,
+            expires_at_utc=b_reclass2_end + 90,
+        )
+        assert res2_rev.event.outbox_id == 4
+        assert res2_rev.event.is_first_in_zone is True
+
+        res2_brk = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_reclass2,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone2,
+            case_type="CASE_6_CLOSE_BREAK",
+            curr_135m=b_reclass2,
+            bar_135m_close_utc=b_reclass2_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="brk 2 suppressed",
+            created_at_utc=b_reclass2_end + 1,
+            expires_at_utc=b_reclass2_end + 91,
+        )
+        assert res2_brk.event.case_type == "CASE_6_CLOSE_BREAK"
+        assert res2_brk.event.outbox_id is None
+        assert res2_brk.event.is_first_in_zone is False
+    finally:
+        store.close()
