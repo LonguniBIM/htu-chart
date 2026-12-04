@@ -822,6 +822,7 @@ class SqliteStore:
             for row in conn.execute("PRAGMA table_info(bt7h_zone_alert_claims)").fetchall()
         }
         claims_unique_has_group = False
+        has_legacy_5col_unique = False
         for idx_row in conn.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall():
             if int(idx_row["unique"]) == 1:
                 escaped_idx = str(idx_row["name"]).replace('"', '""')
@@ -838,8 +839,19 @@ class SqliteStore:
                     "claim_group",
                 ]:
                     claims_unique_has_group = True
-                    break
-        needs_claims_migration = "claim_group" not in claims_cols or not claims_unique_has_group
+                elif idx_cols == [
+                    "provider",
+                    "live_mode",
+                    "contract_id",
+                    "calculation_version",
+                    "zone_id",
+                ]:
+                    has_legacy_5col_unique = True
+        needs_claims_migration = (
+            ("claim_group" not in claims_cols)
+            or (not claims_unique_has_group)
+            or has_legacy_5col_unique
+        )
 
         events_ddl_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bt7h_signal_events'"
@@ -4614,6 +4626,318 @@ class SqliteStore:
                     THEN bt7h_signal_events.is_first_in_zone
                 ELSE excluded.is_first_in_zone
             END,
+            bar_open = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_open
+                ELSE bt7h_signal_events.bar_open
+            END,
+            bar_high = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_high
+                ELSE bt7h_signal_events.bar_high
+            END,
+            bar_low = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_low
+                ELSE bt7h_signal_events.bar_low
+            END,
+            bar_close = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_close
+                ELSE bt7h_signal_events.bar_close
+            END,
+            bar_volume = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_volume
+                ELSE bt7h_signal_events.bar_volume
+            END,
+            sweep_depth_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.sweep_depth_ticks
+                ELSE bt7h_signal_events.sweep_depth_ticks
+            END,
+            wick_ratio = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.wick_ratio
+                ELSE bt7h_signal_events.wick_ratio
+            END,
+            body_ratio = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.body_ratio
+                ELSE bt7h_signal_events.body_ratio
+            END,
+            tm_15m_value = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_15m_value
+                ELSE bt7h_signal_events.tm_15m_value
+            END,
+            tm_15m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_15m_dir
+                ELSE bt7h_signal_events.tm_15m_dir
+            END,
+            tm_15m_dist_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_15m_dist_ticks
+                ELSE bt7h_signal_events.tm_15m_dist_ticks
+            END,
+            tm_15m_bars_since_flip = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_15m_bars_since_flip
+                ELSE bt7h_signal_events.tm_15m_bars_since_flip
+            END,
+            cci_15m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.cci_15m
+                ELSE bt7h_signal_events.cci_15m
+            END,
+            atr_15m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.atr_15m
+                ELSE bt7h_signal_events.atr_15m
+            END,
+            vol_15m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_15m
+                ELSE bt7h_signal_events.vol_15m
+            END,
+            vol_sma20_15m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_sma20_15m
+                ELSE bt7h_signal_events.vol_sma20_15m
+            END,
+            vol_ratio_15m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_ratio_15m
+                ELSE bt7h_signal_events.vol_ratio_15m
+            END,
+            bar_15m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_15m_dir
+                ELSE bt7h_signal_events.bar_15m_dir
+            END,
+            source_15m_bar_close_utc = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.source_15m_bar_close_utc
+                ELSE bt7h_signal_events.source_15m_bar_close_utc
+            END,
+            tm_45m_value = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_45m_value
+                ELSE bt7h_signal_events.tm_45m_value
+            END,
+            tm_45m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_45m_dir
+                ELSE bt7h_signal_events.tm_45m_dir
+            END,
+            tm_45m_dist_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_45m_dist_ticks
+                ELSE bt7h_signal_events.tm_45m_dist_ticks
+            END,
+            tm_45m_bars_since_flip = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_45m_bars_since_flip
+                ELSE bt7h_signal_events.tm_45m_bars_since_flip
+            END,
+            cci_45m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.cci_45m
+                ELSE bt7h_signal_events.cci_45m
+            END,
+            atr_45m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.atr_45m
+                ELSE bt7h_signal_events.atr_45m
+            END,
+            vol_45m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_45m
+                ELSE bt7h_signal_events.vol_45m
+            END,
+            vol_sma20_45m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_sma20_45m
+                ELSE bt7h_signal_events.vol_sma20_45m
+            END,
+            vol_ratio_45m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_ratio_45m
+                ELSE bt7h_signal_events.vol_ratio_45m
+            END,
+            bar_45m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_45m_dir
+                ELSE bt7h_signal_events.bar_45m_dir
+            END,
+            source_45m_bar_close_utc = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.source_45m_bar_close_utc
+                ELSE bt7h_signal_events.source_45m_bar_close_utc
+            END,
+            tm_135m_value = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_135m_value
+                ELSE bt7h_signal_events.tm_135m_value
+            END,
+            tm_135m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_135m_dir
+                ELSE bt7h_signal_events.tm_135m_dir
+            END,
+            tm_135m_dist_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_135m_dist_ticks
+                ELSE bt7h_signal_events.tm_135m_dist_ticks
+            END,
+            tm_135m_bars_since_flip = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_135m_bars_since_flip
+                ELSE bt7h_signal_events.tm_135m_bars_since_flip
+            END,
+            cci_135m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.cci_135m
+                ELSE bt7h_signal_events.cci_135m
+            END,
+            atr_135m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.atr_135m
+                ELSE bt7h_signal_events.atr_135m
+            END,
+            vol_135m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_135m
+                ELSE bt7h_signal_events.vol_135m
+            END,
+            vol_sma20_135m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_sma20_135m
+                ELSE bt7h_signal_events.vol_sma20_135m
+            END,
+            vol_ratio_135m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_ratio_135m
+                ELSE bt7h_signal_events.vol_ratio_135m
+            END,
+            bar_135m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_135m_dir
+                ELSE bt7h_signal_events.bar_135m_dir
+            END,
+            source_135m_bar_close_utc = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.source_135m_bar_close_utc
+                ELSE bt7h_signal_events.source_135m_bar_close_utc
+            END,
+            tm_405m_value = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_405m_value
+                ELSE bt7h_signal_events.tm_405m_value
+            END,
+            tm_405m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_405m_dir
+                ELSE bt7h_signal_events.tm_405m_dir
+            END,
+            tm_405m_dist_ticks = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_405m_dist_ticks
+                ELSE bt7h_signal_events.tm_405m_dist_ticks
+            END,
+            tm_405m_bars_since_flip = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.tm_405m_bars_since_flip
+                ELSE bt7h_signal_events.tm_405m_bars_since_flip
+            END,
+            cci_405m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.cci_405m
+                ELSE bt7h_signal_events.cci_405m
+            END,
+            atr_405m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.atr_405m
+                ELSE bt7h_signal_events.atr_405m
+            END,
+            vol_405m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_405m
+                ELSE bt7h_signal_events.vol_405m
+            END,
+            vol_sma20_405m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_sma20_405m
+                ELSE bt7h_signal_events.vol_sma20_405m
+            END,
+            vol_ratio_405m = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.vol_ratio_405m
+                ELSE bt7h_signal_events.vol_ratio_405m
+            END,
+            bar_405m_dir = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.bar_405m_dir
+                ELSE bt7h_signal_events.bar_405m_dir
+            END,
+            source_405m_bar_close_utc = CASE
+                WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                  != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
+                    THEN excluded.source_405m_bar_close_utc
+                ELSE bt7h_signal_events.source_405m_bar_close_utc
+            END,
             mfe_1bar_ticks = CASE
                 WHEN (bt7h_signal_events.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
                   != (excluded.case_type IN ('CASE_5_POST_BREAK', 'CASE_6_CLOSE_BREAK'))
@@ -5176,6 +5500,45 @@ class SqliteStore:
             try:
                 if not conn.in_transaction:
                     conn.execute("BEGIN")
+
+                existing_row = conn.execute(
+                    """
+                    SELECT case_type, outbox_id
+                    FROM bt7h_signal_events
+                    WHERE provider = ?
+                      AND live_mode = ?
+                      AND contract_id = ?
+                      AND calculation_version = ?
+                      AND zone_id = ?
+                      AND bar_135m_time_utc = ?
+                    """,
+                    (
+                        clean_provider,
+                        int(live_mode),
+                        clean_contract,
+                        clean_version,
+                        clean_zone_id,
+                        safe_bar_time,
+                    ),
+                ).fetchone()
+                if existing_row is not None:
+                    existing_case = str(existing_row["case_type"])
+                    if (
+                        existing_case in _VALID_BT7H_CASE_TYPES
+                        and bt7h_claim_group_for_case(cast(BT7HCaseType, existing_case))
+                        != claim_group
+                        and existing_row["outbox_id"] is not None
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE alert_outbox
+                            SET status = 'EXPIRED',
+                                updated_at_utc = ?,
+                                last_error = 'Superseded by cross-group BT_7H reclassification'
+                            WHERE id = ? AND status = 'PENDING'
+                            """,
+                            (safe_created, int(existing_row["outbox_id"])),
+                        )
 
                 claim_cursor = conn.execute(
                     """
@@ -5770,6 +6133,17 @@ class SqliteStore:
                             horizon_complete=horizon_flags,
                             replace_group_flags=group_changed,
                         )
+                        feature_values = (
+                            prepared["bar_open"],
+                            prepared["bar_high"],
+                            prepared["bar_low"],
+                            prepared["bar_close"],
+                            prepared["bar_volume"],
+                            prepared["sweep_depth_ticks"],
+                            prepared["wick_ratio"],
+                            prepared["body_ratio"],
+                            *prepared["tf_values"],
+                        )
                         if group_changed:
                             # Cross-group reclassification must relink outbox_id/is_first_in_zone
                             # strictly from existing claims for new_group without creating claims.
@@ -5796,65 +6170,98 @@ class SqliteStore:
                             else:
                                 next_outbox_id = None
                                 next_is_first_in_zone = 0
-                            conn.execute(
-                                """
-                                UPDATE bt7h_signal_events
-                                SET observed_historical = 1,
-                                    case_type = ?,
-                                    is_first_in_zone = ?,
-                                    outbox_id = ?,
-                                    quality_flags_json = ?,
-                                    mfe_1bar_ticks = ?,
-                                    mae_1bar_ticks = ?,
-                                    horizon_1bar_complete = ?,
-                                    mfe_3bar_ticks = ?,
-                                    mae_3bar_ticks = ?,
-                                    horizon_3bar_complete = ?,
-                                    mfe_6bar_ticks = ?,
-                                    mae_6bar_ticks = ?,
-                                    horizon_6bar_complete = ?,
-                                    updated_at_utc = ?
-                                WHERE id = ?
-                                """,
-                                (
-                                    prepared["case_type"],
-                                    next_is_first_in_zone,
-                                    next_outbox_id,
-                                    merged_flags_json,
-                                    *outcomes,
-                                    safe_updated,
-                                    int(existing["id"]),
-                                ),
-                            )
                         else:
                             # Non-destructive F-05 enrichment: never overwrite observed_live,
                             # is_first_in_zone, outbox_id, or alert_outbox audit columns.
-                            conn.execute(
-                                """
-                                UPDATE bt7h_signal_events
-                                SET observed_historical = 1,
-                                    case_type = ?,
-                                    quality_flags_json = ?,
-                                    mfe_1bar_ticks = ?,
-                                    mae_1bar_ticks = ?,
-                                    horizon_1bar_complete = ?,
-                                    mfe_3bar_ticks = ?,
-                                    mae_3bar_ticks = ?,
-                                    horizon_3bar_complete = ?,
-                                    mfe_6bar_ticks = ?,
-                                    mae_6bar_ticks = ?,
-                                    horizon_6bar_complete = ?,
-                                    updated_at_utc = ?
-                                WHERE id = ?
-                                """,
-                                (
-                                    prepared["case_type"],
-                                    merged_flags_json,
-                                    *outcomes,
-                                    safe_updated,
-                                    int(existing["id"]),
-                                ),
+                            next_is_first_in_zone = int(existing["is_first_in_zone"])
+                            next_outbox_id = (
+                                int(existing["outbox_id"])
+                                if existing["outbox_id"] is not None
+                                else None
                             )
+                        conn.execute(
+                            """
+                            UPDATE bt7h_signal_events
+                            SET observed_historical = 1,
+                                case_type = ?,
+                                is_first_in_zone = ?,
+                                outbox_id = ?,
+                                quality_flags_json = ?,
+                                bar_open = ?,
+                                bar_high = ?,
+                                bar_low = ?,
+                                bar_close = ?,
+                                bar_volume = ?,
+                                sweep_depth_ticks = ?,
+                                wick_ratio = ?,
+                                body_ratio = ?,
+                                tm_15m_value = ?,
+                                tm_15m_dir = ?,
+                                tm_15m_dist_ticks = ?,
+                                tm_15m_bars_since_flip = ?,
+                                cci_15m = ?,
+                                atr_15m = ?,
+                                vol_15m = ?,
+                                vol_sma20_15m = ?,
+                                vol_ratio_15m = ?,
+                                bar_15m_dir = ?,
+                                source_15m_bar_close_utc = ?,
+                                tm_45m_value = ?,
+                                tm_45m_dir = ?,
+                                tm_45m_dist_ticks = ?,
+                                tm_45m_bars_since_flip = ?,
+                                cci_45m = ?,
+                                atr_45m = ?,
+                                vol_45m = ?,
+                                vol_sma20_45m = ?,
+                                vol_ratio_45m = ?,
+                                bar_45m_dir = ?,
+                                source_45m_bar_close_utc = ?,
+                                tm_135m_value = ?,
+                                tm_135m_dir = ?,
+                                tm_135m_dist_ticks = ?,
+                                tm_135m_bars_since_flip = ?,
+                                cci_135m = ?,
+                                atr_135m = ?,
+                                vol_135m = ?,
+                                vol_sma20_135m = ?,
+                                vol_ratio_135m = ?,
+                                bar_135m_dir = ?,
+                                source_135m_bar_close_utc = ?,
+                                tm_405m_value = ?,
+                                tm_405m_dir = ?,
+                                tm_405m_dist_ticks = ?,
+                                tm_405m_bars_since_flip = ?,
+                                cci_405m = ?,
+                                atr_405m = ?,
+                                vol_405m = ?,
+                                vol_sma20_405m = ?,
+                                vol_ratio_405m = ?,
+                                bar_405m_dir = ?,
+                                source_405m_bar_close_utc = ?,
+                                mfe_1bar_ticks = ?,
+                                mae_1bar_ticks = ?,
+                                horizon_1bar_complete = ?,
+                                mfe_3bar_ticks = ?,
+                                mae_3bar_ticks = ?,
+                                horizon_3bar_complete = ?,
+                                mfe_6bar_ticks = ?,
+                                mae_6bar_ticks = ?,
+                                horizon_6bar_complete = ?,
+                                updated_at_utc = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                prepared["case_type"],
+                                next_is_first_in_zone,
+                                next_outbox_id,
+                                merged_flags_json,
+                                *feature_values,
+                                *outcomes,
+                                safe_updated,
+                                int(existing["id"]),
+                            ),
+                        )
                         updated += 1
 
                 if stop_event is not None and stop_event.is_set():

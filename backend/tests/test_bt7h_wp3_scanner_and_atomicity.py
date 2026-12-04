@@ -4287,6 +4287,182 @@ async def test_sqlite_bt7h_legacy_5col_unique_with_claim_group_col_normalizes_to
         store.close()
 
 
+async def test_sqlite_bt7h_hybrid_schema_with_both_6col_and_5col_unique_migrates_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Contract: If bt7h_zone_alert_claims has BOTH a 6-col UNIQUE index and a leftover 5-col
+    UNIQUE constraint, _inspect_bt7h_schema_locked detects the legacy 5-col index (scanning all
+    unique indexes without breaking early), rebuilds the table, drops the 5-col UNIQUE, and
+    allows both REVERSE and BREAK claims on the same zone.
+
+    Defect caught: BT7H-P1-002 breaking out of PRAGMA index_list loop after finding the 6-col
+    unique index, leaving a legacy 5-col UNIQUE constraint active and causing IntegrityError on
+    the second claim_group for the same zone.
+    """
+    from app.engine.bt7h import BT7HZone
+
+    db_path = tmp_path / "hybrid_claims_schema.db"
+    t0, b1_end, b2_end, _ = _seed_legacy_bt7h_db(
+        db_path,
+        include_claim_group_col=True,
+        seeded_claim_group="REVERSE",
+        seeded_claim_id=3,
+    )
+    # Add a 6-col UNIQUE index on top of the existing 5-col table UNIQUE constraint so
+    # PRAGMA index_list returns the 6-col index first followed by the legacy 5-col autoindex.
+    with sqlite3.connect(str(db_path)) as raw:
+        raw.execute(
+            """
+            CREATE UNIQUE INDEX idx_bt7h_claims_6col_hybrid
+                ON bt7h_zone_alert_claims (
+                    provider, live_mode, contract_id, calculation_version, zone_id, claim_group
+                )
+            """
+        )
+        raw.commit()
+        pre_unique_col_sets = [
+            [
+                str(col_row[2])
+                for col_row in raw.execute(
+                    f'PRAGMA index_info("{str(idx_row[1]).replace(chr(34), chr(34) * 2)}")'
+                ).fetchall()
+            ]
+            for idx_row in raw.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall()
+            if int(idx_row[2]) == 1
+        ]
+        assert [
+            "provider",
+            "live_mode",
+            "contract_id",
+            "calculation_version",
+            "zone_id",
+            "claim_group",
+        ] in pre_unique_col_sets
+        assert [
+            "provider",
+            "live_mode",
+            "contract_id",
+            "calculation_version",
+            "zone_id",
+        ] in pre_unique_col_sets
+
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        with sqlite3.connect(str(db_path)) as post_raw:
+            post_unique_col_sets = [
+                [
+                    str(col_row[2])
+                    for col_row in post_raw.execute(
+                        f'PRAGMA index_info("{str(idx_row[1]).replace(chr(34), chr(34) * 2)}")'
+                    ).fetchall()
+                ]
+                for idx_row in post_raw.execute(
+                    "PRAGMA index_list(bt7h_zone_alert_claims)"
+                ).fetchall()
+                if int(idx_row[2]) == 1
+            ]
+        assert post_unique_col_sets == [
+            [
+                "provider",
+                "live_mode",
+                "contract_id",
+                "calculation_version",
+                "zone_id",
+                "claim_group",
+            ]
+        ]
+
+        z_legacy = BT7HZone(
+            zone_id="z-legacy",
+            kind="LOW",
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=t0,
+            bar2_time_utc=t0,
+            activated_at_close_utc=b1_end,
+            invalidated_at_close_utc=b2_end,
+            closed_by_bar_time_utc=b1_end,
+            bot=5990.0,
+            mid=6000.0,
+            top=6010.0,
+            status="CLOSED",
+        )
+        b_prev = OHLCVBar(
+            time=b2_end - 16_200,
+            open=5998.0,
+            high=5999.0,
+            low=5994.0,
+            close=5996.0,
+            volume=100.0,
+            is_closed=True,
+        )
+        b_brk = OHLCVBar(
+            time=b2_end - 8_100,
+            open=5995.0,
+            high=5999.0,
+            low=5993.0,
+            close=5998.0,
+            volume=100.0,
+            is_closed=True,
+        )
+        snap = build_mtf_feature_snapshot(
+            bars_by_tf={"135m": [b_prev, b_brk]},
+            zone=z_legacy,
+            prev_135m=b_prev,
+            curr_135m=b_brk,
+            trigger_close_utc=b2_end,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        brk_res = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id="bt7h-evt-hybrid-brk",
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=z_legacy,
+            case_type="CASE_6_CLOSE_BREAK",
+            curr_135m=b_brk,
+            bar_135m_close_utc=b2_end,
+            snapshot=snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="hybrid break alert",
+            created_at_utc=b2_end,
+            expires_at_utc=b2_end + 90,
+        )
+        assert brk_res.claimed_first_in_zone is True
+        assert brk_res.claim.claim_group == "BREAK"
+
+        rev_claim = await store.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="REVERSE",
+        )
+        brk_claim = await store.get_bt7h_zone_claim(
+            provider="topstepx",
+            live_mode=True,
+            contract_id="CON.F.US.MES.Z26",
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id="z-legacy",
+            claim_group="BREAK",
+        )
+        assert rev_claim is not None
+        assert rev_claim.id == 3
+        assert rev_claim.claim_group == "REVERSE"
+        assert brk_claim is not None
+        assert brk_claim.claim_group == "BREAK"
+    finally:
+        store.close()
+
+
 async def test_sqlite_bt7h_mid_migration_error_rolls_back_atomically(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4472,20 +4648,66 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
     )
     _, b_reclass2_end = bucket_bounds(b_reclass2.time, "135m", root_symbol="MES")
 
+    b_bar_corrected = OHLCVBar(
+        time=b_bar.time,
+        open=5996.0,
+        high=6002.0,
+        low=5991.0,
+        close=5997.0,
+        volume=150.0,
+        is_closed=True,
+    )
+    bars_15m_live = [
+        OHLCVBar(
+            time=b2_end - (25 - idx) * 900,
+            open=6000.0 + (idx % 3) * 0.25,
+            high=6001.5 + (idx % 3) * 0.25,
+            low=5999.0 + (idx % 3) * 0.25,
+            close=6000.5 + (idx % 3) * 0.25,
+            volume=40.0,
+            is_closed=True,
+        )
+        for idx in range(25)
+    ]
+    bars_15m_brk = [
+        OHLCVBar(
+            time=b2_end - (25 - idx) * 900,
+            open=5982.0 + (idx % 3) * 0.25,
+            high=5983.5 + (idx % 3) * 0.25,
+            low=5981.0 + (idx % 3) * 0.25,
+            close=5982.5 + (idx % 3) * 0.25,
+            volume=40.0,
+            is_closed=True,
+        )
+        for idx in range(25)
+    ]
+
     snap = build_mtf_feature_snapshot(
-        bars_by_tf={"135m": [b_bar, b_other]},
+        bars_by_tf={"15m": bars_15m_live, "135m": [b_bar, b_other]},
         zone=zone1,
         prev_135m=b_bar,
-        curr_135m=b_other,
-        trigger_close_utc=b_other_end,
+        curr_135m=b_bar,
+        trigger_close_utc=b2_end,
         tick_size=0.25,
         root_symbol="MES",
     )
+    snap_brk = build_mtf_feature_snapshot(
+        bars_by_tf={"15m": bars_15m_brk, "135m": [b_bar, b_bar_corrected]},
+        zone=zone1,
+        prev_135m=b_bar,
+        curr_135m=b_bar_corrected,
+        trigger_close_utc=b2_end,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert snap.by_timeframe["15m"].tm_value is not None
+    assert snap_brk.by_timeframe["15m"].tm_value is not None
+    assert snap.by_timeframe["15m"].tm_value != pytest.approx(snap_brk.by_timeframe["15m"].tm_value)
 
     store = SqliteStore(tmp_path / "reclass.db")
     store.initialize()
     try:
-        # Scenario A: same-key REVERSE (outbox_id=1) -> BREAK (claims outbox_id=2)
+        # Scenario A: same-key REVERSE (outbox_id=1) -> BREAK (claims outbox_id=2, expires id=1)
         evt_id_1 = compute_bt7h_event_id(
             provider="topstepx",
             live_mode=True,
@@ -4514,6 +4736,9 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         )
         assert res1_rev.event.outbox_id == 1
         assert res1_rev.event.is_first_in_zone is True
+        outbox_1_before = await store.get_outbox_alert(1)
+        assert outbox_1_before is not None
+        assert outbox_1_before.status == "PENDING"
 
         res1_brk = await store.record_bt7h_live_event_and_claim_outbox(
             event_id=evt_id_1,
@@ -4523,9 +4748,9 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
             contract_id=cid,
             zone=zone1,
             case_type="CASE_6_CLOSE_BREAK",
-            curr_135m=b_bar,
+            curr_135m=b_bar_corrected,
             bar_135m_close_utc=b2_end,
-            snapshot=snap,
+            snapshot=snap_brk,
             strategy_id=BT7H_STRATEGY_ID,
             strategy_version=BT7H_CALCULATION_VERSION,
             direction="SHORT",
@@ -4536,9 +4761,18 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         assert res1_brk.event.case_type == "CASE_6_CLOSE_BREAK"
         assert res1_brk.event.outbox_id == 2
         assert res1_brk.event.is_first_in_zone is True
+        assert res1_brk.event.bar_close == pytest.approx(5997.0)
+        assert res1_brk.event.sweep_depth_ticks == pytest.approx(36.0)
+        assert res1_brk.event.tm_15m_value == pytest.approx(snap_brk.by_timeframe["15m"].tm_value)
+        outbox_1_after = await store.get_outbox_alert(1)
+        outbox_2_after = await store.get_outbox_alert(2)
+        assert outbox_1_after is not None and outbox_1_after.status == "EXPIRED"
+        assert outbox_1_after.last_error == "Superseded by cross-group BT_7H reclassification"
+        assert outbox_2_after is not None and outbox_2_after.status == "PENDING"
 
         # Scenario B: BREAK already claimed by b_other (outbox_id=3); b_reclass2 starts as
         # REVERSE (outbox_id=4) then reclassifies to CASE_6_CLOSE_BREAK -> outbox_id=None, False
+        # and superseded outbox_id=4 expires while outbox_id=3 stays PENDING.
         evt_other = compute_bt7h_event_id(
             provider="topstepx",
             live_mode=True,
@@ -4617,6 +4851,12 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         assert res2_brk.event.case_type == "CASE_6_CLOSE_BREAK"
         assert res2_brk.event.outbox_id is None
         assert res2_brk.event.is_first_in_zone is False
+        outbox_3_after = await store.get_outbox_alert(3)
+        outbox_4_after = await store.get_outbox_alert(4)
+        assert outbox_3_after is not None and outbox_3_after.status == "PENDING"
+        assert outbox_4_after is not None and outbox_4_after.status == "EXPIRED"
+        pending_rows = await store.list_outbox_alerts(status="PENDING")
+        assert sorted(row.id for row in pending_rows) == [2, 3]
     finally:
         store.close()
 
@@ -4913,19 +5153,65 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         volume=120.0,
         is_closed=True,
     )
+    curr_bar_hist = OHLCVBar(
+        time=b1_end,
+        open=5998.0,
+        high=6004.0,
+        low=5992.0,
+        close=5997.0,
+        volume=150.0,
+        is_closed=True,
+    )
     _, curr_close = bucket_bounds(curr_bar.time, "135m", root_symbol="MES")
+    bars_15m_live = [
+        OHLCVBar(
+            time=curr_close - (25 - idx) * 900,
+            open=6000.0 + (idx % 3) * 0.25,
+            high=6001.5 + (idx % 3) * 0.25,
+            low=5999.0 + (idx % 3) * 0.25,
+            close=6000.5 + (idx % 3) * 0.25,
+            volume=40.0,
+            is_closed=True,
+        )
+        for idx in range(25)
+    ]
+    bars_15m_hist = [
+        OHLCVBar(
+            time=curr_close - (25 - idx) * 900,
+            open=5982.0 + (idx % 3) * 0.25,
+            high=5983.5 + (idx % 3) * 0.25,
+            low=5981.0 + (idx % 3) * 0.25,
+            close=5982.5 + (idx % 3) * 0.25,
+            volume=45.0,
+            is_closed=True,
+        )
+        for idx in range(25)
+    ]
 
-    def _snap(zone: BT7HZone, extra: dict[str, Any] | None = None) -> Any:
+    def _snap(
+        zone: BT7HZone,
+        extra: dict[str, Any] | None = None,
+        *,
+        corrected: bool = False,
+    ) -> Any:
+        c_bar = curr_bar_hist if corrected else curr_bar
+        tf_15m = bars_15m_hist if corrected else bars_15m_live
         return build_mtf_feature_snapshot(
-            bars_by_tf={"135m": [prev_bar, curr_bar]},
+            bars_by_tf={"15m": tf_15m, "135m": [prev_bar, c_bar]},
             zone=zone,
             prev_135m=prev_bar,
-            curr_135m=curr_bar,
+            curr_135m=c_bar,
             trigger_close_utc=curr_close,
             tick_size=0.25,
             root_symbol="MES",
             extra_quality_flags=extra,
         )
+
+    expected_live_tm_15m = _snap(zone_rev_to_brk).by_timeframe["15m"].tm_value
+    expected_hist_tm_15m = _snap(zone_rev_to_brk, corrected=True).by_timeframe["15m"].tm_value
+    assert expected_live_tm_15m is not None
+    assert expected_hist_tm_15m is not None
+    assert expected_hist_tm_15m != pytest.approx(expected_live_tm_15m)
 
     store = SqliteStore(tmp_path / "live_to_hist_reclass.db")
     store.initialize()
@@ -5126,7 +5412,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                     contract_id=cid,
                     zone=zone_rev_to_brk,
                     case_type="CASE_6_CLOSE_BREAK",
-                    curr_135m=curr_bar,
+                    curr_135m=curr_bar_hist,
                     bar_135m_close_utc=curr_close,
                     snapshot=_snap(
                         zone_rev_to_brk,
@@ -5134,6 +5420,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                             "break_invalidation_timing": "same_405m_close",
                             "signal_direction": "SHORT",
                         },
+                        corrected=True,
                     ),
                     updated_at_utc=curr_close + 50,
                     mfe_1bar_ticks=10.0,
@@ -5148,9 +5435,9 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                     contract_id=cid,
                     zone=zone_brk_to_rev,
                     case_type="CASE_1_SUPER_REVERSE",
-                    curr_135m=curr_bar,
+                    curr_135m=curr_bar_hist,
                     bar_135m_close_utc=curr_close,
-                    snapshot=_snap(zone_brk_to_rev),
+                    snapshot=_snap(zone_brk_to_rev, corrected=True),
                     updated_at_utc=curr_close + 50,
                     mfe_1bar_ticks=6.0,
                     mae_1bar_ticks=3.0,
@@ -5164,9 +5451,9 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                     contract_id=cid,
                     zone=zone_same_rev,
                     case_type="CASE_2_STRONG_REVERSE",
-                    curr_135m=curr_bar,
+                    curr_135m=curr_bar_hist,
                     bar_135m_close_utc=curr_close,
-                    snapshot=_snap(zone_same_rev),
+                    snapshot=_snap(zone_same_rev, corrected=True),
                     updated_at_utc=curr_close + 50,
                     mfe_1bar_ticks=7.0,
                     mae_1bar_ticks=1.0,
@@ -5180,7 +5467,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                     contract_id=cid,
                     zone=zone_same_brk,
                     case_type="CASE_6_CLOSE_BREAK",
-                    curr_135m=curr_bar,
+                    curr_135m=curr_bar_hist,
                     bar_135m_close_utc=curr_close,
                     snapshot=_snap(
                         zone_same_brk,
@@ -5188,6 +5475,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                             "break_invalidation_timing": "same_405m_close",
                             "signal_direction": "SHORT",
                         },
+                        corrected=True,
                     ),
                     updated_at_utc=curr_close + 50,
                     mfe_1bar_ticks=9.0,
@@ -5202,7 +5490,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                     contract_id=cid,
                     zone=zone_reclaim_hit,
                     case_type="CASE_6_CLOSE_BREAK",
-                    curr_135m=curr_bar,
+                    curr_135m=curr_bar_hist,
                     bar_135m_close_utc=curr_close,
                     snapshot=_snap(
                         zone_reclaim_hit,
@@ -5210,6 +5498,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
                             "break_invalidation_timing": "same_405m_close",
                             "signal_direction": "SHORT",
                         },
+                        corrected=True,
                     ),
                     updated_at_utc=curr_close + 50,
                     mfe_1bar_ticks=11.0,
@@ -5219,7 +5508,8 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
             ]
         )
 
-        # Verify historical upsert never touched alert_outbox or bt7h_zone_alert_claims.
+        # Verify historical upsert never touched alert_outbox or bt7h_zone_alert_claims,
+        # and old DELIVERED outbox rows remain intact.
         with store._lock:
             conn = store._ensure_conn_locked()
             assert int(conn.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0]) == (
@@ -5228,6 +5518,10 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
             assert int(
                 conn.execute("SELECT COUNT(*) FROM bt7h_zone_alert_claims").fetchone()[0]
             ) == claims_count_before
+        outbox_1 = await store.get_outbox_alert(1)
+        outbox_2 = await store.get_outbox_alert(2)
+        assert outbox_1 is not None and outbox_1.status == "DELIVERED"
+        assert outbox_2 is not None and outbox_2.status == "DELIVERED"
 
         ev1 = await store.get_bt7h_signal_event(evt_1)
         assert ev1 is not None
@@ -5237,6 +5531,11 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev1.telegram_sent is False
         assert ev1.observed_live is True
         assert ev1.observed_historical is True
+        assert ev1.bar_close == pytest.approx(5997.0)
+        assert ev1.sweep_depth_ticks == pytest.approx(32.0)
+        assert ev1.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        assert ev1.mfe_1bar_ticks == pytest.approx(10.0)
+        assert ev1.mae_1bar_ticks == pytest.approx(2.0)
         flags1 = json.loads(ev1.quality_flags_json)
         assert flags1["signal_direction"] == "SHORT"
         assert flags1["break_invalidation_timing"] == "same_405m_close"
@@ -5257,6 +5556,11 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev2.telegram_sent is False
         assert ev2.observed_live is True
         assert ev2.observed_historical is True
+        assert ev2.bar_close == pytest.approx(5997.0)
+        assert ev2.sweep_depth_ticks == pytest.approx(32.0)
+        assert ev2.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        assert ev2.mfe_1bar_ticks == pytest.approx(6.0)
+        assert ev2.mae_1bar_ticks == pytest.approx(3.0)
         flags2 = json.loads(ev2.quality_flags_json)
         assert "break_invalidation_timing" not in flags2
         assert "signal_direction" not in flags2
@@ -5268,12 +5572,22 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev3.is_first_in_zone is True
         assert ev3.observed_live is True
         assert ev3.observed_historical is True
+        assert ev3.bar_close == pytest.approx(5997.0)
+        assert ev3.sweep_depth_ticks == pytest.approx(32.0)
+        assert ev3.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        assert ev3.mfe_1bar_ticks == pytest.approx(7.0)
+        assert ev3.mae_1bar_ticks == pytest.approx(1.0)
 
         ev4 = await store.get_bt7h_signal_event(evt_4)
         assert ev4 is not None
         assert ev4.case_type == "CASE_6_CLOSE_BREAK"
         assert ev4.outbox_id == 4
         assert ev4.is_first_in_zone is True
+        assert ev4.bar_close == pytest.approx(5997.0)
+        assert ev4.sweep_depth_ticks == pytest.approx(32.0)
+        assert ev4.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        assert ev4.mfe_1bar_ticks == pytest.approx(9.0)
+        assert ev4.mae_1bar_ticks == pytest.approx(2.5)
         assert json.loads(ev4.quality_flags_json)["break_invalidation_timing"] == (
             "same_405m_close"
         )
@@ -5285,5 +5599,10 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev5.is_first_in_zone is True
         assert ev5.observed_live is True
         assert ev5.observed_historical is True
+        assert ev5.bar_close == pytest.approx(5997.0)
+        assert ev5.sweep_depth_ticks == pytest.approx(32.0)
+        assert ev5.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        assert ev5.mfe_1bar_ticks == pytest.approx(11.0)
+        assert ev5.mae_1bar_ticks == pytest.approx(1.5)
     finally:
         store.close()
