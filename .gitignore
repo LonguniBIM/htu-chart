@@ -13,6 +13,13 @@ data/
 *.db-wal
 *.db-shm
 
+# Research archive artifacts
+*.duckdb
+*.duckdb.wal
+*.pkl
+*.joblib
+research/.venv/
+
 # Python / Node artifacts
 .venv/
 __pycache__/

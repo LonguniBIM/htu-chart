@@ -1,0 +1,505 @@
+"""CLI entrypoint for WP1A local research archive (init, sync, verify, status, rollback)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from research.archive.config import (
+    ArchiveConfig,
+    ConfigError,
+    ResourceGuardError,
+    ensure_backend_engine_on_path,
+    load_archive_config,
+)
+from research.archive.catalog import init_catalog, list_catalog_tables, open_catalog
+from research.archive.coverage import audit_coverage, check_timeframe_parity
+from research.archive.healer import heal_gaps, load_and_merge_staging_import
+from research.archive.lock import WarehouseLockBusyError, WarehouseWriterLock
+from research.archive.publisher import (
+    PublishDatasetInput,
+    PublishError,
+    publish_generation,
+    set_explicit_rollback,
+    verify_warehouse,
+)
+from research.archive.source_adapter import capture_parquet_dataset, snapshot_sqlite_metadata
+
+ensure_backend_engine_on_path()
+
+from app.engine.instruments import validate_root_symbol  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
+from app.engine.ohlcv import OHLCVBar  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
+from app.engine.session_calendar import (  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
+    bucket_bounds,
+    latest_closed_bucket_end_utc,
+    normalize_timeframe,
+)
+
+DEFAULT_CONTRACTS = (
+    "CON.F.US.MES.Z26",
+    "CON.F.US.MNQ.Z26",
+    "CON.F.US.MYM.Z26",
+    "CON.F.US.MGC.G27",
+)
+DEFAULT_TIMEFRAMES = ("1m", "5m", "15m")
+
+
+def _parse_staging_import_arg(spec: str) -> tuple[str, str, Path]:
+    parts = spec.split(":", 2)
+    if len(parts) != 3 or not parts[0].strip() or not parts[1].strip() or not parts[2].strip():
+        raise ValueError(
+            f"Invalid --staging-import {spec!r}; expected CONTRACT_ID:TIMEFRAME:PATH"
+        )
+    return parts[0].strip().upper(), normalize_timeframe(parts[1].strip()), Path(parts[2].strip())
+
+
+def _default_capture_horizon(timeframes: Sequence[str], *, now_utc: int | None = None) -> int:
+    anchor = int(datetime.now(UTC).timestamp()) if now_utc is None else int(now_utc)
+    return min(latest_closed_bucket_end_utc(anchor, tf) for tf in timeframes)
+
+
+def _init_warehouse_dirs(config: ArchiveConfig) -> None:
+    for d in (
+        config.warehouse_dir,
+        config.locks_dir,
+        config.staging_dir,
+        config.generations_dir,
+        config.manifests_dir,
+        config.catalog_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def run_init(config: ArchiveConfig) -> dict[str, Any]:
+    """Initialize warehouse directory tree and minimal archive-only DuckDB catalog."""
+    with WarehouseWriterLock(config.lock_path, timeout_sec=config.lock_timeout_sec):
+        _init_warehouse_dirs(config)
+        init_catalog(config)
+    return {
+        "status": "INITIALIZED",
+        "warehouse_dir": str(config.warehouse_dir),
+        "duckdb_path": str(config.duckdb_path),
+        "polars_max_threads": config.polars_max_threads,
+    }
+
+
+def run_sync(
+    config: ArchiveConfig,
+    *,
+    provider: str = "topstepx",
+    live_mode: bool = False,
+    contracts: Sequence[str] = DEFAULT_CONTRACTS,
+    timeframes: Sequence[str] = DEFAULT_TIMEFRAMES,
+    capture_horizon_utc: int | None = None,
+    staging_imports: Sequence[tuple[str, str, Path]] = (),
+    probe_report_path: Path | None = None,
+    scratch_dir: Path | None = None,
+    heal_gaps_requested: bool = False,
+    non_concurrent_verified: bool = False,
+) -> dict[str, Any]:
+    """Capture coherent read-only snapshots, optional staging merges, and commit atomically."""
+    _init_warehouse_dirs(config)
+    norm_tfs = tuple(normalize_timeframe(tf) for tf in timeframes)
+    eff_horizon = (
+        int(capture_horizon_utc)
+        if capture_horizon_utc is not None
+        else _default_capture_horizon(norm_tfs)
+    )
+
+    heal_status = "SKIPPED_NOT_REQUESTED"
+    heal_detail = "Gap healing not requested"
+    if heal_gaps_requested:
+        heal_probe = heal_gaps(
+            base_url="https://api.topstepx.com",
+            token=None,
+            contract_id=contracts[0],
+            live_mode=live_mode,
+            timeframe=norm_tfs[0],
+            start_ts=eff_horizon - 3600,
+            end_ts=eff_horizon,
+            capture_horizon_utc=eff_horizon,
+            non_concurrent_verified=non_concurrent_verified,
+        )
+        heal_status = heal_probe.status
+        heal_detail = heal_probe.detail
+
+    sqlite_snap = snapshot_sqlite_metadata(config.source_metadata_db)
+    staging_map = {(c.upper(), normalize_timeframe(tf)): p for c, tf, p in staging_imports}
+
+    publish_inputs: list[PublishDatasetInput] = []
+    parity_summaries: dict[str, Any] = {}
+
+    for raw_contract in contracts:
+        contract_id = raw_contract.strip().upper()
+        root_symbol = validate_root_symbol(contract_id, None)
+        bars_by_tf_for_parity: dict[str, Sequence[OHLCVBar]] = {}
+
+        for tf in norm_tfs:
+            captured = capture_parquet_dataset(
+                config.source_data_dir,
+                provider=provider,
+                live_mode=live_mode,
+                contract_id=contract_id,
+                timeframe=tf,
+                capture_horizon_utc=eff_horizon,
+                sqlite_snapshot=sqlite_snap,
+            )
+            if captured.coherence_status != "COHERENT":
+                raise PublishError(
+                    f"Source drift/coherence failure for {contract_id} {tf}: "
+                    f"{captured.coherence_detail}"
+                )
+
+            bars_by_tf_for_parity[tf] = captured.bars
+            req_start = captured.bars[0].time if captured.bars else eff_horizon
+            sql_cov = sqlite_snap.coverage_intervals.get(
+                (captured.provider, captured.live_mode, captured.contract_id, captured.timeframe),
+                (),
+            )
+            if sql_cov:
+                req_start = min(req_start, min(row.start_ts for row in sql_cov))
+
+            native_cov = audit_coverage(
+                provider=captured.provider,
+                live_mode=captured.live_mode,
+                contract_id=captured.contract_id,
+                timeframe=captured.timeframe,
+                source_kind="native",
+                bars=captured.bars,
+                requested_start_utc=req_start,
+                capture_horizon_utc=eff_horizon,
+                root_symbol=captured.root_symbol,
+                integrity_failure_count=len(captured.integrity_failures),
+            )
+
+            publish_inputs.append(
+                PublishDatasetInput(
+                    provider=captured.provider,
+                    live_mode=captured.live_mode,
+                    contract_id=captured.contract_id,
+                    timeframe=captured.timeframe,
+                    source_kind="native",
+                    root_symbol=captured.root_symbol,
+                    coherence_status=captured.coherence_status,
+                    capture_horizon_utc=eff_horizon,
+                    bars=captured.bars,
+                    coverage=native_cov,
+                    integrity_failures=captured.integrity_failures,
+                    source_file_sha256=captured.source_file_sha256,
+                    provenance={
+                        "source_path": str(captured.source_path),
+                        "excluded_provisional_count": captured.excluded_provisional_count,
+                        "excluded_beyond_horizon_count": captured.excluded_beyond_horizon_count,
+                    },
+                )
+            )
+
+            staging_path = staging_map.get((contract_id, tf))
+            if staging_path is not None:
+                merged = load_and_merge_staging_import(
+                    staging_path,
+                    native_bars=captured.bars,
+                    contract_id=contract_id,
+                    timeframe=tf,
+                    capture_horizon_utc=eff_horizon,
+                    provider=captured.provider,
+                    live_mode=captured.live_mode,
+                    probe_report_path=probe_report_path,
+                )
+                merged_start = merged.merged_bars[0].time if merged.merged_bars else req_start
+                merged_req_start = min(req_start, merged_start)
+                merged_cov = audit_coverage(
+                    provider=captured.provider,
+                    live_mode=captured.live_mode,
+                    contract_id=captured.contract_id,
+                    timeframe=captured.timeframe,
+                    source_kind="healed_merged",
+                    bars=merged.merged_bars,
+                    requested_start_utc=merged_req_start,
+                    capture_horizon_utc=eff_horizon,
+                    root_symbol=captured.root_symbol,
+                    healed_bar_times=set(merged.healed_bar_times),
+                    integrity_failure_count=len(captured.integrity_failures)
+                    + len(merged.integrity_failures),
+                )
+                publish_inputs.append(
+                    PublishDatasetInput(
+                        provider=captured.provider,
+                        live_mode=captured.live_mode,
+                        contract_id=captured.contract_id,
+                        timeframe=captured.timeframe,
+                        source_kind="healed_merged",
+                        root_symbol=captured.root_symbol,
+                        coherence_status="COHERENT",
+                        capture_horizon_utc=eff_horizon,
+                        bars=merged.merged_bars,
+                        coverage=merged_cov,
+                        integrity_failures=tuple(
+                            list(captured.integrity_failures) + list(merged.integrity_failures)
+                        ),
+                        source_file_sha256=captured.source_file_sha256,
+                        provenance={
+                            "staging_path": str(merged.staging_path),
+                            "staging_sha256": merged.staging_sha256,
+                            "probe_report_sha256": merged.probe_report_sha256,
+                            "native_bar_count": merged.native_bar_count,
+                            "staging_valid_bar_count": merged.staging_valid_bar_count,
+                            "healed_bar_count": len(merged.healed_bar_times),
+                            "overlap_count": merged.overlap_count,
+                            "overlap_mismatch_count": merged.overlap_mismatch_count,
+                        },
+                    )
+                )
+                if tf == "1m":
+                    bars_by_tf_for_parity["1m"] = merged.merged_bars
+
+        if "1m" in bars_by_tf_for_parity and ("5m" in bars_by_tf_for_parity or "15m" in bars_by_tf_for_parity):
+            p_report = check_timeframe_parity(bars_by_tf_for_parity, root_symbol=root_symbol)
+            parity_summaries[contract_id] = {
+                "status": p_report.status,
+                "pairs": [
+                    {
+                        "timeframe": p.target_timeframe,
+                        "complete_1m_buckets": p.complete_1m_buckets,
+                        "matched_buckets": p.matched_buckets,
+                        "mismatch_count": p.mismatch_count,
+                    }
+                    for p in p_report.pairs
+                ],
+            }
+
+    run_id = f"run_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    pub = publish_generation(
+        config,
+        datasets=publish_inputs,
+        capture_horizon_utc=eff_horizon,
+        run_id=run_id,
+        heal_status=heal_status,
+        scratch_dir=scratch_dir,
+    )
+    return {
+        "status": "COMMITTED",
+        "run_id": run_id,
+        "generation_id": pub.generation_id,
+        "active_generation_id": pub.active_generation_id,
+        "current_pointer_action": pub.current_pointer_action,
+        "manifest_path": str(pub.manifest_path),
+        "manifest_sha256": pub.manifest_sha256,
+        "capture_horizon_utc": eff_horizon,
+        "heal_status": heal_status,
+        "heal_detail": heal_detail,
+        "datasets_committed": pub.datasets_committed,
+        "total_bars_committed": pub.total_bars_committed,
+        "integrity_failure_count": pub.integrity_failure_count,
+        "parity_by_contract": parity_summaries,
+    }
+
+
+def run_status(config: ArchiveConfig) -> dict[str, Any]:
+    """Read-only status summary of active generation, DuckDB tables, and datasets."""
+    verify = verify_warehouse(config)
+    datasets_out: list[dict[str, Any]] = []
+    lifecycle_out: list[dict[str, Any]] = []
+    tables: list[str] = []
+
+    if config.duckdb_path.is_file():
+        conn = open_catalog(
+            config.duckdb_path,
+            read_only=True,
+            memory_limit=config.duckdb_memory_limit,
+            threads=config.duckdb_threads,
+        )
+        try:
+            tables = list_catalog_tables(conn)
+            if "archive_datasets" in tables:
+                rows = conn.execute(
+                    """
+                    SELECT provider, live_mode, contract_id, timeframe, source_kind,
+                           row_count, min_time_utc, max_time_utc, capture_horizon_utc,
+                           coverage_status, coverage_pct, file_sha256, latest_generation_id,
+                           active_generation_id
+                    FROM archive_datasets
+                    ORDER BY provider, live_mode, contract_id, timeframe, source_kind
+                    """
+                ).fetchall()
+                for r in rows:
+                    datasets_out.append(
+                        {
+                            "provider": r[0],
+                            "live_mode": bool(r[1]),
+                            "contract_id": r[2],
+                            "timeframe": r[3],
+                            "source_kind": r[4],
+                            "row_count": int(r[5]),
+                            "min_time_utc": r[6],
+                            "max_time_utc": r[7],
+                            "capture_horizon_utc": int(r[8]),
+                            "coverage_status": r[9],
+                            "coverage_pct": r[10],
+                            "file_sha256": r[11],
+                            "latest_generation_id": r[12],
+                            "active_generation_id": r[13],
+                        }
+                    )
+            if "contract_lifecycle" in tables:
+                lrows = conn.execute(
+                    """
+                    SELECT contract_id, root_symbol, freeze_target_utc, exchange_roll_date,
+                           expiration_date, first_notice_date, terminal_target_utc,
+                           terminal_policy, provider_retirement_utc
+                    FROM contract_lifecycle
+                    ORDER BY contract_id
+                    """
+                ).fetchall()
+                for r in lrows:
+                    lifecycle_out.append(
+                        {
+                            "contract_id": r[0],
+                            "root_symbol": r[1],
+                            "freeze_target_utc": int(r[2]),
+                            "exchange_roll_date": r[3],
+                            "expiration_date": r[4],
+                            "first_notice_date": r[5],
+                            "terminal_target_utc": int(r[6]),
+                            "terminal_policy": r[7],
+                            "provider_retirement_utc": r[8],
+                        }
+                    )
+        finally:
+            conn.close()
+
+    return {
+        "verify_ok": verify.ok,
+        "verify_errors": list(verify.errors),
+        "warehouse_dir": str(config.warehouse_dir),
+        "committed_generations": list(verify.committed_generations),
+        "active_generation_id": verify.active_generation_id,
+        "selection_mode": verify.selection_mode,
+        "duckdb_tables": tables,
+        "datasets": datasets_out,
+        "contract_lifecycle": lifecycle_out,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="research.archive.cli",
+        description="BT7H WP1A immutable research archive CLI (read-only against live data/).",
+    )
+    parser.add_argument("--warehouse-dir", default=None, help="Override BT7H_WAREHOUSE_DIR")
+    parser.add_argument("--source-data-dir", default=None, help="Override BT7H_SOURCE_DATA_DIR")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="Initialize warehouse directory layout and DuckDB schema")
+
+    sync_p = sub.add_parser("sync", help="Capture coherent read-only snapshot and commit generation")
+    sync_p.add_argument("--provider", default="topstepx")
+    sync_p.add_argument("--live-mode", choices=("sim", "live"), default="sim")
+    sync_p.add_argument("--contracts", default=",".join(DEFAULT_CONTRACTS))
+    sync_p.add_argument("--timeframes", default=",".join(DEFAULT_TIMEFRAMES))
+    sync_p.add_argument("--capture-horizon-utc", type=int, default=None)
+    sync_p.add_argument(
+        "--staging-import",
+        action="append",
+        default=[],
+        help="CONTRACT_ID:TIMEFRAME:PATH for validated recovery merge",
+    )
+    sync_p.add_argument("--probe-report", default=None, help="Optional probe_report.json path")
+    sync_p.add_argument("--scratch-dir", default=None, help="Optional scratch dir for provenance")
+    sync_p.add_argument("--heal-gaps", action="store_true", help="Opt-in gap healing check")
+    sync_p.add_argument(
+        "--non-concurrent-verified",
+        action="store_true",
+        help="Operator assertion that live chart app is not running concurrently",
+    )
+
+    sub.add_parser("verify", help="Read-only SHA-256, Parquet, pointer, and DuckDB verification")
+    sub.add_parser("status", help="Show active generation, dataset rows, and contract lifecycle")
+
+    rb_p = sub.add_parser("rollback", help="Explicitly repoint CURRENT.json to a prior generation")
+    rb_p.add_argument("--generation-id", required=True)
+    rb_p.add_argument("--reason", required=True)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        config = load_archive_config(
+            warehouse_dir=args.warehouse_dir,
+            source_data_dir=args.source_data_dir,
+        )
+        if args.command == "init":
+            result = run_init(config)
+            code = 0
+        elif args.command == "sync":
+            contracts = [c.strip() for c in args.contracts.split(",") if c.strip()]
+            timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip()]
+            staging = [_parse_staging_import_arg(s) for s in args.staging_import]
+            probe_path = Path(args.probe_report) if args.probe_report else None
+            scratch_path = Path(args.scratch_dir) if args.scratch_dir else None
+            result = run_sync(
+                config,
+                provider=args.provider,
+                live_mode=(args.live_mode == "live"),
+                contracts=contracts,
+                timeframes=timeframes,
+                capture_horizon_utc=args.capture_horizon_utc,
+                staging_imports=staging,
+                probe_report_path=probe_path,
+                scratch_dir=scratch_path,
+                heal_gaps_requested=bool(args.heal_gaps),
+                non_concurrent_verified=bool(args.non_concurrent_verified),
+            )
+            code = 0
+        elif args.command == "verify":
+            report = verify_warehouse(config)
+            result = {
+                "ok": report.ok,
+                "committed_generations": list(report.committed_generations),
+                "active_generation_id": report.active_generation_id,
+                "selection_mode": report.selection_mode,
+                "verified_files": report.verified_files,
+                "errors": list(report.errors),
+            }
+            code = 0 if report.ok else 1
+        elif args.command == "status":
+            result = run_status(config)
+            code = 0 if result["verify_ok"] else 1
+        elif args.command == "rollback":
+            ptr = set_explicit_rollback(
+                config,
+                generation_id=args.generation_id,
+                reason=args.reason,
+            )
+            result = {"status": "ROLLED_BACK", "current_pointer": ptr}
+            code = 0
+        else:
+            parser.error(f"Unknown command: {args.command}")
+            return 2
+
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(json.dumps(result, indent=2))
+        return code
+    except WarehouseLockBusyError as exc:
+        print(json.dumps({"error": "BUSY", "detail": str(exc)}), file=sys.stderr)
+        return 3
+    except (ConfigError, ResourceGuardError, PublishError, FileNotFoundError, ValueError) as exc:
+        print(json.dumps({"error": type(exc).__name__, "detail": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
