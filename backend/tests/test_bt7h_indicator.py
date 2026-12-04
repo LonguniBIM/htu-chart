@@ -841,9 +841,23 @@ def test_eligible_bt7h_break_zones_for_ltf_bar_bounds_and_cme_maintenance() -> N
     earlier_act = _et_ts(2025, 1, 17, 0, 45)
     z_close_break_low = _zone("z-cb-low", "LOW", fri_morning_end, fri_pm_end)
     z_same_bar_gap = _zone("z-gap-same", "LOW", fri_pm_end, fri_pm_end)
+    z_not_yet_active = _zone("z-not-yet-active", "LOW", fri_sub2_open + 60, fri_sub2_end)
     z_old_dead = _zone("z-old-dead", "HIGH", earlier_act, fri_morning_end)
     z_still_active = _zone("z-active", "HIGH", fri_morning_end, None)
     z_future = _zone("z-future", "LOW", sun_sub1_end, None)
+    assert (
+        fri_sub2_open
+        < z_not_yet_active.activated_at_close_utc
+        < (z_not_yet_active.invalidated_at_close_utc or 0)
+        == fri_sub2_end
+    )
+    assert z_not_yet_active.closed_by_bar_time_utc is not None
+    assert eligible_bt7h_break_zones_for_ltf_bar(
+        [z_not_yet_active],
+        prev_bar_close_utc=fri_sub1_end,
+        bar_open_utc=fri_sub2_open,
+        bar_close_utc=fri_sub2_end,
+    ) == ([], [])
     zones = [z_close_break_low, z_same_bar_gap, z_old_dead, z_still_active, z_future]
 
     # On Friday #2 [16:30, 17:00) (prev_close = 16:30): z_close_break_low is CLOSE_BREAK

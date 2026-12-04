@@ -44,6 +44,16 @@ _VALID_BT7H_CASE_TYPES = frozenset(
 _VALID_BT7H_CLAIM_GROUPS = frozenset({"REVERSE", "BREAK"})
 _VALID_BT7H_ZONE_KINDS = frozenset({"HIGH", "LOW"})
 _VALID_BT7H_SESSION_BUCKETS = frozenset({"ASIA", "LONDON", "NY_RTH", "NY_PM"})
+_BT7H_RECOVERABLE_MTF_FLAGS = frozenset(
+    flag
+    for tf in ("15m", "45m", "135m", "405m")
+    for flag in (
+        f"missing_{tf}_bars",
+        f"stale_{tf}_bar",
+        f"warmup_{tf}_tm",
+        f"warmup_{tf}_vol_sma20",
+    )
+)
 BT7H_EXPORT_MAX_LIMIT = 10_000
 _MAX_RAW_PAYLOAD_CHARS = 2048
 _MAX_ALERT_ERROR_CHARS = 512
@@ -825,12 +835,13 @@ class SqliteStore:
         has_legacy_5col_unique = False
         for idx_row in conn.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall():
             if int(idx_row["unique"]) == 1:
+                is_partial = int(idx_row["partial"]) != 0
                 escaped_idx = str(idx_row["name"]).replace('"', '""')
                 idx_cols = [
                     str(col_row["name"])
                     for col_row in conn.execute(f'PRAGMA index_info("{escaped_idx}")').fetchall()
                 ]
-                if idx_cols == [
+                if not is_partial and idx_cols == [
                     "provider",
                     "live_mode",
                     "contract_id",
@@ -5144,8 +5155,15 @@ class SqliteStore:
             merged.pop("break_invalidation_timing", None)
             merged.pop("signal_direction", None)
 
+        for rec_key in _BT7H_RECOVERABLE_MTF_FLAGS:
+            if rec_key not in historical:
+                merged.pop(rec_key, None)
+
         for key, val in historical.items():
-            if key in {"break_invalidation_timing", "signal_direction"}:
+            if (
+                key in {"break_invalidation_timing", "signal_direction"}
+                or key in _BT7H_RECOVERABLE_MTF_FLAGS
+            ):
                 merged[key] = val
             elif key not in merged:
                 merged[key] = val
@@ -5501,6 +5519,7 @@ class SqliteStore:
                 if not conn.in_transaction:
                     conn.execute("BEGIN")
 
+                superseded_outbox_ids: set[int] = set()
                 existing_row = conn.execute(
                     """
                     SELECT case_type, outbox_id
@@ -5529,16 +5548,46 @@ class SqliteStore:
                         != claim_group
                         and existing_row["outbox_id"] is not None
                     ):
-                        conn.execute(
-                            """
-                            UPDATE alert_outbox
-                            SET status = 'EXPIRED',
-                                updated_at_utc = ?,
-                                last_error = 'Superseded by cross-group BT_7H reclassification'
-                            WHERE id = ? AND status = 'PENDING'
-                            """,
-                            (safe_created, int(existing_row["outbox_id"])),
-                        )
+                        superseded_outbox_ids.add(int(existing_row["outbox_id"]))
+
+                opposite_group: BT7HClaimGroup = "BREAK" if claim_group == "REVERSE" else "REVERSE"
+                opposite_claim_rows = conn.execute(
+                    """
+                    SELECT outbox_id
+                    FROM bt7h_zone_alert_claims
+                    WHERE provider = ?
+                      AND live_mode = ?
+                      AND contract_id = ?
+                      AND calculation_version = ?
+                      AND zone_id = ?
+                      AND claim_group = ?
+                      AND first_event_id = ?
+                      AND outbox_id IS NOT NULL
+                    """,
+                    (
+                        clean_provider,
+                        int(live_mode),
+                        clean_contract,
+                        clean_version,
+                        clean_zone_id,
+                        opposite_group,
+                        clean_event_id,
+                    ),
+                ).fetchall()
+                for opp_row in opposite_claim_rows:
+                    superseded_outbox_ids.add(int(opp_row["outbox_id"]))
+
+                for stale_outbox_id in sorted(superseded_outbox_ids):
+                    conn.execute(
+                        """
+                        UPDATE alert_outbox
+                        SET status = 'EXPIRED',
+                            updated_at_utc = ?,
+                            last_error = 'Superseded by cross-group BT_7H reclassification'
+                        WHERE id = ? AND status = 'PENDING'
+                        """,
+                        (safe_created, stale_outbox_id),
+                    )
 
                 claim_cursor = conn.execute(
                     """

@@ -3888,10 +3888,61 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
         store.close()
 
 
+def _build_4tf_bars_ending_at(
+    trigger_close_utc: int,
+    *,
+    base_price: float,
+    volume: float = 40.0,
+    curr_135m_override: OHLCVBar | None = None,
+) -> dict[str, list[OHLCVBar]]:
+    """Build 25 closed causal bars for 15m/45m/135m/405m ending <= trigger_close_utc."""
+    bars_by_tf: dict[str, list[OHLCVBar]] = {}
+    for tf, lookback_days in (("15m", 2), ("45m", 4), ("135m", 7), ("405m", 16)):
+        cursor = first_bucket_open_at_or_after(trigger_close_utc - lookback_days * 86_400, tf)
+        tf_bars: list[OHLCVBar] = []
+        idx = 0
+        while True:
+            b_start, b_end = bucket_bounds(cursor, tf, root_symbol="MES")
+            if b_end > trigger_close_utc:
+                break
+            if has_open_session_in_range(b_start, b_end, root_symbol="MES"):
+                p = base_price + (idx % 3) * 0.25
+                tf_bars.append(
+                    OHLCVBar(
+                        time=b_start,
+                        open=p,
+                        high=p + 1.5,
+                        low=p - 1.0,
+                        close=p + 0.5,
+                        volume=volume,
+                        is_closed=True,
+                    )
+                )
+                idx += 1
+            cursor = b_end
+        assert len(tf_bars) >= 25
+        bars_by_tf[tf] = tf_bars[-25:]
+    if curr_135m_override is not None:
+        bars_by_tf["135m"] = [
+            b for b in bars_by_tf["135m"] if b.time < curr_135m_override.time
+        ] + [curr_135m_override]
+    return bars_by_tf
+
+
+def _assert_event_matches_4tf_snapshot(event: Any, snap: Any) -> None:
+    for tf in ("15m", "45m", "135m", "405m"):
+        tf_snap = snap.by_timeframe[tf]
+        assert tf_snap.tm_value is not None
+        assert tf_snap.source_bar_close_utc is not None
+        assert getattr(event, f"tm_{tf}_value") == pytest.approx(tf_snap.tm_value)
+        assert getattr(event, f"source_{tf}_bar_close_utc") == tf_snap.source_bar_close_utc
+
+
 def _seed_legacy_bt7h_db(
     db_path: Path,
     *,
     include_claim_group_col: bool = False,
+    include_claims_unique: bool = True,
     seeded_claim_group: str = "REVERSE",
     seeded_claim_id: int = 1,
 ) -> tuple[int, int, int, int]:
@@ -3904,6 +3955,11 @@ def _seed_legacy_bt7h_db(
 
     claim_group_col_ddl = (
         "claim_group TEXT NOT NULL DEFAULT 'REVERSE'," if include_claim_group_col else ""
+    )
+    claims_unique_ddl = (
+        ",\n                UNIQUE (provider, live_mode, contract_id, calculation_version, zone_id)"
+        if include_claims_unique
+        else ""
     )
 
     legacy_conn = sqlite3.connect(str(db_path))
@@ -3949,8 +4005,7 @@ def _seed_legacy_bt7h_db(
                 first_event_id TEXT NOT NULL,
                 first_bar_135m_time_utc INTEGER NOT NULL,
                 outbox_id INTEGER,
-                claimed_at_utc INTEGER NOT NULL,
-                UNIQUE (provider, live_mode, contract_id, calculation_version, zone_id)
+                claimed_at_utc INTEGER NOT NULL{claims_unique_ddl}
             );
             CREATE TABLE bt7h_signal_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4657,33 +4712,15 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         volume=150.0,
         is_closed=True,
     )
-    bars_15m_live = [
-        OHLCVBar(
-            time=b2_end - (25 - idx) * 900,
-            open=6000.0 + (idx % 3) * 0.25,
-            high=6001.5 + (idx % 3) * 0.25,
-            low=5999.0 + (idx % 3) * 0.25,
-            close=6000.5 + (idx % 3) * 0.25,
-            volume=40.0,
-            is_closed=True,
-        )
-        for idx in range(25)
-    ]
-    bars_15m_brk = [
-        OHLCVBar(
-            time=b2_end - (25 - idx) * 900,
-            open=5982.0 + (idx % 3) * 0.25,
-            high=5983.5 + (idx % 3) * 0.25,
-            low=5981.0 + (idx % 3) * 0.25,
-            close=5982.5 + (idx % 3) * 0.25,
-            volume=40.0,
-            is_closed=True,
-        )
-        for idx in range(25)
-    ]
+    bars_4tf_live = _build_4tf_bars_ending_at(
+        b2_end, base_price=6000.0, curr_135m_override=b_bar
+    )
+    bars_4tf_brk = _build_4tf_bars_ending_at(
+        b2_end, base_price=5982.0, curr_135m_override=b_bar_corrected
+    )
 
     snap = build_mtf_feature_snapshot(
-        bars_by_tf={"15m": bars_15m_live, "135m": [b_bar, b_other]},
+        bars_by_tf=bars_4tf_live,
         zone=zone1,
         prev_135m=b_bar,
         curr_135m=b_bar,
@@ -4692,7 +4729,7 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         root_symbol="MES",
     )
     snap_brk = build_mtf_feature_snapshot(
-        bars_by_tf={"15m": bars_15m_brk, "135m": [b_bar, b_bar_corrected]},
+        bars_by_tf=bars_4tf_brk,
         zone=zone1,
         prev_135m=b_bar,
         curr_135m=b_bar_corrected,
@@ -4700,9 +4737,10 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         tick_size=0.25,
         root_symbol="MES",
     )
-    assert snap.by_timeframe["15m"].tm_value is not None
-    assert snap_brk.by_timeframe["15m"].tm_value is not None
-    assert snap.by_timeframe["15m"].tm_value != pytest.approx(snap_brk.by_timeframe["15m"].tm_value)
+    for tf in ("15m", "45m", "135m", "405m"):
+        assert snap.by_timeframe[tf].tm_value is not None
+        assert snap_brk.by_timeframe[tf].tm_value is not None
+        assert snap.by_timeframe[tf].tm_value != pytest.approx(snap_brk.by_timeframe[tf].tm_value)
 
     store = SqliteStore(tmp_path / "reclass.db")
     store.initialize()
@@ -4763,7 +4801,7 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         assert res1_brk.event.is_first_in_zone is True
         assert res1_brk.event.bar_close == pytest.approx(5997.0)
         assert res1_brk.event.sweep_depth_ticks == pytest.approx(36.0)
-        assert res1_brk.event.tm_15m_value == pytest.approx(snap_brk.by_timeframe["15m"].tm_value)
+        _assert_event_matches_4tf_snapshot(res1_brk.event, snap_brk)
         outbox_1_after = await store.get_outbox_alert(1)
         outbox_2_after = await store.get_outbox_alert(2)
         assert outbox_1_after is not None and outbox_1_after.status == "EXPIRED"
@@ -4931,8 +4969,14 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
     )
     _, curr_close = bucket_bounds(curr_bar.time, "135m", root_symbol="MES")
 
+    rev_bars_4tf = _build_4tf_bars_ending_at(
+        curr_close, base_price=6000.0, curr_135m_override=curr_bar
+    )
+    brk_bars_4tf = _build_4tf_bars_ending_at(
+        curr_close, base_price=5982.0, curr_135m_override=curr_bar
+    )
     rev_snap = build_mtf_feature_snapshot(
-        bars_by_tf={"135m": [prev_bar, curr_bar]},
+        bars_by_tf=rev_bars_4tf,
         zone=zone1,
         prev_135m=prev_bar,
         curr_135m=curr_bar,
@@ -4941,7 +4985,7 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
         root_symbol="MES",
     )
     brk_snap = build_mtf_feature_snapshot(
-        bars_by_tf={"135m": [prev_bar, curr_bar]},
+        bars_by_tf=brk_bars_4tf,
         zone=zone1,
         prev_135m=prev_bar,
         curr_135m=curr_bar,
@@ -4953,6 +4997,12 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
             "signal_direction": "SHORT",
         },
     )
+    for tf in ("15m", "45m", "135m", "405m"):
+        assert rev_snap.by_timeframe[tf].tm_value is not None
+        assert brk_snap.by_timeframe[tf].tm_value is not None
+        assert rev_snap.by_timeframe[tf].tm_value != pytest.approx(
+            brk_snap.by_timeframe[tf].tm_value
+        )
 
     store = SqliteStore(tmp_path / "hist_to_live_reclass.db")
     store.initialize()
@@ -5048,6 +5098,7 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
         assert live_cross.claim.outbox_id is not None
         assert live_cross.event.outbox_id == live_cross.claim.outbox_id
         assert live_cross.event.is_first_in_zone is True
+        _assert_event_matches_4tf_snapshot(live_cross.event, brk_snap)
         assert live_cross.event.mfe_1bar_ticks is None
         assert live_cross.event.mae_1bar_ticks is None
         assert live_cross.event.horizon_1bar_complete is None
@@ -5163,30 +5214,12 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         is_closed=True,
     )
     _, curr_close = bucket_bounds(curr_bar.time, "135m", root_symbol="MES")
-    bars_15m_live = [
-        OHLCVBar(
-            time=curr_close - (25 - idx) * 900,
-            open=6000.0 + (idx % 3) * 0.25,
-            high=6001.5 + (idx % 3) * 0.25,
-            low=5999.0 + (idx % 3) * 0.25,
-            close=6000.5 + (idx % 3) * 0.25,
-            volume=40.0,
-            is_closed=True,
-        )
-        for idx in range(25)
-    ]
-    bars_15m_hist = [
-        OHLCVBar(
-            time=curr_close - (25 - idx) * 900,
-            open=5982.0 + (idx % 3) * 0.25,
-            high=5983.5 + (idx % 3) * 0.25,
-            low=5981.0 + (idx % 3) * 0.25,
-            close=5982.5 + (idx % 3) * 0.25,
-            volume=45.0,
-            is_closed=True,
-        )
-        for idx in range(25)
-    ]
+    bars_4tf_live = _build_4tf_bars_ending_at(
+        curr_close, base_price=6000.0, volume=40.0, curr_135m_override=curr_bar
+    )
+    bars_4tf_hist = _build_4tf_bars_ending_at(
+        curr_close, base_price=5982.0, volume=45.0, curr_135m_override=curr_bar_hist
+    )
 
     def _snap(
         zone: BT7HZone,
@@ -5195,9 +5228,9 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         corrected: bool = False,
     ) -> Any:
         c_bar = curr_bar_hist if corrected else curr_bar
-        tf_15m = bars_15m_hist if corrected else bars_15m_live
+        bars_by_tf = bars_4tf_hist if corrected else bars_4tf_live
         return build_mtf_feature_snapshot(
-            bars_by_tf={"15m": tf_15m, "135m": [prev_bar, c_bar]},
+            bars_by_tf=bars_by_tf,
             zone=zone,
             prev_135m=prev_bar,
             curr_135m=c_bar,
@@ -5207,11 +5240,14 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
             extra_quality_flags=extra,
         )
 
-    expected_live_tm_15m = _snap(zone_rev_to_brk).by_timeframe["15m"].tm_value
-    expected_hist_tm_15m = _snap(zone_rev_to_brk, corrected=True).by_timeframe["15m"].tm_value
-    assert expected_live_tm_15m is not None
-    assert expected_hist_tm_15m is not None
-    assert expected_hist_tm_15m != pytest.approx(expected_live_tm_15m)
+    expected_live_snap = _snap(zone_rev_to_brk)
+    expected_hist_snap = _snap(zone_rev_to_brk, corrected=True)
+    for tf in ("15m", "45m", "135m", "405m"):
+        live_tm = expected_live_snap.by_timeframe[tf].tm_value
+        hist_tm = expected_hist_snap.by_timeframe[tf].tm_value
+        assert live_tm is not None
+        assert hist_tm is not None
+        assert hist_tm != pytest.approx(live_tm)
 
     store = SqliteStore(tmp_path / "live_to_hist_reclass.db")
     store.initialize()
@@ -5533,7 +5569,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev1.observed_historical is True
         assert ev1.bar_close == pytest.approx(5997.0)
         assert ev1.sweep_depth_ticks == pytest.approx(32.0)
-        assert ev1.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        _assert_event_matches_4tf_snapshot(ev1, _snap(zone_rev_to_brk, corrected=True))
         assert ev1.mfe_1bar_ticks == pytest.approx(10.0)
         assert ev1.mae_1bar_ticks == pytest.approx(2.0)
         flags1 = json.loads(ev1.quality_flags_json)
@@ -5558,7 +5594,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev2.observed_historical is True
         assert ev2.bar_close == pytest.approx(5997.0)
         assert ev2.sweep_depth_ticks == pytest.approx(32.0)
-        assert ev2.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        _assert_event_matches_4tf_snapshot(ev2, _snap(zone_brk_to_rev, corrected=True))
         assert ev2.mfe_1bar_ticks == pytest.approx(6.0)
         assert ev2.mae_1bar_ticks == pytest.approx(3.0)
         flags2 = json.loads(ev2.quality_flags_json)
@@ -5574,7 +5610,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev3.observed_historical is True
         assert ev3.bar_close == pytest.approx(5997.0)
         assert ev3.sweep_depth_ticks == pytest.approx(32.0)
-        assert ev3.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        _assert_event_matches_4tf_snapshot(ev3, _snap(zone_same_rev, corrected=True))
         assert ev3.mfe_1bar_ticks == pytest.approx(7.0)
         assert ev3.mae_1bar_ticks == pytest.approx(1.0)
 
@@ -5585,7 +5621,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev4.is_first_in_zone is True
         assert ev4.bar_close == pytest.approx(5997.0)
         assert ev4.sweep_depth_ticks == pytest.approx(32.0)
-        assert ev4.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        _assert_event_matches_4tf_snapshot(ev4, _snap(zone_same_brk, corrected=True))
         assert ev4.mfe_1bar_ticks == pytest.approx(9.0)
         assert ev4.mae_1bar_ticks == pytest.approx(2.5)
         assert json.loads(ev4.quality_flags_json)["break_invalidation_timing"] == (
@@ -5601,8 +5637,546 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
         assert ev5.observed_historical is True
         assert ev5.bar_close == pytest.approx(5997.0)
         assert ev5.sweep_depth_ticks == pytest.approx(32.0)
-        assert ev5.tm_15m_value == pytest.approx(expected_hist_tm_15m)
+        _assert_event_matches_4tf_snapshot(ev5, _snap(zone_reclaim_hit, corrected=True))
         assert ev5.mfe_1bar_ticks == pytest.approx(11.0)
         assert ev5.mae_1bar_ticks == pytest.approx(1.5)
+    finally:
+        store.close()
+
+
+async def test_sqlite_bt7h_three_step_live_reverse_hist_break_live_break_expires_reverse_outbox(
+    tmp_path: Path,
+) -> None:
+    """Contract: In a 3-step Live REVERSE (PENDING) -> Historical BREAK -> Live BREAK sequence
+    on the same (zone_id, bar_135m_time_utc), the final Live BREAK claim must expire the
+    still-PENDING opposite-group REVERSE outbox row found via bt7h_zone_alert_claims, leaving
+    only the new BREAK outbox PENDING.
+
+    Defect caught: BT7H-P1-R5-001 / BT7H-P2-004 checking only bt7h_signal_events.outbox_id
+    after Historical BREAK already relinked bt7h_signal_events.outbox_id=None, leaving the
+    superseded REVERSE outbox PENDING alongside the new BREAK outbox.
+    """
+    t0 = _et_ts(2026, 11, 9, 18, 0)
+    _, b1_end = bucket_bounds(t0, "405m", root_symbol="MES")
+    _, b2_end = bucket_bounds(b1_end, "405m", root_symbol="MES")
+    cid = "CON.F.US.MES.Z26"
+
+    zone = BT7HZone(
+        zone_id="z-3step-reclass",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=t0,
+        bar2_time_utc=t0,
+        activated_at_close_utc=b1_end,
+        invalidated_at_close_utc=b2_end,
+        closed_by_bar_time_utc=b1_end,
+        bot=5990.0,
+        mid=6000.0,
+        top=6010.0,
+        status="CLOSED",
+    )
+    prev_bar = OHLCVBar(
+        time=b2_end - 16_200,
+        open=6006.0,
+        high=6007.0,
+        low=6001.0,
+        close=6002.0,
+        volume=80.0,
+        is_closed=True,
+    )
+    curr_bar = OHLCVBar(
+        time=b2_end - 8_100,
+        open=5998.0,
+        high=6004.0,
+        low=5994.0,
+        close=5999.0,
+        volume=120.0,
+        is_closed=True,
+    )
+    _, curr_close = bucket_bounds(curr_bar.time, "135m", root_symbol="MES")
+    assert curr_close == b2_end
+    bars_4tf = _build_4tf_bars_ending_at(
+        curr_close, base_price=6000.0, curr_135m_override=curr_bar
+    )
+    rev_snap = build_mtf_feature_snapshot(
+        bars_by_tf=bars_4tf,
+        zone=zone,
+        prev_135m=prev_bar,
+        curr_135m=curr_bar,
+        trigger_close_utc=curr_close,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    brk_snap = build_mtf_feature_snapshot(
+        bars_by_tf=bars_4tf,
+        zone=zone,
+        prev_135m=prev_bar,
+        curr_135m=curr_bar,
+        trigger_close_utc=curr_close,
+        tick_size=0.25,
+        root_symbol="MES",
+        extra_quality_flags={
+            "break_invalidation_timing": "same_405m_close",
+            "signal_direction": "SHORT",
+        },
+    )
+    evt_id = compute_bt7h_event_id(
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        zone_id=zone.zone_id,
+        bar_135m_time_utc=curr_bar.time,
+    )
+
+    store = SqliteStore(tmp_path / "three_step_reclass.db")
+    store.initialize()
+    try:
+        # Step 1: Live REVERSE claims outbox_id=1 (PENDING).
+        res_rev = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=curr_bar,
+            bar_135m_close_utc=curr_close,
+            snapshot=rev_snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="LONG",
+            payload_text="step 1 live reverse",
+            created_at_utc=curr_close,
+            expires_at_utc=curr_close + 90,
+        )
+        assert res_rev.event.outbox_id == 1
+        assert res_rev.claim.claim_group == "REVERSE"
+
+        # Step 2: Historical BREAK reclassifies event and clears outbox_id=None (no BREAK claim).
+        await store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_id,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=cid,
+                    zone=zone,
+                    case_type="CASE_6_CLOSE_BREAK",
+                    curr_135m=curr_bar,
+                    bar_135m_close_utc=curr_close,
+                    snapshot=brk_snap,
+                    updated_at_utc=curr_close + 10,
+                )
+            ]
+        )
+        mid_event = await store.get_bt7h_signal_event(evt_id)
+        assert mid_event is not None
+        assert mid_event.case_type == "CASE_6_CLOSE_BREAK"
+        assert mid_event.outbox_id is None
+        outbox_1_mid = await store.get_outbox_alert(1)
+        assert outbox_1_mid is not None and outbox_1_mid.status == "PENDING"
+
+        # Step 3: Live BREAK claims outbox_id=2 and must expire REVERSE outbox_id=1.
+        res_brk = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone,
+            case_type="CASE_6_CLOSE_BREAK",
+            curr_135m=curr_bar,
+            bar_135m_close_utc=curr_close,
+            snapshot=brk_snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="step 3 live break",
+            created_at_utc=curr_close + 20,
+            expires_at_utc=curr_close + 110,
+        )
+        assert res_brk.claimed_first_in_zone is True
+        assert res_brk.claim.claim_group == "BREAK"
+        assert res_brk.event.outbox_id == 2
+        assert res_brk.event.is_first_in_zone is True
+
+        outbox_1_after = await store.get_outbox_alert(1)
+        outbox_2_after = await store.get_outbox_alert(2)
+        assert outbox_1_after is not None
+        assert outbox_1_after.status == "EXPIRED"
+        assert outbox_1_after.last_error == "Superseded by cross-group BT_7H reclassification"
+        assert outbox_2_after is not None and outbox_2_after.status == "PENDING"
+
+        pending_rows = await store.list_outbox_alerts(status="PENDING")
+        assert [row.id for row in pending_rows] == [2]
+    finally:
+        store.close()
+
+
+async def test_sqlite_bt7h_partial_6col_unique_index_migrates_and_enforces_single_break_claim(
+    tmp_path: Path,
+) -> None:
+    """Contract: If bt7h_zone_alert_claims has a partial 6-column UNIQUE index (e.g.
+    WHERE claim_group = 'REVERSE') instead of a full non-partial 6-column UNIQUE constraint,
+    _inspect_bt7h_schema_locked detects partial=1, initialize() rebuilds the table with a full
+    6-col UNIQUE constraint, and 2 consecutive live BREAK events on the same zone produce
+    exactly 1 BREAK claim.
+
+    Defect caught: BT7H-P1-R5-002 treating any 6-col unique index as valid without checking
+    PRAGMA index_list.partial == 0, allowing duplicate BREAK claims on the same zone.
+    """
+    db_path = tmp_path / "partial_6col_unique.db"
+    t0, b1_end, b2_end, _ = _seed_legacy_bt7h_db(
+        db_path,
+        include_claim_group_col=True,
+        include_claims_unique=False,
+        seeded_claim_group="REVERSE",
+        seeded_claim_id=9,
+    )
+    with sqlite3.connect(str(db_path)) as raw:
+        raw.execute(
+            """
+            CREATE UNIQUE INDEX idx_bt7h_claims_partial_reverse
+                ON bt7h_zone_alert_claims (
+                    provider, live_mode, contract_id, calculation_version, zone_id, claim_group
+                )
+                WHERE claim_group = 'REVERSE'
+            """
+        )
+        raw.commit()
+        pre_indexes = raw.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall()
+        assert any(int(row[2]) == 1 and int(row[4]) == 1 for row in pre_indexes)
+
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        with sqlite3.connect(str(db_path)) as post_raw:
+            post_indexes = post_raw.execute("PRAGMA index_list(bt7h_zone_alert_claims)").fetchall()
+            post_unique_entries = [
+                (
+                    int(row[4]),
+                    [
+                        str(col_row[2])
+                        for col_row in post_raw.execute(
+                            f'PRAGMA index_info("{str(row[1]).replace(chr(34), chr(34) * 2)}")'
+                        ).fetchall()
+                    ],
+                )
+                for row in post_indexes
+                if int(row[2]) == 1
+            ]
+        assert post_unique_entries == [
+            (
+                0,
+                [
+                    "provider",
+                    "live_mode",
+                    "contract_id",
+                    "calculation_version",
+                    "zone_id",
+                    "claim_group",
+                ],
+            )
+        ]
+
+        cid = "CON.F.US.MES.Z26"
+        zone = BT7HZone(
+            zone_id="z-partial-brk",
+            kind="LOW",
+            provider="topstepx",
+            live_mode=True,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            bar1_time_utc=t0,
+            bar2_time_utc=t0,
+            activated_at_close_utc=b1_end,
+            invalidated_at_close_utc=b2_end,
+            closed_by_bar_time_utc=b1_end,
+            bot=5990.0,
+            mid=6000.0,
+            top=6010.0,
+            status="CLOSED",
+        )
+        bar_1 = OHLCVBar(
+            time=b2_end - 8_100,
+            open=5995.0,
+            high=5999.0,
+            low=5993.0,
+            close=5998.0,
+            volume=100.0,
+            is_closed=True,
+        )
+        _, bar_1_end = bucket_bounds(bar_1.time, "135m", root_symbol="MES")
+        bar_2 = OHLCVBar(
+            time=bar_1_end,
+            open=5997.0,
+            high=6000.0,
+            low=5994.0,
+            close=5996.0,
+            volume=110.0,
+            is_closed=True,
+        )
+        _, bar_2_end = bucket_bounds(bar_2.time, "135m", root_symbol="MES")
+
+        snap_1 = build_mtf_feature_snapshot(
+            bars_by_tf=_build_4tf_bars_ending_at(
+                bar_1_end, base_price=5996.0, curr_135m_override=bar_1
+            ),
+            zone=zone,
+            prev_135m=bar_1,
+            curr_135m=bar_1,
+            trigger_close_utc=bar_1_end,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        snap_2 = build_mtf_feature_snapshot(
+            bars_by_tf=_build_4tf_bars_ending_at(
+                bar_2_end, base_price=5996.0, curr_135m_override=bar_2
+            ),
+            zone=zone,
+            prev_135m=bar_1,
+            curr_135m=bar_2,
+            trigger_close_utc=bar_2_end,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        evt_1 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=bar_1.time,
+        )
+        evt_2 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=cid,
+            calculation_version=BT7H_CALCULATION_VERSION,
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=bar_2.time,
+        )
+
+        res_1 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_1,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone,
+            case_type="CASE_6_CLOSE_BREAK",
+            curr_135m=bar_1,
+            bar_135m_close_utc=bar_1_end,
+            snapshot=snap_1,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="break 1",
+            created_at_utc=bar_1_end,
+            expires_at_utc=bar_1_end + 90,
+        )
+        res_2 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_2,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone,
+            case_type="CASE_5_POST_BREAK",
+            curr_135m=bar_2,
+            bar_135m_close_utc=bar_2_end,
+            snapshot=snap_2,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="SHORT",
+            payload_text="break 2",
+            created_at_utc=bar_2_end,
+            expires_at_utc=bar_2_end + 90,
+        )
+        assert res_1.claimed_first_in_zone is True
+        assert res_2.claimed_first_in_zone is False
+        assert res_2.event.is_first_in_zone is False
+        assert res_2.event.outbox_id is None
+
+        with store._lock:
+            conn = store._ensure_conn_locked()
+            brk_claim_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM bt7h_zone_alert_claims
+                    WHERE zone_id = 'z-partial-brk' AND claim_group = 'BREAK'
+                    """
+                ).fetchone()[0]
+            )
+        assert brk_claim_count == 1
+    finally:
+        store.close()
+
+
+async def test_sqlite_bt7h_historical_refresh_clears_recoverable_mtf_flags_preserves_sticky(
+    tmp_path: Path,
+) -> None:
+    """Contract: When an initial live BT_7H snapshot records missing_15m_bars=True (with
+    tm_15m_value=None) and sticky context flags (live_captured, gap_in_405m_history,
+    defective_135m_bar), a subsequent historical upsert with complete 15m MTF data clears
+    missing_15m_bars from quality_flags_json and updates tm_15m_value while preserving sticky
+    non-recoverable flags.
+
+    Defect caught: BT7H-P1-R5-003 OR-merging recoverable missing/stale/warmup MTF flags from
+    existing_json so stale missing_15m_bars=True persisted even after 15m data was repaired.
+    """
+    t0 = _et_ts(2026, 11, 9, 18, 0)
+    _, b1_end = bucket_bounds(t0, "405m", root_symbol="MES")
+    _, b2_end = bucket_bounds(b1_end, "405m", root_symbol="MES")
+    cid = "CON.F.US.MES.Z26"
+
+    zone = BT7HZone(
+        zone_id="z-mtf-flag-recover",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=t0,
+        bar2_time_utc=t0,
+        activated_at_close_utc=b1_end,
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=5990.0,
+        mid=6000.0,
+        top=6010.0,
+        status="ACTIVE",
+    )
+    prev_bar = OHLCVBar(
+        time=b1_end - 8_100,
+        open=6006.0,
+        high=6007.0,
+        low=6001.0,
+        close=6002.0,
+        volume=80.0,
+        is_closed=True,
+    )
+    curr_bar = OHLCVBar(
+        time=b1_end,
+        open=5998.0,
+        high=6004.0,
+        low=5994.0,
+        close=5999.0,
+        volume=120.0,
+        is_closed=True,
+    )
+    _, curr_close = bucket_bounds(curr_bar.time, "135m", root_symbol="MES")
+
+    complete_4tf = _build_4tf_bars_ending_at(
+        curr_close, base_price=6000.0, curr_135m_override=curr_bar
+    )
+    degraded_bars = {
+        "45m": complete_4tf["45m"][-5:],  # triggers warmup_45m_tm & warmup_45m_vol_sma20
+        "135m": complete_4tf["135m"],
+        "405m": complete_4tf["405m"],
+    }
+    degraded_snap = build_mtf_feature_snapshot(
+        bars_by_tf=degraded_bars,
+        zone=zone,
+        prev_135m=prev_bar,
+        curr_135m=curr_bar,
+        trigger_close_utc=curr_close,
+        tick_size=0.25,
+        root_symbol="MES",
+        extra_quality_flags={
+            "live_captured": True,
+            "gap_in_405m_history": True,
+            "defective_135m_bar": True,
+        },
+    )
+    degraded_flags = json.loads(degraded_snap.quality_flags_json)
+    assert degraded_snap.by_timeframe["15m"].tm_value is None
+    assert degraded_flags["missing_15m_bars"] is True
+    assert degraded_flags["warmup_45m_tm"] is True
+
+    refreshed_snap = build_mtf_feature_snapshot(
+        bars_by_tf=complete_4tf,
+        zone=zone,
+        prev_135m=prev_bar,
+        curr_135m=curr_bar,
+        trigger_close_utc=curr_close,
+        tick_size=0.25,
+        root_symbol="MES",
+        extra_quality_flags={"historical_backfill": True},
+    )
+    refreshed_flags = json.loads(refreshed_snap.quality_flags_json)
+    assert refreshed_snap.by_timeframe["15m"].tm_value is not None
+    assert "missing_15m_bars" not in refreshed_flags
+    assert "warmup_45m_tm" not in refreshed_flags
+
+    evt_id = compute_bt7h_event_id(
+        provider="topstepx",
+        live_mode=True,
+        contract_id=cid,
+        calculation_version=BT7H_CALCULATION_VERSION,
+        zone_id=zone.zone_id,
+        bar_135m_time_utc=curr_bar.time,
+    )
+
+    store = SqliteStore(tmp_path / "mtf_flag_recover.db")
+    store.initialize()
+    try:
+        live_res = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=cid,
+            zone=zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=curr_bar,
+            bar_135m_close_utc=curr_close,
+            snapshot=degraded_snap,
+            strategy_id=BT7H_STRATEGY_ID,
+            strategy_version=BT7H_CALCULATION_VERSION,
+            direction="LONG",
+            payload_text="degraded live",
+            created_at_utc=curr_close,
+            expires_at_utc=curr_close + 90,
+        )
+        assert live_res.event.tm_15m_value is None
+        assert json.loads(live_res.event.quality_flags_json)["missing_15m_bars"] is True
+
+        await store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_id,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=cid,
+                    zone=zone,
+                    case_type="CASE_1_SUPER_REVERSE",
+                    curr_135m=curr_bar,
+                    bar_135m_close_utc=curr_close,
+                    snapshot=refreshed_snap,
+                    updated_at_utc=curr_close + 30,
+                )
+            ]
+        )
+
+        ev_after = await store.get_bt7h_signal_event(evt_id)
+        assert ev_after is not None
+        _assert_event_matches_4tf_snapshot(ev_after, refreshed_snap)
+        flags_after = json.loads(ev_after.quality_flags_json)
+        assert "missing_15m_bars" not in flags_after
+        assert "warmup_45m_tm" not in flags_after
+        assert "warmup_45m_vol_sma20" not in flags_after
+        assert flags_after["live_captured"] is True
+        assert flags_after["historical_backfill"] is True
+        assert flags_after["gap_in_405m_history"] is True
+        assert flags_after["defective_135m_bar"] is True
     finally:
         store.close()
