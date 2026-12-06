@@ -946,3 +946,57 @@ def test_g4_fix_not_applicable_rejects_punctuation_and_placeholders(tmp_path: Pa
     )
     assert brief_gate.validate_brief(p_good, repo_root=tmp_path)["status"] == "VALID"
 
+
+def test_g4_fix2_not_applicable_note_checked_even_when_row_covered(tmp_path: Path) -> None:
+    """P1-004: Valid risk row in matrix must NOT mask malformed NOT_APPLICABLE notes."""
+    base_sha = _init_git_repo(
+        tmp_path,
+        extra_files={"backend/app/ws_hub.py": "def ping() -> int:\n    return 1\n"},
+    )
+    risk_flags = {
+        "touches_persistence": False,
+        "touches_concurrency_or_ws": True,
+        "touches_session_calendar": False,
+    }
+    header = (
+        "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+        "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+        "| :--- | :--- | :--- | :--- | :--- |\n"
+        "| Concurrency: duplicate WS frame | Deduplicate cleanly | None | Preserves state | test_ws |\n"
+    )
+    for bad_note in (
+        "Concurrency NOT_APPLICABLE: ---",
+        "Concurrency NOT_APPLICABLE: TBD",
+        "Concurrency NOT_APPLICABLE: ",
+        "Concurrency NOT_APPLICABLE",
+    ):
+        errors = brief_gate._validate_boundary_failure_matrix(f"{header}{bad_note}\n", risk_flags)
+        assert errors, f"Expected error for malformed note {bad_note!r} despite row_covered=True"
+
+    p_bad = tmp_path / "p_na_masked.md"
+    p_bad.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="concurrency",
+            owned_lines=["  - `backend/app/ws_hub.py` (modify)"],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Single-writer lock protects state.\n"
+                "### Boundary & Failure Matrix\n"
+                f"{header}"
+                "Concurrency NOT_APPLICABLE: ---\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_bad = brief_gate.validate_brief(p_bad, repo_root=tmp_path)
+    assert res_bad["status"] == "NEEDS_REPLAN"
+    assert res_bad["errors"]
+
+    ok_errors = brief_gate._validate_boundary_failure_matrix(
+        f"{header}Concurrency NOT_APPLICABLE: No async cancellation path in helper.\n",
+        risk_flags,
+    )
+    assert ok_errors == []
+
+

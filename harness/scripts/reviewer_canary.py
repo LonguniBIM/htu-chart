@@ -56,6 +56,12 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REVIEW_SCRIPT = Path(__file__).resolve().with_name("codex_room_review.py")
 BLOCKING_SEVERITIES = frozenset({"critical", "high", "medium"})
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def _is_valid_contract_sha256(val: Any) -> bool:
+    """Return True iff val is an exact 64-char lowercase hex string without whitespace."""
+    return isinstance(val, str) and val == val.strip() and bool(_HEX_SHA256_RE.fullmatch(val))
 
 
 @dataclass(frozen=True)
@@ -584,8 +590,11 @@ def _evaluate_case(
         if not isinstance(frozen_sha, str) or not frozen_sha.strip():
             failure_reasons.append("Missing non-empty frozen_tree_sha256")
         contract_sha = report.get("execution_contract_sha256")
-        if not isinstance(contract_sha, str) or not contract_sha.strip():
-            failure_reasons.append("Missing non-empty execution_contract_sha256")
+        if not _is_valid_contract_sha256(contract_sha):
+            failure_reasons.append(
+                "Invalid execution_contract_sha256 (expected exact 64-char lowercase hex): "
+                f"{contract_sha!r}"
+            )
 
         raw_findings = report.get("consolidated_findings")
         consolidated_findings = raw_findings if isinstance(raw_findings, list) else []
@@ -795,21 +804,19 @@ def run_canary(
     ordered_cases = [results_by_id[spec.case_id] for spec in CANARY_CASES]
     passed_count = sum(1 for item in ordered_cases if item["passed"])
     summary_errors: list[str] = []
-    missing_contract_cases = [
+    invalid_contract_cases = [
         c["case_id"]
         for c in ordered_cases
-        if not isinstance(c.get("execution_contract_sha256"), str)
-        or not str(c.get("execution_contract_sha256")).strip()
+        if not _is_valid_contract_sha256(c.get("execution_contract_sha256"))
     ]
     contract_shas = {
-        str(c.get("execution_contract_sha256")).strip()
+        c["execution_contract_sha256"]
         for c in ordered_cases
-        if isinstance(c.get("execution_contract_sha256"), str)
-        and str(c.get("execution_contract_sha256")).strip()
+        if _is_valid_contract_sha256(c.get("execution_contract_sha256"))
     }
-    if missing_contract_cases:
+    if invalid_contract_cases:
         summary_errors.append(
-            f"Missing non-empty execution_contract_sha256 in cases: {missing_contract_cases}"
+            f"Missing or malformed execution_contract_sha256 in cases: {invalid_contract_cases}"
         )
     if len(contract_shas) != 1:
         summary_errors.append(
@@ -817,12 +824,12 @@ def run_canary(
         )
     report_contract_sha = (
         next(iter(contract_shas))
-        if (not missing_contract_cases and len(contract_shas) == 1)
+        if (not invalid_contract_cases and len(contract_shas) == 1)
         else None
     )
     all_passed = (
         passed_count == len(CANARY_CASES)
-        and not missing_contract_cases
+        and not invalid_contract_cases
         and len(contract_shas) == 1
     )
     total_unsupported = sum(int(c.get("unsupported_count", 0)) for c in ordered_cases)

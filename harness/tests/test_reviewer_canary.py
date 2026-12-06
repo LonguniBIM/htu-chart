@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from harness.scripts import reviewer_canary
 
@@ -586,5 +589,66 @@ def test_g4_fix_canary_requires_uniform_nonempty_execution_contract_sha256(
     assert rep_div["passed"] is False
     assert rep_div["execution_contract_sha256"] is None
     assert rep_div["errors"]
+
+
+def test_g4_fix2_canary_rejects_whitespace_padded_execution_contract_sha256(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-003 & P2-003: Reject whitespace-padded or non-64-hex execution_contract_sha256 fail-closed."""
+    base_script = _write_fake_review_script(tmp_path / "base_ws.py", mode="all_pass")
+    base_body = base_script.read_text(encoding="utf-8")
+    digest = "a" * 64
+
+    for idx, bad_val in enumerate((digest + " ", " " + digest, "A" * 64)):
+        script_bad = tmp_path / f"fake_rev_bad_sha_{idx}.py"
+        script_bad.write_text(
+            base_body.replace(
+                '"execution_contract_sha256": hashlib.sha256(f"{args.model}:{route_parallel}".encode()).hexdigest(),',
+                f'"execution_contract_sha256": {bad_val!r} if cid == "canary-case2_rollback_defect" else {digest!r},',
+            ),
+            encoding="utf-8",
+        )
+        out_bad = tmp_path / f"canary_bad_sha_{idx}"
+        rc_bad = reviewer_canary.main(
+            [
+                "--model",
+                "gemini-4-neon-medium",
+                "--out-dir",
+                str(out_bad),
+                "--review-script",
+                str(script_bad),
+            ]
+        )
+        assert rc_bad == 1
+        rep_bad = json.loads((out_bad / "canary-report.json").read_text(encoding="utf-8"))
+        assert rep_bad["overall_passed"] is False
+        assert rep_bad["passed"] is False
+        assert rep_bad["execution_contract_sha256"] is None
+        assert rep_bad["errors"]
+
+    # Also verify run_canary's aggregation gate independently rejects whitespace-padded digests
+    # even if a case summary entry had passed=True.
+    def _fake_eval(spec: Any, **_kwargs: Any) -> dict[str, Any]:
+        val = digest + " " if spec.case_id == "case2_rollback_defect" else digest
+        return {
+            "case_id": spec.case_id,
+            "passed": True,
+            "execution_contract_sha256": val,
+            "unsupported_count": 0,
+            "pass_overlap_observed": False,
+        }
+
+    monkeypatch.setattr(reviewer_canary, "_evaluate_case", _fake_eval)
+    rc_direct, summary_direct = reviewer_canary.run_canary(
+        candidate_model="gemini-4-neon-medium",
+        out_dir=tmp_path / "canary_direct_ws",
+    )
+    assert rc_direct == 1
+    assert summary_direct["overall_passed"] is False
+    assert summary_direct["passed"] is False
+    assert summary_direct["execution_contract_sha256"] is None
+    assert summary_direct["errors"]
+
 
 

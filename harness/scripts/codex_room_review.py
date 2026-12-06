@@ -4683,17 +4683,14 @@ def _preflight_g4_caps(
             agy_route = (
                 scoped_plan.fallbacks[0]
                 if scoped_plan.fallbacks
-                else RouteSpec(
-                    backend="agy",
-                    model=DEFAULT_AGY_FALLBACK_MODEL,
-                    parallel_passes=False,
-                    launch_stagger_sec=0.0,
-                    quota_pool=resolve_quota_pool(
-                        DEFAULT_AGY_FALLBACK_MODEL, policy_data, backend="agy"
-                    ),
-                    max_transient_retries=fallback_retries,
-                    is_primary=False,
-                )
+                else resolve_reviewer_route_plan(
+                    policy_data,
+                    excluded_prefixes,
+                    sequential_override=bool(args.sequential),
+                    fallback_model_override=DEFAULT_AGY_FALLBACK_MODEL,
+                    allow_unqualified_fallback=True,
+                    max_transient_retries_override=eff_retry_override,
+                ).fallbacks[0]
             )
             scoped_plan = ReviewerRoutePlan(primary=agy_route, fallbacks=())
         deadline_sec = compute_route_plan_wall_budget_sec(
@@ -5817,24 +5814,9 @@ def _record_g4_outcome(
                 )
                 task_runner.save_ledger(ledger_path, ledger)
             if tracker_path is not None and tracker is not None:
-                if reservation_id:
-                    att_entry = {
-                        "candidate_sha": candidate_sha,
-                        "status": "BLOCKED",
-                        "out_dir": norm_out,
-                        "completed_at_utc": completed_at,
-                    }
-                    if pkt_epoch is not None:
-                        att_entry["packet_epoch"] = pkt_epoch
-                    tracker["attempts"][reservation_id] = att_entry
-                comp_entry = {
-                    "candidate_sha": candidate_sha,
-                    "status": "BLOCKED",
-                    "completed_at_utc": completed_at,
-                }
-                if pkt_epoch is not None:
-                    comp_entry["packet_epoch"] = pkt_epoch
-                tracker.setdefault("completed_attempts", {})[norm_out] = comp_entry
+                # P1-001 & P2-001: Usage-semantics mismatch pause must not consume a G4
+                # round in tracker["attempts"] or tracker["completed_attempts"]; only the
+                # in_flight reservation popped above is released and persisted.
                 task_runner.save_g4_tracker(tracker_path, tracker)
             return "PAUSED_USAGE_SEMANTICS_MISMATCH"
 

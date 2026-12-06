@@ -497,6 +497,17 @@ def resolve_reviewer_route_plan(
 
     removed_models = _parse_route_name_set("removed_routes")
     unqualified_models = _parse_route_name_set("unqualified_candidates_requiring_canary")
+    for q_model in qualified_models:
+        if q_model in removed_models:
+            raise ValueError(
+                f"Contradictory model-policy.json: qualified_routes model {q_model!r} "
+                "also appears in removed_routes (G4-SEC-01)."
+            )
+        if q_model in unqualified_models:
+            raise ValueError(
+                f"Contradictory model-policy.json: qualified_routes model {q_model!r} "
+                "also appears in unqualified_candidates_requiring_canary (G4-SEC-01)."
+            )
 
     fallback_specs: list[RouteSpec] = []
     if fallback_model_override is not None:

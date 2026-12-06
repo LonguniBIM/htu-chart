@@ -684,21 +684,26 @@ def _is_placeholder_cell(cell: str) -> bool:
     return _find_placeholder_error(cell) is not None
 
 
-def _validate_matrix_cell(cell: str) -> str | None:
-    cleaned = _strip_backticks(cell).strip()
-    placeholder_err = _find_placeholder_error(cleaned)
-    if placeholder_err is not None:
-        return placeholder_err
-    if MATRIX_NOT_APPLICABLE_RE.search(cleaned):
-        m = MATRIX_NOT_APPLICABLE_REASON_RE.search(cleaned)
+def _validate_not_applicable_directives(text: str) -> str | None:
+    """Validate every NOT_APPLICABLE directive in text has a substantive reason."""
+    for match in MATRIX_NOT_APPLICABLE_RE.finditer(text):
+        m = MATRIX_NOT_APPLICABLE_REASON_RE.match(text, match.start())
         reason = _strip_backticks(m.group("reason")).strip() if m else ""
         if (
             not m
             or not re.search(r"[A-Za-z0-9]", reason)
             or _is_placeholder_cell(reason)
         ):
-            return f"'NOT_APPLICABLE' requires a substantive ': <reason>' ({cleaned!r})"
+            return f"'NOT_APPLICABLE' requires a substantive ': <reason>' ({text!r})"
     return None
+
+
+def _validate_matrix_cell(cell: str) -> str | None:
+    cleaned = _strip_backticks(cell).strip()
+    placeholder_err = _find_placeholder_error(cleaned)
+    if placeholder_err is not None:
+        return placeholder_err
+    return _validate_not_applicable_directives(cleaned)
 
 
 def _is_valid_not_applicable_text(text: str) -> bool:
@@ -742,12 +747,14 @@ def _validate_boundary_failure_matrix(
 
     data_rows: list[list[str]] = []
     col_error_seen = False
-    for r_line in lines[header_idx + 2 :]:
+    table_end_idx = header_idx + 2
+    for offset, r_line in enumerate(lines[header_idx + 2 :]):
         stripped = r_line.strip()
         if not stripped:
             break
         if "|" not in stripped:
             break
+        table_end_idx = header_idx + 2 + offset + 1
         row_cells = _split_md_table_row(stripped)
         if len(row_cells) != 5:
             col_error_seen = True
@@ -769,6 +776,14 @@ def _validate_boundary_failure_matrix(
                 errors.append(
                     f"Boundary & Failure Matrix row {row_num} ({col_label}): {cell_err}."
                 )
+
+    for idx, line in enumerate(lines):
+        if header_idx <= idx < table_end_idx:
+            continue
+        if MATRIX_NOT_APPLICABLE_RE.search(line):
+            na_err = _validate_not_applicable_directives(_strip_backticks(line).strip())
+            if na_err:
+                errors.append(f"Boundary & Failure Matrix line {idx + 1}: {na_err}.")
 
     active_dims = [
         dim

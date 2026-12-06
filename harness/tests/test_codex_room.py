@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -13802,6 +13803,7 @@ def test_g4_fix_usage_mismatch_blocks_report(tmp_path: Path) -> None:
     tracker["in_flight"][res_id] = {
         "candidate_sha": sha1,
         "out_dir": task_runner._norm_attempt_dir(out_dir),
+        "packet_epoch": f"v1:{sha1}",
     }
     task_runner.save_g4_tracker(t_path, tracker)
 
@@ -13897,6 +13899,10 @@ def test_g4_fix_usage_mismatch_blocks_report(tmp_path: Path) -> None:
     assert led_after["g4_rounds_total"] == 0
     assert led_after["g4_rounds_in_packet"] == 0
     assert led_after["last_g4_status"] != "PASSED"
+    tracker_after = task_runner.load_g4_tracker(t_path, task_id="T-G4-FIX-P1001")
+    union_after = task_runner.collect_g4_attempt_union([], tracker_after)
+    assert union_after["total_rounds"] == 0
+    assert task_runner.count_tracker_packet_rounds(tracker_after, f"v1:{sha1}") == 0
 
 
 def test_g4_fix_unqualified_fallback_rejected_in_auto_allowed_in_agy(
@@ -14129,6 +14135,234 @@ def test_g4_fix_retry_preserves_overlap_telemetry(
     assert tel["pass2"]["attempt_count"] == 2
     assert tel["pass_overlap_observed"] is True
     assert tel["peak_provider_concurrency"] == 2
+
+
+def test_g4_fix2_tracker_does_not_count_usage_mismatch_round(tmp_path: Path) -> None:
+    """P1-001 & P2-001: Usage-mismatch pause releases in_flight without recording a round."""
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p1001_fix2", qualified_routes=[])
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-G4-FIX2-P1001", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    ledger = task_runner.load_ledger(ledger_path, repo_root=repo_dir)
+    conv_id = "conv-mismatch-fix2"
+    ledger["usage_by_conversation"][conv_id] = {
+        "model": "gemini-4-neon-medium",
+        "usage_schema_version": 2,
+        "source_format": "normalized_v1",
+        "cache_included_in_input": False,
+        "thinking_included_in_output": False,
+        "provider_session_id": conv_id,
+        "attempt_raw_log_key": "prior:pass1.raw.jsonl",
+        "billable_input_tokens": 100,
+        "billable_cache_read_tokens": 0,
+        "billable_output_tokens": 10,
+        "diagnostic_thinking_tokens": 0,
+        "input_tokens": 100,
+        "cache_read_tokens": 0,
+        "output_tokens": 10,
+        "thinking_tokens": 0,
+        "billed_usd": 0.001,
+    }
+    res_id = "res-fix2-1"
+    ledger["active_g4_reservations"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": "harness/runs/T-G4-FIX2-P1001/attempts/att1",
+        "packet_version": int(ledger.get("packet_version", 1)),
+        "task_id": "T-G4-FIX2-P1001",
+        "base_sha": str(ledger.get("base_sha", "")),
+    }
+    task_runner.save_ledger(ledger_path, ledger)
+
+    t_path = task_runner.default_g4_tracker_path("T-G4-FIX2-P1001", repo_root=repo_dir)
+    tracker = task_runner.load_g4_tracker(t_path, task_id="T-G4-FIX2-P1001")
+    out_dir = repo_dir / "harness" / "runs" / "T-G4-FIX2-P1001" / "attempts" / "att1"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pkt_epoch = f"v1:{sha1}"
+    tracker["in_flight"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": task_runner._norm_attempt_dir(out_dir),
+        "packet_epoch": pkt_epoch,
+    }
+    task_runner.save_g4_tracker(t_path, tracker)
+
+    (out_dir / "pass1.raw.jsonl").write_text(
+        json.dumps({"event": "init", "conversation_id": conv_id, "init": {"model": "gemini-4-neon-medium"}})
+        + "\n"
+        + json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 50,
+                        "thinking_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "total_tokens": 550,
+                    },
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (out_dir / "pass2.raw.jsonl").write_text(
+        json.dumps({"event": "init", "conversation_id": "conv-p2-fix2", "init": {"model": "gemini-4-neon-medium"}})
+        + "\n"
+        + json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-p2-fix2",
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 50,
+                        "thinking_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "total_tokens": 550,
+                    },
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    report = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    states = {
+        "pass1": codex_room_review.PassState(
+            pass_name="pass1", lens="correctness_and_tests", backend="agy", model="gemini-4-neon-medium"
+        ),
+        "pass2": codex_room_review.PassState(
+            pass_name="pass2", lens="security_and_invariants", backend="agy", model="gemini-4-neon-medium"
+        ),
+    }
+    resulting_state = codex_room_review._record_g4_outcome(
+        t_path,
+        ledger_path,
+        res_id,
+        task_id="T-G4-FIX2-P1001",
+        git_top=repo_dir,
+        out_dir=out_dir,
+        candidate_sha=sha1,
+        report=report,
+        states=states,
+        reused_passes=[],
+        active_backend="agy",
+        active_model="gemini-4-neon-medium",
+        primary_model="gpt-6.2-sol",
+        route_models_by_tag={},
+        write_outputs_cb=lambda: codex_room_review._write_once_outputs(out_dir, report),
+    )
+    assert resulting_state == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    tracker_after = task_runner.load_g4_tracker(t_path, task_id="T-G4-FIX2-P1001")
+    assert tracker_after["in_flight"] == {}
+    assert tracker_after["completed_attempts"] == {}
+    assert tracker_after["attempts"] == {}
+    union_after = task_runner.collect_g4_attempt_union([], tracker_after, candidate_sha=sha1)
+    assert len(union_after["round_dirs"]) == 0
+    assert union_after["total_rounds"] == 0
+    assert task_runner.count_tracker_packet_rounds(tracker_after, pkt_epoch) == 0
+
+
+def test_g4_fix2_default_agy_deadline_uses_route_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-002: --backend agy with empty qualified_routes honors DEFAULT_AGY_FALLBACK_MODEL route_settings."""
+    from datetime import datetime
+    from harness.scripts import task_runner
+
+    repo_dir, _ = _init_policy_repo(tmp_path / "repo_p1002_fix2", qualified_routes=[])
+    policy_obj = json.loads(
+        (repo_dir / "harness" / "model-policy.json").read_text(encoding="utf-8")
+    )
+    policy_obj["circuit_breakers"]["max_transient_retries_per_provider_pass"] = 1
+    policy_obj["roles"]["independent_reviewer_fallbacks"]["route_settings"] = {
+        codex_room_review.DEFAULT_AGY_FALLBACK_MODEL: {
+            "parallel_passes": False,
+            "launch_stagger_sec": 0.0,
+            "quota_pool": "gemini_agy",
+            "max_transient_retries": 3,
+        }
+    }
+    (repo_dir / "harness" / "model-policy.json").write_text(
+        json.dumps(policy_obj, indent=2), encoding="utf-8"
+    )
+    sha1 = _commit_repo_change(repo_dir, "empty qualified_routes with route_settings retries 3")
+
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-G4-P1002-FIX2", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    out_dir = repo_dir / "harness" / "runs" / "T-G4-P1002-FIX2" / "attempts" / f"r1-{sha1[:12]}"
+
+    # Expected wall budget: sequential fallback ((1+3)*2*100=800) + margin(20) = 820s
+    # (Without fix, raw RouteSpec uses global retry=1 -> 420s!)
+    captured_deadlines: list[float] = []
+
+    def _capture_and_fail_agy():
+        led_now = task_runner.load_ledger(ledger_path, repo_root=repo_dir)
+        res_vals = list(led_now["active_g4_reservations"].values())
+        assert len(res_vals) == 1
+        t0 = datetime.fromisoformat(res_vals[0]["reserved_at_utc"])
+        t1 = datetime.fromisoformat(res_vals[0]["hard_deadline_utc"])
+        captured_deadlines.append((t1 - t0).total_seconds())
+        raise FileNotFoundError("no agy")
+
+    monkeypatch.setattr(codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []})
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", _capture_and_fail_agy)
+
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-G4-P1002-FIX2",
+            "--ledger",
+            str(ledger_path),
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_dir),
+            "--backend",
+            "agy",
+            "--timeout",
+            "100",
+        ]
+    )
+    assert rc == 2
+    assert len(captured_deadlines) == 1
+    assert captured_deadlines[0] == pytest.approx(820.0, abs=1.0)
+
+
+def test_g4_fix2_rejects_contradictory_qualified_and_restricted_routes() -> None:
+    """P2-002: Reject contradictory policy where qualified_routes overlaps removed/unqualified lists."""
+    excl = tuple(codex_room_review.load_model_policy(REPO_ROOT)[1])
+    base_policy = json.loads((REPO_ROOT / "harness" / "model-policy.json").read_text(encoding="utf-8"))
+
+    # Case 1: Model appears in both qualified_routes and unqualified_candidates_requiring_canary
+    pol_unqual = copy.deepcopy(base_policy)
+    pol_unqual["roles"]["independent_reviewer_fallbacks"]["qualified_routes"] = [
+        "gemini-4-neon-medium",
+        "claude-opus-5-5-medium",
+    ]
+    with pytest.raises(ValueError, match="unqualified_candidates_requiring_canary"):
+        resolve_reviewer_route_plan(pol_unqual, excl)
+
+    # Case 2: Model appears in both qualified_routes and removed_routes
+    pol_removed = copy.deepcopy(base_policy)
+    pol_removed["roles"]["independent_reviewer_fallbacks"]["qualified_routes"] = [
+        "gemini-4-carbon-high",
+    ]
+    with pytest.raises(ValueError, match="removed_routes"):
+        resolve_reviewer_route_plan(pol_removed, excl)
+
 
 
 
