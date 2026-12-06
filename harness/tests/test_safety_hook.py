@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from harness.scripts import brief_gate, task_runner
+from harness.scripts.schema_utils import run_managed_cmd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HOOK_SCRIPT = REPO_ROOT / "harness" / "scripts" / "safety_hook.py"
@@ -537,3 +541,305 @@ def test_hook_fails_closed_on_corrupt_disk_policy_and_non_object_payload(
         cwd=str(coord_root),
     )
     assert wt_mjs["decision"] == "deny"
+
+
+def test_hook_hard_disables_neon_peer_escalation_with_role_separation(tmp_path: Path) -> None:
+    """Contract: Neon Peer swarm dispatches are unconditionally denied; CLI/G4/Hydrogen allowed.
+
+    Defect caught: enable_escalated_peer toggle allowing Neon Peer or leaking into CLI/G4 roles.
+    """
+    coord_root = tmp_path / "topstep-chart-app"
+    coord_cwd = str(coord_root)
+    pol_path = coord_root / "harness" / "model-policy.json"
+    pol_path.parent.mkdir(parents=True, exist_ok=True)
+    pol_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "3.0.0",
+                "excluded_model_prefixes": [
+                    "gemini-3.8-flash",
+                    "gemini-4-argon",
+                    "gemini-pro-orchestrator-argon",
+                    "gemini-3.7-flash",
+                    "gemini-2.5-pro",
+                ],
+                "enable_escalated_peer": True,
+                "escalation_only_peer_models": [
+                    "gemini-4-neon-medium",
+                    "custom-escalation-model",
+                ],
+                "roles": {
+                    "cli_coordinator": {"selected_model": "gemini-4-neon-medium"},
+                    "app_coordinator": {"planner_label": "Gemini 4 Neon Medium"},
+                    "peer_default": {"selected_model": "gemini-4-hydrogen-high"},
+                    "peer_low_risk": {"selected_model": "gemini-4-hydrogen-low"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    for neon_variant in (
+        "gemini-4-neon-medium",
+        "Gemini 4 Neon Medium",
+        "Gemini 4 Neon (Medium)",
+        "Gemini-4-Neon-(Medium)",
+        "custom-escalation-model",
+    ):
+        res_add = _invoke_hook_call(
+            "swarm",
+            {"action": "add", "name": "peer-1", "model": neon_variant, "workspace": "share"},
+            cwd=coord_cwd,
+        )
+        assert res_add["decision"] == "deny"
+
+        res_model = _invoke_hook_call(
+            "swarm",
+            {"action": "model", "name": "peer-1", "model": neon_variant},
+            cwd=coord_cwd,
+        )
+        assert res_model["decision"] == "deny"
+
+    # Role Separation Invariant (R2 §4B): CLI Coordinator & G4 reviewer run_command allowed
+    assert (
+        _invoke_hook_call(
+            "run_command",
+            {"CommandLine": 'agy --model gemini-4-neon-medium --prompt "Coordinate"'},
+            cwd=coord_cwd,
+        )["decision"]
+        == "allow"
+    )
+    assert (
+        _invoke_hook_call(
+            "run_command",
+            {
+                "CommandLine": (
+                    "python harness/scripts/codex_room_review.py "
+                    "--backend agy --model gemini-4-neon-medium --root ."
+                )
+            },
+            cwd=coord_cwd,
+        )["decision"]
+        == "allow"
+    )
+
+    # Valid Hydrogen Peer swarm calls remain allowed
+    for valid_peer in ("gemini-4-hydrogen-high", "gemini-4-hydrogen-low"):
+        assert (
+            _invoke_hook_call(
+                "swarm",
+                {"action": "add", "name": "peer-1", "model": valid_peer, "workspace": "share"},
+                cwd=coord_cwd,
+            )["decision"]
+            == "allow"
+        )
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {"action": "model", "name": "peer-1", "model": "gemini-4-hydrogen-high"},
+            cwd=coord_cwd,
+        )["decision"]
+        == "allow"
+    )
+
+    # Malformed escalation_only_peer_models fails closed
+    pol_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "3.0.0",
+                "excluded_model_prefixes": [
+                    "gemini-3.8-flash",
+                    "gemini-4-argon",
+                    "gemini-pro-orchestrator-argon",
+                    "gemini-3.7-flash",
+                    "gemini-2.5-pro",
+                ],
+                "escalation_only_peer_models": "gemini-4-neon-medium",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-1",
+                "model": "gemini-4-hydrogen-high",
+                "workspace": "share",
+            },
+            cwd=coord_cwd,
+        )["decision"]
+        == "deny"
+    )
+
+
+def test_task_runner_check_dispatch_rejects_neon_peer_before_ledger_mutation(
+    tmp_path: Path,
+) -> None:
+    """Contract: task_runner.check_dispatch rejects Neon Peer (rc=2) before mutating ledger.
+
+    Defect caught: Neon Peer accepted via enable_escalated_peer or mutating reservations/counters.
+    """
+    git_bin = shutil.which("git") or "git"
+    run_managed_cmd([git_bin, "init"], cwd=tmp_path, timeout_sec=30.0)
+    run_managed_cmd(
+        [git_bin, "config", "user.email", "test@example.com"], cwd=tmp_path, timeout_sec=30.0
+    )
+    run_managed_cmd([git_bin, "config", "user.name", "Test User"], cwd=tmp_path, timeout_sec=30.0)
+    prompt_path = (
+        tmp_path
+        / ".agents"
+        / "skills"
+        / "slp-orchestrator"
+        / "references"
+        / "peer-system-prompt.md"
+    )
+    prompt_path.parent.mkdir(parents=True, exist_ok=True)
+    prompt_path.write_text("# Peer Prompt\n", encoding="utf-8")
+    feat = tmp_path / "backend" / "app" / "feature.py"
+    feat.parent.mkdir(parents=True, exist_ok=True)
+    feat.write_text("VALUE = 1\n", encoding="utf-8")
+    run_managed_cmd([git_bin, "add", "."], cwd=tmp_path, timeout_sec=30.0)
+    run_managed_cmd([git_bin, "commit", "-m", "init"], cwd=tmp_path, timeout_sec=30.0)
+    base_sha = run_managed_cmd(
+        [git_bin, "rev-parse", "HEAD"], cwd=tmp_path, timeout_sec=30.0
+    ).stdout.strip()
+
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    pol_path.parent.mkdir(parents=True, exist_ok=True)
+    pol_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "3.0.0",
+                "excluded_model_prefixes": ["gemini-3.8-flash"],
+                "enable_escalated_peer": True,
+                "escalation_only_peer_models": ["gemini-4-neon-medium"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pkt = tmp_path / "packet.md"
+    pkt.write_text(
+        "\n".join(
+            [
+                "# Task Packet: `T-ESC-01`",
+                "- **Root Task ID**: `T-ESC-01`",
+                "- **Task ID**: `T-ESC-01`",
+                "- **Packet Version**: `1`",
+                "- **Phase**: `1`",
+                "- **Audit Refs**: `None`",
+                f"- **Base SHA**: `{base_sha}`",
+                "- **Is Bugfix**: `No`",
+                "- **Risk Tags**: `None`",
+                "- **Budget USD**: `6.00`",
+                "## 1. Outcome & Behavioral Contract",
+                "Update VALUE.",
+                "## 2. Write Scope & Do-Not-Touch",
+                "- **Owned Paths (may create/edit)**:",
+                "  - `backend/app/feature.py` (modify)",
+                "- **Denied Paths**:",
+                "  - `../lightweight-charts/**`",
+                "## 3. Acceptance & Test Contract",
+                '- "When feature runs, if wrong value, test fails at assert VALUE == 2."',
+                "## 4. Required Local Checks",
+                "- `pytest backend/tests -q`",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    readiness = tmp_path / "readiness.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+
+    # Even if readiness.json is tampered to include gemini-4-neon-medium, check_dispatch rejects
+    tampered = json.loads(readiness.read_text(encoding="utf-8"))
+    tampered["eligible_peer_models"] = ["gemini-4-hydrogen-high", "gemini-4-neon-medium"]
+    readiness.write_text(json.dumps(tampered), encoding="utf-8")
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-ESC-01" / "ledger.json"
+    task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-ESC-01", base_sha=base_sha, budget_usd=6.0
+    )
+
+    for bad_peer in ("gemini-4-neon-medium", "Gemini 4 Neon Medium"):
+        ok, led_after, rc, _ = task_runner.check_dispatch(
+            ledger_path,
+            readiness,
+            pkt,
+            bad_peer,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+            reserve_usd=2.5,
+            reservation_id="res-neon",
+        )
+        assert ok is False
+        assert rc == 2
+        assert led_after["active_reservations"] == {}
+        assert led_after["total_candidates"] == 0
+        assert led_after["candidates_in_packet"] == 0
+        assert led_after["state"] == "INTAKE_G0"
+
+    # Policy rollback to 2.0.0 still enforces unconditional Neon Peer denial
+    pol_path.write_text(
+        json.dumps({"schema_version": "2.0.0", "excluded_model_prefixes": ["gemini-3.8-flash"]}),
+        encoding="utf-8",
+    )
+    readiness_v2 = tmp_path / "readiness_v2.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness_v2),
+            ]
+        )
+        == 0
+    )
+    ok_v2, led_v2, rc_v2, _ = task_runner.check_dispatch(
+        ledger_path,
+        readiness_v2,
+        pkt,
+        "gemini-4-neon-medium",
+        repo_root=tmp_path,
+        policy_path=pol_path,
+        reserve_usd=1.0,
+        reservation_id="res-v2",
+    )
+    assert ok_v2 is False and rc_v2 == 2
+    assert led_v2["active_reservations"] == {}
+
+    # Valid Hydrogen dispatch succeeds on the same untouched ledger
+    ok_h, led_h, rc_h, _ = task_runner.check_dispatch(
+        ledger_path,
+        readiness_v2,
+        pkt,
+        "gemini-4-hydrogen-high",
+        repo_root=tmp_path,
+        policy_path=pol_path,
+        reserve_usd=1.5,
+        reservation_id="res-h",
+    )
+    assert ok_h is True and rc_h == 0
+    assert led_h["state"] == "ACTIVE_PEER_G1"
+    assert led_h["active_reservations"] == {"res-h": 1.5}

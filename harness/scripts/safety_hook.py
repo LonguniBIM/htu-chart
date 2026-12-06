@@ -6,6 +6,12 @@ Protects:
   3. Protected harness files (.agents/hooks.json, harness/runs/**, model-policy.json).
   4. Prop Firm Hard Read-Only boundary inside app code (hard 'deny', NC-08 canonicalized).
   5. Model policy & orchestration guards for swarm, invoke_subagent, and run_command.
+
+Note on boundary scope: local hook checks enforce the swarm dispatch boundary
+(``swarm(action="add")`` / ``swarm(action="model")``) and do not claim universal
+resistance against arbitrary shell commands outside the swarm boundary. Role
+Separation (R2 §4B) preserves ``gemini-4-neon-medium`` for CLI Coordinator and
+G4 reviewer ``run_command`` invocations while hard-disabling Neon Peer escalation.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ MANDATORY_EXCLUDED_MODEL_PREFIXES = (
     "gemini-2.5-pro",
 )
 DISCONTINUED_SUBAGENT_TIERS = frozenset({"flash", "flash_lite"})
+ESCALATION_ONLY_PEER_MODELS = ("gemini-4-neon-medium",)
 
 FORBIDDEN_READONLY_URL_RE = re.compile(r"(/api/Order|/api/Position|/hubs/user)", re.IGNORECASE)
 FORBIDDEN_READONLY_METHOD_RE = re.compile(
@@ -105,7 +112,31 @@ def _resolve_target_path(raw_path: str, base_cwd: Path) -> Path:
 
 
 def _normalize_model_slug(val: str) -> str:
-    return re.sub(r"[\s_()]+", "-", val.strip().lower()).strip("-")
+    return re.sub(r"[\s_()-]+", "-", val.strip().lower()).strip("-")
+
+
+def _matches_escalation_only_peer_model(
+    model: str,
+    escalation_models: tuple[str, ...] = ESCALATION_ONLY_PEER_MODELS,
+) -> bool:
+    """Return True when ``model`` matches an escalation-only Peer model (hard-disabled)."""
+    raw = model.strip()
+    if not raw:
+        return False
+    slug = _normalize_model_slug(raw)
+    tail = slug.rsplit("/", 1)[-1]
+    for esc in (*ESCALATION_ONLY_PEER_MODELS, *escalation_models):
+        esc_slug = _normalize_model_slug(esc)
+        if not esc_slug:
+            continue
+        for candidate in (slug, tail):
+            if (
+                candidate == esc_slug
+                or candidate.startswith(f"{esc_slug}-")
+                or candidate.startswith(f"{esc_slug}:")
+            ):
+                return True
+    return False
 
 
 def _matches_excluded_model(model: str, prefixes: tuple[str, ...]) -> bool:
@@ -139,6 +170,11 @@ def _validate_policy_obj(data: Any) -> str | None:
     merged_prefixes = tuple(
         dict.fromkeys([*MANDATORY_EXCLUDED_MODEL_PREFIXES, *(p.strip() for p in prefixes)])
     )
+    if "escalation_only_peer_models" in data:
+        esc = data.get("escalation_only_peer_models")
+        if not isinstance(esc, list) or not all(isinstance(m, str) and m.strip() for m in esc):
+            return "model-policy.json 'escalation_only_peer_models' must be a list of non-empty strings."
+
     roles = data.get("roles", {})
     if not isinstance(roles, dict):
         return "model-policy.json 'roles' must be an object."
@@ -169,27 +205,67 @@ def _validate_policy_obj(data: Any) -> str | None:
     return None
 
 
-def _load_disk_policy(base_cwd: Path) -> tuple[tuple[str, ...], str | None]:
+def _extract_escalation_models_from_policy_data(data: dict[str, Any]) -> tuple[str, ...]:
+    merged: list[str] = list(ESCALATION_ONLY_PEER_MODELS)
+    seen = {_normalize_model_slug(m) for m in merged}
+    raw_list = data.get("escalation_only_peer_models")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, str) and item.strip():
+                cleaned = item.strip()
+                slug = _normalize_model_slug(cleaned)
+                if slug and slug not in seen:
+                    merged.append(cleaned)
+                    seen.add(slug)
+    roles = data.get("roles")
+    if isinstance(roles, dict):
+        esc_role = roles.get("peer_escalation")
+        if isinstance(esc_role, dict):
+            role_list = esc_role.get("escalation_only_peer_models")
+            if isinstance(role_list, list):
+                for item in role_list:
+                    if isinstance(item, str) and item.strip():
+                        cleaned = item.strip()
+                        slug = _normalize_model_slug(cleaned)
+                        if slug and slug not in seen:
+                            merged.append(cleaned)
+                            seen.add(slug)
+    return tuple(merged)
+
+
+def _load_disk_policy_bundle(
+    base_cwd: Path,
+) -> tuple[tuple[str, ...], tuple[str, ...], str | None]:
     candidates = [base_cwd / "harness" / "model-policy.json"]
     repo_policy = REPO_ROOT / "harness" / "model-policy.json"
     if repo_policy not in candidates:
         candidates.append(repo_policy)
     policy_path = next((p for p in candidates if p.is_file()), None)
     if policy_path is None:
-        return MANDATORY_EXCLUDED_MODEL_PREFIXES, None
+        return MANDATORY_EXCLUDED_MODEL_PREFIXES, ESCALATION_ONLY_PEER_MODELS, None
 
     try:
         data = json.loads(policy_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return MANDATORY_EXCLUDED_MODEL_PREFIXES, f"Corrupt model-policy.json: {exc}"
+        return (
+            MANDATORY_EXCLUDED_MODEL_PREFIXES,
+            ESCALATION_ONLY_PEER_MODELS,
+            f"Corrupt model-policy.json: {exc}",
+        )
 
     err = _validate_policy_obj(data)
     if err:
-        return MANDATORY_EXCLUDED_MODEL_PREFIXES, err
+        return MANDATORY_EXCLUDED_MODEL_PREFIXES, ESCALATION_ONLY_PEER_MODELS, err
 
     prefixes = [p.strip() for p in data["excluded_model_prefixes"]]
     merged = tuple(dict.fromkeys([*MANDATORY_EXCLUDED_MODEL_PREFIXES, *prefixes]))
-    return merged, None
+    esc_models = _extract_escalation_models_from_policy_data(data)
+    return merged, esc_models, None
+
+
+def _load_disk_policy(base_cwd: Path) -> tuple[tuple[str, ...], str | None]:
+    merged, _, err = _load_disk_policy_bundle(base_cwd)
+    return merged, err
 
 
 def _compute_resulting_policy_text(
@@ -354,7 +430,15 @@ def _evaluate_swarm_tool(
     args: dict[str, Any],
     is_peer: bool,
     excluded_prefixes: tuple[str, ...],
+    escalation_models: tuple[str, ...] = ESCALATION_ONLY_PEER_MODELS,
 ) -> dict[str, str]:
+    """Enforce the Peer swarm dispatch boundary (Role Separation Invariant R2 §4B).
+
+    Denies ``swarm(action="add"|"model")`` for excluded or escalation-only Peer
+    models regardless of unsupported policy toggles (e.g. ``enable_escalated_peer``).
+    Does not restrict ``run_command`` CLI Coordinator or G4 reviewer invocations,
+    and does not claim universal resistance against arbitrary shell commands.
+    """
     action = str(args.get("action") or "").strip().lower()
     if is_peer and action in {"add", "kill", "model", "title"}:
         return _deny(f"Peer worktrees are forbidden from executing swarm(action={action!r}).")
@@ -363,10 +447,16 @@ def _evaluate_swarm_tool(
     model_str = model.strip() if isinstance(model, str) else ""
     if action == "add" and not model_str:
         return _deny("swarm(action='add') requires an explicit pinned 'model' ID.")
-    if action in {"add", "model"} and model_str and _matches_excluded_model(
-        model_str, excluded_prefixes
-    ):
-        return _deny(f"Model {model_str!r} is excluded by harness/model-policy.json (MOD-001).")
+    if action in {"add", "model"} and model_str:
+        if _matches_escalation_only_peer_model(model_str, escalation_models):
+            return _deny(
+                f"Peer escalation model {model_str!r} is hard-disabled for swarm "
+                f"(action={action!r}); Neon Peer escalation is disabled in this release."
+            )
+        if _matches_excluded_model(model_str, excluded_prefixes):
+            return _deny(
+                f"Model {model_str!r} is excluded by harness/model-policy.json (MOD-001)."
+            )
     return _allow()
 
 
@@ -452,7 +542,7 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
         base_cwd = REPO_ROOT.resolve(strict=False)
     is_peer = _is_peer_worktree(base_cwd.as_posix())
 
-    excluded_prefixes, policy_err = _load_disk_policy(base_cwd)
+    excluded_prefixes, escalation_models, policy_err = _load_disk_policy_bundle(base_cwd)
     if policy_err:
         return _deny(f"Fail-closed model policy error: {policy_err}")
 
@@ -465,7 +555,7 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
         args = {}
 
     if tool_name == "swarm":
-        return _evaluate_swarm_tool(args, is_peer, excluded_prefixes)
+        return _evaluate_swarm_tool(args, is_peer, excluded_prefixes, escalation_models)
     if tool_name == "invoke_subagent":
         return _evaluate_invoke_subagent_tool(args, is_peer, excluded_prefixes)
     if tool_name == "run_command":

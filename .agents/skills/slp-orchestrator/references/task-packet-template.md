@@ -30,6 +30,12 @@
 ### Session Calendar Contract (Required if `session_calendar`)
 <DESCRIBE_SESSION_CALENDAR_INVARIANTS>
 
+<!-- Required when Risk Tags or Owned Paths touch persistence, concurrency/websocket, or session_calendar (remove if unused): -->
+### Boundary & Failure Matrix (Required if `persistence`, `concurrency` / `websocket`, or `session_calendar`)
+| Input / State Class | Required Observable Outcome | Permitted Side Effects | Rollback / Failure Behavior | Acceptance Oracle / Test Ref |
+| :--- | :--- | :--- | :--- | :--- |
+| `<DESCRIBE_BOUNDARY_OR_STATE_CLASS>` | `<DESCRIBE_OBSERVABLE_OUTCOME>` | `<DESCRIBE_PERMITTED_SIDE_EFFECTS>` | `<DESCRIBE_ROLLBACK_OR_FAILURE_BEHAVIOR>` | `<DESCRIBE_ACCEPTANCE_ORACLE_OR_TEST_REF>` |
+
 ## 2. Write Scope & Do-Not-Touch
 
 - **Owned Paths (may create/edit)**:

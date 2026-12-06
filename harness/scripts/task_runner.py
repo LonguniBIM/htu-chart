@@ -31,6 +31,8 @@ try:
         _normalize_rel_path,
         _paths_overlap,
         _validate_rel_path,
+        is_escalation_only_peer_model,
+        load_escalation_only_peer_models,
     )
     from harness.scripts.codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
@@ -55,6 +57,8 @@ except ImportError:
         _normalize_rel_path,
         _paths_overlap,
         _validate_rel_path,
+        is_escalation_only_peer_model,
+        load_escalation_only_peer_models,
     )
     from codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
@@ -1736,6 +1740,20 @@ def check_dispatch(
         )
 
 
+def _reject_escalation_only_peer_dispatch(
+    ledger_path: Path,
+    ledger: dict[str, Any],
+    peer_model: str,
+) -> tuple[bool, dict[str, Any], int, str]:
+    msg = (
+        f"Model policy violation: {peer_model!r} is an escalation-only Peer model "
+        "and is hard-disabled in this release."
+    )
+    _append_event(ledger, "DISPATCH_REJECTED", {"peer_model": peer_model, "reason": msg})
+    save_ledger(ledger_path, ledger)
+    return False, ledger, 2, msg
+
+
 def _check_dispatch_locked(
     ledger_path: Path,
     readiness_path: Path,
@@ -1749,6 +1767,10 @@ def _check_dispatch_locked(
     now_utc: datetime | None,
 ) -> tuple[bool, dict[str, Any], int, str]:
     ledger = load_ledger(ledger_path)
+
+    escalation_models, _ = load_escalation_only_peer_models(root, policy_path)
+    if is_escalation_only_peer_model(peer_model, escalation_models):
+        return _reject_escalation_only_peer_dispatch(ledger_path, ledger, peer_model)
 
     if ledger["state"] not in DISPATCH_ALLOWED_STATES:
         msg = f"Dispatch forbidden in state {ledger['state']!r}."
@@ -1909,6 +1931,15 @@ def _check_dispatch_locked(
         _append_event(ledger, "DISPATCH_BLOCKED_BRIEF", {"reason": msg})
         save_ledger(ledger_path, ledger)
         return False, ledger, 2, msg
+
+    eff_esc_models, eff_esc_err = load_escalation_only_peer_models(root, effective_policy)
+    if eff_esc_err:
+        ledger["state"] = "BLOCKED"
+        _append_event(ledger, "MODEL_POLICY_BLOCKED", {"reason": eff_esc_err})
+        save_ledger(ledger_path, ledger)
+        return False, ledger, 2, eff_esc_err
+    if is_escalation_only_peer_model(peer_model, eff_esc_models):
+        return _reject_escalation_only_peer_dispatch(ledger_path, ledger, peer_model)
 
     eligible = readiness.get("eligible_peer_models", [])
     if (

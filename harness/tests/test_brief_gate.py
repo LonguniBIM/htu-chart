@@ -281,7 +281,7 @@ def test_layer2_risk_contracts_and_model_eligibility(tmp_path: Path) -> None:
     assert res_sc["risk_flags"]["touches_session_calendar"] is True
     assert "gemini-4-hydrogen-low" not in res_sc["eligible_peer_models"]
 
-    # Adding all required contracts turns status VALID while still blocking hydrogen-low
+    # Adding all required contracts + 5-col matrix turns status VALID while blocking hydrogen-low
     contracts = (
         "\n### Atomicity / Rollback / Concurrency Contract\n"
         "Use asyncio locks and cancellation rollback.\n"
@@ -289,6 +289,16 @@ def test_layer2_risk_contracts_and_model_eligibility(tmp_path: Path) -> None:
         "Enforce SEC-001 and F01 loopback bind.\n"
         "### Session Calendar Contract\n"
         "Use America/New_York 18:00 Globex boundary (R05).\n"
+        "### Boundary & Failure Matrix\n"
+        "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+        "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+        "| :--- | :--- | :--- | :--- | :--- |\n"
+        "| Concurrent WS client reconnect | Re-subscribes without duplicate bars | "
+        "Updates active ws client registry under asyncio lock | "
+        "On disconnect, cancels background task cleanly | test_ws_reconnect |\n"
+        "| Globex 18:00 America/New_York session rollover | Opens new trading day bucket | "
+        "Emits rollover session boundary event | "
+        "Rejects naive UTC timestamp without tz conversion | test_globex_rollover |\n"
     )
     p_full = tmp_path / "p_full.md"
     p_full.write_text(
@@ -391,6 +401,16 @@ def test_self_validate_r2_brief_gate_runner_schema_and_cli(tmp_path: Path) -> No
             extra_sections=(
                 "\n1. **Atomicity / Rollback / Concurrency Contract**:\n"
                 "   - Persist state atomically with fsync + os.replace.\n"
+                "\n### Boundary & Failure Matrix\n"
+                "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+                "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+                "| :--- | :--- | :--- | :--- | :--- |\n"
+                "| Atomic ledger persistence write | Writes valid JSON via temp + os.replace | "
+                "Replaces target ledger atomically | "
+                "Preserves prior ledger on write failure | test_atomic_ledger |\n"
+                "| Concurrent dispatch lock acquisition | Serializes state checks under lock | "
+                "Updates reservation only after validation | "
+                "Releases lock cleanly on timeout or error | test_concurrent_dispatch |\n"
             ),
             checks_section=(
                 "## 4. Required Local Checks Before `CANDIDATE_READY`\n"
@@ -616,6 +636,14 @@ def test_a4_indented_sub_bullets_strict_risk_tags_and_policy_path(tmp_path: Path
         "  - **Observed**: Fails on base SHA with AssertionError.\n"
         "- **Atomicity / Rollback / Concurrency Contract**:\n"
         "  - **Locking**: Exclusive file lock + atomic os.replace.\n"
+        "### Boundary & Failure Matrix\n"
+        "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+        "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+        "| :--- | :--- | :--- | :--- | :--- |\n"
+        "| Ledger persistence failure | Fails closed with rc=2 | "
+        "None (no partial write) | Keeps prior ledger intact via os.replace | test_ledger_fail |\n"
+        "| Concurrent dispatch contention | Serializes under file lock | "
+        "Single reservation granted | Rejects stale snapshot cleanly | test_lock_contention |\n"
     )
     p_ind = tmp_path / "p_ind.md"
     p_ind.write_text(
@@ -640,3 +668,197 @@ def test_a4_indented_sub_bullets_strict_risk_tags_and_policy_path(tmp_path: Path
         res_bad = brief_gate.validate_brief(p_bad, repo_root=tmp_path)
         assert res_bad["status"] == "BLOCKED_BRIEF"
         assert brief_gate.main(["--packet", str(p_bad), "--repo-root", str(tmp_path)]) == 2
+
+
+def test_boundary_failure_matrix_risk_scoping_validation_and_policy_guard(tmp_path: Path) -> None:
+    """HG-02: Enforce 5-col Boundary & Failure Matrix on risky packets without over-blocking T0."""
+    base_sha = _init_git_repo(
+        tmp_path,
+        extra_files={
+            "backend/app/storage/ledger.py": "def save():\n    pass\n",
+            "backend/app/session_calendar.py": "def rth():\n    pass\n",
+        },
+    )
+
+    # 1. Pure-domain T0 packet without matrix remains VALID and admits hydrogen-low
+    p_t0 = tmp_path / "p_t0.md"
+    p_t0.write_text(_render_packet(base_sha), encoding="utf-8")
+    res_t0 = brief_gate.validate_brief(p_t0, repo_root=tmp_path)
+    assert res_t0["status"] == "VALID"
+    assert "gemini-4-hydrogen-low" in res_t0["eligible_peer_models"]
+
+    # 2. Pure-domain bugfix (with Pre-Fix RED) needs no matrix but blocks hydrogen-low
+    p_bug_pure = tmp_path / "p_bug_pure.md"
+    p_bug_pure.write_text(
+        _render_packet(
+            base_sha,
+            is_bugfix="Yes",
+            extra_sections=(
+                "\n### Pre-Fix RED Reproduction\n"
+                "Run `pytest backend/tests/test_domain.py -q` on base SHA -> AssertionError.\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_bug_pure = brief_gate.validate_brief(p_bug_pure, repo_root=tmp_path)
+    assert res_bug_pure["status"] == "VALID"
+    assert res_bug_pure["eligible_peer_models"] == ["gemini-4-hydrogen-high"]
+
+    # 3. Persistence packet missing Boundary & Failure Matrix -> NEEDS_REPLAN
+    p_no_matrix = tmp_path / "p_no_matrix.md"
+    p_no_matrix.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="persistence",
+            owned_lines=["  - `backend/app/storage/ledger.py` (modify)"],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Use fsync + os.replace.\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_no_matrix = brief_gate.validate_brief(p_no_matrix, repo_root=tmp_path)
+    assert res_no_matrix["status"] == "NEEDS_REPLAN"
+    assert any("Boundary & Failure Matrix" in e for e in res_no_matrix["errors"])
+
+    # 4. Placeholder / empty / TBD / bare N/A / wrong columns -> NEEDS_REPLAN
+    bad_matrices = [
+        (
+            "### Boundary & Failure Matrix\n"
+            "| Input / State Class | Required Observable Outcome | Permitted Side Effects |\n"
+            "| :--- | :--- | :--- |\n"
+            "| Persistence write | OK | Disk |\n"
+        ),
+        (
+            "### Boundary & Failure Matrix\n"
+            "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+            "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+            "| :--- | :--- | :--- | :--- | :--- |\n"
+            "| Persistence write | TBD | None | Preserves prior | test_save |\n"
+        ),
+        (
+            "### Boundary & Failure Matrix\n"
+            "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+            "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+            "| :--- | :--- | :--- | :--- | :--- |\n"
+            "| Persistence write | Atomic save | N/A | Preserves prior | test_save |\n"
+        ),
+        (
+            "### Boundary & Failure Matrix\n"
+            "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+            "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+            "| :--- | :--- | :--- | :--- | :--- |\n"
+            "| <placeholder> | Atomic save | None | Preserves prior | test_save |\n"
+        ),
+    ]
+    for idx, bad_mat in enumerate(bad_matrices):
+        p_bad_mat = tmp_path / f"p_bad_mat_{idx}.md"
+        p_bad_mat.write_text(
+            _render_packet(
+                base_sha,
+                risk_tags="persistence",
+                owned_lines=["  - `backend/app/storage/ledger.py` (modify)"],
+                extra_sections=(
+                    "\n### Atomicity / Rollback / Concurrency Contract\n"
+                    "Use fsync + os.replace.\n"
+                    f"{bad_mat}"
+                ),
+            ),
+            encoding="utf-8",
+        )
+        assert brief_gate.validate_brief(p_bad_mat, repo_root=tmp_path)["status"] == "NEEDS_REPLAN"
+
+    # 5. Multi-risk (persistence + session_calendar) missing session_calendar coverage -> NEEDS_REPLAN
+    p_missing_dim = tmp_path / "p_missing_dim.md"
+    p_missing_dim.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="persistence, session_calendar",
+            owned_lines=[
+                "  - `backend/app/storage/ledger.py` (modify)",
+                "  - `backend/app/session_calendar.py` (modify)",
+            ],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Use fsync + os.replace.\n"
+                "### Session Calendar Contract\n"
+                "Use America/New_York 18:00 Globex boundary (R05).\n"
+                "### Boundary & Failure Matrix\n"
+                "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+                "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+                "| :--- | :--- | :--- | :--- | :--- |\n"
+                "| Corrupt ledger write | Fails closed | None | "
+                "Keeps prior ledger intact | test_ledger |\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_missing_dim = brief_gate.validate_brief(p_missing_dim, repo_root=tmp_path)
+    assert res_missing_dim["status"] == "NEEDS_REPLAN"
+    assert any("touches_session_calendar" in e for e in res_missing_dim["errors"])
+
+    # 6. Justified NOT_APPLICABLE: <reason> for touches_session_calendar passes VALID
+    p_na_dim = tmp_path / "p_na_dim.md"
+    p_na_dim.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="persistence, session_calendar",
+            owned_lines=[
+                "  - `backend/app/storage/ledger.py` (modify)",
+                "  - `backend/app/session_calendar.py` (modify)",
+            ],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Use fsync + os.replace.\n"
+                "### Session Calendar Contract\n"
+                "Use America/New_York 18:00 Globex boundary (R05).\n"
+                "### Boundary & Failure Matrix\n"
+                "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+                "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+                "| :--- | :--- | :--- | :--- | :--- |\n"
+                "| Corrupt ledger write | Fails closed | None | "
+                "Keeps prior ledger intact | test_ledger |\n"
+                "| session_calendar (NOT_APPLICABLE: metadata rename only) | "
+                "No behavioral change | None | No boundary change | test_metadata |\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    assert brief_gate.validate_brief(p_na_dim, repo_root=tmp_path)["status"] == "VALID"
+
+    # 7. Session Constraint 3: Neon never enters eligible_peer_models even with enable_escalated_peer
+    v3_pol = tmp_path / "policy_v3.json"
+    v3_pol.write_text(
+        json.dumps(
+            {
+                "schema_version": "3.0.0",
+                "excluded_model_prefixes": ["gemini-3.8-flash"],
+                "enable_escalated_peer": True,
+                "escalation_only_peer_models": ["gemini-4-neon-medium"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_v3 = brief_gate.validate_brief(p_t0, repo_root=tmp_path, policy_path=v3_pol)
+    assert res_v3["status"] == "VALID"
+    assert "gemini-4-neon-medium" not in res_v3["eligible_peer_models"]
+    assert set(res_v3["eligible_peer_models"]) == {
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-low",
+    }
+
+    # 8. Malformed escalation_only_peer_models in policy fails closed (BLOCKED_BRIEF)
+    bad_pol = tmp_path / "policy_bad_esc.json"
+    bad_pol.write_text(
+        json.dumps(
+            {
+                "schema_version": "3.0.0",
+                "excluded_model_prefixes": ["gemini-3.8-flash"],
+                "escalation_only_peer_models": "gemini-4-neon-medium",
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_bad_pol = brief_gate.validate_brief(p_t0, repo_root=tmp_path, policy_path=bad_pol)
+    assert res_bad_pol["status"] == "BLOCKED_BRIEF"
