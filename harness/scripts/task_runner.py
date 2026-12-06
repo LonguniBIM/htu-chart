@@ -20,6 +20,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,14 @@ try:
         _normalize_rel_path,
         _paths_overlap,
         _validate_rel_path,
+    )
+    from harness.scripts.codex_room_sync import (
+        EXPECTED_REVIEW_MODEL,
+        ReviewerRoutePlan,
+        RouteSpec,
+        compute_route_plan_wall_budget_sec,
+        load_model_policy,
+        resolve_reviewer_route_plan,
     )
     from harness.scripts.schema_utils import (
         get_process_identity,
@@ -46,6 +55,14 @@ except ImportError:
         _normalize_rel_path,
         _paths_overlap,
         _validate_rel_path,
+    )
+    from codex_room_sync import (
+        EXPECTED_REVIEW_MODEL,
+        ReviewerRoutePlan,
+        RouteSpec,
+        compute_route_plan_wall_budget_sec,
+        load_model_policy,
+        resolve_reviewer_route_plan,
     )
     from schema_utils import (
         get_process_identity,
@@ -1500,10 +1517,50 @@ def run_review_gate_step(
         cmd.extend(["--base", effective_base])
     if effective_ledger is not None:
         cmd.extend(["--ledger", str(effective_ledger)])
-    attempts_per_pass = 1 + max_retries
-    n_routes = _count_qualified_reviewer_routes(root)
-    margin = min(120.0, max(0.5, float(pass_total) * 0.2))
-    outer_timeout = float(float(pass_total) * attempts_per_pass * (1 + 2 * n_routes) + margin)
+    policy_data, excluded_prefixes, policy_err = load_model_policy(root, require_exists=False)
+    if policy_data is None:
+        raw_policy = _read_optional_json_dict(root / "harness" / "model-policy.json")
+        if isinstance(raw_policy, dict) and raw_policy:
+            policy_data = raw_policy
+            policy_err = None
+    route_plan: ReviewerRoutePlan | None = None
+    if policy_data is not None and policy_err is None:
+        try:
+            route_plan = resolve_reviewer_route_plan(
+                policy_data,
+                excluded_prefixes,
+                max_transient_retries_override=max_retries,
+            )
+        except ValueError:
+            route_plan = None
+    if route_plan is None:
+        route_plan = ReviewerRoutePlan(
+            primary=RouteSpec(
+                backend="codex",
+                model=EXPECTED_REVIEW_MODEL,
+                parallel_passes=True,
+                launch_stagger_sec=0.0,
+                quota_pool="openai_codex",
+                max_transient_retries=max_retries,
+                is_primary=True,
+            ),
+            fallbacks=(
+                RouteSpec(
+                    backend="agy",
+                    model="claude-opus-5-5-medium",
+                    parallel_passes=False,
+                    launch_stagger_sec=0.0,
+                    quota_pool="anthropic_agy",
+                    max_transient_retries=max_retries,
+                    is_primary=False,
+                ),
+            ),
+        )
+    outer_timeout = compute_route_plan_wall_budget_sec(
+        route_plan,
+        float(pass_total),
+        remaining_passes=2,
+    )
     return run_managed_stage_cmd(
         "reviewer_pass_total",
         cmd,
@@ -2388,7 +2445,7 @@ def record_gate_outcome(
 
     with _ledger_lock(ledger_path):
         ledger = load_ledger(ledger_path)
-        if ledger["state"] == "ESCALATE_TO_HUMAN":
+        if ledger["state"] in {"ESCALATE_TO_HUMAN", "PAUSED_USAGE_SEMANTICS_MISMATCH"}:
             return ledger, 2
         if (
             norm_gate == "G4"
@@ -2525,6 +2582,7 @@ def scan_raw_usage_anomalies(raw_text: str, *, reject_positive: bool) -> bool:
         "cache_read_tokens",
         "cached_input_tokens",
         "output_tokens",
+        "thinking_tokens",
         "total_tokens",
     )
     for line in raw_text.splitlines():
@@ -2597,17 +2655,21 @@ def extract_codex_usage_deltas(raw_path: Path) -> list[tuple[int, int, int]]:
     return deltas
 
 
-def extract_agy_cumulative_usage(
+def extract_agy_cumulative_usage_v2(
     raw_path: Path,
-) -> tuple[str | None, str | None, int, int, int]:
-    """Extract (conversation_id, model, input_tokens, cache_read, output_tokens) from AGY."""
+) -> tuple[str | None, str | None, int, int, int, int, int | None]:
+    """Extract (conversation_id, model, input_tokens, cache_read, output_tokens, thinking_tokens, total_tokens) from AGY."""
     if not raw_path.is_file():
-        return None, None, 0, 0, 0
+        return None, None, 0, 0, 0, 0, None
     conv_id: str | None = None
     model_name: str | None = None
     max_in = 0
     max_cache = 0
     max_out = 0
+    max_think = 0
+    res_total: int | None = None
+    same_max_event_total: int | None = None
+    mismatched_event_total: int | None = None
     for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -2622,6 +2684,12 @@ def extract_agy_cumulative_usage(
             conv_id = ev["conversation_id"].strip()
         if isinstance(ev.get("model"), str) and ev["model"].strip():
             model_name = ev["model"].strip()
+        init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else None
+        if init_obj:
+            if isinstance(init_obj.get("conversation_id"), str) and init_obj["conversation_id"].strip():
+                conv_id = init_obj["conversation_id"].strip()
+            if isinstance(init_obj.get("model"), str) and init_obj["model"].strip():
+                model_name = init_obj["model"].strip()
         res = ev.get("result") if isinstance(ev.get("result"), dict) else None
         if res:
             if isinstance(res.get("conversation_id"), str) and res["conversation_id"].strip():
@@ -2635,13 +2703,47 @@ def extract_agy_cumulative_usage(
         )
         if not isinstance(usage, dict):
             continue
-        max_in = max(max_in, _safe_nonneg_int(usage.get("input_tokens")))
-        max_cache = max(
-            max_cache,
+        ev_in = _safe_nonneg_int(usage.get("input_tokens"))
+        ev_cache = max(
             _safe_nonneg_int(usage.get("cache_read_tokens")),
             _safe_nonneg_int(usage.get("cached_input_tokens")),
         )
-        max_out = max(max_out, _safe_nonneg_int(usage.get("output_tokens")))
+        ev_out = _safe_nonneg_int(usage.get("output_tokens"))
+        ev_think = _safe_nonneg_int(usage.get("thinking_tokens"))
+        ev_total = (
+            _safe_nonneg_int(usage.get("total_tokens"))
+            if "total_tokens" in usage and is_strict_int(usage.get("total_tokens"))
+            else None
+        )
+        if ev_total is not None and (ev_in > 0 or ev_out > 0) and ev_in + ev_out != ev_total:
+            mismatched_event_total = ev_total
+        max_in = max(max_in, ev_in)
+        max_cache = max(max_cache, ev_cache)
+        max_out = max(max_out, ev_out)
+        max_think = max(max_think, ev_think)
+        if ev_in == max_in and ev_out == max_out and ev_total is not None:
+            same_max_event_total = ev_total
+        if res and isinstance(res.get("usage"), dict) and ev_total is not None:
+            res_total = ev_total
+    eff_total = (
+        res_total
+        if res_total is not None
+        else (
+            mismatched_event_total
+            if mismatched_event_total is not None
+            else same_max_event_total
+        )
+    )
+    return conv_id, model_name, max_in, max_cache, max_out, max_think, eff_total
+
+
+def extract_agy_cumulative_usage(
+    raw_path: Path,
+) -> tuple[str | None, str | None, int, int, int]:
+    """Extract (conversation_id, model, input_tokens, cache_read, output_tokens) from AGY."""
+    conv_id, model_name, max_in, max_cache, max_out, _, _ = extract_agy_cumulative_usage_v2(
+        raw_path
+    )
     return conv_id, model_name, max_in, max_cache, max_out
 
 
@@ -2753,6 +2855,7 @@ def _reconcile_raw_logs_for_reclaim(
             else None
         )
         for raw_path in sorted(attempt_dir.glob(f"{pass_name}*.raw.jsonl")):
+            raw_log_key = f"{norm_out}:{raw_path.name}"
             codex_deltas = extract_codex_usage_deltas(raw_path)
             if codex_deltas:
                 priced = _first_priceable_model_name([codex_prov_model, "gpt-6.2-sol"])
@@ -2765,12 +2868,31 @@ def _reconcile_raw_logs_for_reclaim(
                     output_tokens=sum(d[2] for d in codex_deltas),
                     thinking_tokens=0,
                     cache_read_tokens=sum(d[1] for d in codex_deltas),
-                    conversation_id=f"codex_raw:{norm_out}:{raw_path.name}",
+                    conversation_id=f"codex_raw:{raw_log_key}",
                     counter_mode="cumulative",
+                    source_format="normalized_v1",
+                    attempt_raw_log_key=raw_log_key,
                 )
                 continue
-            conv_id, ev_model, a_in, a_cache, a_out = extract_agy_cumulative_usage(raw_path)
-            if not (a_in or a_cache or a_out):
+            conv_id, ev_model, a_in, a_cache, a_out, a_think, a_total = (
+                extract_agy_cumulative_usage_v2(raw_path)
+            )
+            if not (a_in or a_cache or a_out or a_think):
+                continue
+            try:
+                normalize_usage_counters(
+                    input_tokens=a_in,
+                    output_tokens=a_out,
+                    thinking_tokens=a_think,
+                    cache_read_tokens=a_cache,
+                    source_format="agy_stream_json_v1",
+                    total_tokens=a_total,
+                )
+            except ValueError as exc:
+                if malformed_errors_out is not None:
+                    malformed_errors_out.append(
+                        f"Unbillable malformed token usage in {raw_path.name}: {exc}"
+                    )
                 continue
             tag = _extract_raw_log_tag(raw_path, pass_name)
             tag_model: str | None = None
@@ -2789,10 +2911,14 @@ def _reconcile_raw_logs_for_reclaim(
                 model=priced_agy,
                 input_tokens=a_in,
                 output_tokens=a_out,
-                thinking_tokens=0,
+                thinking_tokens=a_think,
                 cache_read_tokens=a_cache,
-                conversation_id=conv_id or f"agy_raw:{norm_out}:{raw_path.name}",
+                conversation_id=conv_id or f"agy_raw:{raw_log_key}",
                 counter_mode="cumulative",
+                source_format="agy_stream_json_v1",
+                total_tokens=a_total,
+                provider_session_id=conv_id,
+                attempt_raw_log_key=raw_log_key,
             )
     usage_after = json.dumps(ledger.get("usage_by_conversation", {}), sort_keys=True)
     return usage_after != usage_before
@@ -3458,7 +3584,13 @@ def reclaim_stale_g4_reservations(
                             == int(popped_l.get("packet_version", -1))
                             and str(ledger.get("task_id", "")) == str(popped_l.get("task_id", ""))
                             and str(ledger.get("base_sha", "")) == str(popped_l.get("base_sha", ""))
-                            and ledger.get("state") in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
+                            and ledger.get("state")
+                            in {
+                                "REVIEW_FROZEN_G4",
+                                "BLOCKED_INFRA",
+                                "PAUSED_BUDGET",
+                                "PAUSED_USAGE_SEMANTICS_MISMATCH",
+                            }
                         )
                         if epoch_match:
                             if gate_status in {"PASSED", "CHANGES_REQUESTED"}:
@@ -3472,7 +3604,9 @@ def reclaim_stale_g4_reservations(
                             limit = float(ledger.get("budget_limit_usd", 0.0))
                             reserved = _active_reserved_usd(ledger)
                             committed = round(spent + reserved, 8)
-                            if ledger.get("state") == "PAUSED_BUDGET" or (
+                            if ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                                ledger["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                            elif ledger.get("state") == "PAUSED_BUDGET" or (
                                 limit > 0 and committed > round(limit, 8)
                             ):
                                 ledger["state"] = "PAUSED_BUDGET"
@@ -3491,7 +3625,12 @@ def reclaim_stale_g4_reservations(
                         consol_obj.get("interrupted_reclaimed") is True
                         and not ledger.get("active_g4_reservations")
                         and ledger.get("state")
-                        in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
+                        in {
+                            "REVIEW_FROZEN_G4",
+                            "BLOCKED_INFRA",
+                            "PAUSED_BUDGET",
+                            "PAUSED_USAGE_SEMANTICS_MISMATCH",
+                        }
                         and (
                             not eff_sha
                             or ledger.get("candidate_sha") == eff_sha
@@ -3507,7 +3646,9 @@ def reclaim_stale_g4_reservations(
                         limit = float(ledger.get("budget_limit_usd", 0.0))
                         reserved = _active_reserved_usd(ledger)
                         committed = round(spent + reserved, 8)
-                        if ledger.get("state") == "PAUSED_BUDGET" or (
+                        if ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                            ledger["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                        elif ledger.get("state") == "PAUSED_BUDGET" or (
                             limit > 0 and committed > round(limit, 8)
                         ):
                             ledger["state"] = "PAUSED_BUDGET"
@@ -3742,7 +3883,9 @@ def reclaim_stale_g4_reservations(
                 if ledger.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
                     ledger["last_g4_candidate_sha"] = r_sha
                     ledger["last_g4_status"] = stage_c_gate
-                    if over_budget:
+                    if ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                        ledger["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                    elif over_budget:
                         ledger["state"] = "PAUSED_BUDGET"
                     elif stage_c_gate == "BLOCKED":
                         ledger["state"] = "BLOCKED"
@@ -3950,8 +4093,8 @@ def record_replan(
         current_state = ledger["state"]
         if current_state == "VERIFIED":
             return ledger, 2, "Refusing replan: ledger is already VERIFIED."
-        if current_state == "ESCALATE_TO_HUMAN":
-            return ledger, 2, "Refusing replan: ledger is halted in ESCALATE_TO_HUMAN."
+        if current_state in {"ESCALATE_TO_HUMAN", "PAUSED_USAGE_SEMANTICS_MISMATCH"}:
+            return ledger, 2, f"Refusing replan: ledger is halted in {current_state}."
 
         for cand_t in tracker_candidates:
             if cand_t.is_file():
@@ -4384,6 +4527,160 @@ def _resolve_pricing(
     raise ValueError(f"Unknown model pricing for {model!r}.")
 
 
+@dataclass(frozen=True)
+class UsageSemantics:
+    """Canonical 4-tuple semantic identity for persisted token usage counters."""
+
+    usage_schema_version: int = 2
+    source_format: str = "normalized_v1"
+    cache_included_in_input: bool = False
+    thinking_included_in_output: bool = False
+
+    def as_tuple(self) -> tuple[int, str, bool, bool]:
+        return (
+            self.usage_schema_version,
+            self.source_format,
+            self.cache_included_in_input,
+            self.thinking_included_in_output,
+        )
+
+
+USAGE_SOURCE_FORMATS: dict[str, tuple[bool, bool] | None] = {
+    "normalized_v1": (False, False),
+    "codex_jsonl_v1": (True, False),
+    "agy_stream_json_v1": (False, True),
+    "provider_explicit_v1": None,
+}
+
+
+def _resolve_usage_semantics(
+    *,
+    source_format: str,
+    cache_included_in_input: bool | None = None,
+    thinking_included_in_output: bool | None = None,
+) -> UsageSemantics:
+    if not isinstance(source_format, str) or source_format not in USAGE_SOURCE_FORMATS:
+        raise ValueError(
+            f"Unknown usage source_format {source_format!r}. "
+            f"Expected one of: {sorted(USAGE_SOURCE_FORMATS)}."
+        )
+    if cache_included_in_input is not None and not isinstance(cache_included_in_input, bool):
+        raise ValueError(
+            f"cache_included_in_input must be a strict bool, got {cache_included_in_input!r}."
+        )
+    if thinking_included_in_output is not None and not isinstance(
+        thinking_included_in_output, bool
+    ):
+        raise ValueError(
+            "thinking_included_in_output must be a strict bool, "
+            f"got {thinking_included_in_output!r}."
+        )
+
+    fixed_axes = USAGE_SOURCE_FORMATS[source_format]
+    if fixed_axes is None:
+        if cache_included_in_input is None or thinking_included_in_output is None:
+            raise ValueError(
+                "source_format='provider_explicit_v1' requires explicit boolean "
+                "cache_included_in_input and thinking_included_in_output."
+            )
+        return UsageSemantics(
+            usage_schema_version=2,
+            source_format=source_format,
+            cache_included_in_input=cache_included_in_input,
+            thinking_included_in_output=thinking_included_in_output,
+        )
+
+    fixed_cache, fixed_think = fixed_axes
+    if cache_included_in_input is not None and cache_included_in_input is not fixed_cache:
+        raise ValueError(
+            f"source_format={source_format!r} fixes cache_included_in_input={fixed_cache}, "
+            f"got {cache_included_in_input!r}."
+        )
+    if (
+        thinking_included_in_output is not None
+        and thinking_included_in_output is not fixed_think
+    ):
+        raise ValueError(
+            f"source_format={source_format!r} fixes "
+            f"thinking_included_in_output={fixed_think}, got {thinking_included_in_output!r}."
+        )
+    return UsageSemantics(
+        usage_schema_version=2,
+        source_format=source_format,
+        cache_included_in_input=fixed_cache,
+        thinking_included_in_output=fixed_think,
+    )
+
+
+def normalize_usage_counters(
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    thinking_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    *,
+    source_format: str = "normalized_v1",
+    cache_included_in_input: bool | None = None,
+    thinking_included_in_output: bool | None = None,
+    total_tokens: int | None = None,
+) -> tuple[int, int, int, int, UsageSemantics]:
+    """Normalize raw token counters into billable uncached counts + diagnostic thinking."""
+    for name, val in (
+        ("input_tokens", input_tokens),
+        ("output_tokens", output_tokens),
+        ("thinking_tokens", thinking_tokens),
+        ("cache_read_tokens", cache_read_tokens),
+    ):
+        if not is_strict_int(val) or val < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {val!r}.")
+    if total_tokens is not None and (not is_strict_int(total_tokens) or total_tokens < 0):
+        raise ValueError(f"total_tokens must be a non-negative integer, got {total_tokens!r}.")
+
+    semantics = _resolve_usage_semantics(
+        source_format=source_format,
+        cache_included_in_input=cache_included_in_input,
+        thinking_included_in_output=thinking_included_in_output,
+    )
+
+    if semantics.cache_included_in_input:
+        if cache_read_tokens > input_tokens:
+            raise ValueError(
+                f"Invalid {source_format} usage: cache_read_tokens ({cache_read_tokens}) "
+                f"> input_tokens ({input_tokens})."
+            )
+        billable_input = input_tokens - cache_read_tokens
+        billable_cache_read = cache_read_tokens
+    else:
+        billable_input = input_tokens
+        billable_cache_read = cache_read_tokens
+
+    if semantics.thinking_included_in_output:
+        if thinking_tokens > output_tokens:
+            raise ValueError(
+                f"Invalid {source_format} usage: thinking_tokens ({thinking_tokens}) "
+                f"> output_tokens ({output_tokens})."
+            )
+        billable_output = output_tokens
+        diagnostic_thinking = thinking_tokens
+    else:
+        billable_output = output_tokens + thinking_tokens
+        diagnostic_thinking = thinking_tokens
+
+    if source_format == "agy_stream_json_v1" and total_tokens is not None:
+        if input_tokens + output_tokens != total_tokens:
+            raise ValueError(
+                f"Invalid agy_stream_json_v1 usage: input_tokens ({input_tokens}) + "
+                f"output_tokens ({output_tokens}) != total_tokens ({total_tokens})."
+            )
+
+    return (
+        billable_input,
+        billable_cache_read,
+        billable_output,
+        diagnostic_thinking,
+        semantics,
+    )
+
+
 def compute_usage_cost_usd(
     model: str,
     *,
@@ -4392,12 +4689,40 @@ def compute_usage_cost_usd(
     thinking_tokens: int = 0,
     cache_read_tokens: int = 0,
     pricing: dict[str, dict[str, float]] | None = None,
+    source_format: str | None = None,
+    cache_included_in_input: bool | None = None,
+    thinking_included_in_output: bool | None = None,
+    total_tokens: int | None = None,
 ) -> float:
     """Compute USD API-equivalent cost from token counts and pricing table."""
     rates = _resolve_pricing(model, pricing=pricing)
-    in_cost = (input_tokens * float(rates["input"])) / 1_000_000.0
-    out_cost = ((output_tokens + thinking_tokens) * float(rates["output"])) / 1_000_000.0
-    cache_cost = (cache_read_tokens * float(rates["cache_read"])) / 1_000_000.0
+    if source_format is None:
+        if (
+            cache_included_in_input is not None
+            or thinking_included_in_output is not None
+            or total_tokens is not None
+        ):
+            raise ValueError(
+                "cache_included_in_input, thinking_included_in_output, and total_tokens "
+                "require explicit source_format."
+            )
+        bill_in = input_tokens
+        bill_cache = cache_read_tokens
+        bill_out = output_tokens + thinking_tokens
+    else:
+        bill_in, bill_cache, bill_out, _, _ = normalize_usage_counters(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            thinking_tokens=thinking_tokens,
+            cache_read_tokens=cache_read_tokens,
+            source_format=source_format,
+            cache_included_in_input=cache_included_in_input,
+            thinking_included_in_output=thinking_included_in_output,
+            total_tokens=total_tokens,
+        )
+    in_cost = (bill_in * float(rates["input"])) / 1_000_000.0
+    out_cost = (bill_out * float(rates["output"])) / 1_000_000.0
+    cache_cost = (bill_cache * float(rates["cache_read"])) / 1_000_000.0
     return in_cost + out_cost + cache_cost
 
 
@@ -4421,6 +4746,23 @@ def _validate_usage_inputs(
         raise ValueError(f"counter_mode must be 'cumulative' or 'delta', got {counter_mode!r}.")
 
 
+def _pause_usage_semantics_mismatch(
+    ledger: dict[str, Any],
+    *,
+    reason: str,
+    conversation_id: str,
+    details: dict[str, Any] | None = None,
+) -> tuple[float, int]:
+    """Fail closed into PAUSED_USAGE_SEMANTICS_MISMATCH without mutating counters or spend."""
+    if ledger.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
+        ledger["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    payload = {"reason": reason, "conversation_id": conversation_id}
+    if details:
+        payload.update(details)
+    _append_event(ledger, "USAGE_SEMANTICS_MISMATCH", payload)
+    return 0.0, 2
+
+
 def apply_usage_to_ledger_dict(
     ledger: dict[str, Any],
     *,
@@ -4432,8 +4774,14 @@ def apply_usage_to_ledger_dict(
     conversation_id: str | None = None,
     counter_mode: str = "cumulative",
     pricing: dict[str, dict[str, float]] | None = None,
+    source_format: str | None = None,
+    cache_included_in_input: bool | None = None,
+    thinking_included_in_output: bool | None = None,
+    total_tokens: int | None = None,
+    provider_session_id: str | None = None,
+    attempt_raw_log_key: str | None = None,
 ) -> tuple[float, int]:
-    """Apply token usage in memory with high-water deduplication for cumulative sessions."""
+    """Apply token usage in memory with dual-axis normalization, 4-tuple guard, and dedup."""
     _validate_usage_inputs(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -4441,77 +4789,226 @@ def apply_usage_to_ledger_dict(
         cache_read_tokens=cache_read_tokens,
         counter_mode=counter_mode,
     )
+    if source_format is None and (
+        cache_included_in_input is not None or thinking_included_in_output is not None
+    ):
+        raise ValueError(
+            "cache_included_in_input and thinking_included_in_output require explicit source_format."
+        )
+    eff_source_format = source_format if source_format is not None else "normalized_v1"
+    bill_in, bill_cache, bill_out, diag_think, semantics = normalize_usage_counters(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking_tokens,
+        cache_read_tokens=cache_read_tokens,
+        source_format=eff_source_format,
+        cache_included_in_input=cache_included_in_input,
+        thinking_included_in_output=thinking_included_in_output,
+        total_tokens=total_tokens,
+    )
+    _resolve_pricing(model, pricing=pricing)
+
     usage_map = ledger.setdefault("usage_by_conversation", {})
     conv_key = (conversation_id or "").strip()
+    norm_sess_id = (
+        provider_session_id.strip()
+        if isinstance(provider_session_id, str) and provider_session_id.strip()
+        else None
+    )
+    norm_raw_key = (
+        attempt_raw_log_key.strip()
+        if isinstance(attempt_raw_log_key, str) and attempt_raw_log_key.strip()
+        else None
+    )
 
-    if counter_mode == "cumulative" and conv_key:
-        prev = usage_map.get(
-            conv_key,
-            {
-                "model": model,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "thinking_tokens": 0,
-                "cache_read_tokens": 0,
-                "billed_usd": 0.0,
-            },
-        )
-        d_in = max(0, input_tokens - int(prev["input_tokens"]))
-        d_out = max(0, output_tokens - int(prev["output_tokens"]))
-        d_think = max(0, thinking_tokens - int(prev["thinking_tokens"]))
-        d_cache = max(0, cache_read_tokens - int(prev["cache_read_tokens"]))
+    if conv_key:
+        for other_key, other_rec in usage_map.items():
+            if other_key == conv_key or not isinstance(other_rec, dict):
+                continue
+            other_sess = other_rec.get("provider_session_id")
+            if (
+                norm_sess_id is not None
+                and isinstance(other_sess, str)
+                and other_sess.strip() == norm_sess_id
+            ):
+                return _pause_usage_semantics_mismatch(
+                    ledger,
+                    reason="provider_session_id alias collision across conversation keys",
+                    conversation_id=conv_key,
+                    details={"existing_conv_key": other_key, "provider_session_id": norm_sess_id},
+                )
+            other_raw = other_rec.get("attempt_raw_log_key")
+            if (
+                norm_raw_key is not None
+                and isinstance(other_raw, str)
+                and other_raw.strip() == norm_raw_key
+            ):
+                return _pause_usage_semantics_mismatch(
+                    ledger,
+                    reason="attempt_raw_log_key alias collision across conversation keys",
+                    conversation_id=conv_key,
+                    details={"existing_conv_key": other_key, "attempt_raw_log_key": norm_raw_key},
+                )
+
+        prev = usage_map.get(conv_key)
+        if prev is not None and not isinstance(prev, dict):
+            return _pause_usage_semantics_mismatch(
+                ledger,
+                reason="Corrupt non-dict usage record for conversation key",
+                conversation_id=conv_key,
+            )
+
+        if isinstance(prev, dict):
+            prev_ver = prev.get("usage_schema_version")
+            if prev_ver is not None and prev_ver != 1:
+                if (
+                    prev_ver != semantics.usage_schema_version
+                    or not isinstance(prev.get("cache_included_in_input"), bool)
+                    or not isinstance(prev.get("thinking_included_in_output"), bool)
+                ):
+                    return _pause_usage_semantics_mismatch(
+                        ledger,
+                        reason="Invalid or unsupported v2 semantic metadata on existing record",
+                        conversation_id=conv_key,
+                    )
+                prev_tuple = (
+                    prev_ver,
+                    prev.get("source_format"),
+                    prev.get("cache_included_in_input"),
+                    prev.get("thinking_included_in_output"),
+                )
+                if prev_tuple != semantics.as_tuple():
+                    return _pause_usage_semantics_mismatch(
+                        ledger,
+                        reason="4-tuple semantic mismatch on existing conversation",
+                        conversation_id=conv_key,
+                        details={
+                            "existing_tuple": list(prev_tuple),
+                            "incoming_tuple": list(semantics.as_tuple()),
+                        },
+                    )
+                prev_in = int(prev.get("billable_input_tokens", prev.get("input_tokens", 0)))
+                prev_cache = int(
+                    prev.get("billable_cache_read_tokens", prev.get("cache_read_tokens", 0))
+                )
+                prev_out = int(prev.get("billable_output_tokens", prev.get("output_tokens", 0)))
+                prev_diag_think = int(prev.get("diagnostic_thinking_tokens", 0))
+                prev_billed = float(prev.get("billed_usd", 0.0))
+                prev_sess_id = prev.get("provider_session_id")
+                prev_raw_key = prev.get("attempt_raw_log_key")
+                if counter_mode == "cumulative":
+                    d_in = max(0, bill_in - prev_in)
+                    d_cache = max(0, bill_cache - prev_cache)
+                    d_out = max(0, bill_out - prev_out)
+                    new_in = max(prev_in, bill_in)
+                    new_cache = max(prev_cache, bill_cache)
+                    new_out = max(prev_out, bill_out)
+                    new_diag_think = max(prev_diag_think, diag_think)
+                else:
+                    d_in, d_cache, d_out = bill_in, bill_cache, bill_out
+                    new_in = prev_in + bill_in
+                    new_cache = prev_cache + bill_cache
+                    new_out = prev_out + bill_out
+                    new_diag_think = prev_diag_think + diag_think
+            else:
+                # Legacy v1 -> v2 continuation (Cases 1-4)
+                prev_in = int(prev.get("input_tokens", 0))
+                prev_cache = int(prev.get("cache_read_tokens", 0))
+                prev_out = int(prev.get("output_tokens", 0))
+                prev_think = int(prev.get("thinking_tokens", 0))
+                prev_billed = float(prev.get("billed_usd", 0.0))
+                prev_sess_id = prev.get("provider_session_id")
+                prev_raw_key = prev.get("attempt_raw_log_key")
+                if prev_think < 0:
+                    return _pause_usage_semantics_mismatch(
+                        ledger,
+                        reason="Negative legacy thinking_tokens on existing v1 record",
+                        conversation_id=conv_key,
+                    )
+                if prev_think > 0 and semantics.thinking_included_in_output:
+                    # Case 4: ambiguous legacy thinking_tokens > 0 with inclusive incoming format
+                    return _pause_usage_semantics_mismatch(
+                        ledger,
+                        reason=(
+                            "Legacy v1 record with thinking_tokens > 0 cannot safely continue "
+                            "with thinking_included_in_output=True"
+                        ),
+                        conversation_id=conv_key,
+                        details={
+                            "prev_thinking_tokens": prev_think,
+                            "incoming_tuple": list(semantics.as_tuple()),
+                        },
+                    )
+                # Case 1 (prev_think == 0, excl), Case 2 (prev_think == 0, incl),
+                # Case 3 (prev_think > 0, excl -> migrated_prev_bill_out = prev_out + prev_think).
+                migrated_prev_bill_out = prev_out + prev_think
+                if counter_mode == "cumulative":
+                    d_in = max(0, bill_in - prev_in)
+                    d_cache = max(0, bill_cache - prev_cache)
+                    d_out = max(0, bill_out - migrated_prev_bill_out)
+                    new_in = max(prev_in, bill_in)
+                    new_cache = max(prev_cache, bill_cache)
+                    new_out = max(migrated_prev_bill_out, bill_out)
+                    new_diag_think = diag_think
+                else:
+                    d_in, d_cache, d_out = bill_in, bill_cache, bill_out
+                    new_in = prev_in + bill_in
+                    new_cache = prev_cache + bill_cache
+                    new_out = migrated_prev_bill_out + bill_out
+                    new_diag_think = prev_think + diag_think
+        else:
+            prev_billed = 0.0
+            prev_sess_id = None
+            prev_raw_key = None
+            d_in, d_cache, d_out = bill_in, bill_cache, bill_out
+            new_in, new_cache, new_out = bill_in, bill_cache, bill_out
+            new_diag_think = diag_think
 
         delta_usd = compute_usage_cost_usd(
             model,
             input_tokens=d_in,
             output_tokens=d_out,
-            thinking_tokens=d_think,
+            thinking_tokens=0,
             cache_read_tokens=d_cache,
             pricing=pricing,
         )
+        eff_sess_id = norm_sess_id if norm_sess_id is not None else prev_sess_id
+        eff_raw_key = norm_raw_key if norm_raw_key is not None else prev_raw_key
         usage_map[conv_key] = {
             "model": model,
-            "input_tokens": max(int(prev["input_tokens"]), input_tokens),
-            "output_tokens": max(int(prev["output_tokens"]), output_tokens),
-            "thinking_tokens": max(int(prev["thinking_tokens"]), thinking_tokens),
-            "cache_read_tokens": max(int(prev["cache_read_tokens"]), cache_read_tokens),
-            "billed_usd": round(float(prev["billed_usd"]) + delta_usd, 8),
+            "usage_schema_version": semantics.usage_schema_version,
+            "source_format": semantics.source_format,
+            "cache_included_in_input": semantics.cache_included_in_input,
+            "thinking_included_in_output": semantics.thinking_included_in_output,
+            "provider_session_id": eff_sess_id,
+            "attempt_raw_log_key": eff_raw_key,
+            "billable_input_tokens": new_in,
+            "billable_cache_read_tokens": new_cache,
+            "billable_output_tokens": new_out,
+            "diagnostic_thinking_tokens": new_diag_think,
+            "input_tokens": new_in,
+            "cache_read_tokens": new_cache,
+            "output_tokens": new_out,
+            "thinking_tokens": 0,
+            "billed_usd": round(prev_billed + delta_usd, 8),
         }
     else:
         delta_usd = compute_usage_cost_usd(
             model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            thinking_tokens=thinking_tokens,
-            cache_read_tokens=cache_read_tokens,
+            input_tokens=bill_in,
+            output_tokens=bill_out,
+            thinking_tokens=0,
+            cache_read_tokens=bill_cache,
             pricing=pricing,
         )
-        if conv_key:
-            prev = usage_map.get(
-                conv_key,
-                {
-                    "model": model,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "thinking_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "billed_usd": 0.0,
-                },
-            )
-            usage_map[conv_key] = {
-                "model": model,
-                "input_tokens": int(prev["input_tokens"]) + input_tokens,
-                "output_tokens": int(prev["output_tokens"]) + output_tokens,
-                "thinking_tokens": int(prev["thinking_tokens"]) + thinking_tokens,
-                "cache_read_tokens": int(prev["cache_read_tokens"]) + cache_read_tokens,
-                "billed_usd": round(float(prev["billed_usd"]) + delta_usd, 8),
-            }
 
     ledger["spent_api_equiv_usd"] = round(float(ledger["spent_api_equiv_usd"]) + delta_usd, 8)
     committed = _refresh_budget_warning(ledger)
     limit = float(ledger["budget_limit_usd"])
     rc = 0
-    if round(committed, 8) > round(limit, 8):
+    if ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+        rc = 2
+    elif round(committed, 8) > round(limit, 8):
         if ledger["state"] not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
             ledger["state"] = "PAUSED_BUDGET"
             rc = 2
@@ -4534,8 +5031,14 @@ def record_usage(
     conversation_id: str | None = None,
     counter_mode: str = "cumulative",
     pricing: dict[str, dict[str, float]] | None = None,
+    source_format: str | None = None,
+    cache_included_in_input: bool | None = None,
+    thinking_included_in_output: bool | None = None,
+    total_tokens: int | None = None,
+    provider_session_id: str | None = None,
+    attempt_raw_log_key: str | None = None,
 ) -> tuple[dict[str, Any], float, int]:
-    """Record token usage with high-water deduplication for cumulative sessions."""
+    """Record token usage with dual-axis normalization, 4-tuple guard, and deduplication."""
     _validate_usage_inputs(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -4556,6 +5059,12 @@ def record_usage(
             conversation_id=conversation_id,
             counter_mode=counter_mode,
             pricing=pricing,
+            source_format=source_format,
+            cache_included_in_input=cache_included_in_input,
+            thinking_included_in_output=thinking_included_in_output,
+            total_tokens=total_tokens,
+            provider_session_id=provider_session_id,
+            attempt_raw_log_key=attempt_raw_log_key,
         )
         save_ledger(ledger_path, ledger)
         return ledger, delta_usd, rc
@@ -4573,7 +5082,11 @@ def reserve_budget(
 
     with _ledger_lock(ledger_path):
         ledger = load_ledger(ledger_path)
-        if ledger["state"] in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
+        if ledger["state"] in {
+            "VERIFIED",
+            "ESCALATE_TO_HUMAN",
+            "PAUSED_USAGE_SEMANTICS_MISMATCH",
+        }:
             return False, ledger, 2
         reservations = ledger.setdefault("active_reservations", {})
         other_reserved = sum(
@@ -4618,6 +5131,17 @@ def release_reservation(ledger_path: Path, reservation_id: str) -> dict[str, Any
             _append_event(ledger, "BUDGET_RELEASED", {"reservation_id": reservation_id})
             save_ledger(ledger_path, ledger)
         return ledger
+
+
+def _parse_strict_cli_bool(raw: str) -> bool:
+    norm = raw.strip().lower()
+    if norm == "true":
+        return True
+    if norm == "false":
+        return False
+    raise argparse.ArgumentTypeError(
+        f"Expected 'true' or 'false', got {raw!r}."
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -4688,6 +5212,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_use.add_argument("--cache-read-tokens", type=int, default=0)
     p_use.add_argument("--conversation-id", default=None)
     p_use.add_argument("--counter-mode", choices=["cumulative", "delta"], default="cumulative")
+    p_use.add_argument(
+        "--source-format",
+        choices=sorted(USAGE_SOURCE_FORMATS),
+        default=None,
+    )
+    p_use.add_argument(
+        "--cache-included-in-input",
+        type=_parse_strict_cli_bool,
+        default=None,
+    )
+    p_use.add_argument(
+        "--thinking-included-in-output",
+        type=_parse_strict_cli_bool,
+        default=None,
+    )
+    p_use.add_argument("--total-tokens", type=int, default=None)
+    p_use.add_argument("--provider-session-id", default=None)
+    p_use.add_argument("--attempt-raw-log-key", default=None)
     p_use.add_argument("--json", action="store_true")
 
     p_res = sub.add_parser("reserve-budget", help="Reserve USD against task budget.")
@@ -4817,6 +5359,23 @@ def _dispatch_cli(args: argparse.Namespace) -> int:
         return rc
 
     if cmd == "record-usage":
+        if args.source_format is None:
+            if (
+                args.cache_included_in_input is not None
+                or args.thinking_included_in_output is not None
+                or args.total_tokens is not None
+            ):
+                raise ValueError(
+                    "--cache-included-in-input, --thinking-included-in-output, and "
+                    "--total-tokens require explicit --source-format."
+                )
+            if args.thinking_tokens > 0:
+                raise ValueError(
+                    "record-usage with --thinking-tokens > 0 requires explicit --source-format."
+                )
+            effective_source_format = "normalized_v1"
+        else:
+            effective_source_format = args.source_format
         ledger, delta_usd, rc = record_usage(
             args.ledger,
             model=args.model,
@@ -4826,6 +5385,12 @@ def _dispatch_cli(args: argparse.Namespace) -> int:
             cache_read_tokens=args.cache_read_tokens,
             conversation_id=args.conversation_id,
             counter_mode=args.counter_mode,
+            source_format=effective_source_format,
+            cache_included_in_input=args.cache_included_in_input,
+            thinking_included_in_output=args.thinking_included_in_output,
+            total_tokens=args.total_tokens,
+            provider_session_id=args.provider_session_id,
+            attempt_raw_log_key=args.attempt_raw_log_key,
         )
         if args.json:
             print(json.dumps({"delta_usd": delta_usd, "ledger": ledger}, indent=2))

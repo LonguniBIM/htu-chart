@@ -11,15 +11,22 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from harness.scripts.schema_utils import is_strict_int
+except ImportError:
+    from schema_utils import is_strict_int
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OVERLAYS_DIR = REPO_ROOT / "harness" / "codex-room" / "overlays"
@@ -118,6 +125,416 @@ def load_model_policy(
         dict.fromkeys([*MANDATORY_EXCLUDED_MODEL_PREFIXES, *(p.strip() for p in prefixes)])
     )
     return data, merged, None
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    """Resolved execution and quota-pool configuration for one reviewer route."""
+
+    backend: str
+    model: str
+    parallel_passes: bool
+    launch_stagger_sec: float
+    quota_pool: str
+    max_transient_retries: int
+    is_primary: bool = False
+
+
+@dataclass(frozen=True)
+class ReviewerRoutePlan:
+    """Ordered primary and fallback reviewer route plan."""
+
+    primary: RouteSpec
+    fallbacks: tuple[RouteSpec, ...]
+
+
+def resolve_quota_pool(
+    model: str | None,
+    policy: dict[str, Any] | None = None,
+    *,
+    backend: str | None = None,
+) -> str:
+    """Map a reviewer model name to its quota pool identifier."""
+    if isinstance(policy, dict):
+        roles = policy.get("roles")
+        if isinstance(roles, dict):
+            if backend == "codex":
+                primary = roles.get("independent_reviewer_primary")
+                if isinstance(primary, dict):
+                    p_pool = primary.get("quota_pool")
+                    if isinstance(p_pool, str) and p_pool.strip():
+                        return p_pool.strip()
+            fb = roles.get("independent_reviewer_fallbacks")
+            if isinstance(fb, dict):
+                rs = fb.get("route_settings")
+                if isinstance(rs, dict) and isinstance(model, str) and model in rs:
+                    entry = rs[model]
+                    if isinstance(entry, dict):
+                        r_pool = entry.get("quota_pool")
+                        if isinstance(r_pool, str) and r_pool.strip():
+                            return r_pool.strip()
+                pools = fb.get("quota_pools")
+                if isinstance(pools, dict) and isinstance(model, str) and model in pools:
+                    pool_val = pools[model]
+                    if isinstance(pool_val, str) and pool_val.strip():
+                        return pool_val.strip()
+    if model is None or model == EXPECTED_REVIEW_MODEL or str(model).lower().startswith("gpt-"):
+        return "openai_codex"
+    low = str(model).strip().lower()
+    if low.startswith("claude-"):
+        return "anthropic_agy"
+    if low.startswith("gemini-"):
+        return "gemini_agy"
+    return f"pool:{low}"
+
+
+def _parse_route_cfg_fields(
+    route_cfg: dict[str, Any],
+    *,
+    backend: str,
+    model: str,
+    default_parallel: bool,
+    default_retries: int,
+    policy: dict[str, Any] | None,
+) -> tuple[bool, float, str, int]:
+    """Validate and extract per-route execution, quota_pool, and retry settings."""
+    parallel_passes = default_parallel
+    launch_stagger_sec = 0.0
+    quota_pool = resolve_quota_pool(model, policy, backend=backend)
+    max_retries = default_retries
+
+    if "parallel_passes" in route_cfg:
+        raw_par = route_cfg["parallel_passes"]
+        if not isinstance(raw_par, bool):
+            raise ValueError(f"parallel_passes for {backend}:{model} must be a strict boolean.")
+        parallel_passes = raw_par
+
+    if "launch_stagger_sec" in route_cfg:
+        raw_stag = route_cfg["launch_stagger_sec"]
+        if (
+            isinstance(raw_stag, bool)
+            or not isinstance(raw_stag, (int, float))
+            or not math.isfinite(float(raw_stag))
+            or float(raw_stag) < 0.0
+        ):
+            raise ValueError(
+                f"launch_stagger_sec for {backend}:{model} must be a non-negative finite number."
+            )
+        launch_stagger_sec = float(raw_stag)
+
+    if "quota_pool" in route_cfg:
+        raw_pool = route_cfg["quota_pool"]
+        if not isinstance(raw_pool, str) or not raw_pool.strip():
+            raise ValueError(f"quota_pool for {backend}:{model} must be a non-empty string.")
+        quota_pool = raw_pool.strip()
+
+    for retry_key in ("max_transient_retries", "max_transient_retries_per_provider_pass"):
+        if retry_key in route_cfg:
+            raw_ret = route_cfg[retry_key]
+            if not is_strict_int(raw_ret) or int(raw_ret) < 0:
+                raise ValueError(
+                    f"{retry_key} for {backend}:{model} must be a non-negative integer."
+                )
+            max_retries = int(raw_ret)
+
+    return parallel_passes, launch_stagger_sec, quota_pool, max_retries
+
+
+def extract_route_execution_settings(
+    backend: str,
+    model: str | None,
+    policy: dict[str, Any] | None,
+    *,
+    sequential_flag: bool = False,
+) -> tuple[bool, float, str | None]:
+    """Read and validate per-route ``parallel_passes`` and ``launch_stagger_sec``."""
+    default_parallel = backend == "codex"
+    route_cfg: dict[str, Any] = {}
+    if isinstance(policy, dict):
+        roles = policy.get("roles")
+        if roles is not None and not isinstance(roles, dict):
+            return False, 0.0, "model-policy.json roles must be an object."
+        if isinstance(roles, dict):
+            if backend == "codex":
+                primary = roles.get("independent_reviewer_primary")
+                if primary is not None and not isinstance(primary, dict):
+                    return (
+                        False,
+                        0.0,
+                        "model-policy.json roles.independent_reviewer_primary must be an object.",
+                    )
+                if isinstance(primary, dict):
+                    route_cfg = primary
+            else:
+                fb = roles.get("independent_reviewer_fallbacks")
+                if fb is not None and not isinstance(fb, dict):
+                    return (
+                        False,
+                        0.0,
+                        "model-policy.json roles.independent_reviewer_fallbacks must be an object.",
+                    )
+                if isinstance(fb, dict):
+                    rs = fb.get("route_settings")
+                    if rs is not None and not isinstance(rs, dict):
+                        return (
+                            False,
+                            0.0,
+                            "independent_reviewer_fallbacks.route_settings must be an object.",
+                        )
+                    if isinstance(rs, dict) and isinstance(model, str) and model in rs:
+                        entry = rs[model]
+                        if not isinstance(entry, dict):
+                            return (
+                                False,
+                                0.0,
+                                f"independent_reviewer_fallbacks.route_settings[{model!r}] must be an object.",
+                            )
+                        route_cfg = entry
+    try:
+        par, stag, _, _ = _parse_route_cfg_fields(
+            route_cfg,
+            backend=backend,
+            model=model or EXPECTED_REVIEW_MODEL,
+            default_parallel=default_parallel,
+            default_retries=1,
+            policy=policy,
+        )
+    except ValueError as exc:
+        return False, 0.0, str(exc)
+    if sequential_flag:
+        par = False
+    return par, stag, None
+
+
+def validate_all_route_settings(policy: dict[str, Any] | None) -> str | None:
+    """Validate codex primary and all configured agy route_settings entries."""
+    _, _, codex_err = extract_route_execution_settings("codex", EXPECTED_REVIEW_MODEL, policy)
+    if codex_err:
+        return codex_err
+    _, _, agy_err = extract_route_execution_settings("agy", None, policy)
+    if agy_err:
+        return agy_err
+    if isinstance(policy, dict):
+        roles = policy.get("roles")
+        fb = roles.get("independent_reviewer_fallbacks") if isinstance(roles, dict) else None
+        rs = fb.get("route_settings") if isinstance(fb, dict) else None
+        if isinstance(rs, dict):
+            for model_key in rs:
+                _, _, entry_err = extract_route_execution_settings("agy", str(model_key), policy)
+                if entry_err:
+                    return entry_err
+    return None
+
+
+def resolve_reviewer_route_plan(
+    policy_data: dict[str, Any] | None,
+    excluded_prefixes: tuple[str, ...],
+    *,
+    sequential_override: bool = False,
+    model_override: str | None = None,
+    fallback_model_override: str | None = None,
+    max_transient_retries_override: int | None = None,
+) -> ReviewerRoutePlan:
+    """Resolve and validate the unified primary and fallback reviewer route plan."""
+    if policy_data is not None and not isinstance(policy_data, dict):
+        raise ValueError("model-policy.json root must be a JSON object.")
+
+    if max_transient_retries_override is not None:
+        if not is_strict_int(max_transient_retries_override) or int(max_transient_retries_override) < 0:
+            raise ValueError(
+                f"max_transient_retries_override must be a non-negative integer, "
+                f"got {max_transient_retries_override!r}."
+            )
+
+    default_retries = 1
+    if isinstance(policy_data, dict):
+        breakers = policy_data.get("circuit_breakers")
+        if breakers is not None and not isinstance(breakers, dict):
+            raise ValueError("model-policy.json circuit_breakers must be an object.")
+        if isinstance(breakers, dict) and "max_transient_retries_per_provider_pass" in breakers:
+            raw_cb_retries = breakers["max_transient_retries_per_provider_pass"]
+            if is_strict_int(raw_cb_retries) and int(raw_cb_retries) >= 0:
+                default_retries = int(raw_cb_retries)
+            else:
+                raise ValueError(
+                    "circuit_breakers.max_transient_retries_per_provider_pass "
+                    "must be a non-negative integer."
+                )
+
+    roles: dict[str, Any] = {}
+    if isinstance(policy_data, dict):
+        raw_roles = policy_data.get("roles")
+        if raw_roles is not None and not isinstance(raw_roles, dict):
+            raise ValueError("model-policy.json roles must be an object.")
+        if isinstance(raw_roles, dict):
+            roles = raw_roles
+
+    primary_cfg: dict[str, Any] = {}
+    if "independent_reviewer_primary" in roles and roles["independent_reviewer_primary"] is not None:
+        if not isinstance(roles["independent_reviewer_primary"], dict):
+            raise ValueError("model-policy.json roles.independent_reviewer_primary must be an object.")
+        primary_cfg = roles["independent_reviewer_primary"]
+
+    primary_backend = str(primary_cfg.get("backend") or "codex").strip() or "codex"
+    if primary_backend != "codex":
+        raise ValueError(
+            f"Unsupported independent_reviewer_primary.backend {primary_backend!r}; expected 'codex'."
+        )
+
+    if model_override is not None:
+        if not isinstance(model_override, str) or not model_override.strip():
+            raise ValueError("model_override must be a non-empty string.")
+        primary_model = model_override.strip()
+    else:
+        raw_pm = primary_cfg.get("selected_model", EXPECTED_REVIEW_MODEL)
+        if not isinstance(raw_pm, str) or not raw_pm.strip():
+            raise ValueError("independent_reviewer_primary.selected_model must be a non-empty string.")
+        primary_model = raw_pm.strip()
+
+    if is_excluded_model(primary_model, excluded_prefixes):
+        raise ValueError(f"Primary reviewer model {primary_model!r} is excluded by policy (MOD-001).")
+
+    p_par, p_stag, p_pool, p_ret = _parse_route_cfg_fields(
+        primary_cfg,
+        backend="codex",
+        model=primary_model,
+        default_parallel=True,
+        default_retries=default_retries,
+        policy=policy_data,
+    )
+    if max_transient_retries_override is not None:
+        p_ret = int(max_transient_retries_override)
+    if sequential_override:
+        p_par = False
+
+    primary_spec = RouteSpec(
+        backend="codex",
+        model=primary_model,
+        parallel_passes=p_par,
+        launch_stagger_sec=p_stag,
+        quota_pool=p_pool,
+        max_transient_retries=p_ret,
+        is_primary=True,
+    )
+
+    fb_cfg: dict[str, Any] = {}
+    if "independent_reviewer_fallbacks" in roles and roles["independent_reviewer_fallbacks"] is not None:
+        if not isinstance(roles["independent_reviewer_fallbacks"], dict):
+            raise ValueError("model-policy.json roles.independent_reviewer_fallbacks must be an object.")
+        fb_cfg = roles["independent_reviewer_fallbacks"]
+
+    rs_map: dict[str, Any] = {}
+    if "route_settings" in fb_cfg and fb_cfg["route_settings"] is not None:
+        if not isinstance(fb_cfg["route_settings"], dict):
+            raise ValueError("independent_reviewer_fallbacks.route_settings must be an object.")
+        rs_map = fb_cfg["route_settings"]
+        for rs_model, rs_entry in rs_map.items():
+            if not isinstance(rs_entry, dict):
+                raise ValueError(
+                    f"independent_reviewer_fallbacks.route_settings[{rs_model!r}] must be an object."
+                )
+            _parse_route_cfg_fields(
+                rs_entry,
+                backend="agy",
+                model=str(rs_model),
+                default_parallel=False,
+                default_retries=default_retries,
+                policy=policy_data,
+            )
+
+    def _build_agy_spec(agy_model: str) -> RouteSpec:
+        if is_excluded_model(agy_model, excluded_prefixes):
+            raise ValueError(f"Excluded model {agy_model!r} in reviewer fallback route (MOD-001).")
+        entry = rs_map.get(agy_model)
+        cfg = entry if isinstance(entry, dict) else {}
+        f_par, f_stag, f_pool, f_ret = _parse_route_cfg_fields(
+            cfg,
+            backend="agy",
+            model=agy_model,
+            default_parallel=False,
+            default_retries=default_retries,
+            policy=policy_data,
+        )
+        if max_transient_retries_override is not None:
+            f_ret = int(max_transient_retries_override)
+        if sequential_override:
+            f_par = False
+        return RouteSpec(
+            backend="agy",
+            model=agy_model,
+            parallel_passes=f_par,
+            launch_stagger_sec=f_stag,
+            quota_pool=f_pool,
+            max_transient_retries=f_ret,
+            is_primary=False,
+        )
+
+    fallback_specs: list[RouteSpec] = []
+    if fallback_model_override is not None:
+        if not isinstance(fallback_model_override, str) or not fallback_model_override.strip():
+            raise ValueError("fallback_model_override must be a non-empty string.")
+        fallback_specs.append(_build_agy_spec(fallback_model_override.strip()))
+    else:
+        raw_routes = fb_cfg.get("qualified_routes", [])
+        if not isinstance(raw_routes, list):
+            raise ValueError("model-policy.json qualified_routes must be a list.")
+        for item in raw_routes:
+            model_val = item.get("model") if isinstance(item, dict) else item
+            if not isinstance(model_val, str) or not model_val.strip():
+                raise ValueError(f"Invalid entry in qualified_routes: {item!r}")
+            fallback_specs.append(_build_agy_spec(model_val.strip()))
+
+    return ReviewerRoutePlan(primary=primary_spec, fallbacks=tuple(fallback_specs))
+
+
+def compute_route_plan_wall_budget_sec(
+    plan: ReviewerRoutePlan,
+    pass_total_sec: float,
+    *,
+    remaining_passes: int = 2,
+    remaining_root_deadline_sec: float | None = None,
+) -> float:
+    """Compute bounded wall-clock budget for primary + fallback reviewer routes."""
+    if (
+        isinstance(pass_total_sec, bool)
+        or not isinstance(pass_total_sec, (int, float))
+        or not math.isfinite(float(pass_total_sec))
+        or float(pass_total_sec) < 0.0
+    ):
+        raise ValueError(f"pass_total_sec must be a non-negative finite number, got {pass_total_sec!r}.")
+    if not is_strict_int(remaining_passes) or int(remaining_passes) < 0:
+        raise ValueError(
+            f"remaining_passes must be a non-negative integer, got {remaining_passes!r}."
+        )
+    if remaining_root_deadline_sec is not None and (
+        isinstance(remaining_root_deadline_sec, bool)
+        or not isinstance(remaining_root_deadline_sec, (int, float))
+        or not math.isfinite(float(remaining_root_deadline_sec))
+        or float(remaining_root_deadline_sec) < 0.0
+    ):
+        raise ValueError(
+            "remaining_root_deadline_sec must be a non-negative finite number when provided."
+        )
+
+    pass_sec = float(pass_total_sec)
+    rem_passes = int(remaining_passes)
+    if pass_sec <= 0.0 or rem_passes <= 0:
+        return 0.0
+
+    total_sec = 0.0
+    for route in (plan.primary, *plan.fallbacks):
+        attempts = 1 + max(0, int(route.max_transient_retries))
+        if rem_passes >= 2 and route.parallel_passes:
+            route_window = pass_sec + max(0.0, float(route.launch_stagger_sec))
+        else:
+            route_window = float(rem_passes) * pass_sec
+        total_sec += float(attempts) * route_window
+
+    margin = min(120.0, max(0.5, pass_sec * 0.2))
+    budget = total_sec + margin
+    if remaining_root_deadline_sec is not None:
+        budget = min(budget, max(0.0, float(remaining_root_deadline_sec)))
+    return budget
 
 
 def _sha256_bytes(data: bytes) -> str:

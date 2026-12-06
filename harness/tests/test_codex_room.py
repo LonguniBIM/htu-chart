@@ -25,7 +25,12 @@ from harness.scripts.codex_room_review import (
     consolidate_reviews,
     validate_strict_json_schema,
 )
-from harness.scripts.codex_room_sync import sync_role, verify_role
+from harness.scripts.codex_room_sync import (
+    compute_route_plan_wall_budget_sec,
+    resolve_reviewer_route_plan,
+    sync_role,
+    verify_role,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_PATH = REPO_ROOT / "harness" / "codex-room" / "schemas" / "review-output.schema.json"
@@ -13318,6 +13323,372 @@ def test_a1_agy_parallel_stagger_and_pass_telemetry_end_to_end(
     tel_seq = rep_seq["pass_telemetry"]
     assert tel_seq["pass_overlap_observed"] is False
     assert tel_seq["peak_provider_concurrency"] == 1
+
+
+def test_a2_unified_route_plan_wall_budget_and_policy_rollback() -> None:
+    """HG-02: resolve_reviewer_route_plan supports 2.0.0/3.0.0 rollback without reactivating removed routes."""
+    excl = tuple(codex_room_review.load_model_policy(REPO_ROOT)[1])
+    policy_v2 = {
+        "schema_version": "2.0.0",
+        "excluded_model_prefixes": list(excl),
+        "roles": {
+            "independent_reviewer_primary": {
+                "backend": "codex",
+                "selected_model": "gpt-6.2-sol",
+            },
+            "independent_reviewer_fallbacks": {
+                "qualified_routes": ["gemini-4-carbon-high"],
+                "quota_pools": {
+                    "gpt-6.2-sol": "openai_codex",
+                    "gemini-4-carbon-high": "gemini_agy",
+                },
+            },
+        },
+        "circuit_breakers": {"max_transient_retries_per_provider_pass": 1},
+    }
+    policy_v3 = {
+        "schema_version": "3.0.0",
+        "excluded_model_prefixes": list(excl),
+        "roles": {
+            "independent_reviewer_primary": {
+                "backend": "codex",
+                "selected_model": "gpt-6.2-sol",
+                "parallel_passes": True,
+                "launch_stagger_sec": 0.0,
+                "quota_pool": "openai_codex",
+            },
+            "independent_reviewer_fallbacks": {
+                "qualified_routes": ["claude-opus-5-5-medium", "gemini-4-neon-medium"],
+                "route_settings": {
+                    "claude-opus-5-5-medium": {
+                        "parallel_passes": False,
+                        "launch_stagger_sec": 0.0,
+                        "quota_pool": "anthropic_agy",
+                    },
+                    "gemini-4-neon-medium": {
+                        "parallel_passes": True,
+                        "launch_stagger_sec": 5.0,
+                        "quota_pool": "gemini_agy",
+                        "max_transient_retries": 2,
+                    },
+                    # Stale metadata left in route_settings/quota_pools must NOT reactivate carbon
+                    "gemini-4-carbon-high": {
+                        "parallel_passes": False,
+                        "launch_stagger_sec": 0.0,
+                    },
+                },
+                "quota_pools": {
+                    "gemini-4-carbon-high": "gemini_agy",
+                    "claude-opus-5-5-medium": "anthropic_agy",
+                    "gemini-4-neon-medium": "gemini_agy",
+                },
+            },
+        },
+        "circuit_breakers": {"max_transient_retries_per_provider_pass": 1},
+    }
+
+    plan_v3 = resolve_reviewer_route_plan(policy_v3, excl)
+    assert plan_v3.primary.model == "gpt-6.2-sol"
+    assert plan_v3.primary.parallel_passes is True
+    assert plan_v3.primary.quota_pool == "openai_codex"
+    fallback_models = [r.model for r in plan_v3.fallbacks]
+    assert fallback_models == ["claude-opus-5-5-medium", "gemini-4-neon-medium"]
+    assert "gemini-4-carbon-high" not in fallback_models
+    assert plan_v3.fallbacks[0].parallel_passes is False
+    assert plan_v3.fallbacks[0].max_transient_retries == 1
+    assert plan_v3.fallbacks[1].parallel_passes is True
+    assert plan_v3.fallbacks[1].launch_stagger_sec == pytest.approx(5.0)
+    assert plan_v3.fallbacks[1].max_transient_retries == 2
+    assert plan_v3.fallbacks[1].quota_pool == "gemini_agy"
+
+    # Rollback to 2.0.0 then forward to 3.0.0 again remains deterministic & clean
+    plan_v2 = resolve_reviewer_route_plan(policy_v2, excl)
+    assert [r.model for r in plan_v2.fallbacks] == ["gemini-4-carbon-high"]
+    assert plan_v2.fallbacks[0].parallel_passes is False
+    plan_v3_again = resolve_reviewer_route_plan(policy_v3, excl)
+    assert [r.model for r in plan_v3_again.fallbacks] == [
+        "claude-opus-5-5-medium",
+        "gemini-4-neon-medium",
+    ]
+    assert "gemini-4-carbon-high" not in [r.model for r in plan_v3_again.fallbacks]
+
+    # --sequential forces parallel_passes=False on primary and all fallbacks
+    plan_seq = resolve_reviewer_route_plan(policy_v3, excl, sequential_override=True)
+    assert plan_seq.primary.parallel_passes is False
+    assert all(r.parallel_passes is False for r in plan_seq.fallbacks)
+
+    # Wall-budget math accounts for parallel_passes, launch_stagger_sec, retries, partial resume, root cap
+    # primary: 2*(100+0)=200; opus: 2*(2*100)=400; neon: 3*(100+5)=315; margin=min(120, 20)=20 -> 935.0
+    assert compute_route_plan_wall_budget_sec(plan_v3, 100.0, remaining_passes=2) == pytest.approx(
+        935.0
+    )
+    # Partial resume (remaining_passes=1): 2*100 + 2*100 + 3*100 + 20 = 720.0
+    assert compute_route_plan_wall_budget_sec(plan_v3, 100.0, remaining_passes=1) == pytest.approx(
+        720.0
+    )
+    # Clamped by remaining_root_deadline_sec
+    assert compute_route_plan_wall_budget_sec(
+        plan_v3, 100.0, remaining_passes=2, remaining_root_deadline_sec=500.0
+    ) == pytest.approx(500.0)
+
+    # Fail closed on excluded model (MOD-001) and non-bool parallel_passes
+    with pytest.raises(ValueError, match="MOD-001"):
+        resolve_reviewer_route_plan(policy_v3, excl, fallback_model_override="gemini-3.8-flash")
+    bad_policy = json.loads(json.dumps(policy_v3))
+    bad_policy["roles"]["independent_reviewer_fallbacks"]["route_settings"][
+        "gemini-4-neon-medium"
+    ]["parallel_passes"] = "yes"
+    with pytest.raises(ValueError, match="strict boolean"):
+        resolve_reviewer_route_plan(bad_policy, excl)
+
+
+def test_a2_auto_backend_failover_resume_and_neon_stream_billing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HG-02/HG-04: --backend auto failover (Codex->Opus->Neon), pass reuse, v3.0.0 billing, and semantics halt."""
+    repo_dir = tmp_path / "repo_a2_failover"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo_dir, check=True)
+
+    excl = list(codex_room_review.load_model_policy(REPO_ROOT)[1])
+    policy_v3 = {
+        "schema_version": "3.0.0",
+        "excluded_model_prefixes": excl,
+        "roles": {
+            "independent_reviewer_primary": {
+                "backend": "codex",
+                "selected_model": "gpt-6.2-sol",
+                "parallel_passes": True,
+                "launch_stagger_sec": 0.0,
+                "quota_pool": "openai_codex",
+            },
+            "independent_reviewer_fallbacks": {
+                "qualified_routes": ["claude-opus-5-5-medium", "gemini-4-neon-medium"],
+                "route_settings": {
+                    "claude-opus-5-5-medium": {
+                        "parallel_passes": False,
+                        "launch_stagger_sec": 0.0,
+                        "quota_pool": "anthropic_agy",
+                    },
+                    "gemini-4-neon-medium": {
+                        "parallel_passes": True,
+                        "launch_stagger_sec": 0.05,
+                        "quota_pool": "gemini_agy",
+                    },
+                },
+                "quota_pools": {
+                    "gpt-6.2-sol": "openai_codex",
+                    "claude-opus-5-5-medium": "anthropic_agy",
+                    "gemini-4-neon-medium": "gemini_agy",
+                },
+            },
+        },
+        "circuit_breakers": {
+            "max_transient_retries_per_provider_pass": 0,
+            "max_g4_rounds_per_root_task": 6,
+            "max_g4_rounds_per_packet_version": 3,
+            "max_g4_invocations_per_candidate_sha": 2,
+        },
+    }
+    (repo_dir / "harness").mkdir(parents=True)
+    (repo_dir / "harness" / "model-policy.json").write_text(
+        json.dumps(policy_v3, indent=2), encoding="utf-8"
+    )
+    (repo_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "app.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "cand"], cwd=repo_dir, check=True, capture_output=True)
+    sha1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+    # Fake Codex: pass1 APPROVE (1000 in incl 600 cache, 100 out -> $0.00235), pass2 quota exhausted
+    codex_script = tmp_path / "fake_codex_a2.py"
+    codex_prefix = _write_fake_codex_script(
+        codex_script,
+        (
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "out_path = pathlib.Path(args[args.index('-o') + 1])\n"
+            "_ = sys.stdin.read()\n"
+            "if out_path.name == 'pass1.json':\n"
+            f"    payload = {{'revision_sha': {sha1!r}, 'lens': 'correctness_and_tests', "
+            "'verdict': 'APPROVE', 'summary': 'codex p1 ok', 'findings': [], "
+            "'test_quality_issues': [], 'unverified_areas': []}\n"
+            "    out_path.write_text(json.dumps(payload), encoding='utf-8')\n"
+            "    print(json.dumps({'type': 'turn.completed', 'usage': "
+            "{'input_tokens': 1000, 'cached_input_tokens': 600, 'output_tokens': 100}}), "
+            "flush=True)\n"
+            "    sys.exit(0)\n"
+            "print(json.dumps({'type': 'error', 'message': 'usage_limit_reached'}), flush=True)\n"
+            "sys.exit(1)\n"
+        ),
+    )
+
+    # Fake AGY: Opus hits 429 quota, Neon succeeds on pass2 with exact Neon fixture telemetry ($0.1463082)
+    agy_calls: list[str] = []
+    agy_script = tmp_path / "fake_agy_a2.py"
+    agy_log = tmp_path / "agy_calls.txt"
+    agy_prefix = _write_fake_codex_script(
+        agy_script,
+        (
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "model = args[args.index('--model') + 1]\n"
+            f"with open({str(agy_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(model + '\\n')\n"
+            "if model == 'claude-opus-5-5-medium':\n"
+            "    sys.stderr.write('AGY_ERROR: ' + json.dumps({'error_code': 429, "
+            "'status': 'RESOURCE_EXHAUSTED', 'short_error': 'MODEL_CAPACITY_EXHAUSTED'}) + '\\n')\n"
+            "    sys.exit(1)\n"
+            "conv_id = '7076f85c-5581-408e-9ee1-8bdd7127057b'\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': conv_id, "
+            "'init': {'model': model}}), flush=True)\n"
+            f"payload = {{'revision_sha': {sha1!r}, 'lens': 'security_and_invariants', "
+            "'verdict': 'APPROVE', 'summary': 'neon p2 ok', 'findings': [], "
+            "'test_quality_issues': [], 'unverified_areas': []}\n"
+            "print(json.dumps({'event': 'result', 'result': {'conversation_id': conv_id, "
+            "'status': 'SUCCESS', 'structured_output': payload, "
+            "'usage': {'input_tokens': 26224, 'output_tokens': 3670, "
+            "'thinking_tokens': 2713, 'cache_read_tokens': 41954, "
+            "'total_tokens': 29894}}}), flush=True)\n"
+        ),
+    )
+    _ = agy_calls
+    monkeypatch.setattr(
+        codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_codex_command", lambda: codex_prefix)
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: agy_prefix)
+
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-A2-FAILOVER", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    out_dir = repo_dir / "harness" / "runs" / "T-A2-FAILOVER" / "attempts" / f"r1-{sha1[:12]}"
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-A2-FAILOVER",
+            "--ledger",
+            str(ledger_path),
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_dir),
+            "--backend",
+            "auto",
+        ]
+    )
+    assert rc == 0
+    report = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert report["review_gate_status"] == "PASSED"
+    assert report["review_backend"] == "agy"
+    assert report["review_model"] == "gemini-4-neon-medium"
+    assert report["pass1_backend"] == "codex"
+    assert report["pass2_backend"] == "agy"
+    assert report["reused_passes"] == []
+    assert report["exhausted_quota_pools"] == ["openai_codex", "anthropic_agy"]
+    assert agy_log.read_text(encoding="utf-8").splitlines() == [
+        "claude-opus-5-5-medium",
+        "gemini-4-neon-medium",
+    ]
+    led_after = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert led_after["state"] == "READY_FOR_ACCEPTANCE"
+    # Codex pass1 ($0.00235, no double cache subtraction) + Neon pass2 ($0.1463082, no thinking double-count)
+    assert led_after["spent_api_equiv_usd"] == pytest.approx(0.1486582, abs=1e-8)
+
+    # PAUSED_USAGE_SEMANTICS_MISMATCH ledger refuses G4 preflight with rc == 2
+    from harness.scripts import task_runner
+
+    halted_ledger = _setup_ledger_for_g4_test(
+        repo_dir, "T-A2-HALTED", state="PAUSED_USAGE_SEMANTICS_MISMATCH", candidate_sha=sha1
+    )
+    task_runner.save_ledger(halted_ledger, task_runner.load_ledger(halted_ledger))
+    out_halt = repo_dir / "harness" / "runs" / "T-A2-HALTED" / "attempts" / f"r1-{sha1[:12]}"
+    rc_halt = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-A2-HALTED",
+            "--ledger",
+            str(halted_ledger),
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_halt),
+            "--backend",
+            "auto",
+        ]
+    )
+    assert rc_halt == 2
+    assert not out_halt.exists()
+
+    # Cross-attempt --resume-from on v3.0.0 reuses pass1 without re-billing
+    l_res_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-A2-RESUME", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    att1 = repo_dir / "harness" / "runs" / "T-A2-RESUME" / "attempts" / f"att1-{sha1[:12]}"
+    monkeypatch.setattr(
+        codex_room_review,
+        "resolve_agy_command",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("agy unavailable")),
+    )
+    rc_att1 = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-A2-RESUME",
+            "--ledger",
+            str(l_res_path),
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(att1),
+            "--backend",
+            "auto",
+        ]
+    )
+    assert rc_att1 == 2
+    l_after_att1 = json.loads(l_res_path.read_text(encoding="utf-8"))
+    assert l_after_att1["state"] == "BLOCKED_INFRA"
+    assert l_after_att1["spent_api_equiv_usd"] == pytest.approx(0.00235, abs=1e-8)
+
+    # Restore fake AGY for resume attempt 2 -> reuses pass1, runs pass2 on Neon via auto failover
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: agy_prefix)
+    att2 = repo_dir / "harness" / "runs" / "T-A2-RESUME" / "attempts" / f"att2-{sha1[:12]}"
+    rc_att2 = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-A2-RESUME",
+            "--ledger",
+            str(l_res_path),
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(att2),
+            "--resume-from",
+            str(att1),
+            "--backend",
+            "auto",
+        ]
+    )
+    assert rc_att2 == 0
+    rep_att2 = json.loads((att2 / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_att2["reused_passes"] == ["pass1"]
+    assert rep_att2["review_model"] == "gemini-4-neon-medium"
+    l_after_att2 = json.loads(l_res_path.read_text(encoding="utf-8"))
+    assert l_after_att2["state"] == "READY_FOR_ACCEPTANCE"
+    assert l_after_att2["spent_api_equiv_usd"] == pytest.approx(0.1486582, abs=1e-8)
+
+
 
 
 

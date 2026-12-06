@@ -41,8 +41,15 @@ try:
     from harness.scripts import red_proof_verifier, task_runner
     from harness.scripts.codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
+        ReviewerRoutePlan,
+        RouteSpec,
+        compute_route_plan_wall_budget_sec,
+        extract_route_execution_settings as extract_route_execution_settings,
         is_excluded_model,
         load_model_policy,
+        resolve_quota_pool as resolve_quota_pool,
+        resolve_reviewer_route_plan,
+        validate_all_route_settings as validate_all_route_settings,
         verify_role,
     )
     from harness.scripts.schema_utils import (
@@ -65,8 +72,15 @@ except ImportError:
     import task_runner
     from codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
+        ReviewerRoutePlan,
+        RouteSpec,
+        compute_route_plan_wall_budget_sec,
+        extract_route_execution_settings as extract_route_execution_settings,
         is_excluded_model,
         load_model_policy,
+        resolve_quota_pool as resolve_quota_pool,
+        resolve_reviewer_route_plan,
+        validate_all_route_settings as validate_all_route_settings,
         verify_role,
     )
     from schema_utils import (
@@ -590,8 +604,10 @@ def classify_agy_failure(
         return PassFailure(OUTCOME_SCHEMA_OR_POLICY, f"{pass_name}: watchdog timeout")
 
     bad_or_nonzero = _agy_raw_has_nonzero_or_bad_usage(raw_text)
-    _, _, r_in, r_cache, r_out = _extract_agy_cumulative_usage(raw_path)
-    zero_raw_tokens = (r_in + r_cache + r_out) == 0 and not bad_or_nonzero
+    _, _, r_in, r_cache, r_out, r_think, _ = task_runner.extract_agy_cumulative_usage_v2(
+        raw_path
+    )
+    zero_raw_tokens = (r_in + r_cache + r_out + r_think) == 0 and not bad_or_nonzero
     stderr_norm = _norm_provider_text(stderr_provider)
 
     for res in result_errors:
@@ -695,28 +711,6 @@ def _detect_codex_quota_error(
     return None
 
 
-def resolve_quota_pool(model: str | None, policy: dict[str, Any] | None = None) -> str:
-    """Map a reviewer model name to its quota pool identifier."""
-    if isinstance(policy, dict):
-        roles = policy.get("roles", {})
-        if isinstance(roles, dict):
-            fb = roles.get("independent_reviewer_fallbacks", {})
-            if isinstance(fb, dict):
-                pools = fb.get("quota_pools", {})
-                if isinstance(pools, dict) and isinstance(model, str) and model in pools:
-                    pool_val = pools[model]
-                    if isinstance(pool_val, str) and pool_val.strip():
-                        return pool_val.strip()
-    if model is None or model == EXPECTED_REVIEW_MODEL or str(model).lower().startswith("gpt-"):
-        return "openai_codex"
-    low = str(model).strip().lower()
-    if low.startswith("claude-"):
-        return "anthropic_agy"
-    if low.startswith("gemini-"):
-        return "gemini_agy"
-    return f"pool:{low}"
-
-
 def extract_qualified_routes(
     policy: dict[str, Any] | None,
     excluded_prefixes: tuple[str, ...],
@@ -756,109 +750,6 @@ def extract_max_transient_retries(policy: dict[str, Any] | None) -> int:
     if is_strict_int(val) and val >= 0:
         return int(val)
     return 1
-
-
-def extract_route_execution_settings(
-    backend: str,
-    model: str | None,
-    policy: dict[str, Any] | None,
-    *,
-    sequential_flag: bool = False,
-) -> tuple[bool, float, str | None]:
-    """Read and validate per-route ``parallel_passes`` and ``launch_stagger_sec``."""
-    parallel_passes = backend == "codex"
-    launch_stagger_sec = 0.0
-
-    if isinstance(policy, dict):
-        roles = policy.get("roles")
-        if roles is not None and not isinstance(roles, dict):
-            return False, 0.0, "model-policy.json roles must be an object."
-        if isinstance(roles, dict):
-            route_cfg: dict[str, Any] | None = None
-            if backend == "codex":
-                primary = roles.get("independent_reviewer_primary")
-                if primary is not None and not isinstance(primary, dict):
-                    return (
-                        False,
-                        0.0,
-                        "model-policy.json roles.independent_reviewer_primary must be an object.",
-                    )
-                if isinstance(primary, dict):
-                    route_cfg = primary
-            else:
-                fb = roles.get("independent_reviewer_fallbacks")
-                if fb is not None and not isinstance(fb, dict):
-                    return (
-                        False,
-                        0.0,
-                        "model-policy.json roles.independent_reviewer_fallbacks must be an object.",
-                    )
-                if isinstance(fb, dict):
-                    rs = fb.get("route_settings")
-                    if rs is not None and not isinstance(rs, dict):
-                        return (
-                            False,
-                            0.0,
-                            "independent_reviewer_fallbacks.route_settings must be an object.",
-                        )
-                    if isinstance(rs, dict) and isinstance(model, str) and model in rs:
-                        entry = rs[model]
-                        if not isinstance(entry, dict):
-                            return (
-                                False,
-                                0.0,
-                                f"independent_reviewer_fallbacks.route_settings[{model!r}] must be an object.",
-                            )
-                        route_cfg = entry
-
-            if route_cfg is not None:
-                if "parallel_passes" in route_cfg:
-                    raw_par = route_cfg["parallel_passes"]
-                    if not isinstance(raw_par, bool):
-                        return (
-                            False,
-                            0.0,
-                            f"parallel_passes for {backend}:{model} must be a strict boolean.",
-                        )
-                    parallel_passes = raw_par
-                if "launch_stagger_sec" in route_cfg:
-                    raw_stag = route_cfg["launch_stagger_sec"]
-                    if (
-                        isinstance(raw_stag, bool)
-                        or not isinstance(raw_stag, (int, float))
-                        or not math.isfinite(float(raw_stag))
-                        or float(raw_stag) < 0.0
-                    ):
-                        return (
-                            False,
-                            0.0,
-                            f"launch_stagger_sec for {backend}:{model} must be a non-negative finite number.",
-                        )
-                    launch_stagger_sec = float(raw_stag)
-
-    if sequential_flag:
-        parallel_passes = False
-    return parallel_passes, launch_stagger_sec, None
-
-
-def validate_all_route_settings(policy: dict[str, Any] | None) -> str | None:
-    """Validate codex primary and all configured agy route_settings entries."""
-    _, _, codex_err = extract_route_execution_settings("codex", EXPECTED_REVIEW_MODEL, policy)
-    if codex_err:
-        return codex_err
-    _, _, agy_err = extract_route_execution_settings("agy", None, policy)
-    if agy_err:
-        return agy_err
-    if isinstance(policy, dict):
-        roles = policy.get("roles")
-        fb = roles.get("independent_reviewer_fallbacks") if isinstance(roles, dict) else None
-        rs = fb.get("route_settings") if isinstance(fb, dict) else None
-        if isinstance(rs, dict):
-            for model_key in rs:
-                _, _, entry_err = extract_route_execution_settings("agy", str(model_key), policy)
-                if entry_err:
-                    return entry_err
-    return None
 
 
 def compute_execution_contract_sha256(
@@ -4658,6 +4549,9 @@ def _preflight_g4_caps(
     candidate_sha: str,
     ledger_path: Path | None,
     *,
+    route_plan: ReviewerRoutePlan | None = None,
+    policy_data: dict[str, Any] | None = None,
+    excluded_prefixes: tuple[str, ...] = (),
     qualified_routes: list[str] | None = None,
     max_transient_retries: int = 1,
     commit_base_sha: str = "",
@@ -4722,6 +4616,7 @@ def _preflight_g4_caps(
 
     halted_states = {
         "PAUSED_BUDGET",
+        "PAUSED_USAGE_SEMANTICS_MISMATCH",
         "ESCALATE_TO_HUMAN",
         "NEEDS_REPLAN",
         "BLOCKED",
@@ -4738,10 +4633,68 @@ def _preflight_g4_caps(
     def _compute_hard_deadline(retries_count: int) -> tuple[float | None, str | None]:
         if args.timeout <= 0:
             return None, None
-        attempts_per_pass = 1 + max(0, int(retries_count))
-        n_routes = max(1, len(qualified_routes or []))
-        margin = min(120.0, max(0.5, float(args.timeout) * 0.2))
-        deadline_sec = float(args.timeout) * attempts_per_pass * (1 + 2 * n_routes) + margin
+        eff_retry_override = max(0, int(retries_count))
+        if route_plan is not None:
+            scoped_plan = resolve_reviewer_route_plan(
+                policy_data,
+                excluded_prefixes,
+                sequential_override=bool(args.sequential),
+                model_override=(args.model if args.backend != "agy" else None),
+                fallback_model_override=(
+                    (args.model or args.fallback_model)
+                    if args.backend == "agy"
+                    else args.fallback_model
+                ),
+                max_transient_retries_override=eff_retry_override,
+            )
+        else:
+            scoped_plan = ReviewerRoutePlan(
+                primary=RouteSpec(
+                    backend="codex",
+                    model=EXPECTED_REVIEW_MODEL,
+                    parallel_passes=not bool(args.sequential),
+                    launch_stagger_sec=0.0,
+                    quota_pool="openai_codex",
+                    max_transient_retries=eff_retry_override,
+                    is_primary=True,
+                ),
+                fallbacks=tuple(
+                    RouteSpec(
+                        backend="agy",
+                        model=m,
+                        parallel_passes=False,
+                        launch_stagger_sec=0.0,
+                        quota_pool=resolve_quota_pool(m, policy_data, backend="agy"),
+                        max_transient_retries=eff_retry_override,
+                        is_primary=False,
+                    )
+                    for m in (qualified_routes or [])
+                ),
+            )
+        if args.backend == "codex":
+            scoped_plan = ReviewerRoutePlan(primary=scoped_plan.primary, fallbacks=())
+        elif args.backend == "agy":
+            agy_route = (
+                scoped_plan.fallbacks[0]
+                if scoped_plan.fallbacks
+                else RouteSpec(
+                    backend="agy",
+                    model=DEFAULT_AGY_FALLBACK_MODEL,
+                    parallel_passes=False,
+                    launch_stagger_sec=0.0,
+                    quota_pool=resolve_quota_pool(
+                        DEFAULT_AGY_FALLBACK_MODEL, policy_data, backend="agy"
+                    ),
+                    max_transient_retries=eff_retry_override,
+                    is_primary=False,
+                )
+            )
+            scoped_plan = ReviewerRoutePlan(primary=agy_route, fallbacks=())
+        deadline_sec = compute_route_plan_wall_budget_sec(
+            scoped_plan,
+            float(args.timeout),
+            remaining_passes=2,
+        )
         return deadline_sec, (now_dt + timedelta(seconds=deadline_sec)).isoformat()
 
     discovered_extra_tracker_paths: list[Path] = []
@@ -5062,7 +5015,11 @@ def _preflight_g4_caps(
         )
         effective_pkt = max(g4_pkt, tracker_pkt)
         if effective_pkt >= l_max_pkt:
-            if ledger_in_flight == 0 and ledger["state"] not in {"PAUSED_BUDGET", "VERIFIED"}:
+            if ledger_in_flight == 0 and ledger["state"] not in {
+                "PAUSED_BUDGET",
+                "PAUSED_USAGE_SEMANTICS_MISMATCH",
+                "VERIFIED",
+            }:
                 ledger["state"] = "NEEDS_REPLAN"
                 task_runner._append_event(
                     ledger,
@@ -5257,6 +5214,13 @@ def _extract_agy_cumulative_usage(
     return task_runner.extract_agy_cumulative_usage(raw_path)
 
 
+def _extract_agy_cumulative_usage_v2(
+    raw_path: Path,
+) -> tuple[str | None, str | None, int, int, int, int, int | None]:
+    """Extract (conv_id, model, in, cache, out, think, total) from AGY."""
+    return task_runner.extract_agy_cumulative_usage_v2(raw_path)
+
+
 def _extract_raw_log_tag(raw_path: Path, pass_name: str) -> str:
     """Extract archive tag from `<pass_name>[.<tag>].raw.jsonl` without dot splitting."""
     return task_runner._extract_raw_log_tag(raw_path, pass_name)
@@ -5319,6 +5283,7 @@ def _plan_raw_log_billing(
             continue
         p_state = states[pass_name]
         for raw_path in sorted(out_dir.glob(f"{pass_name}*.raw.jsonl")):
+            raw_log_key = f"{norm_out}:{raw_path.name}"
             if p_state.is_complete and _raw_log_has_malformed_usage(raw_path):
                 unbillable_errors.append(
                     f"Unbillable malformed token usage in {raw_path.name}."
@@ -5349,13 +5314,34 @@ def _plan_raw_log_billing(
                         "a_in": sum(d[0] for d in codex_deltas),
                         "a_cache": sum(d[1] for d in codex_deltas),
                         "a_out": sum(d[2] for d in codex_deltas),
-                        "conv_id": f"codex_raw:{norm_out}:{raw_path.name}",
+                        "a_think": 0,
+                        "a_total": None,
+                        "source_format": "normalized_v1",
+                        "provider_session_id": None,
+                        "attempt_raw_log_key": raw_log_key,
+                        "conv_id": f"codex_raw:{raw_log_key}",
                     }
                 )
                 continue
 
-            conv_id, ev_model, a_in, a_cache, a_out = _extract_agy_cumulative_usage(raw_path)
-            if not (a_in or a_cache or a_out):
+            conv_id, ev_model, a_in, a_cache, a_out, a_think, a_total = (
+                _extract_agy_cumulative_usage_v2(raw_path)
+            )
+            if not (a_in or a_cache or a_out or a_think):
+                continue
+            try:
+                task_runner.normalize_usage_counters(
+                    input_tokens=a_in,
+                    output_tokens=a_out,
+                    thinking_tokens=a_think,
+                    cache_read_tokens=a_cache,
+                    source_format="agy_stream_json_v1",
+                    total_tokens=a_total,
+                )
+            except ValueError as exc:
+                unbillable_errors.append(
+                    f"Unbillable malformed token usage in {raw_path.name}: {exc}"
+                )
                 continue
             route_model = _resolve_raw_log_model(
                 raw_path,
@@ -5381,7 +5367,12 @@ def _plan_raw_log_billing(
                     "a_in": a_in,
                     "a_cache": a_cache,
                     "a_out": a_out,
-                    "conv_id": conv_id or f"agy_raw:{norm_out}:{raw_path.name}",
+                    "a_think": a_think,
+                    "a_total": a_total,
+                    "source_format": "agy_stream_json_v1",
+                    "provider_session_id": conv_id,
+                    "attempt_raw_log_key": raw_log_key,
+                    "conv_id": conv_id or f"agy_raw:{raw_log_key}",
                 }
             )
     return bill_entries, unbillable_errors
@@ -5398,10 +5389,14 @@ def _apply_bill_entries_in_memory(
             model=item["model"],
             input_tokens=item["a_in"],
             output_tokens=item["a_out"],
-            thinking_tokens=0,
+            thinking_tokens=item.get("a_think", 0),
             cache_read_tokens=item["a_cache"],
             conversation_id=item["conv_id"],
             counter_mode="cumulative",
+            source_format=item.get("source_format", "normalized_v1"),
+            total_tokens=item.get("a_total"),
+            provider_session_id=item.get("provider_session_id"),
+            attempt_raw_log_key=item.get("attempt_raw_log_key"),
         )
 
 
@@ -5415,11 +5410,23 @@ def _has_unbilled_entries(
         prev = usage_map.get(item["conv_id"])
         if not isinstance(prev, dict):
             return True
-        if (
-            item["a_in"] > int(prev.get("input_tokens", 0))
-            or item["a_out"] > int(prev.get("output_tokens", 0))
-            or item["a_cache"] > int(prev.get("cache_read_tokens", 0))
-        ):
+        b_in, b_cache, b_out, _, _ = task_runner.normalize_usage_counters(
+            input_tokens=item["a_in"],
+            output_tokens=item["a_out"],
+            thinking_tokens=item.get("a_think", 0),
+            cache_read_tokens=item["a_cache"],
+            source_format=item.get("source_format", "normalized_v1"),
+            total_tokens=item.get("a_total"),
+        )
+        prev_in = int(prev.get("billable_input_tokens", prev.get("input_tokens", 0)))
+        prev_cache = int(
+            prev.get("billable_cache_read_tokens", prev.get("cache_read_tokens", 0))
+        )
+        if "billable_output_tokens" in prev:
+            prev_out = int(prev["billable_output_tokens"])
+        else:
+            prev_out = int(prev.get("output_tokens", 0)) + int(prev.get("thinking_tokens", 0))
+        if b_in > prev_in or b_out > prev_out or b_cache > prev_cache:
             return True
     return False
 
@@ -5536,7 +5543,13 @@ def _is_matching_ledger_reservation(
         and int(raw_l_pv) == int(raw_r_pv)
         and str(ledger.get("task_id", "")) == str(res_meta.get("task_id", ""))
         and str(ledger.get("base_sha", "")) == str(res_meta.get("base_sha", ""))
-        and ledger.get("state") in {"REVIEW_FROZEN_G4", "BLOCKED_INFRA", "PAUSED_BUDGET"}
+        and ledger.get("state")
+        in {
+            "REVIEW_FROZEN_G4",
+            "BLOCKED_INFRA",
+            "PAUSED_BUDGET",
+            "PAUSED_USAGE_SEMANTICS_MISMATCH",
+        }
     )
 
 
@@ -5613,11 +5626,13 @@ def _record_g4_outcome(
                         limit = float(ledger_corr.get("budget_limit_usd", 0.0))
                         reserved = task_runner._active_reserved_usd(ledger_corr)
                         committed = round(spent + reserved, 8)
-                        if ledger_corr.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"} and (
-                            ledger_corr.get("state") == "PAUSED_BUDGET"
-                            or (limit > 0 and committed > round(limit, 8))
-                        ):
-                            ledger_corr["state"] = "PAUSED_BUDGET"
+                        if ledger_corr.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
+                            if ledger_corr.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                                ledger_corr["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                            elif ledger_corr.get("state") == "PAUSED_BUDGET" or (
+                                limit > 0 and committed > round(limit, 8)
+                            ):
+                                ledger_corr["state"] = "PAUSED_BUDGET"
                         task_runner._append_event(
                             ledger_corr,
                             "G4_STALE_RESERVATION_IGNORED",
@@ -5652,14 +5667,15 @@ def _record_g4_outcome(
                     reserved = task_runner._active_reserved_usd(ledger_corr)
                     committed = round(spent + reserved, 8)
                     if ledger_corr.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
-                        ledger_corr["state"] = (
-                            "PAUSED_BUDGET"
-                            if (
-                                ledger_corr.get("state") == "PAUSED_BUDGET"
-                                or (limit > 0 and committed > round(limit, 8))
-                            )
-                            else "BLOCKED"
-                        )
+                        if ledger_corr.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                            ledger_corr["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                        elif (
+                            ledger_corr.get("state") == "PAUSED_BUDGET"
+                            or (limit > 0 and committed > round(limit, 8))
+                        ):
+                            ledger_corr["state"] = "PAUSED_BUDGET"
+                        else:
+                            ledger_corr["state"] = "BLOCKED"
                         ledger_corr["last_g4_candidate_sha"] = candidate_sha
                         ledger_corr["last_g4_status"] = "BLOCKED"
                     task_runner._append_event(
@@ -5739,11 +5755,14 @@ def _record_g4_outcome(
                 budget_exceeded = ledger.get("state") == "PAUSED_BUDGET" or (
                     limit > 0 and committed > round(limit, 8)
                 )
-                if budget_exceeded and ledger.get("state") not in {
+                if ledger.get("state") not in {
                     "VERIFIED",
                     "ESCALATE_TO_HUMAN",
                 }:
-                    ledger["state"] = "PAUSED_BUDGET"
+                    if ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                        ledger["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                    elif budget_exceeded:
+                        ledger["state"] = "PAUSED_BUDGET"
                 task_runner._append_event(
                     ledger,
                     "G4_STALE_RESERVATION_IGNORED",
@@ -5822,7 +5841,14 @@ def _record_g4_outcome(
                 ledger["last_g4_status"] = effective_gate_status
                 ledger["transient_retries_in_stage"] = 0
 
-                if budget_exceeded:
+                if ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                    ledger["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                    task_runner._append_event(
+                        ledger,
+                        "G4_USAGE_SEMANTICS_MISMATCH_PAUSED",
+                        {"candidate_sha": candidate_sha},
+                    )
+                elif budget_exceeded:
                     ledger["state"] = "PAUSED_BUDGET"
                     task_runner._append_event(
                         ledger,
@@ -5903,7 +5929,12 @@ def _record_g4_outcome(
                 if t_err not in report.setdefault("errors", []):
                     report["errors"].append(t_err)
                 if ledger is not None and ledger_path is not None:
-                    if ledger.get("state") not in {"PAUSED_BUDGET", "VERIFIED", "ESCALATE_TO_HUMAN"}:
+                    if ledger.get("state") not in {
+                        "PAUSED_BUDGET",
+                        "PAUSED_USAGE_SEMANTICS_MISMATCH",
+                        "VERIFIED",
+                        "ESCALATE_TO_HUMAN",
+                    }:
                         ledger["state"] = "BLOCKED"
                     if ledger.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
                         ledger["last_g4_status"] = "BLOCKED"
@@ -6015,7 +6046,9 @@ def _release_g4_reservation_on_abort(
                         == str(res_meta.get("task_id", ""))
                     )
                     if ledger.get("state") not in {"VERIFIED", "ESCALATE_TO_HUMAN"}:
-                        if over_budget:
+                        if ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                            ledger["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                        elif over_budget:
                             ledger["state"] = "PAUSED_BUDGET"
                         elif epoch_ok:
                             ledger["state"] = "BLOCKED"
@@ -6027,11 +6060,15 @@ def _release_g4_reservation_on_abort(
                         "G4_ABORTED_RELEASE" if epoch_ok else "G4_STALE_RESERVATION_ABORTED",
                         {"candidate_sha": candidate_sha, "reservation_id": reservation_id},
                     )
-                elif over_budget and ledger.get("state") not in {
+                elif (
+                    over_budget
+                    or ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+                ) and ledger.get("state") not in {
                     "VERIFIED",
                     "ESCALATE_TO_HUMAN",
                 }:
-                    ledger["state"] = "PAUSED_BUDGET"
+                    if ledger.get("state") != "PAUSED_USAGE_SEMANTICS_MISMATCH":
+                        ledger["state"] = "PAUSED_BUDGET"
                 task_runner.save_ledger(ledger_path, ledger)
 
         if has_tracker_res and tracker is not None and tracker_path is not None:
@@ -6171,20 +6208,29 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-    qualified_routes, routes_err = extract_qualified_routes(policy_data, effective_prefixes)
-    if routes_err:
-        print(f"[codex_room_review] BLOCKED: {routes_err}", file=sys.stderr)
-        return 2
     window_guard_enabled, window_exhausted_pct, guard_err = extract_codex_window_guard_config(
         policy_data
     )
     if guard_err:
         print(f"[codex_room_review] BLOCKED: {guard_err}", file=sys.stderr)
         return 2
-    route_cfg_err = validate_all_route_settings(policy_data)
-    if route_cfg_err:
-        print(f"[codex_room_review] BLOCKED: {route_cfg_err}", file=sys.stderr)
+    try:
+        route_plan = resolve_reviewer_route_plan(
+            policy_data,
+            effective_prefixes,
+            sequential_override=bool(args.sequential),
+            model_override=(args.model if args.backend != "agy" else None),
+            fallback_model_override=(
+                (args.model or args.fallback_model)
+                if args.backend == "agy"
+                else args.fallback_model
+            ),
+            max_transient_retries_override=args.max_transient_retries,
+        )
+    except ValueError as exc:
+        print(f"[codex_room_review] BLOCKED: {exc}", file=sys.stderr)
         return 2
+    qualified_routes = [r.model for r in route_plan.fallbacks]
     max_transient_retries = extract_max_transient_retries(policy_data)
     policy_file = git_top / "harness" / "model-policy.json"
     policy_sha256 = (
@@ -6284,6 +6330,9 @@ def main(argv: list[str] | None = None) -> int:
             git_top,
             candidate_sha,
             active_ledger_path,
+            route_plan=route_plan,
+            policy_data=policy_data,
+            excluded_prefixes=effective_prefixes,
             qualified_routes=qualified_routes,
             max_transient_retries=max_transient_retries,
             commit_base_sha=info["base_sha"],
@@ -6316,6 +6365,7 @@ def main(argv: list[str] | None = None) -> int:
             candidate_sha=candidate_sha,
             policy_data=policy_data,
             effective_prefixes=effective_prefixes,
+            route_plan=route_plan,
             qualified_routes=qualified_routes,
             max_transient_retries=max_transient_retries,
             agy_idle_timeout_sec=agy_idle_timeout_sec,
@@ -6357,7 +6407,21 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             )
             if is_strict_int(raw_r):
-                max_transient_retries = max(0, int(raw_r))
+                ledger_retries = max(0, int(raw_r))
+                if ledger_retries != max_transient_retries:
+                    max_transient_retries = ledger_retries
+                    route_plan = resolve_reviewer_route_plan(
+                        policy_data,
+                        effective_prefixes,
+                        sequential_override=bool(args.sequential),
+                        model_override=(args.model if args.backend != "agy" else None),
+                        fallback_model_override=(
+                            (args.model or args.fallback_model)
+                            if args.backend == "agy"
+                            else args.fallback_model
+                        ),
+                        max_transient_retries_override=ledger_retries,
+                    )
 
         l_deadlines = (
             loaded_cfg_ledger.get("deadlines_sec")
@@ -6454,6 +6518,7 @@ def _execute_after_preflight(
     candidate_sha: str,
     policy_data: dict[str, Any] | None,
     effective_prefixes: tuple[str, ...],
+    route_plan: ReviewerRoutePlan,
     qualified_routes: list[str],
     max_transient_retries: int,
     agy_idle_timeout_sec: float = DEFAULT_AGY_IDLE_TIMEOUT_SEC,
@@ -6705,8 +6770,31 @@ def _execute_after_preflight(
     reused_passes: list[str] = []
     exhausted_quota_pools: list[str] = []
 
-    def _mark_pool_exhausted(model_name: str | None) -> str:
-        pool = resolve_quota_pool(model_name, policy_data)
+    def _resolve_active_route(backend_name: str, model_name: str | None) -> RouteSpec:
+        if backend_name == "codex":
+            if model_name is None or model_name == route_plan.primary.model:
+                return route_plan.primary
+            return resolve_reviewer_route_plan(
+                policy_data,
+                effective_prefixes,
+                sequential_override=bool(args.sequential),
+                model_override=model_name,
+                max_transient_retries_override=args.max_transient_retries,
+            ).primary
+        for fb in route_plan.fallbacks:
+            if model_name == fb.model:
+                return fb
+        eff_agy_model = model_name or DEFAULT_AGY_FALLBACK_MODEL
+        return resolve_reviewer_route_plan(
+            policy_data,
+            effective_prefixes,
+            sequential_override=bool(args.sequential),
+            fallback_model_override=eff_agy_model,
+            max_transient_retries_override=args.max_transient_retries,
+        ).fallbacks[0]
+
+    def _mark_pool_exhausted(model_name: str | None, *, backend_name: str | None = None) -> str:
+        pool = resolve_quota_pool(model_name, policy_data, backend=backend_name)
         if pool not in exhausted_quota_pools:
             exhausted_quota_pools.append(pool)
         return pool
@@ -6933,19 +7021,14 @@ def _execute_after_preflight(
         report["pass2_model"] = states["pass2"].model
         report["reused_passes"] = list(reused_passes)
         report["exhausted_quota_pools"] = list(exhausted_quota_pools)
-        eff_parallel, eff_stagger, _ = extract_route_execution_settings(
-            active_backend,
-            active_model,
-            policy_data,
-            sequential_flag=args.sequential,
-        )
+        active_route = _resolve_active_route(active_backend, active_model)
         report["execution_contract_sha256"] = compute_execution_contract_sha256(
             backend=active_backend,
             model=active_model,
-            parallel_passes=eff_parallel,
-            launch_stagger_sec=eff_stagger,
-            quota_pool=resolve_quota_pool(active_model, policy_data),
-            max_transient_retries=max_transient_retries,
+            parallel_passes=active_route.parallel_passes,
+            launch_stagger_sec=active_route.launch_stagger_sec,
+            quota_pool=active_route.quota_pool,
+            max_transient_retries=active_route.max_transient_retries,
             review_script_sha256=review_script_sha256,
             sync_script_sha256=sync_script_sha256,
             pass1_prompt_sha256=pass1_prompt_sha256,
@@ -7088,7 +7171,12 @@ def _execute_after_preflight(
             return 2
         if report["review_gate_status"] in {"BLOCKED", "BLOCKED_AUTH", "BLOCKED_INFRA"}:
             return 2
-        if resulting_ledger_state in {"PAUSED_BUDGET", "STALE_RESERVATION", "ESCALATE_TO_HUMAN"} or (
+        if resulting_ledger_state in {
+            "PAUSED_BUDGET",
+            "PAUSED_USAGE_SEMANTICS_MISMATCH",
+            "STALE_RESERVATION",
+            "ESCALATE_TO_HUMAN",
+        } or (
             report["review_gate_status"] == "PASSED"
             and resulting_ledger_state
             in {"BLOCKED", "BLOCKED_AUTH", "BLOCKED_INFRA", "NEEDS_REPLAN"}
@@ -7249,20 +7337,15 @@ def _execute_after_preflight(
                         )
             return res
 
-        route_parallel, route_stagger, _ = extract_route_execution_settings(
-            backend_name,
-            model_name,
-            policy_data,
-            sequential_flag=args.sequential,
-        )
+        active_route = _resolve_active_route(backend_name, model_name)
         results: dict[str, dict[str, Any] | None] = {}
         if len(target_passes) == 2:
-            exec_kwargs: dict[str, Any] = {"sequential": not route_parallel}
+            exec_kwargs: dict[str, Any] = {"sequential": not active_route.parallel_passes}
             if (
-                route_stagger > 0
+                active_route.launch_stagger_sec > 0
                 and "stagger_sec" in inspect.signature(_execute_two_passes).parameters
             ):
-                exec_kwargs["stagger_sec"] = route_stagger
+                exec_kwargs["stagger_sec"] = active_route.launch_stagger_sec
             r1, r2 = _execute_two_passes(
                 _run_pass_with_early_prov,
                 kwargs_by_pass[target_passes[0]],
@@ -7285,11 +7368,14 @@ def _execute_after_preflight(
         backend_name: str,
         cli_prefix: list[str],
         model_name: str,
+        route_spec: RouteSpec | None = None,
     ) -> tuple[str, list[str], list[str]]:
         needed = [p for p in ("pass1", "pass2") if not states[p].is_complete]
         if not needed:
             return "OK", [], []
 
+        stage_route = route_spec or _resolve_active_route(backend_name, model_name)
+        eff_stage_retries = stage_route.max_transient_retries
         retries_used = {p: 0 for p in needed}
         failures: dict[str, PassFailure] = {}
         classifier = classify_codex_failure if backend_name == "codex" else classify_agy_failure
@@ -7375,7 +7461,7 @@ def _execute_after_preflight(
             retry_targets = [
                 p
                 for p, f in failures.items()
-                if f.category == OUTCOME_TRANSIENT and retries_used[p] < max_transient_retries
+                if f.category == OUTCOME_TRANSIENT and retries_used[p] < eff_stage_retries
             ]
             if not retry_targets:
                 reasons = [f.reason for f in failures.values()]
@@ -7410,12 +7496,13 @@ def _execute_after_preflight(
         return _finalize_and_exit()
 
     if args.backend == "agy":
-        active_backend = "agy"
-        active_model = (
-            args.model
-            or args.fallback_model
-            or (qualified_routes[0] if qualified_routes else DEFAULT_AGY_FALLBACK_MODEL)
+        agy_route = (
+            route_plan.fallbacks[0]
+            if route_plan.fallbacks
+            else _resolve_active_route("agy", DEFAULT_AGY_FALLBACK_MODEL)
         )
+        active_backend = "agy"
+        active_model = agy_route.model
         _sync_abort_ctx()
         if is_excluded_model(active_model, effective_prefixes):
             forced_gate_status = "BLOCKED"
@@ -7428,9 +7515,11 @@ def _execute_after_preflight(
             forced_gate_status = "BLOCKED_INFRA"
             stage_extra_errors.append(str(exc))
             return _finalize_and_exit()
-        outcome, st_errs, _ = _run_provider_stage("agy", agy_prefix, active_model)
+        outcome, st_errs, _ = _run_provider_stage(
+            "agy", agy_prefix, active_model, route_spec=agy_route
+        )
         if outcome == "QUOTA_EXHAUSTED":
-            _mark_pool_exhausted(active_model)
+            _mark_pool_exhausted(active_model, backend_name="agy")
             forced_gate_status = "BLOCKED_INFRA"
             stage_extra_errors.extend(st_errs)
         elif outcome in {"BLOCKED", "BLOCKED_AUTH", "BLOCKED_INFRA"}:
@@ -7451,8 +7540,9 @@ def _execute_after_preflight(
         stage_extra_errors.append(model_err)
         return _finalize_and_exit()
 
-    active_model = EXPECTED_REVIEW_MODEL
-    primary_model = EXPECTED_REVIEW_MODEL
+    primary_route = route_plan.primary
+    active_model = primary_route.model
+    primary_model = primary_route.model
     _sync_abort_ctx()
     v1 = _call_verify_role("pass1", args.runtime_root, git_top)
     v2 = _call_verify_role("pass2", args.runtime_root, git_top)
@@ -7478,7 +7568,7 @@ def _execute_after_preflight(
             stage_extra_errors.append(msg)
             return _finalize_and_exit()
         fallback_reason = "codex_cli_not_found"
-        _mark_pool_exhausted(EXPECTED_REVIEW_MODEL)
+        _mark_pool_exhausted(primary_route.model, backend_name="codex")
 
     if codex_prefix is not None and window_guard_enabled and any(
         not s.is_complete for s in states.values()
@@ -7498,7 +7588,7 @@ def _execute_after_preflight(
                 encoding="utf-8",
             )
         if rl_exhausted and rl_reason:
-            _mark_pool_exhausted(EXPECTED_REVIEW_MODEL)
+            _mark_pool_exhausted(primary_route.model, backend_name="codex")
             if args.backend == "codex":
                 forced_gate_status = "BLOCKED_INFRA"
                 stage_extra_errors.append(rl_reason)
@@ -7508,7 +7598,7 @@ def _execute_after_preflight(
 
     if codex_prefix is not None:
         outcome, st_errs, failed_passes = _run_provider_stage(
-            "codex", codex_prefix, EXPECTED_REVIEW_MODEL
+            "codex", codex_prefix, primary_route.model, route_spec=primary_route
         )
         if outcome == "OK":
             if states["pass1"].backend and states["pass1"].backend != "codex":
@@ -7516,7 +7606,7 @@ def _execute_after_preflight(
                 active_model = states["pass1"].model
             return _finalize_and_exit()
         if outcome == "QUOTA_EXHAUSTED":
-            _mark_pool_exhausted(EXPECTED_REVIEW_MODEL)
+            _mark_pool_exhausted(primary_route.model, backend_name="codex")
             if args.backend == "codex":
                 forced_gate_status = "BLOCKED_INFRA"
                 stage_extra_errors.extend(st_errs)
@@ -7551,9 +7641,7 @@ def _execute_after_preflight(
                     prior_unreused_findings[p_name] = dict(p_state.payload)
                     p_state.is_complete = False
 
-        candidate_routes = (
-            [args.fallback_model] if args.fallback_model is not None else list(qualified_routes)
-        )
+        candidate_routes = list(route_plan.fallbacks)
         if not candidate_routes:
             forced_gate_status = "BLOCKED_INFRA"
             stage_extra_errors.append(
@@ -7561,9 +7649,9 @@ def _execute_after_preflight(
             )
             return _finalize_and_exit()
 
-        for route_idx, route_model in enumerate(candidate_routes):
-            pool = resolve_quota_pool(route_model, policy_data)
-            if pool in exhausted_quota_pools:
+        for route_idx, route_spec in enumerate(candidate_routes):
+            route_model = route_spec.model
+            if route_spec.quota_pool in exhausted_quota_pools:
                 continue
             try:
                 agy_prefix = resolve_agy_command()
@@ -7584,11 +7672,13 @@ def _execute_after_preflight(
             route_models_by_tag[f"agy-failed-{route_idx}"] = route_model
             _sync_abort_ctx()
 
-            outcome, st_errs, failed_passes = _run_provider_stage("agy", agy_prefix, route_model)
+            outcome, st_errs, failed_passes = _run_provider_stage(
+                "agy", agy_prefix, route_model, route_spec=route_spec
+            )
             if outcome == "OK":
                 return _finalize_and_exit()
             if outcome == "QUOTA_EXHAUSTED":
-                _mark_pool_exhausted(route_model)
+                _mark_pool_exhausted(route_model, backend_name="agy")
                 for fp in failed_passes:
                     actual_tag = _archive_pass_logs(out_dir, fp, f"agy-failed-{route_idx}")
                     route_models_by_tag[actual_tag] = route_model

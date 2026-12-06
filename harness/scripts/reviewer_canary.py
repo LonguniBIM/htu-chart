@@ -23,14 +23,14 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from harness.scripts.codex_room_review import (
-        extract_route_execution_settings,
-        validate_all_route_settings,
-    )
     from harness.scripts.codex_room_sync import (
         MANDATORY_EXCLUDED_MODEL_PREFIXES,
+        ReviewerRoutePlan,
+        compute_route_plan_wall_budget_sec,
         is_excluded_model,
         load_model_policy,
+        resolve_reviewer_route_plan,
+        validate_all_route_settings,
     )
     from harness.scripts.schema_utils import (
         cleanup_readonly_tree,
@@ -38,14 +38,14 @@ try:
         run_managed_cmd,
     )
 except ImportError:
-    from codex_room_review import (
-        extract_route_execution_settings,
-        validate_all_route_settings,
-    )
     from codex_room_sync import (
         MANDATORY_EXCLUDED_MODEL_PREFIXES,
+        ReviewerRoutePlan,
+        compute_route_plan_wall_budget_sec,
         is_excluded_model,
         load_model_policy,
+        resolve_reviewer_route_plan,
+        validate_all_route_settings,
     )
     from schema_utils import (
         cleanup_readonly_tree,
@@ -503,9 +503,17 @@ def _evaluate_case(
             }
         candidate_policy_bytes = cand_bytes
         staged_policy_sha256 = cand_sha
-        expected_parallel, _, _ = extract_route_execution_settings(
-            "agy", candidate_model, cand_data
+        cand_plan = resolve_reviewer_route_plan(
+            cand_data, cand_excl, fallback_model_override=candidate_model
         )
+        agy_route = cand_plan.fallbacks[0]
+        expected_parallel = agy_route.parallel_passes
+    else:
+        agy_route = resolve_reviewer_route_plan(
+            None,
+            MANDATORY_EXCLUDED_MODEL_PREFIXES,
+            fallback_model_override=candidate_model,
+        ).fallbacks[0]
 
     try:
         base_sha, cand_sha = _create_synthetic_repo(
@@ -537,7 +545,15 @@ def _evaluate_case(
             "--idle-timeout",
             str(idle_timeout_sec),
         ]
-        subprocess_timeout = (timeout_sec * 2.0 + 60.0) if timeout_sec > 0 else 0.0
+        subprocess_timeout = (
+            compute_route_plan_wall_budget_sec(
+                ReviewerRoutePlan(primary=agy_route, fallbacks=()),
+                float(timeout_sec),
+                remaining_passes=2,
+            )
+            if timeout_sec > 0
+            else 0.0
+        )
         proc = run_managed_cmd(cmd, timeout_sec=subprocess_timeout)
         rc = proc.returncode
         if rc != 0:
@@ -734,9 +750,9 @@ def run_canary(
             print(f"[reviewer_canary] BLOCKED: {msg}", file=sys.stderr)
             return 2, {"passed": False, "error": msg}
         staged_policy_sha256 = cand_sha
-        expected_parallel, _, _ = extract_route_execution_settings(
-            "agy", candidate_model, cand_data
-        )
+        expected_parallel = resolve_reviewer_route_plan(
+            cand_data, cand_excl, fallback_model_override=candidate_model
+        ).fallbacks[0].parallel_passes
 
     out_dir = out_dir.resolve()
     report_path = out_dir / "canary-report.json"

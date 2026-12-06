@@ -11,6 +11,7 @@ import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -5210,6 +5211,579 @@ def test_h5_wall_clock_extension_ceiling_headroom_split_cycle_and_task_id_mismat
             repo_root=tmp_path,
         )
     assert r1.exists()
+
+
+def test_x04_usage_legacy_v1_case3_and_agy_stream_reclaim(tmp_path: Path) -> None:
+    """DR-003 RED->GREEN: legacy v1->v2 Case 3 baseline conversion and AGY stream v2 metadata."""
+    # 1. Legacy v1 record (output=100, thinking=40, billed_usd=0.0021) continued with
+    #    cumulative normalized_v1 (output=130, thinking=0) must convert prev.output + prev.thinking
+    #    to 140 before diffing, resulting in delta_usd == 0.0 (no 30-token overcharge).
+    ledger_path = tmp_path / "ledger_c3.json"
+    ledger = task_runner.init_or_load_ledger(
+        ledger_path, root_task_id="T-X04-RED", base_sha="0" * 40, budget_usd=6.0
+    )
+    ledger["usage_by_conversation"]["conv-c3"] = {
+        "model": "gemini-4-neon-medium",
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+        "thinking_tokens": 40,
+        "billed_usd": 0.0021,
+    }
+    ledger["spent_api_equiv_usd"] = 0.0021
+    delta_usd, rc = task_runner.apply_usage_to_ledger_dict(
+        ledger,
+        model="gemini-4-neon-medium",
+        input_tokens=0,
+        output_tokens=130,
+        thinking_tokens=0,
+        cache_read_tokens=0,
+        conversation_id="conv-c3",
+        counter_mode="cumulative",
+    )
+    assert rc == 0
+    assert delta_usd == pytest.approx(0.0, abs=1e-9)
+    rec = ledger["usage_by_conversation"]["conv-c3"]
+    assert rec["output_tokens"] == 140
+    assert rec["thinking_tokens"] == 0
+    assert rec["billed_usd"] == pytest.approx(0.0021, abs=1e-9)
+
+    # 2. AGY stream JSONL reclaim must bill exact $0.1463082 (no thinking double-count)
+    #    and persist v2 semantic 4-tuple + diagnostic_thinking_tokens=2713.
+    att_dir = tmp_path / "attempts" / "att1"
+    att_dir.mkdir(parents=True)
+    raw_lines = [
+        json.dumps(
+            {
+                "event": "init",
+                "conversation_id": "7076f85c-5581-408e-9ee1-8bdd7127057b",
+                "init": {"model": "gemini-4-neon-medium"},
+            }
+        ),
+        json.dumps(
+            {
+                "event": "result",
+                "conversation_id": "7076f85c-5581-408e-9ee1-8bdd7127057b",
+                "result": {
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 26224,
+                        "output_tokens": 3670,
+                        "thinking_tokens": 2713,
+                        "cache_read_tokens": 41954,
+                        "total_tokens": 29894,
+                    },
+                },
+            }
+        ),
+    ]
+    (att_dir / "pass1.raw.jsonl").write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+    ledger_agy = task_runner.init_or_load_ledger(
+        tmp_path / "ledger_agy.json", root_task_id="T-X04-AGY", base_sha="0" * 40, budget_usd=6.0
+    )
+    assert task_runner._reconcile_raw_logs_for_reclaim(att_dir, ledger_agy, repo_root=tmp_path)
+    assert ledger_agy["spent_api_equiv_usd"] == pytest.approx(0.1463082, abs=1e-9)
+    agy_rec = ledger_agy["usage_by_conversation"]["7076f85c-5581-408e-9ee1-8bdd7127057b"]
+    assert agy_rec.get("usage_schema_version") == 2
+    assert agy_rec.get("source_format") == "agy_stream_json_v1"
+    assert agy_rec.get("cache_included_in_input") is False
+    assert agy_rec.get("thinking_included_in_output") is True
+    assert agy_rec.get("diagnostic_thinking_tokens") == 2713
+    assert agy_rec.get("thinking_tokens") == 0
+
+
+def test_x04_usage_q02_four_tuples_and_validation_fail_closed() -> None:
+    """DR-003 Q02: all 4 (cache_in_in, think_in_out) tuples, AGY Neon fixture, and fail-closed guards."""
+    expected_q02 = (
+        (True, True, 0.00288),
+        (True, False, 0.00348),
+        (False, True, 0.00468),
+        (False, False, 0.00528),
+    )
+    for cache_in, think_in, exp_usd in expected_q02:
+        cost = task_runner.compute_usage_cost_usd(
+            "gemini-4-neon-medium",
+            input_tokens=1000,
+            cache_read_tokens=600,
+            output_tokens=100,
+            thinking_tokens=40,
+            source_format="provider_explicit_v1",
+            cache_included_in_input=cache_in,
+            thinking_included_in_output=think_in,
+        )
+        assert cost == pytest.approx(exp_usd, abs=1e-9)
+
+    # Neon clean AGY fixture: 26224 in, 3670 out, 2713 think, 41954 cache, 29894 total -> $0.1463082
+    neon_cost = task_runner.compute_usage_cost_usd(
+        "gemini-4-neon-medium",
+        input_tokens=26224,
+        output_tokens=3670,
+        thinking_tokens=2713,
+        cache_read_tokens=41954,
+        source_format="agy_stream_json_v1",
+        total_tokens=29894,
+    )
+    assert neon_cost == pytest.approx(0.1463082, abs=1e-9)
+
+    # Fail-closed validation checks
+    with pytest.raises(ValueError, match="Unknown usage source_format"):
+        task_runner.normalize_usage_counters(100, 10, source_format="unknown_v9")
+    with pytest.raises(ValueError, match="strict bool"):
+        task_runner.normalize_usage_counters(
+            100,
+            10,
+            source_format="provider_explicit_v1",
+            cache_included_in_input=cast(Any, "true"),
+            thinking_included_in_output=False,
+        )
+    with pytest.raises(ValueError, match="requires explicit boolean"):
+        task_runner.normalize_usage_counters(100, 10, source_format="provider_explicit_v1")
+    with pytest.raises(ValueError, match="cache_read_tokens"):
+        task_runner.normalize_usage_counters(
+            input_tokens=50,
+            cache_read_tokens=100,
+            output_tokens=10,
+            source_format="codex_jsonl_v1",
+        )
+    with pytest.raises(ValueError, match="thinking_tokens"):
+        task_runner.normalize_usage_counters(
+            input_tokens=50,
+            output_tokens=10,
+            thinking_tokens=20,
+            source_format="agy_stream_json_v1",
+        )
+    with pytest.raises(ValueError, match="total_tokens"):
+        task_runner.normalize_usage_counters(
+            input_tokens=26224,
+            output_tokens=3670,
+            thinking_tokens=2713,
+            cache_read_tokens=41954,
+            source_format="agy_stream_json_v1",
+            total_tokens=30000,
+        )
+
+
+def test_x04_usage_4tuple_guard_and_legacy_cases_x04a_to_x04e(tmp_path: Path) -> None:
+    """DR-003 X-04a..X-04e: 4-tuple identity guard, v1->v2 Cases 1-4, anti-aliasing, and rollback shadow."""
+    # X-04a: provider_explicit_v1 (True, True) then (False, False) on identical tokens & conv_key
+    l_a = task_runner.init_or_load_ledger(
+        tmp_path / "l_a.json", root_task_id="T-X04A", base_sha="0" * 40, budget_usd=6.0
+    )
+    l_a["active_reservations"]["r1"] = 1.25
+    d1, rc1 = task_runner.apply_usage_to_ledger_dict(
+        l_a,
+        model="gemini-4-neon-medium",
+        input_tokens=1000,
+        cache_read_tokens=600,
+        output_tokens=100,
+        thinking_tokens=40,
+        conversation_id="conv-x04a",
+        counter_mode="cumulative",
+        source_format="provider_explicit_v1",
+        cache_included_in_input=True,
+        thinking_included_in_output=True,
+    )
+    assert rc1 == 0 and d1 == pytest.approx(0.00288, abs=1e-9)
+    initial_spent = l_a["spent_api_equiv_usd"]
+    snapshot_rec = json.dumps(l_a["usage_by_conversation"]["conv-x04a"], sort_keys=True)
+    d2, rc2 = task_runner.apply_usage_to_ledger_dict(
+        l_a,
+        model="gemini-4-neon-medium",
+        input_tokens=1000,
+        cache_read_tokens=600,
+        output_tokens=100,
+        thinking_tokens=40,
+        conversation_id="conv-x04a",
+        counter_mode="cumulative",
+        source_format="provider_explicit_v1",
+        cache_included_in_input=False,
+        thinking_included_in_output=False,
+    )
+    assert rc2 == 2 and d2 == 0.0
+    assert l_a["state"] == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    assert l_a["spent_api_equiv_usd"] == initial_spent
+    assert l_a["active_reservations"] == {"r1": 1.25}
+    assert json.dumps(l_a["usage_by_conversation"]["conv-x04a"], sort_keys=True) == snapshot_rec
+    assert any(ev.get("kind") == "USAGE_SEMANTICS_MISMATCH" for ev in l_a["events"])
+
+    # X-04b + X-04e: Legacy v1 Case 3 (output=100, thinking=40, billed_usd=0.0021) + incoming (110, 50)
+    l_b = task_runner.init_or_load_ledger(
+        tmp_path / "l_b.json", root_task_id="T-X04B", base_sha="0" * 40, budget_usd=6.0
+    )
+    l_b["usage_by_conversation"]["conv-x04b"] = {
+        "model": "gemini-4-neon-medium",
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+        "thinking_tokens": 40,
+        "billed_usd": 0.0021,
+    }
+    l_b["spent_api_equiv_usd"] = 0.0021
+    delta_b, rc_b = task_runner.apply_usage_to_ledger_dict(
+        l_b,
+        model="gemini-4-neon-medium",
+        input_tokens=0,
+        output_tokens=110,
+        thinking_tokens=50,
+        cache_read_tokens=0,
+        conversation_id="conv-x04b",
+        counter_mode="cumulative",
+        source_format="normalized_v1",
+    )
+    assert rc_b == 0
+    assert abs(delta_b - 0.0003) < 1e-8
+    rec_b = l_b["usage_by_conversation"]["conv-x04b"]
+    assert rec_b["billable_output_tokens"] == 160
+    assert rec_b["output_tokens"] == 160
+    assert rec_b["thinking_tokens"] == 0
+    assert rec_b["diagnostic_thinking_tokens"] == 50
+    assert rec_b["billed_usd"] == pytest.approx(0.0024, abs=1e-9)
+    # X-04e: legacy reader evaluates output_tokens + thinking_tokens == 160
+    legacy_out = int(rec_b["output_tokens"]) + int(rec_b["thinking_tokens"])
+    assert legacy_out == 160
+
+    # Legacy Cases 1 & 2 (prev.thinking_tokens == 0) upgrade seamlessly
+    l_c12 = task_runner.init_or_load_ledger(
+        tmp_path / "l_c12.json", root_task_id="T-C12", base_sha="0" * 40, budget_usd=6.0
+    )
+    l_c12["usage_by_conversation"]["case1"] = {
+        "model": "gemini-4-neon-medium",
+        "input_tokens": 1000,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+        "thinking_tokens": 0,
+        "billed_usd": 0.0045,
+    }
+    l_c12["usage_by_conversation"]["case2"] = {
+        "model": "gemini-4-neon-medium",
+        "input_tokens": 1000,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+        "thinking_tokens": 0,
+        "billed_usd": 0.0045,
+    }
+    l_c12["spent_api_equiv_usd"] = 0.0090
+    d_c1, rc_c1 = task_runner.apply_usage_to_ledger_dict(
+        l_c12,
+        model="gemini-4-neon-medium",
+        input_tokens=1000,
+        output_tokens=120,
+        thinking_tokens=30,
+        conversation_id="case1",
+        source_format="normalized_v1",
+    )
+    assert rc_c1 == 0 and d_c1 == pytest.approx(50 * 15.0 / 1e6, abs=1e-9)
+    assert l_c12["usage_by_conversation"]["case1"]["billed_usd"] == pytest.approx(0.00525, abs=1e-9)
+    d_c2, rc_c2 = task_runner.apply_usage_to_ledger_dict(
+        l_c12,
+        model="gemini-4-neon-medium",
+        input_tokens=1000,
+        output_tokens=150,
+        thinking_tokens=40,
+        conversation_id="case2",
+        source_format="agy_stream_json_v1",
+    )
+    assert rc_c2 == 0 and d_c2 == pytest.approx(50 * 15.0 / 1e6, abs=1e-9)
+    assert l_c12["usage_by_conversation"]["case2"]["diagnostic_thinking_tokens"] == 40
+    assert l_c12["usage_by_conversation"]["case2"]["thinking_tokens"] == 0
+
+    # X-04c: Legacy Case 4 (prev.thinking_tokens > 0 + incoming thinking_included_in_output=True)
+    l_c = task_runner.init_or_load_ledger(
+        tmp_path / "l_c.json", root_task_id="T-X04C", base_sha="0" * 40, budget_usd=6.0
+    )
+    l_c["usage_by_conversation"]["conv-x04c"] = {
+        "model": "gemini-4-neon-medium",
+        "input_tokens": 1000,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+        "thinking_tokens": 40,
+        "billed_usd": 0.0051,
+    }
+    l_c["spent_api_equiv_usd"] = 0.0051
+    l_c["active_reservations"]["r_c"] = 0.5
+    d_c, rc_c = task_runner.apply_usage_to_ledger_dict(
+        l_c,
+        model="gemini-4-neon-medium",
+        input_tokens=1000,
+        output_tokens=160,
+        thinking_tokens=50,
+        conversation_id="conv-x04c",
+        source_format="agy_stream_json_v1",
+    )
+    assert rc_c == 2 and d_c == 0.0
+    assert l_c["state"] == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    assert l_c["spent_api_equiv_usd"] == pytest.approx(0.0051, abs=1e-9)
+    assert l_c["active_reservations"] == {"r_c": 0.5}
+    assert l_c["usage_by_conversation"]["conv-x04c"]["output_tokens"] == 100
+
+    # X-04d: Anti-aliasing on provider_session_id and attempt_raw_log_key across renamed conv_key
+    l_d = task_runner.init_or_load_ledger(
+        tmp_path / "l_d.json", root_task_id="T-X04D", base_sha="0" * 40, budget_usd=6.0
+    )
+    d_d1, rc_d1 = task_runner.apply_usage_to_ledger_dict(
+        l_d,
+        model="gemini-4-neon-medium",
+        input_tokens=1000,
+        output_tokens=100,
+        thinking_tokens=20,
+        conversation_id="conv-primary",
+        source_format="agy_stream_json_v1",
+        provider_session_id="sess-uuid-1",
+        attempt_raw_log_key="att1:pass1.raw.jsonl",
+    )
+    assert rc_d1 == 0 and d_d1 > 0.0
+    # Same conv_key on a retry log file with different attempt_raw_log_key is allowed
+    _, rc_retry_ok = task_runner.apply_usage_to_ledger_dict(
+        l_d,
+        model="gemini-4-neon-medium",
+        input_tokens=1500,
+        output_tokens=120,
+        thinking_tokens=25,
+        conversation_id="conv-primary",
+        source_format="agy_stream_json_v1",
+        provider_session_id="sess-uuid-1",
+        attempt_raw_log_key="att1:pass1.retry0.raw.jsonl",
+    )
+    assert rc_retry_ok == 0
+    spent_before_alias = l_d["spent_api_equiv_usd"]
+
+    # Renamed conv_key reusing provider_session_id fails closed
+    d_alias1, rc_alias1 = task_runner.apply_usage_to_ledger_dict(
+        l_d,
+        model="gemini-4-neon-medium",
+        input_tokens=1500,
+        output_tokens=120,
+        thinking_tokens=25,
+        conversation_id="agy_raw:att1:pass1.raw.jsonl",
+        source_format="agy_stream_json_v1",
+        provider_session_id="sess-uuid-1",
+    )
+    assert rc_alias1 == 2 and d_alias1 == 0.0
+    assert l_d["state"] == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    assert l_d["spent_api_equiv_usd"] == spent_before_alias
+    assert "agy_raw:att1:pass1.raw.jsonl" not in l_d["usage_by_conversation"]
+
+    # Renamed conv_key reusing attempt_raw_log_key also fails closed
+    l_d2 = task_runner.init_or_load_ledger(
+        tmp_path / "l_d2.json", root_task_id="T-X04D2", base_sha="0" * 40, budget_usd=6.0
+    )
+    task_runner.apply_usage_to_ledger_dict(
+        l_d2,
+        model="gpt-6.2-sol",
+        input_tokens=1000,
+        output_tokens=100,
+        conversation_id="codex_raw:att1:pass1.raw.jsonl",
+        source_format="normalized_v1",
+        attempt_raw_log_key="att1:pass1.raw.jsonl",
+    )
+    spent_d2 = l_d2["spent_api_equiv_usd"]
+    d_alias2, rc_alias2 = task_runner.apply_usage_to_ledger_dict(
+        l_d2,
+        model="gpt-6.2-sol",
+        input_tokens=1000,
+        output_tokens=100,
+        conversation_id="codex_renamed:att1:pass1.raw.jsonl",
+        source_format="normalized_v1",
+        attempt_raw_log_key="att1:pass1.raw.jsonl",
+    )
+    assert rc_alias2 == 2 and d_alias2 == 0.0
+    assert l_d2["state"] == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    assert l_d2["spent_api_equiv_usd"] == spent_d2
+
+
+def test_x04_usage_auto_reclaim_manual_parity_cli_and_halted_state(tmp_path: Path) -> None:
+    """DR-003: auto/reclaim/manual parity on Neon AGY + Codex uncached logs, CLI fail-closed, and budget/halt checks."""
+    from harness.scripts import codex_room_review
+
+    conv_id = "7076f85c-5581-408e-9ee1-8bdd7127057b"
+    att_dir = tmp_path / "attempts" / "att_parity"
+    att_dir.mkdir(parents=True)
+    # Multi-turn AGY fixture matching canary-neon-medium/case1_clean_feature/pass1.raw.jsonl
+    agy_lines = [
+        json.dumps({"event": "init", "conversation_id": conv_id, "init": {"model": "gemini-4-neon-medium"}}),
+        json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "usage": {"input_tokens": 20302, "output_tokens": 1265, "thinking_tokens": 800, "cache_read_tokens": 0, "total_tokens": 21567}}}),
+        json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "usage": {"input_tokens": 3397, "output_tokens": 337, "thinking_tokens": 51, "cache_read_tokens": 20303, "total_tokens": 3734}}}),
+        json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "usage": {"input_tokens": 2525, "output_tokens": 2068, "thinking_tokens": 1862, "cache_read_tokens": 21651, "total_tokens": 4593}}}),
+        json.dumps({"event": "result", "result": {"conversation_id": conv_id, "status": "SUCCESS", "usage": {"input_tokens": 26224, "output_tokens": 3670, "thinking_tokens": 2713, "cache_read_tokens": 41954, "total_tokens": 29894}}}),
+    ]
+    (att_dir / "pass1.raw.jsonl").write_text("\n".join(agy_lines) + "\n", encoding="utf-8")
+    # Codex log where input_tokens=1000 includes cached_input_tokens=600 -> uncached=400, cache=600, out=100
+    (att_dir / "pass2.raw.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 100},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Auto (_plan_raw_log_billing + _apply_bill_entries_in_memory)
+    l_auto = task_runner.init_or_load_ledger(
+        tmp_path / "l_auto.json", root_task_id="T-PAR-AUTO", base_sha="0" * 40, budget_usd=6.0
+    )
+    states = {
+        "pass1": codex_room_review.PassState(pass_name="pass1", lens="correctness_and_tests", backend="agy", model="gemini-4-neon-medium", is_complete=True),
+        "pass2": codex_room_review.PassState(pass_name="pass2", lens="security_and_invariants", backend="codex", model="gpt-6.2-sol", is_complete=True),
+    }
+    entries, errs = codex_room_review._plan_raw_log_billing(
+        out_dir=att_dir,
+        states=states,
+        reused_passes=[],
+        active_backend="agy",
+        active_model="gemini-4-neon-medium",
+        primary_model="gpt-6.2-sol",
+        route_models_by_tag={},
+    )
+    assert errs == []
+    codex_room_review._apply_bill_entries_in_memory(l_auto, entries)
+
+    # 2. Reclaim (_reconcile_raw_logs_for_reclaim)
+    l_reclaim = task_runner.init_or_load_ledger(
+        tmp_path / "l_reclaim.json", root_task_id="T-PAR-REC", base_sha="0" * 40, budget_usd=6.0
+    )
+    assert task_runner._reconcile_raw_logs_for_reclaim(att_dir, l_reclaim, repo_root=tmp_path)
+
+    # 3. Manual CLI record-usage
+    l_manual_path = tmp_path / "l_manual.json"
+    task_runner.init_or_load_ledger(
+        l_manual_path, root_task_id="T-PAR-MAN", base_sha="0" * 40, budget_usd=6.0
+    )
+    norm_out = task_runner._norm_attempt_dir(att_dir)
+    rc_m1 = task_runner.main(
+        [
+            "record-usage",
+            "--ledger",
+            str(l_manual_path),
+            "--model",
+            "gemini-4-neon-medium",
+            "--input-tokens",
+            "26224",
+            "--output-tokens",
+            "3670",
+            "--thinking-tokens",
+            "2713",
+            "--cache-read-tokens",
+            "41954",
+            "--total-tokens",
+            "29894",
+            "--conversation-id",
+            conv_id,
+            "--source-format",
+            "agy_stream_json_v1",
+            "--provider-session-id",
+            conv_id,
+            "--attempt-raw-log-key",
+            f"{norm_out}:pass1.raw.jsonl",
+        ]
+    )
+    rc_m2 = task_runner.main(
+        [
+            "record-usage",
+            "--ledger",
+            str(l_manual_path),
+            "--model",
+            "gpt-6.2-sol",
+            "--input-tokens",
+            "400",
+            "--output-tokens",
+            "100",
+            "--thinking-tokens",
+            "0",
+            "--cache-read-tokens",
+            "600",
+            "--conversation-id",
+            f"codex_raw:{norm_out}:pass2.raw.jsonl",
+            "--attempt-raw-log-key",
+            f"{norm_out}:pass2.raw.jsonl",
+        ]
+    )
+    assert rc_m1 == 0 and rc_m2 == 0
+    l_manual = task_runner.load_ledger(l_manual_path)
+
+    # Codex uncached (400*2.5 + 600*0.25 + 100*12) / 1e6 = 0.00235 (never double-subtracted!)
+    # AGY Neon = 0.1463082 -> total = 0.1486582
+    expected_total = 0.1463082 + 0.00235
+    assert l_auto["spent_api_equiv_usd"] == pytest.approx(expected_total, abs=1e-9)
+    assert l_reclaim["spent_api_equiv_usd"] == pytest.approx(expected_total, abs=1e-9)
+    assert l_manual["spent_api_equiv_usd"] == pytest.approx(expected_total, abs=1e-9)
+    assert l_auto["usage_by_conversation"] == l_reclaim["usage_by_conversation"] == l_manual["usage_by_conversation"]
+
+    # CLI record-usage fails closed (exit 2) when --thinking-tokens > 0 without --source-format
+    rc_no_fmt = task_runner.main(
+        [
+            "record-usage",
+            "--ledger",
+            str(l_manual_path),
+            "--model",
+            "gemini-4-neon-medium",
+            "--input-tokens",
+            "100",
+            "--output-tokens",
+            "50",
+            "--thinking-tokens",
+            "10",
+            "--conversation-id",
+            "conv-missing-fmt",
+        ]
+    )
+    assert rc_no_fmt == 2
+
+    # Budget limit pause (rc == 2, state == PAUSED_BUDGET)
+    l_budget_path = tmp_path / "l_budget.json"
+    task_runner.init_or_load_ledger(
+        l_budget_path, root_task_id="T-BUD", base_sha="0" * 40, budget_usd=0.10
+    )
+    rc_over = task_runner.main(
+        [
+            "record-usage",
+            "--ledger",
+            str(l_budget_path),
+            "--model",
+            "gemini-4-neon-medium",
+            "--input-tokens",
+            "26224",
+            "--output-tokens",
+            "3670",
+            "--thinking-tokens",
+            "2713",
+            "--cache-read-tokens",
+            "41954",
+            "--conversation-id",
+            "conv-over",
+            "--source-format",
+            "agy_stream_json_v1",
+        ]
+    )
+    assert rc_over == 2
+    assert task_runner.load_ledger(l_budget_path)["state"] == "PAUSED_BUDGET"
+
+    # PAUSED_USAGE_SEMANTICS_MISMATCH behaves as halted state across runner APIs
+    l_halt_path = tmp_path / "l_halt.json"
+    l_halt = task_runner.init_or_load_ledger(
+        l_halt_path, root_task_id="T-HALT", base_sha="0" * 40, budget_usd=6.0
+    )
+    l_halt["state"] = "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    l_halt["candidate_sha"] = "a" * 40
+    task_runner.save_ledger(l_halt_path, l_halt)
+    ok_res, _, rc_res = task_runner.reserve_budget(l_halt_path, "r1", 0.5)
+    assert not ok_res and rc_res == 2
+    _, rc_gate = task_runner.record_gate_outcome(
+        l_halt_path, gate="G4", outcome="PASSED", candidate_sha="a" * 40
+    )
+    assert rc_gate == 2
+    halt_repo = tmp_path / "halt_repo"
+    halt_repo.mkdir()
+    _, pkt1, r1 = _setup_repo_with_valid_packet(halt_repo, root_task_id="T-HALT")
+    _, pkt2, r2 = _setup_repo_with_valid_packet(halt_repo, root_task_id="T-HALT", packet_version=2)
+    _ = pkt1, r1
+    _, rc_rep, _ = task_runner.record_replan(
+        l_halt_path, r2, packet_path=pkt2, human_approved=True, repo_root=halt_repo
+    )
+    assert rc_rep == 2
+
+
 
 
 
