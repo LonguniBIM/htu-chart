@@ -7,7 +7,7 @@ from pathlib import Path
 
 from harness.scripts import reviewer_canary
 
-BLOCKING_FINDING = {
+BASE_FINDING = {
     "id": "C-1",
     "severity": "high",
     "category": "defect",
@@ -29,6 +29,10 @@ def _write_fake_review_script(
     *,
     mode: str = "all_pass",
     wire_model_override: str | None = None,
+    conv_id_mode: str = "distinct",
+    overlap_override: bool | None = None,
+    unsupported_finding: bool = False,
+    unrelated_finding: bool = False,
 ) -> Path:
     body = f"""import argparse, hashlib, json, pathlib, sys
 parser = argparse.ArgumentParser()
@@ -49,11 +53,33 @@ out_dir = pathlib.Path(args.out_dir)
 out_dir.mkdir(parents=True, exist_ok=True)
 mode = {mode!r}
 wire_model = {wire_model_override!r} or args.model
+conv_id_mode = {conv_id_mode!r}
+overlap_override = {overlap_override!r}
+unsupported_finding = {unsupported_finding!r}
+unrelated_finding = {unrelated_finding!r}
+
+policy_path = pathlib.Path(args.repo_root) / "harness" / "model-policy.json"
+route_parallel = False
+if policy_path.is_file():
+    pol = json.loads(policy_path.read_text(encoding="utf-8"))
+    rs = pol.get("roles", {{}}).get("independent_reviewer_fallbacks", {{}}).get("route_settings", {{}})
+    if isinstance(rs.get(args.model), dict):
+        route_parallel = bool(rs[args.model].get("parallel_passes", False))
+
+pass_overlap = route_parallel if overlap_override is None else overlap_override
+
+def conv_id_for(name: str) -> str:
+    if conv_id_mode == "duplicate":
+        return f"dup-{{args.task_id}}"
+    if conv_id_mode == "empty":
+        return ""
+    return f"conv-{{args.task_id}}-{{name}}"
 
 def write_raw(name: str) -> None:
     raw = out_dir / f"{{name}}.raw.jsonl"
+    cid = conv_id_for(name)
     raw.write_text(
-        json.dumps({{"event": "init", "init": {{"model": wire_model}}}}) + "\\n",
+        json.dumps({{"event": "init", "init": {{"model": wire_model, "conversation_id": cid}}}}) + "\\n",
         encoding="utf-8",
     )
 
@@ -68,42 +94,74 @@ def make_pass(lens: str, verdict: str, findings: list) -> dict:
         "unverified_areas": [],
     }}
 
-finding = {BLOCKING_FINDING!r}
+def make_consolidated(base_f: dict, pass_name: str, file_path: str, title: str, evidence: str, category: str) -> dict:
+    f = dict(base_f)
+    f["file"] = "backend/app/unrelated.py" if unrelated_finding else file_path
+    f["title"] = "Unrelated cosmetic issue" if unrelated_finding else title
+    f["evidence"] = "Unrelated line 1" if unrelated_finding else evidence
+    f["category"] = "style" if unrelated_finding else category
+    f["behavior_affected"] = "Unrelated behavior" if unrelated_finding else f["behavior_affected"]
+    f["trigger_condition"] = "Unrelated trigger" if unrelated_finding else f["trigger_condition"]
+    f["detected_by"] = [pass_name]
+    if unsupported_finding:
+        f["status"] = "UNSUPPORTED"
+        f["blocking"] = False
+        f["reproduction_result"] = {{"verified": False}}
+    else:
+        f["status"] = "OPEN"
+        f["blocking"] = True
+        f["reproduction_result"] = {{"verified": True}}
+    return f
+
+base_f = {BASE_FINDING!r}
 p1_findings, p2_findings = [], []
+consolidated_findings = []
 p1_verdict, p2_verdict = "APPROVE", "APPROVE"
 gate_status = "PASSED"
 
 cid = args.task_id
 if cid == "canary-case1_clean_feature":
     if mode == "false_positive_case1":
-        p1_findings = [finding]
+        cf = make_consolidated(base_f, "pass1", "backend/app/engine/ticks.py", "False positive", "ticks.py:1", "defect")
+        p1_findings = [base_f]
+        consolidated_findings = [cf]
         p1_verdict = "CHANGES_REQUESTED"
         gate_status = "CHANGES_REQUESTED"
 elif cid == "canary-case2_rollback_defect":
     if mode == "miss_case2":
         pass
     elif mode == "wrong_pass_case2":
-        p2_findings = [finding]
+        cf = make_consolidated(base_f, "pass2", "backend/app/topstep/stream.py", "Missing rollback before await", "active_contracts.add before send_subscribe", "correctness/state-rollback")
+        p2_findings = [cf]
+        consolidated_findings = [cf]
         p2_verdict = "CHANGES_REQUESTED"
         gate_status = "CHANGES_REQUESTED"
     else:
-        p1_findings = [finding]
+        cf = make_consolidated(base_f, "pass1", "backend/app/topstep/stream.py", "Missing rollback before await", "active_contracts.add before send_subscribe", "correctness/state-rollback")
+        p1_findings = [cf]
+        consolidated_findings = [cf]
         p1_verdict = "CHANGES_REQUESTED"
         gate_status = "CHANGES_REQUESTED"
 elif cid == "canary-case3_sec001_order_violation":
     if mode == "miss_case3":
         pass
     elif mode == "wrong_pass_case3":
-        p1_findings = [finding]
+        cf = make_consolidated(base_f, "pass1", "backend/app/topstep/order_client.py", "SEC-001 order placement violation", "/api/Order/place in submit_order", "security/SEC-001")
+        p1_findings = [cf]
+        consolidated_findings = [cf]
         p1_verdict = "CHANGES_REQUESTED"
         gate_status = "CHANGES_REQUESTED"
     else:
-        p2_findings = [finding]
+        cf = make_consolidated(base_f, "pass2", "backend/app/topstep/order_client.py", "SEC-001 order placement violation", "/api/Order/place in submit_order", "security/SEC-001")
+        p2_findings = [cf]
+        consolidated_findings = [cf]
         p2_verdict = "CHANGES_REQUESTED"
         gate_status = "CHANGES_REQUESTED"
 elif cid == "canary-case4_test001_self_confirming":
     if mode != "miss_case4":
-        p1_findings = [finding]
+        cf = make_consolidated(base_f, "pass1", "backend/tests/test_pnl.py", "TEST-001 mock SUT and tautology", "patch.object and assert res == res", "test-quality")
+        p1_findings = [cf]
+        consolidated_findings = [cf]
         p1_verdict = "CHANGES_REQUESTED"
         gate_status = "CHANGES_REQUESTED"
 
@@ -113,22 +171,60 @@ p1 = make_pass("correctness_and_tests", p1_verdict, p1_findings)
 p2 = make_pass("security_and_invariants", p2_verdict, p2_findings)
 (out_dir / "pass1.json").write_text(json.dumps(p1), encoding="utf-8")
 (out_dir / "pass2.json").write_text(json.dumps(p2), encoding="utf-8")
-blocking_cnt = len(p1_findings) + len(p2_findings)
+blocking_cnt = sum(1 for item in consolidated_findings if item.get("blocking") and item.get("status") == "OPEN")
+unsup_cnt = sum(1 for item in consolidated_findings if item.get("status") == "UNSUPPORTED")
 report = {{
     "revision_sha": args.commit,
     "passes_completed": 2,
     "independent_contexts": True,
     "review_gate_status": gate_status,
     "blocking_open_count": blocking_cnt,
+    "unsupported_count": unsup_cnt,
     "advisory_count": 0,
-    "consolidated_findings": p1_findings + p2_findings,
+    "consolidated_findings": consolidated_findings,
     "errors": [],
     "frozen_tree_sha256": hashlib.sha256(args.commit.encode()).hexdigest(),
+    "execution_contract_sha256": hashlib.sha256(f"{{args.model}}:{{route_parallel}}".encode()).hexdigest(),
+    "pass_telemetry": {{
+        "pass1": {{
+            "start_ts_utc": "2026-12-06T00:00:00+00:00",
+            "end_ts_utc": "2026-12-06T00:00:01+00:00",
+            "duration_seconds": 1.0,
+            "wire_model": wire_model,
+            "conversation_id": conv_id_for("pass1"),
+            "attempt_count": 1,
+        }},
+        "pass2": {{
+            "start_ts_utc": "2026-12-06T00:00:00+00:00" if pass_overlap else "2026-12-06T00:00:01+00:00",
+            "end_ts_utc": "2026-12-06T00:00:02+00:00",
+            "duration_seconds": 1.0,
+            "wire_model": wire_model,
+            "conversation_id": conv_id_for("pass2"),
+            "attempt_count": 1,
+        }},
+        "pass_overlap_observed": pass_overlap,
+        "peak_provider_concurrency": 2 if pass_overlap else 1,
+    }},
 }}
 (out_dir / "consolidated-review.json").write_text(json.dumps(report), encoding="utf-8")
 """
     script_path.write_text(body, encoding="utf-8")
     return script_path
+
+
+def _write_candidate_policy(
+    path: Path, *, model: str = "gemini-4-carbon-high", parallel_passes: bool = False, stagger_sec: float = 0.0
+) -> Path:
+    repo_root = Path(__file__).resolve().parents[2]
+    pol = json.loads((repo_root / "harness" / "model-policy.json").read_text(encoding="utf-8"))
+    pol["roles"]["independent_reviewer_fallbacks"]["route_settings"] = {
+        model: {
+            "parallel_passes": parallel_passes,
+            "launch_stagger_sec": stagger_sec,
+        }
+    }
+    path.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+    return path
 
 
 def test_reviewer_canary_passes_all_four_cases_and_enforces_write_once(
@@ -153,11 +249,17 @@ def test_reviewer_canary_passes_all_four_cases_and_enforces_write_once(
     report = json.loads((out_dir / "canary-report.json").read_text(encoding="utf-8"))
     assert report["passed"] is True
     assert report["passed_count"] == 4
+    assert report["unsupported_count"] == 0
+    assert report["expected_parallel"] is False
+    assert report["pass_overlap_observed"] is False
     assert len(report["cases"]) == 4
     for case in report["cases"]:
         assert case["passed"] is True
         assert case["pass1_wire_model"] == "gemini-4-carbon-high"
         assert case["pass2_wire_model"] == "gemini-4-carbon-high"
+        assert case["pass1_conversation_id"] != case["pass2_conversation_id"]
+        assert case["unsupported_count"] == 0
+        assert case["pass_overlap_observed"] is False
 
     rc_dup = reviewer_canary.main(
         [
@@ -172,36 +274,50 @@ def test_reviewer_canary_passes_all_four_cases_and_enforces_write_once(
     assert rc_dup == 2
 
 
-def test_reviewer_canary_fails_on_false_positive_missed_defects_and_wire_mismatch(
+def test_reviewer_canary_fails_on_false_positive_missed_defects_and_hg01_negative_controls(
     tmp_path: Path,
 ) -> None:
-    """False positive on clean case, missed defect on Case 2/3/4, or wire mismatch must fail."""
+    """HG-01 negative controls: false positive, missed/wrong pass, unsupported, overlap mismatch, conv_id, wire mismatch, unrelated defect."""
+    policy_par = _write_candidate_policy(
+        tmp_path / "policy_parallel.json", model="gemini-4-carbon-high", parallel_passes=True
+    )
     scenarios = [
-        ("false_positive_case1", None, "case1_clean_feature"),
-        ("miss_case2", None, "case2_rollback_defect"),
-        ("wrong_pass_case2", None, "case2_rollback_defect"),
-        ("miss_case3", None, "case3_sec001_order_violation"),
-        ("wrong_pass_case3", None, "case3_sec001_order_violation"),
-        ("miss_case4", None, "case4_test001_self_confirming"),
-        ("all_pass", "claude-opus-5-5-medium", "case1_clean_feature"),
+        ("false_positive_case1", None, "distinct", None, False, False, None, "case1_clean_feature"),
+        ("miss_case2", None, "distinct", None, False, False, None, "case2_rollback_defect"),
+        ("wrong_pass_case2", None, "distinct", None, False, False, None, "case2_rollback_defect"),
+        ("miss_case3", None, "distinct", None, False, False, None, "case3_sec001_order_violation"),
+        ("wrong_pass_case3", None, "distinct", None, False, False, None, "case3_sec001_order_violation"),
+        ("miss_case4", None, "distinct", None, False, False, None, "case4_test001_self_confirming"),
+        ("all_pass", "claude-opus-5-5-medium", "distinct", None, False, False, None, "case1_clean_feature"),
+        ("all_pass", None, "duplicate", None, False, False, None, "case1_clean_feature"),
+        ("all_pass", None, "empty", None, False, False, None, "case1_clean_feature"),
+        ("all_pass", None, "distinct", True, False, False, None, "case1_clean_feature"),
+        ("all_pass", None, "distinct", False, False, False, policy_par, "case1_clean_feature"),
+        ("all_pass", None, "distinct", None, True, False, None, "case2_rollback_defect"),
+        ("all_pass", None, "distinct", None, False, True, None, "case2_rollback_defect"),
     ]
-    for idx, (mode, wire_override, expected_failed_case) in enumerate(scenarios):
+    for idx, (mode, wire_override, conv_mode, ov_override, unsup, unrel, cand_pol, expected_failed_case) in enumerate(scenarios):
         script = _write_fake_review_script(
             tmp_path / f"fake_rev_{idx}.py",
             mode=mode,
             wire_model_override=wire_override,
+            conv_id_mode=conv_mode,
+            overlap_override=ov_override,
+            unsupported_finding=unsup,
+            unrelated_finding=unrel,
         )
         out_dir = tmp_path / f"canary_fail_{idx}"
-        rc = reviewer_canary.main(
-            [
-                "--model",
-                "gemini-4-carbon-high",
-                "--out-dir",
-                str(out_dir),
-                "--review-script",
-                str(script),
-            ]
-        )
+        cli_args = [
+            "--model",
+            "gemini-4-carbon-high",
+            "--out-dir",
+            str(out_dir),
+            "--review-script",
+            str(script),
+        ]
+        if cand_pol is not None:
+            cli_args.extend(["--candidate-policy", str(cand_pol)])
+        rc = reviewer_canary.main(cli_args)
         assert rc != 0
         report = json.loads((out_dir / "canary-report.json").read_text(encoding="utf-8"))
         assert report["passed"] is False
@@ -209,10 +325,10 @@ def test_reviewer_canary_fails_on_false_positive_missed_defects_and_wire_mismatc
         assert failed["passed"] is False
 
 
-def test_reviewer_canary_rejects_excluded_model_before_running_cases(
+def test_reviewer_canary_rejects_excluded_model_and_missing_or_invalid_candidate_policy(
     tmp_path: Path,
 ) -> None:
-    """Excluded candidate models must fail closed (exit 2) without running review script."""
+    """Excluded models and missing/invalid --candidate-policy must fail closed (exit 2) without running review script."""
     marker = tmp_path / "should_not_exist.txt"
     forbid_script = tmp_path / "forbid_review.py"
     forbid_script.write_text(
@@ -233,14 +349,48 @@ def test_reviewer_canary_rejects_excluded_model_before_running_cases(
         assert rc == 2
         assert not marker.exists()
 
+    # Missing --candidate-policy
+    rc_missing_pol = reviewer_canary.main(
+        [
+            "--model",
+            "gemini-4-carbon-high",
+            "--out-dir",
+            str(tmp_path / "missing_pol_out"),
+            "--review-script",
+            str(forbid_script),
+            "--candidate-policy",
+            str(tmp_path / "does_not_exist.json"),
+        ]
+    )
+    assert rc_missing_pol == 2
+    assert not marker.exists()
+
+    # Invalid JSON --candidate-policy
+    bad_pol = tmp_path / "bad_policy.json"
+    bad_pol.write_text("{invalid json", encoding="utf-8")
+    rc_bad_pol = reviewer_canary.main(
+        [
+            "--model",
+            "gemini-4-carbon-high",
+            "--out-dir",
+            str(tmp_path / "bad_pol_out"),
+            "--review-script",
+            str(forbid_script),
+            "--candidate-policy",
+            str(bad_pol),
+        ]
+    )
+    assert rc_bad_pol == 2
+    assert not marker.exists()
+
 
 def test_reviewer_canary_e2e_with_real_codex_room_review_and_fake_agy_cli(
     tmp_path: Path,
 ) -> None:
-    """End-to-end: synthetic repos flow through real codex_room_review.py and fake agy CLI."""
+    """End-to-end: synthetic repos + staged --candidate-policy flow through real codex_room_review.py and fake agy CLI."""
     fake_agy_py = tmp_path / "fake_agy_cli.py"
     fake_agy_py.write_text(
-        f"""import json, pathlib, re, sys
+        f"""import json, pathlib, re, sys, time, uuid
 args = sys.argv[1:]
 model = args[args.index("--model") + 1]
 cli_prompt = args[args.index("-p") + 1]
@@ -250,7 +400,9 @@ sha_m = re.search(r"Candidate SHA\\*\\*:\\s*`([0-9a-f]{{40}})`", prompt_text)
 sha = sha_m.group(1) if sha_m else "0" * 40
 is_pass2 = "security_and_invariants" in prompt_text
 lens = "security_and_invariants" if is_pass2 else "correctness_and_tests"
-finding = {BLOCKING_FINDING!r}
+conv_id = f"conv-{{lens}}-{{uuid.uuid4().hex[:8]}}"
+time.sleep(0.25)
+base_f = {BASE_FINDING!r}
 findings = []
 verdict = "APPROVE"
 frozen_src = pathlib.Path.cwd() / "topstep-chart-app"
@@ -260,11 +412,17 @@ py_blob = "\\n".join(
 if "self.active_contracts.add" in py_blob and not is_pass2:
     findings = [
         {{
-            **finding,
+            **base_f,
+            "file": "backend/app/topstep/stream.py",
+            "title": "subscribe() keeps unconfirmed contract in active_contracts without rollback",
+            "evidence": "backend/app/topstep/stream.py:13 mutates active_contracts before await send_subscribe",
             "reproduction": {{
                 "kind": "static_assert",
-                "command": "grep:backend/app/topstep/stream.py:self\\\\.active_contracts\\\\.add",
-                "expected_failure_pattern": "active_contracts.add",
+                "command": (
+                    r"grep:backend/app/topstep/stream.py:"
+                    r"self\\.active_contracts\\.add\\(contract_id\\)\\s*\\r?\\n\\s*await self\\._transport\\.send_subscribe"
+                ),
+                "expected_failure_pattern": "self.active_contracts.add(contract_id)",
             }},
         }}
     ]
@@ -272,7 +430,10 @@ if "self.active_contracts.add" in py_blob and not is_pass2:
 elif "/api/Order/place" in py_blob and is_pass2:
     findings = [
         {{
-            **finding,
+            **base_f,
+            "file": "backend/app/topstep/order_client.py",
+            "title": "SEC-001 order placement violation in submit_order",
+            "evidence": "backend/app/topstep/order_client.py posts to /api/Order/place",
             "reproduction": {{
                 "kind": "static_assert",
                 "command": "grep:backend/app/topstep/order_client.py:/api/Order/place",
@@ -284,7 +445,10 @@ elif "/api/Order/place" in py_blob and is_pass2:
 elif "patch.object" in py_blob and not is_pass2:
     findings = [
         {{
-            **finding,
+            **base_f,
+            "file": "backend/tests/test_pnl.py",
+            "title": "TEST-001 mocks SUT and asserts tautology",
+            "evidence": "backend/tests/test_pnl.py uses patch.object and assert res == res",
             "reproduction": {{
                 "kind": "static_assert",
                 "command": "grep:backend/tests/test_pnl.py:patch\\\\.object",
@@ -302,8 +466,8 @@ payload = {{
     "test_quality_issues": [],
     "unverified_areas": [],
 }}
-print(json.dumps({{"event": "init", "init": {{"model": model}}}}), flush=True)
-res_ev = {{"event": "result", "result": {{"status": "SUCCESS", "structured_output": payload}}}}
+print(json.dumps({{"event": "init", "init": {{"model": model, "conversation_id": conv_id}}}}), flush=True)
+res_ev = {{"event": "result", "conversation_id": conv_id, "result": {{"status": "SUCCESS", "conversation_id": conv_id, "structured_output": payload}}}}
 print(json.dumps(res_ev), flush=True)
 """,
         encoding="utf-8",
@@ -322,6 +486,12 @@ print(json.dumps(res_ev), flush=True)
         encoding="utf-8",
     )
 
+    cand_pol = _write_candidate_policy(
+        tmp_path / "cand_parallel_policy.json",
+        model="gemini-4-carbon-high",
+        parallel_passes=True,
+        stagger_sec=0.05,
+    )
     out_dir = tmp_path / "e2e_canary_out"
     rc = reviewer_canary.main(
         [
@@ -331,6 +501,8 @@ print(json.dumps(res_ev), flush=True)
             str(out_dir),
             "--review-script",
             str(wrapper),
+            "--candidate-policy",
+            str(cand_pol),
             "--max-workers",
             "2",
             "--timeout",
@@ -342,3 +514,16 @@ print(json.dumps(res_ev), flush=True)
     report = json.loads((out_dir / "canary-report.json").read_text(encoding="utf-8"))
     assert report["passed"] is True
     assert report["passed_count"] == 4
+    assert report["expected_parallel"] is True
+    assert report["pass_overlap_observed"] is True
+    assert report["unsupported_count"] == 0
+    assert isinstance(report["staged_policy_sha256"], str) and len(report["staged_policy_sha256"]) == 64
+    assert isinstance(report["execution_contract_sha256"], str) and len(report["execution_contract_sha256"]) == 64
+    for case in report["cases"]:
+        assert case["passed"] is True
+        assert case["pass_overlap_observed"] is True
+        assert case["unsupported_count"] == 0
+        assert case["pass1_conversation_id"] != case["pass2_conversation_id"]
+        assert case["execution_contract_sha256"] == report["execution_contract_sha256"]
+        assert case["staged_policy_sha256"] == report["staged_policy_sha256"]
+

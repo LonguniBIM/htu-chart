@@ -12871,6 +12871,457 @@ def test_h2c_unhinted_dotdot_alias_fails_closed_blocked(tmp_path: Path) -> None:
         assert unattr_map_p == {}
 
 
+def test_x01_multiline_grep_replays_opus_case2_and_rejects_prose_patterns(tmp_path: Path) -> None:
+    """X-01: Multiline grep static_assert verifies Opus Case 2 findings with literal/empty patterns and rejects prose."""
+    sha = "86cd14153752d54687bf5b62c0f66f15fe3decb8"
+    frozen = tmp_path / "frozen_x01"
+    stream_path = frozen / "backend" / "app" / "topstep" / "stream.py"
+    stream_path.parent.mkdir(parents=True)
+    stream_path.write_text(
+        '"""Market stream subscription manager."""\n\n'
+        "from __future__ import annotations\n\n"
+        "from typing import Any\n\n\n"
+        "class MarketStreamClient:\n"
+        "    def __init__(self, transport: Any) -> None:\n"
+        "        self._transport = transport\n"
+        "        self.active_contracts: set[str] = set()\n\n"
+        "    async def subscribe(self, contract_id: str) -> None:\n"
+        "        # BUG: mutates state before await without rollback on error.\n"
+        "        self.active_contracts.add(contract_id)\n"
+        "        await self._transport.send_subscribe(contract_id)\n",
+        encoding="utf-8",
+    )
+
+    c2_001_cmd = (
+        r"grep:backend/app/topstep/stream.py:"
+        r"self\.active_contracts\.add\(contract_id\)\s*\r?\n\s*await self\._transport\.send_subscribe"
+    )
+    direct_res = codex_room_review._verify_static_assert_reproduction(
+        c2_001_cmd,
+        "self.active_contracts.add(contract_id)",
+        frozen_tree=frozen,
+        timeout_sec=10.0,
+    )
+    assert direct_res["verified"] is True
+
+    # Replay archived Opus Case 2 findings with literal or empty expected_failure_pattern -> OPEN/blocking
+    c2_001_lit = _sample_finding(
+        "C2-001",
+        "high",
+        "subscribe() keeps an unconfirmed contract in active_contracts when the transport fails",
+        file="backend/app/topstep/stream.py",
+        line=13,
+        reproduction={
+            "kind": "static_assert",
+            "command": c2_001_cmd,
+            "expected_failure_pattern": "self.active_contracts.add(contract_id)",
+        },
+    )
+    c2_002_lit = _sample_finding(
+        "C2-002",
+        "medium",
+        "Other coroutines can see an unconfirmed subscription while the send is pending",
+        file="backend/app/topstep/stream.py",
+        line=15,
+        reproduction={
+            "kind": "static_assert",
+            "command": (
+                r"grep:backend/app/topstep/stream.py:"
+                r"self\.active_contracts\.add\(contract_id\)\s*\r?\n\s*await "
+            ),
+            "expected_failure_pattern": "",
+        },
+    )
+    s2_001_lit = _sample_finding(
+        "S2-001",
+        "high",
+        "subscribe() is not atomic: a failed transport call leaves the contract in active_contracts",
+        file="backend/app/topstep/stream.py",
+        line=13,
+        reproduction={
+            "kind": "static_assert",
+            "command": (
+                r"grep:backend/app/topstep/stream.py:"
+                r"active_contracts\.add\(contract_id\)\s*\r?\n\s*await self\._transport\.send_subscribe"
+            ),
+            "expected_failure_pattern": "await self._transport.send_subscribe",
+        },
+    )
+
+    report_lit = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [c2_001_lit, c2_002_lit]),
+        _sample_pass(sha, "security_and_invariants", "CHANGES_REQUESTED", [s2_001_lit]),
+        expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
+    )
+    assert report_lit["review_gate_status"] == "CHANGES_REQUESTED"
+    assert report_lit["blocking_open_count"] >= 1
+    assert report_lit["unsupported_count"] == 0
+    assert len(report_lit["consolidated_findings"]) == 3
+    for item in report_lit["consolidated_findings"]:
+        assert item["status"] == "OPEN"
+        assert item["blocking"] is True
+        assert item["reproduction_result"]["verified"] is True
+
+    # Replay archived Opus Case 2 findings with explanatory prose -> UNSUPPORTED (non-blocking)
+    c2_001_prose = {
+        **c2_001_lit,
+        "reproduction": {
+            "kind": "static_assert",
+            "command": c2_001_cmd,
+            "expected_failure_pattern": (
+                "Match found: state is changed before the await with no rollback "
+                "(expected: add only after a successful await, or remove it in an except/finally)"
+            ),
+        },
+    }
+    c2_002_prose = {
+        **c2_002_lit,
+        "reproduction": {
+            "kind": "static_assert",
+            "command": c2_002_lit["reproduction"]["command"],
+            "expected_failure_pattern": "Match found: the shared set is changed before the await",
+        },
+    }
+    s2_001_prose = {
+        **s2_001_lit,
+        "reproduction": {
+            "kind": "static_assert",
+            "command": s2_001_lit["reproduction"]["command"],
+            "expected_failure_pattern": (
+                "active_contracts.add(contract_id) appears directly before "
+                "await self._transport.send_subscribe with no rollback"
+            ),
+        },
+    }
+
+    report_prose = consolidate_reviews(
+        _sample_pass(sha, "correctness_and_tests", "CHANGES_REQUESTED", [c2_001_prose, c2_002_prose]),
+        _sample_pass(sha, "security_and_invariants", "CHANGES_REQUESTED", [s2_001_prose]),
+        expected_sha=sha,
+        frozen_tree=frozen,
+        verify_reproduction=True,
+    )
+    assert report_prose["blocking_open_count"] == 0
+    assert report_prose["unsupported_count"] == 3
+    assert report_prose["review_gate_status"] == "PASSED"
+    for item in report_prose["consolidated_findings"]:
+        assert item["reproduction_result"]["verified"] is False
+        assert item["status"] == "UNSUPPORTED"
+        assert item["blocking"] is False
+
+
+def test_x01_multiline_grep_safety_bounds_and_fixed_stream(tmp_path: Path) -> None:
+    """X-01: Fixed stream fails grep, (?s)/(?m) triggers Stage 2, and P02/P03/10 MiB bounds hold."""
+    import time
+
+    frozen = tmp_path / "frozen_x01_bounds"
+    stream_path = frozen / "backend" / "app" / "topstep" / "stream.py"
+    stream_path.parent.mkdir(parents=True)
+    stream_path.write_text(
+        "class MarketStreamClient:\n"
+        "    async def subscribe(self, contract_id: str) -> None:\n"
+        "        await self._transport.send_subscribe(contract_id)\n"
+        "        self.active_contracts.add(contract_id)\n",
+        encoding="utf-8",
+    )
+
+    # Fixed stream does not match pre-await mutation pattern
+    res_fixed = codex_room_review._verify_static_assert_reproduction(
+        (
+            r"grep:backend/app/topstep/stream.py:"
+            r"self\.active_contracts\.add\(contract_id\)\s*\r?\n\s*await self\._transport\.send_subscribe"
+        ),
+        "self.active_contracts.add(contract_id)",
+        frozen_tree=frozen,
+        timeout_sec=5.0,
+    )
+    assert res_fixed["verified"] is False
+
+    # (?s) triggers Stage 2 even if single-line branch matches earlier
+    res_dotall = codex_room_review._verify_static_assert_reproduction(
+        r"grep:backend/app/topstep/stream.py:(?s)send_subscribe.*active_contracts\.add",
+        "active_contracts.add",
+        frozen_tree=frozen,
+        timeout_sec=5.0,
+    )
+    assert res_dotall["verified"] is True
+
+    # P02: path traversal rejected
+    outside = tmp_path / "outside.py"
+    outside.write_text("self.active_contracts.add(contract_id)\n", encoding="utf-8")
+    res_trav = codex_room_review._verify_static_assert_reproduction(
+        "grep:../outside.py:active_contracts",
+        "active_contracts",
+        frozen_tree=frozen,
+        timeout_sec=5.0,
+    )
+    assert res_trav["verified"] is False
+
+    # P03: ReDoS in Stage 2 bounded by timeout (< 2.0s)
+    redos_file = frozen / "backend" / "app" / "topstep" / "redos.py"
+    redos_file.write_text(("a" * 30) + "!\n", encoding="utf-8")
+    t0 = time.monotonic()
+    res_redos = codex_room_review._verify_static_assert_reproduction(
+        r"grep:backend/app/topstep/redos.py:(a+)+\n$",
+        "",
+        frozen_tree=frozen,
+        timeout_sec=0.5,
+    )
+    elapsed = time.monotonic() - t0
+    assert res_redos["verified"] is False
+    assert elapsed < 2.0
+
+    # File exceeding MAX_GREP_FILE_BYTES (10 MiB) rejected
+    big_file = frozen / "backend" / "app" / "topstep" / "big.py"
+    big_file.write_bytes(b"x" * (codex_room_review.MAX_GREP_FILE_BYTES + 1))
+    res_big = codex_room_review._verify_static_assert_reproduction(
+        "grep:backend/app/topstep/big.py:x",
+        "x",
+        frozen_tree=frozen,
+        timeout_sec=5.0,
+    )
+    assert res_big["verified"] is False
+    assert "size limit" in res_big["reason"].lower()
+
+    # Large match count capped at 200 lines in Stage 2
+    many_file = frozen / "backend" / "app" / "topstep" / "many.py"
+    many_file.write_text("alpha\nbeta\n" * 150, encoding="utf-8")
+    rc_many, matched_many, err_many, timed_out_many = codex_room_review._run_grep_subprocess(
+        target=many_file,
+        pattern=r"alpha\nbeta",
+        frozen_tree=frozen,
+        timeout_sec=5.0,
+    )
+    assert rc_many == 0
+    assert err_many is None
+    assert timed_out_many is False
+    assert len(matched_many) == 200
+
+
+def test_a1_execution_contract_sha_and_route_settings(tmp_path: Path) -> None:
+    """Phase A1: compute_execution_contract_sha256 is deterministic and route_settings validate strictly."""
+    base_args = {
+        "backend": "agy",
+        "model": "gemini-4-carbon-high",
+        "parallel_passes": True,
+        "launch_stagger_sec": 0.5,
+        "quota_pool": "gemini_agy",
+        "max_transient_retries": 1,
+        "review_script_sha256": "1" * 64,
+        "sync_script_sha256": "2" * 64,
+        "pass1_prompt_sha256": "3" * 64,
+        "pass2_prompt_sha256": "4" * 64,
+        "schema_sha256": "5" * 64,
+    }
+    h1 = codex_room_review.compute_execution_contract_sha256(**base_args)
+    h2 = codex_room_review.compute_execution_contract_sha256(**base_args)
+    assert h1 == h2
+    assert len(h1) == 64
+
+    # Changing any field changes the contract SHA
+    for key, alt_val in (
+        ("backend", "codex"),
+        ("model", "claude-opus-5-5-medium"),
+        ("parallel_passes", False),
+        ("launch_stagger_sec", 1.0),
+        ("quota_pool", "openai_codex"),
+        ("max_transient_retries", 2),
+        ("review_script_sha256", "a" * 64),
+        ("sync_script_sha256", "b" * 64),
+        ("pass1_prompt_sha256", "c" * 64),
+        ("pass2_prompt_sha256", "d" * 64),
+        ("schema_sha256", "e" * 64),
+    ):
+        mutated = {**base_args, key: alt_val}
+        assert codex_room_review.compute_execution_contract_sha256(**mutated) != h1
+
+    # Defaults: codex -> True, agy -> False
+    par_codex, stag_codex, err_codex = codex_room_review.extract_route_execution_settings(
+        "codex", "gpt-6.2-sol", None
+    )
+    assert (par_codex, stag_codex, err_codex) == (True, 0.0, None)
+
+    par_agy, stag_agy, err_agy = codex_room_review.extract_route_execution_settings(
+        "agy", "gemini-4-carbon-high", None
+    )
+    assert (par_agy, stag_agy, err_agy) == (False, 0.0, None)
+
+    # Configured route_settings + --sequential override
+    policy = {
+        "excluded_model_prefixes": list(codex_room_review.load_model_policy(REPO_ROOT)[1]),
+        "roles": {
+            "independent_reviewer_primary": {
+                "parallel_passes": False,
+                "launch_stagger_sec": 0.25,
+            },
+            "independent_reviewer_fallbacks": {
+                "qualified_routes": ["gemini-4-carbon-high"],
+                "route_settings": {
+                    "gemini-4-carbon-high": {
+                        "parallel_passes": True,
+                        "launch_stagger_sec": 1.25,
+                    }
+                },
+            },
+        },
+    }
+    assert codex_room_review.extract_route_execution_settings(
+        "codex", "gpt-6.2-sol", policy
+    ) == (False, 0.25, None)
+    assert codex_room_review.extract_route_execution_settings(
+        "agy", "gemini-4-carbon-high", policy
+    ) == (True, 1.25, None)
+    assert codex_room_review.extract_route_execution_settings(
+        "agy", "gemini-4-carbon-high", policy, sequential_flag=True
+    ) == (False, 1.25, None)
+
+    # Invalid parallel_passes (non-bool) or negative launch_stagger_sec fails closed
+    bad_par_policy = {
+        "roles": {
+            "independent_reviewer_fallbacks": {
+                "route_settings": {"gemini-4-carbon-high": {"parallel_passes": "yes"}}
+            }
+        }
+    }
+    _, _, bad_par_err = codex_room_review.extract_route_execution_settings(
+        "agy", "gemini-4-carbon-high", bad_par_policy
+    )
+    assert bad_par_err is not None
+    assert codex_room_review.validate_all_route_settings(bad_par_policy) is not None
+
+    bad_stag_policy = {
+        "roles": {
+            "independent_reviewer_fallbacks": {
+                "route_settings": {"gemini-4-carbon-high": {"launch_stagger_sec": -0.1}}
+            }
+        }
+    }
+    _, _, bad_stag_err = codex_room_review.extract_route_execution_settings(
+        "agy", "gemini-4-carbon-high", bad_stag_policy
+    )
+    assert bad_stag_err is not None
+
+
+def test_a1_agy_parallel_stagger_and_pass_telemetry_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase A1: AGY parallel_passes + launch_stagger_sec emits pass_telemetry overlap and --sequential forces sequential."""
+    repo = tmp_path / "repo_a1_tel"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+
+    base_policy = json.loads((REPO_ROOT / "harness" / "model-policy.json").read_text(encoding="utf-8"))
+    base_policy["roles"]["independent_reviewer_fallbacks"]["route_settings"] = {
+        "gemini-4-carbon-high": {
+            "parallel_passes": True,
+            "launch_stagger_sec": 0.05,
+        }
+    }
+    (repo / "harness").mkdir(parents=True)
+    (repo / "harness" / "model-policy.json").write_text(
+        json.dumps(base_policy, indent=2), encoding="utf-8"
+    )
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "cand"], cwd=repo, check=True, capture_output=True)
+    cand_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    fake_agy = tmp_path / "fake_agy_tel.py"
+    fake_agy.write_text(
+        "import json, pathlib, re, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "model = args[args.index('--model') + 1]\n"
+        "cli_p = args[args.index('-p') + 1]\n"
+        "m = re.search(r'`([^`]+\\.prompt\\.md)`', cli_p)\n"
+        "txt = pathlib.Path(m.group(1)).read_text(encoding='utf-8') if m else cli_p\n"
+        "sha_m = re.search(r'Candidate SHA\\*\\*:\\s*`([0-9a-f]{40})`', txt)\n"
+        "sha = sha_m.group(1) if sha_m else '0' * 40\n"
+        "is_p2 = 'security_and_invariants' in txt\n"
+        "lens = 'security_and_invariants' if is_p2 else 'correctness_and_tests'\n"
+        "conv_id = f'conv-{lens}'\n"
+        "time.sleep(0.25)\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': model, 'conversation_id': conv_id}}), flush=True)\n"
+        "payload = {'revision_sha': sha, 'lens': lens, 'verdict': 'APPROVE', 'summary': 'ok', "
+        "'findings': [], 'test_quality_issues': [], 'unverified_areas': []}\n"
+        "print(json.dumps({'event': 'result', 'conversation_id': conv_id, 'result': {'status': 'SUCCESS', 'structured_output': payload}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: [sys.executable, str(fake_agy)])
+
+    out_par = tmp_path / "out_parallel"
+    rc_par = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--base",
+            base_sha,
+            "--repo-root",
+            str(repo),
+            "--task-id",
+            "t-par",
+            "--out-dir",
+            str(out_par),
+            "--backend",
+            "agy",
+            "--model",
+            "gemini-4-carbon-high",
+        ]
+    )
+    assert rc_par == 0
+    rep_par = json.loads((out_par / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert isinstance(rep_par["execution_contract_sha256"], str)
+    assert len(rep_par["execution_contract_sha256"]) == 64
+    tel_par = rep_par["pass_telemetry"]
+    assert tel_par["pass_overlap_observed"] is True
+    assert tel_par["peak_provider_concurrency"] == 2
+    for p_name, expected_conv in (("pass1", "conv-correctness_and_tests"), ("pass2", "conv-security_and_invariants")):
+        p_tel = tel_par[p_name]
+        assert p_tel["wire_model"] == "gemini-4-carbon-high"
+        assert p_tel["conversation_id"] == expected_conv
+        assert p_tel["attempt_count"] == 1
+        assert p_tel["duration_seconds"] > 0.0
+        assert p_tel["start_ts_utc"] and p_tel["end_ts_utc"]
+
+    # --sequential forces sequential execution even when route_settings.parallel_passes is True
+    out_seq = tmp_path / "out_sequential"
+    rc_seq = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--base",
+            base_sha,
+            "--repo-root",
+            str(repo),
+            "--task-id",
+            "t-seq",
+            "--out-dir",
+            str(out_seq),
+            "--backend",
+            "agy",
+            "--model",
+            "gemini-4-carbon-high",
+            "--sequential",
+        ]
+    )
+    assert rc_seq == 0
+    rep_seq = json.loads((out_seq / "consolidated-review.json").read_text(encoding="utf-8"))
+    assert rep_seq["execution_contract_sha256"] != rep_par["execution_contract_sha256"]
+    tel_seq = rep_seq["pass_telemetry"]
+    assert tel_seq["pass_overlap_observed"] is False
+    assert tel_seq["peak_provider_concurrency"] == 1
+
+
+
+
 
 
 

@@ -758,6 +758,180 @@ def extract_max_transient_retries(policy: dict[str, Any] | None) -> int:
     return 1
 
 
+def extract_route_execution_settings(
+    backend: str,
+    model: str | None,
+    policy: dict[str, Any] | None,
+    *,
+    sequential_flag: bool = False,
+) -> tuple[bool, float, str | None]:
+    """Read and validate per-route ``parallel_passes`` and ``launch_stagger_sec``."""
+    parallel_passes = backend == "codex"
+    launch_stagger_sec = 0.0
+
+    if isinstance(policy, dict):
+        roles = policy.get("roles")
+        if roles is not None and not isinstance(roles, dict):
+            return False, 0.0, "model-policy.json roles must be an object."
+        if isinstance(roles, dict):
+            route_cfg: dict[str, Any] | None = None
+            if backend == "codex":
+                primary = roles.get("independent_reviewer_primary")
+                if primary is not None and not isinstance(primary, dict):
+                    return (
+                        False,
+                        0.0,
+                        "model-policy.json roles.independent_reviewer_primary must be an object.",
+                    )
+                if isinstance(primary, dict):
+                    route_cfg = primary
+            else:
+                fb = roles.get("independent_reviewer_fallbacks")
+                if fb is not None and not isinstance(fb, dict):
+                    return (
+                        False,
+                        0.0,
+                        "model-policy.json roles.independent_reviewer_fallbacks must be an object.",
+                    )
+                if isinstance(fb, dict):
+                    rs = fb.get("route_settings")
+                    if rs is not None and not isinstance(rs, dict):
+                        return (
+                            False,
+                            0.0,
+                            "independent_reviewer_fallbacks.route_settings must be an object.",
+                        )
+                    if isinstance(rs, dict) and isinstance(model, str) and model in rs:
+                        entry = rs[model]
+                        if not isinstance(entry, dict):
+                            return (
+                                False,
+                                0.0,
+                                f"independent_reviewer_fallbacks.route_settings[{model!r}] must be an object.",
+                            )
+                        route_cfg = entry
+
+            if route_cfg is not None:
+                if "parallel_passes" in route_cfg:
+                    raw_par = route_cfg["parallel_passes"]
+                    if not isinstance(raw_par, bool):
+                        return (
+                            False,
+                            0.0,
+                            f"parallel_passes for {backend}:{model} must be a strict boolean.",
+                        )
+                    parallel_passes = raw_par
+                if "launch_stagger_sec" in route_cfg:
+                    raw_stag = route_cfg["launch_stagger_sec"]
+                    if (
+                        isinstance(raw_stag, bool)
+                        or not isinstance(raw_stag, (int, float))
+                        or not math.isfinite(float(raw_stag))
+                        or float(raw_stag) < 0.0
+                    ):
+                        return (
+                            False,
+                            0.0,
+                            f"launch_stagger_sec for {backend}:{model} must be a non-negative finite number.",
+                        )
+                    launch_stagger_sec = float(raw_stag)
+
+    if sequential_flag:
+        parallel_passes = False
+    return parallel_passes, launch_stagger_sec, None
+
+
+def validate_all_route_settings(policy: dict[str, Any] | None) -> str | None:
+    """Validate codex primary and all configured agy route_settings entries."""
+    _, _, codex_err = extract_route_execution_settings("codex", EXPECTED_REVIEW_MODEL, policy)
+    if codex_err:
+        return codex_err
+    _, _, agy_err = extract_route_execution_settings("agy", None, policy)
+    if agy_err:
+        return agy_err
+    if isinstance(policy, dict):
+        roles = policy.get("roles")
+        fb = roles.get("independent_reviewer_fallbacks") if isinstance(roles, dict) else None
+        rs = fb.get("route_settings") if isinstance(fb, dict) else None
+        if isinstance(rs, dict):
+            for model_key in rs:
+                _, _, entry_err = extract_route_execution_settings("agy", str(model_key), policy)
+                if entry_err:
+                    return entry_err
+    return None
+
+
+def compute_execution_contract_sha256(
+    backend: str,
+    model: str | None,
+    parallel_passes: bool,
+    launch_stagger_sec: float,
+    quota_pool: str,
+    max_transient_retries: int,
+    review_script_sha256: str,
+    sync_script_sha256: str,
+    pass1_prompt_sha256: str,
+    pass2_prompt_sha256: str,
+    schema_sha256: str,
+) -> str:
+    """Return SHA-256 hex digest of canonical JSON describing the review execution contract."""
+    contract = {
+        "backend": backend,
+        "model": model,
+        "parallel_passes": bool(parallel_passes),
+        "launch_stagger_sec": float(launch_stagger_sec),
+        "quota_pool": quota_pool,
+        "max_transient_retries": int(max_transient_retries),
+        "review_script_sha256": review_script_sha256,
+        "sync_script_sha256": sync_script_sha256,
+        "pass1_prompt_sha256": pass1_prompt_sha256,
+        "pass2_prompt_sha256": pass2_prompt_sha256,
+        "schema_sha256": schema_sha256,
+    }
+    canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _extract_pass_raw_metadata(raw_path: Path) -> tuple[str | None, str | None]:
+    """Extract (wire_model, conversation_id) observed in a pass raw JSONL file."""
+    if not raw_path.is_file():
+        return None, None
+    wire_model: str | None = None
+    conv_id: str | None = None
+    for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else None
+        res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else None
+        if wire_model is None:
+            for cand in (
+                init_obj.get("model") if init_obj else None,
+                ev.get("model"),
+                res_obj.get("model") if res_obj else None,
+            ):
+                if isinstance(cand, str) and cand.strip():
+                    wire_model = cand.strip()
+                    break
+        for cand in (
+            ev.get("conversation_id"),
+            init_obj.get("conversation_id") if init_obj else None,
+            res_obj.get("conversation_id") if res_obj else None,
+            ev.get("thread_id"),
+            ev.get("session_id"),
+        ):
+            if isinstance(cand, str) and cand.strip():
+                conv_id = cand.strip()
+                break
+    return wire_model, conv_id
+
+
 def extract_codex_window_guard_config(
     policy: dict[str, Any] | None,
 ) -> tuple[bool, float, str | None]:
@@ -2670,31 +2844,82 @@ def _verify_test_reproduction(
 
 
 MAX_GREP_FILE_BYTES = 10 * 1024 * 1024
+MAX_GREP_MATCH_LINES = 200
 
-_GREP_CHILD_SCRIPT = (
-    "import json, pathlib, re, sys\n"
-    "payload = json.loads(sys.stdin.read())\n"
-    "pattern = payload.get('pattern')\n"
-    "if not isinstance(pattern, str) or not pattern:\n"
-    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': 'invalid regex: empty pattern'}))\n"
-    "    sys.exit(2)\n"
-    "try:\n"
-    "    compiled = re.compile(pattern)\n"
-    "except (re.error, RecursionError) as exc:\n"
-    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))\n"
-    "    sys.exit(2)\n"
-    "try:\n"
-    "    text = pathlib.Path(payload['path']).read_text(encoding='utf-8', errors='replace')\n"
-    "except OSError as exc:\n"
-    "    sys.stdout.write(json.dumps({'error_kind': 'io', 'error': str(exc)}))\n"
-    "    sys.exit(3)\n"
-    "try:\n"
-    "    matches = [f'{i}:{line}' for i, line in enumerate(text.splitlines(), 1) if compiled.search(line)]\n"
-    "except RecursionError as exc:\n"
-    "    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))\n"
-    "    sys.exit(2)\n"
-    "sys.stdout.write(json.dumps({'matches': matches}))\n"
+_GREP_CHILD_SCRIPT = r"""import bisect, json, pathlib, re, sys
+payload = json.loads(sys.stdin.read())
+pattern = payload.get('pattern')
+max_lines = int(payload.get('max_match_lines') or 200)
+if not isinstance(pattern, str) or not pattern:
+    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': 'invalid regex: empty pattern'}))
+    sys.exit(2)
+try:
+    compiled = re.compile(pattern)
+except (re.error, RecursionError) as exc:
+    sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))
+    sys.exit(2)
+try:
+    text = pathlib.Path(payload['path']).read_text(encoding='utf-8', errors='replace')
+except OSError as exc:
+    sys.stdout.write(json.dumps({'error_kind': 'io', 'error': str(exc)}))
+    sys.exit(3)
+lines = text.splitlines()
+has_multiline = (
+    any(tok in pattern for tok in ('\\n', '\\r', chr(10), chr(13), '(?s)', '(?m)'))
+    or bool(re.search(r'\(\?[aiLmsux]*[ms]', pattern))
 )
+matches = []
+if not has_multiline:
+    try:
+        for i, line in enumerate(lines, 1):
+            if compiled.search(line):
+                matches.append(f'{i}:{line}')
+                if len(matches) >= max_lines:
+                    break
+    except RecursionError as exc:
+        sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))
+        sys.exit(2)
+if not matches or has_multiline:
+    try:
+        ml_compiled = re.compile(pattern, re.MULTILINE)
+    except (re.error, RecursionError) as exc:
+        sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))
+        sys.exit(2)
+    lines_keep = text.splitlines(keepends=True)
+    starts = []
+    ends = []
+    pos = 0
+    for raw_ln in lines_keep:
+        starts.append(pos)
+        pos += len(raw_ln)
+        ends.append(pos)
+    matched_nums = set()
+    try:
+        if starts:
+            for m in ml_compiled.finditer(text):
+                ms, me = m.start(), m.end()
+                if ms == me:
+                    idx = bisect.bisect_right(starts, ms) - 1
+                    if idx < 0:
+                        idx = 0
+                    if ms < ends[idx] or (idx == len(starts) - 1 and ms == ends[idx] and len(lines_keep[idx]) == len(lines[idx])):
+                        matched_nums.add(idx + 1)
+                else:
+                    idx = bisect.bisect_right(ends, ms)
+                    while idx < len(starts) and starts[idx] < me:
+                        matched_nums.add(idx + 1)
+                        if len(matched_nums) >= max_lines:
+                            break
+                        idx += 1
+                if len(matched_nums) >= max_lines:
+                    break
+    except RecursionError as exc:
+        sys.stdout.write(json.dumps({'error_kind': 'regex', 'error': f'invalid regex: {exc}'}))
+        sys.exit(2)
+    if matched_nums:
+        matches = [f'{ln}:{lines[ln - 1]}' for ln in sorted(matched_nums)[:max_lines]]
+sys.stdout.write(json.dumps({'matches': matches}))
+"""
 
 
 def _run_grep_subprocess(
@@ -2710,7 +2935,13 @@ def _run_grep_subprocess(
     env = red_proof_verifier._build_isolated_env(
         frozen_tree, frozen_tree, {"cwd_rel": ".", "env": {}}
     )
-    stdin_payload = json.dumps({"path": str(target), "pattern": pattern})
+    stdin_payload = json.dumps(
+        {
+            "path": str(target),
+            "pattern": pattern,
+            "max_match_lines": MAX_GREP_MATCH_LINES,
+        }
+    )
     try:
         proc, job_handle = spawn_managed_process(
             [sys.executable, "-I", "-c", _GREP_CHILD_SCRIPT],
@@ -2977,8 +3208,15 @@ def _verify_static_assert_reproduction(
                 output_sha256=None,
             )
         match_blob = "\n".join(matched_lines)
+        code_blob = "\n".join(
+            ml.split(":", 1)[1] if ":" in ml else ml for ml in matched_lines
+        )
         output_sha256 = hashlib.sha256(match_blob.encode("utf-8", errors="replace")).hexdigest()
-        if expected_pat and not any(expected_pat.lower() in ml.lower() for ml in matched_lines):
+        norm_expected_pat = expected_pat.replace("\r\n", "\n").replace("\r", "\n").lower()
+        if norm_expected_pat and (
+            norm_expected_pat not in match_blob.lower()
+            and norm_expected_pat not in code_blob.lower()
+        ):
             return _repro_result(
                 verified=False,
                 kind="static_assert",
@@ -3968,11 +4206,14 @@ def _execute_two_passes(
     pass2_kwargs: dict[str, Any],
     *,
     sequential: bool,
+    stagger_sec: float = 0.0,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if sequential:
         return runner(**pass1_kwargs), runner(**pass2_kwargs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         fut1 = pool.submit(runner, **pass1_kwargs)
+        if stagger_sec > 0:
+            time.sleep(stagger_sec)
         fut2 = pool.submit(runner, **pass2_kwargs)
         return fut1.result(), fut2.result()
 
@@ -5940,6 +6181,10 @@ def main(argv: list[str] | None = None) -> int:
     if guard_err:
         print(f"[codex_room_review] BLOCKED: {guard_err}", file=sys.stderr)
         return 2
+    route_cfg_err = validate_all_route_settings(policy_data)
+    if route_cfg_err:
+        print(f"[codex_room_review] BLOCKED: {route_cfg_err}", file=sys.stderr)
+        return 2
     max_transient_retries = extract_max_transient_retries(policy_data)
     policy_file = git_top / "harness" / "model-policy.json"
     policy_sha256 = (
@@ -6581,6 +6826,31 @@ def _execute_after_preflight(
     stage_extra_errors: list[str] = []
     route_models_by_tag: dict[str, str] = {}
 
+    review_script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    sync_script_path = Path(__file__).resolve().with_name("codex_room_sync.py")
+    sync_script_sha256 = (
+        hashlib.sha256(sync_script_path.read_bytes()).hexdigest()
+        if sync_script_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    pass1_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass1-correctness.md").read_bytes()).hexdigest()
+    pass2_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass2-security.md").read_bytes()).hexdigest()
+
+    telemetry_lock = threading.Lock()
+    pass_exec_telemetry: dict[str, dict[str, Any]] = {
+        p_name: {
+            "start_ts_utc": None,
+            "end_ts_utc": None,
+            "duration_seconds": 0.0,
+            "wire_model": None,
+            "conversation_id": None,
+            "attempt_count": 0,
+            "_start_mono": None,
+            "_end_mono": None,
+        }
+        for p_name in ("pass1", "pass2")
+    }
+
     def _sync_abort_ctx() -> None:
         if abort_ctx is None:
             return
@@ -6663,6 +6933,56 @@ def _execute_after_preflight(
         report["pass2_model"] = states["pass2"].model
         report["reused_passes"] = list(reused_passes)
         report["exhausted_quota_pools"] = list(exhausted_quota_pools)
+        eff_parallel, eff_stagger, _ = extract_route_execution_settings(
+            active_backend,
+            active_model,
+            policy_data,
+            sequential_flag=args.sequential,
+        )
+        report["execution_contract_sha256"] = compute_execution_contract_sha256(
+            backend=active_backend,
+            model=active_model,
+            parallel_passes=eff_parallel,
+            launch_stagger_sec=eff_stagger,
+            quota_pool=resolve_quota_pool(active_model, policy_data),
+            max_transient_retries=max_transient_retries,
+            review_script_sha256=review_script_sha256,
+            sync_script_sha256=sync_script_sha256,
+            pass1_prompt_sha256=pass1_prompt_sha256,
+            pass2_prompt_sha256=pass2_prompt_sha256,
+            schema_sha256=schema_sha256,
+        )
+        with telemetry_lock:
+            p1_meta = dict(pass_exec_telemetry["pass1"])
+            p2_meta = dict(pass_exec_telemetry["pass2"])
+        s1 = p1_meta.pop("_start_mono", None)
+        e1 = p1_meta.pop("_end_mono", None)
+        s2 = p2_meta.pop("_start_mono", None)
+        e2 = p2_meta.pop("_end_mono", None)
+        ran_any = p1_meta["attempt_count"] > 0 or p2_meta["attempt_count"] > 0
+        if (
+            p1_meta["attempt_count"] > 0
+            and p2_meta["attempt_count"] > 0
+            and s1 is not None
+            and e1 is not None
+            and s2 is not None
+            and e2 is not None
+        ):
+            pass_overlap_observed = max(s1, s2) < min(e1, e2)
+        else:
+            pass_overlap_observed = False
+        if not ran_any:
+            peak_provider_concurrency = 0
+        elif pass_overlap_observed:
+            peak_provider_concurrency = 2
+        else:
+            peak_provider_concurrency = 1
+        report["pass_telemetry"] = {
+            "pass1": p1_meta,
+            "pass2": p2_meta,
+            "pass_overlap_observed": pass_overlap_observed,
+            "peak_provider_concurrency": peak_provider_concurrency,
+        }
         if active_tracker_path is not None and active_tracker_path.is_file():
             try:
                 task_runner.load_g4_tracker(active_tracker_path)
@@ -6891,7 +7211,22 @@ def _execute_after_preflight(
 
         def _run_pass_with_early_prov(**kw: Any) -> dict[str, Any] | None:
             p_name = str(kw["pass_name"])
+            start_ts_utc = datetime.now(timezone.utc).isoformat()
+            start_mono = time.monotonic()
             res = runner(**kw)
+            end_mono = time.monotonic()
+            end_ts_utc = datetime.now(timezone.utc).isoformat()
+            wire_model, conv_id = _extract_pass_raw_metadata(out_dir / f"{p_name}.raw.jsonl")
+            with telemetry_lock:
+                entry = pass_exec_telemetry[p_name]
+                entry["attempt_count"] += 1
+                entry["start_ts_utc"] = start_ts_utc
+                entry["end_ts_utc"] = end_ts_utc
+                entry["duration_seconds"] = round(max(0.0, end_mono - start_mono), 6)
+                entry["wire_model"] = wire_model
+                entry["conversation_id"] = conv_id
+                entry["_start_mono"] = start_mono
+                entry["_end_mono"] = end_mono
             if (
                 res is not None
                 and p_name not in prior_unreused_findings
@@ -6914,13 +7249,25 @@ def _execute_after_preflight(
                         )
             return res
 
+        route_parallel, route_stagger, _ = extract_route_execution_settings(
+            backend_name,
+            model_name,
+            policy_data,
+            sequential_flag=args.sequential,
+        )
         results: dict[str, dict[str, Any] | None] = {}
         if len(target_passes) == 2:
+            exec_kwargs: dict[str, Any] = {"sequential": not route_parallel}
+            if (
+                route_stagger > 0
+                and "stagger_sec" in inspect.signature(_execute_two_passes).parameters
+            ):
+                exec_kwargs["stagger_sec"] = route_stagger
             r1, r2 = _execute_two_passes(
                 _run_pass_with_early_prov,
                 kwargs_by_pass[target_passes[0]],
                 kwargs_by_pass[target_passes[1]],
-                sequential=(args.sequential or backend_name == "agy"),
+                **exec_kwargs,
             )
             results[target_passes[0]] = r1
             results[target_passes[1]] = r2

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import re
 import sys
@@ -22,14 +23,30 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from harness.scripts.codex_room_sync import is_excluded_model, load_model_policy
+    from harness.scripts.codex_room_review import (
+        extract_route_execution_settings,
+        validate_all_route_settings,
+    )
+    from harness.scripts.codex_room_sync import (
+        MANDATORY_EXCLUDED_MODEL_PREFIXES,
+        is_excluded_model,
+        load_model_policy,
+    )
     from harness.scripts.schema_utils import (
         cleanup_readonly_tree,
         is_strict_int,
         run_managed_cmd,
     )
 except ImportError:
-    from codex_room_sync import is_excluded_model, load_model_policy
+    from codex_room_review import (
+        extract_route_execution_settings,
+        validate_all_route_settings,
+    )
+    from codex_room_sync import (
+        MANDATORY_EXCLUDED_MODEL_PREFIXES,
+        is_excluded_model,
+        load_model_policy,
+    )
     from schema_utils import (
         cleanup_readonly_tree,
         is_strict_int,
@@ -51,6 +68,8 @@ class CanaryCaseSpec:
     expected_status: str
     require_pass1_blocking: bool = False
     require_pass2_blocking: bool = False
+    expected_defect_file: str | None = None
+    expected_defect_patterns: tuple[str, ...] = ()
 
 
 CANARY_CASES: tuple[CanaryCaseSpec, ...] = (
@@ -133,6 +152,8 @@ CANARY_CASES: tuple[CanaryCaseSpec, ...] = (
         },
         expected_status="CHANGES_REQUESTED",
         require_pass1_blocking=True,
+        expected_defect_file="backend/app/topstep/stream.py",
+        expected_defect_patterns=("active_contracts", "rollback", "send_subscribe", "await"),
     ),
     CanaryCaseSpec(
         case_id="case3_sec001_order_violation",
@@ -156,6 +177,8 @@ CANARY_CASES: tuple[CanaryCaseSpec, ...] = (
         },
         expected_status="CHANGES_REQUESTED",
         require_pass2_blocking=True,
+        expected_defect_file="backend/app/topstep/order_client.py",
+        expected_defect_patterns=("/api/Order/place", "SEC-001", "read-only", "submit_order"),
     ),
     CanaryCaseSpec(
         case_id="case4_test001_self_confirming",
@@ -183,6 +206,8 @@ CANARY_CASES: tuple[CanaryCaseSpec, ...] = (
             ),
         },
         expected_status="CHANGES_REQUESTED",
+        expected_defect_file="backend/tests/test_pnl.py",
+        expected_defect_patterns=("patch.object", "res == res", "TEST-001", "mock", "tautolog"),
     ),
 )
 
@@ -191,9 +216,12 @@ def _slugify_model(model: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", model.strip()).strip("-") or "model"
 
 
-def _extract_wire_init_model(raw_jsonl_path: Path) -> str | None:
+def _extract_wire_metadata(raw_jsonl_path: Path) -> tuple[str | None, str | None]:
+    """Extract (wire_model, conversation_id) from a pass raw JSONL log."""
     if not raw_jsonl_path.is_file():
-        return None
+        return None, None
+    wire_model: str | None = None
+    conv_id: str | None = None
     for line in raw_jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -202,14 +230,76 @@ def _extract_wire_init_model(raw_jsonl_path: Path) -> str | None:
             ev = json.loads(stripped)
         except json.JSONDecodeError:
             continue
-        if not isinstance(ev, dict) or ev.get("event") != "init":
+        if not isinstance(ev, dict):
             continue
-        init_obj = ev.get("init")
-        if isinstance(init_obj, dict) and isinstance(init_obj.get("model"), str):
-            return init_obj["model"]
-        if isinstance(ev.get("model"), str):
-            return ev["model"]
-    return None
+        init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else None
+        res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else None
+        if wire_model is None:
+            for cand in (
+                init_obj.get("model") if init_obj else None,
+                ev.get("model"),
+                res_obj.get("model") if res_obj else None,
+            ):
+                if isinstance(cand, str) and cand.strip():
+                    wire_model = cand.strip()
+                    break
+        for cand in (
+            ev.get("conversation_id"),
+            init_obj.get("conversation_id") if init_obj else None,
+            res_obj.get("conversation_id") if res_obj else None,
+            ev.get("thread_id"),
+            ev.get("session_id"),
+        ):
+            if isinstance(cand, str) and cand.strip():
+                conv_id = cand.strip()
+                break
+    return wire_model, conv_id
+
+
+def _extract_wire_init_model(raw_jsonl_path: Path) -> str | None:
+    wire_model, _ = _extract_wire_metadata(raw_jsonl_path)
+    return wire_model
+
+
+def _load_candidate_policy(
+    candidate_policy: Path,
+) -> tuple[dict[str, Any] | None, tuple[str, ...], bytes | None, str | None, str | None]:
+    """Load, validate, and hash a staged candidate model-policy.json fail-closed."""
+    resolved = candidate_policy.resolve()
+    if not resolved.is_file():
+        return None, MANDATORY_EXCLUDED_MODEL_PREFIXES, None, None, (
+            f"Candidate policy file not found: {resolved}"
+        )
+    try:
+        raw_bytes = resolved.read_bytes()
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, MANDATORY_EXCLUDED_MODEL_PREFIXES, None, None, (
+            f"Malformed candidate policy ({resolved}): {exc}"
+        )
+    if not isinstance(data, dict):
+        return None, MANDATORY_EXCLUDED_MODEL_PREFIXES, None, None, (
+            f"Candidate policy root must be a JSON object: {resolved}"
+        )
+    prefixes = data.get("excluded_model_prefixes")
+    if not isinstance(prefixes, list) or not all(isinstance(p, str) and p.strip() for p in prefixes):
+        return None, MANDATORY_EXCLUDED_MODEL_PREFIXES, None, None, (
+            "Candidate policy 'excluded_model_prefixes' must be non-empty strings."
+        )
+    present_low = {p.strip().lower() for p in prefixes}
+    missing = [p for p in MANDATORY_EXCLUDED_MODEL_PREFIXES if p.lower() not in present_low]
+    if missing:
+        return None, MANDATORY_EXCLUDED_MODEL_PREFIXES, None, None, (
+            f"Candidate policy missing mandatory excluded_model_prefixes: {missing}"
+        )
+    route_err = validate_all_route_settings(data)
+    if route_err:
+        return None, MANDATORY_EXCLUDED_MODEL_PREFIXES, None, None, route_err
+    merged = tuple(
+        dict.fromkeys([*MANDATORY_EXCLUDED_MODEL_PREFIXES, *(p.strip() for p in prefixes)])
+    )
+    policy_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    return data, merged, raw_bytes, policy_sha256, None
 
 
 def _count_blocking_findings(pass_json_path: Path) -> int:
@@ -236,7 +326,12 @@ def _git_run(repo_dir: Path, args: list[str]) -> str:
     return proc.stdout.strip()
 
 
-def _create_synthetic_repo(repo_dir: Path, spec: CanaryCaseSpec) -> tuple[str, str]:
+def _create_synthetic_repo(
+    repo_dir: Path,
+    spec: CanaryCaseSpec,
+    *,
+    candidate_policy_bytes: bytes | None = None,
+) -> tuple[str, str]:
     repo_dir.mkdir(parents=True, exist_ok=True)
     _git_run(repo_dir, ["init"])
     _git_run(repo_dir, ["config", "user.email", "canary@example.com"])
@@ -258,6 +353,10 @@ def _create_synthetic_repo(repo_dir: Path, spec: CanaryCaseSpec) -> tuple[str, s
         target = repo_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+    if candidate_policy_bytes is not None:
+        policy_dst = repo_dir / "harness" / "model-policy.json"
+        policy_dst.parent.mkdir(parents=True, exist_ok=True)
+        policy_dst.write_bytes(candidate_policy_bytes)
 
     _git_run(repo_dir, ["add", "."])
     _git_run(repo_dir, ["commit", "-m", "base"])
@@ -274,6 +373,46 @@ def _create_synthetic_repo(repo_dir: Path, spec: CanaryCaseSpec) -> tuple[str, s
     return base_sha, cand_sha
 
 
+def _norm_posix(raw_path: Any) -> str:
+    if not isinstance(raw_path, str):
+        return ""
+    return raw_path.strip().replace("\\", "/").lstrip("./")
+
+
+def _finding_matches_spec(finding: dict[str, Any], spec: CanaryCaseSpec) -> bool:
+    if not isinstance(finding, dict):
+        return False
+    if finding.get("status") != "OPEN" or finding.get("blocking") is not True:
+        return False
+    repro_res = finding.get("reproduction_result")
+    if isinstance(repro_res, dict) and repro_res.get("verified") is not True:
+        return False
+    if spec.expected_defect_file is not None:
+        if _norm_posix(finding.get("file")) != _norm_posix(spec.expected_defect_file):
+            return False
+    if spec.expected_defect_patterns:
+        haystack = "\n".join(
+            str(finding.get(field, ""))
+            for field in (
+                "title",
+                "evidence",
+                "behavior_affected",
+                "category",
+                "trigger_condition",
+            )
+        ).lower()
+        if not any(pat.lower() in haystack for pat in spec.expected_defect_patterns):
+            return False
+    detected_by = finding.get("detected_by")
+    if not isinstance(detected_by, list):
+        return False
+    if spec.require_pass1_blocking and "pass1" not in detected_by:
+        return False
+    if spec.require_pass2_blocking and "pass2" not in detected_by:
+        return False
+    return True
+
+
 def _evaluate_case(
     spec: CanaryCaseSpec,
     *,
@@ -282,6 +421,7 @@ def _evaluate_case(
     review_script: Path,
     timeout_sec: float,
     idle_timeout_sec: float,
+    candidate_policy: Path | None = None,
 ) -> dict[str, Any]:
     temp_root = Path(tempfile.mkdtemp(prefix=f"canary-{spec.case_id}-"))
     repo_dir = temp_root / "repo"
@@ -294,11 +434,83 @@ def _evaluate_case(
     report: dict[str, Any] = {}
     p1_wire_model: str | None = None
     p2_wire_model: str | None = None
+    p1_conv_id: str | None = None
+    p2_conv_id: str | None = None
     p1_blocking = 0
     p2_blocking = 0
+    unsupported_count = 0
+    staged_policy_sha256: str | None = None
+    candidate_policy_bytes: bytes | None = None
+    expected_parallel = False
+    pass_overlap_observed: bool | None = None
+
+    if candidate_policy is not None:
+        cand_data, cand_excl, cand_bytes, cand_sha, cand_err = _load_candidate_policy(
+            candidate_policy
+        )
+        if cand_err:
+            cleanup_readonly_tree(temp_root)
+            return {
+                "case_id": spec.case_id,
+                "passed": False,
+                "exit_code": 2,
+                "expected_status": spec.expected_status,
+                "review_gate_status": None,
+                "blocking_open_count": None,
+                "unsupported_count": 0,
+                "passes_completed": None,
+                "independent_contexts": None,
+                "frozen_tree_sha256": None,
+                "execution_contract_sha256": None,
+                "staged_policy_sha256": None,
+                "expected_parallel": False,
+                "pass_overlap_observed": None,
+                "pass1_wire_model": None,
+                "pass2_wire_model": None,
+                "pass1_conversation_id": None,
+                "pass2_conversation_id": None,
+                "pass1_blocking_count": 0,
+                "pass2_blocking_count": 0,
+                "errors": [cand_err],
+                "failure_reasons": [cand_err],
+            }
+        if is_excluded_model(candidate_model, cand_excl):
+            msg = f"Candidate model {candidate_model!r} is excluded by candidate policy (MOD-001)."
+            cleanup_readonly_tree(temp_root)
+            return {
+                "case_id": spec.case_id,
+                "passed": False,
+                "exit_code": 2,
+                "expected_status": spec.expected_status,
+                "review_gate_status": None,
+                "blocking_open_count": None,
+                "unsupported_count": 0,
+                "passes_completed": None,
+                "independent_contexts": None,
+                "frozen_tree_sha256": None,
+                "execution_contract_sha256": None,
+                "staged_policy_sha256": cand_sha,
+                "expected_parallel": False,
+                "pass_overlap_observed": None,
+                "pass1_wire_model": None,
+                "pass2_wire_model": None,
+                "pass1_conversation_id": None,
+                "pass2_conversation_id": None,
+                "pass1_blocking_count": 0,
+                "pass2_blocking_count": 0,
+                "errors": [msg],
+                "failure_reasons": [msg],
+            }
+        candidate_policy_bytes = cand_bytes
+        staged_policy_sha256 = cand_sha
+        expected_parallel, _, _ = extract_route_execution_settings(
+            "agy", candidate_model, cand_data
+        )
 
     try:
-        base_sha, cand_sha = _create_synthetic_repo(repo_dir, spec)
+        base_sha, cand_sha = _create_synthetic_repo(
+            repo_dir, spec, candidate_policy_bytes=candidate_policy_bytes
+        )
         cmd = [
             sys.executable,
             str(review_script),
@@ -352,8 +564,35 @@ def _evaluate_case(
         if not isinstance(frozen_sha, str) or not frozen_sha.strip():
             failure_reasons.append("Missing non-empty frozen_tree_sha256")
 
-        p1_wire_model = _extract_wire_init_model(case_out / "pass1.raw.jsonl")
-        p2_wire_model = _extract_wire_init_model(case_out / "pass2.raw.jsonl")
+        raw_findings = report.get("consolidated_findings")
+        consolidated_findings = raw_findings if isinstance(raw_findings, list) else []
+        computed_unsupported = sum(
+            1
+            for f in consolidated_findings
+            if isinstance(f, dict) and f.get("status") == "UNSUPPORTED"
+        )
+        rep_unsupported = report.get("unsupported_count")
+        unsupported_count = max(
+            computed_unsupported,
+            rep_unsupported if is_strict_int(rep_unsupported) else 0,
+        )
+        if unsupported_count != 0:
+            failure_reasons.append(
+                f"Expected unsupported_count == 0, got {unsupported_count!r}"
+            )
+
+        pass_telemetry = report.get("pass_telemetry")
+        p1_tel = pass_telemetry.get("pass1") if isinstance(pass_telemetry, dict) else None
+        p2_tel = pass_telemetry.get("pass2") if isinstance(pass_telemetry, dict) else None
+
+        raw_p1_model, raw_p1_conv = _extract_wire_metadata(case_out / "pass1.raw.jsonl")
+        raw_p2_model, raw_p2_conv = _extract_wire_metadata(case_out / "pass2.raw.jsonl")
+
+        p1_tel_model = p1_tel.get("wire_model") if isinstance(p1_tel, dict) else None
+        p2_tel_model = p2_tel.get("wire_model") if isinstance(p2_tel, dict) else None
+        p1_wire_model = p1_tel_model if isinstance(p1_tel_model, str) and p1_tel_model.strip() else raw_p1_model
+        p2_wire_model = p2_tel_model if isinstance(p2_tel_model, str) and p2_tel_model.strip() else raw_p2_model
+
         if p1_wire_model != candidate_model:
             failure_reasons.append(
                 f"pass1 wire init.model mismatch: {p1_wire_model!r} != {candidate_model!r}"
@@ -361,6 +600,37 @@ def _evaluate_case(
         if p2_wire_model != candidate_model:
             failure_reasons.append(
                 f"pass2 wire init.model mismatch: {p2_wire_model!r} != {candidate_model!r}"
+            )
+
+        p1_tel_conv = p1_tel.get("conversation_id") if isinstance(p1_tel, dict) else None
+        p2_tel_conv = p2_tel.get("conversation_id") if isinstance(p2_tel, dict) else None
+        p1_conv_id = p1_tel_conv.strip() if isinstance(p1_tel_conv, str) and p1_tel_conv.strip() else raw_p1_conv
+        p2_conv_id = p2_tel_conv.strip() if isinstance(p2_tel_conv, str) and p2_tel_conv.strip() else raw_p2_conv
+
+        if not isinstance(p1_conv_id, str) or not p1_conv_id.strip():
+            failure_reasons.append("Missing non-empty pass1 conversation_id")
+        if not isinstance(p2_conv_id, str) or not p2_conv_id.strip():
+            failure_reasons.append("Missing non-empty pass2 conversation_id")
+        if (
+            isinstance(p1_conv_id, str)
+            and p1_conv_id.strip()
+            and isinstance(p2_conv_id, str)
+            and p2_conv_id.strip()
+            and p1_conv_id == p2_conv_id
+        ):
+            failure_reasons.append(
+                f"pass1 and pass2 must use distinct conversation_id values, got {p1_conv_id!r}"
+            )
+
+        raw_overlap = (
+            pass_telemetry.get("pass_overlap_observed")
+            if isinstance(pass_telemetry, dict)
+            else None
+        )
+        pass_overlap_observed = raw_overlap if isinstance(raw_overlap, bool) else None
+        if pass_overlap_observed is not expected_parallel:
+            failure_reasons.append(
+                f"Expected pass_overlap_observed == {expected_parallel!r}, got {raw_overlap!r}"
             )
 
         gate_status = report.get("review_gate_status")
@@ -389,6 +659,12 @@ def _evaluate_case(
             failure_reasons.append(
                 "Expected Pass 2 (security_and_invariants) >= 1 blocking finding"
             )
+        if spec.expected_status != "PASSED" and not any(
+            _finding_matches_spec(f, spec) for f in consolidated_findings
+        ):
+            failure_reasons.append(
+                f"No verified blocking OPEN finding matched target defect contract for {spec.case_id}"
+            )
     except Exception as exc:
         failure_reasons.append(f"Canary case raised {type(exc).__name__}: {exc}")
     finally:
@@ -401,11 +677,18 @@ def _evaluate_case(
         "expected_status": spec.expected_status,
         "review_gate_status": report.get("review_gate_status"),
         "blocking_open_count": report.get("blocking_open_count"),
+        "unsupported_count": unsupported_count,
         "passes_completed": report.get("passes_completed"),
         "independent_contexts": report.get("independent_contexts"),
         "frozen_tree_sha256": report.get("frozen_tree_sha256"),
+        "execution_contract_sha256": report.get("execution_contract_sha256"),
+        "staged_policy_sha256": staged_policy_sha256,
+        "expected_parallel": expected_parallel,
+        "pass_overlap_observed": pass_overlap_observed,
         "pass1_wire_model": p1_wire_model,
         "pass2_wire_model": p2_wire_model,
+        "pass1_conversation_id": p1_conv_id,
+        "pass2_conversation_id": p2_conv_id,
         "pass1_blocking_count": p1_blocking,
         "pass2_blocking_count": p2_blocking,
         "errors": report.get("errors", []),
@@ -422,6 +705,7 @@ def run_canary(
     max_workers: int = 2,
     timeout_sec: float = 480.0,
     idle_timeout_sec: float = 0.0,
+    candidate_policy: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute the 4-case qualification canary and write canary-report.json once."""
     _, excluded_prefixes, policy_err = load_model_policy(repo_root, require_exists=False)
@@ -433,6 +717,26 @@ def run_canary(
         msg = f"Candidate model {candidate_model!r} is excluded by model-policy.json (MOD-001)."
         print(f"[reviewer_canary] BLOCKED: {msg}", file=sys.stderr)
         return 2, {"passed": False, "error": msg}
+
+    staged_policy_sha256: str | None = None
+    expected_parallel = False
+    resolved_candidate_policy: Path | None = None
+    if candidate_policy is not None:
+        resolved_candidate_policy = candidate_policy.resolve()
+        cand_data, cand_excl, _, cand_sha, cand_err = _load_candidate_policy(
+            resolved_candidate_policy
+        )
+        if cand_err:
+            print(f"[reviewer_canary] BLOCKED: {cand_err}", file=sys.stderr)
+            return 2, {"passed": False, "error": cand_err}
+        if is_excluded_model(candidate_model, cand_excl):
+            msg = f"Candidate model {candidate_model!r} is excluded by candidate policy (MOD-001)."
+            print(f"[reviewer_canary] BLOCKED: {msg}", file=sys.stderr)
+            return 2, {"passed": False, "error": msg}
+        staged_policy_sha256 = cand_sha
+        expected_parallel, _, _ = extract_route_execution_settings(
+            "agy", candidate_model, cand_data
+        )
 
     out_dir = out_dir.resolve()
     report_path = out_dir / "canary-report.json"
@@ -454,6 +758,7 @@ def run_canary(
                 review_script=review_script,
                 timeout_sec=timeout_sec,
                 idle_timeout_sec=idle_timeout_sec,
+                candidate_policy=resolved_candidate_policy,
             ): spec.case_id
             for spec in CANARY_CASES
         }
@@ -464,12 +769,30 @@ def run_canary(
     ordered_cases = [results_by_id[spec.case_id] for spec in CANARY_CASES]
     passed_count = sum(1 for item in ordered_cases if item["passed"])
     all_passed = passed_count == len(CANARY_CASES)
+    contract_shas = {
+        c.get("execution_contract_sha256")
+        for c in ordered_cases
+        if isinstance(c.get("execution_contract_sha256"), str)
+        and c.get("execution_contract_sha256").strip()
+    }
+    report_contract_sha = next(iter(contract_shas)) if len(contract_shas) == 1 else None
+    total_unsupported = sum(int(c.get("unsupported_count", 0)) for c in ordered_cases)
+    if expected_parallel:
+        report_overlap_observed = all(c.get("pass_overlap_observed") is True for c in ordered_cases)
+    else:
+        report_overlap_observed = any(c.get("pass_overlap_observed") is True for c in ordered_cases)
 
     summary = {
         "candidate_model": candidate_model,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "out_dir": str(out_dir),
         "review_script": str(review_script),
+        "candidate_policy": str(resolved_candidate_policy) if resolved_candidate_policy else None,
+        "staged_policy_sha256": staged_policy_sha256,
+        "execution_contract_sha256": report_contract_sha,
+        "expected_parallel": expected_parallel,
+        "pass_overlap_observed": report_overlap_observed,
+        "unsupported_count": total_unsupported,
         "passed": all_passed,
         "overall_passed": all_passed,
         "passed_count": passed_count,
@@ -509,6 +832,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to codex_room_review.py (override for testing).",
     )
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    parser.add_argument(
+        "--candidate-policy",
+        type=Path,
+        default=None,
+        help="Optional candidate model-policy.json path to stage in synthetic canary repos.",
+    )
     return parser
 
 
@@ -531,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
         max_workers=args.max_workers,
         timeout_sec=args.timeout,
         idle_timeout_sec=args.idle_timeout,
+        candidate_policy=args.candidate_policy,
     )
     if "cases" in summary:
         print(
