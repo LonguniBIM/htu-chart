@@ -4794,6 +4794,26 @@ def _pause_usage_semantics_mismatch(
     return 0.0, 2
 
 
+def _collect_raw_log_keys(rec: dict[str, Any] | None) -> list[str]:
+    """Return deduplicated non-empty attempt_raw_log_key history in insertion order."""
+    if not isinstance(rec, dict):
+        return []
+    keys: list[str] = []
+    raw_list = rec.get("attempt_raw_log_keys")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in keys:
+                    keys.append(cleaned)
+    legacy_key = rec.get("attempt_raw_log_key")
+    if isinstance(legacy_key, str):
+        cleaned_legacy = legacy_key.strip()
+        if cleaned_legacy and cleaned_legacy not in keys:
+            keys.append(cleaned_legacy)
+    return keys
+
+
 def apply_usage_to_ledger_dict(
     ledger: dict[str, Any],
     *,
@@ -4868,12 +4888,8 @@ def apply_usage_to_ledger_dict(
                     conversation_id=conv_key,
                     details={"existing_conv_key": other_key, "provider_session_id": norm_sess_id},
                 )
-            other_raw = other_rec.get("attempt_raw_log_key")
-            if (
-                norm_raw_key is not None
-                and isinstance(other_raw, str)
-                and other_raw.strip() == norm_raw_key
-            ):
+            other_raw_keys = _collect_raw_log_keys(other_rec)
+            if norm_raw_key is not None and norm_raw_key in other_raw_keys:
                 return _pause_usage_semantics_mismatch(
                     ledger,
                     reason="attempt_raw_log_key alias collision across conversation keys",
@@ -4927,6 +4943,7 @@ def apply_usage_to_ledger_dict(
                 prev_billed = float(prev.get("billed_usd", 0.0))
                 prev_sess_id = prev.get("provider_session_id")
                 prev_raw_key = prev.get("attempt_raw_log_key")
+                prev_raw_keys = _collect_raw_log_keys(prev)
                 if counter_mode == "cumulative":
                     d_in = max(0, bill_in - prev_in)
                     d_cache = max(0, bill_cache - prev_cache)
@@ -4950,6 +4967,7 @@ def apply_usage_to_ledger_dict(
                 prev_billed = float(prev.get("billed_usd", 0.0))
                 prev_sess_id = prev.get("provider_session_id")
                 prev_raw_key = prev.get("attempt_raw_log_key")
+                prev_raw_keys = _collect_raw_log_keys(prev)
                 if prev_think < 0:
                     return _pause_usage_semantics_mismatch(
                         ledger,
@@ -4991,6 +5009,7 @@ def apply_usage_to_ledger_dict(
             prev_billed = 0.0
             prev_sess_id = None
             prev_raw_key = None
+            prev_raw_keys = []
             d_in, d_cache, d_out = bill_in, bill_cache, bill_out
             new_in, new_cache, new_out = bill_in, bill_cache, bill_out
             new_diag_think = diag_think
@@ -5005,6 +5024,9 @@ def apply_usage_to_ledger_dict(
         )
         eff_sess_id = norm_sess_id if norm_sess_id is not None else prev_sess_id
         eff_raw_key = norm_raw_key if norm_raw_key is not None else prev_raw_key
+        eff_raw_keys = list(prev_raw_keys)
+        if norm_raw_key is not None and norm_raw_key not in eff_raw_keys:
+            eff_raw_keys.append(norm_raw_key)
         usage_map[conv_key] = {
             "model": model,
             "usage_schema_version": semantics.usage_schema_version,
@@ -5013,6 +5035,7 @@ def apply_usage_to_ledger_dict(
             "thinking_included_in_output": semantics.thinking_included_in_output,
             "provider_session_id": eff_sess_id,
             "attempt_raw_log_key": eff_raw_key,
+            "attempt_raw_log_keys": eff_raw_keys,
             "billable_input_tokens": new_in,
             "billable_cache_read_tokens": new_cache,
             "billable_output_tokens": new_out,

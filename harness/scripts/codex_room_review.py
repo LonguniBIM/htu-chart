@@ -4630,10 +4630,15 @@ def _preflight_g4_caps(
     now_iso = now_dt.isoformat()
     _, cur_create_time = get_process_identity(os.getpid())
 
-    def _compute_hard_deadline(retries_count: int) -> tuple[float | None, str | None]:
+    def _compute_hard_deadline(retries_override: int | None) -> tuple[float | None, str | None]:
         if args.timeout <= 0:
             return None, None
-        eff_retry_override = max(0, int(retries_count))
+        eff_retry_override: int | None = (
+            max(0, int(retries_override)) if retries_override is not None else None
+        )
+        fallback_retries = (
+            eff_retry_override if eff_retry_override is not None else max_transient_retries
+        )
         if route_plan is not None:
             scoped_plan = resolve_reviewer_route_plan(
                 policy_data,
@@ -4645,6 +4650,7 @@ def _preflight_g4_caps(
                     if args.backend == "agy"
                     else args.fallback_model
                 ),
+                allow_unqualified_fallback=(args.backend == "agy"),
                 max_transient_retries_override=eff_retry_override,
             )
         else:
@@ -4655,7 +4661,7 @@ def _preflight_g4_caps(
                     parallel_passes=not bool(args.sequential),
                     launch_stagger_sec=0.0,
                     quota_pool="openai_codex",
-                    max_transient_retries=eff_retry_override,
+                    max_transient_retries=fallback_retries,
                     is_primary=True,
                 ),
                 fallbacks=tuple(
@@ -4665,7 +4671,7 @@ def _preflight_g4_caps(
                         parallel_passes=False,
                         launch_stagger_sec=0.0,
                         quota_pool=resolve_quota_pool(m, policy_data, backend="agy"),
-                        max_transient_retries=eff_retry_override,
+                        max_transient_retries=fallback_retries,
                         is_primary=False,
                     )
                     for m in (qualified_routes or [])
@@ -4685,7 +4691,7 @@ def _preflight_g4_caps(
                     quota_pool=resolve_quota_pool(
                         DEFAULT_AGY_FALLBACK_MODEL, policy_data, backend="agy"
                     ),
-                    max_transient_retries=eff_retry_override,
+                    max_transient_retries=fallback_retries,
                     is_primary=False,
                 )
             )
@@ -4907,12 +4913,12 @@ def _preflight_g4_caps(
                     file=sys.stderr,
                 )
                 return 2, None, None
-            eff_retries = (
+            eff_retries_override = (
                 int(args.max_transient_retries)
                 if args.max_transient_retries is not None
-                else max_transient_retries
+                else None
             )
-            _, hard_deadline_utc = _compute_hard_deadline(eff_retries)
+            _, hard_deadline_utc = _compute_hard_deadline(eff_retries_override)
             slot_meta: dict[str, Any] = {
                 "candidate_sha": candidate_sha,
                 "base_sha": commit_base_sha,
@@ -5113,12 +5119,14 @@ def _preflight_g4_caps(
             return 2, None, None
 
         raw_l_retries = cb.get("max_transient_retries_per_provider_pass")
-        eff_retries = (
-            int(args.max_transient_retries)
-            if args.max_transient_retries is not None
-            else (int(raw_l_retries) if is_strict_int(raw_l_retries) else max_transient_retries)
-        )
-        _, hard_deadline_utc = _compute_hard_deadline(eff_retries)
+        eff_retries_override: int | None = None
+        if args.max_transient_retries is not None:
+            eff_retries_override = int(args.max_transient_retries)
+        elif is_strict_int(raw_l_retries):
+            ledger_retries = max(0, int(raw_l_retries))
+            if ledger_retries != max_transient_retries:
+                eff_retries_override = ledger_retries
+        _, hard_deadline_utc = _compute_hard_deadline(eff_retries_override)
 
         orig_ledger_bytes = ledger_path.read_bytes()
         active_g4 = ledger.setdefault("active_g4_reservations", {})
@@ -5780,6 +5788,56 @@ def _record_g4_outcome(
                 task_runner.save_g4_tracker(tracker_path, tracker)
             return "STALE_RESERVATION"
 
+        if ledger is not None and ledger.get("state") == "PAUSED_USAGE_SEMANTICS_MISMATCH":
+            effective_gate_status = "BLOCKED"
+            report["review_gate_status"] = "BLOCKED"
+            mismatch_reason: str | None = None
+            for ev in reversed(ledger.get("events", [])):
+                if isinstance(ev, dict) and ev.get("kind") == "USAGE_SEMANTICS_MISMATCH":
+                    ev_data = ev.get("data")
+                    if isinstance(ev_data, dict) and isinstance(ev_data.get("reason"), str):
+                        mismatch_reason = ev_data["reason"]
+                        break
+            mismatch_err = (
+                f"PAUSED_USAGE_SEMANTICS_MISMATCH during G4 billing: {mismatch_reason}"
+                if mismatch_reason
+                else "PAUSED_USAGE_SEMANTICS_MISMATCH during G4 billing."
+            )
+            if mismatch_err not in report.setdefault("errors", []):
+                report["errors"].append(mismatch_err)
+            if write_outputs_cb is not None:
+                write_outputs_cb()
+            if ledger_path is not None:
+                if ledger.get("last_g4_status") == "PASSED":
+                    ledger["last_g4_status"] = "BLOCKED"
+                task_runner._append_event(
+                    ledger,
+                    "G4_USAGE_SEMANTICS_MISMATCH_PAUSED",
+                    {"candidate_sha": candidate_sha, "reason": mismatch_reason},
+                )
+                task_runner.save_ledger(ledger_path, ledger)
+            if tracker_path is not None and tracker is not None:
+                if reservation_id:
+                    att_entry = {
+                        "candidate_sha": candidate_sha,
+                        "status": "BLOCKED",
+                        "out_dir": norm_out,
+                        "completed_at_utc": completed_at,
+                    }
+                    if pkt_epoch is not None:
+                        att_entry["packet_epoch"] = pkt_epoch
+                    tracker["attempts"][reservation_id] = att_entry
+                comp_entry = {
+                    "candidate_sha": candidate_sha,
+                    "status": "BLOCKED",
+                    "completed_at_utc": completed_at,
+                }
+                if pkt_epoch is not None:
+                    comp_entry["packet_epoch"] = pkt_epoch
+                tracker.setdefault("completed_attempts", {})[norm_out] = comp_entry
+                task_runner.save_g4_tracker(tracker_path, tracker)
+            return "PAUSED_USAGE_SEMANTICS_MISMATCH"
+
         prior_changes_requested = (
             "CHANGES_REQUESTED" in prior_sha_statuses
             or _has_prior_blocking_review(
@@ -6225,6 +6283,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.backend == "agy"
                 else args.fallback_model
             ),
+            allow_unqualified_fallback=(args.backend == "agy"),
             max_transient_retries_override=args.max_transient_retries,
         )
     except ValueError as exc:
@@ -6420,6 +6479,7 @@ def main(argv: list[str] | None = None) -> int:
                             if args.backend == "agy"
                             else args.fallback_model
                         ),
+                        allow_unqualified_fallback=(args.backend == "agy"),
                         max_transient_retries_override=ledger_retries,
                     )
 
@@ -6790,6 +6850,7 @@ def _execute_after_preflight(
             effective_prefixes,
             sequential_override=bool(args.sequential),
             fallback_model_override=eff_agy_model,
+            allow_unqualified_fallback=(args.backend == "agy"),
             max_transient_retries_override=args.max_transient_retries,
         ).fallbacks[0]
 
@@ -6933,8 +6994,7 @@ def _execute_after_preflight(
             "wire_model": None,
             "conversation_id": None,
             "attempt_count": 0,
-            "_start_mono": None,
-            "_end_mono": None,
+            "_intervals": [],
         }
         for p_name in ("pass1", "pass2")
     }
@@ -7038,28 +7098,31 @@ def _execute_after_preflight(
         with telemetry_lock:
             p1_meta = dict(pass_exec_telemetry["pass1"])
             p2_meta = dict(pass_exec_telemetry["pass2"])
-        s1 = p1_meta.pop("_start_mono", None)
-        e1 = p1_meta.pop("_end_mono", None)
-        s2 = p2_meta.pop("_start_mono", None)
-        e2 = p2_meta.pop("_end_mono", None)
-        ran_any = p1_meta["attempt_count"] > 0 or p2_meta["attempt_count"] > 0
-        if (
-            p1_meta["attempt_count"] > 0
-            and p2_meta["attempt_count"] > 0
-            and s1 is not None
-            and e1 is not None
-            and s2 is not None
-            and e2 is not None
-        ):
-            pass_overlap_observed = max(s1, s2) < min(e1, e2)
-        else:
-            pass_overlap_observed = False
+            p1_intervals = list(p1_meta.pop("_intervals", []))
+            p2_intervals = list(p2_meta.pop("_intervals", []))
+        ran_any = bool(p1_intervals or p2_intervals) or (
+            p1_meta["attempt_count"] > 0 or p2_meta["attempt_count"] > 0
+        )
+        pass_overlap_observed = any(
+            max(s1, s2) < min(e1, e2)
+            for s1, e1 in p1_intervals
+            for s2, e2 in p2_intervals
+        )
         if not ran_any:
             peak_provider_concurrency = 0
-        elif pass_overlap_observed:
-            peak_provider_concurrency = 2
         else:
+            conc_events: list[tuple[float, int]] = []
+            for s_iv, e_iv in (*p1_intervals, *p2_intervals):
+                if e_iv > s_iv:
+                    conc_events.append((s_iv, 1))
+                    conc_events.append((e_iv, -1))
+            conc_events.sort(key=lambda item: (item[0], item[1]))
+            cur_conc = 0
             peak_provider_concurrency = 1
+            for _, delta in conc_events:
+                cur_conc += delta
+                if cur_conc > peak_provider_concurrency:
+                    peak_provider_concurrency = cur_conc
         report["pass_telemetry"] = {
             "pass1": p1_meta,
             "pass2": p2_meta,
@@ -7313,8 +7376,7 @@ def _execute_after_preflight(
                 entry["duration_seconds"] = round(max(0.0, end_mono - start_mono), 6)
                 entry["wire_model"] = wire_model
                 entry["conversation_id"] = conv_id
-                entry["_start_mono"] = start_mono
-                entry["_end_mono"] = end_mono
+                entry["_intervals"].append((start_mono, end_mono))
             if (
                 res is not None
                 and p_name not in prior_unreused_findings

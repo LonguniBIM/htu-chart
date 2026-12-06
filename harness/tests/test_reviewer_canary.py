@@ -527,3 +527,64 @@ print(json.dumps(res_ev), flush=True)
         assert case["execution_contract_sha256"] == report["execution_contract_sha256"]
         assert case["staged_policy_sha256"] == report["staged_policy_sha256"]
 
+
+def test_g4_fix_canary_requires_uniform_nonempty_execution_contract_sha256(
+    tmp_path: Path,
+) -> None:
+    """P1-005 & G4-INV-04: Missing or divergent execution_contract_sha256 fails closed (rc=1)."""
+    # Scenario A: One case omits execution_contract_sha256 even though all 4 cases otherwise pass
+    script_missing = tmp_path / "fake_rev_missing_sha.py"
+    base_script = _write_fake_review_script(tmp_path / "base_missing.py", mode="all_pass")
+    body_missing = base_script.read_text(encoding="utf-8")
+    body_missing = body_missing.replace(
+        '"execution_contract_sha256": hashlib.sha256(f"{args.model}:{route_parallel}".encode()).hexdigest(),',
+        '"execution_contract_sha256": None if cid == "canary-case2_rollback_defect" else ("a" * 64),',
+    )
+    script_missing.write_text(body_missing, encoding="utf-8")
+
+    out_missing = tmp_path / "canary_missing_sha"
+    rc_missing = reviewer_canary.main(
+        [
+            "--model",
+            "gemini-4-neon-medium",
+            "--out-dir",
+            str(out_missing),
+            "--review-script",
+            str(script_missing),
+        ]
+    )
+    assert rc_missing == 1
+    rep_missing = json.loads((out_missing / "canary-report.json").read_text(encoding="utf-8"))
+    assert rep_missing["overall_passed"] is False
+    assert rep_missing["passed"] is False
+    assert rep_missing["execution_contract_sha256"] is None
+    assert rep_missing["errors"]
+
+    # Scenario B: Cases return distinct non-empty execution_contract_sha256 digests
+    script_divergent = tmp_path / "fake_rev_divergent_sha.py"
+    body_div = base_script.read_text(encoding="utf-8")
+    body_div = body_div.replace(
+        '"execution_contract_sha256": hashlib.sha256(f"{args.model}:{route_parallel}".encode()).hexdigest(),',
+        '"execution_contract_sha256": hashlib.sha256(cid.encode()).hexdigest(),',
+    )
+    script_divergent.write_text(body_div, encoding="utf-8")
+
+    out_div = tmp_path / "canary_divergent_sha"
+    rc_div = reviewer_canary.main(
+        [
+            "--model",
+            "gemini-4-neon-medium",
+            "--out-dir",
+            str(out_div),
+            "--review-script",
+            str(script_divergent),
+        ]
+    )
+    assert rc_div == 1
+    rep_div = json.loads((out_div / "canary-report.json").read_text(encoding="utf-8"))
+    assert rep_div["overall_passed"] is False
+    assert rep_div["passed"] is False
+    assert rep_div["execution_contract_sha256"] is None
+    assert rep_div["errors"]
+
+

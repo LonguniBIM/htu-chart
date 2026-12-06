@@ -1923,7 +1923,9 @@ def test_resume_from_reuses_matching_provenance_and_rejects_stale_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """--resume-from reuses pass1 iff all 7 provenance fields match; rejects stale packet/SHA."""
-    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_resume", qualified_routes=[])
+    repo_dir, sha1 = _init_policy_repo(
+        tmp_path / "repo_resume", qualified_routes=["gemini-4-neon-medium"]
+    )
 
     packet_a = tmp_path / "packet_a.md"
     packet_a.write_text("# Task Packet A\n", encoding="utf-8")
@@ -1982,9 +1984,13 @@ def test_resume_from_reuses_matching_provenance_and_rejects_stale_provenance(
         codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []}
     )
     monkeypatch.setattr(codex_room_review, "resolve_codex_command", lambda: codex_prefix)
-    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: agy_prefix)
+    monkeypatch.setattr(
+        codex_room_review,
+        "resolve_agy_command",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("agy unavailable")),
+    )
 
-    # Run 1: pass1 succeeds on Codex, pass2 hits quota, qualified_routes=[] -> BLOCKED_INFRA.
+    # Run 1: pass1 succeeds on Codex, pass2 hits quota, AGY unavailable -> BLOCKED_INFRA.
     run1_dir = tmp_path / "resume_run1"
     rc1 = codex_room_review.main(
         [
@@ -2003,7 +2009,8 @@ def test_resume_from_reuses_matching_provenance_and_rejects_stale_provenance(
     assert rc1 == 2
     assert (run1_dir / "pass1.provenance.json").is_file()
 
-    # Run 2: --resume-from run1 with matching packet + SHA and --fallback-model -> reuses pass1.
+    # Run 2: --resume-from run1 with matching packet + SHA and qualified --fallback-model -> reuses pass1.
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: agy_prefix)
     for item in codex_calls_dir.iterdir():
         item.unlink()
     for item in agy_calls_dir.iterdir():
@@ -2020,7 +2027,7 @@ def test_resume_from_reuses_matching_provenance_and_rejects_stale_provenance(
             "--resume-from",
             str(run1_dir),
             "--fallback-model",
-            "gemini-4-carbon-high",
+            "gemini-4-neon-medium",
             "--out-dir",
             str(run2_dir),
             "--backend",
@@ -2054,7 +2061,7 @@ def test_resume_from_reuses_matching_provenance_and_rejects_stale_provenance(
             "--resume-from",
             str(run1_dir),
             "--fallback-model",
-            "gemini-4-carbon-high",
+            "gemini-4-neon-medium",
             "--out-dir",
             str(run3_dir),
             "--backend",
@@ -2089,7 +2096,7 @@ def test_resume_from_reuses_matching_provenance_and_rejects_stale_provenance(
             "--resume-from",
             str(run1_dir),
             "--fallback-model",
-            "gemini-4-carbon-high",
+            "gemini-4-neon-medium",
             "--out-dir",
             str(run4_dir),
             "--backend",
@@ -13747,6 +13754,382 @@ def test_a2_auto_backend_failover_resume_and_neon_stream_billing(
     l_after_att2 = json.loads(l_res_path.read_text(encoding="utf-8"))
     assert l_after_att2["state"] == "READY_FOR_ACCEPTANCE"
     assert l_after_att2["spent_api_equiv_usd"] == pytest.approx(0.1486582, abs=1e-8)
+
+
+def test_g4_fix_usage_mismatch_blocks_report(tmp_path: Path) -> None:
+    """P1-001 & G4-INV-02: Billing PAUSED_USAGE_SEMANTICS_MISMATCH blocks report before write_outputs_cb."""
+    from harness.scripts import task_runner
+
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_p1001", qualified_routes=[])
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-G4-FIX-P1001", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    ledger = task_runner.load_ledger(ledger_path, repo_root=repo_dir)
+    # Seed an existing v2 record with a conflicting 4-tuple for pass1's conversation ID
+    conv_id = "conv-mismatch-p1001"
+    ledger["usage_by_conversation"][conv_id] = {
+        "model": "gemini-4-neon-medium",
+        "usage_schema_version": 2,
+        "source_format": "normalized_v1",
+        "cache_included_in_input": False,
+        "thinking_included_in_output": False,
+        "provider_session_id": conv_id,
+        "attempt_raw_log_key": "prior:pass1.raw.jsonl",
+        "billable_input_tokens": 100,
+        "billable_cache_read_tokens": 0,
+        "billable_output_tokens": 10,
+        "diagnostic_thinking_tokens": 0,
+        "input_tokens": 100,
+        "cache_read_tokens": 0,
+        "output_tokens": 10,
+        "thinking_tokens": 0,
+        "billed_usd": 0.001,
+    }
+    res_id = "res-p1001-1"
+    ledger["active_g4_reservations"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": "harness/runs/T-G4-FIX-P1001/attempts/att1",
+        "packet_version": int(ledger.get("packet_version", 1)),
+        "task_id": "T-G4-FIX-P1001",
+        "base_sha": str(ledger.get("base_sha", "")),
+    }
+    task_runner.save_ledger(ledger_path, ledger)
+
+    t_path = task_runner.default_g4_tracker_path("T-G4-FIX-P1001", repo_root=repo_dir)
+    tracker = task_runner.load_g4_tracker(t_path, task_id="T-G4-FIX-P1001")
+    out_dir = repo_dir / "harness" / "runs" / "T-G4-FIX-P1001" / "attempts" / "att1"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tracker["in_flight"][res_id] = {
+        "candidate_sha": sha1,
+        "out_dir": task_runner._norm_attempt_dir(out_dir),
+    }
+    task_runner.save_g4_tracker(t_path, tracker)
+
+    # Write an AGY raw log using the same conv_id -> agy_stream_json_v1 conflicts with normalized_v1
+    (out_dir / "pass1.raw.jsonl").write_text(
+        json.dumps({"event": "init", "conversation_id": conv_id, "init": {"model": "gemini-4-neon-medium"}})
+        + "\n"
+        + json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 50,
+                        "thinking_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "total_tokens": 550,
+                    },
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (out_dir / "pass2.raw.jsonl").write_text(
+        json.dumps({"event": "init", "conversation_id": "conv-p2-clean", "init": {"model": "gemini-4-neon-medium"}})
+        + "\n"
+        + json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-p2-clean",
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 50,
+                        "thinking_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "total_tokens": 550,
+                    },
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    report = codex_room_review.consolidate_reviews(
+        _sample_pass(sha1, "correctness_and_tests", verdict="APPROVE"),
+        _sample_pass(sha1, "security_and_invariants", verdict="APPROVE"),
+        expected_sha=sha1,
+    )
+    assert report["review_gate_status"] == "PASSED"
+
+    observed_statuses: list[str] = []
+
+    def _spy_write_outputs() -> bool:
+        observed_statuses.append(str(report.get("review_gate_status")))
+        return codex_room_review._write_once_outputs(out_dir, report)
+
+    states = {
+        "pass1": codex_room_review.PassState(
+            pass_name="pass1", lens="correctness_and_tests", backend="agy", model="gemini-4-neon-medium"
+        ),
+        "pass2": codex_room_review.PassState(
+            pass_name="pass2", lens="security_and_invariants", backend="agy", model="gemini-4-neon-medium"
+        ),
+    }
+    resulting_state = codex_room_review._record_g4_outcome(
+        t_path,
+        ledger_path,
+        res_id,
+        task_id="T-G4-FIX-P1001",
+        git_top=repo_dir,
+        out_dir=out_dir,
+        candidate_sha=sha1,
+        report=report,
+        states=states,
+        reused_passes=[],
+        active_backend="agy",
+        active_model="gemini-4-neon-medium",
+        primary_model="gpt-6.2-sol",
+        route_models_by_tag={},
+        write_outputs_cb=_spy_write_outputs,
+    )
+    assert resulting_state == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    assert report["review_gate_status"] == "BLOCKED"
+    assert report["errors"]
+    assert all(st != "PASSED" for st in observed_statuses)
+    led_after = task_runner.load_ledger(ledger_path, repo_root=repo_dir)
+    assert led_after["state"] == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    assert led_after["g4_rounds_total"] == 0
+    assert led_after["g4_rounds_in_packet"] == 0
+    assert led_after["last_g4_status"] != "PASSED"
+
+
+def test_g4_fix_unqualified_fallback_rejected_in_auto_allowed_in_agy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G4-SEC-01: Unqualified/removed fallback_model_override fails closed by default and in --backend auto."""
+    excl = tuple(codex_room_review.load_model_policy(REPO_ROOT)[1])
+    policy_v3 = json.loads((REPO_ROOT / "harness" / "model-policy.json").read_text(encoding="utf-8"))
+
+    # Default (allow_unqualified_fallback=False) rejects removed and canary-pending routes
+    for bad_fb in ("gemini-4-carbon-high", "claude-opus-5-5-medium", "gemini-4-neon-high"):
+        with pytest.raises(ValueError):
+            resolve_reviewer_route_plan(policy_v3, excl, fallback_model_override=bad_fb)
+
+    # Qualified route succeeds by default
+    ok_plan = resolve_reviewer_route_plan(
+        policy_v3, excl, fallback_model_override="gemini-4-neon-medium"
+    )
+    assert [r.model for r in ok_plan.fallbacks] == ["gemini-4-neon-medium"]
+
+    # Explicit allow_unqualified_fallback=True admits canary candidate while still enforcing MOD-001
+    canary_plan = resolve_reviewer_route_plan(
+        policy_v3,
+        excl,
+        fallback_model_override="claude-opus-5-5-medium",
+        allow_unqualified_fallback=True,
+    )
+    assert [r.model for r in canary_plan.fallbacks] == ["claude-opus-5-5-medium"]
+    with pytest.raises(ValueError, match="MOD-001"):
+        resolve_reviewer_route_plan(
+            policy_v3,
+            excl,
+            fallback_model_override="gemini-3.8-flash",
+            allow_unqualified_fallback=True,
+        )
+
+    # CLI --backend auto with --fallback-model gemini-4-carbon-high fails closed (exit 2) before dispatch
+    repo_dir, sha1 = _init_policy_repo(tmp_path / "repo_g4sec01", qualified_routes=["gemini-4-neon-medium"])
+    (repo_dir / "harness" / "model-policy.json").write_text(
+        json.dumps(policy_v3, indent=2), encoding="utf-8"
+    )
+    sha1 = _commit_repo_change(repo_dir, "use v3 policy")
+    marker = tmp_path / "dispatched.flag"
+    monkeypatch.setattr(
+        codex_room_review,
+        "resolve_codex_command",
+        lambda: (_ for _ in ()).throw(AssertionError("codex should not run")),
+    )
+    monkeypatch.setattr(
+        codex_room_review,
+        "resolve_agy_command",
+        lambda: (marker.write_text("ran", encoding="utf-8"), ["agy"])[1],
+    )
+    rc_auto = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--repo-root",
+            str(repo_dir),
+            "--task-id",
+            "T-G4-SEC01",
+            "--out-dir",
+            str(tmp_path / "out_g4sec01"),
+            "--backend",
+            "auto",
+            "--fallback-model",
+            "gemini-4-carbon-high",
+        ]
+    )
+    assert rc_auto == 2
+    assert not marker.exists()
+
+
+def test_g4_fix_deadline_respects_per_route_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-003 & G4-REL-03: Reservation hard deadline honors per-route max_transient_retries."""
+    from datetime import datetime
+    from harness.scripts import task_runner
+
+    repo_dir, _ = _init_policy_repo(tmp_path / "repo_p1003", qualified_routes=["gemini-4-neon-medium"])
+    policy_obj = json.loads(
+        (repo_dir / "harness" / "model-policy.json").read_text(encoding="utf-8")
+    )
+    policy_obj["circuit_breakers"]["max_transient_retries_per_provider_pass"] = 1
+    policy_obj["roles"]["independent_reviewer_fallbacks"]["route_settings"] = {
+        "gemini-4-neon-medium": {
+            "parallel_passes": False,
+            "launch_stagger_sec": 0.0,
+            "quota_pool": "gemini_agy",
+            "max_transient_retries": 3,
+        }
+    }
+    (repo_dir / "harness" / "model-policy.json").write_text(
+        json.dumps(policy_obj, indent=2), encoding="utf-8"
+    )
+    sha1 = _commit_repo_change(repo_dir, "per-route retries 3")
+
+    ledger_path = _setup_ledger_for_g4_test(
+        repo_dir, "T-G4-P1003", state="REVIEW_FROZEN_G4", candidate_sha=sha1
+    )
+    out_dir = repo_dir / "harness" / "runs" / "T-G4-P1003" / "attempts" / f"r1-{sha1[:12]}"
+
+    # Expected wall budget: primary(2*100=200) + fallback((1+3)*2*100=800) + margin(20) = 1020s
+    # (Without fix, global default 1 overrides route's 3, yielding 620s!)
+    captured_deadlines: list[float] = []
+
+    def _capture_and_fail_codex():
+        led_now = task_runner.load_ledger(ledger_path, repo_root=repo_dir)
+        res_vals = list(led_now["active_g4_reservations"].values())
+        assert len(res_vals) == 1
+        t0 = datetime.fromisoformat(res_vals[0]["reserved_at_utc"])
+        t1 = datetime.fromisoformat(res_vals[0]["hard_deadline_utc"])
+        captured_deadlines.append((t1 - t0).total_seconds())
+        raise FileNotFoundError("no codex")
+
+    monkeypatch.setattr(codex_room_review, "verify_role", lambda role, root: {"ok": True, "errors": []})
+    monkeypatch.setattr(codex_room_review, "resolve_codex_command", _capture_and_fail_codex)
+    monkeypatch.setattr(
+        codex_room_review,
+        "resolve_agy_command",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("no agy")),
+    )
+
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            sha1,
+            "--task-id",
+            "T-G4-P1003",
+            "--ledger",
+            str(ledger_path),
+            "--repo-root",
+            str(repo_dir),
+            "--out-dir",
+            str(out_dir),
+            "--backend",
+            "auto",
+            "--timeout",
+            "100",
+        ]
+    )
+    assert rc == 2
+    assert len(captured_deadlines) == 1
+    assert captured_deadlines[0] == pytest.approx(1020.0, abs=1.0)
+
+
+def test_g4_fix_retry_preserves_overlap_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-004: Solo retry after initial parallel overlap preserves pass_overlap_observed and peak=2."""
+    repo = tmp_path / "repo_p1004"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+
+    pol = json.loads((REPO_ROOT / "harness" / "model-policy.json").read_text(encoding="utf-8"))
+    pol["roles"]["independent_reviewer_fallbacks"]["route_settings"]["gemini-4-neon-medium"] = {
+        "parallel_passes": True,
+        "launch_stagger_sec": 0.0,
+        "quota_pool": "gemini_agy",
+        "max_transient_retries": 1,
+    }
+    (repo / "harness").mkdir(parents=True)
+    (repo / "harness" / "model-policy.json").write_text(json.dumps(pol, indent=2), encoding="utf-8")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "cand"], cwd=repo, check=True, capture_output=True)
+    cand_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    p2_attempts_file = tmp_path / "p2_attempts.txt"
+    fake_agy = tmp_path / "fake_agy_p1004.py"
+    fake_agy.write_text(
+        "import json, pathlib, re, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "model = args[args.index('--model') + 1]\n"
+        "cli_p = args[args.index('-p') + 1]\n"
+        "m = re.search(r'`([^`]+\\.prompt\\.md)`', cli_p)\n"
+        "txt = pathlib.Path(m.group(1)).read_text(encoding='utf-8') if m else cli_p\n"
+        "sha_m = re.search(r'Candidate SHA\\*\\*:\\s*`([0-9a-f]{40})`', txt)\n"
+        "sha = sha_m.group(1) if sha_m else '0' * 40\n"
+        "is_p2 = 'security_and_invariants' in txt\n"
+        "lens = 'security_and_invariants' if is_p2 else 'correctness_and_tests'\n"
+        "time.sleep(0.25)\n"
+        "if is_p2:\n"
+        f"    cnt_path = pathlib.Path({str(p2_attempts_file)!r})\n"
+        "    prev = int(cnt_path.read_text(encoding='utf-8')) if cnt_path.exists() else 0\n"
+        "    cnt = prev + 1\n"
+        "    cnt_path.write_text(str(cnt), encoding='utf-8')\n"
+        "    if cnt == 1:\n"
+        "        sys.stderr.write('AGY_ERROR: ' + json.dumps({'error_code': 503, 'status': 'UNAVAILABLE', 'short_error': 'UNAVAILABLE'}) + '\\n')\n"
+        "        sys.exit(1)\n"
+        "conv_id = f'conv-{lens}'\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': model, 'conversation_id': conv_id}}), flush=True)\n"
+        "payload = {'revision_sha': sha, 'lens': lens, 'verdict': 'APPROVE', 'summary': 'ok', "
+        "'findings': [], 'test_quality_issues': [], 'unverified_areas': []}\n"
+        "print(json.dumps({'event': 'result', 'conversation_id': conv_id, 'result': {'status': 'SUCCESS', 'structured_output': payload}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(codex_room_review, "resolve_agy_command", lambda: [sys.executable, str(fake_agy)])
+
+    out_dir = tmp_path / "out_p1004"
+    rc = codex_room_review.main(
+        [
+            "--commit",
+            cand_sha,
+            "--base",
+            base_sha,
+            "--repo-root",
+            str(repo),
+            "--task-id",
+            "T-G4-P1004",
+            "--out-dir",
+            str(out_dir),
+            "--backend",
+            "agy",
+            "--model",
+            "gemini-4-neon-medium",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_dir / "consolidated-review.json").read_text(encoding="utf-8"))
+    tel = rep["pass_telemetry"]
+    assert tel["pass1"]["attempt_count"] == 1
+    assert tel["pass2"]["attempt_count"] == 2
+    assert tel["pass_overlap_observed"] is True
+    assert tel["peak_provider_concurrency"] == 2
+
 
 
 

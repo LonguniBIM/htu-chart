@@ -504,7 +504,10 @@ def _evaluate_case(
         candidate_policy_bytes = cand_bytes
         staged_policy_sha256 = cand_sha
         cand_plan = resolve_reviewer_route_plan(
-            cand_data, cand_excl, fallback_model_override=candidate_model
+            cand_data,
+            cand_excl,
+            fallback_model_override=candidate_model,
+            allow_unqualified_fallback=True,
         )
         agy_route = cand_plan.fallbacks[0]
         expected_parallel = agy_route.parallel_passes
@@ -513,6 +516,7 @@ def _evaluate_case(
             None,
             MANDATORY_EXCLUDED_MODEL_PREFIXES,
             fallback_model_override=candidate_model,
+            allow_unqualified_fallback=True,
         ).fallbacks[0]
 
     try:
@@ -579,6 +583,9 @@ def _evaluate_case(
         frozen_sha = report.get("frozen_tree_sha256")
         if not isinstance(frozen_sha, str) or not frozen_sha.strip():
             failure_reasons.append("Missing non-empty frozen_tree_sha256")
+        contract_sha = report.get("execution_contract_sha256")
+        if not isinstance(contract_sha, str) or not contract_sha.strip():
+            failure_reasons.append("Missing non-empty execution_contract_sha256")
 
         raw_findings = report.get("consolidated_findings")
         consolidated_findings = raw_findings if isinstance(raw_findings, list) else []
@@ -751,7 +758,10 @@ def run_canary(
             return 2, {"passed": False, "error": msg}
         staged_policy_sha256 = cand_sha
         expected_parallel = resolve_reviewer_route_plan(
-            cand_data, cand_excl, fallback_model_override=candidate_model
+            cand_data,
+            cand_excl,
+            fallback_model_override=candidate_model,
+            allow_unqualified_fallback=True,
         ).fallbacks[0].parallel_passes
 
     out_dir = out_dir.resolve()
@@ -784,14 +794,37 @@ def run_canary(
 
     ordered_cases = [results_by_id[spec.case_id] for spec in CANARY_CASES]
     passed_count = sum(1 for item in ordered_cases if item["passed"])
-    all_passed = passed_count == len(CANARY_CASES)
+    summary_errors: list[str] = []
+    missing_contract_cases = [
+        c["case_id"]
+        for c in ordered_cases
+        if not isinstance(c.get("execution_contract_sha256"), str)
+        or not str(c.get("execution_contract_sha256")).strip()
+    ]
     contract_shas = {
-        c.get("execution_contract_sha256")
+        str(c.get("execution_contract_sha256")).strip()
         for c in ordered_cases
         if isinstance(c.get("execution_contract_sha256"), str)
-        and c.get("execution_contract_sha256").strip()
+        and str(c.get("execution_contract_sha256")).strip()
     }
-    report_contract_sha = next(iter(contract_shas)) if len(contract_shas) == 1 else None
+    if missing_contract_cases:
+        summary_errors.append(
+            f"Missing non-empty execution_contract_sha256 in cases: {missing_contract_cases}"
+        )
+    if len(contract_shas) != 1:
+        summary_errors.append(
+            f"Inconsistent execution_contract_sha256 across canary cases: {sorted(contract_shas)}"
+        )
+    report_contract_sha = (
+        next(iter(contract_shas))
+        if (not missing_contract_cases and len(contract_shas) == 1)
+        else None
+    )
+    all_passed = (
+        passed_count == len(CANARY_CASES)
+        and not missing_contract_cases
+        and len(contract_shas) == 1
+    )
     total_unsupported = sum(int(c.get("unsupported_count", 0)) for c in ordered_cases)
     if expected_parallel:
         report_overlap_observed = all(c.get("pass_overlap_observed") is True for c in ordered_cases)
@@ -813,6 +846,7 @@ def run_canary(
         "overall_passed": all_passed,
         "passed_count": passed_count,
         "total_cases": len(CANARY_CASES),
+        "errors": summary_errors,
         "cases": ordered_cases,
     }
 

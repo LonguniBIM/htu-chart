@@ -333,6 +333,7 @@ def resolve_reviewer_route_plan(
     sequential_override: bool = False,
     model_override: str | None = None,
     fallback_model_override: str | None = None,
+    allow_unqualified_fallback: bool = False,
     max_transient_retries_override: int | None = None,
 ) -> ReviewerRoutePlan:
     """Resolve and validate the unified primary and fallback reviewer route plan."""
@@ -469,20 +470,58 @@ def resolve_reviewer_route_plan(
             is_primary=False,
         )
 
+    has_qualified_routes = "qualified_routes" in fb_cfg and fb_cfg["qualified_routes"] is not None
+    raw_routes = fb_cfg.get("qualified_routes", [])
+    if not isinstance(raw_routes, list):
+        raise ValueError("model-policy.json qualified_routes must be a list.")
+    qualified_models: list[str] = []
+    for item in raw_routes:
+        model_val = item.get("model") if isinstance(item, dict) else item
+        if not isinstance(model_val, str) or not model_val.strip():
+            raise ValueError(f"Invalid entry in qualified_routes: {item!r}")
+        qualified_models.append(model_val.strip())
+
+    def _parse_route_name_set(field_name: str) -> set[str]:
+        raw_list = fb_cfg.get(field_name)
+        if raw_list is None:
+            return set()
+        if not isinstance(raw_list, list):
+            raise ValueError(f"model-policy.json {field_name} must be a list.")
+        names: set[str] = set()
+        for item in raw_list:
+            model_val = item.get("model") if isinstance(item, dict) else item
+            if not isinstance(model_val, str) or not model_val.strip():
+                raise ValueError(f"Invalid entry in {field_name}: {item!r}")
+            names.add(model_val.strip())
+        return names
+
+    removed_models = _parse_route_name_set("removed_routes")
+    unqualified_models = _parse_route_name_set("unqualified_candidates_requiring_canary")
+
     fallback_specs: list[RouteSpec] = []
     if fallback_model_override is not None:
         if not isinstance(fallback_model_override, str) or not fallback_model_override.strip():
             raise ValueError("fallback_model_override must be a non-empty string.")
-        fallback_specs.append(_build_agy_spec(fallback_model_override.strip()))
+        fb_model = fallback_model_override.strip()
+        spec = _build_agy_spec(fb_model)
+        if not allow_unqualified_fallback:
+            if fb_model in removed_models:
+                raise ValueError(
+                    f"Fallback reviewer model {fb_model!r} is in removed_routes (G4-SEC-01)."
+                )
+            if fb_model in unqualified_models:
+                raise ValueError(
+                    f"Fallback reviewer model {fb_model!r} requires canary qualification (G4-SEC-01)."
+                )
+            if has_qualified_routes and fb_model not in qualified_models:
+                raise ValueError(
+                    f"Fallback reviewer model {fb_model!r} is not in qualified_routes "
+                    f"{qualified_models!r} (G4-SEC-01)."
+                )
+        fallback_specs.append(spec)
     else:
-        raw_routes = fb_cfg.get("qualified_routes", [])
-        if not isinstance(raw_routes, list):
-            raise ValueError("model-policy.json qualified_routes must be a list.")
-        for item in raw_routes:
-            model_val = item.get("model") if isinstance(item, dict) else item
-            if not isinstance(model_val, str) or not model_val.strip():
-                raise ValueError(f"Invalid entry in qualified_routes: {item!r}")
-            fallback_specs.append(_build_agy_spec(model_val.strip()))
+        for q_model in qualified_models:
+            fallback_specs.append(_build_agy_spec(q_model))
 
     return ReviewerRoutePlan(primary=primary_spec, fallbacks=tuple(fallback_specs))
 

@@ -659,12 +659,14 @@ def _is_md_separator_row(cells: list[str]) -> bool:
     return len(cells) == 5 and all(bool(MATRIX_SEP_CELL_RE.fullmatch(c.strip())) for c in cells)
 
 
-def _validate_matrix_cell(cell: str) -> str | None:
+def _find_placeholder_error(cell: str) -> str | None:
     cleaned = _strip_backticks(cell).strip()
     if not cleaned:
         return "cell is empty"
     if re.fullmatch(r"[-–—]+", cleaned):
         return f"cell contains placeholder dash ({cleaned!r})"
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return f"cell contains no alphanumeric content ({cleaned!r})"
     if MATRIX_ANGLE_PLACEHOLDER_RE.search(cleaned):
         return f"cell contains unfilled placeholder ({cleaned!r})"
     if MATRIX_TBD_TODO_RE.search(cleaned) or "???" in cleaned:
@@ -674,10 +676,28 @@ def _validate_matrix_cell(cell: str) -> str | None:
         remainder = re.sub(r"[-:;,.()\[\]`\"'\s]+", "", without_na)
         if len(remainder) < 4:
             return f"cell contains unjustified 'N/A' ({cleaned!r})"
+    return None
+
+
+def _is_placeholder_cell(cell: str) -> bool:
+    """Return True if text is empty, punctuation-only, or an unfilled placeholder."""
+    return _find_placeholder_error(cell) is not None
+
+
+def _validate_matrix_cell(cell: str) -> str | None:
+    cleaned = _strip_backticks(cell).strip()
+    placeholder_err = _find_placeholder_error(cleaned)
+    if placeholder_err is not None:
+        return placeholder_err
     if MATRIX_NOT_APPLICABLE_RE.search(cleaned):
         m = MATRIX_NOT_APPLICABLE_REASON_RE.search(cleaned)
-        if not m or MATRIX_ANGLE_PLACEHOLDER_RE.search(m.group("reason")):
-            return f"'NOT_APPLICABLE' requires a non-empty ': <reason>' ({cleaned!r})"
+        reason = _strip_backticks(m.group("reason")).strip() if m else ""
+        if (
+            not m
+            or not re.search(r"[A-Za-z0-9]", reason)
+            or _is_placeholder_cell(reason)
+        ):
+            return f"'NOT_APPLICABLE' requires a substantive ': <reason>' ({cleaned!r})"
     return None
 
 
@@ -685,10 +705,10 @@ def _is_valid_not_applicable_text(text: str) -> bool:
     m = MATRIX_NOT_APPLICABLE_REASON_RE.search(text)
     if not m:
         return False
-    reason = m.group("reason").strip()
-    if MATRIX_ANGLE_PLACEHOLDER_RE.search(reason):
+    reason = _strip_backticks(m.group("reason")).strip()
+    if not re.search(r"[A-Za-z0-9]", reason):
         return False
-    if MATRIX_TBD_TODO_RE.search(reason) or "???" in reason:
+    if _is_placeholder_cell(reason):
         return False
     return True
 

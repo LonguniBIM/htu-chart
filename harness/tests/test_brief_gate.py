@@ -862,3 +862,87 @@ def test_boundary_failure_matrix_risk_scoping_validation_and_policy_guard(tmp_pa
     )
     res_bad_pol = brief_gate.validate_brief(p_t0, repo_root=tmp_path, policy_path=bad_pol)
     assert res_bad_pol["status"] == "BLOCKED_BRIEF"
+
+
+def test_g4_fix_not_applicable_rejects_punctuation_and_placeholders(tmp_path: Path) -> None:
+    """P1-006: Boundary & Failure Matrix rejects punctuation-only/placeholder NOT_APPLICABLE reasons."""
+    base_sha = _init_git_repo(
+        tmp_path,
+        extra_files={"backend/app/ws_hub.py": "def ping() -> int:\n    return 1\n"},
+    )
+    bad_reasons = ["---", "...", "TBD", "TODO", "???", "N/A", "<reason>"]
+    for idx, bad_reason in enumerate(bad_reasons):
+        # 1. Rejected as a note line below the 5-column table
+        p_note = tmp_path / f"p_na_note_{idx}.md"
+        p_note.write_text(
+            _render_packet(
+                base_sha,
+                risk_tags="concurrency",
+                owned_lines=["  - `backend/app/ws_hub.py` (modify)"],
+                extra_sections=(
+                    "\n### Atomicity / Rollback / Concurrency Contract\n"
+                    "Single-writer lock protects state.\n"
+                    "### Boundary & Failure Matrix\n"
+                    "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+                    "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+                    "| :--- | :--- | :--- | :--- | :--- |\n"
+                    "| Generic check | Returns OK | None | Preserves state | test_basic |\n"
+                    f"Concurrency NOT_APPLICABLE: {bad_reason}\n"
+                ),
+            ),
+            encoding="utf-8",
+        )
+        res_note = brief_gate.validate_brief(p_note, repo_root=tmp_path)
+        assert res_note["status"] == "NEEDS_REPLAN", (
+            f"Expected NEEDS_REPLAN for note reason {bad_reason!r}, got {res_note}"
+        )
+        assert res_note["errors"]
+
+        # 2. Rejected inside a table cell
+        p_cell = tmp_path / f"p_na_cell_{idx}.md"
+        p_cell.write_text(
+            _render_packet(
+                base_sha,
+                risk_tags="concurrency",
+                owned_lines=["  - `backend/app/ws_hub.py` (modify)"],
+                extra_sections=(
+                    "\n### Atomicity / Rollback / Concurrency Contract\n"
+                    "Single-writer lock protects state.\n"
+                    "### Boundary & Failure Matrix\n"
+                    "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+                    "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+                    "| :--- | :--- | :--- | :--- | :--- |\n"
+                    f"| Concurrency (NOT_APPLICABLE: {bad_reason}) | No async state | None | "
+                    "No lock needed | test_basic |\n"
+                ),
+            ),
+            encoding="utf-8",
+        )
+        res_cell = brief_gate.validate_brief(p_cell, repo_root=tmp_path)
+        assert res_cell["status"] == "NEEDS_REPLAN", (
+            f"Expected NEEDS_REPLAN for cell reason {bad_reason!r}, got {res_cell}"
+        )
+        assert res_cell["errors"]
+
+    # Substantive alphanumeric justification passes VALID
+    p_good = tmp_path / "p_na_good.md"
+    p_good.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="concurrency",
+            owned_lines=["  - `backend/app/ws_hub.py` (modify)"],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Single-writer lock protects state.\n"
+                "### Boundary & Failure Matrix\n"
+                "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+                "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+                "| :--- | :--- | :--- | :--- | :--- |\n"
+                "| Generic check | Returns OK | None | Preserves state | test_basic |\n"
+                "Concurrency NOT_APPLICABLE: Pure synchronous helper without shared mutable state.\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    assert brief_gate.validate_brief(p_good, repo_root=tmp_path)["status"] == "VALID"
+

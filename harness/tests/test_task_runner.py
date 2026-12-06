@@ -5784,6 +5784,62 @@ def test_x04_usage_auto_reclaim_manual_parity_cli_and_halted_state(tmp_path: Pat
     assert rc_rep == 2
 
 
+def test_g4_fix_retry_raw_key_anti_aliasing(tmp_path: Path) -> None:
+    """P1-002: Retrying a conversation preserves prior attempt_raw_log_keys for anti-aliasing."""
+    ledger = task_runner.init_or_load_ledger(
+        tmp_path / "l_p1_002.json",
+        root_task_id="T-G4-P1002",
+        base_sha="0" * 40,
+        budget_usd=6.0,
+    )
+    d1, rc1 = task_runner.apply_usage_to_ledger_dict(
+        ledger,
+        model="gpt-6.2-sol",
+        input_tokens=1000,
+        output_tokens=100,
+        conversation_id="codex_conv_a",
+        source_format="normalized_v1",
+        attempt_raw_log_key="att1:pass1.raw.jsonl",
+    )
+    assert rc1 == 0 and d1 > 0.0
+
+    # Retry on the same conversation with a new raw log key updates cumulative usage
+    _, rc2 = task_runner.apply_usage_to_ledger_dict(
+        ledger,
+        model="gpt-6.2-sol",
+        input_tokens=1500,
+        output_tokens=120,
+        conversation_id="codex_conv_a",
+        source_format="normalized_v1",
+        attempt_raw_log_key="att1:pass1.retry0.raw.jsonl",
+    )
+    assert rc2 == 0
+    rec = ledger["usage_by_conversation"]["codex_conv_a"]
+    assert rec["attempt_raw_log_key"] == "att1:pass1.retry0.raw.jsonl"
+    assert rec["attempt_raw_log_keys"] == [
+        "att1:pass1.raw.jsonl",
+        "att1:pass1.retry0.raw.jsonl",
+    ]
+    spent_before = ledger["spent_api_equiv_usd"]
+
+    # Replaying the earlier raw log key under a renamed conversation key must fail closed
+    d_alias, rc_alias = task_runner.apply_usage_to_ledger_dict(
+        ledger,
+        model="gpt-6.2-sol",
+        input_tokens=1000,
+        output_tokens=100,
+        conversation_id="codex_renamed_conv_b",
+        source_format="normalized_v1",
+        attempt_raw_log_key="att1:pass1.raw.jsonl",
+    )
+    assert rc_alias == 2
+    assert d_alias == 0.0
+    assert ledger["state"] == "PAUSED_USAGE_SEMANTICS_MISMATCH"
+    assert ledger["spent_api_equiv_usd"] == spent_before
+    assert "codex_renamed_conv_b" not in ledger["usage_by_conversation"]
+
+
+
 
 
 
