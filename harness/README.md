@@ -1,11 +1,11 @@
 # `topstep-chart-app` Harness Operations Guide
 
 The harness synthesizes three engineering control systems:
-1. **Small-Codebase S-L-P Topology**:
-   - **Coordinator** (`gemini-4-neon-medium` CLI default; App `Orchestrator` `Gemini 4 Neon Medium` planner + `Gemini 4 Hydrogen High` internal executor forbidden from editing Peer-owned product files): Guards scope & Prop Firm Read-Only compliance, authors Task Packets, runs `brief_gate.py` (`G0.5`), debates Peer signals as equal colleagues, verifies commit reachability before `swarm(action="kill")`, runs `build_verifier.py` (`G3`), dispatches Independent Review (`G4`), and issues write-once receipts (`G5`).
-   - **Peer** (`swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")` default; `gemini-4-hydrogen-low` constrained to `G0.5` zero-risk pure domain packets): Implements the scoped Task Packet in an isolated `share` worktree, writes value-first tests per `test-required.md`, challenges flawed specs (`REOPEN_REQUEST`, `DEPENDENCY_REQUEST`, `BLOCKED`) via `post_message`, and delivers an immutable `CANDIDATE_READY` commit SHA. Legacy `peer-coder` subagents and `flash` tiers are discontinued (`MOD-001`).
-   - **Independent Reviewer** (`codex-room`: `topstep-review-pass1` & `topstep-review-pass2` on `gpt-6.2-sol` `medium` primary; canary-qualified `agy` routes only per `harness/model-policy.json`): Executes 2 independent **read-only** passes against a materialized `frozen-src` snapshot of the exact candidate SHA.
-2. **Lauren Tan Inverted Pyramid**: Enforces invariants mechanically via `.agents/hooks.json`, `safety_hook.py`, `arch_check.py`, `brief_gate.py`, `task_runner.py`, `build_verifier.py`, `verify_app.py`, statecharts, and the feature map.
+1. **Small-Codebase S-L-P Topology (`harness/model-policy.json` `v3.0.0`)**:
+   - **Coordinator** (`gemini-4-neon-medium` CLI primary, optional T3 `gemini-4-neon-high`; App `Orchestrator` `deprecated/optional` with `required: false`, Internal Executor forbidden from editing Peer-owned product files): Guards scope & Prop Firm Read-Only compliance, authors Task Packets, runs `brief_gate.py` (`G0.5`), debates Peer signals as equal colleagues, verifies commit reachability before `swarm(action="kill")`, runs `build_verifier.py` (`G3`), dispatches Independent Review (`G4`), and issues write-once receipts (`G5`).
+   - **Peer** (`swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")` default; `gemini-4-hydrogen-low` constrained to `G0.5` zero-risk pure domain packets; `enable_escalated_peer: false` hard-disables Neon Peer escalation on `swarm` only per `R2 §4B`): Implements the scoped Task Packet in an isolated `share` worktree, writes value-first tests per `test-required.md`, challenges flawed specs (`REOPEN_REQUEST`, `DEPENDENCY_REQUEST`, `BLOCKED`) via `post_message`, and delivers an immutable `CANDIDATE_READY` commit SHA. Legacy `peer-coder` subagents and `flash` tiers are discontinued (`MOD-001`).
+   - **Independent Reviewer** (`codex-room`: parallel `topstep-review-pass1` & `topstep-review-pass2` on `gpt-6.2-sol` `medium` primary; sequential `gemini-4-neon-medium` `agy` fallback only per `v3.0.0`, with `gemini-4-carbon-high` removed and `claude-opus-5-5-medium` not promoted): Executes 2 independent **read-only** passes against a materialized `frozen-src` snapshot of the exact candidate SHA.
+2. **Lauren Tan Inverted Pyramid**: Enforces invariants mechanically via `.agents/hooks.json`, `safety_hook.py` (including hard-disabled Neon Peer `swarm` guard), `arch_check.py`, `brief_gate.py` (including 5-column `Boundary & Failure Matrix` for `persistence`, `concurrency`/`websocket`, and `session_calendar` packets), `task_runner.py` (dual-axis `usage_schema_version = 2` accounting and `route_plan` execution), `build_verifier.py`, `verify_app.py`, statecharts, and the feature map.
 3. **`test-required.md`**: Value-first tests protecting observable behavior, zero self-confirming mocks/tautologies, mandatory pre-fix **RED → GREEN** evidence for bug fixes, 2-pass consolidated review on identical SHAs, and write-once receipts (`VERIFIED` / `FAILED` / `BLOCKED`).
 
 ---
@@ -39,9 +39,9 @@ python topstep-chart-app/harness/scripts/codex_room_review.py --commit HEAD --ta
 # Execute 2 independent read-only passes against frozen-src for the exact candidate SHA:
 python topstep-chart-app/harness/scripts/codex_room_review.py --commit <SHA> --task-id P1-01 --task-packet <PACKET_PATH> --fail-on-blocking
 
-# Strict Codex CLI only, or explicit canary-qualified Antigravity fallback:
+# Strict Codex CLI only, or explicit v3.0.0 canary-qualified Antigravity fallback (sequential):
 python topstep-chart-app/harness/scripts/codex_room_review.py --commit <SHA> --task-id P1-01 --backend codex --fail-on-blocking
-python topstep-chart-app/harness/scripts/codex_room_review.py --commit <SHA> --task-id P1-01 --backend agy --fallback-model <QUALIFIED_ROUTE> --fail-on-blocking
+python topstep-chart-app/harness/scripts/codex_room_review.py --commit <SHA> --task-id P1-01 --backend agy --fallback-model gemini-4-neon-medium --fail-on-blocking
 ```
 
 ### 5. Generate Write-Once Acceptance Receipt (`G5`)

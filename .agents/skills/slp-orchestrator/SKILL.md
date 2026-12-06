@@ -9,13 +9,14 @@ description: >-
 
 Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing bugs under `topstep-chart-app/`.
 
-## 1. Topology
-- **Coordinator (`gemini-4-neon-medium` CLI; App `Orchestrator` `Gemini 4 Neon Medium` + `Gemini 4 Hydrogen High` internal executor)**: Guard scope, Prop Firm Hard Read-Only (`SEC-001`), and `F01–F08` / `R01–R06`; author self-contained Task Packets; enforce `G0.5` (`brief_gate.py`); debate Peer findings as equal colleagues; verify commit reachability before `swarm(action="kill")`; run `build_verifier.py` and Independent Review; issue write-once receipts. App Internal Executor is strictly forbidden from editing Peer-owned product files.
+## 1. Topology (`harness/model-policy.json` `v3.0.0`)
+- **Coordinator (`gemini-4-neon-medium` CLI primary, optional T3 `gemini-4-neon-high`; App `Orchestrator` `deprecated/optional` with `required: false`)**: Guard scope, Prop Firm Hard Read-Only (`SEC-001`), and `F01–F08` / `R01–R06`; author self-contained Task Packets; enforce `G0.5` (`brief_gate.py`); debate Peer findings as equal colleagues; verify commit reachability before `swarm(action="kill")`; run `build_verifier.py` and Independent Review; issue write-once receipts. App Internal Executor is strictly forbidden from editing Peer-owned product files.
 - **Peer (`swarm` worker in `workspace="share"`)**:
   - Default Peer dispatch: `swarm(action="add", name="<role>", model="gemini-4-hydrogen-high", workspace="share", brief="...")`, communicating via `post_message` / swarm board.
   - Constrained low-risk Peer (`gemini-4-hydrogen-low`): allowed only when `brief_gate.py` (`G0.5`) classifies the packet as `zero-risk pure domain` (`Is Bugfix: No`, `Risk Tags: None`, pure domain paths only).
+  - Hard-disabled Peer escalation (`enable_escalated_peer: false`): `gemini-4-neon-medium` Peer `swarm` dispatch is unconditionally blocked (`safety_hook.py` & `task_runner.py`, preserving CLI Coordinator and G4 reviewer roles per `R2 §4B`).
   - Legacy `peer-coder` subagent and `invoke_subagent(..., Model="flash")` / `flash_lite` tiers are discontinued and forbidden (`MOD-001`).
-- **Independent Reviewer (`codex-room`)**: 2 independent read-only passes (`topstep-review-pass1`, `topstep-review-pass2`) via `codex_room_review.py` on `gpt-6.2-sol` `medium` primary (or canary-qualified `agy` fallback per `harness/model-policy.json`) against the materialized `frozen-src` snapshot of the exact candidate SHA.
+- **Independent Reviewer (`codex-room`)**: 2 independent read-only passes (`topstep-review-pass1`, `topstep-review-pass2`) via `codex_room_review.py` parallel on `gpt-6.2-sol` `medium` primary, or sequential `gemini-4-neon-medium` `agy` fallback only (`qualified_routes: ["gemini-4-neon-medium"]`; `gemini-4-carbon-high` removed, `claude-opus-5-5-medium` not promoted) against the materialized `frozen-src` snapshot of the exact candidate SHA.
 
 ## 2. Execution Loop (`G0` → `G5`)
 1. **G0 — Intake & Task Packet**:
@@ -24,6 +25,7 @@ Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing b
    - Author a self-contained Task Packet using [task-packet-template.md](./references/task-packet-template.md) and write it to `topstep-chart-app/harness/runs/<task-id>/packet.md`.
 2. **G0.5 — Brief Readiness Gate (`brief_gate.py`)**:
    - Run `python topstep-chart-app/harness/scripts/brief_gate.py --packet <packet> --repo-root topstep-chart-app --out <readiness.json>`.
+   - Validates the 5-column `### Boundary & Failure Matrix` whenever `persistence`, `concurrency`/`websocket`, or `session_calendar` is touched, and enforces `enable_escalated_peer: false` (`gemini-4-neon-medium` forbidden for Peer `swarm` dispatch).
    - Halt (`BLOCKED_BRIEF`) if exit code != `0` or if Peer model fails policy eligibility.
 3. **G1 — Dispatch Peer (`swarm`, `workspace="share"`)**:
    - Spawn Peer via `swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")` with [peer-system-prompt.md](./references/peer-system-prompt.md) contract and Task Packet path.
@@ -40,7 +42,7 @@ Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing b
      `python topstep-chart-app/harness/scripts/build_verifier.py --root topstep-chart-app --phase <N> --strict-clean --commit <candidate_sha> --out topstep-chart-app/harness/runs/<task-id>/verifier.json`
    - If `FAILED`, send failures back to Peer (`REJECT_WITH_RATIONALE`) to fix and commit a new SHA.
 8. **G4 — 2-Pass Independent Review (`codex_room_review.py`)**:
-   - Follow the `codex-room-review` skill on the exact same `<candidate_sha>`.
+   - Follow the `codex-room-review` skill on the exact same `<candidate_sha>` (token usage billed with dual-axis `usage_schema_version = 2` semantics into `ledger.json`).
    - If any blocking finding (`critical`/`high`/`medium`) is fixed in code, Peer commits a new SHA and **both** `build_verifier.py` and `codex_room_review.py` re-run on the new SHA.
 9. **G5 — Immutable Write-Once Receipt & Verdict**:
    - Run `python topstep-chart-app/harness/scripts/receipt.py ...`.

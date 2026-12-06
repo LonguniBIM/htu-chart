@@ -1,6 +1,6 @@
 {
-  "schema_version": "2.0.0",
-  "effective_date": "2026-11-24",
+  "schema_version": "3.0.0",
+  "effective_date": "2026-12-07",
   "excluded_model_prefixes": [
     "gemini-3.8-flash",
     "gemini-4-argon",
@@ -19,13 +19,16 @@
   "roles": {
     "cli_coordinator": {
       "selected_model": "gemini-4-neon-medium",
-      "qualification_status": "benchmark_pilot_qualified"
+      "optional_t3_model": "gemini-4-neon-high",
+      "qualification_status": "production_qualified"
     },
     "app_coordinator": {
+      "required": false,
+      "deprecated": true,
       "selected_mode": "Orchestrator",
       "planner_label": "Gemini 4 Neon Medium",
       "internal_executor_label": "Gemini 4 Hydrogen High",
-      "qualification_status": "canary_required",
+      "qualification_status": "deprecated_optional",
       "forbid_internal_executor_product_writes": true
     },
     "peer_default": {
@@ -41,31 +44,55 @@
       "qualification_status": "constrained_candidate",
       "require_pure_domain_classification": true
     },
+    "peer_escalation": {
+      "enable_escalated_peer": false,
+      "escalation_only_peer_models": [
+        "gemini-4-neon-medium"
+      ],
+      "qualification_status": "hard_disabled_v3"
+    },
     "independent_reviewer_primary": {
       "backend": "codex",
       "selected_model": "gpt-6.2-sol",
       "selected_effort": "medium",
+      "parallel_passes": true,
+      "launch_stagger_sec": 0.0,
+      "quota_pool": "openai_codex",
       "qualification_status": "production_qualified",
       "fallback_on_5h_window_exhausted": true,
       "primary_window_exhausted_percent": 90.0
     },
     "independent_reviewer_fallbacks": {
       "qualified_routes": [
-        "gemini-4-carbon-high"
+        "gemini-4-neon-medium"
       ],
       "unqualified_candidates_requiring_canary": [
         "claude-opus-5-5-medium",
         "gemini-4-neon-high"
       ],
+      "removed_routes": [
+        "gemini-4-carbon-high"
+      ],
+      "route_settings": {
+        "gemini-4-neon-medium": {
+          "parallel_passes": false,
+          "launch_stagger_sec": 0.0,
+          "quota_pool": "gemini_agy",
+          "max_transient_retries": 1
+        }
+      },
       "qualification_evidence": {
-        "gemini-4-carbon-high": "harness/evidence/canary-carbon-high/canary-report.json"
+        "gemini-4-neon-medium": "harness/evidence/canary-neon-medium/canary-report.json"
+      },
+      "rejected_qualification_evidence": {
+        "claude-opus-5-5-medium": "harness/evidence/canary-opus-5-5-medium/canary-report.json"
       },
       "quota_pools": {
         "gpt-6.1-sol": "openai_codex",
         "gpt-6.2-sol": "openai_codex",
         "claude-opus-5-5-medium": "anthropic_agy",
         "claude-opus-5-5-high": "anthropic_agy",
-        "gemini-4-carbon-high": "gemini_agy",
+        "gemini-4-neon-medium": "gemini_agy",
         "gemini-4-neon-high": "gemini_agy"
       }
     }

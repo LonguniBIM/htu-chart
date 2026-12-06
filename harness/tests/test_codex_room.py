@@ -2101,23 +2101,83 @@ def test_resume_from_reuses_matching_provenance_and_rejects_stale_provenance(
     assert "pass1" not in report4["reused_passes"]
 
 
-def test_live_model_policy_promotes_canary_qualified_carbon_high() -> None:
-    """Repo harness/model-policy.json promotes canary-qualified gemini-4-carbon-high cleanly."""
+def test_live_model_policy_v3_promotes_neon_medium_branch3() -> None:
+    """Repo harness/model-policy.json v3.0.0 promotes gemini-4-neon-medium per SPEC-3 Branch 3."""
     from harness.scripts.codex_room_sync import load_model_policy
 
     policy, excluded, err = load_model_policy(REPO_ROOT, require_exists=True)
     assert err is None
     assert policy is not None
+    assert policy["schema_version"] == "3.0.0"
+
+    roles = policy["roles"]
+    assert roles["cli_coordinator"]["selected_model"] == "gemini-4-neon-medium"
+    assert roles["app_coordinator"]["required"] is False
+    assert roles["app_coordinator"]["deprecated"] is True
+    assert roles["peer_escalation"]["enable_escalated_peer"] is False
+
     routes, routes_err = codex_room_review.extract_qualified_routes(policy, excluded)
     assert routes_err is None
-    assert routes == ["gemini-4-carbon-high"]
-    assert codex_room_review.resolve_quota_pool("gemini-4-carbon-high", policy) == "gemini_agy"
-    fb = policy["roles"]["independent_reviewer_fallbacks"]
-    assert "gemini-4-carbon-high" not in fb["unqualified_candidates_requiring_canary"]
+    assert routes == ["gemini-4-neon-medium"]
+    assert "gemini-4-carbon-high" not in routes
+    assert "claude-opus-5-5-medium" not in routes
+    assert codex_room_review.resolve_quota_pool("gemini-4-neon-medium", policy) == "gemini_agy"
+
+    fb = roles["independent_reviewer_fallbacks"]
+    assert fb["removed_routes"] == ["gemini-4-carbon-high"]
+    assert "claude-opus-5-5-medium" in fb["unqualified_candidates_requiring_canary"]
     assert (
-        fb["qualification_evidence"]["gemini-4-carbon-high"]
-        == "harness/evidence/canary-carbon-high/canary-report.json"
+        fb["qualification_evidence"]["gemini-4-neon-medium"]
+        == "harness/evidence/canary-neon-medium/canary-report.json"
     )
+    assert (
+        fb["rejected_qualification_evidence"]["claude-opus-5-5-medium"]
+        == "harness/evidence/canary-opus-5-5-medium/canary-report.json"
+    )
+
+    plan = resolve_reviewer_route_plan(policy, excluded)
+    assert plan.primary.backend == "codex"
+    assert plan.primary.model == "gpt-6.2-sol"
+    assert plan.primary.parallel_passes is True
+    assert len(plan.fallbacks) == 1
+    neon_route = plan.fallbacks[0]
+    assert neon_route.backend == "agy"
+    assert neon_route.model == "gemini-4-neon-medium"
+    assert neon_route.parallel_passes is False
+    assert neon_route.launch_stagger_sec == pytest.approx(0.0)
+    assert neon_route.quota_pool == "gemini_agy"
+    assert neon_route.max_transient_retries == 1
+
+    neon_report_path = REPO_ROOT / fb["qualification_evidence"]["gemini-4-neon-medium"]
+    opus_report_path = REPO_ROOT / fb["rejected_qualification_evidence"]["claude-opus-5-5-medium"]
+    neon_report = json.loads(neon_report_path.read_text(encoding="utf-8"))
+    opus_report = json.loads(opus_report_path.read_text(encoding="utf-8"))
+    assert neon_report["passed"] is True
+    assert opus_report["passed"] is False
+
+    prompts_dir = REPO_ROOT / "harness" / "codex-room" / "prompts"
+    live_contract_sha = codex_room_review.compute_execution_contract_sha256(
+        backend="agy",
+        model=neon_route.model,
+        parallel_passes=neon_route.parallel_passes,
+        launch_stagger_sec=neon_route.launch_stagger_sec,
+        quota_pool=neon_route.quota_pool,
+        max_transient_retries=neon_route.max_transient_retries,
+        review_script_sha256=hashlib.sha256(
+            (REPO_ROOT / "harness" / "scripts" / "codex_room_review.py").read_bytes()
+        ).hexdigest(),
+        sync_script_sha256=hashlib.sha256(
+            (REPO_ROOT / "harness" / "scripts" / "codex_room_sync.py").read_bytes()
+        ).hexdigest(),
+        pass1_prompt_sha256=hashlib.sha256(
+            (prompts_dir / "pass1-correctness.md").read_bytes()
+        ).hexdigest(),
+        pass2_prompt_sha256=hashlib.sha256(
+            (prompts_dir / "pass2-security.md").read_bytes()
+        ).hexdigest(),
+        schema_sha256=hashlib.sha256(SCHEMA_PATH.read_bytes()).hexdigest(),
+    )
+    assert live_contract_sha == neon_report["execution_contract_sha256"]
 
 
 def _setup_ledger_for_g4_test(
