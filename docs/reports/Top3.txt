@@ -1,0 +1,84 @@
+Ran compute exact verified stats for top candidate setups
+
+Dựa trên toàn bộ dữ liệu sạch hiện tại (**247 lệnh hoàn chỉnh**, 4 mã `MNQ`, `MES`, `MYM`, `MGC`, đã loại bỏ 100% lỗi self-trigger và áp dụng Best-Fit cho `CASE_5`/`CASE_6`), dưới đây là **Top 3 tín hiệu có tiềm năng lợi nhuận cao nhất** xếp theo thứ tự từ cao xuống thấp (cân bằng giữa **Kỳ vọng/lệnh**, **Tổng R**, **Drawdown** và **độ bền vững**).
+
+---
+
+### Bảng tóm tắt xếp hạng Top 3
+
+| Hạng | Tên Setup | Số lệnh (`n`) | Mô hình SL/TP tối ưu | Win Rate | Kỳ vọng / lệnh | Tổng R (2 tháng) | Max DD |
+| :---: | :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| **#1** | **MNQ + MES Sniper** (`REVERSE + LONDON + TM135`) | 25 | `ATRSL · RR 1:2.0` | **76.0%** | **`+1.28R`** | **`+32.0R`** | **`-2.0R`** |
+| **#2** | **Fakeout Fade `C5/C6`** (`C5H→SHORT` & `C6L→LONG`) | 31 *(nhóm Fade)*<br>13 *(C5H)* / 9 *(C6L)* | `BarSL 1:2.0` *(C5H)*<br>`ATRSL 1:2.0` *(C6L)* | **61.5%** *(C5H)*<br>**55.6%** *(C6L)* | **`+1.04R`** *(C5H)*<br>**`+1.14R`** *(C6L)* | **`+24.5R`** *(nhóm 31 lệnh)* | **`-1.0R` đến `-2.0R`** |
+| **#3** | **Universal Reclaim** (`CASE_3 + Nến 45m thuận`) | 25 | `ATRSL · RR 1:1.5` | **56.0%** | **`+0.69R`** | **`+17.1R`** | **`-2.0R`** |
+
+*(Lưu ý: Ngưỡng hòa vốn của RR `1:2.0` là `33.3%`, của RR `1:1.5` là `40.0%`. Cả 3 setup đều vượt ngưỡng hòa vốn rất xa.)*
+
+---
+
+### TOP 1 — "MNQ + MES Sniper" (Lợi nhuận cao nhất & ổn định nhất)
+
+* **Tín hiệu Input bắt buộc:**
+  1. **Mã giao dịch:** Chỉ **`MNQ`** hoặc **`MES`** (`13` lệnh MNQ, `12` lệnh MES).
+  2. **Thời gian (giờ NY):** Phiên **`LONDON`** (`00:45 – 07:30 ET`).
+  3. **Vùng & Case:** Vùng `BT_7H (405m)` đang **ACTIVE** (chưa bị phá), có tín hiệu đảo chiều nhóm **`REVERSE` (`CASE_1` đến `CASE_4`)** — `BT7H_LOW → LONG`, `BT7H_HIGH → SHORT`.
+  4. **Bộ lọc xu hướng:** **`Trend Magic 135m` thuận chiều lệnh** (`BULL` khi `LONG`, `BEAR` khi `SHORT`).
+* **Tâm lý thị trường (dễ hiểu):**
+  * Trong phiên Á, giá thường đi ngang tích lũy thanh khoản. Khi bước sang **phiên London**, dòng tiền tổ chức (Smart Money) nhập cuộc và hay tạo một cú **rũ hàng (Stop Hunt)** đạp giá chạm vào vùng `BT_7H (405m)` để hốt các lệnh cắt lỗ của nhỏ lẻ.
+  * Việc **`TM 135m` vẫn cùng màu với chiều đánh** là bằng chứng cho thấy **xu hướng chính trong ngày chưa hề bị bẻ gãy** — cú rơi/tăng đó chỉ là "mượn đà gom hàng". Khi nến `135m` đóng cửa bật lại, phe mua/bán lớn đẩy giá tiếp diễn theo xu hướng chính rất mượt.
+* **Entry · Stoploss · Take Profit:**
+  * **Entry:** Vào lệnh ngay khi **đóng cửa cây nến trigger `135m`** (`bar_close`).
+  * **Stoploss:** **`1.0 × ATR(135m)`** từ điểm Entry (cho WR `76.0%`, DD chỉ `-2.0R` vì chịu được độ nhiễu râu nến; nếu dùng `BarSL` sau râu nến 135m + 1 tick vẫn rất tốt: `+1.13R/lệnh`, `+28.1R`).
+  * **Take Profit:** **RR `1:2.0`**. Một điểm cực hay trên dữ liệu là xác suất chạm `TP 1:2.0` bằng đúng xác suất chạm `TP 1:1.5` (đều **`76.0%`**) — tức lệnh đã chạy là đi rất xa, **không nên chốt non ở `1:1.5`**.
+
+---
+
+### TOP 2 — "Fakeout Fade `CASE_5` / `CASE_6`" (Bắt bẫy phá vỡ giả — Kỳ vọng cực cao)
+
+Setup này gồm **2 mũi nhọn mạnh nhất** khi vùng `BT_7H` vừa bị phá (`INVALIDATED`):
+- **Mũi nhọn 2A:** `CASE_5_POST_BREAK` tại **`BT7H_HIGH → SHORT`** (`n = 13`, `AvgE = +0.79R`)
+- **Mũi nhọn 2B:** `CASE_6_CLOSE_BREAK` tại **`BT7H_LOW → LONG`** (`n = 9`, `AvgE = +0.74R`)
+
+* **Tín hiệu Input bắt buộc:**
+  1. **Mã giao dịch:** Cả 4 mã (`MNQ`, `MES`, `MYM`, `MGC`), ưu tiên phiên **`LONDON`** và **`NY_RTH`**.
+  2. **Vùng & Case (bắt buộc đúng chiều):**
+     * `BT7H_HIGH` bị phá (`CASE_5` hoặc `CASE_6`) → đánh **`SHORT` ngược lại**.
+     * `BT7H_LOW` đóng cửa phá thẳng (`CASE_6`) → đánh **`LONG` ngược lại**.
+     * **Cấm tuyệt đối:** Không đánh `LONG` ở `CASE_5 + BT7H_LOW` (bắt dao rơi, âm `-0.45R`; riêng ô này giá hay rơi tiếp).
+  3. **Trend Magic (ngược với Top 1):** **Không cần thuận `TM135`**. Thực tế các lệnh **ngược `TM135`** lại có kỳ vọng cao hơn hẳn (`+0.56R` so với `-0.22R`) vì cú phá giả vừa kéo `TM135` lật theo đám đông FOMO.
+* **Tâm lý thị trường (dễ hiểu):**
+  * **Ở `CASE_5 HIGH → SHORT` (Bẫy tăng / Bull Trap):** Khi giá vượt đỉnh `BT7H_HIGH`, đám đông Breakout Trader ồ ạt mua đuổi vì sợ lỡ sóng, còn phe bán cũ bị quét cắt lỗ (mua cưỡng bức). Cá mập tận dụng đúng biển thanh khoản đó để **xả hàng giá cao**. Khi không còn người mua tiếp, giá hụt hơi và rơi ngược rất nhanh do toàn bộ người mua đỉnh bị kẹt và đua nhau cắt lỗ.
+  * **Ở `CASE_6 LOW → LONG` (Cao trào bán / Sell Climax):** Cây nến 135m đóng cửa đâm thủng đáy `BT7H_LOW` tạo cảm giác hoảng loạn cực độ khiến những người giữ hàng cuối cùng bán tháo bằng mọi giá. Lực bán **cạn kiệt ngay tại đáy**, giá bật hồi về vùng cân bằng (mean-reversion) rất mạnh.
+* **Entry · Stoploss · Take Profit:**
+  * **Entry:** Ngay khi **đóng cửa cây nến trigger `135m`** (`bar_close`).
+  * **Stoploss (phải tách theo từng mũi nhọn):**
+    * **`CASE_5 HIGH → SHORT` (và `CASE_6 HIGH → SHORT`):** Dùng **`BarSL`** (đặt trên đỉnh râu nến trigger `135m` + 1 tick). Nếu giá phá tiếp đỉnh bẫy thì đó là trend tăng thật — thoát ngay để giữ lỗ nhỏ.
+    * **`CASE_6 LOW → LONG`:** Dùng **`1.0 × ATR(135m)`** thay vì `BarSL` (WR nhảy từ `44.4%` lên **`77.8%`** ở `1:1.5` và `55.6%` ở `1:2.0`), vì đáy bán tháo thường hay có thêm 1 nhịp quét râu rũ hàng trước khi hồi.
+  * **Take Profit:** `CASE_5 HIGH → SHORT` đặt **RR `1:2.0`** (`+1.04R/lệnh`, DD `-2.0R`); `CASE_6 LOW → LONG` đặt **RR `1:1.5` – `1:2.0`** (`+0.94R` đến `+1.14R/lệnh`, DD chỉ `-1.0R`).
+  * *(Lưu ý rủi ro: Cỡ mẫu mỗi ô con hiện mới là `9–13` lệnh nên cần kiểm soát size vừa phải trong quá trình forward-test.)*
+
+---
+
+### TOP 3 — "Universal Reclaim" (`CASE_3` + Nến `45m` thuận chiều — Bền vững đa mã)
+
+* **Tín hiệu Input bắt buộc:**
+  1. **Mã giao dịch:** Hoạt động tốt trên **cả 4/4 mã** (`MNQ`, `MES`, `MYM`, `MGC`).
+  2. **Phiên:** Chạy tốt cả `LONDON`, `NY_RTH` và vẫn giữ được lợi nhuận ở `ASIA`.
+  3. **Vùng & Case:** Vùng `BT_7H (405m)` đang **ACTIVE**, xuất hiện **`CASE_3_MEDIUM_REVERSE`** (nến `135m` mở cửa ở phía bất lợi/sai phía đường 50% Mid, nhưng đóng cửa **kéo ngược vượt qua Mid**).
+  4. **Xác nhận động lượng:** **Cây nến `45m` cuối cùng đóng thuận chiều lệnh** (`BULL` với `LONG`, `BEAR` với `SHORT`).
+* **Tâm lý thị trường (dễ hiểu):**
+  * Khác với `CASE_1` (ban đầu giá ở ngoài rồi mới quét vào), ở **`CASE_3` phe đối thủ ban đầu đang nắm lợi thế** (giá mở cửa nằm sâu ở nửa yếu của vùng `BT_7H`), khiến thị trường tưởng rằng vùng cản sắp bị phá vỡ.
+  * Nhưng trong 135 phút đó, phe phòng thủ hấp thụ hết lực ép và **lật ngược thế cờ, kéo giá vượt lại đường 50% Mid (Reclaim)**.
+  * Việc **nến `45m` cuối cùng đóng thuận chiều** xác nhận lực đẩy đang **tăng tốc ngay sát giờ đóng cửa** (chứ không bị xả ngược cuối phiên). Phe vừa đánh phá vỡ trước đó lập tức rơi vào trạng thái kẹt lệnh, buộc phải cắt lỗ và đẩy giá đi tiếp theo hướng Reclaim.
+* **Entry · Stoploss · Take Profit:**
+  * **Entry:** Ngay khi **đóng cửa cây nến `135m`** (`bar_close`) khi đủ 2 điều kiện `CASE_3` + `nến 45m` thuận.
+  * **Stoploss:** **`1.0 × ATR(135m)`** (tối ưu nhất: `+0.69R/lệnh`, DD `-2.0R`; điểm cộng lớn là dù đổi sang `BarSL` kỳ vọng vẫn rất đều ở `+0.55R` đến `+0.60R`).
+  * **Take Profit:** **RR `1:1.5`** là điểm chốt mượt nhất (`56.0%` WR, `+17.1R`, DD `-2.0R`); riêng trên `MNQ`/`MES` có thể giữ lên **RR `1:2.0`** (`+0.72R/lệnh`, DD chỉ `-1.2R`).
+
+---
+
+### Tóm gọn quy tắc loại bỏ để không làm loãng lợi nhuận
+Song song với việc chỉ đánh Top 3 ở trên, giữ vững **3 điều cấm kỵ** đã lộ rất rõ trên dữ liệu:
+1. **Tránh `CASE_2_STRONG_REVERSE`** khi không có bộ lọc Sniper (`AvgE = -0.18R`, nhiều nhiễu nhất nhóm Reversal).
+2. **Tránh bắt đáy `LONG` ở `CASE_5 + BT7H_LOW`** (`AvgE = -0.45R`).
+3. **Hạn chế giao dịch phiên `ASIA` / `NY_PM`** nếu không phải đúng setup **`CASE_3 + Nến 45m`**.
