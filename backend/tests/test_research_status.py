@@ -1218,3 +1218,102 @@ async def test_stripped_contract_rollover_ledger_schema_fails_closed_degraded(
     assert res["heartbeat"]["warehouse_status"] == "DEGRADED"
     assert res["campaign"]["rolls_completed"] == 0
     assert "contract_rollover_ledger" in (res["heartbeat"]["error"] or "")
+
+
+async def test_pinned_scope_ignores_mismatched_profile_and_policy_spec_sha256(
+    tmp_path: Path,
+) -> None:
+    """Contract: Scope pins to (topstepx, FALSE, profile_id, champion_policy_sha256).
+    Defect caught: Newer live_mode=True or mismatched profile/policy_sha hijacking scope.
+    """
+    wh_dir = tmp_path / "pinned_scope_wh"
+    duckdb_path = _seed_full_warehouse(wh_dir, clean_count=30, include_oct_dec_count=0)
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        conn.execute(
+            "ALTER TABLE evaluation_campaigns "
+            "ADD COLUMN profile_id VARCHAR DEFAULT 'topstep_50k'"
+        )
+        conn.execute(
+            "ALTER TABLE evaluation_campaigns "
+            "ADD COLUMN champion_policy_sha256 VARCHAR DEFAULT 'policy_sha'"
+        )
+        conn.execute(
+            "ALTER TABLE action_outcomes "
+            "ADD COLUMN profile_id VARCHAR DEFAULT 'topstep_50k'"
+        )
+        conn.execute(
+            "ALTER TABLE action_outcomes "
+            "ADD COLUMN policy_spec_sha256 VARCHAR DEFAULT 'policy_sha'"
+        )
+        jan_ts = int(datetime(2027, 1, 20, 10, 0, tzinfo=NY_TZ).timestamp())
+        conn.execute(
+            "INSERT INTO action_outcomes VALUES "
+            "('camp_bt7h_oos_2027q1', 'run_hi', 'live_row', 'CHAMPION_PURE_135M', "
+            "'topstepx', TRUE, ?, 'FILLED', 50.0, 9999999999, 'topstep_50k', 'policy_sha'), "
+            "('camp_bt7h_oos_2027q1', 'run_hi', 'prof_row', 'CHAMPION_PURE_135M', "
+            "'topstepx', FALSE, ?, 'FILLED', 50.0, 9999999999, 'other_prof', 'policy_sha'), "
+            "('camp_bt7h_oos_2027q1', 'run_hi', 'sha_row', 'CHAMPION_PURE_135M', "
+            "'topstepx', FALSE, ?, 'FILLED', 50.0, 9999999999, 'topstep_50k', 'other_sha'), "
+            "('camp_bt7h_oos_2027q1', 'run_hi', 'prov_row', 'CHAMPION_PURE_135M', "
+            "'other', FALSE, ?, 'FILLED', 50.0, 9999999999, 'topstep_50k', 'policy_sha')",
+            [jan_ts, jan_ts, jan_ts, jan_ts],
+        )
+    finally:
+        conn.close()
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+    res = await svc.get_status(force_refresh=True)
+    assert res["heartbeat"]["warehouse_status"] == "OK"
+    assert res["campaign"]["n_groups"] == 30
+    assert res["campaign"]["wins"] == 15
+    assert res["campaign"]["losses"] == 15
+
+
+async def test_missing_dedup_columns_in_action_outcomes_fails_closed_degraded(
+    tmp_path: Path,
+) -> None:
+    """Contract: action_outcomes lacking run_id/created_at_utc fails closed (0/DEGRADED).
+    Defect caught: Non-dedup SQL double-counting duplicate outcomes on stripped schemas.
+    """
+    wh_dir = tmp_path / "no_dedup_wh"
+    duckdb_path = _seed_full_warehouse(wh_dir, clean_count=0, include_oct_dec_count=0)
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        conn.execute("DROP TABLE action_outcomes")
+        conn.execute(
+            "CREATE TABLE action_outcomes ("
+            "campaign_id VARCHAR, opportunity_id VARCHAR, policy_id VARCHAR, "
+            "provider VARCHAR, live_mode BOOLEAN, decision_time_utc BIGINT, "
+            "outcome_status VARCHAR, net_pnl_dollars DOUBLE)"
+        )
+        jan_ts = int(datetime(2027, 1, 20, 10, 0, tzinfo=NY_TZ).timestamp())
+        for _ in range(5):
+            conn.execute(
+                "INSERT INTO action_outcomes VALUES "
+                "('camp_bt7h_oos_2027q1', 'dup_opp', 'CHAMPION_PURE_135M', "
+                "'topstepx', FALSE, ?, 'FILLED', 50.0)",
+                [jan_ts],
+            )
+    finally:
+        conn.close()
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+    res = await svc.get_status(force_refresh=True)
+    assert res["heartbeat"]["warehouse_status"] == "DEGRADED"
+    assert res["campaign"]["n_groups"] == 0
+    assert res["campaign"]["wins"] == 0
+    assert res["campaign"]["losses"] == 0
+    assert "action_outcomes" in (res["heartbeat"]["error"] or "")

@@ -85,6 +85,8 @@ class CleanOOSProgress:
     s01_ready: bool
     wp5b_ready: bool
     wp5c_ready: bool
+    schema_degraded: bool = False
+    schema_error: str | None = None
 
     def ready_milestones(self) -> tuple[str, ...]:
         ready: list[str] = []
@@ -389,9 +391,26 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
         if "evaluation_campaigns" not in tables:
             return None
 
+        camp_cols = {
+            str(r[0])
+            for r in conn.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'main' AND table_name = 'evaluation_campaigns'
+                """
+            ).fetchall()
+        }
+        profile_select = "profile_id" if "profile_id" in camp_cols else "NULL AS profile_id"
+        policy_sha_select = (
+            "champion_policy_sha256"
+            if "champion_policy_sha256" in camp_cols
+            else "NULL AS champion_policy_sha256"
+        )
         camp_row = conn.execute(
-            """
-            SELECT campaign_id, campaign_name, champion_policy_id
+            f"""
+            SELECT campaign_id, campaign_name, champion_policy_id,
+                   {profile_select}, {policy_sha_select}
             FROM evaluation_campaigns
             WHERE status = 'FROZEN'
             ORDER BY
@@ -407,6 +426,8 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
         campaign_id = str(camp_row[0])
         campaign_name = str(camp_row[1])
         champion_policy_id = str(camp_row[2])
+        campaign_profile_id = str(camp_row[3]).strip() if camp_row[3] is not None else ""
+        campaign_policy_sha = str(camp_row[4]).strip() if camp_row[4] is not None else ""
 
         excluded_count = 0
         opp_ids: set[str] = set()
@@ -416,6 +437,8 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
         losses = 0
         campaign_provider = "topstepx"
         campaign_live_mode = False
+        schema_degraded = False
+        schema_error: str | None = None
 
         if "action_outcomes" in tables:
             outcome_cols = {
@@ -431,118 +454,68 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
             has_scope_cols = {"provider", "live_mode"} <= outcome_cols
             has_dedup_cols = {"created_at_utc", "run_id"} <= outcome_cols
 
-            if has_scope_cols:
-                order_cols = (
-                    "ORDER BY created_at_utc DESC, run_id DESC"
-                    if has_dedup_cols
-                    else ""
+            if not has_dedup_cols:
+                schema_degraded = True
+                schema_error = (
+                    "action_outcomes missing required deduplication columns "
+                    "(created_at_utc, run_id)"
                 )
-                scope_row = conn.execute(
-                    f"""
-                    SELECT provider, live_mode
-                    FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                      AND decision_time_utc > ?
-                      AND decision_time_utc <= ?
-                    {order_cols}
-                    LIMIT 1
-                    """,
-                    [
-                        campaign_id,
-                        champion_policy_id,
-                        INSPECTED_OCT_DEC_2026_END_UTC,
-                        MAX_VALID_EPOCH_SEC,
-                    ],
-                ).fetchone()
-                if scope_row is not None:
-                    campaign_provider = str(scope_row[0])
-                    campaign_live_mode = bool(scope_row[1])
-
-            if has_scope_cols and has_dedup_cols:
-                outcome_sql = """
-                    SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
-                    FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                      AND provider = ? AND live_mode = ?
-                      AND decision_time_utc <= ?
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY opportunity_id
-                        ORDER BY created_at_utc DESC, run_id DESC
-                    ) = 1
-                """
-                outcome_params: list[Any] = [
-                    campaign_id,
-                    champion_policy_id,
-                    campaign_provider,
-                    campaign_live_mode,
-                    MAX_VALID_EPOCH_SEC,
-                ]
-            elif has_dedup_cols:
-                outcome_sql = """
-                    SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
-                    FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                      AND decision_time_utc <= ?
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY opportunity_id
-                        ORDER BY created_at_utc DESC, run_id DESC
-                    ) = 1
-                """
-                outcome_params = [campaign_id, champion_policy_id, MAX_VALID_EPOCH_SEC]
-            elif has_scope_cols:
-                outcome_sql = """
-                    SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
-                    FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                      AND provider = ? AND live_mode = ?
-                      AND decision_time_utc <= ?
-                """
-                outcome_params = [
-                    campaign_id,
-                    champion_policy_id,
-                    campaign_provider,
-                    campaign_live_mode,
-                    MAX_VALID_EPOCH_SEC,
-                ]
             else:
-                outcome_sql = """
+                where_parts = ["campaign_id = ?", "policy_id = ?"]
+                outcome_params: list[Any] = [campaign_id, champion_policy_id]
+                if has_scope_cols:
+                    where_parts.append("provider = ?")
+                    where_parts.append("live_mode = ?")
+                    outcome_params.extend([campaign_provider, campaign_live_mode])
+                if "profile_id" in outcome_cols and campaign_profile_id:
+                    where_parts.append("profile_id = ?")
+                    outcome_params.append(campaign_profile_id)
+                if "policy_spec_sha256" in outcome_cols and campaign_policy_sha:
+                    where_parts.append("policy_spec_sha256 = ?")
+                    outcome_params.append(campaign_policy_sha)
+                where_parts.append("decision_time_utc <= ?")
+                outcome_params.append(MAX_VALID_EPOCH_SEC)
+
+                where_sql = " AND ".join(where_parts)
+                outcome_sql = f"""
                     SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
                     FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                      AND decision_time_utc <= ?
+                    WHERE {where_sql}
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY opportunity_id
+                        ORDER BY created_at_utc DESC, run_id DESC
+                    ) = 1
                 """
-                outcome_params = [campaign_id, champion_policy_id, MAX_VALID_EPOCH_SEC]
-
-            outcome_rows = conn.execute(outcome_sql, outcome_params).fetchall()
-            for opp_id, decision_utc_raw, outcome_status, net_pnl in outcome_rows:
-                try:
-                    ts = int(decision_utc_raw)
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if ts <= INSPECTED_OCT_DEC_2026_END_UTC:
-                    if ts >= INSPECTED_OCT_DEC_2026_START_UTC:
-                        excluded_count += 1
-                    continue
-                g_date = globex_trading_date(ts)
-                if g_date is None:
-                    continue
-                opp_ids.add(str(opp_id))
-                globex_dates.add(g_date)
-                iso_weeks.add(globex_iso_week(g_date))
-                if str(outcome_status) in {"FILLED", "FILLED_CLOSED"} and net_pnl is not None:
+                outcome_rows = conn.execute(outcome_sql, outcome_params).fetchall()
+                for opp_id, decision_utc_raw, outcome_status, net_pnl in outcome_rows:
                     try:
-                        pnl_val = float(net_pnl)
+                        ts = int(decision_utc_raw)
                     except (TypeError, ValueError, OverflowError):
                         continue
-                    if not math.isfinite(pnl_val):
+                    if ts <= INSPECTED_OCT_DEC_2026_END_UTC:
+                        if ts >= INSPECTED_OCT_DEC_2026_START_UTC:
+                            excluded_count += 1
                         continue
-                    if pnl_val > 0.0:
-                        wins += 1
-                    else:
-                        losses += 1
+                    g_date = globex_trading_date(ts)
+                    if g_date is None:
+                        continue
+                    opp_ids.add(str(opp_id))
+                    globex_dates.add(g_date)
+                    iso_weeks.add(globex_iso_week(g_date))
+                    if str(outcome_status) in {"FILLED", "FILLED_CLOSED"} and net_pnl is not None:
+                        try:
+                            pnl_val = float(net_pnl)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if not math.isfinite(pnl_val):
+                            continue
+                        if pnl_val > 0.0:
+                            wins += 1
+                        else:
+                            losses += 1
 
         rolls_completed = 0
-        if "contract_rollover_ledger" in tables:
+        if not schema_degraded and "contract_rollover_ledger" in tables:
             roll_row = conn.execute(
                 """
                 WITH latest_rolls AS (
@@ -571,19 +544,22 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
         minority_class_count = min(wins, losses)
 
         s01_ready = (
-            n_groups >= 30
+            (not schema_degraded)
+            and n_groups >= 30
             and active_weeks >= 8
             and globex_days >= 10
             and wins >= 8
             and losses >= 8
         )
         wp5b_ready = (
-            n_groups >= 60
+            (not schema_degraded)
+            and n_groups >= 60
             and active_weeks >= 16
             and minority_class_count >= 15
         )
         wp5c_ready = (
-            n_groups >= 200
+            (not schema_degraded)
+            and n_groups >= 200
             and active_weeks >= 45
             and rolls_completed >= 2
         )
@@ -603,6 +579,8 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
             s01_ready=s01_ready,
             wp5b_ready=wp5b_ready,
             wp5c_ready=wp5c_ready,
+            schema_degraded=schema_degraded,
+            schema_error=schema_error,
         )
     finally:
         conn.close()
@@ -727,6 +705,20 @@ def _run_milestone_alerts_inner(
             duration_sec=round(time.monotonic() - t0, 6),
         )
 
+    if progress.schema_degraded:
+        return MilestoneAlertRunResult(
+            status="SCHEMA_DEGRADED",
+            campaign_id=progress.campaign_id,
+            progress=progress,
+            ready_milestones=(),
+            already_sent_milestones=(),
+            triggered_milestones=(),
+            dispatches=(),
+            errors=(_redact_text(progress.schema_error or "Warehouse schema degraded"),),
+            ledger_path=ledger_path,
+            duration_sec=round(time.monotonic() - t0, 6),
+        )
+
     ready = progress.ready_milestones()
     if cancel_event is not None and cancel_event.is_set():
         return _timeout_result(
@@ -823,49 +815,28 @@ def _run_milestone_alerts_inner(
         eff_toast_sender = toast_sender or _default_toast_sender
         has_telegram = bool(bot_token and chat_id)
         has_toast = toast_sender is not None or _is_windows_toast_supported()
-        remaining_before_claim = deadline - time.monotonic()
-        telegram_can_run = has_telegram and remaining_before_claim > MIN_TELEGRAM_BUDGET_SEC
-        if not has_toast and not telegram_can_run:
-            if has_telegram and remaining_before_claim <= MIN_TELEGRAM_BUDGET_SEC:
-                return _timeout_result(
-                    ledger_path=ledger_path,
-                    t0=t0,
-                    eff_budget=eff_budget,
-                    campaign_id=progress.campaign_id,
-                    progress=progress,
-                    ready_milestones=ready,
-                    already_sent_milestones=already_sent,
-                    detail="Milestone alert stage budget exhausted before dispatch",
-                )
-            return MilestoneAlertRunResult(
-                status="DISPATCH_ERROR",
-                campaign_id=progress.campaign_id,
-                progress=progress,
-                ready_milestones=ready,
-                already_sent_milestones=already_sent,
-                triggered_milestones=(),
-                dispatches=(),
-                errors=("No milestone alert dispatch channels configured or available",),
-                ledger_path=ledger_path,
-                duration_sec=round(time.monotonic() - t0, 6),
-            )
 
-        if cancel_event is not None and cancel_event.is_set():
-            return _timeout_result(
-                ledger_path=ledger_path,
-                t0=t0,
-                eff_budget=eff_budget,
-                campaign_id=progress.campaign_id,
-                progress=progress,
-                ready_milestones=ready,
-                already_sent_milestones=already_sent,
-            )
+        dispatches: list[dict[str, Any]] = []
+        errors: list[str] = []
+        triggered: list[str] = []
+        running_camp_entries: dict[str, Any] = dict(camp_entries)
+        timed_out = False
 
-        # Write-ahead claim-before-send locks in claimed_for_dispatch=True at-most-once
-        # once at least one dispatch channel is usable and within budget (WP4-REL-01).
-        claimed_records: dict[str, dict[str, Any]] = {}
         for milestone in pending:
-            claimed_records[milestone] = {
+            remaining_before = deadline - time.monotonic()
+            if cancel_event is not None and (cancel_event.is_set() or remaining_before <= 0.0):
+                timed_out = True
+                break
+            telegram_can_run = has_telegram and remaining_before > MIN_TELEGRAM_BUDGET_SEC
+            if not has_toast and not telegram_can_run:
+                if has_telegram and remaining_before <= MIN_TELEGRAM_BUDGET_SEC:
+                    timed_out = True
+                else:
+                    errors.append("No milestone alert dispatch channels configured or available")
+                break
+
+            # Claim strictly this single milestone before dispatching it (WP4-REL-01).
+            claim_record = {
                 "milestone": milestone,
                 "campaign_id": progress.campaign_id,
                 "sent_at_utc": ts,
@@ -877,48 +848,38 @@ def _run_milestone_alerts_inner(
                     "windows_toast": {"status": "CLAIMED_PENDING"},
                 },
             }
-
-        claimed_camp = {**camp_entries, **claimed_records}
-        claimed_ledger = {
-            "schema_version": LEDGER_SCHEMA_VERSION,
-            "campaigns": {
-                **ledger["campaigns"],
-                progress.campaign_id: claimed_camp,
-            },
-        }
-        try:
-            ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_json(ledger_path, claimed_ledger)
-        except Exception as exc:
-            return MilestoneAlertRunResult(
-                status="LEDGER_ERROR",
-                campaign_id=progress.campaign_id,
-                progress=progress,
-                ready_milestones=ready,
-                already_sent_milestones=already_sent,
-                triggered_milestones=(),
-                dispatches=(),
-                errors=(_redact_text(f"Atomic ledger claim failed: {exc}", bot_token, chat_id),),
-                ledger_path=ledger_path,
-                duration_sec=round(time.monotonic() - t0, 6),
-            )
-
-        dispatches: list[dict[str, Any]] = []
-        errors: list[str] = []
-        triggered: list[str] = []
-        updated_records: dict[str, dict[str, Any]] = dict(claimed_records)
-
-        for milestone in pending:
-            if cancel_event is not None and cancel_event.is_set():
-                return _timeout_result(
-                    ledger_path=ledger_path,
-                    t0=t0,
-                    eff_budget=eff_budget,
+            running_camp_entries = {**running_camp_entries, milestone: claim_record}
+            claimed_ledger = {
+                "schema_version": LEDGER_SCHEMA_VERSION,
+                "campaigns": {
+                    **ledger["campaigns"],
+                    progress.campaign_id: running_camp_entries,
+                },
+            }
+            try:
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(ledger_path, claimed_ledger)
+            except Exception as exc:
+                return MilestoneAlertRunResult(
+                    status="LEDGER_ERROR",
                     campaign_id=progress.campaign_id,
                     progress=progress,
                     ready_milestones=ready,
                     already_sent_milestones=already_sent,
+                    triggered_milestones=tuple(triggered),
+                    dispatches=tuple(dispatches),
+                    errors=(
+                        *errors,
+                        _redact_text(f"Atomic ledger claim failed: {exc}", bot_token, chat_id),
+                    ),
+                    ledger_path=ledger_path,
+                    duration_sec=round(time.monotonic() - t0, 6),
                 )
+
+            if cancel_event is not None and cancel_event.is_set():
+                timed_out = True
+                break
+
             title, body = _format_milestone_message(milestone, progress)
             remaining = deadline - time.monotonic()
             if remaining <= MIN_TELEGRAM_BUDGET_SEC:
@@ -946,15 +907,8 @@ def _run_milestone_alerts_inner(
                         detail=_redact_text(str(exc), bot_token, chat_id),
                     )
             if cancel_event is not None and cancel_event.is_set():
-                return _timeout_result(
-                    ledger_path=ledger_path,
-                    t0=t0,
-                    eff_budget=eff_budget,
-                    campaign_id=progress.campaign_id,
-                    progress=progress,
-                    ready_milestones=ready,
-                    already_sent_milestones=already_sent,
-                )
+                timed_out = True
+                break
             try:
                 toast_res = eff_toast_sender(title, body)
             except Exception as exc:
@@ -1009,37 +963,46 @@ def _run_milestone_alerts_inner(
             )
             if sent_any:
                 triggered.append(milestone)
-            updated_records[milestone] = {
-                **claimed_records[milestone],
+            updated_record = {
+                **claim_record,
                 "claimed_for_dispatch": True,
                 "delivered": bool(sent_any),
                 "channels": channels_payload,
             }
+            running_camp_entries = {**running_camp_entries, milestone: updated_record}
 
-        if cancel_event is not None and cancel_event.is_set():
-            return _timeout_result(
-                ledger_path=ledger_path,
-                t0=t0,
-                eff_budget=eff_budget,
+            if cancel_event is not None and cancel_event.is_set():
+                timed_out = True
+                break
+
+            # Best-effort per-milestone channel outcome & delivered-flag update
+            try:
+                final_ledger = {
+                    "schema_version": LEDGER_SCHEMA_VERSION,
+                    "campaigns": {
+                        **ledger["campaigns"],
+                        progress.campaign_id: running_camp_entries,
+                    },
+                }
+                _atomic_write_json(ledger_path, final_ledger)
+            except Exception as exc:
+                errors.append(
+                    _redact_text(f"Post-dispatch ledger update failed: {exc}", bot_token, chat_id)
+                )
+
+        if timed_out:
+            timeout_err = f"Milestone alert stage exceeded {eff_budget:.2f}s wall-clock budget"
+            return MilestoneAlertRunResult(
+                status="TIMEOUT_BUDGET_EXCEEDED",
                 campaign_id=progress.campaign_id,
                 progress=progress,
                 ready_milestones=ready,
                 already_sent_milestones=already_sent,
-            )
-
-        # Best-effort channel outcome & delivered-flag update after write-ahead claim
-        try:
-            final_ledger = {
-                "schema_version": LEDGER_SCHEMA_VERSION,
-                "campaigns": {
-                    **ledger["campaigns"],
-                    progress.campaign_id: {**camp_entries, **updated_records},
-                },
-            }
-            _atomic_write_json(ledger_path, final_ledger)
-        except Exception as exc:
-            errors.append(
-                _redact_text(f"Post-dispatch ledger update failed: {exc}", bot_token, chat_id)
+                triggered_milestones=tuple(triggered),
+                dispatches=tuple(dispatches),
+                errors=tuple(errors) if errors else (timeout_err,),
+                ledger_path=ledger_path,
+                duration_sec=round(time.monotonic() - t0, 6),
             )
 
         if triggered and not errors:

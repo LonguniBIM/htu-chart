@@ -948,3 +948,169 @@ def test_toast_subprocess_env_scrubs_secrets(monkeypatch: pytest.MonkeyPatch) ->
     assert clean_env["NON_SENSITIVE_VAR"] == "keep_me"
     assert clean_env["BT7H_TOAST_TITLE"] == "Alert Title"
     assert clean_env["BT7H_TOAST_BODY"] == "Alert Body"
+
+
+def test_per_milestone_claim_does_not_claim_second_milestone_on_timeout(tmp_path: Path) -> None:
+    """Contract: Per-milestone claiming leaves unattempted milestones unclaimed on timeout so the next run dispatches them cleanly.
+    Defect caught: Batch-claiming all pending milestones before loop permanently swallowing WP5B_READY after S01_READY timeout.
+    """
+    cfg = _make_cfg(tmp_path)
+    # 60 clean groups spanning >=16 weeks with 30 wins / 30 losses -> both S01_READY and WP5B_READY ready
+    outcomes = _build_clean_outcomes(60, start_day=date(2027, 1, 5), day_step=2, wins_count=30)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    tg_calls: list[str] = []
+    toast_calls: list[str] = []
+
+    def slow_first_tg(_tok: str, _chat: str, text: str, _url: str) -> ChannelDispatchOutcome:
+        tg_calls.append(text)
+        if len(tg_calls) == 1:
+            # Delay inside milestone 1 dispatch so stage_budget_sec expires before milestone 2
+            time.sleep(0.18)
+        return ChannelDispatchOutcome("telegram", "SENT", "ok")
+
+    def toast_sender(title: str, _body: str) -> ChannelDispatchOutcome:
+        toast_calls.append(title)
+        return ChannelDispatchOutcome("windows_toast", "DISPATCHED_ASYNC", "ok")
+
+    r1 = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=slow_first_tg,
+        toast_sender=toast_sender,
+        stage_budget_sec=0.14,
+    )
+    # Wait briefly for Run 1 daemon thread to abort cleanly and release lock
+    time.sleep(0.12)
+
+    assert r1.status == "TIMEOUT_BUDGET_EXCEEDED"
+    ledger_path = cfg.ops_dir / "milestone_alerts_sent.json"
+    assert ledger_path.is_file()
+    camp1 = json.loads(ledger_path.read_text(encoding="utf-8"))["campaigns"]["camp_bt7h_oos_2027q1"]
+    assert camp1["S01_READY"]["claimed_for_dispatch"] is True
+    assert "WP5B_READY" not in camp1
+
+    # Run 2 within full budget MUST skip S01_READY and dispatch WP5B_READY cleanly
+    r2 = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=slow_first_tg,
+        toast_sender=toast_sender,
+        stage_budget_sec=0.85,
+    )
+    assert r2.status == "ALERTED"
+    assert r2.triggered_milestones == ("WP5B_READY",)
+    assert len(tg_calls) == 2
+    camp2 = json.loads(ledger_path.read_text(encoding="utf-8"))["campaigns"]["camp_bt7h_oos_2027q1"]
+    assert camp2["WP5B_READY"]["delivered"] is True
+
+
+def test_pinned_scope_ignores_live_mode_and_mismatched_profile_or_policy_sha(tmp_path: Path) -> None:
+    """Contract: Frozen campaign scope is pinned deterministically to (topstepx, FALSE, profile_id, champion_policy_sha256).
+    Defect caught: Newer live_mode=True or mismatched profile_id/policy_spec_sha256 row hijacking campaign scope or counts.
+    """
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        ts = int(datetime(2027, 1, 20, 10, 0, tzinfo=NY_TZ).timestamp())
+        conn.execute(
+            """
+            INSERT INTO action_outcomes (
+                campaign_id, run_id, opportunity_id, event_id, policy_id, policy_spec_sha256,
+                profile_id, provider, live_mode, contract_id, timeframe, source_kind,
+                root_symbol, entry_timeframe, rr_target, trade_direction, anchor_policy,
+                decision_time_utc, order_eligible_utc, processing_delay_sec,
+                effective_flatten_utc, sizing_ref_price, modeled_entry_fill, modeled_sl_price,
+                sl_ticks, modeled_fill_to_stop_ticks, one_c_modeled_risk_dollars, qty,
+                initial_modeled_risk_dollars, net_pnl_dollars, net_r_deployed,
+                outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc
+            )
+            VALUES
+                ('camp_bt7h_oos_2027q1', 'run_hi', 'opp_live', 'evt_1', 'CHAMPION_PURE_135M', 'policy_sha',
+                 'topstep_50k', 'topstepx', TRUE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 50.0, 1.0, 'FILLED', 'TARGET', FALSE, 9999999999),
+                ('camp_bt7h_oos_2027q1', 'run_hi', 'opp_prof', 'evt_2', 'CHAMPION_PURE_135M', 'policy_sha',
+                 'other_profile', 'topstepx', FALSE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 50.0, 1.0, 'FILLED', 'TARGET', FALSE, 9999999999),
+                ('camp_bt7h_oos_2027q1', 'run_hi', 'opp_sha', 'evt_3', 'CHAMPION_PURE_135M', 'other_sha',
+                 'topstep_50k', 'topstepx', FALSE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 50.0, 1.0, 'FILLED', 'TARGET', FALSE, 9999999999),
+                ('camp_bt7h_oos_2027q1', 'run_hi', 'opp_prov', 'evt_4', 'CHAMPION_PURE_135M', 'policy_sha',
+                 'topstep_50k', 'other', FALSE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 50.0, 1.0, 'FILLED', 'TARGET', FALSE, 9999999999)
+            """,
+            [ts, ts, ts + 3600, ts, ts, ts + 3600, ts, ts, ts + 3600, ts, ts, ts + 3600],
+        )
+    finally:
+        conn.close()
+
+    progress = ma.compute_clean_oos_progress(cfg.duckdb_path)
+    assert progress is not None
+    assert progress.n_groups == 30
+    assert progress.wins == 15
+    assert progress.losses == 15
+
+
+def test_missing_action_outcomes_dedup_cols_fails_closed_schema_degraded(tmp_path: Path) -> None:
+    """Contract: action_outcomes lacking run_id/created_at_utc fails closed with SCHEMA_DEGRADED and 0 alerts.
+    Defect caught: Non-deduplicated fallback SQL double-counting duplicate rows to fire spurious milestone alerts.
+    """
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        conn.execute("DROP TABLE action_outcomes")
+        conn.execute(
+            """
+            CREATE TABLE action_outcomes (
+                campaign_id VARCHAR NOT NULL,
+                opportunity_id VARCHAR NOT NULL,
+                policy_id VARCHAR NOT NULL,
+                provider VARCHAR NOT NULL,
+                live_mode BOOLEAN NOT NULL,
+                decision_time_utc BIGINT NOT NULL,
+                outcome_status VARCHAR NOT NULL,
+                net_pnl_dollars DOUBLE
+            )
+            """
+        )
+        ts = int(datetime(2027, 1, 5, 10, 0, tzinfo=NY_TZ).timestamp())
+        for dup in range(35):
+            conn.execute(
+                "INSERT INTO action_outcomes VALUES "
+                "('camp_bt7h_oos_2027q1', 'same_opp', 'CHAMPION_PURE_135M', "
+                "'topstepx', FALSE, ?, 'FILLED', 50.0)",
+                [ts + dup * 86400],
+            )
+    finally:
+        conn.close()
+
+    progress = ma.compute_clean_oos_progress(cfg.duckdb_path)
+    assert progress is not None
+    assert progress.schema_degraded is True
+    assert progress.n_groups == 0
+    assert progress.wins == 0
+    assert progress.losses == 0
+
+    tg_calls: list[str] = []
+    res = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=lambda _t, _c, txt, _u: (
+            tg_calls.append(txt) or ChannelDispatchOutcome("telegram", "SENT", "ok")
+        ),
+        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SENT", "ok"),
+    )
+    assert res.status == "SCHEMA_DEGRADED"
+    assert res.triggered_milestones == ()
+    assert tg_calls == []
+    assert not (cfg.ops_dir / "milestone_alerts_sent.json").exists()

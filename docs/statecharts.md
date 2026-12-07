@@ -391,13 +391,15 @@ stateDiagram-v2
     [*] --> SKIPPED: "daily_sync did not finish COMPLETED"
     [*] --> EVALUATING: "Stage 5 runs after local_sync/mirror/gdrive COMPLETED"
     EVALUATING --> NO_ACTIVE_CAMPAIGN: "warehouse.duckdb missing or no FROZEN campaign"
+    EVALUATING --> SCHEMA_DEGRADED: "action_outcomes missing deduplication columns (0 alerts fired)"
     EVALUATING --> NO_NEW_MILESTONES: "All reached milestones already in milestone_alerts_sent.json (<1s)"
-    EVALUATING --> DISPATCHING: "Acquire milestone_alerts.lock -> write-ahead claim in milestone_alerts_sent.json -> dispatch"
-    DISPATCHING --> ALERTED: "At least one channel SENT -> best-effort channel status update"
+    EVALUATING --> DISPATCHING: "Acquire milestone_alerts.lock -> per-milestone claim (claimed_for_dispatch=true) -> dispatch"
+    DISPATCHING --> ALERTED: "At least one channel SENT -> per-milestone outcome update"
     DISPATCHING --> DISPATCH_ERROR: "No usable channel (no claim) or all attempted channels failed after claimed_for_dispatch=true"
     DISPATCHING --> TIMEOUT_BUDGET_EXCEEDED: "0.85s whole-stage budget exceeded -> cancel_event aborts lock/claim/toast"
     DISPATCHING --> LEDGER_ERROR: "Write-ahead _atomic_write_json fails -> 0 dispatches & prior ledger intact"
     NO_ACTIVE_CAMPAIGN --> [*]
+    SCHEMA_DEGRADED --> [*]
     NO_NEW_MILESTONES --> [*]
     ALERTED --> [*]
     DISPATCH_ERROR --> [*]

@@ -318,36 +318,24 @@ def _empty_evaluations_payload() -> dict[str, Any]:
     }
 
 
-def _outcome_query_sql(*, has_scope: bool, has_dedup: bool, has_exit_bar: bool) -> str:
-    if has_scope and has_dedup:
-        if has_exit_bar:
-            return """
-                WITH deduped AS (
-                    SELECT opportunity_id, decision_time_utc,
-                           exit_bar_utc, outcome_status, net_pnl_dollars
-                    FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                      AND provider = ? AND live_mode = ?
-                      AND decision_time_utc <= ?
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY opportunity_id
-                        ORDER BY created_at_utc DESC, run_id DESC
-                    ) = 1
-                )
-                SELECT opportunity_id, decision_time_utc, exit_bar_utc,
-                       outcome_status, net_pnl_dollars
-                FROM deduped
-                ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
-                         decision_time_utc ASC
-            """
-        return """
+def _outcome_query_sql(
+    *,
+    has_scope: bool,
+    has_exit_bar: bool,
+    filter_profile: bool,
+    filter_policy_sha: bool,
+) -> str:
+    """Return a static deduplicated action_outcomes SQL query matching schema columns."""
+    scope_key = (has_scope, has_exit_bar, filter_profile, filter_policy_sha)
+    queries: dict[tuple[bool, bool, bool, bool], str] = {
+        (True, True, True, True): """
             WITH deduped AS (
                 SELECT opportunity_id, decision_time_utc,
-                       CAST(NULL AS BIGINT) AS exit_bar_utc,
-                       outcome_status, net_pnl_dollars
+                       exit_bar_utc, outcome_status, net_pnl_dollars
                 FROM action_outcomes
                 WHERE campaign_id = ? AND policy_id = ?
                   AND provider = ? AND live_mode = ?
+                  AND profile_id = ? AND policy_spec_sha256 = ?
                   AND decision_time_utc <= ?
                 QUALIFY ROW_NUMBER() OVER (
                     PARTITION BY opportunity_id
@@ -357,87 +345,299 @@ def _outcome_query_sql(*, has_scope: bool, has_dedup: bool, has_exit_bar: bool) 
             SELECT opportunity_id, decision_time_utc, exit_bar_utc,
                    outcome_status, net_pnl_dollars
             FROM deduped
-            ORDER BY decision_time_utc ASC
-        """
-    if has_dedup:
-        if has_exit_bar:
-            return """
-                WITH deduped AS (
-                    SELECT opportunity_id, decision_time_utc,
-                           exit_bar_utc, outcome_status, net_pnl_dollars
-                    FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                      AND decision_time_utc <= ?
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY opportunity_id
-                        ORDER BY created_at_utc DESC, run_id DESC
-                    ) = 1
-                )
-                SELECT opportunity_id, decision_time_utc, exit_bar_utc,
-                       outcome_status, net_pnl_dollars
-                FROM deduped
-                ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
-                         decision_time_utc ASC
-            """
-        return """
-            WITH deduped AS (
-                SELECT opportunity_id, decision_time_utc,
-                       CAST(NULL AS BIGINT) AS exit_bar_utc,
-                       outcome_status, net_pnl_dollars
-                FROM action_outcomes
-                WHERE campaign_id = ? AND policy_id = ?
-                  AND decision_time_utc <= ?
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY opportunity_id
-                    ORDER BY created_at_utc DESC, run_id DESC
-                ) = 1
-            )
-            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
-                   outcome_status, net_pnl_dollars
-            FROM deduped
-            ORDER BY decision_time_utc ASC
-        """
-    if has_scope:
-        if has_exit_bar:
-            return """
-                SELECT opportunity_id, decision_time_utc, exit_bar_utc,
-                       outcome_status, net_pnl_dollars
-                FROM action_outcomes
-                WHERE campaign_id = ? AND policy_id = ?
-                  AND provider = ? AND live_mode = ?
-                  AND decision_time_utc <= ?
-                ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
-                         decision_time_utc ASC
-            """
-        return """
-            SELECT opportunity_id, decision_time_utc,
-                   CAST(NULL AS BIGINT) AS exit_bar_utc,
-                   outcome_status, net_pnl_dollars
-            FROM action_outcomes
-            WHERE campaign_id = ? AND policy_id = ?
-              AND provider = ? AND live_mode = ?
-              AND decision_time_utc <= ?
-            ORDER BY decision_time_utc ASC
-        """
-    if has_exit_bar:
-        return """
-            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
-                   outcome_status, net_pnl_dollars
-            FROM action_outcomes
-            WHERE campaign_id = ? AND policy_id = ?
-              AND decision_time_utc <= ?
             ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
                      decision_time_utc ASC
-        """
-    return """
-        SELECT opportunity_id, decision_time_utc,
-               CAST(NULL AS BIGINT) AS exit_bar_utc,
-               outcome_status, net_pnl_dollars
-        FROM action_outcomes
-        WHERE campaign_id = ? AND policy_id = ?
-          AND decision_time_utc <= ?
-        ORDER BY decision_time_utc ASC
-    """
+        """,
+        (True, True, True, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       exit_bar_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND profile_id = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """,
+        (True, True, False, True): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       exit_bar_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND policy_spec_sha256 = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """,
+        (True, True, False, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       exit_bar_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """,
+        (True, False, True, True): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND profile_id = ? AND policy_spec_sha256 = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+        (True, False, True, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND profile_id = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+        (True, False, False, True): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND policy_spec_sha256 = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+        (True, False, False, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+        (False, True, True, True): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       exit_bar_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND profile_id = ? AND policy_spec_sha256 = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """,
+        (False, True, True, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       exit_bar_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND profile_id = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """,
+        (False, True, False, True): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       exit_bar_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND policy_spec_sha256 = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """,
+        (False, True, False, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       exit_bar_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """,
+        (False, False, True, True): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND profile_id = ? AND policy_spec_sha256 = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+        (False, False, True, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND profile_id = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+        (False, False, False, True): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND policy_spec_sha256 = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+        (False, False, False, False): """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """,
+    }
+    return queries[scope_key]
 
 
 class ResearchStatusService:
@@ -861,20 +1061,50 @@ class ResearchStatusService:
                     db_active_gen = str(gen_row[0])
 
             camp_row = None
+            campaign_profile_id = ""
+            campaign_policy_sha = ""
             if "evaluation_campaigns" in tables:
-                camp_row = conn.execute(
+                camp_cols = {
+                    str(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'main'
+                          AND table_name = 'evaluation_campaigns'
+                        """
+                    ).fetchall()
+                }
+                if {"profile_id", "champion_policy_sha256"} <= camp_cols:
+                    camp_sql = """
+                        SELECT campaign_id, campaign_name, status, champion_policy_id,
+                               eligibility_policy_sha256, excluded_windows_json,
+                               profile_id, champion_policy_sha256
+                        FROM evaluation_campaigns
+                        WHERE status = 'FROZEN'
+                        ORDER BY
+                            (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
+                            frozen_at_utc DESC NULLS LAST,
+                            created_at_utc DESC
+                        LIMIT 1
                     """
-                    SELECT campaign_id, campaign_name, status, champion_policy_id,
-                           eligibility_policy_sha256, excluded_windows_json
-                    FROM evaluation_campaigns
-                    WHERE status = 'FROZEN'
-                    ORDER BY
-                        (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
-                        frozen_at_utc DESC NULLS LAST,
-                        created_at_utc DESC
-                    LIMIT 1
+                else:
+                    camp_sql = """
+                        SELECT campaign_id, campaign_name, status, champion_policy_id,
+                               eligibility_policy_sha256, excluded_windows_json,
+                               NULL AS profile_id, NULL AS champion_policy_sha256
+                        FROM evaluation_campaigns
+                        WHERE status = 'FROZEN'
+                        ORDER BY
+                            (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
+                            frozen_at_utc DESC NULLS LAST,
+                            created_at_utc DESC
+                        LIMIT 1
                     """
-                ).fetchone()
+                camp_row = conn.execute(camp_sql).fetchone()
+                if camp_row is not None:
+                    campaign_profile_id = str(camp_row[6]).strip() if camp_row[6] else ""
+                    campaign_policy_sha = str(camp_row[7]).strip() if camp_row[7] else ""
 
             campaign_id = str(camp_row[0]) if camp_row is not None else None
             champion_policy_id = str(camp_row[3]) if camp_row is not None else None
@@ -898,57 +1128,35 @@ class ResearchStatusService:
                 has_scope_cols = {"provider", "live_mode"} <= outcome_cols
                 has_dedup_cols = {"created_at_utc", "run_id"} <= outcome_cols
                 has_exit_bar = "exit_bar_utc" in outcome_cols
+                filter_profile = ("profile_id" in outcome_cols) and bool(campaign_profile_id)
+                filter_policy_sha = (
+                    "policy_spec_sha256" in outcome_cols
+                ) and bool(campaign_policy_sha)
 
-                if has_scope_cols:
-                    if has_dedup_cols:
-                        scope_sql = """
-                            SELECT provider, live_mode
-                            FROM action_outcomes
-                            WHERE campaign_id = ? AND policy_id = ?
-                              AND decision_time_utc > ?
-                              AND decision_time_utc <= ?
-                            ORDER BY created_at_utc DESC, run_id DESC
-                            LIMIT 1
-                        """
-                    else:
-                        scope_sql = """
-                            SELECT provider, live_mode
-                            FROM action_outcomes
-                            WHERE campaign_id = ? AND policy_id = ?
-                              AND decision_time_utc > ?
-                              AND decision_time_utc <= ?
-                            LIMIT 1
-                        """
-                    scope_row = conn.execute(
-                        scope_sql,
-                        [
-                            campaign_id,
-                            champion_policy_id,
-                            INSPECTED_OCT_DEC_2026_END_UTC,
-                            MAX_VALID_TS_UTC,
-                        ],
-                    ).fetchone()
-                    if scope_row is not None:
-                        campaign_provider = str(scope_row[0])
-                        campaign_live_mode = bool(scope_row[1])
-
-                outcome_sql = _outcome_query_sql(
-                    has_scope=has_scope_cols,
-                    has_dedup=has_dedup_cols,
-                    has_exit_bar=has_exit_bar,
-                )
-                if has_scope_cols:
-                    outcome_params: list[Any] = [
-                        campaign_id,
-                        champion_policy_id,
-                        campaign_provider,
-                        campaign_live_mode,
-                        MAX_VALID_TS_UTC,
-                    ]
+                if not has_dedup_cols:
+                    outcome_rows = []
+                    schema_degraded = True
+                    schema_errors.append(
+                        "action_outcomes missing required deduplication columns "
+                        "(created_at_utc, run_id)"
+                    )
                 else:
-                    outcome_params = [campaign_id, champion_policy_id, MAX_VALID_TS_UTC]
+                    outcome_sql = _outcome_query_sql(
+                        has_scope=has_scope_cols,
+                        has_exit_bar=has_exit_bar,
+                        filter_profile=filter_profile,
+                        filter_policy_sha=filter_policy_sha,
+                    )
+                    outcome_params: list[Any] = [campaign_id, champion_policy_id]
+                    if has_scope_cols:
+                        outcome_params.extend([campaign_provider, campaign_live_mode])
+                    if filter_profile:
+                        outcome_params.append(campaign_profile_id)
+                    if filter_policy_sha:
+                        outcome_params.append(campaign_policy_sha)
+                    outcome_params.append(MAX_VALID_TS_UTC)
 
-                outcome_rows = conn.execute(outcome_sql, outcome_params).fetchall()
+                    outcome_rows = conn.execute(outcome_sql, outcome_params).fetchall()
 
             rolls_completed = 0
             if "contract_rollover_ledger" in tables:
