@@ -14385,7 +14385,7 @@ def test_g4_fix3_disk_scan_excludes_usage_mismatch_blocked_report(tmp_path: Path
     }
     (run1_dir / "consolidated-review.json").write_text(json.dumps(report), encoding="utf-8")
 
-    # Also test lowercase/space variant and presence of .review-attempt.lock
+    # Also test no-reason variant and presence of .review-attempt.lock
     run2_dir = attempts_dir / "run2"
     run2_dir.mkdir(parents=True, exist_ok=True)
     (run2_dir / ".review-attempt.lock").write_text(
@@ -14396,7 +14396,7 @@ def test_g4_fix3_disk_scan_excludes_usage_mismatch_blocked_report(tmp_path: Path
             {
                 "revision_sha": sha1,
                 "review_gate_status": "BLOCKED",
-                "errors": ["Halted due to Usage Semantics Mismatch on conv-1."],
+                "errors": ["PAUSED_USAGE_SEMANTICS_MISMATCH during G4 billing."],
             }
         ),
         encoding="utf-8",
@@ -14431,6 +14431,69 @@ def test_g4_fix3_disk_scan_still_counts_regular_blocked_report(tmp_path: Path) -
     assert len(union["round_dirs"]) == 1
     assert union["total_rounds"] == 1
     assert union["sha_count"] == 1
+
+
+def test_g4_fix4_reviewer_summary_blocked_still_counted(tmp_path: Path) -> None:
+    """P2-001: Reviewer-authored BLOCKED text mentioning usage semantics must still count as 1 round."""
+    from harness.scripts import task_runner
+
+    attempts_dir = tmp_path / "attempts"
+    run1_dir = attempts_dir / "run1"
+    run1_dir.mkdir(parents=True, exist_ok=True)
+    sha1 = "c" * 40
+    report = {
+        "revision_sha": sha1,
+        "review_gate_status": "BLOCKED",
+        "errors": [
+            "Pass 1 reported BLOCKED: usage semantics mismatch in diff",
+        ],
+    }
+    (run1_dir / "consolidated-review.json").write_text(json.dumps(report), encoding="utf-8")
+
+    tracker = task_runner.load_g4_tracker(tmp_path / "g4-tracker.json", task_id="T-FIX4-REVIEWER-BLK")
+    union = task_runner.collect_g4_attempt_union([attempts_dir], tracker, candidate_sha=sha1)
+    assert len(union["round_dirs"]) == 1
+    assert union["total_rounds"] == 1
+    assert union["sha_count"] == 1
+    norm_run1 = task_runner._norm_attempt_dir(run1_dir)
+    assert union["sha_statuses"].get(norm_run1) == "BLOCKED"
+
+
+def test_g4_fix4_seeded_tracker_entry_excluded_on_usage_mismatch(tmp_path: Path) -> None:
+    """P1-002 & P2-002: Legacy seeded_from_fs=True BLOCKED entry is excluded when disk report is a billing pause."""
+    from harness.scripts import task_runner
+
+    attempts_dir = tmp_path / "attempts"
+    run1_dir = attempts_dir / "run1"
+    run1_dir.mkdir(parents=True, exist_ok=True)
+    sha1 = "d" * 40
+    report = {
+        "revision_sha": sha1,
+        "review_gate_status": "BLOCKED",
+        "errors": [
+            "PAUSED_USAGE_SEMANTICS_MISMATCH during G4 billing: usage semantics 4-tuple changed.",
+        ],
+    }
+    (run1_dir / "consolidated-review.json").write_text(json.dumps(report), encoding="utf-8")
+
+    tracker_path = tmp_path / "g4-tracker.json"
+    tracker = task_runner.load_g4_tracker(tracker_path, task_id="T-FIX4-SEEDED-MISMATCH")
+    norm_run1 = task_runner._norm_attempt_dir(run1_dir)
+    tracker["completed_attempts"][norm_run1] = {
+        "candidate_sha": sha1,
+        "status": "BLOCKED",
+        "completed_at_utc": "2026-12-07T00:00:00+00:00",
+        "seeded_from_fs": True,
+    }
+    task_runner.save_g4_tracker(tracker_path, tracker)
+
+    union = task_runner.collect_g4_attempt_union([attempts_dir], tracker, candidate_sha=sha1)
+    assert len(union["round_dirs"]) == 0
+    assert union["total_rounds"] == 0
+    assert union["sha_count"] == 0
+    assert len(union["sha_dirs"]) == 0
+    assert union["discovered_entries"] == {}
+
 
 
 

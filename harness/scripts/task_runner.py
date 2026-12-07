@@ -231,8 +231,7 @@ def _is_usage_mismatch_blocked_report(rev_data: dict[str, Any] | None) -> bool:
     for err in raw_errors:
         if not isinstance(err, str):
             continue
-        low = err.lower()
-        if "paused_usage_semantics_mismatch" in low or "usage semantics mismatch" in low:
+        if err.strip().startswith("PAUSED_USAGE_SEMANTICS_MISMATCH during G4 billing"):
             return True
     return False
 
@@ -249,6 +248,7 @@ def collect_g4_attempt_union(
     sha_dirs: set[str] = set()
     sha_statuses: dict[str, str] = {}
     discovered_entries: dict[str, dict[str, Any]] = {}
+    excluded_usage_mismatch_dirs: set[str] = set()
     completed_statuses = {"PASSED", "CHANGES_REQUESTED", "BLOCKED"}
 
     for raw_dir in attempts_dirs:
@@ -273,10 +273,11 @@ def collect_g4_attempt_union(
                 and reclaimed_data.get("stage") == "PRE_DISPATCH"
             ):
                 continue
+            norm_dir = _norm_attempt_dir(child)
             if _is_usage_mismatch_blocked_report(rev_data):
+                excluded_usage_mismatch_dirs.add(norm_dir)
                 continue
 
-            norm_dir = _norm_attempt_dir(child)
             status_str = ""
             lock_sha = lock_data.get("candidate_sha") if lock_data is not None else None
             rev_sha = rev_data.get("revision_sha") if rev_data is not None else None
@@ -320,6 +321,8 @@ def collect_g4_attempt_union(
                 if not isinstance(entry, dict):
                     continue
                 norm_dir = _norm_attempt_dir(raw_out)
+                if norm_dir in excluded_usage_mismatch_dirs:
+                    continue
                 st = str(entry.get("status") or "")
                 if st in completed_statuses or st == "IN_PROGRESS":
                     round_dirs.add(norm_dir)
@@ -341,6 +344,8 @@ def collect_g4_attempt_union(
                     continue
                 raw_out = entry.get("out_dir")
                 norm_dir = _norm_attempt_dir(raw_out) if raw_out else f"attempt:{res_id}"
+                if raw_out and norm_dir in excluded_usage_mismatch_dirs:
+                    continue
                 st = str(entry.get("status") or "")
                 if st in completed_statuses:
                     round_dirs.add(norm_dir)

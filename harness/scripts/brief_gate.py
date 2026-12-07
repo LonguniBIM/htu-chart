@@ -63,10 +63,12 @@ MATRIX_NOT_APPLICABLE_RE = re.compile(r"\bNOT_APPLICABLE\b", re.IGNORECASE)
 MATRIX_NOT_APPLICABLE_COLON_RE = re.compile(r"\s*:")
 MATRIX_NEXT_DIRECTIVE_PREFIX_RE = re.compile(
     r"(?:"
-    r"(?:\b(?:touches_persistence|persistence|touches_concurrency_or_ws|concurrency|"
-    r"websocket|ws|touches_session_calendar|session[_\s-]*calendar|session|calendar)\b"
-    r"|[/&`])"
-    r"[\s`]*)+$",
+    r"(?:(?:(?<![A-Za-z0-9_])|(?<=[*_~`]))"
+    r"(?:touches_persistence|persistence|touches_concurrency_or_ws|concurrency|"
+    r"websocket|ws|touches_session_calendar|session[_\s-]*calendar|session|calendar)"
+    r"(?:(?![A-Za-z0-9_])|(?=[*_~`]))"
+    r"|[/&`*_~])"
+    r"[\s`*_~]*)+$",
     re.IGNORECASE,
 )
 MATRIX_RISK_KEYWORDS: dict[str, re.Pattern[str]] = {
@@ -706,7 +708,7 @@ def _extract_not_applicable_reasons(text: str) -> list[str | None]:
             if re.match(r"^[\s`]*[;|,]", raw_seg):
                 reasons.append("")
                 continue
-            seg = re.sub(r"[\s(\[`]+$", "", raw_seg)
+            seg = re.sub(r"[\s(\[`*_~]+$", "", raw_seg)
             seg = MATRIX_NEXT_DIRECTIVE_PREFIX_RE.sub("", seg)
             seg = re.sub(r"[\s;,|`]+$", "", seg)
             reason = _strip_backticks(seg).strip()

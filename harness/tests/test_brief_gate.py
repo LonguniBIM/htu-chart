@@ -1108,4 +1108,103 @@ def test_g4_fix3_multi_directive_not_applicable_no_reason_borrowing(tmp_path: Pa
     ) == []
 
 
+def test_g4_fix4_multi_directive_markdown_dimension_label_no_reason_borrowing(
+    tmp_path: Path,
+) -> None:
+    """P1-001 & P2-003: Markdown-wrapped trailing dimension labels must not mask empty/punctuation reasons."""
+    base_sha = _init_git_repo(
+        tmp_path,
+        extra_files={
+            "backend/app/ws_hub.py": "def ping() -> int:\n    return 1\n",
+            "backend/app/session_calendar.py": "def cal() -> int:\n    return 1\n",
+        },
+    )
+    both_flags = {
+        "touches_persistence": False,
+        "touches_concurrency_or_ws": True,
+        "touches_session_calendar": True,
+    }
+    header = (
+        "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+        "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+        "| :--- | :--- | :--- | :--- | :--- |\n"
+    )
+    generic_row = "| Generic check | Returns OK | None | Preserves state | test_basic |\n"
+
+    bold_note = "Concurrency NOT_APPLICABLE: ---; **Calendar** NOT_APPLICABLE: No time buckets are used."
+    assert brief_gate._extract_not_applicable_reasons(bold_note) == [
+        "---",
+        "No time buckets are used.",
+    ]
+    bold_errors = brief_gate._validate_boundary_failure_matrix(
+        f"{header}{generic_row}{bold_note}\n",
+        both_flags,
+    )
+    assert bold_errors, f"Expected rejection for Markdown bold dimension note {bold_note!r}"
+    assert any("NOT_APPLICABLE" in err for err in bold_errors)
+
+    for variant_note in (
+        "Concurrency NOT_APPLICABLE: ---; _Calendar_ NOT_APPLICABLE: No time buckets are used.",
+        "Concurrency NOT_APPLICABLE: ---; __Calendar__ NOT_APPLICABLE: No time buckets are used.",
+        "Concurrency NOT_APPLICABLE: ---; `Calendar` NOT_APPLICABLE: No time buckets are used.",
+        "Concurrency NOT_APPLICABLE: ---; ~~Calendar~~ NOT_APPLICABLE: No time buckets are used.",
+        "Concurrency NOT_APPLICABLE: ; **Calendar** NOT_APPLICABLE: No time buckets are used.",
+    ):
+        errs = brief_gate._validate_boundary_failure_matrix(
+            f"{header}{generic_row}{variant_note}\n",
+            both_flags,
+        )
+        assert errs, f"Expected rejection for Markdown variant note {variant_note!r}"
+        assert any("NOT_APPLICABLE" in err for err in errs)
+
+    p_bold = tmp_path / "p_g4_fix4_bold.md"
+    p_bold.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="concurrency, session_calendar",
+            owned_lines=[
+                "  - `backend/app/ws_hub.py` (modify)",
+                "  - `backend/app/session_calendar.py` (modify)",
+            ],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Single-writer lock protects state.\n"
+                "### Session Calendar Contract\n"
+                "Use America/New_York 18:00 Globex boundary (R05).\n"
+                "### Boundary & Failure Matrix\n"
+                f"{header}{generic_row}{bold_note}\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_bold = brief_gate.validate_brief(p_bold, repo_root=tmp_path)
+    assert res_bold["status"] == "NEEDS_REPLAN"
+    assert any("NOT_APPLICABLE" in err for err in res_bold["errors"])
+
+    cell_bold = (
+        "| Concurrency NOT_APPLICABLE: ---; **Calendar** NOT_APPLICABLE: No time buckets are used. "
+        "| Returns OK | None | Preserves state | test_basic |\n"
+    )
+    cell_errs = brief_gate._validate_boundary_failure_matrix(f"{header}{cell_bold}", both_flags)
+    assert cell_errs
+    assert any("NOT_APPLICABLE" in err for err in cell_errs)
+
+    valid_bold_note = (
+        "Concurrency NOT_APPLICABLE: Pure **sync** helper without shared state; "
+        "**Calendar** NOT_APPLICABLE: No time buckets are used."
+    )
+    assert brief_gate._extract_not_applicable_reasons(valid_bold_note) == [
+        "Pure **sync** helper without shared state",
+        "No time buckets are used.",
+    ]
+    assert (
+        brief_gate._validate_boundary_failure_matrix(
+            f"{header}{generic_row}{valid_bold_note}\n",
+            both_flags,
+        )
+        == []
+    )
+
+
+
 
