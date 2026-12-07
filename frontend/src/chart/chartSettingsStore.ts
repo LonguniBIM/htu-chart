@@ -312,19 +312,6 @@ export const DEFAULT_CHART_SETTINGS: ChartSettings = {
   shortcuts: { ...DEFAULT_DRAWING_SHORTCUTS },
 };
 
-const RESERVED_SHORTCUT_COMBOS = new Set<string>([
-  "Delete",
-  "Backspace",
-  "Ctrl+Z",
-  "Meta+Z",
-  "Ctrl+Y",
-  "Meta+Y",
-  "Ctrl+Shift+Z",
-  "Meta+Shift+Z",
-  "Alt+R",
-  "Alt+Shift+ArrowRight",
-]);
-
 const DISALLOWED_SHORTCUT_KEYS = new Set([
   "escape",
   "esc",
@@ -496,10 +483,36 @@ function parseShortcutCombo(
   if (meta) parts.push("Meta");
   parts.push(normalizedKey);
   const combo = parts.join("+");
-  if (!allowReserved && (RESERVED_SHORTCUT_COMBOS.has(combo) || RESERVED_RAW_KEYS.has(normalizedKey.toLowerCase()))) {
+  if (!allowReserved && isReservedShortcutCombo(combo)) {
     return null;
   }
   return combo;
+}
+
+export function isReservedShortcutCombo(combo: string): boolean {
+  const tokens = combo.split("+").filter(Boolean);
+  if (tokens.length === 0) {
+    return false;
+  }
+  const key = tokens[tokens.length - 1]!;
+  if (key === "Delete" || key === "Backspace") {
+    return true;
+  }
+  const mods = new Set(tokens.slice(0, -1));
+  const hasCtrl = mods.has("Ctrl");
+  const hasAlt = mods.has("Alt");
+  const hasShift = mods.has("Shift");
+  const hasMeta = mods.has("Meta");
+  if ((hasCtrl || hasMeta) && (key === "Z" || key === "Y")) {
+    return true;
+  }
+  if (hasAlt && key === "R") {
+    return true;
+  }
+  if (hasAlt && hasShift && !hasCtrl && !hasMeta && key === "ArrowRight") {
+    return true;
+  }
+  return false;
 }
 
 export function normalizeShortcutCombo(raw: unknown, fallback: string): string {
@@ -550,14 +563,7 @@ export function isReservedShortcutEvent(event: KeyboardEvent): boolean {
     return false;
   }
   const parsed = parseShortcutCombo(rawCombo, true);
-  if (parsed === null || parsed === "") {
-    return false;
-  }
-  if (RESERVED_SHORTCUT_COMBOS.has(parsed)) {
-    return true;
-  }
-  const keySegment = parsed.split("+").pop()?.toLowerCase() ?? "";
-  return RESERVED_RAW_KEYS.has(keySegment);
+  return parsed !== null && parsed !== "" && isReservedShortcutCombo(parsed);
 }
 
 export function formatKeyboardEventToShortcut(event: KeyboardEvent): string | null {
@@ -815,8 +821,85 @@ let serverHydrated = false;
 let persistInFlight = false;
 let persistDirty = false;
 let historyLookbackDirtyBeforeHydrate = false;
-let settingsDirtyBeforeHydrate = false;
-let settingsMutationSeq = 0;
+let pendingPreHydratePatch: ChartSettingsPatch = {};
+
+const CHART_SETTINGS_SECTIONS = [
+  "symbol",
+  "statusLine",
+  "scales",
+  "canvas",
+  "shortcuts",
+] as const;
+
+function diffSection<T extends object>(prev: T, next: T): Partial<T> | undefined {
+  const diff: Partial<T> = {};
+  let changed = false;
+  for (const key of Object.keys(next) as (keyof T)[]) {
+    if (!Object.is(next[key], prev[key])) {
+      diff[key] = next[key];
+      changed = true;
+    }
+  }
+  return changed ? diff : undefined;
+}
+
+function diffChartSettingsPatch(prev: ChartSettings, next: ChartSettings): ChartSettingsPatch {
+  const delta: ChartSettingsPatch = {};
+  for (const section of CHART_SETTINGS_SECTIONS) {
+    const sectionDelta = diffSection(prev[section], next[section]);
+    if (sectionDelta !== undefined) {
+      (delta as Record<string, unknown>)[section] = sectionDelta;
+    }
+  }
+  return delta;
+}
+
+function mergePendingPatch(
+  existing: ChartSettingsPatch,
+  delta: ChartSettingsPatch,
+): ChartSettingsPatch {
+  const next: ChartSettingsPatch = {};
+  for (const section of CHART_SETTINGS_SECTIONS) {
+    const prevSec = existing[section];
+    const deltaSec = delta[section];
+    if (prevSec !== undefined || deltaSec !== undefined) {
+      const combined: Record<string, unknown> = { ...(prevSec ?? {}) };
+      if (deltaSec !== undefined) {
+        for (const [key, val] of Object.entries(deltaSec)) {
+          if (val !== undefined) {
+            combined[key] = val;
+          }
+        }
+      }
+      if (Object.keys(combined).length > 0) {
+        (next as Record<string, unknown>)[section] = combined;
+      }
+    }
+  }
+  return next;
+}
+
+function hasAnyPatchKeys(patch: ChartSettingsPatch): boolean {
+  return CHART_SETTINGS_SECTIONS.some((section) => {
+    const sec = patch[section];
+    return sec !== undefined && Object.keys(sec).length > 0;
+  });
+}
+
+function applyChartSettingsPatch(
+  base: ChartSettings,
+  patch: ChartSettingsPatch,
+): ChartSettings {
+  return sanitizeChartSettings({
+    symbol: patch.symbol ? { ...base.symbol, ...patch.symbol } : base.symbol,
+    statusLine: patch.statusLine ? { ...base.statusLine, ...patch.statusLine } : base.statusLine,
+    scales: patch.scales ? { ...base.scales, ...patch.scales } : base.scales,
+    canvas: patch.canvas ? { ...base.canvas, ...patch.canvas } : base.canvas,
+    shortcuts: patch.shortcuts
+      ? sanitizeChartShortcuts({ ...base.shortcuts, ...patch.shortcuts }, base.shortcuts)
+      : base.shortcuts,
+  });
+}
 
 async function runPersistLoop(): Promise<void> {
   if (persistInFlight) {
@@ -875,7 +958,6 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   hydrateFromServer: async (signal) => {
     const reqEpoch = ++settingsHydrateEpoch;
-    const startMutationSeq = settingsMutationSeq;
     try {
       const res = await fetchChartSettings(signal);
       if (reqEpoch !== settingsHydrateEpoch) {
@@ -884,31 +966,33 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       serverHydrated = true;
       const preserveLocalLookback = historyLookbackDirtyBeforeHydrate;
       historyLookbackDirtyBeforeHydrate = false;
-      const preserveLocalSettings =
-        settingsDirtyBeforeHydrate || settingsMutationSeq !== startMutationSeq;
-      settingsDirtyBeforeHydrate = false;
-      set((state) => ({
-        hydrated: true,
-        settings: preserveLocalSettings
-          ? state.settings
-          : res.settings !== null
-            ? mergeChartSettings(res.settings)
-            : state.settings,
-        customTimeframes: Array.isArray(res.custom_timeframes)
-          ? res.custom_timeframes
-          : state.customTimeframes,
-        crosshairMagnetLocked: res.crosshair_magnet_locked,
-        hideBarMarks: res.hide_bar_marks,
-        historyLookbackDays: preserveLocalLookback
-          ? state.historyLookbackDays
-          : normalizeHistoryLookbackDays(res.history_lookback_days),
-        templates: res.templates.map((tpl) => ({
-          id: tpl.id,
-          name: tpl.name,
-          settings: mergeChartSettings(tpl.settings),
-        })),
-      }));
-      if (preserveLocalLookback || preserveLocalSettings) {
+      const preHydratePatch = pendingPreHydratePatch;
+      pendingPreHydratePatch = {};
+      const hasPreHydrateSettings = hasAnyPatchKeys(preHydratePatch);
+      set((state) => {
+        const serverSettings =
+          res.settings !== null ? mergeChartSettings(res.settings) : state.settings;
+        return {
+          hydrated: true,
+          settings: hasPreHydrateSettings
+            ? applyChartSettingsPatch(serverSettings, preHydratePatch)
+            : serverSettings,
+          customTimeframes: Array.isArray(res.custom_timeframes)
+            ? res.custom_timeframes
+            : state.customTimeframes,
+          crosshairMagnetLocked: res.crosshair_magnet_locked,
+          hideBarMarks: res.hide_bar_marks,
+          historyLookbackDays: preserveLocalLookback
+            ? state.historyLookbackDays
+            : normalizeHistoryLookbackDays(res.history_lookback_days),
+          templates: res.templates.map((tpl) => ({
+            id: tpl.id,
+            name: tpl.name,
+            settings: mergeChartSettings(tpl.settings),
+          })),
+        };
+      });
+      if (preserveLocalLookback || hasPreHydrateSettings) {
         persistPreferencesIfHydrated();
       }
     } catch (err: unknown) {
@@ -923,8 +1007,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
     serverHydrated = false;
     persistDirty = false;
     historyLookbackDirtyBeforeHydrate = false;
-    settingsDirtyBeforeHydrate = false;
-    settingsMutationSeq += 1;
+    pendingPreHydratePatch = {};
     set({
       hydrated: false,
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
@@ -937,41 +1020,29 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   },
 
   updateSettings: (next) => {
-    settingsMutationSeq += 1;
+    const sanitizedNext = cloneChartSettings(next);
     if (!get().hydrated || !serverHydrated) {
-      settingsDirtyBeforeHydrate = true;
+      const delta = diffChartSettingsPatch(get().settings, sanitizedNext);
+      pendingPreHydratePatch = mergePendingPatch(pendingPreHydratePatch, delta);
     }
     set({
-      settings: cloneChartSettings(next),
+      settings: sanitizedNext,
     });
     persistPreferencesIfHydrated();
   },
 
   patchSettings: (patch) => {
-    settingsMutationSeq += 1;
     if (!get().hydrated || !serverHydrated) {
-      settingsDirtyBeforeHydrate = true;
+      pendingPreHydratePatch = mergePendingPatch(pendingPreHydratePatch, patch);
     }
     set((state) => ({
-      settings: {
-        symbol: { ...state.settings.symbol, ...patch.symbol },
-        statusLine: { ...state.settings.statusLine, ...patch.statusLine },
-        scales: { ...state.settings.scales, ...patch.scales },
-        canvas: { ...state.settings.canvas, ...patch.canvas },
-        shortcuts: patch.shortcuts
-          ? sanitizeChartShortcuts(
-              { ...state.settings.shortcuts, ...patch.shortcuts },
-              state.settings.shortcuts,
-            )
-          : state.settings.shortcuts,
-      },
+      settings: applyChartSettingsPatch(state.settings, patch),
     }));
     persistPreferencesIfHydrated();
   },
 
   resetSettings: () => {
-    settingsMutationSeq += 1;
-    settingsDirtyBeforeHydrate = false;
+    pendingPreHydratePatch = {};
     set({
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
       crosshairMagnetLocked: false,

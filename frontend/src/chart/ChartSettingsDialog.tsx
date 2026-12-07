@@ -236,6 +236,23 @@ export function ChartSettingsDialog({
   });
 
   useEffect(() => {
+    if (reassignmentNote === null) {
+      return;
+    }
+    const handleClearNotice = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest("[data-shortcut-recorder]") !== null) {
+        return;
+      }
+      setReassignmentNote(null);
+    };
+    window.addEventListener("pointerdown", handleClearNotice, true);
+    return () => {
+      window.removeEventListener("pointerdown", handleClearNotice, true);
+    };
+  }, [reassignmentNote]);
+
+  useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (recordingTool !== null) {

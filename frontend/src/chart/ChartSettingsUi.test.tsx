@@ -536,6 +536,10 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     expect(normalizeShortcutCombo("Ctrl+Shift+Z", "Shift+T")).toBe("Shift+T");
     expect(normalizeShortcutCombo("Alt+R", "Shift+T")).toBe("Shift+T");
     expect(normalizeShortcutCombo("Alt+Shift+ArrowRight", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Ctrl+Alt+Z", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Ctrl+Alt+Y", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Ctrl+Alt+R", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Shift+Delete", "Shift+T")).toBe("Shift+T");
     expect(normalizeShortcutCombo("constructor", "Shift+T")).toBe("Shift+T");
     expect(normalizeShortcutCombo("__proto__", "Shift+T")).toBe("Shift+T");
     expect(normalizeShortcutCombo("toString", "Shift+T")).toBe("Shift+T");
@@ -555,6 +559,21 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     expect(
       formatKeyboardEventToShortcut(
         new KeyboardEvent("keydown", { key: "z", ctrlKey: true, code: "KeyZ" }),
+      ),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(
+        new KeyboardEvent("keydown", { key: "z", ctrlKey: true, altKey: true, code: "KeyZ" }),
+      ),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(
+        new KeyboardEvent("keydown", { key: "y", ctrlKey: true, altKey: true, code: "KeyY" }),
+      ),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(
+        new KeyboardEvent("keydown", { key: "r", ctrlKey: true, altKey: true, code: "KeyR" }),
       ),
     ).toBeNull();
     expect(
@@ -651,12 +670,14 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     }
   });
 
-  it("preserves local updateSettings mutations during in-flight hydrateFromServer and persists them once hydrated", async () => {
+  it("merges only locally-edited fields over server settings during in-flight hydrateFromServer and persists merged state", async () => {
     /**
      * Contract: When updateSettings is called while initial GET /api/chart-settings is in flight,
-     * resolving the stale GET response must NOT overwrite the newer local settings, and must
-     * trigger saveChartSettingsState (PUT /api/chart-settings) with the local shortcuts.
-     * Defect caught: In-flight hydrateFromServer race overwriting user shortcut edits with stale server data.
+     * resolving the server response preserves untouched server-saved fields (precision, canvas colors,
+     * watermarkVisible, unbound ray: "") while applying only the locally-edited fields (trendline: "Alt+T")
+     * on top, and triggers PUT /api/chart-settings with the merged result.
+     * Defect caught: In-flight hydrateFromServer race overwriting server settings with defaults or
+     * dropping pre-hydrate user edits.
      */
     let resolveGet!: (res: Response) => void;
     const putPayloads: Array<Record<string, unknown>> = [];
@@ -692,19 +713,21 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       useChartSettingsStore.getState().reset();
       const hydratePromise = useChartSettingsStore.getState().hydrateFromServer();
 
-      // Mutate shortcuts while GET is still pending
+      // Mutate ONLY shortcuts.trendline while GET is still pending
       const localEdit = cloneChartSettings(DEFAULT_CHART_SETTINGS);
       localEdit.shortcuts.trendline = "Alt+T";
-      localEdit.shortcuts.measure = "Shift+Q";
       useChartSettingsStore.getState().updateSettings(localEdit);
 
-      // Resolve GET with stale server settings
+      // Resolve GET with custom server settings across symbol, canvas, and shortcuts
       resolveGet(
         new Response(
           JSON.stringify({
             settings: {
+              symbol: { precision: "1/1000" },
+              canvas: { backgroundColor1: "#123abc", watermarkVisible: true },
               shortcuts: {
                 trendline: "Shift+T",
+                ray: "",
                 measure: "Shift+Click",
               },
             },
@@ -720,13 +743,24 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       await Promise.resolve();
       await Promise.resolve();
 
+      const finalSettings = useChartSettingsStore.getState().settings;
       expect(useChartSettingsStore.getState().hydrated).toBe(true);
-      expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("Alt+T");
-      expect(useChartSettingsStore.getState().settings.shortcuts.measure).toBe("Shift+Q");
+      expect(finalSettings.symbol.precision).toBe("1/1000");
+      expect(finalSettings.canvas.backgroundColor1).toBe("#123abc");
+      expect(finalSettings.canvas.watermarkVisible).toBe(true);
+      expect(finalSettings.shortcuts.ray).toBe("");
+      expect(finalSettings.shortcuts.trendline).toBe("Alt+T");
+
       expect(putPayloads.length).toBeGreaterThanOrEqual(1);
-      expect(putPayloads[putPayloads.length - 1]!.shortcuts).toMatchObject({
+      const lastPut = putPayloads[putPayloads.length - 1]!;
+      expect(lastPut.symbol).toMatchObject({ precision: "1/1000" });
+      expect(lastPut.canvas).toMatchObject({
+        backgroundColor1: "#123abc",
+        watermarkVisible: true,
+      });
+      expect(lastPut.shortcuts).toMatchObject({
         trendline: "Alt+T",
-        measure: "Shift+Q",
+        ray: "",
       });
     } finally {
       vi.unstubAllGlobals();
@@ -795,9 +829,11 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       });
       expect(trendBtn.textContent).toBe("Press keys...");
       expect(screen.getByRole("status").textContent).toBe("Shortcut is reserved by the app");
+      // Clicking blank area clears notice and stops recording
       act(() => {
-        fireEvent.keyDown(window, { key: "Escape" });
+        fireEvent.pointerDown(screen.getByText("DRAWING TOOLS"));
       });
+      expect(screen.queryByRole("status")).toBeNull();
       expect(trendBtn.textContent).toBe("Shift+T");
 
       // Record duplicate Shift+A (currently bound to Ray) onto Trendline -> clears Ray + shows notice

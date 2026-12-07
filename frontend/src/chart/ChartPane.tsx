@@ -1506,12 +1506,12 @@ export function ChartPane({
     ): { px: number; py: number; time: number; price: number; plotWidth: number; plotHeight: number } | null => {
       const clampToPlot = options?.clampToPlot ?? false;
       const rect = container.getBoundingClientRect();
-      const rawPx = clientX - rect.left;
+      const { plotWidth, plotHeight, leftWidth } = getPlotBounds(rect.width, rect.height);
+      const rawPx = clientX - rect.left - leftWidth;
       const rawPy = clientY - rect.top;
       if (!Number.isFinite(rawPx) || !Number.isFinite(rawPy)) {
         return null;
       }
-      const { plotWidth, plotHeight } = getPlotBounds(rect.width, rect.height);
       let px = clampToPlot ? Math.min(Math.max(rawPx, 0), Math.max(0, plotWidth - 1)) : rawPx;
       let py = clampToPlot ? Math.min(Math.max(rawPy, 0), Math.max(0, plotHeight - 1)) : rawPy;
       let snapAxis: "horizontal" | "vertical" | "diagonal" | null = null;
@@ -1699,13 +1699,14 @@ export function ChartPane({
       const rect = container.getBoundingClientRect();
       const px = event.clientX - rect.left;
       const py = event.clientY - rect.top;
-      const { plotWidth, plotHeight } = getPlotBounds(rect.width, rect.height);
+      const { plotWidth, plotHeight, leftWidth } = getPlotBounds(rect.width, rect.height);
+      const plotX = px - leftWidth;
       if (
         !Number.isFinite(px) ||
         !Number.isFinite(py) ||
-        px < 0 ||
+        plotX < 0 ||
         py < 0 ||
-        px >= plotWidth ||
+        plotX >= plotWidth ||
         py >= plotHeight
       ) {
         return;
@@ -1732,7 +1733,9 @@ export function ChartPane({
       const storeState = useDrawingStore.getState();
       const tool = storeState.activeTool;
       const scopeKey = buildDrawingScopeKey(scope.symbol, scope.contractId, scope.paneId);
-      const liveDrawings = storeState.scopes[scopeKey]?.drawings ?? persistedDrawingsRef.current;
+      const scopeState = storeState.scopes[scopeKey];
+      const scopeMutating = scopeState?.mutating === true;
+      const liveDrawings = scopeState?.drawings ?? persistedDrawingsRef.current;
       const liveSelectedId = storeState.selectedByScope[scopeKey] ?? null;
 
       if (tool === "cursor") {
@@ -1743,11 +1746,14 @@ export function ChartPane({
           }
           return;
         }
-        const hit = primitive.hitTestAt(px, py);
+        const hit = primitive.hitTestAt(plotX, py);
         if (hit === null) {
           suppressTimeClickRef.current = false;
           setContextMenuState(null);
           setSettingsOpen(false);
+          if (scopeMutating) {
+            return;
+          }
           if (
             !hadOpenMenu &&
             event.shiftKey &&
@@ -2107,7 +2113,8 @@ export function ChartPane({
 
       if (draftRef.current !== null && placementStartPxRef.current !== null && wasDraftGesture) {
         const rect = container.getBoundingClientRect();
-        const px = event.clientX - rect.left;
+        const { leftWidth } = getPlotBounds(rect.width, rect.height);
+        const px = event.clientX - rect.left - leftWidth;
         const py = event.clientY - rect.top;
         const dist = Math.hypot(
           px - placementStartPxRef.current.px,
@@ -2269,13 +2276,14 @@ export function ChartPane({
       const rect = container.getBoundingClientRect();
       const px = event.clientX - rect.left;
       const py = event.clientY - rect.top;
-      const { plotWidth, plotHeight } = getPlotBounds(rect.width, rect.height);
+      const { plotWidth, plotHeight, leftWidth } = getPlotBounds(rect.width, rect.height);
+      const plotX = px - leftWidth;
       if (
         !Number.isFinite(px) ||
         !Number.isFinite(py) ||
-        px < 0 ||
+        plotX < 0 ||
         py < 0 ||
-        px >= plotWidth ||
+        plotX >= plotWidth ||
         py >= plotHeight
       ) {
         return;

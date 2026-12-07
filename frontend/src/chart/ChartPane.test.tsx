@@ -7,6 +7,7 @@ import type {
   BarsResponse,
   DrawingCommandRequest,
   DrawingCommandResponse,
+  DrawingRecord,
   DrawingScopeResponse,
   OhlcvBar,
   PaneConfig,
@@ -7788,5 +7789,200 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     });
     expect(screen.getByRole("dialog", { name: "Chart settings" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Shortcut for Trendline" }).textContent).toBe("Shift+T");
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    });
+
+    // 6. Guard against in-flight scope mutation (scopeState.mutating === true)
+    const restored = cloneChartSettings(useChartSettingsStore.getState().settings);
+    restored.shortcuts.measure = "Shift+Click";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(restored);
+    });
+    const scopeKey = buildDrawingScopeKey("MES", "CON.F.US.MES.H26", "pane-1");
+    const seededDrawing: DrawingRecord = {
+      id: "d-lock-guard",
+      revision: 1,
+      type: "hline",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: { anchors: [{ role: "level", time: 1700000000, price: 5030 }] },
+      style: {},
+      metadata: {},
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    act(() => {
+      useDrawingStore.setState((state) => ({
+        scopes: {
+          ...state.scopes,
+          [scopeKey]: {
+            symbol: "MES",
+            contractId: "CON.F.US.MES.H26",
+            paneId: "pane-1",
+            initialized: true,
+            drawings: [seededDrawing],
+            scopeRevision: 1,
+            mutationEpoch: 0,
+            canUndo: false,
+            canRedo: false,
+            loading: false,
+            mutating: true,
+            error: null,
+          },
+        },
+        selectedByScope: {
+          ...state.selectedByScope,
+          [scopeKey]: "d-lock-guard",
+        },
+      }));
+    });
+
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 200,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 9,
+        shiftKey: true,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 240,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 9,
+        shiftKey: true,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 240,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 9,
+        shiftKey: true,
+      });
+      await Promise.resolve();
+    });
+    expect(useDrawingStore.getState().selectedByScope[scopeKey]).toBe("d-lock-guard");
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+
+    // Once mutating clears, Shift+Click starts & completes quick measure cleanly
+    act(() => {
+      useDrawingStore.setState((state) => ({
+        scopes: {
+          ...state.scopes,
+          [scopeKey]: {
+            ...state.scopes[scopeKey]!,
+            mutating: false,
+          },
+        },
+      }));
+    });
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 200,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 10,
+        shiftKey: true,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 240,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 10,
+        shiftKey: true,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 240,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 10,
+        shiftKey: true,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(3);
+    expect(useDrawingStore.getState().selectedByScope[scopeKey]).toBeNull();
+
+    // 7. Left price scale bounds (leftWidth = 50, plotWidth = 550): x=20 on left scale is ignored, x=570 inside plot succeeds
+    leftPriceScaleWidthMock.mockReturnValue(50);
+    timeScaleWidthMock.mockReturnValue(550);
+    try {
+      await act(async () => {
+        fireEvent.pointerDown(canvas, {
+          clientX: 20,
+          clientY: 200,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 11,
+          shiftKey: true,
+        });
+        fireEvent.pointerMove(canvas, {
+          clientX: 35,
+          clientY: 160,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 11,
+          shiftKey: true,
+        });
+        fireEvent.pointerUp(canvas, {
+          clientX: 35,
+          clientY: 160,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 11,
+          shiftKey: true,
+        });
+        await Promise.resolve();
+      });
+      expect(postDrawingCommandMock).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        fireEvent.pointerDown(canvas, {
+          clientX: 570,
+          clientY: 200,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 12,
+          shiftKey: true,
+        });
+        fireEvent.pointerMove(canvas, {
+          clientX: 590,
+          clientY: 160,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 12,
+          shiftKey: true,
+        });
+        fireEvent.pointerUp(canvas, {
+          clientX: 590,
+          clientY: 160,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 12,
+          shiftKey: true,
+        });
+        await Promise.resolve();
+      });
+      expect(postDrawingCommandMock).toHaveBeenCalledTimes(4);
+      expect(postDrawingCommandMock.mock.calls[3]![1]).toMatchObject({
+        action: "create",
+        drawing: {
+          type: "measure",
+        },
+      });
+    } finally {
+      leftPriceScaleWidthMock.mockReturnValue(0);
+      timeScaleWidthMock.mockReturnValue(530);
+    }
   });
 });
