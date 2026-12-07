@@ -116,8 +116,15 @@ def test_v06_schema_migration_cutoff_algebra_and_rebuild(tmp_path: Path) -> None
     try:
         tables = list_catalog_tables(conn)
         assert tables == sorted(ARCHIVE_TABLES)
-        assert len(tables) == 19
-        assert not (set(tables) & FORBIDDEN_WP5A_PLUS_TABLES)
+        assert len(tables) == len(ARCHIVE_TABLES)
+        assert {
+            "account_cost_profiles",
+            "campaign_manifests",
+            "action_outcomes",
+            "portfolio_runs",
+            "account_equity_ledger",
+            "live_execution_journal",
+        }.issubset(set(tables))
     finally:
         conn.close()
 
@@ -200,15 +207,10 @@ def test_v06_schema_migration_cutoff_algebra_and_rebuild(tmp_path: Path) -> None
     # Backward compatibility: legacy 13-table (WP3A) catalog still passes verify_warehouse
     conn = open_catalog(cfg.duckdb_path, read_only=False)
     try:
-        for tbl in (
-            "account_cost_profiles",
-            "campaign_manifests",
-            "action_outcomes",
-            "portfolio_runs",
-            "account_equity_ledger",
-            "live_execution_journal",
-        ):
-            conn.execute(f"DROP TABLE {tbl}")
+        wp3a_keep = set(WP1_ARCHIVE_TABLES + WP2B_TABLES + WP3A_TABLES)
+        for tbl in list_catalog_tables(conn):
+            if tbl not in wp3a_keep:
+                conn.execute(f"DROP TABLE {tbl}")
         assert list_catalog_tables(conn) == sorted(WP1_ARCHIVE_TABLES + WP2B_TABLES + WP3A_TABLES)
     finally:
         conn.close()

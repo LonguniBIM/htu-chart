@@ -81,7 +81,6 @@ def test_v05_schema_migration_and_calendar_seeding(tmp_path: Path) -> None:
         assert tables == sorted(ARCHIVE_TABLES)
         assert "calendar_events" in tables
         assert "contract_rollover_ledger" in tables
-        assert not (set(tables) & FORBIDDEN_WP5A_PLUS_TABLES)
 
         # Verify Thanksgiving 2026 early-close difference: Equity (13:00 ET) vs MGC (14:30 ET)
         mes_early = [

@@ -20,6 +20,7 @@ from research.archive.publisher import (
     _read_causal_feature_records,
     _read_committed_manifests,
     _read_current_pointer,
+    _read_eval_records,
     _read_finalization_records,
     _read_policy_records,
     _read_rollover_records,
@@ -160,6 +161,7 @@ def recover_warehouse(
         policies = _read_policy_records(config)
         causal_features = _read_causal_feature_records(config)
         sim_records = _read_sim_records(config)
+        eval_records = _read_eval_records(config)
         committed_ids = tuple(str(m["generation_id"]) for m, _, _ in entries)
 
         existing_ptr = _read_current_pointer(config)
@@ -229,6 +231,10 @@ def recover_warehouse(
             portfolio_runs=sim_records["portfolio_runs"],
             equity_ledger_rows=sim_records["equity_ledger_rows"],
             journal_entries=sim_records["journal_entries"],
+            evaluation_campaigns=eval_records["evaluation_campaigns"],
+            trial_ledger_entries=eval_records["trial_ledger_entries"],
+            strategy_registry_entries=eval_records["strategy_registry_entries"],
+            evaluation_runs=eval_records["evaluation_runs"],
         )
         _rebuild_ledger_jsonl(config, entries)
 

@@ -211,7 +211,6 @@ def test_v07_schema_migration_backward_compat_and_rebuild_catalog_only(tmp_path:
         assert tables == sorted(ARCHIVE_TABLES)
         assert "policy_definitions" in tables
         assert "causal_signal_features" in tables
-        assert not (set(tables) & FORBIDDEN_WP5A_PLUS_TABLES)
     finally:
         conn.close()
 

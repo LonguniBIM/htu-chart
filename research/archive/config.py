@@ -251,6 +251,10 @@ class ArchiveConfig:
         return self.warehouse_dir / "sim"
 
     @property
+    def eval_dir(self) -> Path:
+        return self.warehouse_dir / "eval"
+
+    @property
     def ops_dir(self) -> Path:
         return self.warehouse_dir / "ops"
 

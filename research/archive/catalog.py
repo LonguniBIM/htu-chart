@@ -44,12 +44,26 @@ WP3B_TABLES: tuple[str, ...] = (
     "live_execution_journal",
 )
 
-ARCHIVE_TABLES: tuple[str, ...] = WP1_ARCHIVE_TABLES + WP2B_TABLES + WP3A_TABLES + WP3B_TABLES
+WP5A_HARNESS_TABLES: tuple[str, ...] = (
+    "evaluation_campaigns",
+    "trial_ledger",
+    "strategy_registry",
+    "evaluation_runs",
+)
+
+ARCHIVE_TABLES: tuple[str, ...] = (
+    WP1_ARCHIVE_TABLES
+    + WP2B_TABLES
+    + WP3A_TABLES
+    + WP3B_TABLES
+    + WP5A_HARNESS_TABLES
+)
 
 ALLOWED_SCHEMA_TABLE_SETS: tuple[tuple[str, ...], ...] = (
     tuple(sorted(WP1_ARCHIVE_TABLES)),
     tuple(sorted(WP1_ARCHIVE_TABLES + WP2B_TABLES)),
     tuple(sorted(WP1_ARCHIVE_TABLES + WP2B_TABLES + WP3A_TABLES)),
+    tuple(sorted(WP1_ARCHIVE_TABLES + WP2B_TABLES + WP3A_TABLES + WP3B_TABLES)),
     tuple(sorted(ARCHIVE_TABLES)),
 )
 
@@ -533,6 +547,79 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         candidate_count INTEGER NOT NULL,
         notes VARCHAR NOT NULL,
         recorded_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS evaluation_campaigns (
+        campaign_id VARCHAR PRIMARY KEY,
+        campaign_name VARCHAR NOT NULL,
+        status VARCHAR NOT NULL,
+        profile_id VARCHAR NOT NULL,
+        data_manifest_sha256 VARCHAR NOT NULL,
+        schema_version VARCHAR NOT NULL,
+        champion_policy_id VARCHAR NOT NULL,
+        champion_policy_sha256 VARCHAR NOT NULL,
+        challenger_policy_ids_json VARCHAR NOT NULL,
+        excluded_windows_json VARCHAR NOT NULL,
+        eligibility_policy_json VARCHAR NOT NULL,
+        eligibility_policy_sha256 VARCHAR NOT NULL,
+        wr_representation VARCHAR,
+        retention_denominator_selector VARCHAR,
+        paired_block_unit_selector VARCHAR,
+        mandatory_completeness_check BOOLEAN NOT NULL,
+        policy_complete BOOLEAN NOT NULL,
+        frozen_at_utc BIGINT,
+        created_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS trial_ledger (
+        trial_id VARCHAR PRIMARY KEY,
+        campaign_id VARCHAR NOT NULL,
+        trial_seq INTEGER NOT NULL,
+        policy_id VARCHAR NOT NULL,
+        policy_spec_sha256 VARCHAR NOT NULL,
+        look_type VARCHAR NOT NULL,
+        status VARCHAR NOT NULL,
+        n_groups INTEGER NOT NULL,
+        metrics_json VARCHAR NOT NULL,
+        recorded_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS strategy_registry (
+        registry_entry_id VARCHAR PRIMARY KEY,
+        campaign_id VARCHAR NOT NULL,
+        policy_id VARCHAR NOT NULL,
+        policy_spec_sha256 VARCHAR NOT NULL,
+        schema_version VARCHAR NOT NULL,
+        profile_id VARCHAR NOT NULL,
+        profile_sha256 VARCHAR NOT NULL,
+        data_manifest_sha256 VARCHAR NOT NULL,
+        campaign_policy_sha256 VARCHAR NOT NULL,
+        state VARCHAR NOT NULL,
+        approval_bundle_sha256 VARCHAR,
+        approved_by VARCHAR,
+        transition_reason VARCHAR NOT NULL,
+        transition_history_json VARCHAR NOT NULL,
+        updated_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS evaluation_runs (
+        eval_run_id VARCHAR PRIMARY KEY,
+        campaign_id VARCHAR NOT NULL,
+        run_kind VARCHAR NOT NULL,
+        champion_policy_id VARCHAR NOT NULL,
+        challenger_policy_id VARCHAR,
+        outcome_status VARCHAR NOT NULL,
+        n_groups INTEGER NOT NULL,
+        pbo_value DOUBLE,
+        pbo_status VARCHAR NOT NULL,
+        psi_value DOUBLE,
+        psi_status VARCHAR NOT NULL,
+        summary_json VARCHAR NOT NULL,
+        created_at_utc BIGINT NOT NULL
     )
     """,
 )
@@ -1897,6 +1984,154 @@ def project_journal_entry_to_catalog(
     )
 
 
+def project_evaluation_campaign_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO evaluation_campaigns (
+            campaign_id, campaign_name, status, profile_id, data_manifest_sha256,
+            schema_version, champion_policy_id, champion_policy_sha256,
+            challenger_policy_ids_json, excluded_windows_json,
+            eligibility_policy_json, eligibility_policy_sha256,
+            wr_representation, retention_denominator_selector,
+            paired_block_unit_selector, mandatory_completeness_check,
+            policy_complete, frozen_at_utc, created_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (campaign_id) DO UPDATE SET
+            status = excluded.status,
+            policy_complete = excluded.policy_complete,
+            frozen_at_utc = excluded.frozen_at_utc
+        """,
+        [
+            str(record["campaign_id"]),
+            str(record["campaign_name"]),
+            str(record["status"]),
+            str(record["profile_id"]),
+            str(record["data_manifest_sha256"]),
+            str(record["schema_version"]),
+            str(record["champion_policy_id"]),
+            str(record["champion_policy_sha256"]),
+            str(record["challenger_policy_ids_json"]),
+            str(record["excluded_windows_json"]),
+            str(record["eligibility_policy_json"]),
+            str(record["eligibility_policy_sha256"]),
+            record.get("wr_representation"),
+            record.get("retention_denominator_selector"),
+            record.get("paired_block_unit_selector"),
+            bool(record["mandatory_completeness_check"]),
+            bool(record["policy_complete"]),
+            record.get("frozen_at_utc"),
+            int(record["created_at_utc"]),
+        ],
+    )
+
+
+def project_trial_ledger_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO trial_ledger (
+            trial_id, campaign_id, trial_seq, policy_id, policy_spec_sha256,
+            look_type, status, n_groups, metrics_json, recorded_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (trial_id) DO NOTHING
+        """,
+        [
+            str(record["trial_id"]),
+            str(record["campaign_id"]),
+            int(record["trial_seq"]),
+            str(record["policy_id"]),
+            str(record["policy_spec_sha256"]),
+            str(record["look_type"]),
+            str(record["status"]),
+            int(record["n_groups"]),
+            str(record["metrics_json"]),
+            int(record["recorded_at_utc"]),
+        ],
+    )
+
+
+def project_strategy_registry_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO strategy_registry (
+            registry_entry_id, campaign_id, policy_id, policy_spec_sha256,
+            schema_version, profile_id, profile_sha256, data_manifest_sha256,
+            campaign_policy_sha256, state, approval_bundle_sha256, approved_by,
+            transition_reason, transition_history_json, updated_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (registry_entry_id) DO UPDATE SET
+            state = excluded.state,
+            approval_bundle_sha256 = excluded.approval_bundle_sha256,
+            approved_by = excluded.approved_by,
+            transition_reason = excluded.transition_reason,
+            transition_history_json = excluded.transition_history_json,
+            updated_at_utc = excluded.updated_at_utc
+        """,
+        [
+            str(record["registry_entry_id"]),
+            str(record["campaign_id"]),
+            str(record["policy_id"]),
+            str(record["policy_spec_sha256"]),
+            str(record["schema_version"]),
+            str(record["profile_id"]),
+            str(record["profile_sha256"]),
+            str(record["data_manifest_sha256"]),
+            str(record["campaign_policy_sha256"]),
+            str(record["state"]),
+            record.get("approval_bundle_sha256"),
+            record.get("approved_by"),
+            str(record["transition_reason"]),
+            str(record["transition_history_json"]),
+            int(record["updated_at_utc"]),
+        ],
+    )
+
+
+def project_evaluation_run_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO evaluation_runs (
+            eval_run_id, campaign_id, run_kind, champion_policy_id,
+            challenger_policy_id, outcome_status, n_groups, pbo_value,
+            pbo_status, psi_value, psi_status, summary_json, created_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (eval_run_id) DO UPDATE SET
+            outcome_status = excluded.outcome_status,
+            summary_json = excluded.summary_json
+        """,
+        [
+            str(record["eval_run_id"]),
+            str(record["campaign_id"]),
+            str(record["run_kind"]),
+            str(record["champion_policy_id"]),
+            record.get("challenger_policy_id"),
+            str(record["outcome_status"]),
+            int(record["n_groups"]),
+            record.get("pbo_value"),
+            str(record["pbo_status"]),
+            record.get("psi_value"),
+            str(record["psi_status"]),
+            str(record["summary_json"]),
+            int(record["created_at_utc"]),
+        ],
+    )
+
+
 def rebuild_catalog_from_manifests(
     config: ArchiveConfig,
     manifest_entries: Iterable[tuple[dict[str, Any], str, str]],
@@ -1914,8 +2149,12 @@ def rebuild_catalog_from_manifests(
     portfolio_runs: Iterable[dict[str, Any]] = (),
     equity_ledger_rows: Iterable[dict[str, Any]] = (),
     journal_entries: Iterable[dict[str, Any]] = (),
+    evaluation_campaigns: Iterable[dict[str, Any]] = (),
+    trial_ledger_entries: Iterable[dict[str, Any]] = (),
+    strategy_registry_entries: Iterable[dict[str, Any]] = (),
+    evaluation_runs: Iterable[dict[str, Any]] = (),
 ) -> None:
-    """Rebuild ``warehouse.duckdb`` purely from committed manifests, finalizations, WP2B/WP3A/WP3B records, and ``CURRENT.json``."""
+    """Rebuild ``warehouse.duckdb`` purely from committed manifests, finalizations, WP2B/WP3A/WP3B/WP5A records, and ``CURRENT.json``."""
     config.catalog_dir.mkdir(parents=True, exist_ok=True)
     tmp_db = config.catalog_dir / f"warehouse.duckdb.rebuild.{os.getpid()}.tmp"
     tmp_wal = tmp_db.with_suffix(".tmp.wal")
@@ -1970,6 +2209,14 @@ def rebuild_catalog_from_manifests(
             project_equity_ledger_row_to_catalog(conn, lrow)
         for jrow in journal_entries:
             project_journal_entry_to_catalog(conn, jrow)
+        for ec in evaluation_campaigns:
+            project_evaluation_campaign_to_catalog(conn, ec)
+        for tl in trial_ledger_entries:
+            project_trial_ledger_to_catalog(conn, tl)
+        for sr in strategy_registry_entries:
+            project_strategy_registry_to_catalog(conn, sr)
+        for er in evaluation_runs:
+            project_evaluation_run_to_catalog(conn, er)
         if active_generation_id is not None:
             conn.execute(
                 "UPDATE archive_datasets SET active_generation_id = ?",

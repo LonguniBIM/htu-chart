@@ -775,6 +775,28 @@ def _read_sim_records(config: ArchiveConfig) -> dict[str, list[dict[str, Any]]]:
     return buckets
 
 
+def _read_eval_records(config: ArchiveConfig) -> dict[str, list[dict[str, Any]]]:
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "evaluation_campaigns": [],
+        "trial_ledger_entries": [],
+        "strategy_registry_entries": [],
+        "evaluation_runs": [],
+    }
+    if not config.eval_dir.is_dir():
+        return buckets
+    for path in sorted(config.eval_dir.rglob("*.json")):
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            continue
+        for key in buckets:
+            items = data.get(key)
+            if isinstance(items, list):
+                buckets[key].extend(item for item in items if isinstance(item, dict))
+    return buckets
+
+
 def set_explicit_rollback(
     config: ArchiveConfig,
     *,
@@ -807,6 +829,7 @@ def set_explicit_rollback(
         policies = _read_policy_records(config)
         causal_features = _read_causal_feature_records(config)
         sim_records = _read_sim_records(config)
+        eval_records = _read_eval_records(config)
         run_records = []
         for m, _, _ in entries:
             rs = m.get("run_summary")
@@ -828,6 +851,10 @@ def set_explicit_rollback(
             portfolio_runs=sim_records["portfolio_runs"],
             equity_ledger_rows=sim_records["equity_ledger_rows"],
             journal_entries=sim_records["journal_entries"],
+            evaluation_campaigns=eval_records["evaluation_campaigns"],
+            trial_ledger_entries=eval_records["trial_ledger_entries"],
+            strategy_registry_entries=eval_records["strategy_registry_entries"],
+            evaluation_runs=eval_records["evaluation_runs"],
         )
         return pointer_payload
 
