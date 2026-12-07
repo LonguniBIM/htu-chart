@@ -93,11 +93,11 @@ def test_hook_denies_prop_firm_order_endpoints_in_app_code(tmp_path: Path) -> No
 
 
 def test_hook_allows_safe_app_code(tmp_path: Path) -> None:
-    coord_cwd = str(tmp_path / "topstep-chart-app")
+    peer_cwd = str(tmp_path / "worktrees" / "run1" / "swarm-peer-safe")
     res = _invoke_hook(
-        str(tmp_path / "topstep-chart-app" / "backend" / "app" / "engine" / "instruments.py"),
-        "MES_TICK_VALUE = 1.25\n",
-        cwd=coord_cwd,
+        str(Path(peer_cwd) / "backend" / "app" / "engine" / "instruments.py"),
+        "MES_TICK_SIZE = 1.25\n",
+        cwd=peer_cwd,
     )
     assert res["decision"] == "allow"
 
@@ -153,7 +153,7 @@ def test_hook_denies_nc08_relative_and_swarm_worktree_readonly_bypasses(tmp_path
             "Path": "backend/app/engine/calc.py",
             "Content": "def tick() -> float:\n    return 0.25\n",
         },
-        cwd=coord_cwd,
+        cwd=peer_cwd,
     )
     assert res_safe_rel["decision"] == "allow"
 
@@ -1565,6 +1565,104 @@ def test_c2a_fix2_peer_mint_cli_denied_unconditionally(tmp_path: Path) -> None:
         )["decision"]
         == "allow"
     )
+
+
+def test_hook_denies_coordinator_direct_edits_to_product_code_and_allows_peer_worktree(
+    tmp_path: Path,
+) -> None:
+    """Contract: Coordinator is mechanically blocked from editing backend/, frontend/, research/."""
+    coord_cwd = str(tmp_path / "topstep-chart-app")
+    peer_cwd = str(tmp_path / "worktrees" / "run2" / "swarm-peer-code")
+
+    for rel_path in (
+        "backend/app/engine/calc.py",
+        "frontend/src/chart.ts",
+        "research/eval/campaign.py",
+    ):
+        res_coord = _invoke_hook_call(
+            "write_file",
+            {"Path": rel_path, "Content": "x = 1\n"},
+            cwd=coord_cwd,
+        )
+        assert res_coord["decision"] == "deny"
+        assert "slp-orchestrator" in res_coord.get("reason", "")
+
+        res_peer = _invoke_hook_call(
+            "write_file",
+            {"Path": rel_path, "Content": "x = 1\n"},
+            cwd=peer_cwd,
+        )
+        assert res_peer["decision"] == "allow"
+
+    # Coordinator is still allowed to edit docs/ and harness/runs/
+    assert (
+        _invoke_hook_call(
+            "write_file",
+            {"Path": "docs/handoff.md", "Content": "# Handoff\n"},
+            cwd=coord_cwd,
+        )["decision"]
+        == "allow"
+    )
+    assert (
+        _invoke_hook_call(
+            "write_file",
+            {"Path": "harness/runs/t1/packet.md", "Content": "# Packet\n"},
+            cwd=coord_cwd,
+        )["decision"]
+        == "allow"
+    )
+
+
+def test_hook_git_push_requires_verified_receipt_for_product_code_commits(tmp_path: Path) -> None:
+    """Contract: git push is denied when HEAD touches product code without a matching VERIFIED receipt.json."""
+    repo = tmp_path / "topstep-chart-app"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+    # 1. Docs-only commit is allowed to push without product receipt
+    (repo / "docs").mkdir()
+    (repo / "docs" / "note.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "docs/note.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "docs"], check=True, capture_output=True)
+    assert (
+        _invoke_hook_call("run_command", {"CommandLine": "git push origin main"}, cwd=str(repo))[
+            "decision"
+        ]
+        == "allow"
+    )
+
+    # 2. Product-code commit without receipt.json is DENIED
+    (repo / "research").mkdir()
+    (repo / "research" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "research/mod.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat"], check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    res_denied = _invoke_hook_call(
+        "run_command", {"CommandLine": "git push origin main"}, cwd=str(repo)
+    )
+    assert res_denied["decision"] == "deny"
+    assert "VERIFIED" in res_denied.get("reason", "")
+
+    # 3. Once a matching VERIFIED receipt.json exists for HEAD, git push is ALLOWED
+    run_dir = repo / "harness" / "runs" / "task-001"
+    run_dir.mkdir(parents=True)
+    (run_dir / "receipt.json").write_text(
+        json.dumps({"verdict": "VERIFIED", "candidate_sha": head_sha}),
+        encoding="utf-8",
+    )
+    res_ok = _invoke_hook_call(
+        "run_command", {"CommandLine": "git push origin main"}, cwd=str(repo)
+    )
+    assert res_ok["decision"] == "allow"
+
 
 
 

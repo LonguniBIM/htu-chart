@@ -61,6 +61,7 @@ SHELL_WRITE_OP_RE = re.compile(
 )
 ENV_TARGET_RE = re.compile(r"(?<![A-Za-z0-9_])\.env(?:\.[A-Za-z0-9_-]+)?", re.IGNORECASE)
 GIT_COMMIT_HEAD_RE = re.compile(r"^\s*git\b(?:\s+-C\s+\S+)?\s+commit\b", re.IGNORECASE)
+GIT_PUSH_RE = re.compile(r"(?:^|[;&|]\s*)git\b(?:\s+-C\s+\S+)?\s+push\b", re.IGNORECASE)
 SAFE_COMMIT_MSG_RE = re.compile(
     r"(?:^|\s)(?:-m|--message)(?:\s+|=)(?:'[^'\r\n]*'|\"[^\"$`\r\n]*\")"
 )
@@ -376,6 +377,18 @@ def _is_protected_app_code(rel_posix: str, norm_resolved: str) -> bool:
     return False
 
 
+def _is_peer_owned_product_code(rel_posix: str, norm_resolved: str) -> bool:
+    """Return True if path targets Peer-owned product code (backend/, frontend/, research/, or root app scripts)."""
+    if rel_posix.startswith(("backend/", "frontend/", "research/")):
+        return True
+    if any(marker in norm_resolved for marker in ("/backend/", "/frontend/", "/research/")):
+        if "/harness/runs/" not in norm_resolved:
+            return True
+    if rel_posix and "/" not in rel_posix and Path(rel_posix).suffix in {".mjs", ".js", ".html"}:
+        return True
+    return False
+
+
 def _evaluate_file_tool(
     tool_name: str,
     args: dict[str, Any],
@@ -435,6 +448,14 @@ def _evaluate_file_tool(
                 "Prop Firm Hard Read-Only Violation: TopstepX order/position/user-hub "
                 "endpoints and order mutation calls are strictly forbidden."
             )
+
+    if not is_peer and _is_peer_owned_product_code(rel_posix, norm_resolved):
+        return _deny(
+            "S-L-P Role Separation Violation: Coordinator cannot directly edit Peer-owned "
+            "product code (backend/, frontend/, research/). Load "
+            ".agents/skills/slp-orchestrator/SKILL.md and dispatch a Peer via "
+            "swarm(action='add', model='gemini-4-hydrogen-high', workspace='share')."
+        )
 
     is_harness_runs = (
         rel_posix == "harness/runs"
@@ -873,7 +894,65 @@ def _normalize_shell_paths(cmd: str) -> str:
     return re.sub(r"/(?:\./)+", "/", collapsed).lower()
 
 
-def _evaluate_run_command_tool(args: dict[str, Any], is_peer: bool) -> dict[str, str]:
+def _check_git_push_receipt_gate(base_cwd: Path) -> dict[str, str]:
+    """Require a VERIFIED G4/G5 receipt.json matching HEAD when HEAD modifies product code."""
+    import subprocess
+
+    head_proc = subprocess.run(
+        ["git", "-C", str(base_cwd), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head_proc.returncode != 0 or not head_proc.stdout.strip():
+        return _allow()
+    head_sha = head_proc.stdout.strip().lower()
+
+    files_proc = subprocess.run(
+        ["git", "-C", str(base_cwd), "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if files_proc.returncode != 0:
+        return _allow()
+
+    changed = [ln.strip().replace("\\", "/").lower() for ln in files_proc.stdout.splitlines() if ln.strip()]
+    touches_product = any(
+        p.startswith(("backend/", "frontend/", "research/")) for p in changed
+    )
+    if not touches_product:
+        return _allow()
+
+    runs_dir = base_cwd / "harness" / "runs"
+    if runs_dir.is_dir():
+        for receipt_path in runs_dir.rglob("receipt.json"):
+            try:
+                data = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            verdict = str(data.get("verdict") or "").strip().upper()
+            cand_sha = str(
+                data.get("candidate_sha") or data.get("revision_sha") or ""
+            ).strip().lower()
+            if verdict == "VERIFIED" and cand_sha == head_sha:
+                return _allow()
+
+    return _deny(
+        f"S-L-P G4/G5 Push Gate: git push denied because HEAD ({head_sha[:12]}) modifies "
+        "product code (backend/, frontend/, research/) without a matching VERIFIED "
+        "harness/runs/**/receipt.json (build_verifier.py + 2-pass codex_room_review.py + receipt.py)."
+    )
+
+
+def _evaluate_run_command_tool(
+    args: dict[str, Any],
+    is_peer: bool,
+    *,
+    base_cwd: Path | None = None,
+) -> dict[str, str]:
     cmd = str(args.get("CommandLine") or args.get("command") or args.get("Command") or "").strip()
     if not cmd:
         return _allow()
@@ -910,6 +989,11 @@ def _evaluate_run_command_tool(args: dict[str, Any], is_peer: bool) -> dict[str,
         for match in ENV_TARGET_RE.finditer(scrubbed_cmd):
             if match.group(0).lower() != ".env.example":
                 return _deny("Shell modification or removal of .env secret files is denied.")
+
+    if GIT_PUSH_RE.search(scrubbed_cmd):
+        if is_peer:
+            return _deny("Peer worktrees must never execute git push.")
+        return _check_git_push_receipt_gate(base_cwd or REPO_ROOT)
 
     return _allow()
 
@@ -955,7 +1039,7 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
     if tool_name == "invoke_subagent":
         return _evaluate_invoke_subagent_tool(args, is_peer, excluded_prefixes)
     if tool_name == "run_command":
-        return _evaluate_run_command_tool(args, is_peer)
+        return _evaluate_run_command_tool(args, is_peer, base_cwd=base_cwd)
 
     return _evaluate_file_tool(tool_name, args, base_cwd, is_peer)
 

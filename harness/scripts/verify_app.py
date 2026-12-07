@@ -293,10 +293,11 @@ def _check_hooks(root: Path) -> dict[str, Any]:
             elif deny_decision != "deny":
                 errors.append(f"deny_probe expected 'deny', got {deny_decision!r}.")
 
+            peer_probe_cwd = root / "worktrees" / "doctor-probe" / "swarm-peer-probe"
             allow_decision, allow_err = _run_hook_probe(
                 argv,
                 agents_dir,
-                root,
+                peer_probe_cwd,
                 "doctor_allow",
                 "backend/app/engine/instruments.py",
                 "MES_TICK_SIZE = 0.25\n",

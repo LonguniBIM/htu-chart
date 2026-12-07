@@ -12,6 +12,8 @@
 | **Peer** (Coder & Debater) | **`swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")`** (default `T1` Peer at `~$0.10/task`; `gemini-4-hydrogen-low` constrained to `G0.5` zero-risk pure domain packets; `gemini-4-neon-medium` escalation Peer active strictly via Option 1 single-use HMAC grant `mint-escalation-grant` after `failed_candidates >= 2`; legacy `peer-coder` subagent and `flash` tiers are discontinued) | Implements scoped Task Packet in isolated `share` worktree, writes value-first tests, challenges flawed assumptions (`REOPEN_REQUEST`, `DEPENDENCY_REQUEST`, `BLOCKED`) via `post_message`, delivers immutable git commit (`CANDIDATE_READY`). |
 | **Independent Reviewer** | **Codex CLI** (`codex-room`: parallel `pass1` + `pass2` on `gpt-6.2-sol` `medium` primary; sequential `gemini-4-neon-medium` `agy` fallback only per `harness/model-policy.json` `v3.0.0`; `gemini-4-carbon-high` removed) | Independent 2-pass **read-only** review on exact candidate commit SHA (`correctness_and_tests` + `security_and_invariants`). Always prioritizes Codex CLI when available; never edits files or spawns sub-agents. |
 
+> **Mandatory Orchestration Trigger:** For ANY code implementation or bugfix task touching `backend/`, `frontend/`, or `research/` (including `/goal` sessions), Coordinator **MUST** read `.agents/skills/slp-orchestrator/SKILL.md` on Turn 1 and dispatch a Peer via `swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")`. Direct Coordinator edits to product code and unverified `git push` commands are mechanically denied by `safety_hook.py`.
+
 ## 2. Rule ↔ Mechanical Enforcement Map
 
 | Invariant / Rule | Mechanical Enforcement | Failure Behavior |
@@ -27,6 +29,7 @@
 | Anti-Self-Confirming Tests (`assert True`, `x == x`, swallowed `except: pass`, unapproved `skip`) | `arch_check.py` (`TEST-001`) + Codex `pass1` | Gate fail (`exit 1`) |
 | No Empty Test Suites / Swallowed Exit Codes (`build-verifier`) | `build_verifier.py` (fails on `0 collected` or missing phase target) | `FAILED` (`exit 1`) / `BLOCKED` (`exit 2`) |
 | 2-Pass Independent Review on Exact SHA + Bugfix RED→GREEN + Immutable Receipt | `codex_room_review.py` + `receipt.py` | `BLOCKED` (`exit 2`) or `FAILED` (`exit 1`) |
+| S-L-P Role Separation & `G4/G5` Push Gate (Coordinator blocked from editing `backend/`, `frontend/`, `research/`; `git push` requires `VERIFIED` `receipt.json` matching `HEAD`) | `safety_hook.py` (`PreToolUse`) | Tool call `deny` |
 
 ## 3. Judgment Rules (Only What Machines Cannot Check)
 
