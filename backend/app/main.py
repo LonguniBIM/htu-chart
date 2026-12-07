@@ -28,6 +28,7 @@ from app.api import (
     routes_drawings,
     routes_layout,
     routes_market,
+    routes_research,
     routes_status,
 )
 from app.config import Settings, load_settings
@@ -48,6 +49,7 @@ from app.services.bt7h_dataset_service import Bt7hDatasetService
 from app.services.command_service import CommandService
 from app.services.history_service import HistoryBackfillService
 from app.services.live_feed_service import LiveFeedService
+from app.services.research_service import ResearchStatusService
 from app.services.ws_broadcaster import WsBroadcaster
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
@@ -257,6 +259,7 @@ def create_app(
             history_service=history_service,
             clock=clock,
         )
+        research_service = ResearchStatusService(resolved_settings, clock=clock)
         sandbox_runner = SandboxRunner(
             resolved_settings,
             container_executor=sandbox_container_executor,
@@ -297,6 +300,7 @@ def create_app(
         app_instance.state.live_feed_service = live_feed_service
         app_instance.state.backtest_service = backtest_service
         app_instance.state.bt7h_dataset_service = bt7h_dataset_service
+        app_instance.state.research_service = research_service
         app_instance.state.sandbox_runner = sandbox_runner
         app_instance.state.chart_context_service = chart_context_service
         app_instance.state.mcp_server = mcp_server
@@ -386,6 +390,7 @@ def create_app(
     application.include_router(routes_layout.router)
     application.include_router(routes_market.router)
     application.include_router(routes_market.ws_router)
+    application.include_router(routes_research.router)
 
     dist_dir = _resolve_frontend_dist_dir(resolved_settings)
     if dist_dir is not None:

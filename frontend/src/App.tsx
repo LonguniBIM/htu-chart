@@ -34,6 +34,7 @@ import { TopToolbar, type TestTelegramFeedback } from "./layout/TopToolbar";
 import { WorkspaceGrid } from "./layout/WorkspaceGrid";
 import { ReplayControlBar } from "./replay/ReplayControlBar";
 import { useReplayStore, type ReplayTarget } from "./replay/replayStore";
+import { ResearchPanel } from "./research/ResearchPanel";
 import {
   buildDrawingScopeKey,
   useDrawingStore,
@@ -85,6 +86,7 @@ export function App() {
   const [testTelegramFeedback, setTestTelegramFeedback] = useState<TestTelegramFeedback | null>(
     null,
   );
+  const [isResearchOpen, setIsResearchOpen] = useState<boolean>(false);
 
   const activeLayout = useLayoutStore((state) => state.activeLayout);
   const activePaneId = useLayoutStore((state) => state.activePaneId);
@@ -229,6 +231,7 @@ export function App() {
       resolvedModesRef.current.clear();
       prevFeedStateRef.current = "DISCONNECTED";
       setIsRetryingContracts(false);
+      setIsResearchOpen(false);
       setTestTelegramFeedback(null);
       setRetrySchedule((prev) => ({ attempt: 0, nonce: prev.nonce + 1 }));
       setContractsPendingRetry(false);
@@ -1357,6 +1360,8 @@ export function App() {
         onToggleBacktest={() => useBacktestStore.getState().togglePanel()}
         isAgentOpen={isAgentOpen}
         onToggleAgent={() => useAgentStore.getState().togglePanel()}
+        isResearchOpen={isResearchOpen}
+        onToggleResearch={() => setIsResearchOpen((prev) => !prev)}
         onToggleScanner={(nextEnabled) => void handleToggleScanner(nextEnabled)}
         scannerToggleInFlight={scannerToggleInFlight}
         onTestTelegram={() => void handleTestTelegram()}
@@ -1385,6 +1390,11 @@ export function App() {
           activeDrawingScope={activeDrawingScope}
           statusData={statusData}
           contextUpdateRequest={agentContextUpdateRequest}
+        />
+        <ResearchPanel
+          isOpen={isResearchOpen}
+          onClose={() => setIsResearchOpen(false)}
+          onAuthError={handlePaneAuthError}
         />
       </div>
     </div>

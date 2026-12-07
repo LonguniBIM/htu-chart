@@ -1,0 +1,357 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ResearchStatusResponse, StatusResponse } from "../api/types";
+import { TopToolbar } from "../layout/TopToolbar";
+import { useLayoutStore } from "../store/layoutStore";
+import { ResearchPanel } from "./ResearchPanel";
+
+function makeResearchPayload(
+  overrides: Partial<ResearchStatusResponse> = {},
+): ResearchStatusResponse {
+  return {
+    heartbeat: {
+      warehouse_status: "OK",
+      active_generation_id: "gen_20270201T140000Z_0005",
+      last_daily_sync_utc: 1801490455,
+      last_daily_sync_status: "COMPLETED",
+      peak_rss_mb: 160.5,
+      storage_tiers: {
+        d_local: {
+          status: "OK",
+          generation_id: "gen_20270201T140000Z_0005",
+          updated_at_utc: 1801490400,
+        },
+        e_mirror: {
+          status: "MIRRORED",
+          generation_id: "gen_20270201T140000Z_0005",
+          verified_files: 12,
+          retained_count: 2,
+          topology_class: "LOGICAL_LOCAL_MIRROR_SAME_PHYSICAL_FAILURE_DOMAIN",
+        },
+        gdrive: {
+          status: "LOCAL_EXPORT_READY",
+          off_device_protected: false,
+          generation_id: "gen_20270201T140000Z_0005",
+          last_remote_confirmed_generation_id: "gen_0004",
+          last_remote_confirmed_at_utc: 1801400000,
+        },
+      },
+      stale_cache: false,
+      checked_at_utc: 1801490600,
+      error: null,
+    },
+    campaign: {
+      campaign_id: "camp_bt7h_oos_2027q1",
+      campaign_name: "BT_7H Clean OOS Shadow Campaign 2027 Q1",
+      status: "FROZEN",
+      champion_policy_id: "CHAMPION_PURE_135M",
+      eligibility_policy_sha256: "207092665568128a9abc",
+      excluded_windows: ["INSPECTED_OCT_DEC_2026"],
+      n_groups: 35,
+      targets: { s01: 30, wp5b: 60, wp5c: 200 },
+      active_weeks: 9,
+      globex_days: 12,
+      wins: 18,
+      losses: 17,
+      minority_class_count: 17,
+      rolls_completed: 1,
+      excluded_oct_dec_2026_count: 40,
+      milestones_ready: {
+        S01_READY: true,
+        WP5B_READY: false,
+        WP5C_READY: false,
+      },
+      milestone_alerts_sent: {
+        S01_READY: {
+          milestone: "S01_READY",
+          sent_at_utc: 1801490500,
+          channels: { telegram: { status: "SENT" }, windows_toast: { status: "SENT" } },
+        },
+      },
+    },
+    policies: [
+      {
+        policy_id: "CHAMPION_PURE_135M",
+        policy_version: "1.0.0",
+        policy_status: "ENABLED",
+        is_executable: true,
+        spec_completeness_status: "COMPLETE",
+        mgc_role: "DESCRIPTIVE_NON_EXECUTABLE",
+        incompleteness_reason: null,
+        barred: false,
+        state: "ACTIVE",
+        transition_reason: "Campaign baseline champion",
+        updated_at_utc: 1798761600,
+      },
+      {
+        policy_id: "CHAMPION_ADAPT_TF",
+        policy_version: "1.0.0",
+        policy_status: "ENABLED",
+        is_executable: true,
+        spec_completeness_status: "COMPLETE",
+        mgc_role: "DESCRIPTIVE_NON_EXECUTABLE",
+        incompleteness_reason: null,
+        barred: false,
+        state: "EVALUATING",
+        transition_reason: "Frozen in EVALUATING",
+        updated_at_utc: 1798761600,
+      },
+      {
+        policy_id: "CHALLENGER_C3_BAR45_4ROOT",
+        policy_version: "1.0.0",
+        policy_status: "DISABLED",
+        is_executable: false,
+        spec_completeness_status: "INCOMPLETE_POLICY_SPEC",
+        mgc_role: "EXECUTABLE_UNSPECIFIED",
+        incompleteness_reason: "INCOMPLETE_POLICY_SPEC: missing portfolio_rules.mgc_slot_concurrency",
+        barred: true,
+        state: "INSUFFICIENT_EVIDENCE",
+        transition_reason: "INCOMPLETE_POLICY_SPEC",
+        updated_at_utc: 1798761600,
+      },
+    ],
+    evaluations: {
+      latest_runs: [],
+      v09_replay: {
+        eval_run_id: "erun_v09_1",
+        outcome_status: "NOT_REPRODUCED",
+        claim_id: "v09_claim",
+        provenance_label: "PLANNER_REPORTED / PENDING_INDEPENDENT_VALIDATION",
+        blocks_fresh_shadow_capture: false,
+        legacy_filled: 23,
+        legacy_net_pnl: 2778.0,
+        active_filled: 24,
+        active_net_pnl: 2951.56,
+        cutoff_divergence_count: 8,
+        mismatch_reasons: [],
+        created_at_utc: 1796640000,
+      },
+      rolling_20_25: {
+        status: "OK",
+        sample_size: 25,
+        window_size: 25,
+        min_sample: 20,
+        win_rate_pct: 52.0,
+        net_pnl_dollars: 450.0,
+        auto_mutate_strategy: false,
+      },
+      wp5b_cusum: {
+        status: "DATA_GATED",
+        detail_status: "DATA_GATED",
+        observed_count: 35,
+        required_n_groups: 60,
+        max_c_pos: 0,
+        max_c_neg: 0,
+        first_alert_index: null,
+        h_threshold: null,
+        k_allowance: null,
+        auto_mutate_strategy: false,
+        requires_owner_review: true,
+      },
+      auto_mutate_strategy: false,
+    },
+    ...overrides,
+  };
+}
+
+describe("ResearchPanel & TopToolbar Research toggle", () => {
+  beforeEach(() => {
+    useLayoutStore.getState().reset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    useLayoutStore.getState().reset();
+  });
+
+  it("renders all 4 monitor sections with green ready progress, LOCAL_EXPORT_READY vs REMOTE_CONFIRMED, barred policy, and CUSUM states", async () => {
+    /**
+     * Contract: ResearchPanel fetches GET /api/research/status on open, renders green ready progress bars for reached milestones,
+     * distinguishes LOCAL_EXPORT_READY vs REMOTE_CONFIRMED backup tiers, highlights barred CHALLENGER_C3_BAR45_4ROOT,
+     * and shows DATA_GATED / DRIFT_ALERT CUSUM with auto_mutate_strategy: false.
+     * Defect caught: Misrendering milestone readiness colors, hiding barred policy state, or missing explicit Refresh.
+     */
+    const firstPayload = makeResearchPayload();
+    const secondPayload = makeResearchPayload({
+      heartbeat: {
+        ...firstPayload.heartbeat,
+        storage_tiers: {
+          ...firstPayload.heartbeat.storage_tiers,
+          gdrive: {
+            ...firstPayload.heartbeat.storage_tiers.gdrive,
+            status: "REMOTE_CONFIRMED",
+            off_device_protected: true,
+          },
+        },
+      },
+      campaign: {
+        ...firstPayload.campaign,
+        n_groups: 65,
+        milestones_ready: {
+          S01_READY: true,
+          WP5B_READY: true,
+          WP5C_READY: false,
+        },
+      },
+      evaluations: {
+        ...firstPayload.evaluations,
+        wp5b_cusum: {
+          ...firstPayload.evaluations.wp5b_cusum,
+          status: "DRIFT_ALERT",
+          detail_status: "DRIFT_ALERT_NEGATIVE",
+          observed_count: 65,
+          max_c_neg: 3.9,
+          auto_mutate_strategy: false,
+        },
+      },
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => firstPayload,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => secondPayload,
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<ResearchPanel isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("research-warehouse-status").textContent).toBe("OK");
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/research/status");
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+
+    // S01_READY is green/ready while WP5B_READY & WP5C_READY are collecting
+    const s01Box = screen.getByTestId("milestone-progress-S01_READY");
+    const wp5bBox = screen.getByTestId("milestone-progress-WP5B_READY");
+    expect(s01Box.className).toContain("research-progress--ready");
+    expect(s01Box.querySelector(".research-progress__fill")?.className).toContain(
+      "research-progress__fill--ready",
+    );
+    expect(wp5bBox.className).not.toContain("research-progress--ready");
+
+    // GDrive LOCAL_EXPORT_READY amber badge
+    const gdriveBadge = screen.getByTestId("tier-gdrive-badge");
+    expect(gdriveBadge.textContent).toBe("LOCAL_EXPORT_READY");
+    expect(gdriveBadge.className).toContain("research-badge--amber");
+
+    // Barred CHALLENGER_C3_BAR45_4ROOT red badge
+    const barredBadge = screen.getByTestId("policy-barred-CHALLENGER_C3_BAR45_4ROOT");
+    expect(barredBadge.textContent).toContain("BARRED");
+    expect(barredBadge.className).toContain("research-badge--red");
+
+    // DATA_GATED CUSUM & auto_mutate_strategy: false
+    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("DATA_GATED");
+    expect(screen.getByTestId("auto-mutate-badge").textContent).toBe("auto_mutate_strategy: false");
+
+    // Click Refresh -> ?refresh=true transitions to REMOTE_CONFIRMED, WP5B_READY green, DRIFT_ALERT red
+    fireEvent.click(screen.getByTestId("research-refresh-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("tier-gdrive-badge").textContent).toBe("REMOTE_CONFIRMED");
+    });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/research/status?refresh=true");
+    expect(screen.getByTestId("tier-gdrive-badge").className).toContain("research-badge--green");
+    expect(screen.getByTestId("milestone-progress-WP5B_READY").className).toContain(
+      "research-progress--ready",
+    );
+    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("DRIFT_ALERT");
+    expect(screen.getByTestId("cusum-status-badge").className).toContain("research-badge--red");
+  });
+
+  it("handles LOCK_BUSY gracefully, forwards 401 to onAuthError, and aborts in-flight fetch on unmount", async () => {
+    /**
+     * Contract: ResearchPanel displays LOCK_BUSY without crashing, invokes onAuthError on HTTP 401, and aborts in-flight fetch on unmount.
+     * Defect caught: Unhandled rejection after panel closes or failing to clear session on 401.
+     */
+    const lockPayload = makeResearchPayload({
+      heartbeat: {
+        ...makeResearchPayload().heartbeat,
+        warehouse_status: "LOCK_BUSY",
+        stale_cache: true,
+        error: "Conflicting lock is held",
+      },
+    });
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => lockPayload,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onAuthError = vi.fn();
+    const { rerender, unmount } = render(
+      <ResearchPanel isOpen={true} onClose={vi.fn()} onAuthError={onAuthError} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("research-warehouse-status").textContent).toBe("LOCK_BUSY");
+    });
+    expect(screen.getByTestId("research-warehouse-status").className).toContain("research-badge--amber");
+
+    // 401 on refresh calls onAuthError
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      statusText: "Unauthorized",
+      json: async () => ({ detail: "Session expired" }),
+    });
+    fireEvent.click(screen.getByTestId("research-refresh-btn"));
+    await waitFor(() => {
+      expect(onAuthError).toHaveBeenCalledWith(401, "Session expired");
+    });
+
+    // Pending fetch aborts cleanly on close/unmount
+    let capturedSignal: AbortSignal | undefined;
+    fetchMock.mockImplementationOnce((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal as AbortSignal;
+      return new Promise(() => {
+        // intentionally pending
+      });
+    });
+    rerender(<ResearchPanel isOpen={false} onClose={vi.fn()} onAuthError={onAuthError} />);
+    rerender(<ResearchPanel isOpen={true} onClose={vi.fn()} onAuthError={onAuthError} />);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+    act(() => {
+      unmount();
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("wires Research toggle button in TopToolbar", () => {
+    /**
+     * Contract: TopToolbar renders Research toggle button with aria-pressed matching isResearchOpen and invokes onToggleResearch.
+     * Defect caught: Missing or non-interactive Research button in TopToolbar.
+     */
+    const onToggleResearch = vi.fn();
+    const statusData: StatusResponse = { connected: true, feed_state: "LIVE" };
+    render(
+      <TopToolbar
+        wsState="connected"
+        statusData={statusData}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+        isResearchOpen={true}
+        onToggleResearch={onToggleResearch}
+      />,
+    );
+    const btn = screen.getByTestId("research-toggle-btn");
+    expect(btn.getAttribute("aria-pressed")).toBe("true");
+    expect(btn.className).toContain("terminal-button--active");
+    fireEvent.click(btn);
+    expect(onToggleResearch).toHaveBeenCalledTimes(1);
+  });
+});

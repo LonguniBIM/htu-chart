@@ -380,3 +380,42 @@ stateDiagram-v2
 - **Bounded API & Formula-Safe Export (`F01`, `F-06`)**: `/api/bt7h/zones`, `/api/bt7h/events` (`limit <= 1000` JSON, `<= 10_000` CSV with `Content-Disposition: attachment` and leading `=`, `+`, `-`, `@`, `\t`, `\r` neutralization), and `/api/bt7h/scan/{job_id}` enforce `require_session`, while `POST /api/bt7h/scan` (`202 Accepted`, `429` queue full, `400` validation) enforces `require_csrf`.
 
 
+---
+
+## 11. WP4 Research & ML Monitor & Idempotent Milestone Alerts (`F01, R05, SEC-001, SEC-002, SLOP-002`)
+
+### §11.1 Idempotent Clean OOS Milestone Alert Ledger (`research/ops/milestone_alerts.py`, `daily_sync.py`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> SKIPPED: "daily_sync did not finish COMPLETED"
+    [*] --> EVALUATING: "Stage 5 runs after local_sync/mirror/gdrive COMPLETED"
+    EVALUATING --> NO_ACTIVE_CAMPAIGN: "warehouse.duckdb missing or no FROZEN campaign"
+    EVALUATING --> NO_NEW_MILESTONES: "All reached milestones already in milestone_alerts_sent.json (<1s)"
+    EVALUATING --> DISPATCHING: "New milestone crossed (S01_READY / WP5B_READY / WP5C_READY)"
+    DISPATCHING --> ALERTED: "At least one channel SENT -> _atomic_write_json persists ledger without secrets"
+    DISPATCHING --> DISPATCH_ERROR: "All channels failed/skipped (daily_sync still remains COMPLETED)"
+    DISPATCHING --> LEDGER_ERROR: "_atomic_write_json fails -> prior ledger preserved intact"
+    NO_ACTIVE_CAMPAIGN --> [*]
+    NO_NEW_MILESTONES --> [*]
+    ALERTED --> [*]
+    DISPATCH_ERROR --> [*]
+    LEDGER_ERROR --> [*]
+```
+
+### §11.2 Read-Only Warehouse Monitor & TTL Cache (`ResearchStatusService`, `GET /api/research/status`, `ResearchPanel.tsx`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> COLD_CACHE: "Backend startup (no DuckDB handle held open)"
+    COLD_CACHE --> CACHE_FRESH: "GET /api/research/status -> asyncio.to_thread read_only=True + finally close()"
+    CACHE_FRESH --> CACHE_FRESH: "Requests within research_status_cache_ttl_sec (default 20s) coalesce without reopening DuckDB"
+    CACHE_FRESH --> CACHE_FRESH: "TTL expired or ?refresh=true -> serialized _refresh_lock query succeeds (OK/DEGRADED/NOT_FOUND)"
+    CACHE_FRESH --> LOCK_BUSY_STALE: "Refresh hits 21:00 VN WarehouseWriterLock -> HTTP 200 warehouse_status=LOCK_BUSY, stale_cache=true"
+    COLD_CACHE --> LOCK_BUSY_COLD: "Initial read hits DuckDB lock -> HTTP 200 warehouse_status=LOCK_BUSY, zero 500"
+```
+
+**Invariants**:
+- **Permanent `INSPECTED_OCT_DEC_2026` Exclusion & `R05` Globex Calendar**: Both `milestone_alerts.py` and `research_service.py` exclude `2026-10-01T00:00:00Z..2026-12-31T23:59:59Z` (`INSPECTED_OCT_DEC_2026`) from `n_groups`, `active_weeks`, `globex_days`, `wins`/`losses`, and `rolls_completed`, and compute trading dates and ISO weeks strictly in `ZoneInfo("America/New_York")` using the 18:00 ET CME Globex rollover boundary (zero naive `utcnow()`).
+- **Zero-Secret Dispatch & Read-Only Safety (`SEC-001`, `SEC-002`)**: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are read transiently in RAM from `os.environ` or repo `.env` with `https://` enforcement for non-loopback URLs and never persisted to DuckDB, `milestone_alerts_sent.json`, `DailySyncReceipt`, or logs. `GET /api/research/status` enforces `Depends(require_session)`, opens DuckDB strictly with `read_only=True`, closes the connection in `finally`, redacts error strings via `redact_secrets`, and hardcodes `auto_mutate_strategy: false` across `WP5B/CUSUM` and rolling `20/25` telemetry.
+- **Timer-Free Frontend Drawer (`SLOP-002`)**: `ResearchPanel.tsx` fetches on panel open and explicit `Refresh` click via `AbortController` cleanup with zero `setInterval` or `setTimeout` polling loops.

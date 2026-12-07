@@ -1163,3 +1163,161 @@ export interface ChartSettingTemplateMutationResponse {
   template_id?: string | undefined;
   templates: ChartSettingTemplateRecord[];
 }
+
+export type ResearchWarehouseStatus = "OK" | "NOT_FOUND" | "LOCK_BUSY" | "DEGRADED";
+
+export interface ResearchStorageTierLocal {
+  status: string;
+  generation_id: string | null;
+  updated_at_utc: number | null;
+}
+
+export interface ResearchStorageTierMirror {
+  status: string;
+  generation_id: string | null;
+  verified_files: number | null;
+  retained_count: number;
+  topology_class: string | null;
+}
+
+export interface ResearchStorageTierGdrive {
+  status: string;
+  off_device_protected: boolean;
+  generation_id: string | null;
+  last_remote_confirmed_generation_id: string | null;
+  last_remote_confirmed_at_utc: number | null;
+}
+
+export interface ResearchHeartbeat {
+  warehouse_status: ResearchWarehouseStatus;
+  active_generation_id: string | null;
+  last_daily_sync_utc: number | null;
+  last_daily_sync_status: string | null;
+  peak_rss_mb: number | null;
+  storage_tiers: {
+    d_local: ResearchStorageTierLocal;
+    e_mirror: ResearchStorageTierMirror;
+    gdrive: ResearchStorageTierGdrive;
+  };
+  stale_cache: boolean;
+  checked_at_utc: number;
+  error: string | null;
+}
+
+export interface ResearchMilestoneSentRecord {
+  milestone: string;
+  sent_at_utc: number | null;
+  channels: Record<string, { status: string }>;
+}
+
+export interface ResearchCampaign {
+  campaign_id: string | null;
+  campaign_name: string | null;
+  status: string | null;
+  champion_policy_id: string | null;
+  eligibility_policy_sha256: string | null;
+  excluded_windows: string[];
+  n_groups: number;
+  targets: {
+    s01: number;
+    wp5b: number;
+    wp5c: number;
+  };
+  active_weeks: number;
+  globex_days: number;
+  wins: number;
+  losses: number;
+  minority_class_count: number;
+  rolls_completed: number;
+  excluded_oct_dec_2026_count: number;
+  milestones_ready: {
+    S01_READY: boolean;
+    WP5B_READY: boolean;
+    WP5C_READY: boolean;
+  };
+  milestone_alerts_sent: Record<string, ResearchMilestoneSentRecord>;
+}
+
+export interface ResearchPolicyEntry {
+  policy_id: string;
+  policy_version: string;
+  policy_status: string;
+  is_executable: boolean;
+  spec_completeness_status: string;
+  mgc_role: string;
+  incompleteness_reason: string | null;
+  barred: boolean;
+  state: string;
+  transition_reason: string | null;
+  updated_at_utc: number;
+}
+
+export interface ResearchEvaluationRun {
+  eval_run_id: string;
+  campaign_id: string;
+  run_kind: string;
+  champion_policy_id: string;
+  challenger_policy_id: string | null;
+  outcome_status: string;
+  n_groups: number;
+  pbo_value: number | null;
+  pbo_status: string;
+  psi_value: number | null;
+  psi_status: string;
+  summary: Record<string, unknown>;
+  created_at_utc: number;
+}
+
+export interface ResearchV09Replay {
+  eval_run_id: string;
+  outcome_status: string;
+  claim_id: string | null;
+  provenance_label: string | null;
+  blocks_fresh_shadow_capture: boolean;
+  legacy_filled: number | null;
+  legacy_net_pnl: number | null;
+  active_filled: number | null;
+  active_net_pnl: number | null;
+  cutoff_divergence_count: number | null;
+  mismatch_reasons: string[];
+  created_at_utc: number;
+}
+
+export interface ResearchRolling2025 {
+  status: "OK" | "WARNING" | "INSUFFICIENT_SAMPLE" | string;
+  sample_size: number;
+  window_size: number;
+  min_sample: number;
+  win_rate_pct: number | null;
+  net_pnl_dollars: number;
+  auto_mutate_strategy: false;
+}
+
+export interface ResearchWp5bCusum {
+  status: "DATA_GATED" | "IN_CONTROL" | "DRIFT_ALERT" | string;
+  detail_status: string;
+  observed_count: number;
+  required_n_groups: number;
+  max_c_pos: number;
+  max_c_neg: number;
+  first_alert_index: number | null;
+  h_threshold: number | null;
+  k_allowance: number | null;
+  auto_mutate_strategy: false;
+  requires_owner_review: boolean;
+}
+
+export interface ResearchEvaluations {
+  latest_runs: ResearchEvaluationRun[];
+  v09_replay: ResearchV09Replay | null;
+  rolling_20_25: ResearchRolling2025;
+  wp5b_cusum: ResearchWp5bCusum;
+  auto_mutate_strategy: false;
+}
+
+export interface ResearchStatusResponse {
+  heartbeat: ResearchHeartbeat;
+  campaign: ResearchCampaign;
+  policies: ResearchPolicyEntry[];
+  evaluations: ResearchEvaluations;
+}

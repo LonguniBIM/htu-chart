@@ -38,6 +38,7 @@ import type {
   LayoutPayload,
   LayoutRecord,
   PersistedDrawingType,
+  ResearchStatusResponse,
   RootSymbol,
   StatusResponse,
   TestTelegramAlertResponse,
@@ -931,6 +932,25 @@ export async function deleteChartSettingTemplate(
   }
   return apiRequest<ChartSettingTemplateMutationResponse>(
     `/api/chart-settings/templates/${encodeURIComponent(templateId)}`,
+    opts,
+  );
+}
+
+export async function fetchResearchStatus(
+  options?: { refresh?: boolean },
+  signal?: AbortSignal,
+): Promise<ResearchStatusResponse> {
+  const query = new URLSearchParams();
+  if (options?.refresh) {
+    query.set("refresh", "true");
+  }
+  const qs = query.toString();
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<ResearchStatusResponse>(
+    qs ? `/api/research/status?${qs}` : "/api/research/status",
     opts,
   );
 }

@@ -29,6 +29,11 @@ from research.archive.config import (
 from research.archive.healer import detect_live_app_running, heal_gaps
 from research.archive.lock import WarehouseLockBusyError, WarehouseWriterLock
 from research.archive.publisher import PublishError, _atomic_write_json
+from research.ops.milestone_alerts import (
+    TelegramSender,
+    ToastSender,
+    evaluate_and_dispatch_milestone_alerts,
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -71,6 +76,7 @@ class DailySyncReceipt:
     heal: StageTiming
     mirror: StageTiming
     gdrive_export: StageTiming
+    milestone_alerts: StageTiming
     receipt_path: Path
 
     def to_payload(self) -> dict[str, Any]:
@@ -115,6 +121,8 @@ def run_daily_sync(
     available_ram_bytes_override: int | None = None,
     free_disk_bytes_override: int | None = None,
     live_app_detected_override: bool | None = None,
+    milestone_telegram_sender: TelegramSender | None = None,
+    milestone_toast_sender: ToastSender | None = None,
 ) -> DailySyncReceipt:
     """Execute bounded daily 21:00 VN sync with separate local/heal timing and chained backups."""
     run_id = f"daily_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
@@ -134,6 +142,7 @@ def run_daily_sync(
     heal_stage = _skipped_stage("SKIPPED_NOT_REQUESTED", "Gap healing not requested", now_utc=started_utc)
     mirror_stage = _skipped_stage("SKIPPED", "Mirror not run", now_utc=started_utc)
     gdrive_stage = _skipped_stage("SKIPPED", "Google Drive export not run", now_utc=started_utc)
+    milestone_stage = _skipped_stage("SKIPPED", "Milestone alert check not run", now_utc=started_utc)
 
     avail_ram: int | None = None
     free_disk: int | None = None
@@ -312,6 +321,54 @@ def run_daily_sync(
                 metadata=mirror_stage.metadata,
             )
 
+    # Stage 5: Non-fatal clean OOS milestone alert check & dispatch (< 1s when no new alert)
+    if final_status == "COMPLETED":
+        ma_start = int(datetime.now(UTC).timestamp())
+        ma_mono = time.perf_counter()
+        try:
+            ma_res = evaluate_and_dispatch_milestone_alerts(
+                config,
+                telegram_sender=milestone_telegram_sender,
+                toast_sender=milestone_toast_sender,
+            )
+            ma_dur = round(time.perf_counter() - ma_mono, 6)
+            ma_end = int(datetime.now(UTC).timestamp())
+            detail_parts = [f"status={ma_res.status}"]
+            if ma_res.campaign_id:
+                detail_parts.append(f"campaign={ma_res.campaign_id}")
+            if ma_res.triggered_milestones:
+                detail_parts.append(f"triggered={','.join(ma_res.triggered_milestones)}")
+            if ma_res.errors:
+                detail_parts.append(f"errors={'; '.join(ma_res.errors)}")
+            milestone_stage = StageTiming(
+                status=ma_res.status,
+                started_at_utc=ma_start,
+                finished_at_utc=ma_end,
+                duration_sec=ma_dur,
+                detail=" | ".join(detail_parts),
+                metadata={
+                    "campaign_id": ma_res.campaign_id,
+                    "ready_milestones": list(ma_res.ready_milestones),
+                    "already_sent_milestones": list(ma_res.already_sent_milestones),
+                    "triggered_milestones": list(ma_res.triggered_milestones),
+                    "metrics": ma_res.progress.to_metrics_dict() if ma_res.progress else None,
+                    "dispatches": list(ma_res.dispatches),
+                    "errors": list(ma_res.errors),
+                    "ledger_path": str(ma_res.ledger_path),
+                },
+            )
+        except Exception as exc:
+            ma_dur = round(time.perf_counter() - ma_mono, 6)
+            ma_end = int(datetime.now(UTC).timestamp())
+            milestone_stage = StageTiming(
+                status="DISPATCH_ERROR",
+                started_at_utc=ma_start,
+                finished_at_utc=ma_end,
+                duration_sec=ma_dur,
+                detail=f"Milestone alert stage error (non-fatal): {exc}",
+                metadata={"errors": [str(exc)]},
+            )
+
     finished_utc = int(datetime.now(UTC).timestamp())
     total_dur = round(time.perf_counter() - t0_mono, 6)
 
@@ -335,6 +392,7 @@ def run_daily_sync(
         heal=heal_stage,
         mirror=mirror_stage,
         gdrive_export=gdrive_stage,
+        milestone_alerts=milestone_stage,
         receipt_path=receipt_path,
     )
     _write_receipt(config, receipt)

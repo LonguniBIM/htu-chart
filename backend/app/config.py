@@ -226,6 +226,8 @@ class Settings(BaseSettings):
 
     frontend_dist_dir: Path | None = None
     data_dir: Path = Path("data")
+    bt7h_warehouse_dir: Path | None = None
+    research_status_cache_ttl_sec: float = Field(default=20.0, ge=0.0, le=300.0)
 
     @field_validator("agent_sandbox_runtime", mode="before")
     @classmethod
@@ -263,9 +265,9 @@ class Settings(BaseSettings):
             )
         return cleaned.lower()
 
-    @field_validator("frontend_dist_dir", mode="before")
+    @field_validator("frontend_dist_dir", "bt7h_warehouse_dir", mode="before")
     @classmethod
-    def _validate_frontend_dist_dir(cls, value: object) -> Path | None:
+    def _validate_optional_dir(cls, value: object) -> Path | None:
         if value is None:
             return None
         if isinstance(value, Path):

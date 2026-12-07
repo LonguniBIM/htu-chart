@@ -1,0 +1,661 @@
+"""WP4: Automatic idempotent OOS milestone alerts (S01_READY, WP5B_READY, WP5C_READY)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import duckdb
+import httpx
+
+from research.archive.config import ArchiveConfig
+from research.archive.publisher import _atomic_write_json
+from research.eval.campaign import (
+    INSPECTED_OCT_DEC_2026_END_UTC,
+    INSPECTED_OCT_DEC_2026_START_UTC,
+)
+
+NY_TZ = ZoneInfo("America/New_York")
+LEDGER_SCHEMA_VERSION = "bt7h.ops.milestone_alerts_sent.v1"
+LEDGER_FILENAME = "milestone_alerts_sent.json"
+
+MILESTONE_S01 = "S01_READY"
+MILESTONE_WP5B = "WP5B_READY"
+MILESTONE_WP5C = "WP5C_READY"
+MILESTONE_ORDER: tuple[str, ...] = (MILESTONE_S01, MILESTONE_WP5B, MILESTONE_WP5C)
+
+DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org"
+MAX_TELEGRAM_TIMEOUT_SEC = 5.0
+DEFAULT_TELEGRAM_TIMEOUT_SEC = 4.5
+DEFAULT_TOAST_TIMEOUT_SEC = 3.0
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_TELEGRAM_BOT_URL_RE = re.compile(r"/bot\d+:[^/\s?#\"'<>\\]+", re.IGNORECASE)
+_TOKEN_PARAM_RE = re.compile(
+    r"(?i)\b(TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|chat_id|botToken|token)\b(\s*[:=]\s*)([^\s,;'\"}\]]+)"
+)
+
+
+@dataclass(frozen=True)
+class CleanOOSProgress:
+    """Clean OOS readiness metrics for the active FROZEN evaluation campaign."""
+
+    campaign_id: str
+    campaign_name: str
+    champion_policy_id: str
+    n_groups: int
+    globex_days: int
+    active_weeks: int
+    wins: int
+    losses: int
+    minority_class_count: int
+    rolls_completed: int
+    excluded_oct_dec_2026_count: int
+    s01_ready: bool
+    wp5b_ready: bool
+    wp5c_ready: bool
+
+    def ready_milestones(self) -> tuple[str, ...]:
+        ready: list[str] = []
+        if self.s01_ready:
+            ready.append(MILESTONE_S01)
+        if self.wp5b_ready:
+            ready.append(MILESTONE_WP5B)
+        if self.wp5c_ready:
+            ready.append(MILESTONE_WP5C)
+        return tuple(ready)
+
+    def to_metrics_dict(self) -> dict[str, Any]:
+        return {
+            "n_groups": self.n_groups,
+            "globex_days": self.globex_days,
+            "active_weeks": self.active_weeks,
+            "wins": self.wins,
+            "losses": self.losses,
+            "minority_class_count": self.minority_class_count,
+            "rolls_completed": self.rolls_completed,
+            "excluded_oct_dec_2026_count": self.excluded_oct_dec_2026_count,
+        }
+
+
+@dataclass(frozen=True)
+class ChannelDispatchOutcome:
+    """Result of dispatching one milestone alert through a single notification channel."""
+
+    channel: str
+    status: str
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class MilestoneAlertRunResult:
+    """Summary of one milestone alert evaluation & idempotent dispatch run."""
+
+    status: str
+    campaign_id: str | None
+    progress: CleanOOSProgress | None
+    ready_milestones: tuple[str, ...]
+    already_sent_milestones: tuple[str, ...]
+    triggered_milestones: tuple[str, ...]
+    dispatches: tuple[dict[str, Any], ...]
+    errors: tuple[str, ...]
+    ledger_path: Path
+    duration_sec: float
+
+
+TelegramSender = Callable[[str, str, str, str], ChannelDispatchOutcome]
+ToastSender = Callable[[str, str], ChannelDispatchOutcome]
+
+
+def globex_trading_date(ts_utc: int) -> date:
+    """Compute CME Globex trading date in America/New_York (18:00 ET rolls to next day)."""
+    ny_dt = datetime.fromtimestamp(int(ts_utc), tz=UTC).astimezone(NY_TZ)
+    if ny_dt.hour >= 18:
+        return ny_dt.date() + timedelta(days=1)
+    return ny_dt.date()
+
+
+def globex_iso_week(trading_date: date) -> str:
+    """Return canonical ISO calendar week string ``YYYY-Www`` for a Globex trading date."""
+    iso = trading_date.isocalendar()
+    return f"{iso.year:04d}-W{iso.week:02d}"
+
+
+def _redact_text(text: str, *extra_secrets: str) -> str:
+    redacted = _TELEGRAM_BOT_URL_RE.sub("/bot***REDACTED***", text)
+    redacted = _TOKEN_PARAM_RE.sub(r"\1\2***REDACTED***", redacted)
+    for secret in sorted({s.strip() for s in extra_secrets if s and s.strip()}, key=len, reverse=True):
+        redacted = redacted.replace(secret, "***REDACTED***")
+    return redacted
+
+
+def _validate_telegram_api_base_url(raw_url: str) -> str:
+    cleaned = raw_url.strip() or DEFAULT_TELEGRAM_API_BASE_URL
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("TELEGRAM_API_BASE_URL must be a valid http:// or https:// URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("TELEGRAM_API_BASE_URL must not contain embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("TELEGRAM_API_BASE_URL must not contain query or fragment components")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError("TELEGRAM_API_BASE_URL must include a hostname")
+    if scheme == "http" and hostname not in _LOOPBACK_HOSTS:
+        raise ValueError("Non-loopback TELEGRAM_API_BASE_URL must use https://")
+    return cleaned.rstrip("/")
+
+
+def _parse_dotenv_file(env_path: Path) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    if not env_path.is_file():
+        return parsed
+    try:
+        raw_lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return parsed
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = value.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        parsed[key] = val
+    return parsed
+
+
+def _load_telegram_credentials(
+    repo_root: Path,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str, str]:
+    active_env = os.environ if env is None else env
+    dotenv_cache: dict[str, str] | None = None
+
+    def _get_val(name: str) -> str:
+        nonlocal dotenv_cache
+        direct = active_env.get(name)
+        if direct is not None and direct.strip():
+            return direct.strip()
+        if dotenv_cache is None:
+            dotenv_cache = _parse_dotenv_file(repo_root / ".env")
+        return dotenv_cache.get(name, "").strip()
+
+    token = _get_val("TELEGRAM_BOT_TOKEN")
+    chat_id = _get_val("TELEGRAM_CHAT_ID")
+    base_url = _get_val("TELEGRAM_API_BASE_URL") or DEFAULT_TELEGRAM_API_BASE_URL
+    return token, chat_id, base_url
+
+
+def _default_telegram_sender(
+    bot_token: str,
+    chat_id: str,
+    text: str,
+    api_base_url: str,
+) -> ChannelDispatchOutcome:
+    if not bot_token or not chat_id:
+        return ChannelDispatchOutcome(
+            channel="telegram",
+            status="SKIPPED_UNCONFIGURED",
+            detail="Telegram credentials not configured",
+        )
+    try:
+        validated_base = _validate_telegram_api_base_url(api_base_url)
+    except ValueError as exc:
+        return ChannelDispatchOutcome(
+            channel="telegram",
+            status="FAILED",
+            detail=_redact_text(str(exc), bot_token, chat_id),
+        )
+
+    url = f"{validated_base}/bot{bot_token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    try:
+        with httpx.Client(timeout=min(DEFAULT_TELEGRAM_TIMEOUT_SEC, MAX_TELEGRAM_TIMEOUT_SEC)) as client:
+            resp = client.post(
+                url,
+                json=payload,
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+            )
+        if resp.status_code == 200:
+            try:
+                body = resp.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get("ok") is True:
+                return ChannelDispatchOutcome(channel="telegram", status="SENT", detail="HTTP 200")
+        return ChannelDispatchOutcome(
+            channel="telegram",
+            status="FAILED",
+            detail=_redact_text(f"Telegram HTTP {resp.status_code}", bot_token, chat_id),
+        )
+    except Exception as exc:
+        return ChannelDispatchOutcome(
+            channel="telegram",
+            status="FAILED",
+            detail=_redact_text(f"Telegram request failed: {exc}", bot_token, chat_id),
+        )
+
+
+def _default_toast_sender(title: str, message: str) -> ChannelDispatchOutcome:
+    if os.name != "nt":
+        return ChannelDispatchOutcome(
+            channel="windows_toast",
+            status="SKIPPED_UNSUPPORTED",
+            detail="Windows Toast unavailable on non-Windows host",
+        )
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
+        "$t = [System.Security.SecurityElement]::Escape($env:BT7H_TOAST_TITLE); "
+        "$m = [System.Security.SecurityElement]::Escape($env:BT7H_TOAST_BODY); "
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+        "$xml.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$m</text></binding></visual></toast>\"); "
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('TopstepChartApp').Show($toast)"
+    )
+    child_env = os.environ.copy()
+    child_env["BT7H_TOAST_TITLE"] = title
+    child_env["BT7H_TOAST_BODY"] = message
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps_script,
+            ],
+            env=child_env,
+            timeout=DEFAULT_TOAST_TIMEOUT_SEC,
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        if proc.returncode == 0:
+            return ChannelDispatchOutcome(channel="windows_toast", status="SENT", detail="Toast shown")
+        return ChannelDispatchOutcome(
+            channel="windows_toast",
+            status="FAILED",
+            detail=f"PowerShell toast exit {proc.returncode}",
+        )
+    except Exception as exc:
+        return ChannelDispatchOutcome(
+            channel="windows_toast",
+            status="FAILED",
+            detail=f"Toast invocation failed: {exc}",
+        )
+
+
+def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
+    """Query active FROZEN campaign clean OOS metrics from DuckDB in read-only mode."""
+    if not duckdb_path.is_file():
+        return None
+    conn = duckdb.connect(str(duckdb_path), read_only=True)
+    try:
+        table_rows = conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+        ).fetchall()
+        tables = {str(r[0]) for r in table_rows}
+        if "evaluation_campaigns" not in tables:
+            return None
+
+        camp_row = conn.execute(
+            """
+            SELECT campaign_id, campaign_name, champion_policy_id
+            FROM evaluation_campaigns
+            WHERE status = 'FROZEN'
+            ORDER BY
+                (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
+                frozen_at_utc DESC NULLS LAST,
+                created_at_utc DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        if camp_row is None:
+            return None
+
+        campaign_id = str(camp_row[0])
+        campaign_name = str(camp_row[1])
+        champion_policy_id = str(camp_row[2])
+
+        excluded_count = 0
+        opp_ids: set[str] = set()
+        globex_dates: set[date] = set()
+        iso_weeks: set[str] = set()
+        wins = 0
+        losses = 0
+
+        if "action_outcomes" in tables:
+            outcome_rows = conn.execute(
+                """
+                SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                """,
+                [campaign_id, champion_policy_id],
+            ).fetchall()
+            for opp_id, decision_utc_raw, outcome_status, net_pnl in outcome_rows:
+                ts = int(decision_utc_raw)
+                if INSPECTED_OCT_DEC_2026_START_UTC <= ts <= INSPECTED_OCT_DEC_2026_END_UTC:
+                    excluded_count += 1
+                    continue
+                opp_ids.add(str(opp_id))
+                g_date = globex_trading_date(ts)
+                globex_dates.add(g_date)
+                iso_weeks.add(globex_iso_week(g_date))
+                if str(outcome_status) == "FILLED" and net_pnl is not None:
+                    if float(net_pnl) > 0.0:
+                        wins += 1
+                    else:
+                        losses += 1
+
+        rolls_completed = 0
+        if "contract_rollover_ledger" in tables:
+            roll_row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
+                FROM contract_rollover_ledger
+                WHERE roll_status IN ('COMPLETED', 'COMMITTED')
+                  AND roll_decision_utc > ?
+                """,
+                [INSPECTED_OCT_DEC_2026_END_UTC],
+            ).fetchone()
+            if roll_row is not None and roll_row[0] is not None:
+                rolls_completed = int(roll_row[0])
+
+        n_groups = len(opp_ids)
+        globex_days = len(globex_dates)
+        active_weeks = len(iso_weeks)
+        minority_class_count = min(wins, losses)
+
+        s01_ready = (
+            n_groups >= 30
+            and active_weeks >= 8
+            and globex_days >= 10
+            and wins >= 8
+            and losses >= 8
+        )
+        wp5b_ready = (
+            n_groups >= 60
+            and active_weeks >= 16
+            and minority_class_count >= 15
+        )
+        wp5c_ready = (
+            n_groups >= 200
+            and active_weeks >= 45
+            and rolls_completed >= 2
+        )
+
+        return CleanOOSProgress(
+            campaign_id=campaign_id,
+            campaign_name=campaign_name,
+            champion_policy_id=champion_policy_id,
+            n_groups=n_groups,
+            globex_days=globex_days,
+            active_weeks=active_weeks,
+            wins=wins,
+            losses=losses,
+            minority_class_count=minority_class_count,
+            rolls_completed=rolls_completed,
+            excluded_oct_dec_2026_count=excluded_count,
+            s01_ready=s01_ready,
+            wp5b_ready=wp5b_ready,
+            wp5c_ready=wp5c_ready,
+        )
+    finally:
+        conn.close()
+
+
+def _load_ledger(ledger_path: Path) -> dict[str, Any]:
+    if not ledger_path.is_file():
+        return {"schema_version": LEDGER_SCHEMA_VERSION, "campaigns": {}}
+    raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("milestone_alerts_sent.json root must be a JSON object")
+    campaigns = raw.get("campaigns")
+    if campaigns is None:
+        campaigns = {}
+    if not isinstance(campaigns, dict):
+        raise ValueError("milestone_alerts_sent.json 'campaigns' must be a JSON object")
+    return {
+        "schema_version": str(raw.get("schema_version") or LEDGER_SCHEMA_VERSION),
+        "campaigns": campaigns,
+    }
+
+
+def _format_milestone_message(milestone: str, progress: CleanOOSProgress) -> tuple[str, str]:
+    title = f"BT_7H Research Milestone: {milestone}"
+    body = (
+        f"[{milestone}] Campaign {progress.campaign_id} ({progress.champion_policy_id})\n"
+        f"Clean OOS (excl. Oct-Dec 2026): N_groups={progress.n_groups}, "
+        f"weeks={progress.active_weeks}, globex_days={progress.globex_days}, "
+        f"W/L={progress.wins}/{progress.losses}, rolls={progress.rolls_completed}"
+    )
+    return title, body
+
+
+def evaluate_and_dispatch_milestone_alerts(
+    config: ArchiveConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+    telegram_sender: TelegramSender | None = None,
+    toast_sender: ToastSender | None = None,
+    now_utc: int | None = None,
+) -> MilestoneAlertRunResult:
+    """Evaluate clean OOS readiness and idempotently dispatch newly crossed milestones."""
+    t0 = time.perf_counter()
+    ledger_path = config.ops_dir / LEDGER_FILENAME
+    ts = int(datetime.now(UTC).timestamp()) if now_utc is None else int(now_utc)
+
+    try:
+        progress = compute_clean_oos_progress(config.duckdb_path)
+    except Exception as exc:
+        return MilestoneAlertRunResult(
+            status="READ_ERROR",
+            campaign_id=None,
+            progress=None,
+            ready_milestones=(),
+            already_sent_milestones=(),
+            triggered_milestones=(),
+            dispatches=(),
+            errors=(_redact_text(str(exc)),),
+            ledger_path=ledger_path,
+            duration_sec=round(time.perf_counter() - t0, 6),
+        )
+
+    if progress is None:
+        return MilestoneAlertRunResult(
+            status="NO_ACTIVE_CAMPAIGN",
+            campaign_id=None,
+            progress=None,
+            ready_milestones=(),
+            already_sent_milestones=(),
+            triggered_milestones=(),
+            dispatches=(),
+            errors=(),
+            ledger_path=ledger_path,
+            duration_sec=round(time.perf_counter() - t0, 6),
+        )
+
+    ready = progress.ready_milestones()
+    try:
+        ledger = _load_ledger(ledger_path)
+    except Exception as exc:
+        return MilestoneAlertRunResult(
+            status="LEDGER_ERROR",
+            campaign_id=progress.campaign_id,
+            progress=progress,
+            ready_milestones=ready,
+            already_sent_milestones=(),
+            triggered_milestones=(),
+            dispatches=(),
+            errors=(_redact_text(str(exc)),),
+            ledger_path=ledger_path,
+            duration_sec=round(time.perf_counter() - t0, 6),
+        )
+
+    camp_entries = ledger["campaigns"].get(progress.campaign_id)
+    if not isinstance(camp_entries, dict):
+        camp_entries = {}
+    already_sent = tuple(m for m in MILESTONE_ORDER if m in camp_entries)
+    pending = tuple(m for m in ready if m not in camp_entries)
+
+    if not pending:
+        return MilestoneAlertRunResult(
+            status="NO_NEW_MILESTONES",
+            campaign_id=progress.campaign_id,
+            progress=progress,
+            ready_milestones=ready,
+            already_sent_milestones=already_sent,
+            triggered_milestones=(),
+            dispatches=(),
+            errors=(),
+            ledger_path=ledger_path,
+            duration_sec=round(time.perf_counter() - t0, 6),
+        )
+
+    bot_token, chat_id, api_base_url = _load_telegram_credentials(config.repo_root, env=env)
+    eff_tg_sender = telegram_sender or _default_telegram_sender
+    eff_toast_sender = toast_sender or _default_toast_sender
+
+    dispatches: list[dict[str, Any]] = []
+    errors: list[str] = []
+    triggered: list[str] = []
+    staged_records: dict[str, dict[str, Any]] = {}
+
+    for milestone in pending:
+        title, body = _format_milestone_message(milestone, progress)
+        try:
+            tg_res = eff_tg_sender(bot_token, chat_id, body, api_base_url)
+        except Exception as exc:
+            tg_res = ChannelDispatchOutcome(
+                channel="telegram",
+                status="FAILED",
+                detail=_redact_text(str(exc), bot_token, chat_id),
+            )
+        try:
+            toast_res = eff_toast_sender(title, body)
+        except Exception as exc:
+            toast_res = ChannelDispatchOutcome(
+                channel="windows_toast",
+                status="FAILED",
+                detail=_redact_text(str(exc), bot_token, chat_id),
+            )
+
+        channels_payload: dict[str, Any] = {
+            "telegram": {
+                "status": tg_res.status,
+                **({"detail": _redact_text(tg_res.detail, bot_token, chat_id)} if tg_res.detail else {}),
+            },
+            "windows_toast": {
+                "status": toast_res.status,
+                **({"detail": _redact_text(toast_res.detail, bot_token, chat_id)} if toast_res.detail else {}),
+            },
+        }
+        if tg_res.status == "FAILED":
+            errors.append(
+                _redact_text(
+                    f"{milestone} telegram failed: {tg_res.detail or 'unknown error'}",
+                    bot_token,
+                    chat_id,
+                )
+            )
+        if toast_res.status == "FAILED":
+            errors.append(
+                _redact_text(
+                    f"{milestone} windows_toast failed: {toast_res.detail or 'unknown error'}",
+                    bot_token,
+                    chat_id,
+                )
+            )
+
+        sent_any = tg_res.status == "SENT" or toast_res.status == "SENT"
+        dispatches.append(
+            {
+                "milestone": milestone,
+                "sent_any": sent_any,
+                "channels": channels_payload,
+            }
+        )
+        if sent_any:
+            triggered.append(milestone)
+            staged_records[milestone] = {
+                "milestone": milestone,
+                "campaign_id": progress.campaign_id,
+                "sent_at_utc": ts,
+                "metrics": progress.to_metrics_dict(),
+                "channels": channels_payload,
+            }
+
+    if staged_records:
+        updated_camp = {**camp_entries, **staged_records}
+        updated_ledger = {
+            "schema_version": LEDGER_SCHEMA_VERSION,
+            "campaigns": {
+                **ledger["campaigns"],
+                progress.campaign_id: updated_camp,
+            },
+        }
+        try:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(ledger_path, updated_ledger)
+        except Exception as exc:
+            errors.append(_redact_text(f"Atomic ledger write failed: {exc}", bot_token, chat_id))
+            return MilestoneAlertRunResult(
+                status="LEDGER_ERROR",
+                campaign_id=progress.campaign_id,
+                progress=progress,
+                ready_milestones=ready,
+                already_sent_milestones=already_sent,
+                triggered_milestones=(),
+                dispatches=tuple(dispatches),
+                errors=tuple(errors),
+                ledger_path=ledger_path,
+                duration_sec=round(time.perf_counter() - t0, 6),
+            )
+
+    if triggered and not errors:
+        final_status = "ALERTED"
+    elif triggered and errors:
+        final_status = "PARTIAL_ALERT"
+    else:
+        final_status = "DISPATCH_ERROR"
+
+    return MilestoneAlertRunResult(
+        status=final_status,
+        campaign_id=progress.campaign_id,
+        progress=progress,
+        ready_milestones=ready,
+        already_sent_milestones=already_sent,
+        triggered_milestones=tuple(triggered),
+        dispatches=tuple(dispatches),
+        errors=tuple(errors),
+        ledger_path=ledger_path,
+        duration_sec=round(time.perf_counter() - t0, 6),
+    )

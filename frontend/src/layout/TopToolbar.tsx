@@ -24,6 +24,8 @@ export interface TopToolbarProps {
   onToggleBacktest?: (() => void) | undefined;
   isAgentOpen?: boolean | undefined;
   onToggleAgent?: (() => void) | undefined;
+  isResearchOpen?: boolean | undefined;
+  onToggleResearch?: (() => void) | undefined;
   onToggleScanner?: ((nextEnabled: boolean) => void) | undefined;
   scannerToggleInFlight?: boolean | undefined;
   onTestTelegram?: (() => void) | undefined;
@@ -112,6 +114,8 @@ export function TopToolbar({
   onToggleBacktest,
   isAgentOpen = false,
   onToggleAgent,
+  isResearchOpen = false,
+  onToggleResearch,
   onToggleScanner,
   scannerToggleInFlight = false,
   onTestTelegram,
@@ -182,6 +186,17 @@ export function TopToolbar({
             onClick={onToggleAgent}
           >
             Agent
+          </button>
+        )}
+        {onToggleResearch !== undefined && (
+          <button
+            type="button"
+            data-testid="research-toggle-btn"
+            className={`terminal-button ${isResearchOpen ? "terminal-button--active" : ""}`}
+            aria-pressed={isResearchOpen}
+            onClick={onToggleResearch}
+          >
+            Research
           </button>
         )}
         <span>WS: {wsState}</span>
