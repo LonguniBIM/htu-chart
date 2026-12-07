@@ -219,6 +219,24 @@ def _norm_attempt_dir(path_val: Path | str) -> str:
     return Path(path_val).resolve().as_posix()
 
 
+def _is_usage_mismatch_blocked_report(rev_data: dict[str, Any] | None) -> bool:
+    """Return True if a consolidated review report represents a usage-semantics-mismatch pause."""
+    if not isinstance(rev_data, dict):
+        return False
+    if str(rev_data.get("review_gate_status") or "").strip().upper() != "BLOCKED":
+        return False
+    raw_errors = rev_data.get("errors")
+    if not isinstance(raw_errors, list):
+        return False
+    for err in raw_errors:
+        if not isinstance(err, str):
+            continue
+        low = err.lower()
+        if "paused_usage_semantics_mismatch" in low or "usage semantics mismatch" in low:
+            return True
+    return False
+
+
 def collect_g4_attempt_union(
     attempts_dirs: list[Path],
     tracker: dict[str, Any] | None = None,
@@ -254,6 +272,8 @@ def collect_g4_attempt_union(
                 and isinstance(reclaimed_data, dict)
                 and reclaimed_data.get("stage") == "PRE_DISPATCH"
             ):
+                continue
+            if _is_usage_mismatch_blocked_report(rev_data):
                 continue
 
             norm_dir = _norm_attempt_dir(child)

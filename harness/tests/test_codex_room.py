@@ -13900,8 +13900,9 @@ def test_g4_fix_usage_mismatch_blocks_report(tmp_path: Path) -> None:
     assert led_after["g4_rounds_in_packet"] == 0
     assert led_after["last_g4_status"] != "PASSED"
     tracker_after = task_runner.load_g4_tracker(t_path, task_id="T-G4-FIX-P1001")
-    union_after = task_runner.collect_g4_attempt_union([], tracker_after)
+    union_after = task_runner.collect_g4_attempt_union([out_dir.parent], tracker_after)
     assert union_after["total_rounds"] == 0
+    assert len(union_after["round_dirs"]) == 0
     assert task_runner.count_tracker_packet_rounds(tracker_after, f"v1:{sha1}") == 0
 
 
@@ -14266,9 +14267,12 @@ def test_g4_fix2_tracker_does_not_count_usage_mismatch_round(tmp_path: Path) -> 
     assert tracker_after["in_flight"] == {}
     assert tracker_after["completed_attempts"] == {}
     assert tracker_after["attempts"] == {}
-    union_after = task_runner.collect_g4_attempt_union([], tracker_after, candidate_sha=sha1)
+    union_after = task_runner.collect_g4_attempt_union(
+        [out_dir.parent], tracker_after, candidate_sha=sha1
+    )
     assert len(union_after["round_dirs"]) == 0
     assert union_after["total_rounds"] == 0
+    assert union_after["sha_count"] == 0
     assert task_runner.count_tracker_packet_rounds(tracker_after, pkt_epoch) == 0
 
 
@@ -14362,6 +14366,72 @@ def test_g4_fix2_rejects_contradictory_qualified_and_restricted_routes() -> None
     ]
     with pytest.raises(ValueError, match="removed_routes"):
         resolve_reviewer_route_plan(pol_removed, excl)
+
+
+def test_g4_fix3_disk_scan_excludes_usage_mismatch_blocked_report(tmp_path: Path) -> None:
+    """P1-001 & P2-001: Disk scan in collect_g4_attempt_union skips PAUSED_USAGE_SEMANTICS_MISMATCH reports."""
+    from harness.scripts import task_runner
+
+    attempts_dir = tmp_path / "attempts"
+    run1_dir = attempts_dir / "run1"
+    run1_dir.mkdir(parents=True, exist_ok=True)
+    sha1 = "a" * 40
+    report = {
+        "revision_sha": sha1,
+        "review_gate_status": "BLOCKED",
+        "errors": [
+            "PAUSED_USAGE_SEMANTICS_MISMATCH during G4 billing: usage semantics 4-tuple changed."
+        ],
+    }
+    (run1_dir / "consolidated-review.json").write_text(json.dumps(report), encoding="utf-8")
+
+    # Also test lowercase/space variant and presence of .review-attempt.lock
+    run2_dir = attempts_dir / "run2"
+    run2_dir.mkdir(parents=True, exist_ok=True)
+    (run2_dir / ".review-attempt.lock").write_text(
+        json.dumps({"candidate_sha": sha1, "pid": 999999}), encoding="utf-8"
+    )
+    (run2_dir / "consolidated-review.json").write_text(
+        json.dumps(
+            {
+                "revision_sha": sha1,
+                "review_gate_status": "BLOCKED",
+                "errors": ["Halted due to Usage Semantics Mismatch on conv-1."],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tracker = task_runner.load_g4_tracker(tmp_path / "g4-tracker.json", task_id="T-FIX3-MISMATCH")
+    union = task_runner.collect_g4_attempt_union([attempts_dir], tracker, candidate_sha=sha1)
+    assert len(union["round_dirs"]) == 0
+    assert union["total_rounds"] == 0
+    assert union["sha_count"] == 0
+    assert union["discovered_entries"] == {}
+    assert task_runner.count_tracker_packet_rounds(tracker, f"v1:{sha1}") == 0
+
+
+def test_g4_fix3_disk_scan_still_counts_regular_blocked_report(tmp_path: Path) -> None:
+    """P1-001 & P2-001: Regular non-usage-mismatch BLOCKED reports still count toward G4 rounds."""
+    from harness.scripts import task_runner
+
+    attempts_dir = tmp_path / "attempts"
+    run2_dir = attempts_dir / "run2"
+    run2_dir.mkdir(parents=True, exist_ok=True)
+    sha1 = "b" * 40
+    report = {
+        "revision_sha": sha1,
+        "review_gate_status": "BLOCKED",
+        "errors": ["Missing required lens: security_and_invariants"],
+    }
+    (run2_dir / "consolidated-review.json").write_text(json.dumps(report), encoding="utf-8")
+
+    tracker = task_runner.load_g4_tracker(tmp_path / "g4-tracker.json", task_id="T-FIX3-REGULAR")
+    union = task_runner.collect_g4_attempt_union([attempts_dir], tracker, candidate_sha=sha1)
+    assert len(union["round_dirs"]) == 1
+    assert union["total_rounds"] == 1
+    assert union["sha_count"] == 1
+
 
 
 

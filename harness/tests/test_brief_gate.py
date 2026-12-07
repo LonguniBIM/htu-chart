@@ -1000,3 +1000,112 @@ def test_g4_fix2_not_applicable_note_checked_even_when_row_covered(tmp_path: Pat
     assert ok_errors == []
 
 
+def test_g4_fix3_multi_directive_not_applicable_no_reason_borrowing(tmp_path: Path) -> None:
+    """P1-002 & P2-002: Earlier NOT_APPLICABLE directive must not borrow a later directive's reason."""
+    base_sha = _init_git_repo(
+        tmp_path,
+        extra_files={
+            "backend/app/ws_hub.py": "def ping() -> int:\n    return 1\n",
+            "backend/app/session_calendar.py": "def cal() -> int:\n    return 1\n",
+        },
+    )
+    concurrency_only_flags = {
+        "touches_persistence": False,
+        "touches_concurrency_or_ws": True,
+        "touches_session_calendar": False,
+    }
+    both_flags = {
+        "touches_persistence": False,
+        "touches_concurrency_or_ws": True,
+        "touches_session_calendar": True,
+    }
+    header = (
+        "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+        "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+        "| :--- | :--- | :--- | :--- | :--- |\n"
+    )
+    concurrency_row = (
+        "| Concurrency: duplicate WS frame | Deduplicate cleanly | None | "
+        "Preserves state | test_ws |\n"
+    )
+    generic_row = "| Generic check | Returns OK | None | Preserves state | test_basic |\n"
+
+    # Case 1 (P1-002): punctuation-only first directive before a valid second directive (even with valid row)
+    p1_note = "Concurrency NOT_APPLICABLE: ---; NOT_APPLICABLE: No cancellation path."
+    p1_errors = brief_gate._validate_boundary_failure_matrix(
+        f"{header}{concurrency_row}{p1_note}\n",
+        concurrency_only_flags,
+    )
+    assert p1_errors, f"Expected rejection for multi-directive punctuation note {p1_note!r}"
+
+    p_p1 = tmp_path / "p_g4_fix3_p1.md"
+    p_p1.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="concurrency",
+            owned_lines=["  - `backend/app/ws_hub.py` (modify)"],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Single-writer lock protects state.\n"
+                "### Boundary & Failure Matrix\n"
+                f"{header}{concurrency_row}{p1_note}\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_p1 = brief_gate.validate_brief(p_p1, repo_root=tmp_path)
+    assert res_p1["status"] == "NEEDS_REPLAN"
+    assert res_p1["errors"]
+
+    # Case 2 (P2-002): empty first directive followed by '; Calendar NOT_APPLICABLE: <valid reason>'
+    p2_note = "Concurrency NOT_APPLICABLE: ; Calendar NOT_APPLICABLE: No time buckets are used."
+    p2_errors = brief_gate._validate_boundary_failure_matrix(
+        f"{header}{generic_row}{p2_note}\n",
+        both_flags,
+    )
+    assert p2_errors, f"Expected rejection for empty first directive in {p2_note!r}"
+    assert not brief_gate._is_valid_not_applicable_text(p2_note)
+
+    p_p2 = tmp_path / "p_g4_fix3_p2.md"
+    p_p2.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="concurrency, session_calendar",
+            owned_lines=[
+                "  - `backend/app/ws_hub.py` (modify)",
+                "  - `backend/app/session_calendar.py` (modify)",
+            ],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Single-writer lock protects state.\n"
+                "### Session Calendar Contract\n"
+                "Use America/New_York 18:00 Globex boundary (R05).\n"
+                "### Boundary & Failure Matrix\n"
+                f"{header}{generic_row}{p2_note}\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_p2 = brief_gate.validate_brief(p_p2, repo_root=tmp_path)
+    assert res_p2["status"] == "NEEDS_REPLAN"
+    assert res_p2["errors"]
+
+    # Case 3: Multi-directive inside a table cell also rejects empty/punctuation first reason
+    cell_bad = (
+        "| Concurrency (NOT_APPLICABLE: ---); Calendar (NOT_APPLICABLE: No time buckets are used.) "
+        "| Returns OK | None | Preserves state | test_basic |\n"
+    )
+    assert brief_gate._validate_boundary_failure_matrix(f"{header}{cell_bad}", both_flags)
+
+    # Case 4: Valid multi-directive note where EVERY directive carries its own substantive reason passes
+    valid_note = (
+        "Concurrency NOT_APPLICABLE: Pure sync helper without shared state; "
+        "Calendar NOT_APPLICABLE: No time buckets are used."
+    )
+    assert brief_gate._validate_boundary_failure_matrix(
+        f"{header}{generic_row}{valid_note}\n",
+        both_flags,
+    ) == []
+
+
+

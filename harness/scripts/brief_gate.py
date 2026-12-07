@@ -60,8 +60,14 @@ MATRIX_ANGLE_PLACEHOLDER_RE = re.compile(r"<(?:\.\.\.|[^\s<>][^<>\n]*)>")
 MATRIX_TBD_TODO_RE = re.compile(r"\b(?:TBD|TODO)\b", re.IGNORECASE)
 MATRIX_NA_RE = re.compile(r"\bN\s*/\s*A\b", re.IGNORECASE)
 MATRIX_NOT_APPLICABLE_RE = re.compile(r"\bNOT_APPLICABLE\b", re.IGNORECASE)
-MATRIX_NOT_APPLICABLE_REASON_RE = re.compile(
-    r"\bNOT_APPLICABLE\s*:\s*(?P<reason>\S.{1,})", re.IGNORECASE
+MATRIX_NOT_APPLICABLE_COLON_RE = re.compile(r"\s*:")
+MATRIX_NEXT_DIRECTIVE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?:\b(?:touches_persistence|persistence|touches_concurrency_or_ws|concurrency|"
+    r"websocket|ws|touches_session_calendar|session[_\s-]*calendar|session|calendar)\b"
+    r"|[/&`])"
+    r"[\s`]*)+$",
+    re.IGNORECASE,
 )
 MATRIX_RISK_KEYWORDS: dict[str, re.Pattern[str]] = {
     "touches_persistence": re.compile(
@@ -684,16 +690,44 @@ def _is_placeholder_cell(cell: str) -> bool:
     return _find_placeholder_error(cell) is not None
 
 
+def _extract_not_applicable_reasons(text: str) -> list[str | None]:
+    """Extract each NOT_APPLICABLE directive's own reason without borrowing later directives."""
+    matches = list(MATRIX_NOT_APPLICABLE_RE.finditer(text))
+    reasons: list[str | None] = []
+    for idx, match in enumerate(matches):
+        colon_m = MATRIX_NOT_APPLICABLE_COLON_RE.match(text, match.end())
+        if not colon_m:
+            reasons.append(None)
+            continue
+        reason_start = colon_m.end()
+        raw_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        raw_seg = text[reason_start:raw_end]
+        if idx + 1 < len(matches):
+            if re.match(r"^[\s`]*[;|,]", raw_seg):
+                reasons.append("")
+                continue
+            seg = re.sub(r"[\s(\[`]+$", "", raw_seg)
+            seg = MATRIX_NEXT_DIRECTIVE_PREFIX_RE.sub("", seg)
+            seg = re.sub(r"[\s;,|`]+$", "", seg)
+            reason = _strip_backticks(seg).strip()
+        else:
+            reason = _strip_backticks(raw_seg).strip()
+        reasons.append(reason)
+    return reasons
+
+
+def _is_substantive_na_reason(reason: str | None) -> bool:
+    return (
+        reason is not None
+        and bool(re.search(r"[A-Za-z0-9]", reason))
+        and not _is_placeholder_cell(reason)
+    )
+
+
 def _validate_not_applicable_directives(text: str) -> str | None:
     """Validate every NOT_APPLICABLE directive in text has a substantive reason."""
-    for match in MATRIX_NOT_APPLICABLE_RE.finditer(text):
-        m = MATRIX_NOT_APPLICABLE_REASON_RE.match(text, match.start())
-        reason = _strip_backticks(m.group("reason")).strip() if m else ""
-        if (
-            not m
-            or not re.search(r"[A-Za-z0-9]", reason)
-            or _is_placeholder_cell(reason)
-        ):
+    for reason in _extract_not_applicable_reasons(text):
+        if not _is_substantive_na_reason(reason):
             return f"'NOT_APPLICABLE' requires a substantive ': <reason>' ({text!r})"
     return None
 
@@ -707,15 +741,8 @@ def _validate_matrix_cell(cell: str) -> str | None:
 
 
 def _is_valid_not_applicable_text(text: str) -> bool:
-    m = MATRIX_NOT_APPLICABLE_REASON_RE.search(text)
-    if not m:
-        return False
-    reason = _strip_backticks(m.group("reason")).strip()
-    if not re.search(r"[A-Za-z0-9]", reason):
-        return False
-    if _is_placeholder_cell(reason):
-        return False
-    return True
+    reasons = _extract_not_applicable_reasons(text)
+    return bool(reasons) and all(_is_substantive_na_reason(reason) for reason in reasons)
 
 
 def _validate_boundary_failure_matrix(
