@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
+import subprocess
 import threading
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -591,3 +593,116 @@ def test_concurrent_milestone_workers_dispatch_at_most_once(tmp_path: Path) -> N
     assert len(tg_calls) == 1
     assert len(toast_calls) == 1
     assert sorted(r.status for r in results) == ["ALERTED", "NO_NEW_MILESTONES"]
+
+
+def test_stage_budget_and_nonblocking_toast_dispatched_async(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Alert lock timeout <= 0.2s, stage budget <= 0.85s defers Telegram on exhaustion, and Popen toast returns DISPATCHED_ASYNC.
+    Defect caught: Blocking subprocess.run toast or unbounded Telegram HTTP stalling daily_sync past 1s.
+    """
+    assert ma.DEFAULT_ALERT_LOCK_TIMEOUT_SEC == 0.2
+    assert ma.STAGE_BUDGET_SEC == 0.85
+    assert ma.MAX_TELEGRAM_TIMEOUT_SEC <= 0.4
+
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    popen_calls: list[list[str]] = []
+
+    class FakePopen:
+        def __init__(self, args: list[str], **_kwargs: object) -> None:
+            popen_calls.append(args)
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    if ma.os.name == "nt":
+        toast_res = ma._default_toast_sender("Title", "Body")
+        assert toast_res.status == "DISPATCHED_ASYNC"
+        assert len(popen_calls) == 1
+
+    # Stage budget exhausted -> Telegram deferred with TIMEOUT_BUDGET_EXCEEDED
+    res = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "DISPATCHED_ASYNC", "ok"),
+        stage_budget_sec=0.01,
+    )
+    assert res.dispatches[0]["channels"]["telegram"]["status"] == "TIMEOUT_BUDGET_EXCEEDED"
+    assert res.dispatches[0]["channels"]["windows_toast"]["status"] == "DISPATCHED_ASYNC"
+    assert res.triggered_milestones == ("S01_READY",)
+
+
+def test_duplicate_opportunity_nan_pnl_and_live_mode_rollover_isolation(tmp_path: Path) -> None:
+    """Contract: Duplicate opportunity_id deduplicates to latest row, NaN PnL is not a loss, and rollovers scope to campaign (provider, live_mode).
+    Defect caught: Double-counting across run_ids, treating NaN as loss, or counting live_mode=True rollovers in a sim campaign.
+    """
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        ts_dup = int(datetime(2027, 1, 5, 10, 0, tzinfo=NY_TZ).timestamp())
+        # Insert newer run_2 for opp_0000 (loss) and an extra NaN row (must not count as loss)
+        conn.execute(
+            """
+            INSERT INTO action_outcomes (
+                campaign_id, run_id, opportunity_id, event_id, policy_id, policy_spec_sha256,
+                profile_id, provider, live_mode, contract_id, timeframe, source_kind,
+                root_symbol, entry_timeframe, rr_target, trade_direction, anchor_policy,
+                decision_time_utc, order_eligible_utc, processing_delay_sec,
+                effective_flatten_utc, sizing_ref_price, modeled_entry_fill, modeled_sl_price,
+                sl_ticks, modeled_fill_to_stop_ticks, one_c_modeled_risk_dollars, qty,
+                initial_modeled_risk_dollars, net_pnl_dollars, net_r_deployed,
+                outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc
+            )
+            VALUES
+                ('camp_bt7h_oos_2027q1', 'run_2', 'opp_0000', 'evt_dup', 'CHAMPION_PURE_135M', 'policy_sha',
+                 'topstep_50k', 'topstepx', FALSE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 -50.0, -1.0, 'FILLED_CLOSED', 'STOP', FALSE, ?),
+                ('camp_bt7h_oos_2027q1', 'run_1', 'opp_nan', 'evt_nan', 'CHAMPION_PURE_135M', 'policy_sha',
+                 'topstep_50k', 'topstepx', FALSE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 ?, 0.0, 'FILLED', 'TARGET', FALSE, ?)
+            """,
+            [
+                ts_dup,
+                ts_dup,
+                ts_dup + 3600,
+                ts_dup + 9999,
+                ts_dup + 100,
+                ts_dup + 100,
+                ts_dup + 3700,
+                float("nan"),
+                ts_dup + 100,
+            ],
+        )
+        roll_ts = int(datetime(2027, 3, 12, 10, 0, tzinfo=UTC).timestamp())
+        # live_mode=True rollover and other provider rollover must be excluded from (topstepx, False)
+        conn.execute(
+            """
+            INSERT INTO contract_rollover_ledger (
+                provider, live_mode, root_symbol, timeframe, source_kind, roll_seq, revision_seq,
+                old_contract_id, new_contract_id, roll_decision_utc, ledger_available_at_utc,
+                roll_status, missing_overlap_policy, policy_version, pre_roll_buffer_sec, reason
+            )
+            VALUES
+                ('topstepx', TRUE, 'MES', '1m', 'native', 1, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'live'),
+                ('other', FALSE, 'MES', '1m', 'native', 1, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'other')
+            """,
+            [roll_ts, roll_ts, roll_ts, roll_ts],
+        )
+    finally:
+        conn.close()
+
+    progress = ma.compute_clean_oos_progress(cfg.duckdb_path)
+    assert progress is not None
+    # 30 original opps (opp_0000 switched from win to loss via run_2) + opp_nan -> 31 groups, 14 wins, 16 losses (NaN excluded!)
+    assert progress.n_groups == 31
+    assert progress.wins == 14
+    assert progress.losses == 16
+    assert progress.rolls_completed == 0
+    assert math.isfinite(progress.wins)

@@ -405,7 +405,7 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
         },
         wp5b_cusum: {
           ...base.evaluations.wp5b_cusum,
-          status: "PENDING_RUN",
+          status: "DATA_GATED",
           detail_status: "PENDING_RUN",
           observed_count: 65,
           auto_mutate_strategy: true as unknown as false,
@@ -426,16 +426,80 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
     });
 
     expect(screen.getByTestId("tier-gdrive-badge").className).toContain("research-badge--red");
-    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("PENDING_RUN");
+    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("DATA_GATED");
     expect(screen.getByTestId("cusum-status-badge").className).toContain("research-badge--amber");
     expect(screen.getByTestId("cusum-status-badge").className).not.toContain(
       "research-badge--green",
     );
+    expect(screen.getByTestId("eval-cusum-card").textContent).toContain("PENDING_RUN");
     expect(screen.getByTestId("rolling-status-badge").textContent).toBe("DESCRIPTIVE_WARNING");
     expect(screen.getByTestId("rolling-status-badge").className).toContain("research-badge--red");
     expect(screen.getByTestId("auto-mutate-badge").textContent).toBe("auto_mutate_strategy: false");
     expect(screen.getByTestId("eval-cusum-card").textContent).toContain(
       "auto_mutate_strategy: false",
+    );
+  });
+
+  it("renders milestone_alerts_sent badges green only on SENT/DISPATCHED_ASYNC, yellow on pending/skipped, red on failed", async () => {
+    /**
+     * Contract: milestone_alerts_sent badges reflect channel delivery outcomes accurately rather than forcing green unconditionally.
+     * Defect caught: Showing green sent badge when channels are CLAIMED_PENDING, SKIPPED, or FAILED.
+     */
+    const base = makeResearchPayload();
+    const payload = makeResearchPayload({
+      campaign: {
+        ...base.campaign,
+        milestone_alerts_sent: {
+          S01_READY: {
+            milestone: "S01_READY",
+            sent_at_utc: 1801490500,
+            channels: {
+              telegram: { status: "SKIPPED_UNCONFIGURED" },
+              windows_toast: { status: "DISPATCHED_ASYNC" },
+            },
+          },
+          WP5B_READY: {
+            milestone: "WP5B_READY",
+            sent_at_utc: 1801490600,
+            channels: {
+              telegram: { status: "CLAIMED_PENDING" },
+              windows_toast: { status: "SKIPPED_UNSUPPORTED" },
+            },
+          },
+          WP5C_READY: {
+            milestone: "WP5C_READY",
+            sent_at_utc: 1801490700,
+            channels: {
+              telegram: { status: "FAILED" },
+              windows_toast: { status: "FAILED" },
+            },
+          },
+        },
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => payload,
+      }),
+    );
+
+    render(<ResearchPanel isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("milestone-sent-badge-S01_READY")).toBeDefined();
+    });
+
+    expect(screen.getByTestId("milestone-sent-badge-S01_READY").className).toContain(
+      "research-badge--green",
+    );
+    expect(screen.getByTestId("milestone-sent-badge-WP5B_READY").className).toContain(
+      "research-badge--yellow",
+    );
+    expect(screen.getByTestId("milestone-sent-badge-WP5C_READY").className).toContain(
+      "research-badge--red",
     );
   });
 });

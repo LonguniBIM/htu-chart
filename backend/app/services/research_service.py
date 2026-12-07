@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import math
+import os
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,11 @@ from typing import Any
 from app.config import Settings
 from app.engine.session_calendar import session_trading_date
 from app.security import redact_secrets
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 try:
     import duckdb as _duckdb_mod
@@ -26,6 +34,7 @@ DEFAULT_BT7H_WAREHOUSE_DIR = Path(r"D:\01_DCMvn\Workspace\Lightchart\bt7h-resear
 INSPECTED_OCT_DEC_2026_LABEL = "INSPECTED_OCT_DEC_2026"
 INSPECTED_OCT_DEC_2026_START_UTC = int(datetime(2026, 10, 1, 0, 0, 0, tzinfo=UTC).timestamp())
 INSPECTED_OCT_DEC_2026_END_UTC = int(datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC).timestamp())
+MAX_VALID_TS_UTC = 4_102_444_800  # 2100-01-01T00:00:00Z
 
 REQUIRED_WP5A_TABLES = frozenset(
     {
@@ -73,6 +82,10 @@ _ALLOWED_EVAL_SUMMARY_KEYS = frozenset(
         "reasons",
     }
 )
+
+
+class _WarehouseLockHeldError(OSError):
+    """Raised when <warehouse>/locks/warehouse.lock is currently held by a writer."""
 
 
 def _safe_int(val: Any) -> int | None:
@@ -136,6 +149,8 @@ def _read_latest_daily_receipt(ops_dir: Path) -> dict[str, Any] | None:
 
 
 def _is_duckdb_lock_error(exc: Exception) -> bool:
+    if isinstance(exc, _WarehouseLockHeldError):
+        return True
     msg = str(exc).lower()
     return any(
         marker in msg
@@ -150,10 +165,61 @@ def _is_duckdb_lock_error(exc: Exception) -> bool:
     )
 
 
-def _globex_iso_week(ts_utc: int) -> tuple[str, str]:
-    td = session_trading_date(ts_utc)
+def _globex_iso_week(ts_utc: int) -> tuple[str, str] | None:
+    if ts_utc < 0 or ts_utc > MAX_VALID_TS_UTC:
+        return None
+    try:
+        td = session_trading_date(ts_utc)
+    except (OverflowError, OSError, ValueError):
+        return None
     iso = td.isocalendar()
     return td.isoformat(), f"{iso.year:04d}-W{iso.week:02d}"
+
+
+@contextmanager
+def _nonblocking_warehouse_file_lock(wh_dir: Path):
+    """Coordinate non-blockingly with <warehouse>/locks/warehouse.lock when present."""
+    lock_path = wh_dir / "locks" / "warehouse.lock"
+    if not lock_path.is_file():
+        yield
+        return
+
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except OSError as exc:
+        raise _WarehouseLockHeldError(f"Warehouse lock unavailable: {exc}") from exc
+
+    locked = False
+    try:
+        file_size = os.fstat(fd).st_size
+        if file_size >= 1:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError as exc:
+                    raise _WarehouseLockHeldError(
+                        f"Warehouse lock held by writer: {lock_path}"
+                    ) from exc
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    raise _WarehouseLockHeldError(
+                        f"Warehouse lock held by writer: {lock_path}"
+                    ) from exc
+            locked = True
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                if os.name == "nt":
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _empty_campaign_payload(alerts_sent: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -273,6 +339,8 @@ class ResearchStatusService:
         self._cached_snapshot: dict[str, Any] | None = None
         self._cached_at_mono: float | None = None
         self._last_ok_snapshot: dict[str, Any] | None = None
+        self._inflight_loop: asyncio.AbstractEventLoop | None = None
+        self._inflight_future: asyncio.Future[dict[str, Any]] | None = None
 
     @property
     def warehouse_dir(self) -> Path:
@@ -292,6 +360,24 @@ class ResearchStatusService:
             return None
         return redact_secrets(text, self._extra_secrets())
 
+    def _redact_payload(self, obj: Any) -> Any:
+        if obj is None or isinstance(obj, bool):
+            return obj
+        if isinstance(obj, int):
+            return _safe_int(obj)
+        if isinstance(obj, float):
+            return _safe_float(obj)
+        if isinstance(obj, str):
+            return self._redact(obj)
+        if isinstance(obj, list):
+            return [self._redact_payload(item) for item in obj]
+        if isinstance(obj, dict):
+            return {
+                self._redact(str(k)): self._redact_payload(v)
+                for k, v in obj.items()
+            }
+        return self._redact(str(obj))
+
     def _sanitize_summary_value(self, value: Any) -> Any:
         if value is None or isinstance(value, bool):
             return value
@@ -304,11 +390,16 @@ class ResearchStatusService:
         if isinstance(value, list):
             return [self._sanitize_summary_value(item) for item in value]
         if isinstance(value, dict):
-            return {
-                str(k): self._sanitize_summary_value(v)
-                for k, v in value.items()
-                if str(k) in _ALLOWED_EVAL_SUMMARY_KEYS
-            }
+            cleaned: dict[str, Any] = {}
+            for k, v in value.items():
+                key_s = str(k)
+                if key_s not in _ALLOWED_EVAL_SUMMARY_KEYS:
+                    continue
+                if key_s == "auto_mutate_strategy":
+                    cleaned[key_s] = False
+                else:
+                    cleaned[key_s] = self._sanitize_summary_value(v)
+            return cleaned
         return self._redact(str(value))
 
     def _sanitize_eval_summary(self, raw_json: str | None) -> dict[str, Any]:
@@ -321,11 +412,49 @@ class ResearchStatusService:
         if not isinstance(parsed, dict):
             return {}
         sanitized = self._sanitize_summary_value(parsed)
-        return sanitized if isinstance(sanitized, dict) else {}
+        if not isinstance(sanitized, dict):
+            return {}
+        if "auto_mutate_strategy" in sanitized:
+            sanitized["auto_mutate_strategy"] = False
+        return sanitized
 
     async def get_status(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        """Return redacted read-only research monitor snapshot offloaded from the event loop."""
-        return await asyncio.to_thread(self.get_status_sync, force_refresh=force_refresh)
+        """Return redacted read-only research snapshot coalescing concurrent callers."""
+        ttl = float(self._settings.research_status_cache_ttl_sec)
+        if not force_refresh and ttl > 0.0:
+            with self._cache_lock:
+                if (
+                    self._cached_snapshot is not None
+                    and self._cached_at_mono is not None
+                    and (self._monotonic() - self._cached_at_mono) < ttl
+                ):
+                    return copy.deepcopy(self._cached_snapshot)
+
+        loop = asyncio.get_running_loop()
+        if (
+            self._inflight_loop is loop
+            and self._inflight_future is not None
+            and not self._inflight_future.done()
+        ):
+            shared = await asyncio.shield(self._inflight_future)
+            return copy.deepcopy(shared)
+
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._inflight_loop = loop
+        self._inflight_future = fut
+        try:
+            result = await asyncio.to_thread(self.get_status_sync, force_refresh=force_refresh)
+            if not fut.done():
+                fut.set_result(copy.deepcopy(result))
+            return result
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        finally:
+            if self._inflight_future is fut:
+                self._inflight_future = None
+                self._inflight_loop = None
 
     def get_status_sync(self, *, force_refresh: bool = False) -> dict[str, Any]:
         """Synchronously resolve cached or refreshed read-only research snapshot."""
@@ -349,7 +478,8 @@ class ResearchStatusService:
                     ):
                         return copy.deepcopy(self._cached_snapshot)
 
-            snapshot = self._build_snapshot_sync()
+            snapshot = self._safe_build_snapshot_sync()
+            snapshot = self._redact_payload(snapshot)
             with self._cache_lock:
                 wh_status = snapshot["heartbeat"]["warehouse_status"]
                 if wh_status == "OK":
@@ -371,6 +501,25 @@ class ResearchStatusService:
                 self._cached_snapshot = copy.deepcopy(snapshot)
                 self._cached_at_mono = self._monotonic()
             return snapshot
+
+    def _safe_build_snapshot_sync(self) -> dict[str, Any]:
+        try:
+            return self._build_snapshot_sync()
+        except Exception as exc:
+            now_ts = int(self._clock())
+            base_hb, _ = self._safe_read_heartbeat_artifacts(self.warehouse_dir, None)
+            return {
+                "heartbeat": {
+                    **base_hb,
+                    "warehouse_status": "DEGRADED",
+                    "stale_cache": False,
+                    "checked_at_utc": now_ts,
+                    "error": self._redact(f"Unexpected research snapshot error: {exc}"),
+                },
+                "campaign": _empty_campaign_payload(),
+                "policies": [],
+                "evaluations": _empty_evaluations_payload(),
+            }
 
     def _read_heartbeat_artifacts(
         self,
@@ -572,204 +721,272 @@ class ResearchStatusService:
             }
             return fallback, self._redact(f"Artifact read error: {exc}")
 
-    def _extract_duckdb_rows(self, duckdb_path: Path) -> dict[str, Any]:
-        """Open DuckDB read_only=True, extract raw SQL rows, and close handle immediately."""
-        conn = _duckdb_mod.connect(str(duckdb_path), read_only=True)
-        try:
-            tables = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
-                ).fetchall()
-            }
-
-            db_active_gen: str | None = None
-            if "archive_generations" in tables:
-                gen_row = conn.execute(
-                    """
-                    SELECT generation_id
-                    FROM archive_generations
-                    WHERE is_active = TRUE
-                    ORDER BY created_at_utc DESC
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if gen_row is not None:
-                    db_active_gen = str(gen_row[0])
-
-            camp_row = None
-            if "evaluation_campaigns" in tables:
-                camp_row = conn.execute(
-                    """
-                    SELECT campaign_id, campaign_name, status, champion_policy_id,
-                           eligibility_policy_sha256, excluded_windows_json
-                    FROM evaluation_campaigns
-                    WHERE status = 'FROZEN'
-                    ORDER BY
-                        (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
-                        frozen_at_utc DESC NULLS LAST,
-                        created_at_utc DESC
-                    LIMIT 1
-                    """
-                ).fetchone()
-
-            campaign_id = str(camp_row[0]) if camp_row is not None else None
-            champion_policy_id = str(camp_row[3]) if camp_row is not None else None
-
-            outcome_rows: list[tuple[Any, ...]] = []
-            if "action_outcomes" in tables and campaign_id and champion_policy_id:
-                outcome_rows = conn.execute(
-                    """
-                    SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
-                    FROM action_outcomes
-                    WHERE campaign_id = ? AND policy_id = ?
-                    ORDER BY decision_time_utc ASC
-                    """,
-                    [campaign_id, champion_policy_id],
-                ).fetchall()
-
-            rolls_completed = 0
-            if "contract_rollover_ledger" in tables:
-                roll_cols = {
+    def _extract_duckdb_rows(self, wh_dir: Path, duckdb_path: Path) -> dict[str, Any]:
+        """Acquire non-blocking warehouse lock, read DuckDB read_only=True, and release."""
+        with _nonblocking_warehouse_file_lock(wh_dir):
+            conn = _duckdb_mod.connect(str(duckdb_path), read_only=True)
+            try:
+                tables = {
                     str(r[0])
                     for r in conn.execute(
-                        """
-                        SELECT column_name
-                        FROM information_schema.columns
-                        WHERE table_schema = 'main'
-                          AND table_name = 'contract_rollover_ledger'
-                        """
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = 'main'"
                     ).fetchall()
                 }
-                required_roll_cols = {
-                    "provider",
-                    "live_mode",
-                    "timeframe",
-                    "source_kind",
-                    "revision_seq",
-                }
-                if required_roll_cols <= roll_cols:
-                    roll_sql = """
-                        WITH latest_rolls AS (
-                            SELECT provider, live_mode, root_symbol, timeframe, source_kind,
-                                   roll_seq, roll_status, roll_decision_utc
+
+                db_active_gen: str | None = None
+                if "archive_generations" in tables:
+                    gen_row = conn.execute(
+                        """
+                        SELECT generation_id
+                        FROM archive_generations
+                        WHERE is_active = TRUE
+                        ORDER BY created_at_utc DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                    if gen_row is not None:
+                        db_active_gen = str(gen_row[0])
+
+                camp_row = None
+                if "evaluation_campaigns" in tables:
+                    camp_row = conn.execute(
+                        """
+                        SELECT campaign_id, campaign_name, status, champion_policy_id,
+                               eligibility_policy_sha256, excluded_windows_json
+                        FROM evaluation_campaigns
+                        WHERE status = 'FROZEN'
+                        ORDER BY
+                            (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
+                            frozen_at_utc DESC NULLS LAST,
+                            created_at_utc DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+
+                campaign_id = str(camp_row[0]) if camp_row is not None else None
+                champion_policy_id = str(camp_row[3]) if camp_row is not None else None
+
+                campaign_provider = "topstepx"
+                campaign_live_mode = False
+                outcome_rows: list[tuple[Any, ...]] = []
+                if "action_outcomes" in tables and campaign_id and champion_policy_id:
+                    outcome_cols = {
+                        str(r[0])
+                        for r in conn.execute(
+                            """
+                            SELECT column_name
+                            FROM information_schema.columns
+                            WHERE table_schema = 'main' AND table_name = 'action_outcomes'
+                            """
+                        ).fetchall()
+                    }
+                    if {"provider", "live_mode"} <= outcome_cols:
+                        if {"created_at_utc", "run_id"} <= outcome_cols:
+                            scope_sql = """
+                                SELECT provider, live_mode
+                                FROM action_outcomes
+                                WHERE campaign_id = ? AND policy_id = ?
+                                ORDER BY created_at_utc DESC, run_id DESC
+                                LIMIT 1
+                            """
+                        else:
+                            scope_sql = """
+                                SELECT provider, live_mode
+                                FROM action_outcomes
+                                WHERE campaign_id = ? AND policy_id = ?
+                                LIMIT 1
+                            """
+                        scope_row = conn.execute(
+                            scope_sql,
+                            [campaign_id, champion_policy_id],
+                        ).fetchone()
+                        if scope_row is not None:
+                            campaign_provider = str(scope_row[0])
+                            campaign_live_mode = bool(scope_row[1])
+
+                    if {"created_at_utc", "run_id"} <= outcome_cols:
+                        outcome_sql = """
+                            WITH deduped AS (
+                                SELECT opportunity_id, decision_time_utc,
+                                       outcome_status, net_pnl_dollars
+                                FROM action_outcomes
+                                WHERE campaign_id = ? AND policy_id = ?
+                                QUALIFY ROW_NUMBER() OVER (
+                                    PARTITION BY opportunity_id
+                                    ORDER BY created_at_utc DESC, run_id DESC
+                                ) = 1
+                            )
+                            SELECT opportunity_id, decision_time_utc,
+                                   outcome_status, net_pnl_dollars
+                            FROM deduped
+                            ORDER BY decision_time_utc ASC
+                        """
+                    else:
+                        outcome_sql = """
+                            SELECT opportunity_id, decision_time_utc,
+                                   outcome_status, net_pnl_dollars
+                            FROM action_outcomes
+                            WHERE campaign_id = ? AND policy_id = ?
+                            ORDER BY decision_time_utc ASC
+                        """
+                    outcome_rows = conn.execute(
+                        outcome_sql,
+                        [campaign_id, champion_policy_id],
+                    ).fetchall()
+
+                rolls_completed = 0
+                if "contract_rollover_ledger" in tables:
+                    roll_cols = {
+                        str(r[0])
+                        for r in conn.execute(
+                            """
+                            SELECT column_name
+                            FROM information_schema.columns
+                            WHERE table_schema = 'main'
+                              AND table_name = 'contract_rollover_ledger'
+                            """
+                        ).fetchall()
+                    }
+                    required_roll_cols = {
+                        "provider",
+                        "live_mode",
+                        "timeframe",
+                        "source_kind",
+                        "revision_seq",
+                    }
+                    if required_roll_cols <= roll_cols:
+                        roll_sql = """
+                            WITH latest_rolls AS (
+                                SELECT provider, live_mode, root_symbol, timeframe,
+                                       source_kind, roll_seq, roll_status, roll_decision_utc
+                                FROM contract_rollover_ledger
+                                WHERE provider = ? AND live_mode = ?
+                                QUALIFY ROW_NUMBER() OVER (
+                                    PARTITION BY provider, live_mode, root_symbol,
+                                                 timeframe, source_kind, roll_seq
+                                    ORDER BY revision_seq DESC
+                                ) = 1
+                            )
+                            SELECT COUNT(
+                                DISTINCT (provider, live_mode, root_symbol,
+                                          timeframe, source_kind, roll_seq)
+                            )
+                            FROM latest_rolls
+                            WHERE roll_status IN ('COMPLETED', 'COMMITTED')
+                              AND roll_decision_utc > ?
+                        """
+                        roll_params: list[Any] = [
+                            campaign_provider,
+                            campaign_live_mode,
+                            INSPECTED_OCT_DEC_2026_END_UTC,
+                        ]
+                    else:
+                        roll_sql = """
+                            SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
                             FROM contract_rollover_ledger
-                            QUALIFY ROW_NUMBER() OVER (
-                                PARTITION BY provider, live_mode, root_symbol,
-                                             timeframe, source_kind, roll_seq
-                                ORDER BY revision_seq DESC
-                            ) = 1
-                        )
-                        SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
-                        FROM latest_rolls
-                        WHERE roll_status IN ('COMPLETED', 'COMMITTED')
-                          AND roll_decision_utc > ?
-                    """
-                else:
-                    roll_sql = """
-                        SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
-                        FROM contract_rollover_ledger
-                        WHERE roll_status IN ('COMPLETED', 'COMMITTED')
-                          AND roll_decision_utc > ?
-                    """
-                roll_row = conn.execute(roll_sql, [INSPECTED_OCT_DEC_2026_END_UTC]).fetchone()
-                if roll_row is not None and roll_row[0] is not None:
-                    rolls_completed = int(roll_row[0])
+                            WHERE roll_status IN ('COMPLETED', 'COMMITTED')
+                              AND roll_decision_utc > ?
+                        """
+                        roll_params = [INSPECTED_OCT_DEC_2026_END_UTC]
+                    roll_row = conn.execute(roll_sql, roll_params).fetchone()
+                    if roll_row is not None and roll_row[0] is not None:
+                        rolls_completed = int(roll_row[0])
 
-            registry_rows: list[tuple[Any, ...]] = []
-            if "strategy_registry" in tables:
-                if campaign_id:
-                    registry_rows = conn.execute(
+                registry_rows: list[tuple[Any, ...]] = []
+                if "strategy_registry" in tables:
+                    if campaign_id:
+                        registry_rows = conn.execute(
+                            """
+                            SELECT policy_id, state, transition_reason, updated_at_utc
+                            FROM strategy_registry
+                            WHERE campaign_id = ?
+                            ORDER BY updated_at_utc DESC
+                            """,
+                            [campaign_id],
+                        ).fetchall()
+                    else:
+                        registry_rows = conn.execute(
+                            """
+                            SELECT policy_id, state, transition_reason, updated_at_utc
+                            FROM strategy_registry
+                            ORDER BY updated_at_utc DESC
+                            """
+                        ).fetchall()
+
+                policy_rows: list[tuple[Any, ...]] = []
+                if "policy_definitions" in tables:
+                    policy_rows = conn.execute(
                         """
-                        SELECT policy_id, state, transition_reason, updated_at_utc
-                        FROM strategy_registry
-                        WHERE campaign_id = ?
-                        ORDER BY updated_at_utc DESC
-                        """,
-                        [campaign_id],
-                    ).fetchall()
-                else:
-                    registry_rows = conn.execute(
-                        """
-                        SELECT policy_id, state, transition_reason, updated_at_utc
-                        FROM strategy_registry
-                        ORDER BY updated_at_utc DESC
+                        SELECT policy_id, policy_version, policy_status, is_executable,
+                               spec_completeness_status, mgc_role, incompleteness_reason,
+                               updated_at_utc
+                        FROM policy_definitions
+                        ORDER BY policy_id ASC
                         """
                     ).fetchall()
 
-            policy_rows: list[tuple[Any, ...]] = []
-            if "policy_definitions" in tables:
-                policy_rows = conn.execute(
+                eval_runs: list[tuple[Any, ...]] = []
+                v09_row: tuple[Any, ...] | None = None
+                cusum_row: tuple[Any, ...] | None = None
+                if "evaluation_runs" in tables:
+                    base_select = """
+                        SELECT eval_run_id, campaign_id, run_kind, champion_policy_id,
+                               challenger_policy_id, outcome_status, n_groups, pbo_value,
+                               pbo_status, psi_value, psi_status, summary_json, created_at_utc
+                        FROM evaluation_runs
                     """
-                    SELECT policy_id, policy_version, policy_status, is_executable,
-                           spec_completeness_status, mgc_role, incompleteness_reason,
-                           updated_at_utc
-                    FROM policy_definitions
-                    ORDER BY policy_id ASC
-                    """
-                ).fetchall()
+                    if campaign_id:
+                        eval_runs = conn.execute(
+                            base_select
+                            + " WHERE campaign_id = ?"
+                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10",
+                            [campaign_id],
+                        ).fetchall()
+                        v09_row = conn.execute(
+                            base_select
+                            + " WHERE campaign_id = ? AND run_kind = 'V09_HISTORICAL_REPLAY'"
+                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
+                            [campaign_id],
+                        ).fetchone()
+                        cusum_row = conn.execute(
+                            base_select
+                            + " WHERE campaign_id = ? AND run_kind = 'S05_CUSUM_MONITOR'"
+                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
+                            [campaign_id],
+                        ).fetchone()
+                    else:
+                        eval_runs = conn.execute(
+                            base_select + " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10"
+                        ).fetchall()
+                        v09_row = conn.execute(
+                            base_select
+                            + " WHERE run_kind = 'V09_HISTORICAL_REPLAY'"
+                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
+                        ).fetchone()
+                        cusum_row = conn.execute(
+                            base_select
+                            + " WHERE run_kind = 'S05_CUSUM_MONITOR'"
+                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
+                        ).fetchone()
 
-            eval_runs: list[tuple[Any, ...]] = []
-            v09_row: tuple[Any, ...] | None = None
-            cusum_row: tuple[Any, ...] | None = None
-            if "evaluation_runs" in tables:
-                base_select = """
-                    SELECT eval_run_id, campaign_id, run_kind, champion_policy_id,
-                           challenger_policy_id, outcome_status, n_groups, pbo_value,
-                           pbo_status, psi_value, psi_status, summary_json, created_at_utc
-                    FROM evaluation_runs
-                """
-                if campaign_id:
-                    eval_runs = conn.execute(
-                        base_select
-                        + " WHERE campaign_id = ?"
-                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10",
-                        [campaign_id],
-                    ).fetchall()
-                    v09_row = conn.execute(
-                        base_select
-                        + " WHERE campaign_id = ? AND run_kind = 'V09_HISTORICAL_REPLAY'"
-                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
-                        [campaign_id],
-                    ).fetchone()
-                    cusum_row = conn.execute(
-                        base_select
-                        + " WHERE campaign_id = ? AND run_kind = 'S05_CUSUM_MONITOR'"
-                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
-                        [campaign_id],
-                    ).fetchone()
-                else:
-                    eval_runs = conn.execute(
-                        base_select + " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10"
-                    ).fetchall()
-                    v09_row = conn.execute(
-                        base_select
-                        + " WHERE run_kind = 'V09_HISTORICAL_REPLAY'"
-                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
-                    ).fetchone()
-                    cusum_row = conn.execute(
-                        base_select
-                        + " WHERE run_kind = 'S05_CUSUM_MONITOR'"
-                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
-                    ).fetchone()
-
-            return {
-                "tables": tables,
-                "db_active_gen": db_active_gen,
-                "camp_row": camp_row,
-                "outcome_rows": outcome_rows,
-                "rolls_completed": rolls_completed,
-                "registry_rows": registry_rows,
-                "policy_rows": policy_rows,
-                "eval_runs": eval_runs,
-                "v09_row": v09_row,
-                "cusum_row": cusum_row,
-            }
-        finally:
-            try:
-                conn.close()
-            except Exception as close_exc:  # pragma: no cover - defensive close
-                _ = self._redact(str(close_exc))
+                return {
+                    "tables": tables,
+                    "db_active_gen": db_active_gen,
+                    "camp_row": camp_row,
+                    "outcome_rows": outcome_rows,
+                    "rolls_completed": rolls_completed,
+                    "registry_rows": registry_rows,
+                    "policy_rows": policy_rows,
+                    "eval_runs": eval_runs,
+                    "v09_row": v09_row,
+                    "cusum_row": cusum_row,
+                }
+            finally:
+                try:
+                    conn.close()
+                except Exception as close_exc:  # pragma: no cover - defensive close
+                    _ = self._redact(str(close_exc))
 
     def _build_snapshot_sync(self) -> dict[str, Any]:
         now_ts = int(self._clock())
@@ -813,9 +1030,10 @@ class ResearchStatusService:
                 "evaluations": _empty_evaluations_payload(),
             }
 
-        # Step 1 (P1-08): Extract SQL rows & immediately close DuckDB before reading JSON files.
+        # Step 1 (P1-08 / P1-001): Acquire non-blocking OS lock, extract SQL rows,
+        # close DuckDB & release OS lock BEFORE reading JSON artifacts.
         try:
-            db_data = self._extract_duckdb_rows(duckdb_path)
+            db_data = self._extract_duckdb_rows(wh_dir, duckdb_path)
         except Exception as exc:
             base_hb, _ = self._safe_read_heartbeat_artifacts(wh_dir, None)
             is_lock = _is_duckdb_lock_error(exc)
@@ -915,13 +1133,18 @@ class ResearchStatusService:
         clean_filled_pnls: list[float] = []
 
         for opp_id, decision_ts_raw, out_status, net_pnl in outcome_rows:
-            ts = int(decision_ts_raw)
+            ts = _safe_int(decision_ts_raw)
+            if ts is None:
+                continue
             if ts <= INSPECTED_OCT_DEC_2026_END_UTC:
                 if ts >= INSPECTED_OCT_DEC_2026_START_UTC:
                     excluded_count += 1
                 continue
+            day_week = _globex_iso_week(ts)
+            if day_week is None:
+                continue
+            day_str, week_str = day_week
             opp_ids.add(str(opp_id))
-            day_str, week_str = _globex_iso_week(ts)
             globex_days_set.add(day_str)
             active_weeks_set.add(week_str)
             if str(out_status) in {"FILLED", "FILLED_CLOSED"} and net_pnl is not None:
@@ -1221,7 +1444,7 @@ class ResearchStatusService:
             }
         else:
             cusum_block = {
-                "status": "PENDING_RUN",
+                "status": "DATA_GATED",
                 "detail_status": "PENDING_RUN",
                 "observed_count": n_groups,
                 "required_n_groups": 60,

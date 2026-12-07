@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, fetchResearchStatus } from "../api/client";
 import type {
+  ResearchMilestoneSentRecord,
   ResearchPolicyEntry,
   ResearchStatusResponse,
   ResearchWarehouseStatus,
@@ -12,7 +13,7 @@ export interface ResearchPanelProps {
   onAuthError?: ((status: number, message: string) => void) | undefined;
 }
 
-type BadgeTone = "green" | "amber" | "red" | "neutral";
+type BadgeTone = "green" | "amber" | "yellow" | "red" | "neutral";
 
 function formatUtcTimestamp(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec) || sec <= 0) {
@@ -102,6 +103,23 @@ function rollingTone(status: string): BadgeTone {
     return "red";
   }
   return "amber";
+}
+
+function milestoneAlertTone(rec: ResearchMilestoneSentRecord): BadgeTone {
+  const statuses = Object.values(rec.channels ?? {}).map((c) => String(c?.status ?? ""));
+  if (statuses.some((s) => s === "SENT" || s === "DISPATCHED_ASYNC")) {
+    return "green";
+  }
+  const attempted = statuses.filter(
+    (s) => s !== "" && s !== "CLAIMED_PENDING" && !s.startsWith("SKIPPED"),
+  );
+  if (
+    attempted.length > 0 &&
+    attempted.every((s) => s === "FAILED" || s === "TIMEOUT_BUDGET_EXCEEDED")
+  ) {
+    return "red";
+  }
+  return "yellow";
 }
 
 export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelProps) {
@@ -434,7 +452,11 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
               ) : (
                 <div className="research-chip-row">
                   {sentAlerts.map(([key, rec]) => (
-                    <span key={key} className="research-badge research-badge--green">
+                    <span
+                      key={key}
+                      data-testid={`milestone-sent-badge-${key}`}
+                      className={`research-badge research-badge--${milestoneAlertTone(rec)}`}
+                    >
                       {key} @ {formatUtcTimestamp(rec.sent_at_utc)}
                     </span>
                   ))}
@@ -577,8 +599,12 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
                 </div>
                 <small>
                   observed: {evaluations.wp5b_cusum.observed_count} /{" "}
-                  {evaluations.wp5b_cusum.required_n_groups} · max C+:{" "}
-                  {evaluations.wp5b_cusum.max_c_pos.toFixed(2)} · max C-:{" "}
+                  {evaluations.wp5b_cusum.required_n_groups}
+                  {evaluations.wp5b_cusum.detail_status &&
+                  evaluations.wp5b_cusum.detail_status !== evaluations.wp5b_cusum.status
+                    ? ` (${evaluations.wp5b_cusum.detail_status})`
+                    : ""}
+                  {" · "}max C+: {evaluations.wp5b_cusum.max_c_pos.toFixed(2)} · max C-:{" "}
                   {evaluations.wp5b_cusum.max_c_neg.toFixed(2)} · auto_mutate_strategy: false
                 </small>
               </div>
