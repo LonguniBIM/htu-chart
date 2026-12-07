@@ -417,6 +417,9 @@ def evaluate_common_universe_missingness(
     - Missingness > max_unresolved_pct or asymmetric gap > max_asymmetric_unresolved_pct yields
       INSUFFICIENT_EVIDENCE.
     """
+    champ_map = _index_unique_opportunity_rows(champion_rows, "champion")
+    chal_map = _index_unique_opportunity_rows(challenger_rows, "challenger")
+
     comp = policy.validate_completeness()
     if not comp.is_complete:
         return CommonUniverseAudit(
@@ -446,9 +449,6 @@ def evaluate_common_universe_missingness(
             asymmetric_unresolved_gap_pct=0.0,
             reasons=("Empty common offered universe",),
         )
-
-    champ_map = _index_unique_opportunity_rows(champion_rows, "champion")
-    chal_map = _index_unique_opportunity_rows(challenger_rows, "challenger")
 
     missing_champ = [oid for oid in universe if oid not in champ_map]
     missing_chal = [oid for oid in universe if oid not in chal_map]

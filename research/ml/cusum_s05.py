@@ -95,7 +95,6 @@ def calibrate_nist_cusum_arl(
         )
 
     best_h = hi
-    best_arl0 = est_hi
 
     for _ in range(14):
         mid = 0.5 * (lo + hi)
@@ -109,14 +108,28 @@ def calibrate_nist_cusum_arl(
         )
         if est >= target_arl0:
             best_h = mid
-            best_arl0 = est
             hi = mid
         else:
             lo = mid
 
+    # Round UP to 4 decimals so monotonicity guarantees returned h_threshold preserves ARL0 >= target_arl0.
+    returned_h = math.ceil(best_h * 10000.0) / 10000.0
+    best_arl0 = _simulate_two_sided_cusum_arl(
+        k=k_allowance,
+        h=returned_h,
+        shift_sigma=0.0,
+        n_simulations=n_simulations,
+        max_steps=max_steps,
+        seed=seed,
+    )
+    if best_arl0 < target_arl0:
+        raise ValueError(
+            f"Calibrated h_threshold={returned_h} yielded estimated_arl0={best_arl0:.2f} < target_arl0={target_arl0}"
+        )
+
     est_arl1 = _simulate_two_sided_cusum_arl(
         k=k_allowance,
-        h=best_h,
+        h=returned_h,
         shift_sigma=-1.0,
         n_simulations=n_simulations,
         max_steps=max_steps,
@@ -124,7 +137,7 @@ def calibrate_nist_cusum_arl(
     )
     return CusumCalibration(
         k_allowance=float(k_allowance),
-        h_threshold=round(best_h, 4),
+        h_threshold=returned_h,
         target_arl0=float(target_arl0),
         estimated_arl0=round(best_arl0, 2),
         estimated_arl1_neg_1sigma=round(est_arl1, 2),

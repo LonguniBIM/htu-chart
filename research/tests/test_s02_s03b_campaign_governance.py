@@ -522,6 +522,22 @@ def test_s03b_duplicate_opportunity_id_fails_closed() -> None:
             policy=pol,
         )
 
+    # Duplicate opportunity_id must still fail closed on empty universe or incomplete policy
+    with pytest.raises(CampaignGovernanceError, match="[Dd]uplicate"):
+        evaluate_common_universe_missingness(
+            common_universe_opportunity_ids=(),
+            champion_rows=champ_rows,
+            challenger_rows=dup_chal,
+            policy=pol,
+        )
+    with pytest.raises(CampaignGovernanceError, match="[Dd]uplicate"):
+        evaluate_common_universe_missingness(
+            common_universe_opportunity_ids=universe,
+            champion_rows=dup_champ,
+            challenger_rows=chal_rows,
+            policy=CampaignEligibilityPolicy(),
+        )
+
 
 def test_s02_grouped_purge_fold_local_invariance_and_descriptive_alerts() -> None:
     """S02: Grouped label-support purge, fold-local standardizer invariance, rolling 20/25 & nullable PBO/PSI."""

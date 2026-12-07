@@ -8,7 +8,11 @@ from datetime import UTC, datetime
 import pytest
 
 from research.eval.splits import GroupedObservation
-from research.ml.cusum_s05 import calibrate_nist_cusum_arl, run_nist_cusum_monitor
+from research.ml.cusum_s05 import (
+    _simulate_two_sided_cusum_arl,
+    calibrate_nist_cusum_arl,
+    run_nist_cusum_monitor,
+)
 from research.ml.logistic_s04 import (
     check_wp5c_feasibility_gate,
     evaluate_wp5b_logistic_s04,
@@ -244,6 +248,30 @@ def test_s05_cusum_upper_bound_expands_and_never_fabricates_arl0() -> None:
     )
     assert cal.h_threshold > 8.0
     assert cal.estimated_arl0 >= 500.0
+
+    # Exact returned h_threshold must preserve ARL0 >= target_arl0 and match estimated_arl0 without rounding drift
+    for tgt, k_val, n_sim, sd in (
+        (500.0, 0.1, 100, 31),
+        (20.0, 0.1, 1, 60),
+    ):
+        c_check = calibrate_nist_cusum_arl(
+            target_arl0=tgt,
+            k_allowance=k_val,
+            n_simulations=n_sim,
+            seed=sd,
+        )
+        max_steps = int(max(tgt * 8.0, 2000))
+        re_arl0 = _simulate_two_sided_cusum_arl(
+            k=k_val,
+            h=c_check.h_threshold,
+            shift_sigma=0.0,
+            n_simulations=n_sim,
+            max_steps=max_steps,
+            seed=sd,
+        )
+        assert re_arl0 >= tgt
+        assert c_check.estimated_arl0 >= tgt
+        assert round(re_arl0, 2) == c_check.estimated_arl0
 
     # Unattainable ARL0 even at expanded upper bound raises ValueError rather than fabricating estimated_arl0
     with pytest.raises(ValueError, match="target_arl0"):
