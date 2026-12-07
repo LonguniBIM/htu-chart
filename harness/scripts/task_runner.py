@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -33,6 +35,7 @@ try:
         _validate_rel_path,
         is_escalation_only_peer_model,
         load_escalation_only_peer_models,
+        normalize_model_slug,
     )
     from harness.scripts.codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
@@ -59,6 +62,7 @@ except ImportError:
         _validate_rel_path,
         is_escalation_only_peer_model,
         load_escalation_only_peer_models,
+        normalize_model_slug,
     )
     from codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
@@ -461,6 +465,7 @@ def _ensure_ledger_defaults(
         "g4_rounds_in_packet",
         "total_candidates",
         "candidates_in_packet",
+        "failed_candidates_in_packet",
         "consecutive_failed_candidates",
         "human_cap_increases_used",
     ):
@@ -519,6 +524,7 @@ OPAQUE_MODEL_ALIASES = frozenset({"flash", "flash_lite", "pro", "inherit"})
 DISPATCH_ALLOWED_STATES = frozenset({"INTAKE_G0", "BRIEF_GATE_G05", "ACTIVE_PEER_G1"})
 PEER_ESCALATION_SIGNALS = frozenset({"REOPEN_REQUEST", "DEPENDENCY_REQUEST", "BLOCKED"})
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 SIGNAL_HEADER_RE = re.compile(
     r"^(?:@\S+[ \t]+)?(?:\[(?i:done|blocked|reopen|dependency|peer)\][ \t]+)?"
     r"[#*` \t]*\b(CANDIDATE_READY|REOPEN_REQUEST|DEPENDENCY_REQUEST|BLOCKED)\b"
@@ -1304,6 +1310,7 @@ def init_or_load_ledger(
             "circuit_breakers": merged_breakers,
             "total_candidates": 0,
             "candidates_in_packet": 0,
+            "failed_candidates_in_packet": 0,
             "consecutive_failed_candidates": 0,
             "g4_rounds_total": 0,
             "g4_rounds_in_packet": 0,
@@ -2267,6 +2274,9 @@ def _record_peer_outcome_locked(
         ledger["candidate_sha"] = None
         ledger["total_candidates"] = int(ledger["total_candidates"]) + 1
         ledger["candidates_in_packet"] = int(ledger["candidates_in_packet"]) + 1
+        ledger["failed_candidates_in_packet"] = (
+            int(ledger.get("failed_candidates_in_packet", 0)) + 1
+        )
         ledger["consecutive_failed_candidates"] = (
             int(ledger["consecutive_failed_candidates"]) + 1
         )
@@ -2445,6 +2455,9 @@ def _record_peer_outcome_locked(
         scope_errors = _check_write_scope(changed_files, owned_list, denied_list)
         if scope_errors:
             ledger["candidate_sha"] = None
+            ledger["failed_candidates_in_packet"] = (
+                int(ledger.get("failed_candidates_in_packet", 0)) + 1
+            )
             ledger["consecutive_failed_candidates"] = (
                 int(ledger["consecutive_failed_candidates"]) + 1
             )
@@ -2539,6 +2552,9 @@ def record_gate_outcome(
                 ledger["last_g4_candidate_sha"] = candidate_sha
                 ledger["last_g4_status"] = norm_outcome
             ledger["candidate_sha"] = None
+            ledger["failed_candidates_in_packet"] = (
+                int(ledger.get("failed_candidates_in_packet", 0)) + 1
+            )
             ledger["consecutive_failed_candidates"] = (
                 int(ledger["consecutive_failed_candidates"]) + 1
             )
@@ -2590,6 +2606,9 @@ def record_gate_outcome(
                 return ledger, 0
             if norm_outcome == "FAILED":
                 ledger["candidate_sha"] = None
+                ledger["failed_candidates_in_packet"] = (
+                    int(ledger.get("failed_candidates_in_packet", 0)) + 1
+                )
                 ledger["consecutive_failed_candidates"] = (
                     int(ledger["consecutive_failed_candidates"]) + 1
                 )
@@ -3671,6 +3690,9 @@ def reclaim_stale_g4_reservations(
                                 ledger["state"] = "READY_FOR_ACCEPTANCE"
                             elif gate_status == "CHANGES_REQUESTED":
                                 ledger["candidate_sha"] = None
+                                ledger["failed_candidates_in_packet"] = (
+                                    int(ledger.get("failed_candidates_in_packet", 0)) + 1
+                                )
                                 ledger["consecutive_failed_candidates"] = (
                                     int(ledger.get("consecutive_failed_candidates", 0)) + 1
                                 )
@@ -4550,6 +4572,7 @@ def record_replan(
         ledger["candidate_sha"] = None
         ledger["candidates_in_packet"] = 0
         ledger["g4_rounds_in_packet"] = 0
+        ledger["failed_candidates_in_packet"] = 0
         ledger["consecutive_failed_candidates"] = 0
         ledger["transient_retries_in_stage"] = 0
         ledger["state"] = "ACTIVE_PEER_G1"
@@ -5212,6 +5235,412 @@ def release_reservation(ledger_path: Path, reservation_id: str) -> dict[str, Any
         return ledger
 
 
+def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    """Serialize a dict deterministically for HMAC signing and verification."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+
+
+def _validate_worker_name(worker_name: Any) -> str | None:
+    if not isinstance(worker_name, str) or not worker_name:
+        return "worker_name must be a non-empty string."
+    if not WORKER_NAME_RE.fullmatch(worker_name):
+        return (
+            f"Invalid worker_name {worker_name!r}: must match "
+            f"{WORKER_NAME_RE.pattern!r}."
+        )
+    if worker_name in {"all", "coordinator"} or worker_name.startswith("coordinator-"):
+        return f"Reserved worker_name {worker_name!r} is forbidden."
+    return None
+
+
+def _validate_g4_review_for_packet(
+    g4_review_path: Path | None,
+    *,
+    root_task_id: str,
+    task_id: str,
+    packet_version: int,
+    packet_sha256: str,
+    base_sha: str,
+) -> str | None:
+    if g4_review_path is None:
+        return "g4_review_path is required when owner_override is False."
+    resolved = g4_review_path.resolve(strict=False)
+    if not resolved.is_file():
+        return f"Missing g4_review_path at {resolved}."
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return f"Invalid g4_review_path JSON ({resolved}): {exc}"
+    if not isinstance(data, dict) or not data:
+        return f"g4_review_path must be a non-empty JSON object ({resolved})."
+
+    has_gate_status = (
+        isinstance(data.get("review_gate_status"), str)
+        and bool(data["review_gate_status"].strip())
+    )
+    has_findings = isinstance(data.get("consolidated_findings"), list)
+    has_rev_sha = isinstance(data.get("revision_sha"), str) and bool(data["revision_sha"].strip())
+    if not (has_gate_status or has_findings or has_rev_sha):
+        return f"g4_review_path missing G4 review structure fields ({resolved})."
+
+    if "root_task_id" in data and data.get("root_task_id") != root_task_id:
+        return (
+            f"g4_review_path root_task_id ({data.get('root_task_id')!r}) != "
+            f"{root_task_id!r}."
+        )
+    if "task_id" in data and task_id and data.get("task_id") != task_id:
+        return f"g4_review_path task_id ({data.get('task_id')!r}) != {task_id!r}."
+    if "packet_version" in data and data.get("packet_version") != packet_version:
+        return (
+            f"g4_review_path packet_version ({data.get('packet_version')!r}) != "
+            f"{packet_version!r}."
+        )
+    if "packet_sha256" in data and data.get("packet_sha256") != packet_sha256:
+        return "g4_review_path packet_sha256 mismatch."
+    if "base_sha" in data and data.get("base_sha") != base_sha:
+        return f"g4_review_path base_sha ({data.get('base_sha')!r}) != {base_sha!r}."
+    return None
+
+
+def _ensure_escalation_hmac_key(runs_dir: Path) -> bytes:
+    """Atomically create or load the 32-random-byte hex HMAC key under runs_dir."""
+    key_path = runs_dir / ".escalation-hmac.key"
+    if key_path.is_symlink():
+        raise ValueError(f"Refused symlink HMAC key path: {key_path}")
+    with _ledger_lock(key_path):
+        if key_path.is_symlink():
+            raise ValueError(f"Refused symlink HMAC key path: {key_path}")
+        if not key_path.is_file():
+            raw_key = secrets.token_hex(32).encode("ascii")
+            _atomic_write_bytes(key_path, raw_key)
+        key_bytes = key_path.read_bytes().strip()
+        if not key_bytes:
+            raise ValueError(f"Empty escalation HMAC key at {key_path}.")
+        return key_bytes
+
+
+def mint_escalation_grant(
+    ledger_path: Path,
+    readiness_path: Path,
+    packet_path: Path,
+    worker_name: str,
+    peer_model: str = "gemini-4-neon-medium",
+    *,
+    reserve_usd: float = 0.0,
+    reservation_id: str | None = None,
+    g4_review_path: Path | None = None,
+    ttl_sec: int = 900,
+    owner_override: bool = False,
+    owner_override_reason: str | None = None,
+    repo_root: Path | None = None,
+    policy_path: Path | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[bool, dict[str, Any], int, str]:
+    """Mint a bounded, single-use HMAC-signed Neon Peer escalation grant under lock."""
+    root = (repo_root or REPO_ROOT).resolve()
+    with _ledger_lock(ledger_path):
+        return _mint_escalation_grant_locked(
+            ledger_path,
+            readiness_path,
+            packet_path,
+            worker_name,
+            peer_model,
+            reserve_usd=reserve_usd,
+            reservation_id=reservation_id,
+            g4_review_path=g4_review_path,
+            ttl_sec=ttl_sec,
+            owner_override=owner_override,
+            owner_override_reason=owner_override_reason,
+            root=root,
+            policy_path=policy_path,
+            now_utc=now_utc,
+        )
+
+
+def _mint_escalation_grant_locked(
+    ledger_path: Path,
+    readiness_path: Path,
+    packet_path: Path,
+    worker_name: str,
+    peer_model: str,
+    *,
+    reserve_usd: float,
+    reservation_id: str | None,
+    g4_review_path: Path | None,
+    ttl_sec: int,
+    owner_override: bool,
+    owner_override_reason: str | None,
+    root: Path,
+    policy_path: Path | None,
+    now_utc: datetime | None,
+) -> tuple[bool, dict[str, Any], int, str]:
+    ledger = load_ledger(ledger_path, repo_root=root, policy_path=policy_path)
+    root_task_id = _validate_safe_task_id(str(ledger["root_task_id"]), "root_task_id")
+
+    # 1. Policy check: strict roles.peer_escalation.enable_escalated_peer is True
+    effective_policy = (
+        policy_path.resolve()
+        if policy_path is not None
+        else (root / "harness" / "model-policy.json").resolve()
+    )
+    if not effective_policy.is_file():
+        return False, ledger, 2, f"Missing model-policy.json at {effective_policy}."
+    try:
+        policy_raw = effective_policy.read_bytes()
+        policy_obj = json.loads(policy_raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, ledger, 2, f"Invalid model-policy.json ({effective_policy}): {exc}"
+    if not isinstance(policy_obj, dict):
+        return False, ledger, 2, "model-policy.json must be a JSON object."
+
+    excluded_prefixes, current_policy_sha, policy_err = _load_policy_state(
+        root, effective_policy
+    )
+    if policy_err:
+        return False, ledger, 2, policy_err
+    esc_models, esc_err = load_escalation_only_peer_models(root, effective_policy)
+    if esc_err:
+        return False, ledger, 2, esc_err
+
+    roles = policy_obj.get("roles")
+    esc_role = roles.get("peer_escalation") if isinstance(roles, dict) else None
+    if not isinstance(esc_role, dict) or esc_role.get("enable_escalated_peer") is not True:
+        return (
+            False,
+            ledger,
+            2,
+            "Policy roles.peer_escalation.enable_escalated_peer is not strictly True.",
+        )
+
+    # 2. Model check: peer_model in escalation_only_peer_models and not excluded
+    if not isinstance(peer_model, str) or not peer_model.strip():
+        return False, ledger, 2, "peer_model must be a non-empty string."
+    peer_model_slug = normalize_model_slug(peer_model)
+    excluded_slugs = tuple(normalize_model_slug(p) for p in excluded_prefixes if p.strip())
+    if _is_model_excluded(peer_model, excluded_prefixes) or any(
+        peer_model_slug.startswith(ps) for ps in excluded_slugs if ps
+    ):
+        return False, ledger, 2, f"peer_model {peer_model!r} is excluded by MOD-001."
+    allowed_esc_slugs = {normalize_model_slug(m) for m in esc_models if m.strip()}
+    if peer_model_slug not in allowed_esc_slugs:
+        return (
+            False,
+            ledger,
+            2,
+            f"peer_model {peer_model!r} is not in escalation_only_peer_models.",
+        )
+
+    # 3. Ledger state + readiness.json + live packet.md SHA-256
+    if ledger["state"] not in DISPATCH_ALLOWED_STATES:
+        return (
+            False,
+            ledger,
+            2,
+            f"Cannot mint escalation grant in state {ledger['state']!r}.",
+        )
+    if not readiness_path.is_file():
+        return False, ledger, 2, f"Missing readiness.json at {readiness_path}."
+    try:
+        readiness = json.loads(readiness_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, ledger, 2, f"Invalid readiness.json: {exc}"
+    if not isinstance(readiness, dict):
+        return False, ledger, 2, "readiness.json must be a JSON object."
+    if readiness.get("status") != "VALID":
+        return (
+            False,
+            ledger,
+            2,
+            f"readiness status is {readiness.get('status')!r}, expected 'VALID'.",
+        )
+    if readiness.get("root_task_id") != root_task_id:
+        return (
+            False,
+            ledger,
+            2,
+            f"readiness root_task_id ({readiness.get('root_task_id')!r}) != {root_task_id!r}.",
+        )
+    ledger_task_id = str(ledger.get("task_id") or "")
+    if readiness.get("task_id") and ledger_task_id and readiness.get("task_id") != ledger_task_id:
+        return (
+            False,
+            ledger,
+            2,
+            f"readiness task_id ({readiness.get('task_id')!r}) != {ledger_task_id!r}.",
+        )
+    if readiness.get("packet_version") != ledger["packet_version"]:
+        return (
+            False,
+            ledger,
+            2,
+            f"readiness packet_version ({readiness.get('packet_version')!r}) != "
+            f"{ledger['packet_version']!r}.",
+        )
+    base_sha = readiness.get("base_sha", "")
+    if not is_hex_sha40(base_sha):
+        return False, ledger, 2, f"Invalid readiness base_sha {base_sha!r}."
+    ledger_base = str(ledger.get("base_sha") or "")
+    if ledger_base and ledger_base != base_sha:
+        return (
+            False,
+            ledger,
+            2,
+            f"readiness base_sha ({base_sha}) != ledger base_sha ({ledger_base}).",
+        )
+    if readiness.get("policy_sha256") and current_policy_sha and (
+        readiness.get("policy_sha256") != current_policy_sha
+    ):
+        return False, ledger, 2, "Stale readiness.json: policy_sha256 mismatch."
+    if not packet_path.is_file():
+        return False, ledger, 2, f"Missing packet.md at {packet_path}."
+    raw_packet = packet_path.read_bytes()
+    if len(raw_packet) == 0 or not raw_packet.decode("utf-8", errors="replace").strip():
+        return False, ledger, 2, f"Task packet at {packet_path} is empty."
+    current_packet_sha = _sha256_bytes(raw_packet)
+    if current_packet_sha != readiness.get("packet_sha256"):
+        return False, ledger, 2, "Stale readiness.json: packet SHA-256 mismatch."
+
+    # 4. Worker name validation
+    worker_err = _validate_worker_name(worker_name)
+    if worker_err:
+        return False, ledger, 2, worker_err
+
+    # 5. Escalation trigger & G4 review validation
+    if not isinstance(owner_override, bool):
+        return False, ledger, 2, "owner_override must be a strict bool."
+    if owner_override:
+        if not isinstance(owner_override_reason, str) or not owner_override_reason.strip():
+            return (
+                False,
+                ledger,
+                2,
+                "owner_override=True requires a non-empty owner_override_reason.",
+            )
+    else:
+        failed_in_pkt = int(ledger.get("failed_candidates_in_packet", 0))
+        if failed_in_pkt < 2:
+            return (
+                False,
+                ledger,
+                2,
+                f"Escalation trigger not met: failed_candidates_in_packet={failed_in_pkt} < 2.",
+            )
+        g4_err = _validate_g4_review_for_packet(
+            g4_review_path,
+            root_task_id=root_task_id,
+            task_id=ledger_task_id or root_task_id,
+            packet_version=int(ledger["packet_version"]),
+            packet_sha256=current_packet_sha,
+            base_sha=str(base_sha),
+        )
+        if g4_err:
+            return False, ledger, 2, g4_err
+
+    # 6. Budget & TTL validation
+    if not is_strict_int(ttl_sec) or ttl_sec < 60 or ttl_sec > 3600:
+        return False, ledger, 2, f"ttl_sec must be an integer in [60, 3600], got {ttl_sec!r}."
+    if (
+        isinstance(reserve_usd, bool)
+        or not isinstance(reserve_usd, (int, float))
+        or not math.isfinite(float(reserve_usd))
+        or float(reserve_usd) <= 0.0
+    ):
+        return False, ledger, 2, f"reserve_usd must be finite > 0, got {reserve_usd!r}."
+    valid_reserve = float(reserve_usd)
+
+    if not isinstance(reservation_id, str) or not reservation_id.strip():
+        return False, ledger, 2, "reservation_id must be a non-empty string."
+    res_id_clean = reservation_id.strip()
+    reservations = ledger.get("active_reservations", {})
+    if res_id_clean in reservations:
+        return False, ledger, 2, f"Reservation ID {res_id_clean!r} is already active."
+
+    spent = float(ledger.get("spent_api_equiv_usd", 0.0))
+    committed = round(spent + _active_reserved_usd(ledger), 8)
+    limit = float(ledger["budget_limit_usd"])
+    if round(committed + valid_reserve, 8) > round(limit, 8):
+        return (
+            False,
+            ledger,
+            2,
+            f"Budget exceeded: committed ${committed:.4f} + reserve ${valid_reserve:.4f} "
+            f"> limit ${limit:.4f}.",
+        )
+
+    # All preconditions passed: mint grant atomically before persisting reservation
+    runs_dir = (root / "harness" / "runs").resolve()
+    key_bytes = _ensure_escalation_hmac_key(runs_dir)
+
+    grant_id = f"grant-{secrets.token_hex(12)}"
+    grant_path = runs_dir / root_task_id / "escalation-grants" / f"{grant_id}.json"
+    issued_dt = now_utc or _now_utc()
+    if issued_dt.tzinfo is None:
+        issued_dt = issued_dt.replace(tzinfo=UTC)
+    else:
+        issued_dt = issued_dt.astimezone(UTC)
+    expires_dt = issued_dt + timedelta(seconds=int(ttl_sec))
+
+    grant_core: dict[str, Any] = {
+        "schema_version": 1,
+        "grant_id": grant_id,
+        "root_task_id": root_task_id,
+        "task_id": ledger_task_id or root_task_id,
+        "packet_version": int(ledger["packet_version"]),
+        "packet_sha256": current_packet_sha,
+        "base_sha": str(base_sha),
+        "worker_name": worker_name,
+        "allowed_model": peer_model_slug,
+        "reservation_id": res_id_clean,
+        "reserve_usd": valid_reserve,
+        "ttl_sec": int(ttl_sec),
+        "issued_at_utc": issued_dt.isoformat(),
+        "expires_at_utc": expires_dt.isoformat(),
+        "owner_override": owner_override,
+        "owner_override_reason": (
+            owner_override_reason.strip()
+            if owner_override and isinstance(owner_override_reason, str)
+            else None
+        ),
+        "g4_review_path": str(g4_review_path) if g4_review_path is not None else None,
+    }
+    hmac_hex = hmac.new(key_bytes, _canonical_json_bytes(grant_core), hashlib.sha256).hexdigest()
+    grant_payload: dict[str, Any] = {
+        **grant_core,
+        "hmac_sha256": hmac_hex,
+        "consumed_at_utc": None,
+    }
+    _atomic_write_json(grant_path, grant_payload)
+
+    ledger.setdefault("active_reservations", {})[res_id_clean] = valid_reserve
+    _refresh_budget_warning(ledger)
+    _append_event(
+        ledger,
+        "ESCALATION_GRANT_MINTED",
+        {
+            "grant_id": grant_id,
+            "worker_name": worker_name,
+            "allowed_model": peer_model_slug,
+            "reservation_id": res_id_clean,
+            "reserve_usd": valid_reserve,
+            "ttl_sec": int(ttl_sec),
+            "expires_at_utc": grant_core["expires_at_utc"],
+            "owner_override": owner_override,
+        },
+    )
+    try:
+        save_ledger(ledger_path, ledger)
+    except Exception:
+        if grant_path.exists():
+            try:
+                grant_path.unlink()
+            except OSError:
+                pass
+        raise
+    return True, ledger, 0, f"[ESCALATION_GRANT:{root_task_id}:{grant_id}]"
+
+
 def _parse_strict_cli_bool(raw: str) -> bool:
     norm = raw.strip().lower()
     if norm == "true":
@@ -5325,6 +5754,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stat = sub.add_parser("status", help="Inspect current ledger state.")
     p_stat.add_argument("--ledger", type=Path, required=True)
     p_stat.add_argument("--json", action="store_true")
+
+    p_mint = sub.add_parser(
+        "mint-escalation-grant",
+        help="Mint a bounded, single-use Neon Peer escalation grant.",
+    )
+    p_mint.add_argument("--ledger", type=Path, required=True)
+    p_mint.add_argument("--readiness", type=Path, required=True)
+    p_mint.add_argument("--packet", type=Path, required=True)
+    p_mint.add_argument("--worker-name", required=True)
+    p_mint.add_argument("--peer-model", default="gemini-4-neon-medium")
+    p_mint.add_argument("--reserve-usd", type=float, required=True)
+    p_mint.add_argument("--reservation-id", required=True)
+    p_mint.add_argument("--g4-review", "--g4-review-path", dest="g4_review_path", type=Path, default=None)
+    p_mint.add_argument("--ttl-sec", type=int, default=900)
+    p_mint.add_argument("--owner-override", action="store_true")
+    p_mint.add_argument("--owner-override-reason", default=None)
+    p_mint.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    p_mint.add_argument("--policy", type=Path, default=None)
+    p_mint.add_argument("--json", action="store_true")
 
     return parser
 
@@ -5503,6 +5951,39 @@ def _dispatch_cli(args: argparse.Namespace) -> int:
         else:
             print(f"[task_runner] state={ledger['state']} root_task_id={ledger['root_task_id']}")
         return 0
+
+    if cmd == "mint-escalation-grant":
+        ok, ledger, rc, msg = mint_escalation_grant(
+            args.ledger,
+            args.readiness,
+            args.packet,
+            args.worker_name,
+            args.peer_model,
+            reserve_usd=args.reserve_usd,
+            reservation_id=args.reservation_id,
+            g4_review_path=args.g4_review_path,
+            ttl_sec=args.ttl_sec,
+            owner_override=args.owner_override,
+            owner_override_reason=args.owner_override_reason,
+            repo_root=args.repo_root,
+            policy_path=args.policy,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "minted": ok,
+                        "token": msg if ok else None,
+                        "message": msg,
+                        "ledger": ledger,
+                    },
+                    indent=2,
+                    allow_nan=False,
+                )
+            )
+        else:
+            print(f"[task_runner] minted={ok} state={ledger['state']} msg={msg}")
+        return rc
 
     return 2
 

@@ -5839,6 +5839,472 @@ def test_g4_fix_retry_raw_key_anti_aliasing(tmp_path: Path) -> None:
     assert "codex_renamed_conv_b" not in ledger["usage_by_conversation"]
 
 
+def _write_escalation_policy(
+    policy_path: Path,
+    *,
+    enable_escalated_peer: Any = True,
+    escalation_models: list[str] | None = None,
+) -> None:
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    policy_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "3.0.0",
+                "excluded_model_prefixes": [
+                    "gemini-3.8-flash",
+                    "gemini-4-argon",
+                    "gemini-pro-orchestrator-argon",
+                    "gemini-3.7-flash",
+                    "gemini-2.5-pro",
+                ],
+                "roles": {
+                    "peer_default": {"selected_model": "gemini-4-hydrogen-high"},
+                    "peer_low_risk": {"selected_model": "gemini-4-hydrogen-low"},
+                    "peer_escalation": {
+                        "enable_escalated_peer": enable_escalated_peer,
+                        "escalation_only_peer_models": (
+                            escalation_models
+                            if escalation_models is not None
+                            else ["gemini-4-neon-medium"]
+                        ),
+                    },
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_mint_escalation_grant_happy_path_and_cli(tmp_path: Path) -> None:
+    """Contract: Valid preconditions mint HMAC-signed single-use grant and reserve budget.
+
+    Defect caught: Missing grant file, invalid HMAC key, missing reservation, or broken CLI mint.
+    """
+    base_sha, pkt, _ = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-MINT-01")
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+
+    readiness = tmp_path / "readiness_esc.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-MINT-01" / "ledger.json"
+    ledger = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-MINT-01",
+        base_sha=base_sha,
+        budget_usd=6.0,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    ledger["state"] = "ACTIVE_PEER_G1"
+    ledger["failed_candidates_in_packet"] = 2
+    task_runner.save_ledger(ledger_path, ledger)
+
+    g4_review = tmp_path / "harness" / "runs" / "T-MINT-01" / "g4" / "consolidated-review.json"
+    g4_review.parent.mkdir(parents=True, exist_ok=True)
+    g4_review.write_text(
+        json.dumps(
+            {
+                "root_task_id": "T-MINT-01",
+                "task_id": "T-MINT-01",
+                "packet_version": 1,
+                "revision_sha": "a" * 40,
+                "review_gate_status": "CHANGES_REQUESTED",
+                "consolidated_findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fixed_now = datetime(2026, 12, 7, 10, 0, 0, tzinfo=UTC)
+    ok, led_after, rc, token = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness,
+        pkt,
+        "peer-neon-1",
+        "gemini-4-neon-medium",
+        reserve_usd=2.0,
+        reservation_id="res-esc-1",
+        g4_review_path=g4_review,
+        ttl_sec=600,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+        now_utc=fixed_now,
+    )
+    assert ok is True
+    assert rc == 0
+    assert token.startswith("[ESCALATION_GRANT:T-MINT-01:grant-") and token.endswith("]")
+    grant_id = token[1:-1].split(":")[2]
+
+    key_path = tmp_path / "harness" / "runs" / ".escalation-hmac.key"
+    assert key_path.is_file()
+    assert len(key_path.read_bytes().strip()) == 64
+
+    grant_path = (
+        tmp_path / "harness" / "runs" / "T-MINT-01" / "escalation-grants" / f"{grant_id}.json"
+    )
+    assert grant_path.is_file()
+    grant_obj = json.loads(grant_path.read_text(encoding="utf-8"))
+    assert grant_obj["consumed_at_utc"] is None
+    assert grant_obj["worker_name"] == "peer-neon-1"
+    assert grant_obj["allowed_model"] == "gemini-4-neon-medium"
+    assert grant_obj["reservation_id"] == "res-esc-1"
+    assert grant_obj["expires_at_utc"] == (fixed_now + timedelta(seconds=600)).isoformat()
+    assert led_after["active_reservations"] == {"res-esc-1": 2.0}
+    assert led_after["events"][-1]["kind"] == "ESCALATION_GRANT_MINTED"
+
+    # CLI mint-escalation-grant with owner_override succeeds and reserves additional budget
+    rc_cli = task_runner.main(
+        [
+            "mint-escalation-grant",
+            "--ledger",
+            str(ledger_path),
+            "--readiness",
+            str(readiness),
+            "--packet",
+            str(pkt),
+            "--worker-name",
+            "peer-neon-2",
+            "--reserve-usd",
+            "1.5",
+            "--reservation-id",
+            "res-esc-2",
+            "--owner-override",
+            "--owner-override-reason",
+            "Approved T3 escalation canary",
+            "--repo-root",
+            str(tmp_path),
+            "--policy",
+            str(pol_path),
+        ]
+    )
+    assert rc_cli == 0
+    led_cli = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
+    assert led_cli["active_reservations"] == {"res-esc-1": 2.0, "res-esc-2": 1.5}
+
+
+def test_mint_escalation_grant_preconditions_fail_closed_without_mutation(
+    tmp_path: Path,
+) -> None:
+    """Contract: Any violated mint precondition returns (False, ledger, 2, msg) with zero mutation.
+
+    Defect caught: Weak policy/failed-candidate/worker/TTL/budget check or partial reservation leak.
+    """
+    base_sha, pkt, _ = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-MINT-NEG")
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+
+    readiness = tmp_path / "readiness_neg.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+    ledger_path = tmp_path / "harness" / "runs" / "T-MINT-NEG" / "ledger.json"
+    ledger = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-MINT-NEG",
+        base_sha=base_sha,
+        budget_usd=4.0,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    ledger["state"] = "ACTIVE_PEER_G1"
+    ledger["failed_candidates_in_packet"] = 1
+    task_runner.save_ledger(ledger_path, ledger)
+
+    g4_review = tmp_path / "g4_review.json"
+    g4_review.write_text(
+        json.dumps(
+            {
+                "root_task_id": "T-MINT-NEG",
+                "packet_version": 1,
+                "revision_sha": "b" * 40,
+                "review_gate_status": "CHANGES_REQUESTED",
+                "consolidated_findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. failed_candidates_in_packet < 2 without owner_override
+    ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness,
+        pkt,
+        "peer-neon-1",
+        reserve_usd=1.0,
+        reservation_id="r-fail-cnt",
+        g4_review_path=g4_review,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # 2. owner_override=True with empty reason
+    ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness,
+        pkt,
+        "peer-neon-1",
+        reserve_usd=1.0,
+        reservation_id="r-empty-reason",
+        owner_override=True,
+        owner_override_reason="   ",
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # Set failed_candidates_in_packet = 2 for subsequent negative checks
+    ledger["failed_candidates_in_packet"] = 2
+    task_runner.save_ledger(ledger_path, ledger)
+
+    # 3. Missing / wrong-packet g4_review_path when owner_override=False
+    bad_g4 = tmp_path / "bad_g4.json"
+    bad_g4.write_text(
+        json.dumps({"root_task_id": "T-OTHER", "review_gate_status": "CHANGES_REQUESTED"}),
+        encoding="utf-8",
+    )
+    for g4_cand in (None, tmp_path / "nonexistent.json", bad_g4):
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-1",
+            reserve_usd=1.0,
+            reservation_id="r-bad-g4",
+            g4_review_path=g4_cand,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # 4. Invalid worker names
+    for bad_worker in ("", "Upper", "all", "coordinator", "coordinator-1", "a" * 25):
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            bad_worker,
+            reserve_usd=1.0,
+            reservation_id="r-bad-worker",
+            g4_review_path=g4_review,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # 5. Invalid TTL and budget overrun
+    for bad_ttl in (59, 3601, True):
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-1",
+            reserve_usd=1.0,
+            reservation_id="r-bad-ttl",
+            g4_review_path=g4_review,
+            ttl_sec=cast(int, bad_ttl),
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    for bad_usd in (0.0, -1.0, 4.5, math.nan):
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-1",
+            reserve_usd=bad_usd,
+            reservation_id="r-bad-usd",
+            g4_review_path=g4_review,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # 6. Non-escalation or excluded peer_model
+    for bad_model in ("gemini-4-hydrogen-high", "gemini-3.8-flash"):
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-1",
+            bad_model,
+            reserve_usd=1.0,
+            reservation_id="r-bad-model",
+            g4_review_path=g4_review,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # 7. enable_escalated_peer false or non-bool fails closed
+    for idx, bad_flag in enumerate((False, "true", 1)):
+        _write_escalation_policy(pol_path, enable_escalated_peer=bad_flag)
+        readiness_flag = tmp_path / f"readiness_flag_{idx}.json"
+        assert (
+            brief_gate.main(
+                [
+                    "--packet",
+                    str(pkt),
+                    "--repo-root",
+                    str(tmp_path),
+                    "--policy",
+                    str(pol_path),
+                    "--out",
+                    str(readiness_flag),
+                ]
+            )
+            == 0
+        )
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness_flag,
+            pkt,
+            "peer-neon-1",
+            reserve_usd=1.0,
+            reservation_id="r-flag",
+            g4_review_path=g4_review,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # 8. Non-dispatchable ledger state (NEEDS_REPLAN) fails closed without mutation
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+    readiness_replan = tmp_path / "readiness_replan.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness_replan),
+            ]
+        )
+        == 0
+    )
+    ledger_replan = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
+    ledger_replan["state"] = "NEEDS_REPLAN"
+    task_runner.save_ledger(ledger_path, ledger_replan)
+    ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness_replan,
+        pkt,
+        "peer-neon-1",
+        reserve_usd=1.0,
+        reservation_id="r-state",
+        g4_review_path=g4_review,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    grants_dir = tmp_path / "harness" / "runs" / "T-MINT-NEG" / "escalation-grants"
+    assert not grants_dir.exists() or list(grants_dir.glob("*.json")) == []
+
+
+def test_mint_escalation_grant_rolls_back_reservation_when_grant_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Failure writing grant JSON does not persist budget reservation to ledger.json.
+
+    Defect caught: Reservation leaked into ledger.json after grant file creation fails.
+    """
+    base_sha, pkt, _ = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-MINT-RB")
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+    readiness = tmp_path / "readiness_rb.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+    ledger_path = tmp_path / "harness" / "runs" / "T-MINT-RB" / "ledger.json"
+    ledger = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-MINT-RB",
+        base_sha=base_sha,
+        budget_usd=6.0,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    ledger["state"] = "ACTIVE_PEER_G1"
+    task_runner.save_ledger(ledger_path, ledger)
+
+    def _fail_grant_write(target_path: Path, data: dict[str, Any]) -> None:
+        if "escalation-grants" in target_path.as_posix():
+            raise OSError("Simulated grant write failure")
+        task_runner._atomic_write_bytes(
+            target_path,
+            (json.dumps(data, indent=2, allow_nan=False) + "\n").encode("utf-8"),
+        )
+
+    monkeypatch.setattr(task_runner, "_atomic_write_json", _fail_grant_write)
+
+    with pytest.raises(OSError, match="Simulated grant write failure"):
+        task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-1",
+            reserve_usd=2.0,
+            reservation_id="res-rb",
+            owner_override=True,
+            owner_override_reason="Testing rollback",
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+
+    persisted = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
+    assert persisted["active_reservations"] == {}
+    assert all(ev["kind"] != "ESCALATION_GRANT_MINTED" for ev in persisted["events"])
+
+
+
 
 
 

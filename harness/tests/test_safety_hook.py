@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import shutil
 import subprocess
 import sys
+import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from harness.scripts import brief_gate, task_runner
@@ -843,3 +846,469 @@ def test_task_runner_check_dispatch_rejects_neon_peer_before_ledger_mutation(
     assert ok_h is True and rc_h == 0
     assert led_h["state"] == "ACTIVE_PEER_G1"
     assert led_h["active_reservations"] == {"res-h": 1.5}
+
+
+def _setup_escalation_fixture(
+    coord_root: Path,
+    *,
+    root_task_id: str = "T-OPT1-01",
+    enable_escalated_peer: bool = True,
+    worker_name: str = "peer-neon-1",
+    reserve_usd: float = 2.0,
+    budget_usd: float = 6.0,
+    ttl_sec: int = 900,
+    now_utc: datetime | None = None,
+) -> tuple[Path, Path, Path, str, Path]:
+    git_bin = shutil.which("git") or "git"
+    run_managed_cmd([git_bin, "init"], cwd=coord_root, timeout_sec=30.0)
+    run_managed_cmd(
+        [git_bin, "config", "user.email", "test@example.com"], cwd=coord_root, timeout_sec=30.0
+    )
+    run_managed_cmd([git_bin, "config", "user.name", "Test User"], cwd=coord_root, timeout_sec=30.0)
+    prompt_path = (
+        coord_root
+        / ".agents"
+        / "skills"
+        / "slp-orchestrator"
+        / "references"
+        / "peer-system-prompt.md"
+    )
+    prompt_path.parent.mkdir(parents=True, exist_ok=True)
+    prompt_path.write_text("# Peer Prompt\n", encoding="utf-8")
+    feat = coord_root / "backend" / "app" / "feature.py"
+    feat.parent.mkdir(parents=True, exist_ok=True)
+    feat.write_text("VALUE = 1\n", encoding="utf-8")
+    run_managed_cmd([git_bin, "add", "."], cwd=coord_root, timeout_sec=30.0)
+    run_managed_cmd([git_bin, "commit", "-m", "init"], cwd=coord_root, timeout_sec=30.0)
+    base_sha = run_managed_cmd(
+        [git_bin, "rev-parse", "HEAD"], cwd=coord_root, timeout_sec=30.0
+    ).stdout.strip()
+
+    pol_path = coord_root / "harness" / "model-policy.json"
+    pol_path.parent.mkdir(parents=True, exist_ok=True)
+    pol_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "3.0.0",
+                "excluded_model_prefixes": [
+                    "gemini-3.8-flash",
+                    "gemini-4-argon",
+                    "gemini-pro-orchestrator-argon",
+                    "gemini-3.7-flash",
+                    "gemini-2.5-pro",
+                ],
+                "roles": {
+                    "peer_default": {"selected_model": "gemini-4-hydrogen-high"},
+                    "peer_low_risk": {"selected_model": "gemini-4-hydrogen-low"},
+                    "peer_escalation": {
+                        "enable_escalated_peer": True,
+                        "escalation_only_peer_models": [
+                            "gemini-4-neon-medium",
+                            "custom-escalation-model",
+                        ],
+                    },
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    pkt = coord_root / "packet.md"
+    pkt.write_text(
+        "\n".join(
+            [
+                f"# Task Packet: `{root_task_id}`",
+                f"- **Root Task ID**: `{root_task_id}`",
+                f"- **Task ID**: `{root_task_id}`",
+                "- **Packet Version**: `1`",
+                "- **Phase**: `1`",
+                "- **Audit Refs**: `None`",
+                f"- **Base SHA**: `{base_sha}`",
+                "- **Is Bugfix**: `No`",
+                "- **Risk Tags**: `None`",
+                f"- **Budget USD**: `{budget_usd:.2f}`",
+                "## 1. Outcome & Behavioral Contract",
+                "Update VALUE.",
+                "## 2. Write Scope & Do-Not-Touch",
+                "- **Owned Paths (may create/edit)**:",
+                "  - `backend/app/feature.py` (modify)",
+                "- **Denied Paths**:",
+                "  - `../lightweight-charts/**`",
+                "## 3. Acceptance & Test Contract",
+                '- "When feature runs, if wrong value, test fails at assert VALUE == 2."',
+                "## 4. Required Local Checks",
+                "- `pytest backend/tests -q`",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    readiness = coord_root / "readiness.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(coord_root),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+
+    ledger_path = coord_root / "harness" / "runs" / root_task_id / "ledger.json"
+    ledger = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id=root_task_id,
+        base_sha=base_sha,
+        budget_usd=budget_usd,
+        repo_root=coord_root,
+        policy_path=pol_path,
+    )
+    ledger["state"] = "ACTIVE_PEER_G1"
+    ledger["failed_candidates_in_packet"] = 2
+    task_runner.save_ledger(ledger_path, ledger)
+
+    g4_review = coord_root / "harness" / "runs" / root_task_id / "g4_review.json"
+    g4_review.write_text(
+        json.dumps(
+            {
+                "root_task_id": root_task_id,
+                "packet_version": 1,
+                "revision_sha": "a" * 40,
+                "review_gate_status": "CHANGES_REQUESTED",
+                "consolidated_findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ok, _, rc, token = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness,
+        pkt,
+        worker_name,
+        "gemini-4-neon-medium",
+        reserve_usd=reserve_usd,
+        reservation_id=f"res-{worker_name}",
+        g4_review_path=g4_review,
+        ttl_sec=ttl_sec,
+        repo_root=coord_root,
+        policy_path=pol_path,
+        now_utc=now_utc,
+    )
+    assert ok is True and rc == 0
+
+    if not enable_escalated_peer:
+        pol_obj = json.loads(pol_path.read_text(encoding="utf-8"))
+        pol_obj["roles"]["peer_escalation"]["enable_escalated_peer"] = False
+        pol_path.write_text(json.dumps(pol_obj, indent=2), encoding="utf-8")
+
+    grant_id = token[1:-1].split(":")[2]
+    grant_path = (
+        coord_root
+        / "harness"
+        / "runs"
+        / root_task_id
+        / "escalation-grants"
+        / f"{grant_id}.json"
+    )
+    return pol_path, ledger_path, grant_path, token, coord_root
+
+
+def test_option1_grant_single_use_and_replay_denied(tmp_path: Path) -> None:
+    """Contract: Valid bound grant allows first swarm(add) and denies replay & model switching.
+
+    Defect caught: Default-off bypass, replay allowance, or swarm(action=model) Neon allowance.
+    """
+    coord_root = tmp_path / "topstep-chart-app"
+    coord_root.mkdir()
+    pol_path, _, grant_path, token, _ = _setup_escalation_fixture(
+        coord_root,
+        enable_escalated_peer=False,
+        worker_name="peer-neon-1",
+    )
+    coord_cwd = str(coord_root)
+
+    # Default-off (enable_escalated_peer=False) must deny even with a valid minted grant
+    res_disabled = _invoke_hook_call(
+        "swarm",
+        {
+            "action": "add",
+            "name": "peer-neon-1",
+            "model": "gemini-4-neon-medium",
+            "workspace": "share",
+            "brief": f"Fix issue {token}",
+        },
+        cwd=coord_cwd,
+    )
+    assert res_disabled["decision"] == "deny"
+    assert json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+    # Enable opt-in flag in policy
+    pol_obj = json.loads(pol_path.read_text(encoding="utf-8"))
+    pol_obj["roles"]["peer_escalation"]["enable_escalated_peer"] = True
+    pol_path.write_text(json.dumps(pol_obj, indent=2), encoding="utf-8")
+
+    # swarm(action="model") for Neon remains unconditionally denied even with valid grant token
+    res_model = _invoke_hook_call(
+        "swarm",
+        {
+            "action": "model",
+            "name": "peer-neon-1",
+            "model": "gemini-4-neon-medium",
+            "brief": f"Switch {token}",
+        },
+        cwd=coord_cwd,
+    )
+    assert res_model["decision"] == "deny"
+    assert json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+    # Peer worktree cannot invoke swarm(action="add") or write key/grant artifacts
+    peer_cwd = str(tmp_path / "worktrees" / "run1" / "swarm-peer-x")
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-neon-1",
+                "model": "gemini-4-neon-medium",
+                "workspace": "share",
+                "brief": f"Fix {token}",
+            },
+            cwd=peer_cwd,
+        )["decision"]
+        == "deny"
+    )
+    for protected in (
+        "harness/runs/.escalation-hmac.key",
+        f"harness/runs/T-OPT1-01/escalation-grants/{grant_path.name}",
+    ):
+        assert (
+            _invoke_hook_call(
+                "write_file",
+                {"Path": protected, "Content": "tamper"},
+                cwd=peer_cwd,
+            )["decision"]
+            == "deny"
+        )
+
+    # First coordinator swarm(add) consumes grant and returns allow
+    res_first = _invoke_hook_call(
+        "swarm",
+        {
+            "action": "add",
+            "name": "peer-neon-1",
+            "model": "Gemini 4 Neon Medium",
+            "workspace": "share",
+            "brief": f"Implement fix {token}",
+        },
+        cwd=coord_cwd,
+    )
+    assert res_first["decision"] == "allow"
+    consumed_val = json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"]
+    assert isinstance(consumed_val, str) and len(consumed_val) > 0
+
+    # Second replay with the same token is denied
+    res_replay = _invoke_hook_call(
+        "swarm",
+        {
+            "action": "add",
+            "name": "peer-neon-1",
+            "model": "gemini-4-neon-medium",
+            "workspace": "share",
+            "brief": f"Replay {token}",
+        },
+        cwd=coord_cwd,
+    )
+    assert res_replay["decision"] == "deny"
+
+
+def test_option1_grant_rejects_forged_expired_wrong_worker_and_budget(tmp_path: Path) -> None:
+    """Contract: Forged HMAC, expired TTL, wrong worker/model, path traversal, or bad budget deny.
+
+    Defect caught: Grant validation skipping HMAC, TTL, worker binding, or live ledger budget.
+    """
+    # 1. Wrong worker, wrong model, n>1, tasks, path traversal, forged HMAC, missing/exceeded budget
+    coord_a = tmp_path / "case_a" / "topstep-chart-app"
+    coord_a.mkdir(parents=True)
+    _, ledger_a, grant_a, token_a, _ = _setup_escalation_fixture(
+        coord_a,
+        root_task_id="T-OPT1-A",
+        worker_name="peer-neon-a",
+        reserve_usd=2.0,
+        budget_usd=6.0,
+    )
+    cwd_a = str(coord_a)
+
+    bad_calls = [
+        {"action": "add", "name": "other-peer", "model": "gemini-4-neon-medium", "brief": token_a},
+        {"action": "add", "name": "peer-neon-a", "model": "custom-escalation-model", "brief": token_a},
+        {"action": "add", "name": "peer-neon-a", "model": "gemini-4-neon-medium", "n": 2, "brief": token_a},
+        {
+            "action": "add",
+            "name": "peer-neon-a",
+            "model": "gemini-4-neon-medium",
+            "tasks": ["a"],
+            "brief": token_a,
+        },
+        {
+            "action": "add",
+            "name": "peer-neon-a",
+            "model": "gemini-4-neon-medium",
+            "brief": "[ESCALATION_GRANT:../escape:grant-1]",
+        },
+        {
+            "action": "add",
+            "name": "peer-neon-a",
+            "model": "gemini-4-neon-medium",
+            "brief": f"{token_a} {token_a}",
+        },
+    ]
+    for bad_args in bad_calls:
+        assert _invoke_hook_call("swarm", bad_args, cwd=cwd_a)["decision"] == "deny"
+        assert json.loads(grant_a.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+    # Missing reservation / halted state / budget overrun in ledger.json
+    orig_ledger = ledger_a.read_text(encoding="utf-8")
+    led_obj = json.loads(orig_ledger)
+    led_obj["active_reservations"] = {}
+    ledger_a.write_text(json.dumps(led_obj), encoding="utf-8")
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-neon-a",
+                "model": "gemini-4-neon-medium",
+                "brief": token_a,
+            },
+            cwd=cwd_a,
+        )["decision"]
+        == "deny"
+    )
+
+    led_obj = json.loads(orig_ledger)
+    led_obj["state"] = "PAUSED_BUDGET"
+    ledger_a.write_text(json.dumps(led_obj), encoding="utf-8")
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-neon-a",
+                "model": "gemini-4-neon-medium",
+                "brief": token_a,
+            },
+            cwd=cwd_a,
+        )["decision"]
+        == "deny"
+    )
+
+    led_obj = json.loads(orig_ledger)
+    led_obj["spent_api_equiv_usd"] = 5.0  # 5.0 + 2.0 reserved > 6.0 limit
+    ledger_a.write_text(json.dumps(led_obj), encoding="utf-8")
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-neon-a",
+                "model": "gemini-4-neon-medium",
+                "brief": token_a,
+            },
+            cwd=cwd_a,
+        )["decision"]
+        == "deny"
+    )
+    ledger_a.write_text(orig_ledger, encoding="utf-8")
+
+    # Tampered grant JSON (forged worker or bad HMAC)
+    grant_obj = json.loads(grant_a.read_text(encoding="utf-8"))
+    grant_obj["hmac_sha256"] = "0" * 64
+    grant_a.write_text(json.dumps(grant_obj), encoding="utf-8")
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-neon-a",
+                "model": "gemini-4-neon-medium",
+                "brief": token_a,
+            },
+            cwd=cwd_a,
+        )["decision"]
+        == "deny"
+    )
+    assert json.loads(grant_a.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+    # 2. Expired TTL
+    coord_b = tmp_path / "case_b" / "topstep-chart-app"
+    coord_b.mkdir(parents=True)
+    past = datetime.now(UTC) - timedelta(seconds=120)
+    _, _, grant_b, token_b, _ = _setup_escalation_fixture(
+        coord_b,
+        root_task_id="T-OPT1-B",
+        worker_name="peer-neon-b",
+        ttl_sec=60,
+        now_utc=past,
+    )
+    assert (
+        _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-neon-b",
+                "model": "gemini-4-neon-medium",
+                "brief": token_b,
+            },
+            cwd=str(coord_b),
+        )["decision"]
+        == "deny"
+    )
+    assert json.loads(grant_b.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+
+def test_option1_grant_concurrent_consumption_single_winner(tmp_path: Path) -> None:
+    """Contract: Parallel swarm(add) calls racing on one grant yield exactly 1 allow, rest deny.
+
+    Defect caught: Check-then-consume TOCTOU race allowing double consumption under concurrency.
+    """
+    coord_root = tmp_path / "conc" / "topstep-chart-app"
+    coord_root.mkdir(parents=True)
+    _, _, grant_path, token, _ = _setup_escalation_fixture(
+        coord_root,
+        root_task_id="T-OPT1-CONC",
+        worker_name="peer-neon-conc",
+    )
+    coord_cwd = str(coord_root)
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def _attempt() -> str:
+        barrier.wait(timeout=10.0)
+        res = _invoke_hook_call(
+            "swarm",
+            {
+                "action": "add",
+                "name": "peer-neon-conc",
+                "model": "gemini-4-neon-medium",
+                "workspace": "share",
+                "brief": f"Concurrent launch {token}",
+            },
+            cwd=coord_cwd,
+        )
+        return res["decision"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        decisions = list(pool.map(lambda _: _attempt(), range(workers)))
+
+    assert decisions.count("allow") == 1
+    assert decisions.count("deny") == workers - 1
+    consumed_val = json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"]
+    assert isinstance(consumed_val, str) and len(consumed_val) > 0
+
