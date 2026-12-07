@@ -253,6 +253,7 @@ def test_s05_cusum_upper_bound_expands_and_never_fabricates_arl0() -> None:
     for tgt, k_val, n_sim, sd in (
         (500.0, 0.1, 100, 31),
         (20.0, 0.1, 1, 60),
+        (20.001, 0.5, 400, 19),
     ):
         c_check = calibrate_nist_cusum_arl(
             target_arl0=tgt,
@@ -271,7 +272,7 @@ def test_s05_cusum_upper_bound_expands_and_never_fabricates_arl0() -> None:
         )
         assert re_arl0 >= tgt
         assert c_check.estimated_arl0 >= tgt
-        assert round(re_arl0, 2) == c_check.estimated_arl0
+        assert re_arl0 == c_check.estimated_arl0
 
     # Unattainable ARL0 even at expanded upper bound raises ValueError rather than fabricating estimated_arl0
     with pytest.raises(ValueError, match="target_arl0"):

@@ -139,8 +139,8 @@ def calibrate_nist_cusum_arl(
         k_allowance=float(k_allowance),
         h_threshold=returned_h,
         target_arl0=float(target_arl0),
-        estimated_arl0=round(best_arl0, 2),
-        estimated_arl1_neg_1sigma=round(est_arl1, 2),
+        estimated_arl0=float(best_arl0),
+        estimated_arl1_neg_1sigma=float(est_arl1),
         n_simulations=n_simulations,
         seed=seed,
     )
