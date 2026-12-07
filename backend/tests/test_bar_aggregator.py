@@ -510,6 +510,10 @@ def test_reconcile_from_1m_bars_ignores_stray_off_session_1700_et_bar_for_mym() 
         assert recon.rejected_bars == ()
         assert len(recon.closed_bars) == expected_closed_count
         assert recon.last_closed_bar_time == recon.closed_bars[-1].bar.time
+        if tf in ("45m", "135m"):
+            # Independent literal epoch for 2026-12-04 21:30:00 UTC (16:30 NY)
+            assert recon.closed_bars[0].bar.time == 1796419800
+            assert recon.last_closed_bar_time == 1796419800
 
     bars_60m = [
         OHLCVBar(fri_2100_utc + (m * 60), 44500.0, 44510.0, 44495.0, 44505.0, 10.0, is_closed=True)

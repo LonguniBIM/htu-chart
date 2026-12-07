@@ -412,6 +412,8 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     chartPriceScaleApplyOptionsMock.mockReset();
     leftPriceScaleWidthMock.mockReset();
     leftPriceScaleWidthMock.mockReturnValue(0);
+    timeScaleWidthMock.mockReset();
+    timeScaleWidthMock.mockReturnValue(530);
     lineSetData.mockReset();
     removeSeriesMock.mockReset();
     setMarkersMock.mockReset();
@@ -7254,11 +7256,49 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(scrollBtn.getAttribute("title")).toBe("Scroll to the most recent bar (Alt+Shift+→)");
     expect(scrollBtn.textContent).toBe("»");
 
+    // Manual scroll back to the right edge hides the button automatically without clicking.
+    scrollPositionMock.mockReturnValue(0);
+    act(() => {
+      for (const h of visibleRangeHandlers) {
+        h({ from: t0 + 300, to: t0 + 900 });
+      }
+    });
+    expect(screen.queryByRole("button", { name: "Scroll to the most recent bar" })).toBeNull();
+
+    // Scroll left again, then verify scalesPlacement ("left" -> "right") updates right inset without resize.
+    scrollPositionMock.mockReturnValue(-6);
+    leftPriceScaleWidthMock.mockReturnValue(72);
+    timeScaleWidthMock.mockReturnValue(528);
+    const leftScaleSettings = cloneChartSettings(useChartSettingsStore.getState().settings);
+    leftScaleSettings.scales.scalesPlacement = "left";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(leftScaleSettings);
+      for (const h of visibleRangeHandlers) {
+        h({ from: t0, to: t0 + 300 });
+      }
+    });
+    expect(
+      (screen.getByRole("button", { name: "Scroll to the most recent bar" }) as HTMLElement).style
+        .right,
+    ).toBe("12px");
+
+    leftPriceScaleWidthMock.mockReturnValue(0);
+    timeScaleWidthMock.mockReturnValue(528);
+    const rightScaleSettings = cloneChartSettings(useChartSettingsStore.getState().settings);
+    rightScaleSettings.scales.scalesPlacement = "right";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(rightScaleSettings);
+    });
+    const scrollBtnAfterScaleChange = screen.getByRole("button", {
+      name: "Scroll to the most recent bar",
+    }) as HTMLElement;
+    expect(scrollBtnAfterScaleChange.style.right).toBe("84px");
+
     // Clicking calls scrollToRealTime(), and when timeScale returns to right edge it hides the button.
     scrollToRealTimeMock.mockImplementation(() => {
       scrollPositionMock.mockReturnValue(0);
     });
-    fireEvent.click(scrollBtn);
+    fireEvent.click(scrollBtnAfterScaleChange);
     expect(scrollToRealTimeMock).toHaveBeenCalledTimes(1);
     act(() => {
       for (const h of visibleRangeHandlers) {

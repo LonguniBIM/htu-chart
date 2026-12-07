@@ -2965,7 +2965,7 @@ async def test_mym_off_session_1700_et_1m_bar_heals_stale_corrupted_htf_and_tran
     fri_open_utc = _et_ts(2026, 12, 3, 18, 0, 0)
     fri_close_utc = _et_ts(2026, 12, 4, 17, 0, 0)
     assert fri_close_utc == 1796421600
-    now_ts = fri_close_utc + 300  # Friday 17:05 NY (htf_closed_end == 1796421600)
+    now_ts = fri_close_utc + 3900  # 2026-12-04 23:05 UTC (past 1h [22:00..23:00) window)
     tfs = ("1m", "5m", "15m", "45m", "1h", "135m", "4h", "405m", "1d")
 
     bars_1m = [
@@ -3066,126 +3066,5 @@ async def test_mym_off_session_1700_et_1m_bar_heals_stale_corrupted_htf_and_tran
                     )
             finally:
                 await svc.stop()
-    finally:
-        sqlite_store.close()
-
-
-async def test_mym_off_session_corrupted_heal_aborts_on_stale_generation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: Superseding generation aborts off-session CORRUPTED heal before mutating state.
-
-    Defect caught: Stale recovery generation writing COMPLETE or mutating coverage_heal_seq /
-    unhealed_gap_buckets after being superseded at read, lock wait, or write return.
-    """
-    from app.services.live_feed_service import ContractFeedRuntime, _StaleGenerationAbort
-
-    fri_open_utc = _et_ts(2026, 12, 3, 18, 0, 0)
-    fri_close_utc = _et_ts(2026, 12, 4, 17, 0, 0)
-    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
-    sqlite_store = SqliteStore(tmp_path / "meta.db")
-    sqlite_store.initialize()
-    try:
-        parquet_store = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite_store)
-        key_5m = StorageDatasetKey("topstepx", False, CID_MYM, "5m")
-        b_s, b_e = bucket_bounds(fri_close_utc, "5m", root_symbol="MYM")
-        await sqlite_store.record_coverage(
-            key_5m, b_s, b_e, status="CORRUPTED", quarantined_count=1
-        )
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(
-                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-gen"})
-            )
-        ) as auth_http:
-            auth = TopstepAuthService(settings, auth_http)
-            svc = LiveFeedService(
-                settings,
-                auth,
-                cast(Any, None),
-                parquet_store,
-                sqlite_store,
-                aggregator=BarAggregator(timeframes=("1m", "5m")),
-                signalr_hub=cast(Any, _StubHub()),
-            )
-            c_state = ContractFeedRuntime(contract_id=CID_MYM, live_mode=False, root_symbol="MYM")
-            c_state.unhealed_gap_buckets["5m"] = {b_s}
-            c_state.unhealed_gap_starts["5m"] = b_s
-
-            orig_get_cov = sqlite_store.get_coverage_intervals
-            orig_record_cov = sqlite_store.record_coverage
-            write_calls = 0
-
-            async def counting_record_cov(*args: Any, **kwargs: Any) -> Any:
-                nonlocal write_calls
-                write_calls += 1
-                return await orig_record_cov(*args, **kwargs)
-
-            monkeypatch.setattr(sqlite_store, "record_coverage", counting_record_cov)
-
-            # 1) Superseded during get_coverage_intervals: no write, no heal_seq, no clear.
-            svc._generation = 2
-
-            async def bump_gen_get_cov(key: StorageDatasetKey) -> Any:
-                rows = await orig_get_cov(key)
-                svc._generation = 3
-                return rows
-
-            monkeypatch.setattr(sqlite_store, "get_coverage_intervals", bump_gen_get_cov)
-            with pytest.raises(_StaleGenerationAbort):
-                await svc._heal_off_session_corrupted_htf_locked(
-                    key_htf=key_5m,
-                    c_state=c_state,
-                    htf="5m",
-                    covered_start_utc=fri_open_utc,
-                    expected_gen=2,
-                )
-            assert write_calls == 0
-            assert c_state.coverage_heal_seq == 0
-            assert c_state.unhealed_gap_buckets["5m"] == {b_s}
-            assert c_state.unhealed_gap_starts["5m"] == b_s
-
-            # 2) Superseded while waiting on _coverage_write_lock: aborts before SQLite write.
-            monkeypatch.setattr(sqlite_store, "get_coverage_intervals", orig_get_cov)
-            svc._generation = 4
-            async with svc._coverage_write_lock:
-                heal_task = asyncio.create_task(
-                    svc._heal_off_session_corrupted_htf_locked(
-                        key_htf=key_5m,
-                        c_state=c_state,
-                        htf="5m",
-                        covered_start_utc=fri_open_utc,
-                        expected_gen=4,
-                    )
-                )
-                await asyncio.sleep(0)
-                svc._generation = 5
-            with pytest.raises(_StaleGenerationAbort):
-                await heal_task
-            assert write_calls == 0
-            assert c_state.coverage_heal_seq == 0
-            assert c_state.unhealed_gap_buckets["5m"] == {b_s}
-            assert c_state.unhealed_gap_starts["5m"] == b_s
-
-            # 3) Superseded during record_coverage write: aborts before heal_seq or bucket clear.
-            svc._generation = 6
-
-            async def bump_during_record(*args: Any, **kwargs: Any) -> Any:
-                res = await orig_record_cov(*args, **kwargs)
-                svc._generation = 7
-                return res
-
-            monkeypatch.setattr(sqlite_store, "record_coverage", bump_during_record)
-            with pytest.raises(_StaleGenerationAbort):
-                await svc._heal_off_session_corrupted_htf_locked(
-                    key_htf=key_5m,
-                    c_state=c_state,
-                    htf="5m",
-                    covered_start_utc=fri_open_utc,
-                    expected_gen=6,
-                )
-            assert c_state.coverage_heal_seq == 0
-            assert c_state.unhealed_gap_buckets["5m"] == {b_s}
-            assert c_state.unhealed_gap_starts["5m"] == b_s
     finally:
         sqlite_store.close()

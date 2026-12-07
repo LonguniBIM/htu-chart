@@ -672,6 +672,9 @@ export function ChartPane({
     width: 600,
     height: 400,
   });
+  const paneBoundsRef = useRef(paneBounds);
+  paneBoundsRef.current = paneBounds;
+  const syncPlotInsetsRef = useRef<(() => void) | null>(null);
   const [showScrollToRecent, setShowScrollToRecent] = useState(false);
   const futureBadgeRef = useRef<HTMLDivElement | null>(null);
   const [futureCrosshairBadge, setFutureCrosshairBadge] = useState<{
@@ -2369,6 +2372,19 @@ export function ChartPane({
       }
     });
     resizeObserver.observe(container);
+    syncPlotInsetsRef.current = () => {
+      const rectWidth =
+        container.clientWidth > 0 ? container.clientWidth : paneBoundsRef.current.width;
+      const rectHeight =
+        container.clientHeight > 0 ? container.clientHeight : paneBoundsRef.current.height;
+      if (rectWidth > 0 && rectHeight > 0) {
+        const nextBounds = getPlotBounds(rectWidth, rectHeight);
+        primitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
+        backtestPrimitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
+        verticalCursorPrimitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
+        syncPlotInsets(rectWidth, rectHeight);
+      }
+    };
     syncPlotInsets(container.clientWidth, container.clientHeight);
 
     const indicatorSeriesMap = indicatorSeriesMapRef.current;
@@ -2393,6 +2409,7 @@ export function ChartPane({
       container.removeEventListener("contextmenu", handleContextMenu);
       container.removeEventListener("dblclick", handleDoubleClick);
       finalizePathRef.current = null;
+      syncPlotInsetsRef.current = null;
       resizeObserver.disconnect();
       chart.unsubscribeCrosshairMove(handleCrosshair);
       chart.unsubscribeClick(handleClick);
@@ -2570,6 +2587,7 @@ export function ChartPane({
     if (rightOffsetChanged) {
       lastAppliedRightOffsetRef.current = canvas.marginRightBars;
     }
+    syncPlotInsetsRef.current?.();
 
     if (typeof candleSeries.applyOptions === "function") {
       const tickSize = INSTRUMENT_SPECS[pane.root_symbol].tickSize;
