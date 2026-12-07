@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1373,10 +1374,31 @@ def test_c2a_fix_ledger_lock_blocks_revoked_reservation(tmp_path: Path) -> None:
     )
     cwd = str(coord_root)
     hook_done = threading.Event()
+    waiting_flag = tmp_path / "hook_waiting_for_lock.flag"
+    probe_script = tmp_path / "hook_lock_probe.py"
+    probe_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "from pathlib import Path",
+                f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+                "from harness.scripts import safety_hook",
+                "orig_acquire = safety_hook._acquire_os_lock",
+                "def _wrapped_acquire(fh, timeout_sec=10.0):",
+                "    if Path(fh.name).name == 'ledger.json.lock':",
+                f"        Path({str(waiting_flag)!r}).write_text('1', encoding='utf-8')",
+                "    return orig_acquire(fh, timeout_sec=timeout_sec)",
+                "safety_hook._acquire_os_lock = _wrapped_acquire",
+                "sys.exit(safety_hook.main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
     def _run_hook() -> dict[str, str]:
         try:
-            return _invoke_hook_call(
+            return _invoke_hook_with_script(
+                probe_script,
                 "swarm",
                 {
                     "action": "add",
@@ -1390,11 +1412,16 @@ def test_c2a_fix_ledger_lock_blocks_revoked_reservation(tmp_path: Path) -> None:
         finally:
             hook_done.set()
 
-    with task_runner._ledger_lock(ledger_path):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with task_runner._ledger_lock(ledger_path):
             fut = pool.submit(_run_hook)
+            # Wait until the hook subprocess actually reaches ledger.json.lock acquisition.
+            deadline = time.monotonic() + 5.0
+            while not waiting_flag.exists():
+                assert time.monotonic() < deadline, "Hook did not reach ledger.json.lock"
+                time.sleep(0.01)
             # While ledger lock is held, safety_hook must wait instead of reading/allowing early.
-            assert hook_done.wait(timeout=0.25) is False
+            assert hook_done.wait(timeout=0.15) is False
             led = task_runner.load_ledger(ledger_path)
             led.setdefault("active_reservations", {}).pop("res-peer-neon-lock", None)
             task_runner.save_ledger(ledger_path, led)
@@ -1402,6 +1429,7 @@ def test_c2a_fix_ledger_lock_blocks_revoked_reservation(tmp_path: Path) -> None:
         res = fut.result(timeout=10.0)
 
     assert res["decision"] == "deny"
+    assert "missing from active_reservations" in res.get("reason", "")
     assert json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"] is None
 
 
@@ -1451,7 +1479,7 @@ def test_c2a_fix_strict_nested_enable_escalated_peer_and_peer_mint_cli_denied(
             == "deny"
         )
 
-    # Coordinator mint-escalation-grant CLI and Peer git commit mentioning it remain allowed
+    # Coordinator mint-escalation-grant CLI remains allowed; any Peer command containing it is denied
     assert (
         _invoke_hook_call(
             "run_command",
@@ -1466,7 +1494,77 @@ def test_c2a_fix_strict_nested_enable_escalated_peer_and_peer_mint_cli_denied(
             {"CommandLine": 'git commit -m "Fix mint-escalation-grant guard"'},
             cwd=peer_cwd,
         )["decision"]
+        == "deny"
+    )
+
+
+def test_c2a_fix2_reservation_amount_mismatch_denied(tmp_path: Path) -> None:
+    """Contract: Grant consumption denies when active_reservations[res_id] != signed reserve_usd.
+
+    Defect caught: P2-C2A-01 allowing re-allocated reservation with a different amount to authorize old grant.
+    """
+    coord_root = tmp_path / "res_amount_case" / "topstep-chart-app"
+    coord_root.mkdir(parents=True)
+    _, ledger_path, grant_path, token, _ = _setup_escalation_fixture(
+        coord_root,
+        root_task_id="T-C2A-FIX2-RES",
+        worker_name="peer-neon-res",
+        reserve_usd=2.0,
+        budget_usd=6.0,
+    )
+    cwd = str(coord_root)
+    swarm_args = {
+        "action": "add",
+        "name": "peer-neon-res",
+        "model": "gemini-4-neon-medium",
+        "workspace": "share",
+        "brief": f"Reservation amount test {token}",
+    }
+
+    for bad_amount in (1.0, 2.5):
+        led = task_runner.load_ledger(ledger_path)
+        led["active_reservations"]["res-peer-neon-res"] = bad_amount
+        task_runner.save_ledger(ledger_path, led)
+
+        res = _invoke_hook_call("swarm", swarm_args, cwd=cwd)
+        assert res["decision"] == "deny"
+        assert "reserve_usd" in res.get("reason", "")
+        assert json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+    # Restoring exact signed reserve_usd allows consumption
+    led = task_runner.load_ledger(ledger_path)
+    led["active_reservations"]["res-peer-neon-res"] = 2.0
+    task_runner.save_ledger(ledger_path, led)
+
+    res_ok = _invoke_hook_call("swarm", swarm_args, cwd=cwd)
+    assert res_ok["decision"] == "allow"
+    assert isinstance(json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"], str)
+
+
+def test_c2a_fix2_peer_mint_cli_denied_unconditionally(tmp_path: Path) -> None:
+    """Contract: Peer run_command containing mint-escalation-grant is denied even inside commit messages.
+
+    Defect caught: P2-C2A-03/C2A-P1-03 scrubbing git commit -m before checking mint-escalation-grant.
+    """
+    peer_cwd = str(tmp_path / "worktrees" / "run1" / "swarm-peer-x")
+    coord_cwd = str(tmp_path / "topstep-chart-app")
+
+    for peer_cmd in (
+        'git commit -m "Fix mint-escalation-grant guard"',
+        'git -C repo commit -m "Docs: MINT-ESCALATION-GRANT"',
+    ):
+        res = _invoke_hook_call("run_command", {"CommandLine": peer_cmd}, cwd=peer_cwd)
+        assert res["decision"] == "deny"
+        assert "mint-escalation-grant" in res.get("reason", "")
+
+    assert (
+        _invoke_hook_call(
+            "run_command",
+            {"CommandLine": "python harness/scripts/task_runner.py mint-escalation-grant --ledger x"},
+            cwd=coord_cwd,
+        )["decision"]
         == "allow"
     )
+
 
 

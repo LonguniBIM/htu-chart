@@ -5281,9 +5281,8 @@ def _validate_g4_review_for_packet(
 
     gate_status = data.get("review_gate_status")
     blocking_open = data.get("blocking_open_count")
-    has_explicit_status = isinstance(gate_status, str) and bool(gate_status.strip())
     has_changes_requested = gate_status == "CHANGES_REQUESTED" or (
-        not has_explicit_status and is_strict_int(blocking_open) and blocking_open >= 1
+        is_strict_int(blocking_open) and int(blocking_open) >= 1
     )
     if not has_changes_requested:
         return (

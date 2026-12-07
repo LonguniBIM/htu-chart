@@ -768,6 +768,13 @@ def _verify_and_consume_escalation_grant(
                     return _deny("Escalation grant reservation_id is missing from active_reservations.")
                 if not _is_finite_nonneg(active_res[res_id], positive=True):
                     return _deny("Escalation grant ledger reservation amount is invalid.")
+                grant_reserve = grant_data.get("reserve_usd")
+                if not _is_finite_nonneg(grant_reserve, positive=True):
+                    return _deny("Escalation grant reserve_usd is invalid.")
+                if abs(float(active_res[res_id]) - float(grant_reserve)) > 1e-8:
+                    return _deny(
+                        "Escalation grant reserve_usd does not match ledger active_reservations."
+                    )
 
                 spent = ledger_obj.get("spent_api_equiv_usd")
                 limit = ledger_obj.get("budget_limit_usd")
@@ -874,12 +881,12 @@ def _evaluate_run_command_tool(args: dict[str, Any], is_peer: bool) -> dict[str,
     if GIT_LWC_DIR_RE.search(_normalize_shell_paths(cmd)):
         return _deny("git -C targeting lightweight-charts/ is denied.")
 
+    if is_peer and "mint-escalation-grant" in cmd.lower():
+        return _deny("Peer worktrees are forbidden from invoking mint-escalation-grant via CLI.")
+
     scrubbed_cmd = cmd
     if GIT_COMMIT_HEAD_RE.match(cmd):
         scrubbed_cmd = SAFE_COMMIT_MSG_RE.sub(' -m ""', cmd)
-
-    if is_peer and "mint-escalation-grant" in scrubbed_cmd.lower():
-        return _deny("Peer worktrees are forbidden from invoking mint-escalation-grant via CLI.")
 
     if NET_CLIENT_RE.search(scrubbed_cmd) and FORBIDDEN_READONLY_URL_RE.search(scrubbed_cmd):
         return _deny(

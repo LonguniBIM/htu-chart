@@ -6612,6 +6612,108 @@ def test_c2a_fix_readiness_requires_matching_nonempty_task_id(tmp_path: Path) ->
         assert ok is False and rc == 2 and led_out["active_reservations"] == {}
 
 
+def test_c2a_fix2_g4_blocked_with_blockers_accepted(tmp_path: Path) -> None:
+    """Contract: Bound G4 report with review_gate_status=='BLOCKED' and blocking_open_count>=1 is accepted.
+
+    Defect caught: C2A-P1-01/P2-C2A-02 gating blocking_open_count behind `not has_explicit_status`.
+    """
+    base_sha, pkt, _ = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-C2A-FIX2-G4")
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+    readiness = tmp_path / "readiness_fix2.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+    pkt_sha = json.loads(readiness.read_text(encoding="utf-8"))["packet_sha256"]
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-C2A-FIX2-G4" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-C2A-FIX2-G4",
+        base_sha=base_sha,
+        budget_usd=6.0,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    led["state"] = "ACTIVE_PEER_G1"
+    led["failed_candidates_in_packet"] = 2
+    led["consecutive_failed_candidates"] = 2
+    led["last_g4_candidate_sha"] = "d" * 40
+    task_runner.save_ledger(ledger_path, led)
+
+    # BLOCKED with blocking_open_count=0 remains rejected
+    blocked_zero = tmp_path / "blocked_g4_zero.json"
+    blocked_zero.write_text(
+        json.dumps(
+            {
+                "packet_sha256": pkt_sha,
+                "review_gate_status": "BLOCKED",
+                "blocking_open_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    err_zero = task_runner._validate_g4_review_for_packet(
+        blocked_zero,
+        root_task_id="T-C2A-FIX2-G4",
+        task_id="T-C2A-FIX2-G4",
+        packet_version=1,
+        packet_sha256=pkt_sha,
+        base_sha=base_sha,
+    )
+    assert err_zero is not None
+
+    # BLOCKED with blocking_open_count=1 and positive packet binding is accepted
+    blocked_g4 = tmp_path / "blocked_g4.json"
+    blocked_g4.write_text(
+        json.dumps(
+            {
+                "packet_sha256": pkt_sha,
+                "review_gate_status": "BLOCKED",
+                "blocking_open_count": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    err = task_runner._validate_g4_review_for_packet(
+        blocked_g4,
+        root_task_id="T-C2A-FIX2-G4",
+        task_id="T-C2A-FIX2-G4",
+        packet_version=1,
+        packet_sha256=pkt_sha,
+        base_sha=base_sha,
+    )
+    assert err is None
+
+    ok, led_out, rc, token = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness,
+        pkt,
+        "peer-neon-fix2",
+        "gemini-4-neon-medium",
+        reserve_usd=1.0,
+        reservation_id="res-blocked-1",
+        g4_review_path=blocked_g4,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    assert ok is True and rc == 0
+    assert token.startswith("[ESCALATION_GRANT:T-C2A-FIX2-G4:grant-")
+    assert "res-blocked-1" in led_out["active_reservations"]
+
+
 
 
 
