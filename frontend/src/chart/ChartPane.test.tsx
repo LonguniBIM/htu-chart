@@ -7565,7 +7565,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       toJSON: () => ({}),
     });
 
-    // 1. Two-click Shift+Click quick measure
+    // 1. Two-click Shift+Click quick measure across separate React render cycles
     await act(async () => {
       fireEvent.pointerDown(canvas, {
         clientX: 100,
@@ -7583,6 +7583,11 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
         pointerId: 1,
         shiftKey: true,
       });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).not.toHaveBeenCalled();
+
+    await act(async () => {
       fireEvent.pointerMove(canvas, {
         clientX: 130,
         clientY: 160,
@@ -7650,6 +7655,18 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       await Promise.resolve();
     });
     expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+    expect(postDrawingCommandMock.mock.calls[1]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "measure",
+        coordinates: {
+          anchors: [
+            { role: "start", time: 1700000000, price: 5000 },
+            { role: "end", time: 1700000300, price: 5010 },
+          ],
+        },
+      },
+    });
     expect(useDrawingStore.getState().activeTool).toBe("cursor");
 
     // 3. Escape cancels an open Shift+Click measure draft without creating a drawing

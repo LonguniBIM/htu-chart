@@ -11,6 +11,7 @@ import {
   DEFAULT_DRAWING_SHORTCUTS,
   cloneChartSettings,
   formatKeyboardEventToShortcut,
+  isReservedShortcutEvent,
   type ChartBackgroundType,
   type ChartCrosshairStyle,
   type ChartDateFormat,
@@ -194,6 +195,15 @@ export function ChartSettingsDialog({
           event.stopImmediatePropagation();
         }
         setRecordingTool(null);
+        return;
+      }
+      if (isReservedShortcutEvent(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") {
+          event.stopImmediatePropagation();
+        }
+        setReassignmentNote("Shortcut is reserved by the app");
         return;
       }
       const combo = formatKeyboardEventToShortcut(event);

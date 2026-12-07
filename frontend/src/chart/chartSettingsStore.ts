@@ -312,6 +312,19 @@ export const DEFAULT_CHART_SETTINGS: ChartSettings = {
   shortcuts: { ...DEFAULT_DRAWING_SHORTCUTS },
 };
 
+const RESERVED_SHORTCUT_COMBOS = new Set<string>([
+  "Delete",
+  "Backspace",
+  "Ctrl+Z",
+  "Meta+Z",
+  "Ctrl+Y",
+  "Meta+Y",
+  "Ctrl+Shift+Z",
+  "Meta+Shift+Z",
+  "Alt+R",
+  "Alt+Shift+ArrowRight",
+]);
+
 const DISALLOWED_SHORTCUT_KEYS = new Set([
   "escape",
   "esc",
@@ -340,41 +353,47 @@ const DISALLOWED_SHORTCUT_KEYS = new Set([
   "os",
 ]);
 
-const NAMED_SHORTCUT_KEYS: Readonly<Record<string, string>> = {
-  space: "Space",
-  spacebar: "Space",
-  arrowup: "ArrowUp",
-  up: "ArrowUp",
-  arrowdown: "ArrowDown",
-  down: "ArrowDown",
-  arrowleft: "ArrowLeft",
-  left: "ArrowLeft",
-  arrowright: "ArrowRight",
-  right: "ArrowRight",
-  home: "Home",
-  end: "End",
-  pageup: "PageUp",
-  pagedown: "PageDown",
-  insert: "Insert",
-  delete: "Delete",
-  backspace: "Backspace",
-};
+const NAMED_SHORTCUT_KEYS = new Map<string, string>([
+  ["space", "Space"],
+  ["spacebar", "Space"],
+  ["arrowup", "ArrowUp"],
+  ["up", "ArrowUp"],
+  ["arrowdown", "ArrowDown"],
+  ["down", "ArrowDown"],
+  ["arrowleft", "ArrowLeft"],
+  ["left", "ArrowLeft"],
+  ["arrowright", "ArrowRight"],
+  ["right", "ArrowRight"],
+  ["home", "Home"],
+  ["end", "End"],
+  ["pageup", "PageUp"],
+  ["pagedown", "PageDown"],
+  ["insert", "Insert"],
+]);
 
-const CODE_PUNCTUATION_MAP: Readonly<Record<string, string>> = {
-  Minus: "-",
-  Equal: "=",
-  BracketLeft: "[",
-  BracketRight: "]",
-  Backslash: "\\",
-  Semicolon: ";",
-  Quote: "'",
-  Comma: ",",
-  Period: ".",
-  Slash: "/",
-  Backquote: "`",
-};
+const RESERVED_RAW_KEYS = new Map<string, string>([
+  ["delete", "Delete"],
+  ["backspace", "Backspace"],
+]);
 
-function normalizeSingleShortcutKey(rawKey: string): string | null {
+const CODE_PUNCTUATION_MAP = new Map<string, string>([
+  ["Minus", "-"],
+  ["Equal", "="],
+  ["BracketLeft", "["],
+  ["BracketRight", "]"],
+  ["Backslash", "\\"],
+  ["Semicolon", ";"],
+  ["Quote", "'"],
+  ["Comma", ","],
+  ["Period", "."],
+  ["Slash", "/"],
+  ["Backquote", "`"],
+]);
+
+function normalizeSingleShortcutKey(
+  rawKey: string,
+  allowReservedKeys = false,
+): string | null {
   const lower = rawKey.toLowerCase();
   if (DISALLOWED_SHORTCUT_KEYS.has(lower)) {
     return null;
@@ -388,9 +407,15 @@ function normalizeSingleShortcutKey(rawKey: string): string | null {
   if (/^f([1-9]|1[0-9]|2[0-4])$/.test(lower)) {
     return lower.toUpperCase();
   }
-  const named = NAMED_SHORTCUT_KEYS[lower];
+  const named = NAMED_SHORTCUT_KEYS.get(lower);
   if (named !== undefined) {
     return named;
+  }
+  if (allowReservedKeys) {
+    const reservedNamed = RESERVED_RAW_KEYS.get(lower);
+    if (reservedNamed !== undefined) {
+      return reservedNamed;
+    }
   }
   if (/^[\x21-\x2a\x2c-\x7e]$/.test(rawKey)) {
     return rawKey;
@@ -398,20 +423,23 @@ function normalizeSingleShortcutKey(rawKey: string): string | null {
   return null;
 }
 
-export function normalizeShortcutCombo(raw: unknown, fallback: string): string {
+function parseShortcutCombo(
+  raw: unknown,
+  allowReserved = false,
+): string | null {
   if (typeof raw !== "string") {
-    return fallback;
+    return null;
   }
   if (raw === "") {
     return "";
   }
   const trimmed = raw.trim();
   if (trimmed === "") {
-    return fallback;
+    return null;
   }
   const tokens = trimmed.split("+").map((part) => part.trim());
   if (tokens.some((part) => part.length === 0)) {
-    return fallback;
+    return null;
   }
 
   let ctrl = false;
@@ -423,13 +451,13 @@ export function normalizeShortcutCombo(raw: unknown, fallback: string): string {
   for (const token of tokens) {
     const lower = token.toLowerCase();
     if (lower === "ctrl" || lower === "control") {
-      if (ctrl) return fallback;
+      if (ctrl) return null;
       ctrl = true;
     } else if (lower === "alt" || lower === "option") {
-      if (alt) return fallback;
+      if (alt) return null;
       alt = true;
     } else if (lower === "shift") {
-      if (shift) return fallback;
+      if (shift) return null;
       shift = true;
     } else if (
       lower === "meta" ||
@@ -438,27 +466,27 @@ export function normalizeShortcutCombo(raw: unknown, fallback: string): string {
       lower === "win" ||
       lower === "super"
     ) {
-      if (meta) return fallback;
+      if (meta) return null;
       meta = true;
     } else {
       if (keyToken !== null) {
-        return fallback;
+        return null;
       }
       keyToken = token;
     }
   }
 
   if (keyToken === null) {
-    return fallback;
+    return null;
   }
 
   if (keyToken.toLowerCase() === "click") {
-    return shift && !ctrl && !alt && !meta ? "Shift+Click" : fallback;
+    return shift && !ctrl && !alt && !meta ? "Shift+Click" : null;
   }
 
-  const normalizedKey = normalizeSingleShortcutKey(keyToken);
+  const normalizedKey = normalizeSingleShortcutKey(keyToken, allowReserved);
   if (normalizedKey === null) {
-    return fallback;
+    return null;
   }
 
   const parts: string[] = [];
@@ -467,10 +495,19 @@ export function normalizeShortcutCombo(raw: unknown, fallback: string): string {
   if (shift) parts.push("Shift");
   if (meta) parts.push("Meta");
   parts.push(normalizedKey);
-  return parts.join("+");
+  const combo = parts.join("+");
+  if (!allowReserved && (RESERVED_SHORTCUT_COMBOS.has(combo) || RESERVED_RAW_KEYS.has(normalizedKey.toLowerCase()))) {
+    return null;
+  }
+  return combo;
 }
 
-export function formatKeyboardEventToShortcut(event: KeyboardEvent): string | null {
+export function normalizeShortcutCombo(raw: unknown, fallback: string): string {
+  const parsed = parseShortcutCombo(raw, false);
+  return parsed !== null ? parsed : fallback;
+}
+
+function buildRawKeyboardCombo(event: KeyboardEvent): string | null {
   const rawKey = typeof event.key === "string" ? event.key : "";
   const lowerKey = rawKey.toLowerCase();
   if (!rawKey || DISALLOWED_SHORTCUT_KEYS.has(lowerKey) || lowerKey === "click") {
@@ -488,10 +525,9 @@ export function formatKeyboardEventToShortcut(event: KeyboardEvent): string | nu
       baseKey = digitMatch[1]!;
     } else if (code === "Space" || rawKey === " ") {
       baseKey = "Space";
-    } else if (code in CODE_PUNCTUATION_MAP) {
-      baseKey = CODE_PUNCTUATION_MAP[code]!;
     } else {
-      baseKey = rawKey;
+      const punct = CODE_PUNCTUATION_MAP.get(code);
+      baseKey = punct !== undefined ? punct : rawKey;
     }
   }
 
@@ -505,8 +541,31 @@ export function formatKeyboardEventToShortcut(event: KeyboardEvent): string | nu
   if (event.shiftKey) parts.push("Shift");
   if (event.metaKey) parts.push("Meta");
   parts.push(baseKey);
+  return parts.join("+");
+}
 
-  const normalized = normalizeShortcutCombo(parts.join("+"), "");
+export function isReservedShortcutEvent(event: KeyboardEvent): boolean {
+  const rawCombo = buildRawKeyboardCombo(event);
+  if (rawCombo === null) {
+    return false;
+  }
+  const parsed = parseShortcutCombo(rawCombo, true);
+  if (parsed === null || parsed === "") {
+    return false;
+  }
+  if (RESERVED_SHORTCUT_COMBOS.has(parsed)) {
+    return true;
+  }
+  const keySegment = parsed.split("+").pop()?.toLowerCase() ?? "";
+  return RESERVED_RAW_KEYS.has(keySegment);
+}
+
+export function formatKeyboardEventToShortcut(event: KeyboardEvent): string | null {
+  const rawCombo = buildRawKeyboardCombo(event);
+  if (rawCombo === null) {
+    return null;
+  }
+  const normalized = normalizeShortcutCombo(rawCombo, "");
   return normalized.length > 0 && normalized !== "Shift+Click" ? normalized : null;
 }
 
@@ -756,6 +815,8 @@ let serverHydrated = false;
 let persistInFlight = false;
 let persistDirty = false;
 let historyLookbackDirtyBeforeHydrate = false;
+let settingsDirtyBeforeHydrate = false;
+let settingsMutationSeq = 0;
 
 async function runPersistLoop(): Promise<void> {
   if (persistInFlight) {
@@ -814,6 +875,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   hydrateFromServer: async (signal) => {
     const reqEpoch = ++settingsHydrateEpoch;
+    const startMutationSeq = settingsMutationSeq;
     try {
       const res = await fetchChartSettings(signal);
       if (reqEpoch !== settingsHydrateEpoch) {
@@ -822,9 +884,16 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       serverHydrated = true;
       const preserveLocalLookback = historyLookbackDirtyBeforeHydrate;
       historyLookbackDirtyBeforeHydrate = false;
+      const preserveLocalSettings =
+        settingsDirtyBeforeHydrate || settingsMutationSeq !== startMutationSeq;
+      settingsDirtyBeforeHydrate = false;
       set((state) => ({
         hydrated: true,
-        settings: res.settings !== null ? mergeChartSettings(res.settings) : state.settings,
+        settings: preserveLocalSettings
+          ? state.settings
+          : res.settings !== null
+            ? mergeChartSettings(res.settings)
+            : state.settings,
         customTimeframes: Array.isArray(res.custom_timeframes)
           ? res.custom_timeframes
           : state.customTimeframes,
@@ -839,7 +908,7 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
           settings: mergeChartSettings(tpl.settings),
         })),
       }));
-      if (preserveLocalLookback) {
+      if (preserveLocalLookback || preserveLocalSettings) {
         persistPreferencesIfHydrated();
       }
     } catch (err: unknown) {
@@ -854,6 +923,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
     serverHydrated = false;
     persistDirty = false;
     historyLookbackDirtyBeforeHydrate = false;
+    settingsDirtyBeforeHydrate = false;
+    settingsMutationSeq += 1;
     set({
       hydrated: false,
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
@@ -866,6 +937,10 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   },
 
   updateSettings: (next) => {
+    settingsMutationSeq += 1;
+    if (!get().hydrated || !serverHydrated) {
+      settingsDirtyBeforeHydrate = true;
+    }
     set({
       settings: cloneChartSettings(next),
     });
@@ -873,6 +948,10 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   },
 
   patchSettings: (patch) => {
+    settingsMutationSeq += 1;
+    if (!get().hydrated || !serverHydrated) {
+      settingsDirtyBeforeHydrate = true;
+    }
     set((state) => ({
       settings: {
         symbol: { ...state.settings.symbol, ...patch.symbol },
@@ -891,6 +970,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   },
 
   resetSettings: () => {
+    settingsMutationSeq += 1;
+    settingsDirtyBeforeHydrate = false;
     set({
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
       crosshairMagnetLocked: false,

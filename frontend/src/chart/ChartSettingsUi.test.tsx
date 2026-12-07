@@ -523,18 +523,39 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     expect(partialSanitized.shortcuts.vline).toBe("Shift+V");
     expect(partialSanitized.shortcuts.measure).toBe("Shift+Click");
 
-    // Pure helpers
+    // Pure helpers (including reserved combos and prototype-safe key lookups)
     expect(normalizeShortcutCombo("alt+ctrl+shift+k", "fallback")).toBe("Ctrl+Alt+Shift+K");
     expect(normalizeShortcutCombo("Shift", "fallback")).toBe("fallback");
     expect(normalizeShortcutCombo("Enter", "fallback")).toBe("fallback");
     expect(normalizeShortcutCombo("Ctrl+Click", "fallback")).toBe("fallback");
     expect(normalizeShortcutCombo("", "fallback")).toBe("");
+    expect(normalizeShortcutCombo("Delete", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Backspace", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Ctrl+Z", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Ctrl+Y", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Ctrl+Shift+Z", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Alt+R", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("Alt+Shift+ArrowRight", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("constructor", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("__proto__", "Shift+T")).toBe("Shift+T");
+    expect(normalizeShortcutCombo("toString", "Shift+T")).toBe("Shift+T");
 
     expect(
       formatKeyboardEventToShortcut(new KeyboardEvent("keydown", { key: "Shift", shiftKey: true })),
     ).toBeNull();
     expect(
       formatKeyboardEventToShortcut(new KeyboardEvent("keydown", { key: "Escape" })),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(new KeyboardEvent("keydown", { key: "Delete" })),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(new KeyboardEvent("keydown", { key: "Backspace" })),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(
+        new KeyboardEvent("keydown", { key: "z", ctrlKey: true, code: "KeyZ" }),
+      ),
     ).toBeNull();
     expect(
       formatKeyboardEventToShortcut(
@@ -630,6 +651,88 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     }
   });
 
+  it("preserves local updateSettings mutations during in-flight hydrateFromServer and persists them once hydrated", async () => {
+    /**
+     * Contract: When updateSettings is called while initial GET /api/chart-settings is in flight,
+     * resolving the stale GET response must NOT overwrite the newer local settings, and must
+     * trigger saveChartSettingsState (PUT /api/chart-settings) with the local shortcuts.
+     * Defect caught: In-flight hydrateFromServer race overwriting user shortcut edits with stale server data.
+     */
+    let resolveGet!: (res: Response) => void;
+    const putPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        return new Promise<Response>((resolve) => {
+          resolveGet = resolve;
+        });
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { settings: Record<string, unknown> };
+        putPayloads.push(body.settings);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              settings: body.settings,
+              custom_timeframes: [],
+              crosshair_magnet_locked: false,
+              hide_bar_marks: false,
+              templates: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      useChartSettingsStore.getState().reset();
+      const hydratePromise = useChartSettingsStore.getState().hydrateFromServer();
+
+      // Mutate shortcuts while GET is still pending
+      const localEdit = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+      localEdit.shortcuts.trendline = "Alt+T";
+      localEdit.shortcuts.measure = "Shift+Q";
+      useChartSettingsStore.getState().updateSettings(localEdit);
+
+      // Resolve GET with stale server settings
+      resolveGet(
+        new Response(
+          JSON.stringify({
+            settings: {
+              shortcuts: {
+                trendline: "Shift+T",
+                measure: "Shift+Click",
+              },
+            },
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await hydratePromise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(useChartSettingsStore.getState().hydrated).toBe(true);
+      expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("Alt+T");
+      expect(useChartSettingsStore.getState().settings.shortcuts.measure).toBe("Shift+Q");
+      expect(putPayloads.length).toBeGreaterThanOrEqual(1);
+      expect(putPayloads[putPayloads.length - 1]!.shortcuts).toMatchObject({
+        trendline: "Alt+T",
+        measure: "Shift+Q",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders Shortcut key tab, records combos with duplicate reassignment and Escape guard, and saves/cancels cleanly", () => {
     /**
      * Contract: ChartSettingsDialog adds a 5th "Shortcut key" tab below "Canvas" showing all 10 tools,
@@ -683,6 +786,20 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       expect(document.querySelector('[data-shortcut-recording="true"]')).toBeNull();
       expect(onClose).not.toHaveBeenCalled();
 
+      // Pressing a reserved shortcut while recording refuses assignment and shows notice
+      act(() => {
+        fireEvent.click(trendBtn);
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: "Delete" });
+      });
+      expect(trendBtn.textContent).toBe("Press keys...");
+      expect(screen.getByRole("status").textContent).toBe("Shortcut is reserved by the app");
+      act(() => {
+        fireEvent.keyDown(window, { key: "Escape" });
+      });
+      expect(trendBtn.textContent).toBe("Shift+T");
+
       // Record duplicate Shift+A (currently bound to Ray) onto Trendline -> clears Ray + shows notice
       act(() => {
         fireEvent.click(trendBtn);
@@ -713,7 +830,7 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       expect(onSave).not.toHaveBeenCalled();
       expect(onClose).toHaveBeenCalledTimes(1);
 
-      // Re-open, customize, test Reset shortcuts, then customize & click Ok
+      // Re-open, customize multiple tools, test Reset shortcuts restores all modified tools
       onClose.mockClear();
       rerender(
         <ChartSettingsDialog
@@ -735,22 +852,33 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       act(() => {
         fireEvent.keyDown(window, { key: "Q", altKey: true, code: "KeyQ" });
       });
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Shortcut for Ray" }));
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: "W", altKey: true, code: "KeyW" });
+      });
       expect(screen.getByRole("button", { name: "Shortcut for Trendline" }).textContent).toBe("Alt+Q");
+      expect(screen.getByRole("button", { name: "Shortcut for Ray" }).textContent).toBe("Alt+W");
 
       act(() => {
         fireEvent.click(screen.getByRole("button", { name: "Reset shortcuts" }));
       });
       expect(screen.getByRole("button", { name: "Shortcut for Trendline" }).textContent).toBe("Shift+T");
+      expect(screen.getByRole("button", { name: "Shortcut for Ray" }).textContent).toBe("Shift+A");
 
-      // Apply final custom binding and click Ok
+      // Apply duplicate reassignment (Shift+A -> Trendline, automatically clearing Ray) and persist on Ok
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Shortcut for Trendline" }));
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: "A", shiftKey: true, code: "KeyA" });
+      });
       act(() => {
         fireEvent.click(screen.getByRole("button", { name: "Shortcut for Measure" }));
       });
       act(() => {
         fireEvent.keyDown(window, { key: "M", altKey: true, code: "KeyM" });
-      });
-      act(() => {
-        fireEvent.click(screen.getByRole("button", { name: "Clear Ray shortcut" }));
       });
       act(() => {
         fireEvent.click(screen.getByRole("button", { name: "Ok" }));
@@ -759,8 +887,8 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       expect(onSave).toHaveBeenCalledTimes(1);
       const savedSettings = onSave.mock.calls[0]![0];
       expect(savedSettings.shortcuts.measure).toBe("Alt+M");
+      expect(savedSettings.shortcuts.trendline).toBe("Shift+A");
       expect(savedSettings.shortcuts.ray).toBe("");
-      expect(savedSettings.shortcuts.trendline).toBe("Shift+T");
     } finally {
       window.removeEventListener("keydown", parentWindowEscape);
     }
