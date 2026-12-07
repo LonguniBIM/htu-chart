@@ -522,6 +522,7 @@ DEFAULT_PRICING_PER_1M: dict[str, dict[str, float]] = {
 
 OPAQUE_MODEL_ALIASES = frozenset({"flash", "flash_lite", "pro", "inherit"})
 DISPATCH_ALLOWED_STATES = frozenset({"INTAKE_G0", "BRIEF_GATE_G05", "ACTIVE_PEER_G1"})
+ESCALATION_MINT_ALLOWED_STATES = DISPATCH_ALLOWED_STATES | {"NEEDS_REPLAN"}
 PEER_ESCALATION_SIGNALS = frozenset({"REOPEN_REQUEST", "DEPENDENCY_REQUEST", "BLOCKED"})
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
@@ -5263,6 +5264,8 @@ def _validate_g4_review_for_packet(
     packet_version: int,
     packet_sha256: str,
     base_sha: str,
+    g4_invocations_by_sha: dict[str, Any] | None = None,
+    last_g4_candidate_sha: str | None = None,
 ) -> str | None:
     if g4_review_path is None:
         return "g4_review_path is required when owner_override is False."
@@ -5276,14 +5279,17 @@ def _validate_g4_review_for_packet(
     if not isinstance(data, dict) or not data:
         return f"g4_review_path must be a non-empty JSON object ({resolved})."
 
-    has_gate_status = (
-        isinstance(data.get("review_gate_status"), str)
-        and bool(data["review_gate_status"].strip())
+    gate_status = data.get("review_gate_status")
+    blocking_open = data.get("blocking_open_count")
+    has_explicit_status = isinstance(gate_status, str) and bool(gate_status.strip())
+    has_changes_requested = gate_status == "CHANGES_REQUESTED" or (
+        not has_explicit_status and is_strict_int(blocking_open) and blocking_open >= 1
     )
-    has_findings = isinstance(data.get("consolidated_findings"), list)
-    has_rev_sha = isinstance(data.get("revision_sha"), str) and bool(data["revision_sha"].strip())
-    if not (has_gate_status or has_findings or has_rev_sha):
-        return f"g4_review_path missing G4 review structure fields ({resolved})."
+    if not has_changes_requested:
+        return (
+            f"g4_review_path must report review_gate_status=='CHANGES_REQUESTED' "
+            f"or blocking_open_count >= 1 ({resolved})."
+        )
 
     if "root_task_id" in data and data.get("root_task_id") != root_task_id:
         return (
@@ -5301,6 +5307,40 @@ def _validate_g4_review_for_packet(
         return "g4_review_path packet_sha256 mismatch."
     if "base_sha" in data and data.get("base_sha") != base_sha:
         return f"g4_review_path base_sha ({data.get('base_sha')!r}) != {base_sha!r}."
+
+    has_packet_sha_binding = (
+        isinstance(data.get("packet_sha256"), str)
+        and bool(data["packet_sha256"].strip())
+        and data.get("packet_sha256") == packet_sha256
+    )
+    has_task_pair_binding = (
+        isinstance(data.get("root_task_id"), str)
+        and bool(data["root_task_id"].strip())
+        and data.get("root_task_id") == root_task_id
+        and isinstance(data.get("task_id"), str)
+        and bool(data["task_id"].strip())
+        and bool(task_id)
+        and data.get("task_id") == task_id
+    )
+    rev_sha = data.get("revision_sha")
+    inv_map = g4_invocations_by_sha if isinstance(g4_invocations_by_sha, dict) else {}
+    has_rev_sha_binding = (
+        isinstance(rev_sha, str)
+        and bool(rev_sha.strip())
+        and (
+            rev_sha in inv_map
+            or (
+                isinstance(last_g4_candidate_sha, str)
+                and bool(last_g4_candidate_sha.strip())
+                and rev_sha == last_g4_candidate_sha
+            )
+        )
+    )
+    if not (has_packet_sha_binding or has_task_pair_binding or has_rev_sha_binding):
+        return (
+            f"g4_review_path lacks positive packet/candidate binding to current task "
+            f"({resolved})."
+        )
     return None
 
 
@@ -5433,7 +5473,7 @@ def _mint_escalation_grant_locked(
         )
 
     # 3. Ledger state + readiness.json + live packet.md SHA-256
-    if ledger["state"] not in DISPATCH_ALLOWED_STATES:
+    if ledger["state"] not in ESCALATION_MINT_ALLOWED_STATES:
         return (
             False,
             ledger,
@@ -5462,13 +5502,19 @@ def _mint_escalation_grant_locked(
             2,
             f"readiness root_task_id ({readiness.get('root_task_id')!r}) != {root_task_id!r}.",
         )
-    ledger_task_id = str(ledger.get("task_id") or "")
-    if readiness.get("task_id") and ledger_task_id and readiness.get("task_id") != ledger_task_id:
+    ledger_task_id = str(ledger.get("task_id") or "").strip()
+    readiness_task_id = readiness.get("task_id")
+    if (
+        not ledger_task_id
+        or not isinstance(readiness_task_id, str)
+        or not readiness_task_id.strip()
+        or readiness_task_id.strip() != ledger_task_id
+    ):
         return (
             False,
             ledger,
             2,
-            f"readiness task_id ({readiness.get('task_id')!r}) != {ledger_task_id!r}.",
+            f"readiness task_id ({readiness_task_id!r}) != {ledger_task_id!r}.",
         )
     if readiness.get("packet_version") != ledger["packet_version"]:
         return (
@@ -5520,20 +5566,26 @@ def _mint_escalation_grant_locked(
             )
     else:
         failed_in_pkt = int(ledger.get("failed_candidates_in_packet", 0))
-        if failed_in_pkt < 2:
+        consec_failed = int(ledger.get("consecutive_failed_candidates", 0))
+        effective_failed = max(failed_in_pkt, consec_failed)
+        if effective_failed < 2:
             return (
                 False,
                 ledger,
                 2,
-                f"Escalation trigger not met: failed_candidates_in_packet={failed_in_pkt} < 2.",
+                f"Escalation trigger not met: effective_failed={effective_failed} "
+                f"(failed_candidates_in_packet={failed_in_pkt}, "
+                f"consecutive_failed_candidates={consec_failed}) < 2.",
             )
         g4_err = _validate_g4_review_for_packet(
             g4_review_path,
             root_task_id=root_task_id,
-            task_id=ledger_task_id or root_task_id,
+            task_id=ledger_task_id,
             packet_version=int(ledger["packet_version"]),
             packet_sha256=current_packet_sha,
             base_sha=str(base_sha),
+            g4_invocations_by_sha=ledger.get("g4_invocations_by_sha"),
+            last_g4_candidate_sha=ledger.get("last_g4_candidate_sha"),
         )
         if g4_err:
             return False, ledger, 2, g4_err
@@ -5613,6 +5665,8 @@ def _mint_escalation_grant_locked(
     }
     _atomic_write_json(grant_path, grant_payload)
 
+    prev_state = str(ledger.get("state") or "")
+    ledger["state"] = "ACTIVE_PEER_G1"
     ledger.setdefault("active_reservations", {})[res_id_clean] = valid_reserve
     _refresh_budget_warning(ledger)
     _append_event(
@@ -5620,6 +5674,8 @@ def _mint_escalation_grant_locked(
         "ESCALATION_GRANT_MINTED",
         {
             "grant_id": grant_id,
+            "previous_state": prev_state,
+            "new_state": "ACTIVE_PEER_G1",
             "worker_name": worker_name,
             "allowed_model": peer_model_slug,
             "reservation_id": res_id_clean,

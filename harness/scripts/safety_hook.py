@@ -41,7 +41,7 @@ MANDATORY_EXCLUDED_MODEL_PREFIXES = (
 )
 DISCONTINUED_SUBAGENT_TIERS = frozenset({"flash", "flash_lite"})
 ESCALATION_ONLY_PEER_MODELS = ("gemini-4-neon-medium",)
-DISPATCH_ALLOWED_STATES = frozenset({"INTAKE_G0", "BRIEF_GATE_G05", "ACTIVE_PEER_G1"})
+REQUIRED_GRANT_CONSUME_STATE = "ACTIVE_PEER_G1"
 SAFE_GRANT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ESCALATION_GRANT_TOKEN_RE = re.compile(r"\[ESCALATION_GRANT:([^\]]+)\]")
 
@@ -249,9 +249,9 @@ def _extract_enable_escalated_peer(data: dict[str, Any]) -> bool:
     roles = data.get("roles")
     if isinstance(roles, dict):
         esc_role = roles.get("peer_escalation")
-        if isinstance(esc_role, dict) and "enable_escalated_peer" in esc_role:
+        if isinstance(esc_role, dict):
             return esc_role.get("enable_escalated_peer") is True
-    return data.get("enable_escalated_peer") is True
+    return False
 
 
 def _load_disk_policy_state(
@@ -604,8 +604,18 @@ def _verify_and_consume_escalation_grant(
     lock_path = grants_dir / f"{grant_id}.json.lock"
     key_path = runs_root / ".escalation-hmac.key"
     ledger_path = root_task_dir / "ledger.json"
+    ledger_lock_path = ledger_path.with_suffix(".json.lock")
 
-    for p in (runs_root, root_task_dir, grants_dir, grant_path, lock_path, key_path, ledger_path):
+    for p in (
+        runs_root,
+        root_task_dir,
+        grants_dir,
+        grant_path,
+        lock_path,
+        key_path,
+        ledger_path,
+        ledger_lock_path,
+    ):
         if p.is_symlink():
             return _deny(f"Refused symlink in escalation grant verification path: {p.name}.")
 
@@ -621,117 +631,159 @@ def _verify_and_consume_escalation_grant(
         return _deny("Escalation grant, HMAC key, or ledger.json not found.")
 
     try:
-        with _grant_lock(grant_path):
-            if grant_path.is_symlink() or not grant_path.is_file():
-                return _deny("Escalation grant file missing or unsafe.")
-            try:
-                grant_data = json.loads(grant_path.read_text(encoding="utf-8"))
-                key_bytes = key_path.read_bytes().strip()
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                return _deny(f"Failed reading escalation grant or HMAC key: {exc}")
-
-            if not isinstance(grant_data, dict) or not key_bytes:
-                return _deny("Invalid escalation grant payload or empty HMAC key.")
-            if grant_data.get("root_task_id") != root_task_id or grant_data.get("grant_id") != grant_id:
-                return _deny("Escalation grant identity mismatch.")
-
-            actual_hmac = grant_data.get("hmac_sha256")
-            if not isinstance(actual_hmac, str) or not actual_hmac:
-                return _deny("Escalation grant missing hmac_sha256.")
-            unsigned = {
-                k: v for k, v in grant_data.items() if k not in {"hmac_sha256", "consumed_at_utc"}
-            }
-            try:
-                expected_hmac = hmac.new(
-                    key_bytes, _canonical_json_bytes(unsigned), hashlib.sha256
-                ).hexdigest()
-            except (TypeError, ValueError):
-                return _deny("Escalation grant contains non-canonical JSON values.")
-            if not hmac.compare_digest(expected_hmac, actual_hmac):
-                return _deny("Escalation grant HMAC verification failed.")
-
-            if "consumed_at_utc" not in grant_data or grant_data["consumed_at_utc"] is not None:
-                return _deny("Escalation grant has already been consumed or is malformed.")
-
-            exp_raw = grant_data.get("expires_at_utc")
-            if not isinstance(exp_raw, str) or not exp_raw.strip():
-                return _deny("Escalation grant missing expires_at_utc.")
-            try:
-                exp_dt = datetime.fromisoformat(exp_raw.strip())
-            except ValueError:
-                return _deny("Escalation grant has invalid expires_at_utc timestamp.")
-            if exp_dt.tzinfo is None:
-                return _deny("Escalation grant expires_at_utc must be timezone-aware.")
-            now_dt = datetime.now(UTC)
-            if now_dt > exp_dt.astimezone(UTC):
-                return _deny("Escalation grant is expired.")
-
-            req_name = str(args.get("name") or "").strip()
-            grant_worker = grant_data.get("worker_name")
-            if not isinstance(grant_worker, str) or not req_name or grant_worker != req_name:
-                return _deny("Escalation grant worker_name mismatch.")
-            raw_n = args.get("n")
-            if raw_n is not None and (isinstance(raw_n, bool) or raw_n != 1):
-                return _deny("Escalation grant authorizes only a single worker (n must be 1 or omitted).")
-            raw_tasks = args.get("tasks")
-            if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
-                return _deny("Escalation grant does not authorize sharded tasks spawning.")
-
-            grant_model = grant_data.get("allowed_model")
-            if not isinstance(grant_model, str) or not grant_model.strip():
-                return _deny("Escalation grant missing allowed_model.")
-            if _normalize_model_slug(grant_model) != _normalize_model_slug(model_str):
-                return _deny("Escalation grant allowed_model does not match requested model.")
-            if _matches_excluded_model(grant_model, excluded_prefixes):
-                return _deny("Escalation grant model is excluded by MOD-001.")
-            if not _matches_escalation_only_peer_model(grant_model, escalation_models):
-                return _deny("Escalation grant model is not in escalation_only_peer_models.")
-
-            ledger_obj: Any = None
-            for attempt in range(3):
+        # Lock order matches task_runner.py: ledger lock outer, grant lock inner.
+        with _grant_lock(ledger_path):
+            with _grant_lock(grant_path):
+                if grant_path.is_symlink() or not grant_path.is_file():
+                    return _deny("Escalation grant file missing or unsafe.")
+                if ledger_path.is_symlink() or not ledger_path.is_file():
+                    return _deny("Ledger file missing or unsafe.")
                 try:
-                    ledger_obj = json.loads(ledger_path.read_text(encoding="utf-8"))
-                    break
-                except PermissionError:
-                    if attempt == 2:
-                        return _deny("Unable to read ledger.json during grant verification.")
-                    time.sleep(0.005)
+                    grant_data = json.loads(grant_path.read_text(encoding="utf-8"))
+                    key_bytes = key_path.read_bytes().strip()
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    return _deny(f"Invalid ledger.json for escalation grant: {exc}")
+                    return _deny(f"Failed reading escalation grant or HMAC key: {exc}")
 
-            if not isinstance(ledger_obj, dict) or ledger_obj.get("root_task_id") != root_task_id:
-                return _deny("Ledger root_task_id mismatch for escalation grant.")
-            ledger_state = str(ledger_obj.get("state") or "").strip()
-            if ledger_state not in DISPATCH_ALLOWED_STATES:
-                return _deny(f"Ledger state {ledger_state!r} does not permit Peer dispatch.")
+                if not isinstance(grant_data, dict) or not key_bytes:
+                    return _deny("Invalid escalation grant payload or empty HMAC key.")
+                if (
+                    grant_data.get("root_task_id") != root_task_id
+                    or grant_data.get("grant_id") != grant_id
+                ):
+                    return _deny("Escalation grant identity mismatch.")
 
-            res_id = grant_data.get("reservation_id")
-            active_res = ledger_obj.get("active_reservations")
-            if (
-                not isinstance(res_id, str)
-                or not res_id.strip()
-                or not isinstance(active_res, dict)
-                or res_id not in active_res
-            ):
-                return _deny("Escalation grant reservation_id is missing from active_reservations.")
-            if not _is_finite_nonneg(active_res[res_id], positive=True):
-                return _deny("Escalation grant ledger reservation amount is invalid.")
+                actual_hmac = grant_data.get("hmac_sha256")
+                if not isinstance(actual_hmac, str) or not actual_hmac:
+                    return _deny("Escalation grant missing hmac_sha256.")
+                unsigned = {
+                    k: v
+                    for k, v in grant_data.items()
+                    if k not in {"hmac_sha256", "consumed_at_utc"}
+                }
+                try:
+                    expected_hmac = hmac.new(
+                        key_bytes, _canonical_json_bytes(unsigned), hashlib.sha256
+                    ).hexdigest()
+                except (TypeError, ValueError):
+                    return _deny("Escalation grant contains non-canonical JSON values.")
+                if not hmac.compare_digest(expected_hmac, actual_hmac):
+                    return _deny("Escalation grant HMAC verification failed.")
 
-            spent = ledger_obj.get("spent_api_equiv_usd")
-            limit = ledger_obj.get("budget_limit_usd")
-            if not _is_finite_nonneg(spent) or not _is_finite_nonneg(limit, positive=True):
-                return _deny("Ledger budget fields are invalid.")
-            if not all(_is_finite_nonneg(v) for v in active_res.values()):
-                return _deny("Ledger active_reservations contain invalid amounts.")
+                if "consumed_at_utc" not in grant_data or grant_data["consumed_at_utc"] is not None:
+                    return _deny("Escalation grant has already been consumed or is malformed.")
 
-            active_reserved = sum(float(v) for v in active_res.values())
-            if round(float(spent) + active_reserved, 8) > round(float(limit), 8):
-                return _deny("Ledger budget exceeded for escalation grant.")
+                exp_raw = grant_data.get("expires_at_utc")
+                if not isinstance(exp_raw, str) or not exp_raw.strip():
+                    return _deny("Escalation grant missing expires_at_utc.")
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.strip())
+                except ValueError:
+                    return _deny("Escalation grant has invalid expires_at_utc timestamp.")
+                if exp_dt.tzinfo is None:
+                    return _deny("Escalation grant expires_at_utc must be timezone-aware.")
+                now_dt = datetime.now(UTC)
+                if now_dt > exp_dt.astimezone(UTC):
+                    return _deny("Escalation grant is expired.")
 
-            updated_grant = dict(grant_data)
-            updated_grant["consumed_at_utc"] = now_dt.isoformat()
-            _atomic_write_json_unlocked(grant_path, updated_grant)
-            return _allow()
+                req_name = str(args.get("name") or "").strip()
+                grant_worker = grant_data.get("worker_name")
+                if not isinstance(grant_worker, str) or not req_name or grant_worker != req_name:
+                    return _deny("Escalation grant worker_name mismatch.")
+                raw_n = args.get("n")
+                if raw_n is not None and (isinstance(raw_n, bool) or raw_n != 1):
+                    return _deny(
+                        "Escalation grant authorizes only a single worker (n must be 1 or omitted)."
+                    )
+                raw_tasks = args.get("tasks")
+                if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
+                    return _deny("Escalation grant does not authorize sharded tasks spawning.")
+
+                grant_model = grant_data.get("allowed_model")
+                if not isinstance(grant_model, str) or not grant_model.strip():
+                    return _deny("Escalation grant missing allowed_model.")
+                if _normalize_model_slug(grant_model) != _normalize_model_slug(model_str):
+                    return _deny("Escalation grant allowed_model does not match requested model.")
+                if _matches_excluded_model(grant_model, excluded_prefixes):
+                    return _deny("Escalation grant model is excluded by MOD-001.")
+                if not _matches_escalation_only_peer_model(grant_model, escalation_models):
+                    return _deny("Escalation grant model is not in escalation_only_peer_models.")
+
+                ledger_obj: Any = None
+                for attempt in range(3):
+                    try:
+                        ledger_obj = json.loads(ledger_path.read_text(encoding="utf-8"))
+                        break
+                    except PermissionError:
+                        if attempt == 2:
+                            return _deny("Unable to read ledger.json during grant verification.")
+                        time.sleep(0.005)
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        return _deny(f"Invalid ledger.json for escalation grant: {exc}")
+
+                if (
+                    not isinstance(ledger_obj, dict)
+                    or ledger_obj.get("root_task_id") != root_task_id
+                ):
+                    return _deny("Ledger root_task_id mismatch for escalation grant.")
+                grant_task_id = grant_data.get("task_id")
+                ledger_task_id = ledger_obj.get("task_id")
+                if (
+                    not isinstance(grant_task_id, str)
+                    or not grant_task_id.strip()
+                    or grant_task_id != ledger_task_id
+                ):
+                    return _deny("Escalation grant task_id mismatch with ledger.")
+                grant_pkt_ver = grant_data.get("packet_version")
+                ledger_pkt_ver = ledger_obj.get("packet_version")
+                if (
+                    isinstance(grant_pkt_ver, bool)
+                    or not isinstance(grant_pkt_ver, int)
+                    or isinstance(ledger_pkt_ver, bool)
+                    or grant_pkt_ver != ledger_pkt_ver
+                ):
+                    return _deny("Escalation grant packet_version mismatch with ledger.")
+                grant_base_sha = grant_data.get("base_sha")
+                ledger_base_sha = ledger_obj.get("base_sha")
+                if (
+                    not isinstance(grant_base_sha, str)
+                    or not grant_base_sha.strip()
+                    or grant_base_sha != ledger_base_sha
+                ):
+                    return _deny("Escalation grant base_sha mismatch with ledger.")
+                ledger_state = str(ledger_obj.get("state") or "").strip()
+                if ledger_state != REQUIRED_GRANT_CONSUME_STATE:
+                    return _deny(
+                        f"Ledger state {ledger_state!r} does not permit Peer dispatch "
+                        f"(expected {REQUIRED_GRANT_CONSUME_STATE!r})."
+                    )
+
+                res_id = grant_data.get("reservation_id")
+                active_res = ledger_obj.get("active_reservations")
+                if (
+                    not isinstance(res_id, str)
+                    or not res_id.strip()
+                    or not isinstance(active_res, dict)
+                    or res_id not in active_res
+                ):
+                    return _deny("Escalation grant reservation_id is missing from active_reservations.")
+                if not _is_finite_nonneg(active_res[res_id], positive=True):
+                    return _deny("Escalation grant ledger reservation amount is invalid.")
+
+                spent = ledger_obj.get("spent_api_equiv_usd")
+                limit = ledger_obj.get("budget_limit_usd")
+                if not _is_finite_nonneg(spent) or not _is_finite_nonneg(limit, positive=True):
+                    return _deny("Ledger budget fields are invalid.")
+                if not all(_is_finite_nonneg(v) for v in active_res.values()):
+                    return _deny("Ledger active_reservations contain invalid amounts.")
+
+                active_reserved = sum(float(v) for v in active_res.values())
+                if round(float(spent) + active_reserved, 8) > round(float(limit), 8):
+                    return _deny("Ledger budget exceeded for escalation grant.")
+
+                updated_grant = dict(grant_data)
+                updated_grant["consumed_at_utc"] = now_dt.isoformat()
+                _atomic_write_json_unlocked(grant_path, updated_grant)
+                return _allow()
     except (OSError, TimeoutError) as exc:
         return _deny(f"Escalation grant lock/consume failure: {exc}")
 
@@ -825,6 +877,9 @@ def _evaluate_run_command_tool(args: dict[str, Any], is_peer: bool) -> dict[str,
     scrubbed_cmd = cmd
     if GIT_COMMIT_HEAD_RE.match(cmd):
         scrubbed_cmd = SAFE_COMMIT_MSG_RE.sub(' -m ""', cmd)
+
+    if is_peer and "mint-escalation-grant" in scrubbed_cmd.lower():
+        return _deny("Peer worktrees are forbidden from invoking mint-escalation-grant via CLI.")
 
     if NET_CLIENT_RE.search(scrubbed_cmd) and FORBIDDEN_READONLY_URL_RE.search(scrubbed_cmd):
         return _deny(

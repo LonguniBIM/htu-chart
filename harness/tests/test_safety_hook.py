@@ -978,6 +978,7 @@ def _setup_escalation_fixture(
         json.dumps(
             {
                 "root_task_id": root_task_id,
+                "task_id": root_task_id,
                 "packet_version": 1,
                 "revision_sha": "a" * 40,
                 "review_gate_status": "CHANGES_REQUESTED",
@@ -1311,4 +1312,161 @@ def test_option1_grant_concurrent_consumption_single_winner(tmp_path: Path) -> N
     assert decisions.count("deny") == workers - 1
     consumed_val = json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"]
     assert isinstance(consumed_val, str) and len(consumed_val) > 0
+
+
+def test_c2a_fix_stale_grant_after_replan_denied(tmp_path: Path) -> None:
+    """Contract: Grants minted for packet_version=1/task_id/base_sha are denied after replan or outside ACTIVE_PEER_G1.
+
+    Defect caught: P2-04 allowing cross-replan grant reuse when packet_version/task_id/base_sha changed.
+    """
+    coord_root = tmp_path / "replan_case" / "topstep-chart-app"
+    coord_root.mkdir(parents=True)
+    _, ledger_path, grant_path, token, _ = _setup_escalation_fixture(
+        coord_root,
+        root_task_id="T-C2A-REPLAN-HOOK",
+        worker_name="peer-neon-replan",
+    )
+    cwd = str(coord_root)
+    orig_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    swarm_args = {
+        "action": "add",
+        "name": "peer-neon-replan",
+        "model": "gemini-4-neon-medium",
+        "workspace": "share",
+        "brief": f"Escalation after replan check {token}",
+    }
+
+    mismatches = [
+        {"packet_version": 2},
+        {"task_id": "T-C2A-REPLAN-HOOK-v2"},
+        {"base_sha": "f" * 40},
+        {"state": "INTAKE_G0"},
+        {"state": "BRIEF_GATE_G05"},
+        {"state": "NEEDS_REPLAN"},
+    ]
+    for patch in mismatches:
+        mutated = dict(orig_ledger)
+        mutated.update(patch)
+        ledger_path.write_text(json.dumps(mutated), encoding="utf-8")
+        assert _invoke_hook_call("swarm", swarm_args, cwd=cwd)["decision"] == "deny"
+        assert json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+    # Restore exact matching ledger state -> allow and record valid UTC ISO timestamp
+    ledger_path.write_text(json.dumps(orig_ledger), encoding="utf-8")
+    assert _invoke_hook_call("swarm", swarm_args, cwd=cwd)["decision"] == "allow"
+    consumed_val = json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"]
+    parsed_dt = datetime.fromisoformat(consumed_val)
+    assert parsed_dt.tzinfo is not None
+
+
+def test_c2a_fix_ledger_lock_blocks_revoked_reservation(tmp_path: Path) -> None:
+    """Contract: Hook waits on ledger.json.lock so a concurrent reservation revocation blocks grant consumption.
+
+    Defect caught: P2-05 TOCTOU race allowing grant consumption after reservation revocation.
+    """
+    coord_root = tmp_path / "lock_case" / "topstep-chart-app"
+    coord_root.mkdir(parents=True)
+    _, ledger_path, grant_path, token, _ = _setup_escalation_fixture(
+        coord_root,
+        root_task_id="T-C2A-LOCK",
+        worker_name="peer-neon-lock",
+    )
+    cwd = str(coord_root)
+    hook_done = threading.Event()
+
+    def _run_hook() -> dict[str, str]:
+        try:
+            return _invoke_hook_call(
+                "swarm",
+                {
+                    "action": "add",
+                    "name": "peer-neon-lock",
+                    "model": "gemini-4-neon-medium",
+                    "workspace": "share",
+                    "brief": f"Lock test {token}",
+                },
+                cwd=cwd,
+            )
+        finally:
+            hook_done.set()
+
+    with task_runner._ledger_lock(ledger_path):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(_run_hook)
+            # While ledger lock is held, safety_hook must wait instead of reading/allowing early.
+            assert hook_done.wait(timeout=0.25) is False
+            led = task_runner.load_ledger(ledger_path)
+            led.setdefault("active_reservations", {}).pop("res-peer-neon-lock", None)
+            task_runner.save_ledger(ledger_path, led)
+
+        res = fut.result(timeout=10.0)
+
+    assert res["decision"] == "deny"
+    assert json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+
+def test_c2a_fix_strict_nested_enable_escalated_peer_and_peer_mint_cli_denied(
+    tmp_path: Path,
+) -> None:
+    """Contract: Top-level enable_escalated_peer fallback is ignored and Peer CLI mint is denied.
+
+    Defect caught: P2-07 top-level fallback enabling escalation, P2-06 Peer invoking mint-escalation-grant.
+    """
+    coord_root = tmp_path / "policy_cli_case" / "topstep-chart-app"
+    coord_root.mkdir(parents=True)
+    pol_path, _, grant_path, token, _ = _setup_escalation_fixture(
+        coord_root,
+        root_task_id="T-C2A-POL",
+        worker_name="peer-neon-pol",
+    )
+
+    # P2-07: Remove nested flag, set top-level fallback to true -> must deny
+    pol_obj = json.loads(pol_path.read_text(encoding="utf-8"))
+    pol_obj["enable_escalated_peer"] = True
+    pol_obj["roles"]["peer_escalation"].pop("enable_escalated_peer", None)
+    pol_path.write_text(json.dumps(pol_obj, indent=2), encoding="utf-8")
+
+    res_fallback = _invoke_hook_call(
+        "swarm",
+        {
+            "action": "add",
+            "name": "peer-neon-pol",
+            "model": "gemini-4-neon-medium",
+            "workspace": "share",
+            "brief": f"Fallback test {token}",
+        },
+        cwd=str(coord_root),
+    )
+    assert res_fallback["decision"] == "deny"
+    assert json.loads(grant_path.read_text(encoding="utf-8"))["consumed_at_utc"] is None
+
+    # P2-06: Peer worktree run_command containing mint-escalation-grant is unconditionally denied
+    peer_cwd = str(tmp_path / "worktrees" / "run1" / "swarm-peer-x")
+    for peer_cmd in (
+        "python harness/scripts/task_runner.py mint-escalation-grant --ledger x",
+        "python -m task_runner mint-escalation-grant",
+    ):
+        assert (
+            _invoke_hook_call("run_command", {"CommandLine": peer_cmd}, cwd=peer_cwd)["decision"]
+            == "deny"
+        )
+
+    # Coordinator mint-escalation-grant CLI and Peer git commit mentioning it remain allowed
+    assert (
+        _invoke_hook_call(
+            "run_command",
+            {"CommandLine": "python harness/scripts/task_runner.py mint-escalation-grant --ledger x"},
+            cwd=str(coord_root),
+        )["decision"]
+        == "allow"
+    )
+    assert (
+        _invoke_hook_call(
+            "run_command",
+            {"CommandLine": 'git commit -m "Fix mint-escalation-grant guard"'},
+            cwd=peer_cwd,
+        )["decision"]
+        == "allow"
+    )
+
 

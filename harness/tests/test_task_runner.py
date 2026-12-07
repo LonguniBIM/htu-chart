@@ -6043,6 +6043,7 @@ def test_mint_escalation_grant_preconditions_fail_closed_without_mutation(
         json.dumps(
             {
                 "root_task_id": "T-MINT-NEG",
+                "task_id": "T-MINT-NEG",
                 "packet_version": 1,
                 "revision_sha": "b" * 40,
                 "review_gate_status": "CHANGES_REQUESTED",
@@ -6198,9 +6199,9 @@ def test_mint_escalation_grant_preconditions_fail_closed_without_mutation(
         )
         assert ok is False and rc == 2 and led_out["active_reservations"] == {}
 
-    # 8. Non-dispatchable ledger state (NEEDS_REPLAN) fails closed without mutation
+    # 8. Non-mintable ledger states (PAUSED_BUDGET, BLOCKED, REVIEW_FROZEN_G4, etc.) fail closed
     _write_escalation_policy(pol_path, enable_escalated_peer=True)
-    readiness_replan = tmp_path / "readiness_replan.json"
+    readiness_frozen = tmp_path / "readiness_frozen.json"
     assert (
         brief_gate.main(
             [
@@ -6211,26 +6212,29 @@ def test_mint_escalation_grant_preconditions_fail_closed_without_mutation(
                 "--policy",
                 str(pol_path),
                 "--out",
-                str(readiness_replan),
+                str(readiness_frozen),
             ]
         )
         == 0
     )
-    ledger_replan = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
-    ledger_replan["state"] = "NEEDS_REPLAN"
-    task_runner.save_ledger(ledger_path, ledger_replan)
-    ok, led_out, rc, _ = task_runner.mint_escalation_grant(
-        ledger_path,
-        readiness_replan,
-        pkt,
-        "peer-neon-1",
-        reserve_usd=1.0,
-        reservation_id="r-state",
-        g4_review_path=g4_review,
-        repo_root=tmp_path,
-        policy_path=pol_path,
-    )
-    assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+    for blocked_state in ("PAUSED_BUDGET", "BLOCKED", "REVIEW_FROZEN_G4", "VERIFIED"):
+        ledger_blocked = task_runner.load_ledger(
+            ledger_path, repo_root=tmp_path, policy_path=pol_path
+        )
+        ledger_blocked["state"] = blocked_state
+        task_runner.save_ledger(ledger_path, ledger_blocked)
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness_frozen,
+            pkt,
+            "peer-neon-1",
+            reserve_usd=1.0,
+            reservation_id="r-state",
+            g4_review_path=g4_review,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
 
     grants_dir = tmp_path / "harness" / "runs" / "T-MINT-NEG" / "escalation-grants"
     assert not grants_dir.exists() or list(grants_dir.glob("*.json")) == []
@@ -6302,6 +6306,311 @@ def test_mint_escalation_grant_rolls_back_reservation_when_grant_write_fails(
     persisted = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
     assert persisted["active_reservations"] == {}
     assert all(ev["kind"] != "ESCALATION_GRANT_MINTED" for ev in persisted["events"])
+
+
+def test_c2a_fix_mint_from_needs_replan_and_consecutive_failures(tmp_path: Path) -> None:
+    """Contract: 2 consecutive G4 failures moving ledger to NEEDS_REPLAN allow grant minting
+    and transition ledger state to ACTIVE_PEER_G1 so Peer outcomes can be recorded.
+
+    Defect caught: P1-01/P1-02/P2-01/P1-05 blocking minting on real G4 failure transitions or
+    leaving ledger in a state rejected by record_peer_outcome.
+    """
+    base_sha, pkt, _ = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-C2A-REPLAN")
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+
+    readiness = tmp_path / "readiness_c2a.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-C2A-REPLAN" / "ledger.json"
+    task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-C2A-REPLAN",
+        base_sha=base_sha,
+        budget_usd=6.0,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+
+    # Simulate 2 consecutive G4 CHANGES_REQUESTED failures via _apply_candidate_failure_breakers
+    # without incrementing failed_candidates_in_packet (the codex_room_review:_record_g4_outcome path).
+    cand_sha = "c" * 40
+    with task_runner._ledger_lock(ledger_path):
+        led = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
+        led["state"] = "REVIEW_FROZEN_G4"
+        led["consecutive_failed_candidates"] = 2
+        led["failed_candidates_in_packet"] = 0
+        led["g4_invocations_by_sha"] = {cand_sha: 1}
+        led["last_g4_candidate_sha"] = cand_sha
+        task_runner._apply_candidate_failure_breakers(led)
+        task_runner.save_ledger(ledger_path, led)
+
+    assert task_runner.load_ledger(ledger_path)["state"] == "NEEDS_REPLAN"
+
+    # Real Codex G4 consolidated-review.json only binds via revision_sha + CHANGES_REQUESTED
+    g4_review = tmp_path / "harness" / "runs" / "T-C2A-REPLAN" / "g4" / "consolidated-review.json"
+    g4_review.parent.mkdir(parents=True, exist_ok=True)
+    g4_review.write_text(
+        json.dumps(
+            {
+                "revision_sha": cand_sha,
+                "review_gate_status": "CHANGES_REQUESTED",
+                "blocking_open_count": 1,
+                "consolidated_findings": [{"id": "P1-01", "blocking": True, "status": "OPEN"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ok, led_after, rc, token = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness,
+        pkt,
+        "peer-neon-c2a",
+        "gemini-4-neon-medium",
+        reserve_usd=2.0,
+        reservation_id="res-c2a-1",
+        g4_review_path=g4_review,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    assert ok is True
+    assert rc == 0
+    assert token.startswith("[ESCALATION_GRANT:T-C2A-REPLAN:grant-")
+    assert led_after["state"] == "ACTIVE_PEER_G1"
+
+    # Peer outcome recording works immediately in the post-mint state
+    outcome, led_peer, peer_rc = task_runner.record_peer_outcome(
+        ledger_path,
+        signal="BLOCKED",
+        raw_output="BLOCKED: missing prerequisite",
+        repo_root=tmp_path,
+    )
+    assert outcome == "BLOCKED" and peer_rc == 0
+    assert led_peer["state"] == "NEEDS_REPLAN"
+
+    # Owner override from INTAKE_G0 / BRIEF_GATE_G05 also transitions to ACTIVE_PEER_G1
+    for init_state, res_id in (("INTAKE_G0", "res-intake"), ("BRIEF_GATE_G05", "res-brief")):
+        with task_runner._ledger_lock(ledger_path):
+            led_s = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
+            led_s["state"] = init_state
+            task_runner.save_ledger(ledger_path, led_s)
+        ok_s, led_post, rc_s, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-c2a",
+            "gemini-4-neon-medium",
+            reserve_usd=0.5,
+            reservation_id=res_id,
+            owner_override=True,
+            owner_override_reason=f"Allow from {init_state}",
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok_s is True and rc_s == 0
+        assert led_post["state"] == "ACTIVE_PEER_G1"
+
+    # Non-mintable terminal/frozen states still fail closed
+    for blocked_state in (
+        "PAUSED_BUDGET",
+        "PAUSED_USAGE_SEMANTICS_MISMATCH",
+        "BLOCKED",
+        "BLOCKED_BRIEF",
+        "BLOCKED_AUTH",
+        "BLOCKED_INFRA",
+        "ESCALATE_TO_HUMAN",
+        "VERIFIED",
+        "REVIEW_FROZEN_G4",
+        "READY_FOR_ACCEPTANCE",
+    ):
+        with task_runner._ledger_lock(ledger_path):
+            led_b = task_runner.load_ledger(ledger_path, repo_root=tmp_path, policy_path=pol_path)
+            led_b["state"] = blocked_state
+            task_runner.save_ledger(ledger_path, led_b)
+        ok_b, led_b_after, rc_b, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-c2a",
+            "gemini-4-neon-medium",
+            reserve_usd=0.25,
+            reservation_id=f"res-{blocked_state}",
+            owner_override=True,
+            owner_override_reason="Must fail closed",
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok_b is False and rc_b == 2
+        assert f"res-{blocked_state}" not in led_b_after["active_reservations"]
+
+
+def test_c2a_fix_g4_evidence_requires_positive_packet_binding_and_cr(tmp_path: Path) -> None:
+    """Contract: Unbound G4 JSONs or non-CHANGES_REQUESTED reviews are rejected when minting.
+
+    Defect caught: P1-03/P2-02 accepting {'consolidated_findings': []} or unbound G4 JSONs.
+    """
+    base_sha, pkt, _ = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-C2A-G4")
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+    readiness = tmp_path / "readiness_g4.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+    pkt_sha = json.loads(readiness.read_text(encoding="utf-8"))["packet_sha256"]
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-C2A-G4" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-C2A-G4",
+        base_sha=base_sha,
+        budget_usd=6.0,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    led["state"] = "ACTIVE_PEER_G1"
+    led["failed_candidates_in_packet"] = 2
+    led["consecutive_failed_candidates"] = 2
+    led["last_g4_candidate_sha"] = "d" * 40
+    task_runner.save_ledger(ledger_path, led)
+
+    bad_payloads = [
+        {"consolidated_findings": []},
+        {"review_gate_status": "CHANGES_REQUESTED", "consolidated_findings": []},
+        {"root_task_id": "T-C2A-G4", "review_gate_status": "CHANGES_REQUESTED"},
+        {"revision_sha": "e" * 40, "review_gate_status": "CHANGES_REQUESTED"},
+        {
+            "root_task_id": "T-C2A-G4",
+            "task_id": "T-C2A-G4",
+            "review_gate_status": "PASSED",
+            "blocking_open_count": 0,
+        },
+    ]
+    for idx, payload in enumerate(bad_payloads):
+        g4_file = tmp_path / f"bad_g4_{idx}.json"
+        g4_file.write_text(json.dumps(payload), encoding="utf-8")
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            readiness,
+            pkt,
+            "peer-neon-g4",
+            "gemini-4-neon-medium",
+            reserve_usd=1.0,
+            reservation_id=f"res-bad-{idx}",
+            g4_review_path=g4_file,
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
+    # Positive binding via packet_sha256 + blocking_open_count >= 1 succeeds
+    good_g4 = tmp_path / "good_g4_sha.json"
+    good_g4.write_text(
+        json.dumps({"packet_sha256": pkt_sha, "blocking_open_count": 1}),
+        encoding="utf-8",
+    )
+    ok_g, led_g, rc_g, _ = task_runner.mint_escalation_grant(
+        ledger_path,
+        readiness,
+        pkt,
+        "peer-neon-g4",
+        "gemini-4-neon-medium",
+        reserve_usd=1.0,
+        reservation_id="res-good-sha",
+        g4_review_path=good_g4,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    assert ok_g is True and rc_g == 0 and "res-good-sha" in led_g["active_reservations"]
+
+
+def test_c2a_fix_readiness_requires_matching_nonempty_task_id(tmp_path: Path) -> None:
+    """Contract: readiness.json missing or empty task_id fails closed without mutation.
+
+    Defect caught: P1-04/P2-03 skipping task_id check when readiness omits task_id.
+    """
+    base_sha, pkt, _ = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-C2A-TID")
+    pol_path = tmp_path / "harness" / "model-policy.json"
+    _write_escalation_policy(pol_path, enable_escalated_peer=True)
+    readiness = tmp_path / "readiness_tid.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(pkt),
+                "--repo-root",
+                str(tmp_path),
+                "--policy",
+                str(pol_path),
+                "--out",
+                str(readiness),
+            ]
+        )
+        == 0
+    )
+    base_readiness = json.loads(readiness.read_text(encoding="utf-8"))
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-C2A-TID" / "ledger.json"
+    led = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-C2A-TID",
+        base_sha=base_sha,
+        budget_usd=6.0,
+        repo_root=tmp_path,
+        policy_path=pol_path,
+    )
+    led["state"] = "ACTIVE_PEER_G1"
+    task_runner.save_ledger(ledger_path, led)
+
+    for idx, bad_tid in enumerate((None, "", "   ", "WRONG-TASK")):
+        r_obj = dict(base_readiness)
+        if bad_tid is None:
+            r_obj.pop("task_id", None)
+        else:
+            r_obj["task_id"] = bad_tid
+        r_path = tmp_path / f"readiness_bad_tid_{idx}.json"
+        r_path.write_text(json.dumps(r_obj), encoding="utf-8")
+        ok, led_out, rc, _ = task_runner.mint_escalation_grant(
+            ledger_path,
+            r_path,
+            pkt,
+            "peer-neon-tid",
+            "gemini-4-neon-medium",
+            reserve_usd=1.0,
+            reservation_id=f"res-tid-{idx}",
+            owner_override=True,
+            owner_override_reason="Test task_id check",
+            repo_root=tmp_path,
+            policy_path=pol_path,
+        )
+        assert ok is False and rc == 2 and led_out["active_reservations"] == {}
+
 
 
 
