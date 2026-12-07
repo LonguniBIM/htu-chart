@@ -933,7 +933,7 @@ def _check_git_push_receipt_gate(base_cwd: Path) -> dict[str, str]:
                 continue
             if not isinstance(data, dict):
                 continue
-            verdict = str(data.get("verdict") or "").strip().upper()
+            verdict = str(data.get("conclusion") or data.get("verdict") or "").strip().upper()
             cand_sha = str(
                 data.get("candidate_sha") or data.get("revision_sha") or ""
             ).strip().lower()

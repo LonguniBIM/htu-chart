@@ -1651,17 +1651,27 @@ def test_hook_git_push_requires_verified_receipt_for_product_code_commits(tmp_pa
     assert res_denied["decision"] == "deny"
     assert "VERIFIED" in res_denied.get("reason", "")
 
-    # 3. Once a matching VERIFIED receipt.json exists for HEAD, git push is ALLOWED
+    # 3. Once a matching VERIFIED receipt.json (using canonical receipt.py 'conclusion' key) exists, git push is ALLOWED
     run_dir = repo / "harness" / "runs" / "task-001"
     run_dir.mkdir(parents=True)
     (run_dir / "receipt.json").write_text(
-        json.dumps({"verdict": "VERIFIED", "candidate_sha": head_sha}),
+        json.dumps({"conclusion": "VERIFIED", "candidate_sha": head_sha}),
         encoding="utf-8",
     )
     res_ok = _invoke_hook_call(
         "run_command", {"CommandLine": "git push origin main"}, cwd=str(repo)
     )
     assert res_ok["decision"] == "allow"
+
+    # 4. Legacy 'verdict' key remains accepted for backward compatibility
+    (run_dir / "receipt.json").write_text(
+        json.dumps({"verdict": "VERIFIED", "candidate_sha": head_sha}),
+        encoding="utf-8",
+    )
+    res_legacy_ok = _invoke_hook_call(
+        "run_command", {"CommandLine": "git push origin main"}, cwd=str(repo)
+    )
+    assert res_legacy_ok["decision"] == "allow"
 
 
 
