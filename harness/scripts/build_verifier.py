@@ -47,6 +47,68 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed")
 PYTEST_ZERO_RE = re.compile(r"(?:collected\s+0\s+items|no\s+tests\s+ran)", re.IGNORECASE)
+DEFAULT_STEP_TIMEOUT_SEC = 240.0
+DEFAULT_TOTAL_TIMEOUT_SEC = 600.0
+
+CORE_HARNESS_GUARD_TESTS: tuple[str, ...] = (
+    "harness/tests/test_arch_check.py",
+    "harness/tests/test_brief_gate.py",
+    "harness/tests/test_safety_hook.py",
+    "harness/tests/test_verify_app.py",
+)
+
+
+def _changed_files_for_commit(root: Path, commit_sha: str | None) -> list[str] | None:
+    """Return normalized repo-relative paths modified by commit_sha, or None if unavailable."""
+    if not commit_sha:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return [
+        ln.strip().replace("\\", "/")
+        for ln in proc.stdout.splitlines()
+        if ln.strip()
+    ]
+
+
+def _select_harness_pytest_targets(
+    target_root: Path,
+    changed_files: list[str] | None,
+    *,
+    force_full: bool = False,
+) -> list[str]:
+    """Run full harness/tests when harness/.agents changed, else core guard suite (~41s vs ~13m)."""
+    if force_full or changed_files is None:
+        return ["harness/tests"]
+    if not all((target_root / rel).is_file() for rel in CORE_HARNESS_GUARD_TESTS):
+        return ["harness/tests"]
+    touches_harness = any(
+        p.startswith(("harness/", ".agents/")) or p == "AGENTS.md"
+        for p in changed_files
+    )
+    if touches_harness:
+        return ["harness/tests"]
+    return list(CORE_HARNESS_GUARD_TESTS)
+
+
+def _resolve_research_venv_python(root: Path) -> Path | None:
+    env_venv = os.environ.get("BT7H_RESEARCH_VENV", "").strip()
+    candidates: list[Path] = []
+    if env_venv:
+        base = Path(env_venv)
+        candidates.extend([base / "Scripts" / "python.exe", base / "bin" / "python"])
+    sibling = root.parent / "bt7h-research-venv"
+    candidates.extend([sibling / "Scripts" / "python.exe", sibling / "bin" / "python"])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
 
 
 def _validate_vitest_report(report_path: Path) -> tuple[bool, str, dict[str, int] | None]:
@@ -513,10 +575,11 @@ def run_verifier(
     phase: int = 0,
     strict_clean: bool = False,
     *,
-    step_timeout_sec: float = 180.0,
-    total_timeout_sec: float = 420.0,
+    step_timeout_sec: float = DEFAULT_STEP_TIMEOUT_SEC,
+    total_timeout_sec: float = DEFAULT_TOTAL_TIMEOUT_SEC,
     commit_sha: str | None = None,
     frozen_dir: Path | None = None,
+    full_harness_tests: bool = False,
 ) -> dict[str, Any]:
     """Execute all deterministic verification gates on ``root`` or frozen ``commit_sha``."""
     root = root.resolve()
@@ -669,10 +732,16 @@ def run_verifier(
         )
 
         pytest_cmd = _resolve_tool("pytest", python_module="pytest")
+        changed_files = _changed_files_for_commit(root, resolved_sha) if commit_sha else None
+        harness_pytest_targets = _select_harness_pytest_targets(
+            target_root,
+            changed_files,
+            force_full=full_harness_tests,
+        )
         steps.append(
             _run_step(
                 "harness_pytest",
-                [*pytest_cmd, "harness/tests", "-q"],
+                [*pytest_cmd, *harness_pytest_targets, "-q"],
                 cwd=target_root,
                 check_pytest=True,
                 step_timeout_sec=step_timeout_sec,
@@ -680,6 +749,27 @@ def run_verifier(
                 env=isolated_env,
             )
         )
+
+        if (
+            changed_files is not None
+            and any(p.startswith("research/") for p in changed_files)
+            and (target_root / "research" / "tests").is_dir()
+        ):
+            research_python = _resolve_research_venv_python(root)
+            if research_python is not None:
+                research_env = dict(isolated_env) if isolated_env is not None else dict(os.environ)
+                research_env["POLARS_MAX_THREADS"] = "2"
+                steps.append(
+                    _run_step(
+                        "research_pytest",
+                        [str(research_python), "-m", "pytest", "research/tests", "-q"],
+                        cwd=target_root,
+                        check_pytest=True,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        env=research_env,
+                    )
+                )
 
         backend_dir = target_root / "backend"
         if (backend_dir / "pyproject.toml").is_file():
@@ -872,8 +962,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--phase", type=int, default=0, choices=range(0, 7))
     parser.add_argument("--strict-clean", action="store_true")
     parser.add_argument("--commit", type=str, default=None, help="Verify an immutable commit archive instead of worktree.")
-    parser.add_argument("--step-timeout", type=float, default=180.0, help="Per-step timeout in seconds. Default: 180.")
-    parser.add_argument("--total-timeout", type=float, default=420.0, help="Total verifier timeout in seconds. Default: 420.")
+    parser.add_argument("--step-timeout", type=float, default=DEFAULT_STEP_TIMEOUT_SEC, help="Per-step timeout in seconds. Default: 240.")
+    parser.add_argument("--total-timeout", type=float, default=DEFAULT_TOTAL_TIMEOUT_SEC, help="Total verifier timeout in seconds. Default: 600.")
+    parser.add_argument("--full-harness-tests", action="store_true", help="Force full harness/tests suite even when commit does not touch harness/.")
     parser.add_argument("--out", type=Path, default=None, help="Optional JSON output file.")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout.")
     return parser
@@ -890,6 +981,7 @@ def main(argv: list[str] | None = None) -> int:
         total_timeout_sec=args.total_timeout,
         commit_sha=args.commit,
         frozen_dir=frozen_dir,
+        full_harness_tests=args.full_harness_tests,
     )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

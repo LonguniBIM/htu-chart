@@ -538,3 +538,35 @@ def test_build_verifier_commit_blocks_when_backend_venv_missing_without_invoking
     assert suite_step["status"] == "BLOCKED"
     assert suite_step["exit_code"] == 2
     assert "frozen" in suite_step["summary"].lower()
+
+
+def test_select_harness_pytest_targets_scope_aware(tmp_path: Path) -> None:
+    """Scope-aware selection runs core guards for product commits and full suite for harness commits."""
+    for rel in build_verifier.CORE_HARNESS_GUARD_TESTS:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+
+    # Non-harness commit -> core guard subset only
+    assert build_verifier._select_harness_pytest_targets(
+        tmp_path,
+        ["research/ml/cusum_s05.py", "backend/app/engine/calc.py"],
+    ) == list(build_verifier.CORE_HARNESS_GUARD_TESTS)
+
+    # Harness or .agents or AGENTS.md commit -> full harness/tests
+    assert build_verifier._select_harness_pytest_targets(
+        tmp_path,
+        ["harness/scripts/build_verifier.py"],
+    ) == ["harness/tests"]
+    assert build_verifier._select_harness_pytest_targets(
+        tmp_path,
+        ["AGENTS.md"],
+    ) == ["harness/tests"]
+
+    # force_full overrides scope selection
+    assert build_verifier._select_harness_pytest_targets(
+        tmp_path,
+        ["research/ml/cusum_s05.py"],
+        force_full=True,
+    ) == ["harness/tests"]
+
