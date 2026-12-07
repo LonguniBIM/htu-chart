@@ -6,6 +6,7 @@ import argparse
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from harness.scripts import brief_gate, receipt
@@ -1204,6 +1205,154 @@ def test_g4_fix4_multi_directive_markdown_dimension_label_no_reason_borrowing(
         )
         == []
     )
+
+
+def test_g4_fix5_linear_markdown_label_strip_no_redos(tmp_path: Path) -> None:
+    """P1-001 & P2-001: Linear label stripping handles compound Markdown labels without ReDoS."""
+    base_sha = _init_git_repo(
+        tmp_path,
+        extra_files={
+            "backend/app/ws_hub.py": "def ping() -> int:\n    return 1\n",
+            "backend/app/session_calendar.py": "def cal() -> int:\n    return 1\n",
+        },
+    )
+    both_flags = {
+        "touches_persistence": False,
+        "touches_concurrency_or_ws": True,
+        "touches_session_calendar": True,
+    }
+    all_flags = {
+        "touches_persistence": True,
+        "touches_concurrency_or_ws": True,
+        "touches_session_calendar": True,
+    }
+    header = (
+        "| Input / State Class | Required Observable Outcome | Permitted Side Effects | "
+        "Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+        "| :--- | :--- | :--- | :--- | :--- |\n"
+    )
+    generic_row = "| Generic check | Returns OK | None | Preserves state | test_basic |\n"
+
+    # 1. P1-001: Compound Markdown label **Session**-**Calendar** must not leak '**Session**-'
+    compound_note = (
+        "Concurrency NOT_APPLICABLE: ---; "
+        "**Session**-**Calendar** NOT_APPLICABLE: No time buckets."
+    )
+    errors = brief_gate._validate_boundary_failure_matrix(
+        f"{header}{generic_row}{compound_note}\n",
+        both_flags,
+    )
+    assert errors, f"Expected rejection for compound Markdown label note {compound_note!r}"
+    assert any("NOT_APPLICABLE" in err for err in errors)
+    assert brief_gate._extract_not_applicable_reasons(compound_note) == [
+        "---",
+        "No time buckets.",
+    ]
+
+    for bad_variant in (
+        "Concurrency NOT_APPLICABLE: ---; **Persistence** / **Concurrency** NOT_APPLICABLE: No state.",
+        "Concurrency NOT_APPLICABLE: ---; _Session_-_Calendar_ NOT_APPLICABLE: No time buckets.",
+        "Concurrency NOT_APPLICABLE: ---; __Session_Calendar__ NOT_APPLICABLE: No time buckets.",
+        "Concurrency NOT_APPLICABLE: ---; **Storage** & **DB** NOT_APPLICABLE: No disk.",
+    ):
+        variant_errs = brief_gate._validate_boundary_failure_matrix(
+            f"{header}{generic_row}{bad_variant}\n",
+            all_flags,
+        )
+        assert variant_errs, f"Expected rejection for {bad_variant!r}"
+        assert any("NOT_APPLICABLE" in err for err in variant_errs)
+
+    p_compound = tmp_path / "p_g4_fix5_compound.md"
+    p_compound.write_text(
+        _render_packet(
+            base_sha,
+            risk_tags="concurrency, session_calendar",
+            owned_lines=[
+                "  - `backend/app/ws_hub.py` (modify)",
+                "  - `backend/app/session_calendar.py` (modify)",
+            ],
+            extra_sections=(
+                "\n### Atomicity / Rollback / Concurrency Contract\n"
+                "Single-writer lock protects state.\n"
+                "### Session Calendar Contract\n"
+                "Use America/New_York 18:00 Globex boundary (R05).\n"
+                "### Boundary & Failure Matrix\n"
+                f"{header}{generic_row}{compound_note}\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    res_compound = brief_gate.validate_brief(p_compound, repo_root=tmp_path)
+    assert res_compound["status"] == "NEEDS_REPLAN"
+    assert any("NOT_APPLICABLE" in err for err in res_compound["errors"])
+
+    # 2. Valid _Calendar_ / __Calendar__ labels pass cleanly (including note_covered matching)
+    for italic_label in ("_Calendar_", "__Calendar__"):
+        valid_note = (
+            "Concurrency NOT_APPLICABLE: Pure sync helper without shared state; "
+            f"{italic_label} NOT_APPLICABLE: No date bucketing needed."
+        )
+        assert (
+            brief_gate._validate_boundary_failure_matrix(
+                f"{header}{generic_row}{valid_note}\n",
+                both_flags,
+            )
+            == []
+        )
+        p_valid = tmp_path / f"p_g4_fix5_{italic_label.strip('_').lower()}_{len(italic_label)}.md"
+        p_valid.write_text(
+            _render_packet(
+                base_sha,
+                risk_tags="concurrency, session_calendar",
+                owned_lines=[
+                    "  - `backend/app/ws_hub.py` (modify)",
+                    "  - `backend/app/session_calendar.py` (modify)",
+                ],
+                extra_sections=(
+                    "\n### Atomicity / Rollback / Concurrency Contract\n"
+                    "Single-writer lock protects state.\n"
+                    "### Session Calendar Contract\n"
+                    "Use America/New_York 18:00 Globex boundary (R05).\n"
+                    "### Boundary & Failure Matrix\n"
+                    f"{header}{generic_row}{valid_note}\n"
+                ),
+            ),
+            encoding="utf-8",
+        )
+        res_valid = brief_gate.validate_brief(p_valid, repo_root=tmp_path)
+        assert res_valid["status"] == "VALID", f"Expected VALID for {italic_label!r}, got {res_valid}"
+
+    # Valid reason ending with a risk keyword before ';' must not be truncated
+    lock_note = (
+        "Concurrency NOT_APPLICABLE: No shared lock; "
+        "**Calendar** NOT_APPLICABLE: No date bucketing needed."
+    )
+    assert brief_gate._extract_not_applicable_reasons(lock_note) == [
+        "No shared lock",
+        "No date bucketing needed.",
+    ]
+    assert (
+        brief_gate._validate_boundary_failure_matrix(
+            f"{header}{generic_row}{lock_note}\n",
+            both_flags,
+        )
+        == []
+    )
+
+    # 3. P2-001: Linear O(n) execution immune to ReDoS backtracking on 4000+ '*' inputs
+    assert not hasattr(brief_gate, "MATRIX_NEXT_DIRECTIVE_PREFIX_RE")
+    for adversarial in (
+        "Concurrency NOT_APPLICABLE: " + "*" * 4000 + "!; NOT_APPLICABLE: valid reason.",
+        "Concurrency NOT_APPLICABLE: " + "*" * 10000 + " **Calendar** NOT_APPLICABLE: valid reason.",
+        "Concurrency NOT_APPLICABLE: " + "_*" * 5000 + "!; **Session**-**Calendar** NOT_APPLICABLE: valid reason.",
+    ):
+        t0 = time.perf_counter()
+        extracted = brief_gate._extract_not_applicable_reasons(adversarial)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, f"Linear strip took {elapsed:.3f}s (>= 0.5s)"
+        assert not brief_gate._is_valid_not_applicable_text(adversarial)
+        assert len(extracted) == 2
+
 
 
 

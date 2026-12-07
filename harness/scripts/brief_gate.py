@@ -61,35 +61,55 @@ MATRIX_TBD_TODO_RE = re.compile(r"\b(?:TBD|TODO)\b", re.IGNORECASE)
 MATRIX_NA_RE = re.compile(r"\bN\s*/\s*A\b", re.IGNORECASE)
 MATRIX_NOT_APPLICABLE_RE = re.compile(r"\bNOT_APPLICABLE\b", re.IGNORECASE)
 MATRIX_NOT_APPLICABLE_COLON_RE = re.compile(r"\s*:")
-MATRIX_NEXT_DIRECTIVE_PREFIX_RE = re.compile(
-    r"(?:"
-    r"(?:(?:(?<![A-Za-z0-9_])|(?<=[*_~`]))"
-    r"(?:touches_persistence|persistence|touches_concurrency_or_ws|concurrency|"
-    r"websocket|ws|touches_session_calendar|session[_\s-]*calendar|session|calendar)"
-    r"(?:(?![A-Za-z0-9_])|(?=[*_~`]))"
-    r"|[/&`*_~])"
-    r"[\s`*_~]*)+$",
-    re.IGNORECASE,
+_DIRECTIVE_LABEL_WORDS = frozenset(
+    {
+        "touches_persistence",
+        "persistence",
+        "touches_concurrency_or_ws",
+        "concurrency",
+        "websocket",
+        "ws",
+        "touches_session_calendar",
+        "session_calendar",
+        "session-calendar",
+        "session",
+        "calendar",
+        "globex",
+        "storage",
+        "db",
+        "sqlite",
+        "parquet",
+        "ledger",
+        "outbox",
+        "async",
+        "lock",
+        "race",
+    }
 )
+_TRAILING_CLAUSE_OPENERS = frozenset("([|")
+_MARKDOWN_WRAPPERS = frozenset("*_`~")
+_LABEL_SEPARATORS = frozenset("-/&,:;")
 MATRIX_RISK_KEYWORDS: dict[str, re.Pattern[str]] = {
     "touches_persistence": re.compile(
-        r"\b(touches_persistence|persistence|persist(?:ent|ed|s)?|atomic(?:ity)?|rollback|"
-        r"fsync|os\.replace|ledger|storage|sqlite|duckdb|parquet|outbox|disk|crash|"
-        r"corrupt(?:ion|ed)?|mutation|mutat(?:e|ing)|reservation|counter|write-once|"
-        r"save|flush|serializ(?:e|ation))\b",
+        r"(?<![A-Za-z0-9])(touches_persistence|persistence|persist(?:ent|ed|s)?|"
+        r"atomic(?:ity)?|rollback|fsync|os\.replace|ledger|storage|sqlite|duckdb|"
+        r"parquet|outbox|disk|crash|corrupt(?:ion|ed)?|mutation|mutat(?:e|ing)|"
+        r"reservation|counter|write-once|save|flush|serializ(?:e|ation))(?![A-Za-z0-9])",
         re.IGNORECASE,
     ),
     "touches_concurrency_or_ws": re.compile(
-        r"\b(touches_concurrency_or_ws|concurren(?:cy|t)|lock(?:ed|ing|s)?|race|"
-        r"websocket|ws|signalr|hub|broadcaster|async(?:io)?|thread(?:ing|s)?|"
-        r"reentr(?:ant|ancy)|deadlock|parallel|in-flight|timeout|watchdog|"
-        r"cancel(?:lation|led)?|reconnect|backpressure|queue|swarm|dispatch)\b",
+        r"(?<![A-Za-z0-9])(touches_concurrency_or_ws|concurren(?:cy|t)|"
+        r"lock(?:ed|ing|s)?|race|websocket|ws|signalr|hub|broadcaster|"
+        r"async(?:io)?|thread(?:ing|s)?|reentr(?:ant|ancy)|deadlock|parallel|"
+        r"in-flight|timeout|watchdog|cancel(?:lation|led)?|reconnect|"
+        r"backpressure|queue|swarm|dispatch)(?![A-Za-z0-9])",
         re.IGNORECASE,
     ),
     "touches_session_calendar": re.compile(
-        r"\b(touches_session_calendar|session[_\s-]*calendar|session|calendar|"
-        r"globex|rth|eth|new_york|america/new_york|18:00|09:30|16:00|dst|"
-        r"timezone|tz|holiday|boundary|rollover|bar[_\s-]*aggregation|vwap|utc)\b",
+        r"(?<![A-Za-z0-9])(touches_session_calendar|session[_\s-]*calendar|"
+        r"session|calendar|globex|rth|eth|new_york|america/new_york|18:00|"
+        r"09:30|16:00|dst|timezone|tz|holiday|boundary|rollover|"
+        r"bar[_\s-]*aggregation|vwap|utc)(?![A-Za-z0-9])",
         re.IGNORECASE,
     ),
 }
@@ -692,6 +712,53 @@ def _is_placeholder_cell(cell: str) -> bool:
     return _find_placeholder_error(cell) is not None
 
 
+def _strip_trailing_directive_label(segment: str) -> str:
+    """Strip trailing risk-dimension directive labels and Markdown wrappers in O(n) time."""
+    end = len(segment)
+    while end > 0 and (segment[end - 1].isspace() or segment[end - 1] in _TRAILING_CLAUSE_OPENERS):
+        end -= 1
+
+    checkpoint = end
+    while end > 0:
+        cursor = end
+        saw_semicolon = False
+        while cursor > 0:
+            ch = segment[cursor - 1]
+            if ch.isspace() or ch in _MARKDOWN_WRAPPERS or ch in _LABEL_SEPARATORS:
+                if ch == ";":
+                    saw_semicolon = True
+                    cursor -= 1
+                    while cursor > 0 and (segment[cursor - 1].isspace() or segment[cursor - 1] == ";"):
+                        cursor -= 1
+                    break
+                cursor -= 1
+            else:
+                break
+
+        if saw_semicolon:
+            checkpoint = cursor
+            break
+
+        word_end = cursor
+        while cursor > 0 and (segment[cursor - 1].isalnum() or segment[cursor - 1] == "_"):
+            cursor -= 1
+
+        if cursor == word_end:
+            break
+
+        token = segment[cursor:word_end].strip("_").lower()
+        if token not in _DIRECTIVE_LABEL_WORDS:
+            break
+
+        while cursor > 0 and segment[cursor - 1] in _MARKDOWN_WRAPPERS:
+            cursor -= 1
+
+        end = cursor
+        checkpoint = cursor
+
+    return segment[:checkpoint]
+
+
 def _extract_not_applicable_reasons(text: str) -> list[str | None]:
     """Extract each NOT_APPLICABLE directive's own reason without borrowing later directives."""
     matches = list(MATRIX_NOT_APPLICABLE_RE.finditer(text))
@@ -708,9 +775,8 @@ def _extract_not_applicable_reasons(text: str) -> list[str | None]:
             if re.match(r"^[\s`]*[;|,]", raw_seg):
                 reasons.append("")
                 continue
-            seg = re.sub(r"[\s(\[`*_~]+$", "", raw_seg)
-            seg = MATRIX_NEXT_DIRECTIVE_PREFIX_RE.sub("", seg)
-            seg = re.sub(r"[\s;,|`]+$", "", seg)
+            seg = _strip_trailing_directive_label(raw_seg)
+            seg = seg.rstrip(" \t\r\n;,|")
             reason = _strip_backticks(seg).strip()
         else:
             reason = _strip_backticks(raw_seg).strip()
