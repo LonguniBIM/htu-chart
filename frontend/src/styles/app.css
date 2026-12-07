@@ -1979,6 +1979,10 @@ body,
   transform: translateX(-50%);
   z-index: 11;
   pointer-events: none;
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   display: inline-flex;
   align-items: center;
   justify-content: center;

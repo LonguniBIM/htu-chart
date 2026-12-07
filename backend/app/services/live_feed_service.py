@@ -2052,6 +2052,7 @@ class LiveFeedService:
                     skip_if_source_complete_key=skip_if_source_complete_key,
                 )
             )
+            self._ensure_generation(expected_gen)
             if increment_heal_seq and c_state is not None:
                 c_state.coverage_heal_seq += 1
 
@@ -2727,6 +2728,7 @@ class LiveFeedService:
         expected_gen: int,
     ) -> None:
         """Heal stale closed-maintenance CORRUPTED HTF intervals and phantom gap buckets."""
+        self._ensure_generation(expected_gen)
         cov_htf_post = await self._sqlite.get_coverage_intervals(key_htf)
         self._ensure_generation(expected_gen)
         for iv in cov_htf_post:
@@ -2748,7 +2750,9 @@ class LiveFeedService:
                     increment_heal_seq=True,
                     heal_existing=True,
                 )
+                self._ensure_generation(expected_gen)
                 self._clear_healed_gap_buckets(c_state, htf, iv.start_ts, iv.end_ts)
+        self._ensure_generation(expected_gen)
         for gap_b in list(c_state.unhealed_gap_buckets.get(htf) or ()):
             _, gap_b_end = bucket_bounds(gap_b, htf, root_symbol=c_state.root_symbol)
             if gap_b >= covered_start_utc and not has_open_session_in_range(

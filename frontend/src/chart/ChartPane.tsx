@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   CandlestickSeries,
   ColorType,
@@ -506,6 +514,28 @@ function isTimeScaleScrolledAwayFromRight(
   return false;
 }
 
+function computeClampedFutureBadgeX(
+  pointX: number,
+  label: string,
+  leftWidth: number,
+  plotWidth: number,
+  badgeEl: HTMLDivElement | null,
+): number {
+  const effPlotWidth = Math.max(1, plotWidth);
+  const measuredWidth =
+    badgeEl !== null && Number.isFinite(badgeEl.offsetWidth) && badgeEl.offsetWidth > 0
+      ? badgeEl.offsetWidth
+      : 0;
+  const estimatedWidth = Math.max(64, Math.ceil(label.length * 7.2 + 20));
+  const badgeWidth = Math.max(measuredWidth, estimatedWidth);
+  const halfWidth = Math.min(effPlotWidth / 2, Math.ceil(badgeWidth / 2) + 2);
+  const clampedPlotX = Math.min(
+    Math.max(pointX, halfWidth),
+    Math.max(halfWidth, effPlotWidth - halfWidth),
+  );
+  return Math.round(leftWidth + clampedPlotX);
+}
+
 function getLeftPriceScaleWidth(chart: IChartApi | null | undefined): number {
   if (chart === null || chart === undefined || typeof chart.priceScale !== "function") {
     return 0;
@@ -643,8 +673,12 @@ export function ChartPane({
     height: 400,
   });
   const [showScrollToRecent, setShowScrollToRecent] = useState(false);
+  const futureBadgeRef = useRef<HTMLDivElement | null>(null);
   const [futureCrosshairBadge, setFutureCrosshairBadge] = useState<{
     x: number;
+    pointX: number;
+    leftWidth: number;
+    plotWidth: number;
     label: string;
   } | null>(null);
   const [plotInsets, setPlotInsets] = useState<{
@@ -1065,6 +1099,31 @@ export function ChartPane({
     setShowScrollToRecent((prev) => (prev === next ? prev : next));
   }, []);
 
+  useLayoutEffect(() => {
+    const el = futureBadgeRef.current;
+    if (el === null || futureCrosshairBadge === null) {
+      return;
+    }
+    const actualWidth = el.offsetWidth;
+    if (!Number.isFinite(actualWidth) || actualWidth <= 0) {
+      return;
+    }
+    const effPlotWidth = Math.max(1, futureCrosshairBadge.plotWidth);
+    const halfActual = Math.min(effPlotWidth / 2, Math.ceil(actualWidth / 2) + 2);
+    const clampedPlotX = Math.min(
+      Math.max(futureCrosshairBadge.pointX, halfActual),
+      Math.max(halfActual, effPlotWidth - halfActual),
+    );
+    const nextX = Math.round(futureCrosshairBadge.leftWidth + clampedPlotX);
+    if (nextX !== futureCrosshairBadge.x) {
+      setFutureCrosshairBadge((prev) =>
+        prev !== null && prev.label === futureCrosshairBadge.label
+          ? { ...prev, x: nextX }
+          : prev,
+      );
+    }
+  }, [futureCrosshairBadge]);
+
   const applyLiveBarUpdate = useCallback((bar: OhlcvBar) => {
     if (lastFullBarTimeRef.current !== null && bar.time < lastFullBarTimeRef.current) {
       return;
@@ -1328,16 +1387,28 @@ export function ChartPane({
               chartSettingsRef.current,
             );
             const effPlotWidth = plotWidth > 0 ? plotWidth : Math.max(container.clientWidth, 240);
-            const edgePad = Math.min(48, Math.max(0, effPlotWidth / 2));
-            const clampedPlotX = Math.min(
-              Math.max(param.point.x, edgePad),
-              Math.max(edgePad, effPlotWidth - edgePad),
+            const clampedX = computeClampedFutureBadgeX(
+              param.point.x,
+              label,
+              leftWidth,
+              effPlotWidth,
+              futureBadgeRef.current,
             );
-            const clampedX = Math.round(leftWidth + clampedPlotX);
             setFutureCrosshairBadge((prev) =>
-              prev !== null && prev.x === clampedX && prev.label === label
+              prev !== null &&
+              prev.x === clampedX &&
+              prev.pointX === param.point!.x &&
+              prev.leftWidth === leftWidth &&
+              prev.plotWidth === effPlotWidth &&
+              prev.label === label
                 ? prev
-                : { x: clampedX, label },
+                : {
+                    x: clampedX,
+                    pointX: param.point!.x,
+                    leftWidth,
+                    plotWidth: effPlotWidth,
+                    label,
+                  },
             );
           } else {
             setFutureCrosshairBadge((prev) => (prev === null ? prev : null));
@@ -4344,10 +4415,12 @@ export function ChartPane({
         )}
         {futureCrosshairBadge !== null && (
           <div
+            ref={futureBadgeRef}
             className="chart-pane__future-time-badge"
             style={{
               left: `${futureCrosshairBadge.x}px`,
               height: `${Math.max(18, plotInsets.timeAxisHeight - 4)}px`,
+              maxWidth: `${Math.max(0, Math.floor(futureCrosshairBadge.plotWidth))}px`,
             }}
           >
             {futureCrosshairBadge.label}

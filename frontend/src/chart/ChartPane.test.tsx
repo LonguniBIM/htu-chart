@@ -29,7 +29,6 @@ import {
   DEFAULT_CHART_SETTINGS,
   clampLookbackDaysForTimeframe,
   cloneChartSettings,
-  formatChartTimestamp,
   resolveEffectiveLookbackDays,
   useChartSettingsStore,
 } from "./chartSettingsStore";
@@ -7255,9 +7254,17 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(scrollBtn.getAttribute("title")).toBe("Scroll to the most recent bar (Alt+Shift+→)");
     expect(scrollBtn.textContent).toBe("»");
 
-    // Clicking calls scrollToRealTime() and hides the button.
+    // Clicking calls scrollToRealTime(), and when timeScale returns to right edge it hides the button.
+    scrollToRealTimeMock.mockImplementation(() => {
+      scrollPositionMock.mockReturnValue(0);
+    });
     fireEvent.click(scrollBtn);
     expect(scrollToRealTimeMock).toHaveBeenCalledTimes(1);
+    act(() => {
+      for (const h of visibleRangeHandlers) {
+        h({ from: t0 + 300, to: t0 + 900 });
+      }
+    });
     expect(screen.queryByRole("button", { name: "Scroll to the most recent bar" })).toBeNull();
 
     // Fallback when scrollPosition() is unavailable: logicalRange.to < bars.length - 1 shows button.
@@ -7279,13 +7286,21 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     });
     expect(scrollToRealTimeMock).toHaveBeenCalledTimes(1);
 
-    // Alt+Shift+ArrowRight on active pane calls scrollToRealTime().
+    // Alt+Shift+ArrowRight on active pane calls scrollToRealTime(), and range update at right edge hides button.
+    scrollToRealTimeMock.mockImplementation(() => {
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 0, to: 3 });
+    });
     fireEvent.keyDown(window, {
       key: "ArrowRight",
       altKey: true,
       shiftKey: true,
     });
     expect(scrollToRealTimeMock).toHaveBeenCalledTimes(2);
+    act(() => {
+      for (const h of visibleLogicalRangeHandlers) {
+        h({ from: 0, to: 3 });
+      }
+    });
     expect(screen.queryByRole("button", { name: "Scroll to the most recent bar" })).toBeNull();
 
     // Inactive pane ignores Alt+Shift+ArrowRight.
@@ -7341,12 +7356,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     });
 
     // Logical indices: 0->x=100, 1->x=130, 2->x=160 (last bar t0+600).
-    // Hovering at x=220 (logical=4, i.e., 2 bars = 600s after t0+600 -> t0+1200).
-    const futureTime = t0 + 1200;
-    const expectedLabel = formatChartTimestamp(
-      futureTime as never,
-      useChartSettingsStore.getState().settings,
-    );
+    // Hovering at x=220 (logical=4, i.e., 2 bars = 600s after t0+600 -> 1700001200 = 2023-11-14 17:33 NY).
     act(() => {
       for (const h of crosshairMoveHandlers) {
         h({ point: { x: 220, y: 80 }, time: undefined, seriesData: new Map() });
@@ -7354,36 +7364,55 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     });
     const badge = container.querySelector(".chart-pane__future-time-badge") as HTMLElement | null;
     expect(badge).not.toBeNull();
-    expect(badge?.textContent).toBe(expectedLabel);
+    expect(badge?.textContent).toBe("2023-11-14 17:33");
     expect(badge?.style.left).toBe("220px");
 
-    // Settings updates (e.g., 12h clock) are reflected identically via formatChartTimestamp.
+    // Long formatted label (day-of-week + seconds + 12h AM/PM) updates text and clamps inside [0, 530].
     const nextSettings = cloneChartSettings(useChartSettingsStore.getState().settings);
     nextSettings.scales.timeHoursFormat = "12h";
+    nextSettings.scales.dayOfWeekOnLabels = true;
+    nextSettings.scales.showSeconds = true;
     act(() => {
       useChartSettingsStore.getState().updateSettings(nextSettings);
     });
-    const expected12hLabel = formatChartTimestamp(futureTime as never, nextSettings);
     act(() => {
       for (const h of crosshairMoveHandlers) {
         h({ point: { x: 220, y: 80 }, time: undefined, seriesData: new Map() });
       }
     });
-    expect(container.querySelector(".chart-pane__future-time-badge")?.textContent).toBe(
-      expected12hLabel,
-    );
-
-    // Hovering near the right plot edge clamps left within plot width (530 - 48 = 482px).
-    act(() => {
-      for (const h of crosshairMoveHandlers) {
-        h({ point: { x: 525, y: 80 }, time: undefined, seriesData: new Map() });
-      }
-    });
-    const clampedBadge = container.querySelector(
+    const longBadge = container.querySelector(
       ".chart-pane__future-time-badge",
     ) as HTMLElement | null;
-    expect(clampedBadge).not.toBeNull();
-    expect(Number.parseFloat(clampedBadge!.style.left)).toBeLessThanOrEqual(482);
+    expect(longBadge?.textContent).toBe("Tue 2023-11-14 05:33:20 PM");
+
+    // Hovering near the right plot edge with a wide 220px badge clamps both edges strictly inside [0, 530].
+    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
+      configurable: true,
+      get() {
+        return this.classList?.contains("chart-pane__future-time-badge") ? 220 : 0;
+      },
+    });
+    try {
+      act(() => {
+        for (const h of crosshairMoveHandlers) {
+          h({ point: { x: 525, y: 80 }, time: undefined, seriesData: new Map() });
+        }
+      });
+      const clampedBadge = container.querySelector(
+        ".chart-pane__future-time-badge",
+      ) as HTMLElement | null;
+      expect(clampedBadge).not.toBeNull();
+      const clampedLeft = Number.parseFloat(clampedBadge!.style.left);
+      expect(clampedLeft - 110).toBeGreaterThanOrEqual(0);
+      expect(clampedLeft + 110).toBeLessThanOrEqual(530);
+    } finally {
+      if (origOffsetWidth !== undefined) {
+        Object.defineProperty(HTMLElement.prototype, "offsetWidth", origOffsetWidth);
+      } else {
+        delete (HTMLElement.prototype as { offsetWidth?: number }).offsetWidth;
+      }
+    }
 
     // Moving onto an existing bar (param.time defined) hides the badge immediately.
     act(() => {
