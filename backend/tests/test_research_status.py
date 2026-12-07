@@ -1085,7 +1085,9 @@ async def test_scope_derivation_ignores_inspected_oct_dec_and_filters_live_mode(
             "('camp_bt7h_oos_2027q1', 'run_0', 'oct_other', 'CHAMPION_PURE_135M', "
             "'other', TRUE, ?, 'FILLED', 50.0, ?), "
             "('camp_bt7h_oos_2027q1', 'run_live', 'live_1', 'CHAMPION_PURE_135M', "
-            "'topstepx', TRUE, ?, 'FILLED', 50.0, ?)",
+            "'topstepx', TRUE, ?, 'FILLED', 50.0, ?), "
+            "('camp_bt7h_oos_2027q1', 'run_ns', 'ns_other', 'CHAMPION_PURE_135M', "
+            "'other', TRUE, 1800000000000000000, 'FILLED', 50.0, 9999999999)",
             [oct_ts, oct_ts, jan_ts, jan_ts],
         )
     finally:
@@ -1101,3 +1103,118 @@ async def test_scope_derivation_ignores_inspected_oct_dec_and_filters_live_mode(
     res = await svc.get_status(force_refresh=True)
     assert res["campaign"]["n_groups"] == 30
     assert res["campaign"]["rolls_completed"] == 1
+
+
+async def test_rolling_20_25_orders_trades_by_exit_bar_utc_close_order(
+    tmp_path: Path,
+) -> None:
+    """Contract: rolling_20_25 orders closed trades by COALESCE(exit_bar_utc, decision_time_utc).
+    Defect caught: Ordering by decision_time_utc pushing a late-closing early entry out of 20/25.
+    """
+    wh_dir = tmp_path / "exit_order_wh"
+    duckdb_path = _seed_full_warehouse(wh_dir, clean_count=0, include_oct_dec_count=0)
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        conn.execute("ALTER TABLE action_outcomes ADD COLUMN exit_bar_utc BIGINT")
+        # Trade 0: earliest decision_time_utc, net_pnl = -100.0, but CLOSES LAST (feb 25)
+        dec0 = int(datetime(2027, 1, 5, 10, 0, tzinfo=NY_TZ).timestamp())
+        exit_last = int(datetime(2027, 2, 25, 15, 0, tzinfo=NY_TZ).timestamp())
+        conn.execute(
+            "INSERT INTO action_outcomes VALUES "
+            "('camp_bt7h_oos_2027q1', 'run_1', 'late_close', 'CHAMPION_PURE_135M', "
+            "'topstepx', FALSE, ?, 'FILLED_CLOSED', -100.0, ?, ?)",
+            [dec0, dec0, exit_last],
+        )
+        # Trades 1..25: later decision times, all +50.0 wins, closing earlier than exit_last
+        for i in range(1, 26):
+            dec_i = int(datetime(2027, 1, 6, 10, 0, tzinfo=NY_TZ).timestamp()) + i * 86400
+            exit_i = dec_i + 3600
+            conn.execute(
+                "INSERT INTO action_outcomes VALUES "
+                "('camp_bt7h_oos_2027q1', 'run_1', ?, 'CHAMPION_PURE_135M', "
+                "'topstepx', FALSE, ?, 'FILLED_CLOSED', 50.0, ?, ?)",
+                [f"win_{i}", dec_i, dec_i, exit_i],
+            )
+    finally:
+        conn.close()
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+    res = await svc.get_status(force_refresh=True)
+    rolling = res["evaluations"]["rolling_20_25"]
+    # late_close (-100.0) closed last, so it MUST be in both rolling 20 and rolling 25 windows
+    assert rolling["window_20"]["observed_trades"] == 20
+    assert rolling["window_20"]["win_rate_pct"] == 95.0
+    assert rolling["window_20"]["rolling_net_pnl_dollars"] == 850.0
+    assert rolling["window_25"]["observed_trades"] == 25
+    assert rolling["window_25"]["win_rate_pct"] == 96.0
+    assert rolling["window_25"]["rolling_net_pnl_dollars"] == 1100.0
+    assert rolling["net_pnl_dollars"] == 1100.0
+
+
+async def test_missing_contract_rollover_ledger_marks_warehouse_degraded(
+    tmp_path: Path,
+) -> None:
+    """Contract: Missing contract_rollover_ledger sets warehouse_status='DEGRADED'.
+    Defect caught: Reporting OK when contract_rollover_ledger is missing and hiding roll gaps.
+    """
+    wh_dir = tmp_path / "missing_roll_wh"
+    duckdb_path = _seed_full_warehouse(wh_dir, clean_count=30)
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        conn.execute("DROP TABLE contract_rollover_ledger")
+    finally:
+        conn.close()
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+    res = await svc.get_status(force_refresh=True)
+    assert res["heartbeat"]["warehouse_status"] == "DEGRADED"
+    assert "contract_rollover_ledger" in (res["heartbeat"]["error"] or "")
+
+
+async def test_stripped_contract_rollover_ledger_schema_fails_closed_degraded(
+    tmp_path: Path,
+) -> None:
+    """Contract: contract_rollover_ledger lacking revision/scope columns fails closed (0/DEGRADED).
+    Defect caught: Unsafe fallback SQL counting across providers/revisions on stripped schema.
+    """
+    wh_dir = tmp_path / "stripped_roll_wh"
+    duckdb_path = _seed_full_warehouse(wh_dir, clean_count=30)
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        conn.execute("DROP TABLE contract_rollover_ledger")
+        conn.execute(
+            "CREATE TABLE contract_rollover_ledger ("
+            "root_symbol VARCHAR, roll_seq INTEGER, "
+            "roll_decision_utc BIGINT, roll_status VARCHAR)"
+        )
+        roll_ts = int(datetime(2027, 2, 10, 10, 0, tzinfo=UTC).timestamp())
+        conn.execute(
+            "INSERT INTO contract_rollover_ledger VALUES ('MES', 1, ?, 'COMMITTED')",
+            [roll_ts],
+        )
+    finally:
+        conn.close()
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+    res = await svc.get_status(force_refresh=True)
+    assert res["heartbeat"]["warehouse_status"] == "DEGRADED"
+    assert res["campaign"]["rolls_completed"] == 0
+    assert "contract_rollover_ledger" in (res["heartbeat"]["error"] or "")

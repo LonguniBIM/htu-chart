@@ -771,42 +771,73 @@ def test_scope_derivation_ignores_inspected_oct_dec_and_filters_live_mode(tmp_pa
     assert progress.rolls_completed == 1
 
 
-def test_failed_or_unconfigured_claim_sets_delivered_false_and_retries_later(tmp_path: Path) -> None:
-    """Contract: Unconfigured/failed dispatches persist delivered=False and retry on later runs until delivered=True, then suppress.
-    Defect caught: Permanently suppressing an alert after a transient failure or unconfigured channel skips all delivery.
+def test_unconfigured_skips_claim_and_claimed_for_dispatch_locks_at_most_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Unconfigured/exhausted runs never write a claim; usable runs lock in claimed_for_dispatch=True before send for at-most-once delivery.
+    Defect caught: Locking out future configured runs OR duplicate sending after post-send ledger update failure.
     """
     cfg = _make_cfg(tmp_path)
     outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
     _seed_campaign_duckdb(cfg, outcomes=outcomes)
 
-    r1 = evaluate_and_dispatch_milestone_alerts(
-        cfg,
-        env={},
-        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SKIPPED_UNSUPPORTED", "non-windows"),
-    )
+    # Simulate host with neither toast nor Telegram configured -> NO claim written
+    monkeypatch.setattr(ma, "_is_windows_toast_supported", lambda: False)
+    r1 = evaluate_and_dispatch_milestone_alerts(cfg, env={})
     assert r1.status == "DISPATCH_ERROR"
     ledger_path = cfg.ops_dir / "milestone_alerts_sent.json"
-    ledger1 = json.loads(ledger_path.read_text(encoding="utf-8"))
-    assert ledger1["campaigns"]["camp_bt7h_oos_2027q1"]["S01_READY"]["delivered"] is False
+    assert not ledger_path.exists()
 
+    # Pre-claim budget exhaustion with no toast -> NO claim written
+    now_mono = time.monotonic()
+    r_budget = ma._run_milestone_alerts_inner(
+        cfg,
+        t0=now_mono - 1.0,
+        deadline=now_mono - 0.1,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=None,
+        toast_sender=None,
+        ts=1800000000,
+        lock_timeout_sec=0.2,
+    )
+    assert r_budget.status == "TIMEOUT_BUDGET_EXCEEDED"
+    assert not ledger_path.exists()
+
+    # Now configure Telegram and simulate post-send ledger write failure -> claimed_for_dispatch=True blocks retry duplicate
     tg_calls: list[str] = []
 
     def tg_sender(_tok: str, _chat: str, text: str, _url: str) -> ChannelDispatchOutcome:
         tg_calls.append(text)
         return ChannelDispatchOutcome("telegram", "SENT", "ok")
 
+    orig_atomic_write = ma._atomic_write_json
+    write_count = 0
+
+    def fail_second_write(path: Path, payload: Any) -> None:
+        nonlocal write_count
+        write_count += 1
+        if write_count == 2:
+            raise OSError("disk full after send")
+        orig_atomic_write(path, payload)
+
+    monkeypatch.setattr(ma, "_atomic_write_json", fail_second_write)
     r2 = evaluate_and_dispatch_milestone_alerts(
         cfg,
         env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
         telegram_sender=tg_sender,
         toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SKIPPED_UNSUPPORTED", "non-windows"),
     )
-    assert r2.status == "ALERTED"
+    assert r2.status == "PARTIAL_ALERT"
     assert r2.triggered_milestones == ("S01_READY",)
     assert len(tg_calls) == 1
     ledger2 = json.loads(ledger_path.read_text(encoding="utf-8"))
-    assert ledger2["campaigns"]["camp_bt7h_oos_2027q1"]["S01_READY"]["delivered"] is True
+    rec2 = ledger2["campaigns"]["camp_bt7h_oos_2027q1"]["S01_READY"]
+    assert rec2["claimed_for_dispatch"] is True
+    assert rec2["delivered"] is False
 
+    # Next run MUST respect claimed_for_dispatch=True and never duplicate-send
+    monkeypatch.setattr(ma, "_atomic_write_json", orig_atomic_write)
     r3 = evaluate_and_dispatch_milestone_alerts(
         cfg,
         env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
@@ -821,39 +852,54 @@ def test_whole_stage_budget_enforced_across_slow_duckdb_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Whole milestone stage enforces stage_budget_sec across DuckDB read + dispatch.
-    Defect caught: Slow DuckDB read bypassing the 0.85s stage budget and delaying daily_sync.
+    """Contract: Whole milestone stage enforces stage_budget_sec via cancel_event so timed-out worker executes 0 toasts and leaves ledger untouched.
+    Defect caught: Slow worker waking up after timeout and still dispatching Toast or mutating the ledger.
     """
     cfg = _make_cfg(tmp_path)
     outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
     _seed_campaign_duckdb(cfg, outcomes=outcomes)
 
     release = threading.Event()
+    toast_calls: list[str] = []
+    orig_progress = ma.compute_clean_oos_progress
 
-    def slow_progress(*_args: object, **_kwargs: object) -> None:
+    def slow_progress(duckdb_path: Path) -> ma.CleanOOSProgress | None:
         release.wait(timeout=1.5)
-        return None
+        return orig_progress(duckdb_path)
 
     monkeypatch.setattr(ma, "compute_clean_oos_progress", slow_progress)
     t0 = time.monotonic()
-    res = evaluate_and_dispatch_milestone_alerts(cfg, stage_budget_sec=0.15)
+    res = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=lambda *_a: ChannelDispatchOutcome("telegram", "SENT", "ok"),
+        toast_sender=lambda title, _body: (
+            toast_calls.append(title) or ChannelDispatchOutcome("windows_toast", "DISPATCHED_ASYNC", "ok")
+        ),
+        stage_budget_sec=0.12,
+    )
     elapsed = time.monotonic() - t0
     release.set()
+    # Allow daemon worker a brief moment to hit cancel_event after waking
+    time.sleep(0.08)
 
     assert res.status == "TIMEOUT_BUDGET_EXCEEDED"
     assert elapsed < 0.6
+    assert toast_calls == []
+    assert not (cfg.ops_dir / "milestone_alerts_sent.json").exists()
 
 
 def test_nanosecond_decision_time_utc_skipped_cleanly_without_read_error(tmp_path: Path) -> None:
-    """Contract: Out-of-bounds/nanosecond decision_time_utc returns None in globex_trading_date and is skipped cleanly.
-    Defect caught: OverflowError/OSError on nanosecond timestamp causing READ_ERROR across the entire campaign.
+    """Contract: Nanosecond decision_time_utc (> MAX_VALID_EPOCH_SEC) is excluded in SQL WHERE (scope + main) and skipped in globex_trading_date.
+    Defect caught: Nanosecond row in another provider/live_mode hijacking scope or raising OverflowError/READ_ERROR.
     """
     assert globex_trading_date(1_800_000_000_000_000_000) is None
     assert globex_trading_date(-10) is None
 
     cfg = _make_cfg(tmp_path)
     outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
-    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+    roll_ts = int(datetime(2027, 2, 10, 10, 0, tzinfo=UTC).timestamp())
+    _seed_campaign_duckdb(cfg, outcomes=outcomes, rollovers=[("MES", 1, roll_ts, "COMMITTED")])
 
     conn = open_catalog(cfg.duckdb_path, read_only=False)
     try:
@@ -870,10 +916,10 @@ def test_nanosecond_decision_time_utc_skipped_cleanly_without_read_error(tmp_pat
                 outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc
             )
             VALUES (
-                'camp_bt7h_oos_2027q1', 'run_1', 'opp_ns_bad', 'evt_ns', 'CHAMPION_PURE_135M', 'policy_sha',
-                'topstep_50k', 'topstepx', FALSE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                'camp_bt7h_oos_2027q1', 'run_999', 'opp_ns_bad', 'evt_ns', 'CHAMPION_PURE_135M', 'policy_sha',
+                'topstep_50k', 'other', TRUE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
                 2.0, 'LONG', 'WICK', 1800000000000000000, 1800000000000000000, 0, 1800000000000000000,
-                6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0, 10.0, 1.0, 'FILLED', 'TARGET', FALSE, 1800000000
+                6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0, 10.0, 1.0, 'FILLED', 'TARGET', FALSE, 9999999999
             )
             """
         )
@@ -883,6 +929,7 @@ def test_nanosecond_decision_time_utc_skipped_cleanly_without_read_error(tmp_pat
     progress = ma.compute_clean_oos_progress(cfg.duckdb_path)
     assert progress is not None
     assert progress.n_groups == 30
+    assert progress.rolls_completed == 1
 
 
 def test_toast_subprocess_env_scrubs_secrets(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -42,6 +42,7 @@ REQUIRED_WP5A_TABLES = frozenset(
         "strategy_registry",
         "evaluation_runs",
         "action_outcomes",
+        "contract_rollover_ledger",
     }
 )
 MILESTONE_TARGETS = {"s01": 30, "wp5b": 60, "wp5c": 200}
@@ -315,6 +316,128 @@ def _empty_evaluations_payload() -> dict[str, Any]:
         },
         "auto_mutate_strategy": False,
     }
+
+
+def _outcome_query_sql(*, has_scope: bool, has_dedup: bool, has_exit_bar: bool) -> str:
+    if has_scope and has_dedup:
+        if has_exit_bar:
+            return """
+                WITH deduped AS (
+                    SELECT opportunity_id, decision_time_utc,
+                           exit_bar_utc, outcome_status, net_pnl_dollars
+                    FROM action_outcomes
+                    WHERE campaign_id = ? AND policy_id = ?
+                      AND provider = ? AND live_mode = ?
+                      AND decision_time_utc <= ?
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY opportunity_id
+                        ORDER BY created_at_utc DESC, run_id DESC
+                    ) = 1
+                )
+                SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM deduped
+                ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                         decision_time_utc ASC
+            """
+        return """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """
+    if has_dedup:
+        if has_exit_bar:
+            return """
+                WITH deduped AS (
+                    SELECT opportunity_id, decision_time_utc,
+                           exit_bar_utc, outcome_status, net_pnl_dollars
+                    FROM action_outcomes
+                    WHERE campaign_id = ? AND policy_id = ?
+                      AND decision_time_utc <= ?
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY opportunity_id
+                        ORDER BY created_at_utc DESC, run_id DESC
+                    ) = 1
+                )
+                SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM deduped
+                ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                         decision_time_utc ASC
+            """
+        return """
+            WITH deduped AS (
+                SELECT opportunity_id, decision_time_utc,
+                       CAST(NULL AS BIGINT) AS exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND decision_time_utc <= ?
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY opportunity_id
+                    ORDER BY created_at_utc DESC, run_id DESC
+                ) = 1
+            )
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM deduped
+            ORDER BY decision_time_utc ASC
+        """
+    if has_scope:
+        if has_exit_bar:
+            return """
+                SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                       outcome_status, net_pnl_dollars
+                FROM action_outcomes
+                WHERE campaign_id = ? AND policy_id = ?
+                  AND provider = ? AND live_mode = ?
+                  AND decision_time_utc <= ?
+                ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                         decision_time_utc ASC
+            """
+        return """
+            SELECT opportunity_id, decision_time_utc,
+                   CAST(NULL AS BIGINT) AS exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM action_outcomes
+            WHERE campaign_id = ? AND policy_id = ?
+              AND provider = ? AND live_mode = ?
+              AND decision_time_utc <= ?
+            ORDER BY decision_time_utc ASC
+        """
+    if has_exit_bar:
+        return """
+            SELECT opportunity_id, decision_time_utc, exit_bar_utc,
+                   outcome_status, net_pnl_dollars
+            FROM action_outcomes
+            WHERE campaign_id = ? AND policy_id = ?
+              AND decision_time_utc <= ?
+            ORDER BY COALESCE(exit_bar_utc, decision_time_utc) ASC,
+                     decision_time_utc ASC
+        """
+    return """
+        SELECT opportunity_id, decision_time_utc,
+               CAST(NULL AS BIGINT) AS exit_bar_utc,
+               outcome_status, net_pnl_dollars
+        FROM action_outcomes
+        WHERE campaign_id = ? AND policy_id = ?
+          AND decision_time_utc <= ?
+        ORDER BY decision_time_utc ASC
+    """
 
 
 class ResearchStatusService:
@@ -759,6 +882,8 @@ class ResearchStatusService:
             campaign_provider = "topstepx"
             campaign_live_mode = False
             outcome_rows: list[tuple[Any, ...]] = []
+            schema_degraded = False
+            schema_errors: list[str] = []
             if "action_outcomes" in tables and campaign_id and champion_policy_id:
                 outcome_cols = {
                     str(r[0])
@@ -772,6 +897,7 @@ class ResearchStatusService:
                 }
                 has_scope_cols = {"provider", "live_mode"} <= outcome_cols
                 has_dedup_cols = {"created_at_utc", "run_id"} <= outcome_cols
+                has_exit_bar = "exit_bar_utc" in outcome_cols
 
                 if has_scope_cols:
                     if has_dedup_cols:
@@ -780,6 +906,7 @@ class ResearchStatusService:
                             FROM action_outcomes
                             WHERE campaign_id = ? AND policy_id = ?
                               AND decision_time_utc > ?
+                              AND decision_time_utc <= ?
                             ORDER BY created_at_utc DESC, run_id DESC
                             LIMIT 1
                         """
@@ -789,6 +916,7 @@ class ResearchStatusService:
                             FROM action_outcomes
                             WHERE campaign_id = ? AND policy_id = ?
                               AND decision_time_utc > ?
+                              AND decision_time_utc <= ?
                             LIMIT 1
                         """
                     scope_row = conn.execute(
@@ -797,78 +925,28 @@ class ResearchStatusService:
                             campaign_id,
                             champion_policy_id,
                             INSPECTED_OCT_DEC_2026_END_UTC,
+                            MAX_VALID_TS_UTC,
                         ],
                     ).fetchone()
                     if scope_row is not None:
                         campaign_provider = str(scope_row[0])
                         campaign_live_mode = bool(scope_row[1])
 
-                if has_scope_cols and has_dedup_cols:
-                    outcome_sql = """
-                        WITH deduped AS (
-                            SELECT opportunity_id, decision_time_utc,
-                                   outcome_status, net_pnl_dollars
-                            FROM action_outcomes
-                            WHERE campaign_id = ? AND policy_id = ?
-                              AND provider = ? AND live_mode = ?
-                            QUALIFY ROW_NUMBER() OVER (
-                                PARTITION BY opportunity_id
-                                ORDER BY created_at_utc DESC, run_id DESC
-                            ) = 1
-                        )
-                        SELECT opportunity_id, decision_time_utc,
-                               outcome_status, net_pnl_dollars
-                        FROM deduped
-                        ORDER BY decision_time_utc ASC
-                    """
+                outcome_sql = _outcome_query_sql(
+                    has_scope=has_scope_cols,
+                    has_dedup=has_dedup_cols,
+                    has_exit_bar=has_exit_bar,
+                )
+                if has_scope_cols:
                     outcome_params: list[Any] = [
                         campaign_id,
                         champion_policy_id,
                         campaign_provider,
                         campaign_live_mode,
-                    ]
-                elif has_dedup_cols:
-                    outcome_sql = """
-                        WITH deduped AS (
-                            SELECT opportunity_id, decision_time_utc,
-                                   outcome_status, net_pnl_dollars
-                            FROM action_outcomes
-                            WHERE campaign_id = ? AND policy_id = ?
-                            QUALIFY ROW_NUMBER() OVER (
-                                PARTITION BY opportunity_id
-                                ORDER BY created_at_utc DESC, run_id DESC
-                            ) = 1
-                        )
-                        SELECT opportunity_id, decision_time_utc,
-                               outcome_status, net_pnl_dollars
-                        FROM deduped
-                        ORDER BY decision_time_utc ASC
-                    """
-                    outcome_params = [campaign_id, champion_policy_id]
-                elif has_scope_cols:
-                    outcome_sql = """
-                        SELECT opportunity_id, decision_time_utc,
-                               outcome_status, net_pnl_dollars
-                        FROM action_outcomes
-                        WHERE campaign_id = ? AND policy_id = ?
-                          AND provider = ? AND live_mode = ?
-                        ORDER BY decision_time_utc ASC
-                    """
-                    outcome_params = [
-                        campaign_id,
-                        champion_policy_id,
-                        campaign_provider,
-                        campaign_live_mode,
+                        MAX_VALID_TS_UTC,
                     ]
                 else:
-                    outcome_sql = """
-                        SELECT opportunity_id, decision_time_utc,
-                               outcome_status, net_pnl_dollars
-                        FROM action_outcomes
-                        WHERE campaign_id = ? AND policy_id = ?
-                        ORDER BY decision_time_utc ASC
-                    """
-                    outcome_params = [campaign_id, champion_policy_id]
+                    outcome_params = [campaign_id, champion_policy_id, MAX_VALID_TS_UTC]
 
                 outcome_rows = conn.execute(outcome_sql, outcome_params).fetchall()
 
@@ -888,9 +966,13 @@ class ResearchStatusService:
                 required_roll_cols = {
                     "provider",
                     "live_mode",
+                    "root_symbol",
                     "timeframe",
                     "source_kind",
+                    "roll_seq",
                     "revision_seq",
+                    "roll_status",
+                    "roll_decision_utc",
                 }
                 if required_roll_cols <= roll_cols:
                     roll_sql = """
@@ -913,22 +995,22 @@ class ResearchStatusService:
                         WHERE roll_status IN ('COMPLETED', 'COMMITTED')
                           AND roll_decision_utc > ?
                     """
-                    roll_params: list[Any] = [
-                        campaign_provider,
-                        campaign_live_mode,
-                        INSPECTED_OCT_DEC_2026_END_UTC,
-                    ]
+                    roll_row = conn.execute(
+                        roll_sql,
+                        [
+                            campaign_provider,
+                            campaign_live_mode,
+                            INSPECTED_OCT_DEC_2026_END_UTC,
+                        ],
+                    ).fetchone()
+                    if roll_row is not None and roll_row[0] is not None:
+                        rolls_completed = int(roll_row[0])
                 else:
-                    roll_sql = """
-                        SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
-                        FROM contract_rollover_ledger
-                        WHERE roll_status IN ('COMPLETED', 'COMMITTED')
-                          AND roll_decision_utc > ?
-                    """
-                    roll_params = [INSPECTED_OCT_DEC_2026_END_UTC]
-                roll_row = conn.execute(roll_sql, roll_params).fetchone()
-                if roll_row is not None and roll_row[0] is not None:
-                    rolls_completed = int(roll_row[0])
+                    rolls_completed = 0
+                    schema_degraded = True
+                    schema_errors.append(
+                        "contract_rollover_ledger missing required revision/scope columns"
+                    )
 
             registry_rows: list[tuple[Any, ...]] = []
             if "strategy_registry" in tables:
@@ -1013,6 +1095,8 @@ class ResearchStatusService:
                 "camp_row": camp_row,
                 "outcome_rows": outcome_rows,
                 "rolls_completed": rolls_completed,
+                "schema_degraded": schema_degraded,
+                "schema_errors": schema_errors,
                 "registry_rows": registry_rows,
                 "policy_rows": policy_rows,
                 "eval_runs": eval_runs,
@@ -1095,10 +1179,16 @@ class ResearchStatusService:
 
         tables: set[str] = db_data["tables"]
         missing_tables = sorted(REQUIRED_WP5A_TABLES - tables)
-        warehouse_status = "DEGRADED" if (missing_tables or hb_err) else "OK"
+        schema_errors: list[str] = list(db_data.get("schema_errors") or [])
+        warehouse_status = (
+            "DEGRADED"
+            if (missing_tables or db_data.get("schema_degraded") or hb_err)
+            else "OK"
+        )
         err_parts: list[str] = []
         if missing_tables:
             err_parts.append(f"Missing warehouse tables: {', '.join(missing_tables)}")
+        err_parts.extend(schema_errors)
         if hb_err:
             err_parts.append(hb_err)
 
@@ -1167,9 +1257,9 @@ class ResearchStatusService:
         wins = 0
         losses = 0
         excluded_count = 0
-        clean_filled_pnls: list[float] = []
+        clean_filled_entries: list[tuple[int, int, float]] = []
 
-        for opp_id, decision_ts_raw, out_status, net_pnl in outcome_rows:
+        for opp_id, decision_ts_raw, exit_bar_raw, out_status, net_pnl in outcome_rows:
             ts = _safe_int(decision_ts_raw)
             if ts is None:
                 continue
@@ -1188,11 +1278,16 @@ class ResearchStatusService:
                 pnl_val = _safe_float(net_pnl)
                 if pnl_val is None:
                     continue
-                clean_filled_pnls.append(pnl_val)
+                exit_ts = _safe_int(exit_bar_raw)
+                close_ts = exit_ts if exit_ts is not None else ts
+                clean_filled_entries.append((close_ts, ts, pnl_val))
                 if pnl_val > 0.0:
                     wins += 1
                 else:
                     losses += 1
+
+        clean_filled_entries.sort(key=lambda item: (item[0], item[1]))
+        clean_filled_pnls = [item[2] for item in clean_filled_entries]
 
         n_groups = len(opp_ids)
         globex_days = len(globex_days_set)

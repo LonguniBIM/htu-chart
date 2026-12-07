@@ -111,7 +111,7 @@ function rollingTone(status: string): BadgeTone {
 
 function milestoneAlertTone(rec: ResearchMilestoneSentRecord): BadgeTone {
   const statuses = Object.values(rec.channels ?? {}).map((c) => String(c?.status ?? ""));
-  if (statuses.some((s) => s === "SENT" || s === "DISPATCHED_ASYNC")) {
+  if (statuses.some((s) => s === "SENT")) {
     return "green";
   }
   const attempted = statuses.filter(

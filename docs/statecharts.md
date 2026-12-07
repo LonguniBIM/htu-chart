@@ -394,8 +394,8 @@ stateDiagram-v2
     EVALUATING --> NO_NEW_MILESTONES: "All reached milestones already in milestone_alerts_sent.json (<1s)"
     EVALUATING --> DISPATCHING: "Acquire milestone_alerts.lock -> write-ahead claim in milestone_alerts_sent.json -> dispatch"
     DISPATCHING --> ALERTED: "At least one channel SENT -> best-effort channel status update"
-    DISPATCHING --> DISPATCH_ERROR: "All channels failed/skipped (delivered=false; retries next run)"
-    DISPATCHING --> TIMEOUT_BUDGET_EXCEEDED: "0.85s whole-stage budget exceeded (retries next run)"
+    DISPATCHING --> DISPATCH_ERROR: "No usable channel (no claim) or all attempted channels failed after claimed_for_dispatch=true"
+    DISPATCHING --> TIMEOUT_BUDGET_EXCEEDED: "0.85s whole-stage budget exceeded -> cancel_event aborts lock/claim/toast"
     DISPATCHING --> LEDGER_ERROR: "Write-ahead _atomic_write_json fails -> 0 dispatches & prior ledger intact"
     NO_ACTIVE_CAMPAIGN --> [*]
     NO_NEW_MILESTONES --> [*]

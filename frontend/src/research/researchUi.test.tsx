@@ -440,10 +440,10 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
     );
   });
 
-  it("renders milestone_alerts_sent badges green only on SENT/DISPATCHED_ASYNC, yellow on pending/skipped, red on failed", async () => {
+  it("renders milestone_alerts_sent badges green only on SENT, yellow on DISPATCHED_ASYNC/pending/skipped, red on failed", async () => {
     /**
-     * Contract: milestone_alerts_sent badges reflect channel delivery outcomes accurately rather than forcing green unconditionally.
-     * Defect caught: Showing green sent badge when channels are CLAIMED_PENDING, SKIPPED, or FAILED.
+     * Contract: milestone_alerts_sent badges render green ONLY when a channel confirmed SENT, yellow on async/pending/skipped, and red when all attempted failed.
+     * Defect caught: Showing green sent badge when toast only dispatched async without confirmed Telegram delivery.
      */
     const base = makeResearchPayload();
     const payload = makeResearchPayload({
@@ -454,16 +454,16 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
             milestone: "S01_READY",
             sent_at_utc: 1801490500,
             channels: {
-              telegram: { status: "SKIPPED_UNCONFIGURED" },
-              windows_toast: { status: "DISPATCHED_ASYNC" },
+              telegram: { status: "SENT" },
+              windows_toast: { status: "SKIPPED_UNSUPPORTED" },
             },
           },
           WP5B_READY: {
             milestone: "WP5B_READY",
             sent_at_utc: 1801490600,
             channels: {
-              telegram: { status: "CLAIMED_PENDING" },
-              windows_toast: { status: "SKIPPED_UNSUPPORTED" },
+              telegram: { status: "SKIPPED_UNCONFIGURED" },
+              windows_toast: { status: "DISPATCHED_ASYNC" },
             },
           },
           WP5C_READY: {
@@ -472,6 +472,14 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
             channels: {
               telegram: { status: "FAILED" },
               windows_toast: { status: "FAILED" },
+            },
+          },
+          CLAIMED_ONLY: {
+            milestone: "CLAIMED_ONLY",
+            sent_at_utc: 1801490800,
+            channels: {
+              telegram: { status: "CLAIMED_PENDING" },
+              windows_toast: { status: "SKIPPED_UNSUPPORTED" },
             },
           },
         },
@@ -500,6 +508,9 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
     );
     expect(screen.getByTestId("milestone-sent-badge-WP5C_READY").className).toContain(
       "research-badge--red",
+    );
+    expect(screen.getByTestId("milestone-sent-badge-CLAIMED_ONLY").className).toContain(
+      "research-badge--yellow",
     );
   });
 
