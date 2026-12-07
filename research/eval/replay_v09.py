@@ -242,6 +242,7 @@ def run_v09_dual_historical_replay(
     legacy_outcomes: list[ActionOutcomeRecord] = []
     active_outcomes: list[ActionOutcomeRecord] = []
     row_deltas: list[DualReplayRowDelta] = []
+    per_row_mismatches: list[str] = []
     cutoff_div_count = 0
 
     for fx in fixtures:
@@ -324,6 +325,15 @@ def run_v09_dual_historical_replay(
         if cutoff_div:
             cutoff_div_count += 1
 
+        if (
+            fx.expected_legacy_exit_reason is not None
+            and out_leg.exit_reason != fx.expected_legacy_exit_reason
+        ):
+            per_row_mismatches.append(
+                f"Fixture {fx.event_id} legacy exit_reason {out_leg.exit_reason!r} "
+                f"!= expected {fx.expected_legacy_exit_reason!r}"
+            )
+
         row_deltas.append(
             DualReplayRowDelta(
                 event_id=fx.event_id,
@@ -366,6 +376,7 @@ def run_v09_dual_historical_replay(
             f"{claim_reference.expected_net_pnl_dollars:.2f} by {pnl_diff:.2f} > tolerance "
             f"{claim_reference.pnl_tolerance_dollars:.2f}"
         )
+    mismatches.extend(per_row_mismatches)
 
     status: Literal["REPRODUCED", "NOT_REPRODUCED"] = (
         "REPRODUCED" if not mismatches else "NOT_REPRODUCED"

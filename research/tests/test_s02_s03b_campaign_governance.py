@@ -482,6 +482,47 @@ def test_s03b_common_universe_missingness_anti_deletion_and_disentangled_units()
     assert m_common.opportunity_retention_pct == pytest.approx(6.0)
 
 
+def test_s03b_duplicate_opportunity_id_fails_closed() -> None:
+    """P1-004: Duplicate opportunity_id rows in champion_rows or challenger_rows must raise CampaignGovernanceError."""
+    pol = _valid_policy()
+    t0 = int(datetime(2027, 2, 1, 15, 0, tzinfo=UTC).timestamp())
+    universe = ["opp_0", "opp_1"]
+    champ_rows = [
+        OpportunityOutcomeRow("opp_0", "ev_0", "grp_0", "CHAMP", t0, "2027-02-01", "2027-W05", "FILLED", 100.0, 0.4),
+        OpportunityOutcomeRow("opp_1", "ev_1", "grp_1", "CHAMP", t0 + 600, "2027-02-01", "2027-W05", "FILLED", 100.0, 0.4),
+    ]
+    chal_rows = [
+        OpportunityOutcomeRow("opp_0", "ev_0", "grp_0", "CHAL", t0, "2027-02-01", "2027-W05", "FILLED", 120.0, 0.48),
+        OpportunityOutcomeRow("opp_1", "ev_1", "grp_1", "CHAL", t0 + 600, "2027-02-01", "2027-W05", "FILLED", 120.0, 0.48),
+    ]
+
+    # Duplicate challenger row where earlier DATA_UNRESOLVED would be masked by later FILLED row
+    dup_chal = [
+        OpportunityOutcomeRow("opp_0", "ev_0", "grp_0", "CHAL", t0, "2027-02-01", "2027-W05", "DATA_UNRESOLVED", None, None),
+        *chal_rows,
+    ]
+    with pytest.raises(CampaignGovernanceError, match="[Dd]uplicate"):
+        evaluate_common_universe_missingness(
+            common_universe_opportunity_ids=universe,
+            champion_rows=champ_rows,
+            challenger_rows=dup_chal,
+            policy=pol,
+        )
+
+    # Duplicate champion row must also fail closed
+    dup_champ = [
+        champ_rows[0],
+        *champ_rows,
+    ]
+    with pytest.raises(CampaignGovernanceError, match="[Dd]uplicate"):
+        evaluate_common_universe_missingness(
+            common_universe_opportunity_ids=universe,
+            champion_rows=dup_champ,
+            challenger_rows=chal_rows,
+            policy=pol,
+        )
+
+
 def test_s02_grouped_purge_fold_local_invariance_and_descriptive_alerts() -> None:
     """S02: Grouped label-support purge, fold-local standardizer invariance, rolling 20/25 & nullable PBO/PSI."""
     base_t = 1800000000

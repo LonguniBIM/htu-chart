@@ -9,6 +9,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from research.eval.campaign import (
+    INSPECTED_OCT_DEC_2026_END_UTC,
+    INSPECTED_OCT_DEC_2026_START_UTC,
+)
 from research.eval.splits import (
     FoldLocalStandardizer,
     GroupedObservation,
@@ -302,10 +306,21 @@ def evaluate_wp5b_logistic_s04(
     ts = int(datetime.now(UTC).timestamp()) if now_utc is None else int(now_utc)
     names = tuple(feature_names)
 
-    n_groups = count_groups(observations)
-    active_weeks = len({o.week_key for o in observations if o.week_key is not None})
-    pos_count = sum(1 for o in observations if o.label > 0.5)
-    neg_count = len(observations) - pos_count
+    # Permanently exclude INSPECTED_OCT_DEC_2026 observations before any group/week/class counts or CV (SPEC §7.1, §7.4).
+    clean_observations = [
+        o
+        for o in observations
+        if not (
+            INSPECTED_OCT_DEC_2026_START_UTC
+            <= int(o.decision_time_utc)
+            <= INSPECTED_OCT_DEC_2026_END_UTC
+        )
+    ]
+
+    n_groups = count_groups(clean_observations)
+    active_weeks = len({o.week_key for o in clean_observations if o.week_key is not None})
+    pos_count = sum(1 for o in clean_observations if o.label > 0.5)
+    neg_count = len(clean_observations) - pos_count
     minority = min(pos_count, neg_count)
 
     feas_reasons: list[str] = []
@@ -346,7 +361,7 @@ def evaluate_wp5b_logistic_s04(
             created_at_utc=ts,
         )
 
-    folds = build_grouped_purged_splits(observations, n_splits=n_splits, embargo_sec=embargo_sec)
+    folds = build_grouped_purged_splits(clean_observations, n_splits=n_splits, embargo_sec=embargo_sec)
     oof_y: list[int] = []
     oof_p_model: list[float] = []
     oof_p_intercept: list[float] = []
@@ -356,13 +371,13 @@ def evaluate_wp5b_logistic_s04(
     model_selected = 0
 
     for fold in folds:
-        if not verify_no_label_support_leakage(observations, fold, embargo_sec=embargo_sec):
+        if not verify_no_label_support_leakage(clean_observations, fold, embargo_sec=embargo_sec):
             raise RuntimeError(f"Label-support leakage detected in fold {fold.fold_index}")
         if not fold.train_indices or not fold.test_indices:
             continue
 
-        train_obs = [observations[i] for i in fold.train_indices]
-        test_obs = [observations[i] for i in fold.test_indices]
+        train_obs = [clean_observations[i] for i in fold.train_indices]
+        test_obs = [clean_observations[i] for i in fold.test_indices]
         train_y = [1 if o.label > 0.5 else 0 for o in train_obs]
         if len(set(train_y)) < 2:
             continue

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import random
+from datetime import UTC, datetime
+
+import pytest
 
 from research.eval.splits import GroupedObservation
 from research.ml.cusum_s05 import calibrate_nist_cusum_arl, run_nist_cusum_monitor
@@ -183,3 +186,70 @@ def test_s05_calibrated_nist_cusum_detects_negative_drift_and_never_auto_mutates
     )
     assert erun["run_kind"] == "S05_CUSUM_MONITOR"
     assert erun["outcome_status"] == "DRIFT_ALERT_NEGATIVE"
+
+
+def test_s04_excludes_inspected_oct_dec_2026_observations() -> None:
+    """P1-002: INSPECTED_OCT_DEC_2026 observations are excluded before counting groups/weeks/classes or CV."""
+    nov_start = int(datetime(2026, 11, 1, 12, 0, tzinfo=UTC).timestamp())
+    oct_dec_obs = [
+        GroupedObservation(
+            event_id=f"ev_nov_{g:03d}",
+            opportunity_id=f"opp_nov_{g:03d}",
+            group_id=f"grp_nov_{g:03d}",
+            decision_time_utc=nov_start + g * 14400,
+            label_end_utc=nov_start + g * 14400 + 3600,
+            features=obs.features,
+            label=obs.label,
+            net_pnl_dollars=obs.net_pnl_dollars,
+            week_key=f"2026-W{(g % 20) + 30:02d}",
+        )
+        for g, obs in enumerate(
+            _make_ml_observations(n_groups=100, n_weeks=20, informative_signal=True, seed=303)
+        )
+    ]
+    rep = evaluate_wp5b_logistic_s04(
+        oct_dec_obs,
+        feature_names=("sweep_depth_z", "wick_ratio_z"),
+        n_splits=5,
+        embargo_sec=300,
+        l2_lambda=1.0,
+        now_utc=1800000000,
+    )
+    assert rep.status == "INSUFFICIENT_EVIDENCE"
+    assert rep.feasibility.passed is False
+    assert rep.feasibility.n_groups == 0
+    assert rep.feasibility.active_weeks == 0
+
+    # Mixed sample: 100 Oct-Dec 2026 + 30 Jan 2027 -> only 30 clean groups remain (< 60 floor)
+    clean_30 = _make_ml_observations(n_groups=30, n_weeks=10, informative_signal=True, seed=404)
+    rep_mixed = evaluate_wp5b_logistic_s04(
+        oct_dec_obs + clean_30,
+        feature_names=("sweep_depth_z", "wick_ratio_z"),
+        n_splits=5,
+        embargo_sec=300,
+        l2_lambda=1.0,
+        now_utc=1800000000,
+    )
+    assert rep_mixed.status == "INSUFFICIENT_EVIDENCE"
+    assert rep_mixed.feasibility.n_groups == 30
+
+
+def test_s05_cusum_upper_bound_expands_and_never_fabricates_arl0() -> None:
+    """P1-001: Small k_allowance expands upper h > 8.0 and unattainable targets raise ValueError instead of fabricating ARL0."""
+    cal = calibrate_nist_cusum_arl(
+        target_arl0=500.0,
+        k_allowance=0.1,
+        n_simulations=100,
+        seed=20261207,
+    )
+    assert cal.h_threshold > 8.0
+    assert cal.estimated_arl0 >= 500.0
+
+    # Unattainable ARL0 even at expanded upper bound raises ValueError rather than fabricating estimated_arl0
+    with pytest.raises(ValueError, match="target_arl0"):
+        calibrate_nist_cusum_arl(
+            target_arl0=10000.0,
+            k_allowance=0.01,
+            n_simulations=20,
+            seed=20261207,
+        )

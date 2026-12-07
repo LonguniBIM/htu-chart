@@ -68,10 +68,36 @@ def calibrate_nist_cusum_arl(
 
     max_steps = int(max(target_arl0 * 8.0, 2000))
     lo, hi = 1.0, 8.0
-    best_h = hi
-    best_arl0 = target_arl0
+    max_h = 64.0
+    est_hi = _simulate_two_sided_cusum_arl(
+        k=k_allowance,
+        h=hi,
+        shift_sigma=0.0,
+        n_simulations=n_simulations,
+        max_steps=max_steps,
+        seed=seed,
+    )
+    while est_hi < target_arl0 and hi < max_h:
+        lo = hi
+        hi = min(max_h, hi * 2.0)
+        est_hi = _simulate_two_sided_cusum_arl(
+            k=k_allowance,
+            h=hi,
+            shift_sigma=0.0,
+            n_simulations=n_simulations,
+            max_steps=max_steps,
+            seed=seed,
+        )
+    if est_hi < target_arl0:
+        raise ValueError(
+            f"Cannot calibrate CUSUM h <= {max_h} to achieve target_arl0={target_arl0} "
+            f"(k_allowance={k_allowance}, max_observed_arl0={est_hi:.2f})"
+        )
 
-    for _ in range(12):
+    best_h = hi
+    best_arl0 = est_hi
+
+    for _ in range(14):
         mid = 0.5 * (lo + hi)
         est = _simulate_two_sided_cusum_arl(
             k=k_allowance,

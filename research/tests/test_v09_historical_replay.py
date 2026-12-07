@@ -86,38 +86,20 @@ def test_v09_dual_replay_reproduced_and_cutoff_divergence_1650_vs_1605() -> None
     assert denom_21.matches is True
     assert denom_21.computed_denominator == 21
 
-    # Single-fixture probe with exact legacy expected PnL
+    # Independently calculated scalar expected legacy net PnL:
+    # 18 contracts * (18 TP ticks * $1.25/tick - $1.22 RT commission) = 18 * 21.28 = $383.04
     denom_1 = audit_new02_denominator(
         raw_signal_count=1,
         excluded_count=0,
         reconciled_overlap_adjust=0,
         expected_denominator=1,
     )
-    # Run once to verify exact deterministic legacy PnL, then validate REPRODUCED claim
-    probe_claim = HistoricalClaimReference(
-        claim_id="claim_v09_repro",
-        source_bundle_sha256="a" * 64,
-        expected_filled_trades=1,
-        expected_wins=1,
-        expected_net_pnl_dollars=447.56,  # 18 ticks * $1.25 * 20 qty? Let's compute exact from profile
-        denominator_audit=denom_1,
-        pnl_tolerance_dollars=1000.0,
-    )
-    probe = run_v09_dual_historical_replay(
-        campaign_id="camp_v09",
-        policy=pol,
-        fixtures=[fx],
-        claim_reference=probe_claim,
-        now_utc=1796600000,
-    )
-    exact_leg_pnl = probe.legacy_summary.total_net_pnl_dollars
-
     strict_claim = HistoricalClaimReference(
         claim_id="claim_v09_repro_strict",
         source_bundle_sha256="a" * 64,
         expected_filled_trades=1,
         expected_wins=1,
-        expected_net_pnl_dollars=exact_leg_pnl,
+        expected_net_pnl_dollars=383.04,
         denominator_audit=denom_1,
         pnl_tolerance_dollars=0.01,
     )
@@ -129,6 +111,7 @@ def test_v09_dual_replay_reproduced_and_cutoff_divergence_1650_vs_1605() -> None
         now_utc=1796600000,
     )
     assert report.reproduction_status == "REPRODUCED"
+    assert report.legacy_summary.total_net_pnl_dollars == pytest.approx(383.04)
     assert report.provenance_label == V09_PROVENANCE_LABEL
     assert report.blocks_fresh_shadow_capture is False
     assert report.legacy_summary.profile_id == PROFILE_ID_LEGACY_V1_1650
@@ -205,3 +188,55 @@ def test_v09_honest_not_reproduced_never_blocks_fresh_shadow_capture() -> None:
     assert len(report.mismatch_reasons) >= 2
     assert report.row_deltas[0].legacy_vs_expected_delta is not None
     assert report.row_deltas[0].legacy_vs_expected_delta < -500.0
+
+
+def test_v09_expected_legacy_exit_reason_mismatch_triggers_not_reproduced() -> None:
+    """P1-005: Mismatch between HistoricalReplayTradeFixture.expected_legacy_exit_reason and actual exit_reason triggers NOT_REPRODUCED."""
+    pol = _champion_policy()
+    stop_plan = compute_135m_atr_stop_plan(bar135_close=6000.0, atr_135m=2.0, tick_size=0.25)
+
+    t_enter = _et_ts(2026, 12, 8, 15, 50)
+    t_1630 = _et_ts(2026, 12, 8, 16, 30)
+    bars = (
+        _bar(t_enter, 6000.0, 6000.5, 5999.75, 6000.25),
+        _bar(t_1630, 6000.5, 6006.0, 6000.25, 6005.5),  # hits TAKE_PROFIT cleanly
+    )
+    fx = HistoricalReplayTradeFixture(
+        opportunity_id="opp_v09_exit_mismatch",
+        event_id="ev_v09_exit_mismatch",
+        root_symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        entry_timeframe="135m",
+        direction="LONG",
+        stop_plan=stop_plan,
+        rr_target=2.0,
+        decision_time_utc=t_enter,
+        order_eligible_utc=t_enter,
+        bars_1m=bars,
+        expected_legacy_pnl_dollars=383.04,
+        expected_legacy_exit_reason="STOP_LOSS",
+    )
+    claim = HistoricalClaimReference(
+        claim_id="claim_v09_exit_reason",
+        source_bundle_sha256="c" * 64,
+        expected_filled_trades=1,
+        expected_wins=1,
+        expected_net_pnl_dollars=383.04,
+        denominator_audit=audit_new02_denominator(
+            raw_signal_count=1,
+            excluded_count=0,
+            reconciled_overlap_adjust=0,
+            expected_denominator=1,
+        ),
+        pnl_tolerance_dollars=0.01,
+    )
+
+    report = run_v09_dual_historical_replay(
+        campaign_id="camp_v09",
+        policy=pol,
+        fixtures=[fx],
+        claim_reference=claim,
+        now_utc=1796600000,
+    )
+    assert report.reproduction_status == "NOT_REPRODUCED"
+    assert any("STOP_LOSS" in r and "TAKE_PROFIT" in r for r in report.mismatch_reasons)

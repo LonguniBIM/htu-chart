@@ -387,6 +387,20 @@ class CommonUniverseAudit:
     reasons: tuple[str, ...]
 
 
+def _index_unique_opportunity_rows(
+    rows: Sequence[OpportunityOutcomeRow],
+    arm_label: str,
+) -> dict[str, OpportunityOutcomeRow]:
+    indexed: dict[str, OpportunityOutcomeRow] = {}
+    for row in rows:
+        if row.opportunity_id in indexed:
+            raise CampaignGovernanceError(
+                f"Duplicate opportunity_id {row.opportunity_id!r} in {arm_label}_rows"
+            )
+        indexed[row.opportunity_id] = row
+    return indexed
+
+
 def evaluate_common_universe_missingness(
     *,
     common_universe_opportunity_ids: Sequence[str],
@@ -433,8 +447,8 @@ def evaluate_common_universe_missingness(
             reasons=("Empty common offered universe",),
         )
 
-    champ_map = {r.opportunity_id: r for r in champion_rows}
-    chal_map = {r.opportunity_id: r for r in challenger_rows}
+    champ_map = _index_unique_opportunity_rows(champion_rows, "champion")
+    chal_map = _index_unique_opportunity_rows(challenger_rows, "challenger")
 
     missing_champ = [oid for oid in universe if oid not in champ_map]
     missing_chal = [oid for oid in universe if oid not in chal_map]
