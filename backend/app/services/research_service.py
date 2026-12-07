@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -37,6 +38,73 @@ REQUIRED_WP5A_TABLES = frozenset(
 )
 MILESTONE_TARGETS = {"s01": 30, "wp5b": 60, "wp5c": 200}
 
+_ALLOWED_EVAL_SUMMARY_KEYS = frozenset(
+    {
+        "claim_id",
+        "provenance_label",
+        "reproduction_status",
+        "blocks_fresh_shadow_capture",
+        "legacy_filled",
+        "legacy_net_pnl",
+        "active_filled",
+        "active_net_pnl",
+        "cutoff_divergence_count",
+        "mismatch_reasons",
+        "report_sha256",
+        "source_bundle_sha256",
+        "status",
+        "k_allowance",
+        "h_threshold",
+        "target_arl0",
+        "estimated_arl0",
+        "estimated_arl1_neg_1sigma",
+        "first_alert_index",
+        "max_c_pos",
+        "max_c_neg",
+        "auto_mutate_strategy",
+        "requires_owner_review",
+        "confirmatory_look_number",
+        "holm_alpha",
+        "n_paired_blocks",
+        "mean_block_diff_dollars",
+        "raw_p_value",
+        "holm_adjusted_p_value",
+        "holm_significant",
+        "reasons",
+    }
+)
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if not isinstance(val, (int, float)):
+        return None
+    try:
+        num = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(num):
+        return None
+    try:
+        return int(num) if isinstance(val, float) else int(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+
+
+def _safe_float(val: Any, *, digits: int | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if not isinstance(val, (int, float)):
+        return None
+    try:
+        num = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return round(num, digits) if digits is not None else num
+
 
 def _read_json_file(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
@@ -52,11 +120,14 @@ def _read_latest_daily_receipt(ops_dir: Path) -> dict[str, Any] | None:
     receipts_dir = ops_dir / "daily_receipts"
     if not receipts_dir.is_dir():
         return None
-    candidates = sorted(
-        (p for p in receipts_dir.glob("daily_*.json") if p.is_file()),
-        key=lambda p: p.name,
-        reverse=True,
-    )
+    try:
+        candidates = sorted(
+            (p for p in receipts_dir.glob("daily_*.json") if p.is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+    except OSError:
+        return None
     for cand in candidates:
         parsed = _read_json_file(cand)
         if parsed is not None:
@@ -111,17 +182,60 @@ def _empty_campaign_payload(alerts_sent: dict[str, Any] | None = None) -> dict[s
     }
 
 
+def _build_rolling_window_summary(
+    pnls: list[float],
+    win_size: int,
+    *,
+    wr_warning_floor: float = 0.40,
+) -> dict[str, Any]:
+    n_obs = len(pnls)
+    if n_obs < win_size:
+        return {
+            "window_size": win_size,
+            "observed_trades": n_obs,
+            "rolling_wr_fraction": None,
+            "win_rate_pct": None,
+            "rolling_net_pnl_dollars": None,
+            "status": "INSUFFICIENT_TRADES",
+            "warning_codes": [],
+            "auto_mutate_strategy": False,
+        }
+    tail = pnls[-win_size:]
+    wr_frac = sum(1 for x in tail if x > 0.0) / float(win_size)
+    net_sum = sum(tail)
+    codes: list[str] = []
+    if wr_frac < wr_warning_floor:
+        codes.append(f"ROLLING_{win_size}_WR_BELOW_{int(round(wr_warning_floor * 100))}PCT")
+    if net_sum < 0.0:
+        codes.append(f"ROLLING_{win_size}_NEGATIVE_NET_PNL")
+    return {
+        "window_size": win_size,
+        "observed_trades": win_size,
+        "rolling_wr_fraction": round(wr_frac, 6),
+        "win_rate_pct": round(wr_frac * 100.0, 2),
+        "rolling_net_pnl_dollars": round(net_sum, 4),
+        "status": "DESCRIPTIVE_WARNING" if codes else "OK",
+        "warning_codes": codes,
+        "auto_mutate_strategy": False,
+    }
+
+
 def _empty_evaluations_payload() -> dict[str, Any]:
+    w20 = _build_rolling_window_summary([], 20)
+    w25 = _build_rolling_window_summary([], 25)
     return {
         "latest_runs": [],
         "v09_replay": None,
         "rolling_20_25": {
-            "status": "INSUFFICIENT_SAMPLE",
+            "status": "INSUFFICIENT_TRADES",
             "sample_size": 0,
             "window_size": 25,
             "min_sample": 20,
             "win_rate_pct": None,
             "net_pnl_dollars": 0.0,
+            "warning_codes": [],
+            "window_20": w20,
+            "window_25": w25,
             "auto_mutate_strategy": False,
         },
         "wp5b_cusum": {
@@ -158,6 +272,7 @@ class ResearchStatusService:
         self._refresh_lock = threading.Lock()
         self._cached_snapshot: dict[str, Any] | None = None
         self._cached_at_mono: float | None = None
+        self._last_ok_snapshot: dict[str, Any] | None = None
 
     @property
     def warehouse_dir(self) -> Path:
@@ -176,6 +291,37 @@ class ResearchStatusService:
         if text is None:
             return None
         return redact_secrets(text, self._extra_secrets())
+
+    def _sanitize_summary_value(self, value: Any) -> Any:
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return _safe_int(value)
+        if isinstance(value, float):
+            return _safe_float(value)
+        if isinstance(value, str):
+            return self._redact(value)
+        if isinstance(value, list):
+            return [self._sanitize_summary_value(item) for item in value]
+        if isinstance(value, dict):
+            return {
+                str(k): self._sanitize_summary_value(v)
+                for k, v in value.items()
+                if str(k) in _ALLOWED_EVAL_SUMMARY_KEYS
+            }
+        return self._redact(str(value))
+
+    def _sanitize_eval_summary(self, raw_json: str | None) -> dict[str, Any]:
+        if not raw_json:
+            return {}
+        try:
+            parsed = json.loads(raw_json)
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        sanitized = self._sanitize_summary_value(parsed)
+        return sanitized if isinstance(sanitized, dict) else {}
 
     async def get_status(self, *, force_refresh: bool = False) -> dict[str, Any]:
         """Return redacted read-only research monitor snapshot offloaded from the event loop."""
@@ -205,17 +351,16 @@ class ResearchStatusService:
 
             snapshot = self._build_snapshot_sync()
             with self._cache_lock:
-                if (
-                    snapshot["heartbeat"]["warehouse_status"] == "LOCK_BUSY"
-                    and self._cached_snapshot is not None
-                    and self._cached_snapshot["heartbeat"]["warehouse_status"] == "OK"
-                ):
-                    merged = copy.deepcopy(self._cached_snapshot)
+                wh_status = snapshot["heartbeat"]["warehouse_status"]
+                if wh_status == "OK":
+                    self._last_ok_snapshot = copy.deepcopy(snapshot)
+                elif wh_status == "LOCK_BUSY" and self._last_ok_snapshot is not None:
+                    merged = copy.deepcopy(self._last_ok_snapshot)
                     merged["heartbeat"] = {
                         **snapshot["heartbeat"],
                         "active_generation_id": (
                             snapshot["heartbeat"]["active_generation_id"]
-                            or self._cached_snapshot["heartbeat"]["active_generation_id"]
+                            or self._last_ok_snapshot["heartbeat"]["active_generation_id"]
                         ),
                         "stale_cache": True,
                     }
@@ -233,8 +378,9 @@ class ResearchStatusService:
         db_active_gen_id: str | None,
     ) -> dict[str, Any]:
         current_ptr = _read_json_file(wh_dir / "CURRENT.json") or {}
+        raw_ptr_gen = current_ptr.get("generation_id")
         active_gen_id = db_active_gen_id or (
-            str(current_ptr["generation_id"]) if current_ptr.get("generation_id") else None
+            str(raw_ptr_gen) if isinstance(raw_ptr_gen, str) and raw_ptr_gen.strip() else None
         )
         receipt = _read_latest_daily_receipt(wh_dir / "ops")
         offdevice = _read_json_file(wh_dir / "manifests" / "offdevice_backup_state.json") or {}
@@ -251,14 +397,12 @@ class ResearchStatusService:
         }
         receipt_gdrive: dict[str, Any] = {}
         if isinstance(receipt, dict):
-            finished_raw = receipt.get("finished_at_utc")
-            if isinstance(finished_raw, (int, float)):
-                last_sync_utc = int(finished_raw)
+            last_sync_utc = _safe_int(receipt.get("finished_at_utc"))
             if receipt.get("status") is not None:
                 last_sync_status = str(receipt["status"])
-            rss_raw = receipt.get("peak_rss_bytes")
-            if isinstance(rss_raw, (int, float)) and rss_raw >= 0:
-                peak_rss_mb = round(float(rss_raw) / (1024.0 * 1024.0), 2)
+            rss_num = _safe_float(receipt.get("peak_rss_bytes"))
+            if rss_num is not None and rss_num >= 0.0:
+                peak_rss_mb = round(rss_num / (1024.0 * 1024.0), 2)
 
             mirror_stage = receipt.get("mirror")
             if isinstance(mirror_stage, dict):
@@ -272,11 +416,7 @@ class ResearchStatusService:
                         if m_meta_dict.get("mirrored_generation_id")
                         else None
                     ),
-                    "verified_files": (
-                        int(m_meta_dict["verified_files"])
-                        if isinstance(m_meta_dict.get("verified_files"), (int, float))
-                        else None
-                    ),
+                    "verified_files": _safe_int(m_meta_dict.get("verified_files")),
                     "retained_count": len(retained) if isinstance(retained, list) else 0,
                     "topology_class": (
                         str(m_meta_dict["topology_class"])
@@ -295,61 +435,89 @@ class ResearchStatusService:
         last_remote_dict = last_remote if isinstance(last_remote, dict) else None
 
         active_export = exports_dict.get(active_gen_id) if active_gen_id else None
-        if not isinstance(active_export, dict) and exports_dict:
-            latest_key = sorted(exports_dict.keys())[-1]
+        latest_exported_gen: str | None = None
+        if exports_dict:
+            latest_key = sorted(str(k) for k in exports_dict.keys())[-1]
             cand = exports_dict.get(latest_key)
-            if isinstance(cand, dict):
-                active_export = cand
+            if isinstance(cand, dict) and cand.get("generation_id"):
+                latest_exported_gen = str(cand["generation_id"])
+            else:
+                latest_exported_gen = latest_key
+        elif last_remote_dict and last_remote_dict.get("generation_id"):
+            latest_exported_gen = str(last_remote_dict["generation_id"])
+
+        local_sync_gen: str | None = None
+        local_sync_stage = receipt.get("local_sync") if isinstance(receipt, dict) else None
+        if isinstance(local_sync_stage, dict):
+            ls_meta = local_sync_stage.get("metadata")
+            if isinstance(ls_meta, dict) and ls_meta.get("generation_id"):
+                local_sync_gen = str(ls_meta["generation_id"])
 
         if isinstance(active_export, dict) and active_export.get("state"):
             g_status = str(active_export["state"])
-            g_protected = bool(active_export.get("off_device_protected", False))
-            g_gen_id = (
+            g_protected = (
+                g_status == "REMOTE_CONFIRMED"
+                and bool(active_export.get("off_device_protected", False))
+            )
+            g_gen_id = active_gen_id
+            exported_gen_id = (
                 str(active_export["generation_id"])
                 if active_export.get("generation_id")
                 else active_gen_id
             )
-        elif receipt_gdrive.get("status") in {"LOCAL_EXPORT_READY", "REMOTE_CONFIRMED"}:
+        elif (
+            receipt_gdrive.get("status") in {"LOCAL_EXPORT_READY", "REMOTE_CONFIRMED"}
+            and active_gen_id is not None
+            and (local_sync_gen is None or local_sync_gen == active_gen_id)
+        ):
             g_status = str(receipt_gdrive["status"])
             g_meta = receipt_gdrive.get("metadata")
             g_protected = (
-                bool(g_meta.get("off_device_protected", False))
-                if isinstance(g_meta, dict)
-                else False
+                g_status == "REMOTE_CONFIRMED"
+                and isinstance(g_meta, dict)
+                and bool(g_meta.get("off_device_protected", False))
             )
             g_gen_id = active_gen_id
-        elif last_remote_dict is not None:
-            g_status = str(last_remote_dict.get("state") or "REMOTE_CONFIRMED")
-            g_protected = bool(last_remote_dict.get("off_device_protected", True))
-            g_gen_id = (
-                str(last_remote_dict["generation_id"])
-                if last_remote_dict.get("generation_id")
-                else active_gen_id
-            )
-        else:
+            exported_gen_id = active_gen_id
+        elif active_gen_id is not None and latest_exported_gen is not None:
+            g_status = "STALE_EXPORT"
+            g_protected = False
+            g_gen_id = active_gen_id
+            exported_gen_id = latest_exported_gen
+        elif active_gen_id is not None and receipt_gdrive.get("status") == "SKIPPED_UNCONFIGURED":
             g_status = "UNCONFIGURED"
             g_protected = False
             g_gen_id = active_gen_id
+            exported_gen_id = None
+        elif active_gen_id is not None:
+            g_status = "NOT_EXPORTED"
+            g_protected = False
+            g_gen_id = active_gen_id
+            exported_gen_id = None
+        else:
+            g_status = "UNCONFIGURED"
+            g_protected = False
+            g_gen_id = None
+            exported_gen_id = latest_exported_gen
 
-        d_updated = current_ptr.get("updated_at_utc")
         d_local_tier = {
             "status": "OK" if active_gen_id else "EMPTY",
             "generation_id": active_gen_id,
-            "updated_at_utc": int(d_updated) if isinstance(d_updated, (int, float)) else None,
+            "updated_at_utc": _safe_int(current_ptr.get("updated_at_utc")),
         }
         gdrive_tier = {
             "status": g_status,
             "off_device_protected": g_protected,
             "generation_id": g_gen_id,
+            "exported_generation_id": exported_gen_id,
             "last_remote_confirmed_generation_id": (
                 str(last_remote_dict["generation_id"])
                 if last_remote_dict and last_remote_dict.get("generation_id")
                 else None
             ),
             "last_remote_confirmed_at_utc": (
-                int(last_remote_dict["confirmed_at_utc"])
+                _safe_int(last_remote_dict.get("confirmed_at_utc"))
                 if last_remote_dict
-                and isinstance(last_remote_dict.get("confirmed_at_utc"), (int, float))
                 else None
             ),
         }
@@ -366,51 +534,48 @@ class ResearchStatusService:
             },
         }
 
-    def _build_snapshot_sync(self) -> dict[str, Any]:
-        now_ts = int(self._clock())
-        wh_dir = self.warehouse_dir
-        duckdb_path = wh_dir / "catalog" / "warehouse.duckdb"
-        ledger = _read_json_file(wh_dir / "ops" / "milestone_alerts_sent.json") or {}
-        ledger_campaigns = ledger.get("campaigns")
-        ledger_campaigns_dict = ledger_campaigns if isinstance(ledger_campaigns, dict) else {}
-
-        base_hb = self._read_heartbeat_artifacts(wh_dir, None)
-
-        if not duckdb_path.is_file():
-            return {
-                "heartbeat": {
-                    **base_hb,
-                    "warehouse_status": "NOT_FOUND",
-                    "storage_tiers": {
-                        **base_hb["storage_tiers"],
-                        "d_local": {**base_hb["storage_tiers"]["d_local"], "status": "NOT_FOUND"},
-                    },
-                    "stale_cache": False,
-                    "checked_at_utc": now_ts,
-                    "error": self._redact(f"Warehouse DuckDB not found at {duckdb_path}"),
-                },
-                "campaign": _empty_campaign_payload(),
-                "policies": [],
-                "evaluations": _empty_evaluations_payload(),
-            }
-
-        if _duckdb_mod is None:
-            return {
-                "heartbeat": {
-                    **base_hb,
-                    "warehouse_status": "DEGRADED",
-                    "stale_cache": False,
-                    "checked_at_utc": now_ts,
-                    "error": "duckdb package unavailable in backend runtime",
-                },
-                "campaign": _empty_campaign_payload(),
-                "policies": [],
-                "evaluations": _empty_evaluations_payload(),
-            }
-
-        conn = None
+    def _safe_read_heartbeat_artifacts(
+        self,
+        wh_dir: Path,
+        db_active_gen_id: str | None,
+    ) -> tuple[dict[str, Any], str | None]:
         try:
-            conn = _duckdb_mod.connect(str(duckdb_path), read_only=True)
+            return self._read_heartbeat_artifacts(wh_dir, db_active_gen_id), None
+        except Exception as exc:
+            fallback = {
+                "active_generation_id": db_active_gen_id,
+                "last_daily_sync_utc": None,
+                "last_daily_sync_status": None,
+                "peak_rss_mb": None,
+                "storage_tiers": {
+                    "d_local": {
+                        "status": "DEGRADED",
+                        "generation_id": db_active_gen_id,
+                        "updated_at_utc": None,
+                    },
+                    "e_mirror": {
+                        "status": "UNCONFIGURED",
+                        "generation_id": None,
+                        "verified_files": None,
+                        "retained_count": 0,
+                        "topology_class": None,
+                    },
+                    "gdrive": {
+                        "status": "UNCONFIGURED",
+                        "off_device_protected": False,
+                        "generation_id": db_active_gen_id,
+                        "exported_generation_id": None,
+                        "last_remote_confirmed_generation_id": None,
+                        "last_remote_confirmed_at_utc": None,
+                    },
+                },
+            }
+            return fallback, self._redact(f"Artifact read error: {exc}")
+
+    def _extract_duckdb_rows(self, duckdb_path: Path) -> dict[str, Any]:
+        """Open DuckDB read_only=True, extract raw SQL rows, and close handle immediately."""
+        conn = _duckdb_mod.connect(str(duckdb_path), read_only=True)
+        try:
             tables = {
                 str(r[0])
                 for r in conn.execute(
@@ -432,44 +597,227 @@ class ResearchStatusService:
                 if gen_row is not None:
                     db_active_gen = str(gen_row[0])
 
-            hb = self._read_heartbeat_artifacts(wh_dir, db_active_gen)
-            missing_tables = sorted(REQUIRED_WP5A_TABLES - tables)
-            warehouse_status = "DEGRADED" if missing_tables else "OK"
+            camp_row = None
+            if "evaluation_campaigns" in tables:
+                camp_row = conn.execute(
+                    """
+                    SELECT campaign_id, campaign_name, status, champion_policy_id,
+                           eligibility_policy_sha256, excluded_windows_json
+                    FROM evaluation_campaigns
+                    WHERE status = 'FROZEN'
+                    ORDER BY
+                        (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
+                        frozen_at_utc DESC NULLS LAST,
+                        created_at_utc DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
 
-            campaign_payload, clean_filled_rows = self._query_campaign_and_outcomes(
-                conn, tables, ledger_campaigns_dict
-            )
-            policies_payload = self._query_policies(
-                conn,
-                tables,
-                campaign_id=campaign_payload["campaign_id"],
-                champion_policy_id=campaign_payload["champion_policy_id"],
-            )
-            evaluations_payload = self._query_evaluations(
-                conn,
-                tables,
-                campaign_id=campaign_payload["campaign_id"],
-                n_groups=int(campaign_payload["n_groups"]),
-                clean_filled_rows=clean_filled_rows,
-            )
+            campaign_id = str(camp_row[0]) if camp_row is not None else None
+            champion_policy_id = str(camp_row[3]) if camp_row is not None else None
+
+            outcome_rows: list[tuple[Any, ...]] = []
+            if "action_outcomes" in tables and campaign_id and champion_policy_id:
+                outcome_rows = conn.execute(
+                    """
+                    SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
+                    FROM action_outcomes
+                    WHERE campaign_id = ? AND policy_id = ?
+                    ORDER BY decision_time_utc ASC
+                    """,
+                    [campaign_id, champion_policy_id],
+                ).fetchall()
+
+            rolls_completed = 0
+            if "contract_rollover_ledger" in tables:
+                roll_cols = {
+                    str(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'main'
+                          AND table_name = 'contract_rollover_ledger'
+                        """
+                    ).fetchall()
+                }
+                required_roll_cols = {
+                    "provider",
+                    "live_mode",
+                    "timeframe",
+                    "source_kind",
+                    "revision_seq",
+                }
+                if required_roll_cols <= roll_cols:
+                    roll_sql = """
+                        WITH latest_rolls AS (
+                            SELECT provider, live_mode, root_symbol, timeframe, source_kind,
+                                   roll_seq, roll_status, roll_decision_utc
+                            FROM contract_rollover_ledger
+                            QUALIFY ROW_NUMBER() OVER (
+                                PARTITION BY provider, live_mode, root_symbol,
+                                             timeframe, source_kind, roll_seq
+                                ORDER BY revision_seq DESC
+                            ) = 1
+                        )
+                        SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
+                        FROM latest_rolls
+                        WHERE roll_status IN ('COMPLETED', 'COMMITTED')
+                          AND roll_decision_utc > ?
+                    """
+                else:
+                    roll_sql = """
+                        SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
+                        FROM contract_rollover_ledger
+                        WHERE roll_status IN ('COMPLETED', 'COMMITTED')
+                          AND roll_decision_utc > ?
+                    """
+                roll_row = conn.execute(roll_sql, [INSPECTED_OCT_DEC_2026_END_UTC]).fetchone()
+                if roll_row is not None and roll_row[0] is not None:
+                    rolls_completed = int(roll_row[0])
+
+            registry_rows: list[tuple[Any, ...]] = []
+            if "strategy_registry" in tables:
+                if campaign_id:
+                    registry_rows = conn.execute(
+                        """
+                        SELECT policy_id, state, transition_reason, updated_at_utc
+                        FROM strategy_registry
+                        WHERE campaign_id = ?
+                        ORDER BY updated_at_utc DESC
+                        """,
+                        [campaign_id],
+                    ).fetchall()
+                else:
+                    registry_rows = conn.execute(
+                        """
+                        SELECT policy_id, state, transition_reason, updated_at_utc
+                        FROM strategy_registry
+                        ORDER BY updated_at_utc DESC
+                        """
+                    ).fetchall()
+
+            policy_rows: list[tuple[Any, ...]] = []
+            if "policy_definitions" in tables:
+                policy_rows = conn.execute(
+                    """
+                    SELECT policy_id, policy_version, policy_status, is_executable,
+                           spec_completeness_status, mgc_role, incompleteness_reason,
+                           updated_at_utc
+                    FROM policy_definitions
+                    ORDER BY policy_id ASC
+                    """
+                ).fetchall()
+
+            eval_runs: list[tuple[Any, ...]] = []
+            v09_row: tuple[Any, ...] | None = None
+            cusum_row: tuple[Any, ...] | None = None
+            if "evaluation_runs" in tables:
+                base_select = """
+                    SELECT eval_run_id, campaign_id, run_kind, champion_policy_id,
+                           challenger_policy_id, outcome_status, n_groups, pbo_value,
+                           pbo_status, psi_value, psi_status, summary_json, created_at_utc
+                    FROM evaluation_runs
+                """
+                if campaign_id:
+                    eval_runs = conn.execute(
+                        base_select
+                        + " WHERE campaign_id = ?"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10",
+                        [campaign_id],
+                    ).fetchall()
+                    v09_row = conn.execute(
+                        base_select
+                        + " WHERE campaign_id = ? AND run_kind = 'V09_HISTORICAL_REPLAY'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
+                        [campaign_id],
+                    ).fetchone()
+                    cusum_row = conn.execute(
+                        base_select
+                        + " WHERE campaign_id = ? AND run_kind = 'S05_CUSUM_MONITOR'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
+                        [campaign_id],
+                    ).fetchone()
+                else:
+                    eval_runs = conn.execute(
+                        base_select + " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10"
+                    ).fetchall()
+                    v09_row = conn.execute(
+                        base_select
+                        + " WHERE run_kind = 'V09_HISTORICAL_REPLAY'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
+                    ).fetchone()
+                    cusum_row = conn.execute(
+                        base_select
+                        + " WHERE run_kind = 'S05_CUSUM_MONITOR'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
+                    ).fetchone()
 
             return {
+                "tables": tables,
+                "db_active_gen": db_active_gen,
+                "camp_row": camp_row,
+                "outcome_rows": outcome_rows,
+                "rolls_completed": rolls_completed,
+                "registry_rows": registry_rows,
+                "policy_rows": policy_rows,
+                "eval_runs": eval_runs,
+                "v09_row": v09_row,
+                "cusum_row": cusum_row,
+            }
+        finally:
+            try:
+                conn.close()
+            except Exception as close_exc:  # pragma: no cover - defensive close
+                _ = self._redact(str(close_exc))
+
+    def _build_snapshot_sync(self) -> dict[str, Any]:
+        now_ts = int(self._clock())
+        wh_dir = self.warehouse_dir
+        duckdb_path = wh_dir / "catalog" / "warehouse.duckdb"
+
+        if not duckdb_path.is_file():
+            base_hb, hb_err = self._safe_read_heartbeat_artifacts(wh_dir, None)
+            err_msg = self._redact(f"Warehouse DuckDB not found at {duckdb_path}")
+            if hb_err:
+                err_msg = f"{err_msg}; {hb_err}"
+            return {
                 "heartbeat": {
-                    **hb,
-                    "warehouse_status": warehouse_status,
+                    **base_hb,
+                    "warehouse_status": "NOT_FOUND",
+                    "storage_tiers": {
+                        **base_hb["storage_tiers"],
+                        "d_local": {**base_hb["storage_tiers"]["d_local"], "status": "NOT_FOUND"},
+                    },
                     "stale_cache": False,
                     "checked_at_utc": now_ts,
-                    "error": (
-                        f"Missing warehouse tables: {', '.join(missing_tables)}"
-                        if missing_tables
-                        else None
-                    ),
+                    "error": err_msg,
                 },
-                "campaign": campaign_payload,
-                "policies": policies_payload,
-                "evaluations": evaluations_payload,
+                "campaign": _empty_campaign_payload(),
+                "policies": [],
+                "evaluations": _empty_evaluations_payload(),
             }
+
+        if _duckdb_mod is None:
+            base_hb, _ = self._safe_read_heartbeat_artifacts(wh_dir, None)
+            return {
+                "heartbeat": {
+                    **base_hb,
+                    "warehouse_status": "DEGRADED",
+                    "stale_cache": False,
+                    "checked_at_utc": now_ts,
+                    "error": "duckdb package unavailable in backend runtime",
+                },
+                "campaign": _empty_campaign_payload(),
+                "policies": [],
+                "evaluations": _empty_evaluations_payload(),
+            }
+
+        # Step 1 (P1-08): Extract SQL rows & immediately close DuckDB before reading JSON files.
+        try:
+            db_data = self._extract_duckdb_rows(duckdb_path)
         except Exception as exc:
+            base_hb, _ = self._safe_read_heartbeat_artifacts(wh_dir, None)
             is_lock = _is_duckdb_lock_error(exc)
             return {
                 "heartbeat": {
@@ -483,35 +831,61 @@ class ResearchStatusService:
                 "policies": [],
                 "evaluations": _empty_evaluations_payload(),
             }
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception as close_exc:  # pragma: no cover - defensive close
-                    _ = self._redact(str(close_exc))
 
-    def _query_campaign_and_outcomes(
+        # Step 2: Read disk JSON artifacts after DuckDB connection is already closed.
+        hb, hb_err = self._safe_read_heartbeat_artifacts(wh_dir, db_data["db_active_gen"])
+        ledger = _read_json_file(wh_dir / "ops" / "milestone_alerts_sent.json") or {}
+        ledger_campaigns = ledger.get("campaigns")
+        ledger_campaigns_dict = ledger_campaigns if isinstance(ledger_campaigns, dict) else {}
+
+        tables: set[str] = db_data["tables"]
+        missing_tables = sorted(REQUIRED_WP5A_TABLES - tables)
+        warehouse_status = "DEGRADED" if (missing_tables or hb_err) else "OK"
+        err_parts: list[str] = []
+        if missing_tables:
+            err_parts.append(f"Missing warehouse tables: {', '.join(missing_tables)}")
+        if hb_err:
+            err_parts.append(hb_err)
+
+        campaign_payload, clean_filled_pnls = self._build_campaign_payload(
+            db_data["camp_row"],
+            db_data["outcome_rows"],
+            db_data["rolls_completed"],
+            ledger_campaigns_dict,
+        )
+        policies_payload = self._build_policies_payload(
+            db_data["policy_rows"],
+            db_data["registry_rows"],
+            champion_policy_id=campaign_payload["champion_policy_id"],
+        )
+        evaluations_payload = self._build_evaluations_payload(
+            db_data["eval_runs"],
+            db_data["v09_row"],
+            db_data["cusum_row"],
+            n_groups=int(campaign_payload["n_groups"]),
+            clean_filled_pnls=clean_filled_pnls,
+        )
+
+        return {
+            "heartbeat": {
+                **hb,
+                "warehouse_status": warehouse_status,
+                "stale_cache": False,
+                "checked_at_utc": now_ts,
+                "error": "; ".join(err_parts) if err_parts else None,
+            },
+            "campaign": campaign_payload,
+            "policies": policies_payload,
+            "evaluations": evaluations_payload,
+        }
+
+    def _build_campaign_payload(
         self,
-        conn: Any,
-        tables: set[str],
+        camp_row: tuple[Any, ...] | None,
+        outcome_rows: list[tuple[Any, ...]],
+        rolls_completed: int,
         ledger_campaigns: dict[str, Any],
-    ) -> tuple[dict[str, Any], list[tuple[int, float]]]:
-        if "evaluation_campaigns" not in tables:
-            return _empty_campaign_payload(), []
-
-        camp_row = conn.execute(
-            """
-            SELECT campaign_id, campaign_name, status, champion_policy_id,
-                   eligibility_policy_sha256, excluded_windows_json
-            FROM evaluation_campaigns
-            WHERE status = 'FROZEN'
-            ORDER BY
-                (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
-                frozen_at_utc DESC NULLS LAST,
-                created_at_utc DESC
-            LIMIT 1
-            """
-        ).fetchone()
+    ) -> tuple[dict[str, Any], list[float]]:
         if camp_row is None:
             return _empty_campaign_payload(), []
 
@@ -538,48 +912,27 @@ class ResearchStatusService:
         wins = 0
         losses = 0
         excluded_count = 0
-        clean_filled_rows: list[tuple[int, float]] = []
+        clean_filled_pnls: list[float] = []
 
-        if "action_outcomes" in tables:
-            rows = conn.execute(
-                """
-                SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
-                FROM action_outcomes
-                WHERE campaign_id = ? AND policy_id = ?
-                ORDER BY decision_time_utc ASC
-                """,
-                [campaign_id, champion_policy_id],
-            ).fetchall()
-            for opp_id, decision_ts_raw, out_status, net_pnl in rows:
-                ts = int(decision_ts_raw)
-                if INSPECTED_OCT_DEC_2026_START_UTC <= ts <= INSPECTED_OCT_DEC_2026_END_UTC:
+        for opp_id, decision_ts_raw, out_status, net_pnl in outcome_rows:
+            ts = int(decision_ts_raw)
+            if ts <= INSPECTED_OCT_DEC_2026_END_UTC:
+                if ts >= INSPECTED_OCT_DEC_2026_START_UTC:
                     excluded_count += 1
+                continue
+            opp_ids.add(str(opp_id))
+            day_str, week_str = _globex_iso_week(ts)
+            globex_days_set.add(day_str)
+            active_weeks_set.add(week_str)
+            if str(out_status) in {"FILLED", "FILLED_CLOSED"} and net_pnl is not None:
+                pnl_val = _safe_float(net_pnl)
+                if pnl_val is None:
                     continue
-                opp_ids.add(str(opp_id))
-                day_str, week_str = _globex_iso_week(ts)
-                globex_days_set.add(day_str)
-                active_weeks_set.add(week_str)
-                if str(out_status) == "FILLED" and net_pnl is not None:
-                    pnl_val = float(net_pnl)
-                    clean_filled_rows.append((ts, pnl_val))
-                    if pnl_val > 0.0:
-                        wins += 1
-                    else:
-                        losses += 1
-
-        rolls_completed = 0
-        if "contract_rollover_ledger" in tables:
-            roll_row = conn.execute(
-                """
-                SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
-                FROM contract_rollover_ledger
-                WHERE roll_status IN ('COMPLETED', 'COMMITTED')
-                  AND roll_decision_utc > ?
-                """,
-                [INSPECTED_OCT_DEC_2026_END_UTC],
-            ).fetchone()
-            if roll_row is not None and roll_row[0] is not None:
-                rolls_completed = int(roll_row[0])
+                clean_filled_pnls.append(pnl_val)
+                if pnl_val > 0.0:
+                    wins += 1
+                else:
+                    losses += 1
 
         n_groups = len(opp_ids)
         globex_days = len(globex_days_set)
@@ -612,11 +965,7 @@ class ResearchStatusService:
                             }
                 alerts_sent[str(milestone_key)] = {
                     "milestone": str(rec.get("milestone") or milestone_key),
-                    "sent_at_utc": (
-                        int(rec["sent_at_utc"])
-                        if isinstance(rec.get("sent_at_utc"), (int, float))
-                        else None
-                    ),
+                    "sent_at_utc": _safe_int(rec.get("sent_at_utc")),
                     "channels": safe_channels,
                 }
 
@@ -644,57 +993,25 @@ class ResearchStatusService:
                 },
                 "milestone_alerts_sent": alerts_sent,
             },
-            clean_filled_rows,
+            clean_filled_pnls,
         )
 
-    def _query_policies(
+    def _build_policies_payload(
         self,
-        conn: Any,
-        tables: set[str],
+        policy_rows: list[tuple[Any, ...]],
+        registry_rows: list[tuple[Any, ...]],
         *,
-        campaign_id: str | None,
         champion_policy_id: str | None,
     ) -> list[dict[str, Any]]:
-        if "policy_definitions" not in tables:
-            return []
-
         registry_map: dict[str, tuple[str, str | None, int]] = {}
-        if "strategy_registry" in tables:
-            if campaign_id:
-                reg_rows = conn.execute(
-                    """
-                    SELECT policy_id, state, transition_reason, updated_at_utc
-                    FROM strategy_registry
-                    WHERE campaign_id = ?
-                    ORDER BY updated_at_utc DESC
-                    """,
-                    [campaign_id],
-                ).fetchall()
-            else:
-                reg_rows = conn.execute(
-                    """
-                    SELECT policy_id, state, transition_reason, updated_at_utc
-                    FROM strategy_registry
-                    ORDER BY updated_at_utc DESC
-                    """
-                ).fetchall()
-            for pid, st, reason, upd in reg_rows:
-                pid_s = str(pid)
-                if pid_s not in registry_map:
-                    registry_map[pid_s] = (
-                        str(st),
-                        str(reason) if reason is not None else None,
-                        int(upd) if upd is not None else 0,
-                    )
-
-        pol_rows = conn.execute(
-            """
-            SELECT policy_id, policy_version, policy_status, is_executable,
-                   spec_completeness_status, mgc_role, incompleteness_reason, updated_at_utc
-            FROM policy_definitions
-            ORDER BY policy_id ASC
-            """
-        ).fetchall()
+        for pid, st, reason, upd in registry_rows:
+            pid_s = str(pid)
+            if pid_s not in registry_map:
+                registry_map[pid_s] = (
+                    str(st),
+                    self._redact(str(reason)) if reason is not None else None,
+                    int(upd) if upd is not None else 0,
+                )
 
         out: list[dict[str, Any]] = []
         for (
@@ -706,7 +1023,7 @@ class ResearchStatusService:
             mgc_role,
             incomp_reason,
             updated_at,
-        ) in pol_rows:
+        ) in policy_rows:
             pid = str(policy_id)
             exec_bool = bool(is_executable)
             comp_str = str(spec_status)
@@ -717,7 +1034,7 @@ class ResearchStatusService:
             elif barred:
                 promo_state = "INSUFFICIENT_EVIDENCE"
                 trans_reason = (
-                    str(incomp_reason)
+                    self._redact(str(incomp_reason))
                     if incomp_reason
                     else "Barred incomplete policy spec"
                 )
@@ -740,7 +1057,9 @@ class ResearchStatusService:
                     "spec_completeness_status": comp_str,
                     "mgc_role": str(mgc_role),
                     "incompleteness_reason": (
-                        str(incomp_reason) if incomp_reason is not None else None
+                        self._redact(str(incomp_reason))
+                        if incomp_reason is not None
+                        else None
                     ),
                     "barred": barred,
                     "state": promo_state,
@@ -750,73 +1069,8 @@ class ResearchStatusService:
             )
         return out
 
-    def _query_evaluations(
-        self,
-        conn: Any,
-        tables: set[str],
-        *,
-        campaign_id: str | None,
-        n_groups: int,
-        clean_filled_rows: list[tuple[int, float]],
-    ) -> dict[str, Any]:
-        payload = _empty_evaluations_payload()
-
-        # Rolling 20/25 descriptive monitor over clean OOS filled trades
-        recent_25 = clean_filled_rows[-25:]
-        sample_size = len(recent_25)
-        recent_wins = sum(1 for _, pnl in recent_25 if pnl > 0.0)
-        recent_pnl = round(sum(pnl for _, pnl in recent_25), 2)
-        win_rate_pct = round(100.0 * recent_wins / sample_size, 2) if sample_size > 0 else None
-        if sample_size < 20:
-            rolling_status = "INSUFFICIENT_SAMPLE"
-        elif recent_pnl < 0.0 or (win_rate_pct is not None and win_rate_pct < 40.0):
-            rolling_status = "WARNING"
-        else:
-            rolling_status = "OK"
-
-        payload["rolling_20_25"] = {
-            "status": rolling_status,
-            "sample_size": sample_size,
-            "window_size": 25,
-            "min_sample": 20,
-            "win_rate_pct": win_rate_pct,
-            "net_pnl_dollars": recent_pnl,
-            "auto_mutate_strategy": False,
-        }
-
-        if "evaluation_runs" not in tables:
-            return payload
-
-        if campaign_id:
-            run_rows = conn.execute(
-                """
-                SELECT eval_run_id, campaign_id, run_kind, champion_policy_id, challenger_policy_id,
-                       outcome_status, n_groups, pbo_value, pbo_status, psi_value, psi_status,
-                       summary_json, created_at_utc
-                FROM evaluation_runs
-                WHERE campaign_id = ?
-                ORDER BY created_at_utc DESC, eval_run_id DESC
-                LIMIT 20
-                """,
-                [campaign_id],
-            ).fetchall()
-        else:
-            run_rows = conn.execute(
-                """
-                SELECT eval_run_id, campaign_id, run_kind, champion_policy_id, challenger_policy_id,
-                       outcome_status, n_groups, pbo_value, pbo_status, psi_value, psi_status,
-                       summary_json, created_at_utc
-                FROM evaluation_runs
-                ORDER BY created_at_utc DESC, eval_run_id DESC
-                LIMIT 20
-                """
-            ).fetchall()
-
-        latest_runs: list[dict[str, Any]] = []
-        v09_replay: dict[str, Any] | None = None
-        cusum_run: dict[str, Any] | None = None
-
-        for (
+    def _serialize_eval_row(self, row: tuple[Any, ...]) -> dict[str, Any]:
+        (
             eval_run_id,
             run_campaign_id,
             run_kind,
@@ -830,55 +1084,103 @@ class ResearchStatusService:
             psi_stat,
             summary_raw,
             created_ts,
-        ) in run_rows:
-            try:
-                summary = json.loads(str(summary_raw or "{}"))
-                if not isinstance(summary, dict):
-                    summary = {}
-            except ValueError:
-                summary = {}
+        ) = row
+        summary = self._sanitize_eval_summary(str(summary_raw or "{}"))
+        return {
+            "eval_run_id": str(eval_run_id),
+            "campaign_id": str(run_campaign_id),
+            "run_kind": str(run_kind),
+            "champion_policy_id": str(champ_pid),
+            "challenger_policy_id": str(chal_pid) if chal_pid is not None else None,
+            "outcome_status": str(out_status),
+            "n_groups": int(run_n_groups),
+            "pbo_value": _safe_float(pbo_val),
+            "pbo_status": str(pbo_stat),
+            "psi_value": _safe_float(psi_val),
+            "psi_status": str(psi_stat),
+            "summary": summary,
+            "created_at_utc": int(created_ts),
+        }
 
-            entry = {
-                "eval_run_id": str(eval_run_id),
-                "campaign_id": str(run_campaign_id),
-                "run_kind": str(run_kind),
-                "champion_policy_id": str(champ_pid),
-                "challenger_policy_id": str(chal_pid) if chal_pid is not None else None,
-                "outcome_status": str(out_status),
-                "n_groups": int(run_n_groups),
-                "pbo_value": float(pbo_val) if pbo_val is not None else None,
-                "pbo_status": str(pbo_stat),
-                "psi_value": float(psi_val) if psi_val is not None else None,
-                "psi_status": str(psi_stat),
-                "summary": summary,
-                "created_at_utc": int(created_ts),
+    def _build_evaluations_payload(
+        self,
+        eval_runs: list[tuple[Any, ...]],
+        v09_row: tuple[Any, ...] | None,
+        cusum_row: tuple[Any, ...] | None,
+        *,
+        n_groups: int,
+        clean_filled_pnls: list[float],
+    ) -> dict[str, Any]:
+        payload = _empty_evaluations_payload()
+
+        # Rolling 20-trade and 25-trade independent descriptive alerts (splits.py:219-258)
+        w20 = _build_rolling_window_summary(clean_filled_pnls, 20)
+        w25 = _build_rolling_window_summary(clean_filled_pnls, 25)
+        combined_codes = list(dict.fromkeys([*w20["warning_codes"], *w25["warning_codes"]]))
+        if w20["status"] == "DESCRIPTIVE_WARNING" or w25["status"] == "DESCRIPTIVE_WARNING":
+            rolling_status = "DESCRIPTIVE_WARNING"
+        elif w20["status"] == "OK":
+            rolling_status = "OK"
+        else:
+            rolling_status = "INSUFFICIENT_TRADES"
+
+        tail_for_display = w25 if w25["status"] != "INSUFFICIENT_TRADES" else w20
+        if tail_for_display["status"] == "INSUFFICIENT_TRADES":
+            sample_size = len(clean_filled_pnls[-25:])
+            disp_wr = (
+                round(
+                    100.0
+                    * sum(1 for x in clean_filled_pnls[-25:] if x > 0.0)
+                    / sample_size,
+                    2,
+                )
+                if sample_size > 0
+                else None
+            )
+            disp_pnl = round(sum(clean_filled_pnls[-25:]), 2)
+        else:
+            sample_size = int(tail_for_display["observed_trades"])
+            disp_wr = tail_for_display["win_rate_pct"]
+            disp_pnl = round(float(tail_for_display["rolling_net_pnl_dollars"]), 2)
+
+        payload["rolling_20_25"] = {
+            "status": rolling_status,
+            "sample_size": sample_size,
+            "window_size": 25,
+            "min_sample": 20,
+            "win_rate_pct": disp_wr,
+            "net_pnl_dollars": disp_pnl,
+            "warning_codes": combined_codes,
+            "window_20": w20,
+            "window_25": w25,
+            "auto_mutate_strategy": False,
+        }
+
+        latest_runs = [self._serialize_eval_row(row) for row in eval_runs[:10]]
+        v09_replay: dict[str, Any] | None = None
+        if v09_row is not None:
+            v09_entry = self._serialize_eval_row(v09_row)
+            v09_sum = v09_entry["summary"]
+            v09_replay = {
+                "eval_run_id": v09_entry["eval_run_id"],
+                "outcome_status": v09_entry["outcome_status"],
+                "claim_id": v09_sum.get("claim_id"),
+                "provenance_label": v09_sum.get("provenance_label"),
+                "blocks_fresh_shadow_capture": bool(
+                    v09_sum.get("blocks_fresh_shadow_capture", False)
+                ),
+                "legacy_filled": v09_sum.get("legacy_filled"),
+                "legacy_net_pnl": v09_sum.get("legacy_net_pnl"),
+                "active_filled": v09_sum.get("active_filled"),
+                "active_net_pnl": v09_sum.get("active_net_pnl"),
+                "cutoff_divergence_count": v09_sum.get("cutoff_divergence_count"),
+                "mismatch_reasons": (
+                    list(v09_sum["mismatch_reasons"])
+                    if isinstance(v09_sum.get("mismatch_reasons"), list)
+                    else []
+                ),
+                "created_at_utc": v09_entry["created_at_utc"],
             }
-            latest_runs.append(entry)
-
-            if v09_replay is None and str(run_kind) == "V09_HISTORICAL_REPLAY":
-                v09_replay = {
-                    "eval_run_id": str(eval_run_id),
-                    "outcome_status": str(out_status),
-                    "claim_id": summary.get("claim_id"),
-                    "provenance_label": summary.get("provenance_label"),
-                    "blocks_fresh_shadow_capture": bool(
-                        summary.get("blocks_fresh_shadow_capture", False)
-                    ),
-                    "legacy_filled": summary.get("legacy_filled"),
-                    "legacy_net_pnl": summary.get("legacy_net_pnl"),
-                    "active_filled": summary.get("active_filled"),
-                    "active_net_pnl": summary.get("active_net_pnl"),
-                    "cutoff_divergence_count": summary.get("cutoff_divergence_count"),
-                    "mismatch_reasons": (
-                        list(summary["mismatch_reasons"])
-                        if isinstance(summary.get("mismatch_reasons"), list)
-                        else []
-                    ),
-                    "created_at_utc": int(created_ts),
-                }
-
-            if cusum_run is None and str(run_kind) == "S05_CUSUM_MONITOR":
-                cusum_run = entry
 
         if n_groups < 60:
             cusum_block = {
@@ -894,9 +1196,10 @@ class ResearchStatusService:
                 "auto_mutate_strategy": False,
                 "requires_owner_review": True,
             }
-        elif cusum_run is not None:
-            raw_cusum_status = str(cusum_run["outcome_status"])
-            csum = cusum_run["summary"]
+        elif cusum_row is not None:
+            cusum_entry = self._serialize_eval_row(cusum_row)
+            raw_cusum_status = str(cusum_entry["outcome_status"])
+            csum = cusum_entry["summary"]
             if raw_cusum_status.startswith("DRIFT_ALERT"):
                 ui_cusum_status = "DRIFT_ALERT"
             elif raw_cusum_status == "IN_CONTROL":
@@ -906,20 +1209,20 @@ class ResearchStatusService:
             cusum_block = {
                 "status": ui_cusum_status,
                 "detail_status": raw_cusum_status,
-                "observed_count": int(cusum_run["n_groups"]),
+                "observed_count": int(cusum_entry["n_groups"]),
                 "required_n_groups": 60,
-                "max_c_pos": csum.get("max_c_pos", 0.0),
-                "max_c_neg": csum.get("max_c_neg", 0.0),
-                "first_alert_index": csum.get("first_alert_index"),
-                "h_threshold": csum.get("h_threshold"),
-                "k_allowance": csum.get("k_allowance"),
+                "max_c_pos": _safe_float(csum.get("max_c_pos")) or 0.0,
+                "max_c_neg": _safe_float(csum.get("max_c_neg")) or 0.0,
+                "first_alert_index": _safe_int(csum.get("first_alert_index")),
+                "h_threshold": _safe_float(csum.get("h_threshold")),
+                "k_allowance": _safe_float(csum.get("k_allowance")),
                 "auto_mutate_strategy": False,
                 "requires_owner_review": True,
             }
         else:
             cusum_block = {
-                "status": "IN_CONTROL",
-                "detail_status": "IN_CONTROL",
+                "status": "PENDING_RUN",
+                "detail_status": "PENDING_RUN",
                 "observed_count": n_groups,
                 "required_n_groups": 60,
                 "max_c_pos": 0.0,
@@ -931,7 +1234,7 @@ class ResearchStatusService:
                 "requires_owner_review": True,
             }
 
-        payload["latest_runs"] = latest_runs[:10]
+        payload["latest_runs"] = latest_runs
         payload["v09_replay"] = v09_replay
         payload["wp5b_cusum"] = cusum_block
         payload["auto_mutate_strategy"] = False

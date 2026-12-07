@@ -1184,6 +1184,7 @@ export interface ResearchStorageTierGdrive {
   status: string;
   off_device_protected: boolean;
   generation_id: string | null;
+  exported_generation_id?: string | null | undefined;
   last_remote_confirmed_generation_id: string | null;
   last_remote_confirmed_at_utc: number | null;
 }
@@ -1283,18 +1284,32 @@ export interface ResearchV09Replay {
   created_at_utc: number;
 }
 
+export interface ResearchRollingWindowSummary {
+  window_size: 20 | 25 | number;
+  observed_trades: number;
+  rolling_wr_fraction: number | null;
+  win_rate_pct: number | null;
+  rolling_net_pnl_dollars: number | null;
+  status: "INSUFFICIENT_TRADES" | "OK" | "DESCRIPTIVE_WARNING" | string;
+  warning_codes: string[];
+  auto_mutate_strategy: false;
+}
+
 export interface ResearchRolling2025 {
-  status: "OK" | "WARNING" | "INSUFFICIENT_SAMPLE" | string;
+  status: "OK" | "WARNING" | "DESCRIPTIVE_WARNING" | "INSUFFICIENT_SAMPLE" | "INSUFFICIENT_TRADES" | string;
   sample_size: number;
   window_size: number;
   min_sample: number;
   win_rate_pct: number | null;
   net_pnl_dollars: number;
+  warning_codes?: string[] | undefined;
+  window_20?: ResearchRollingWindowSummary | undefined;
+  window_25?: ResearchRollingWindowSummary | undefined;
   auto_mutate_strategy: false;
 }
 
 export interface ResearchWp5bCusum {
-  status: "DATA_GATED" | "IN_CONTROL" | "DRIFT_ALERT" | string;
+  status: "DATA_GATED" | "PENDING_RUN" | "IN_CONTROL" | "DRIFT_ALERT" | string;
   detail_status: string;
   observed_count: number;
   required_n_groups: number;

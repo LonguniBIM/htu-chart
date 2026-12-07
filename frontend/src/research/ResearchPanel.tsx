@@ -48,6 +48,9 @@ function gdriveTone(status: string): BadgeTone {
   if (status === "LOCAL_EXPORT_READY") {
     return "amber";
   }
+  if (status === "STALE_EXPORT" || status === "NOT_EXPORTED") {
+    return "red";
+  }
   return "neutral";
 }
 
@@ -95,7 +98,7 @@ function rollingTone(status: string): BadgeTone {
   if (status === "OK") {
     return "green";
   }
-  if (status === "WARNING") {
+  if (status === "WARNING" || status === "DESCRIPTIVE_WARNING") {
     return "red";
   }
   return "amber";
@@ -334,6 +337,10 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
                 <small>
                   off_device_protected:{" "}
                   {heartbeat.storage_tiers.gdrive.off_device_protected ? "true" : "false"}
+                  {heartbeat.storage_tiers.gdrive.exported_generation_id &&
+                  heartbeat.storage_tiers.gdrive.status === "STALE_EXPORT"
+                    ? ` · exported_gen: ${heartbeat.storage_tiers.gdrive.exported_generation_id}`
+                    : ""}
                   {heartbeat.storage_tiers.gdrive.last_remote_confirmed_generation_id
                     ? ` · last REMOTE_CONFIRMED: ${heartbeat.storage_tiers.gdrive.last_remote_confirmed_generation_id}`
                     : ""}
@@ -498,7 +505,7 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
                 data-testid="auto-mutate-badge"
                 className="research-badge research-badge--green"
               >
-                auto_mutate_strategy: {String(evaluations.auto_mutate_strategy)}
+                auto_mutate_strategy: false
               </span>
             </div>
 
@@ -535,6 +542,7 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
                 <div className="research-tier-card__row">
                   <strong>Rolling 20 / 25 Monitor</strong>
                   <span
+                    data-testid="rolling-status-badge"
                     className={`research-badge research-badge--${rollingTone(
                       evaluations.rolling_20_25.status,
                     )}`}
@@ -549,6 +557,9 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
                     ? `${evaluations.rolling_20_25.win_rate_pct.toFixed(1)}%`
                     : "—"}{" "}
                   · PnL: {formatSignedUsd(evaluations.rolling_20_25.net_pnl_dollars)}
+                  {evaluations.rolling_20_25.window_20 && evaluations.rolling_20_25.window_25
+                    ? ` (20t: ${evaluations.rolling_20_25.window_20.status}, 25t: ${evaluations.rolling_20_25.window_25.status})`
+                    : ""}
                 </small>
               </div>
 
@@ -568,8 +579,7 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
                   observed: {evaluations.wp5b_cusum.observed_count} /{" "}
                   {evaluations.wp5b_cusum.required_n_groups} · max C+:{" "}
                   {evaluations.wp5b_cusum.max_c_pos.toFixed(2)} · max C-:{" "}
-                  {evaluations.wp5b_cusum.max_c_neg.toFixed(2)} · auto_mutate_strategy:{" "}
-                  {String(evaluations.wp5b_cusum.auto_mutate_strategy)}
+                  {evaluations.wp5b_cusum.max_c_neg.toFixed(2)} · auto_mutate_strategy: false
                 </small>
               </div>
             </div>

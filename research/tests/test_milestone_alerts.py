@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import threading
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pyarrow as pa
@@ -377,6 +380,7 @@ def test_daily_sync_integrates_milestone_alerts_and_survives_dispatch_and_write_
 
     monkeypatch.setattr(ma, "_atomic_write_json", boom_write)
 
+    dispatched_on_write_err: list[str] = []
     receipt = run_daily_sync(
         cfg,
         contracts=("CON.F.US.MES.Z26",),
@@ -385,24 +389,32 @@ def test_daily_sync_integrates_milestone_alerts_and_survives_dispatch_and_write_
         chain_mirror=False,
         chain_gdrive_export=False,
         live_app_detected_override=False,
-        milestone_telegram_sender=lambda *_a: ChannelDispatchOutcome("telegram", "SENT"),
-        milestone_toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SENT"),
+        milestone_telegram_sender=lambda *_a: dispatched_on_write_err.append("tg") or ChannelDispatchOutcome("telegram", "SENT"),
+        milestone_toast_sender=lambda *_a: dispatched_on_write_err.append("toast") or ChannelDispatchOutcome("windows_toast", "SENT"),
     )
     assert receipt.status == "COMPLETED"
     assert receipt.local_sync.status == "COMMITTED"
     assert receipt.milestone_alerts.status == "LEDGER_ERROR"
     assert receipt.milestone_alerts.metadata["errors"]
+    assert dispatched_on_write_err == []
     assert json.loads(ledger_path.read_text(encoding="utf-8")) == prior_ledger
 
     # Raising inside sender must also not fail daily_sync
     def raising_tg(*_a: object) -> ChannelDispatchOutcome:
         raise RuntimeError("network exploded")
 
+    monkeypatch.undo()
+    cfg2 = _make_cfg(tmp_path / "run2")
+    t2 = int(datetime(2026, 12, 1, 18, 0, tzinfo=NY_TZ).timestamp())
+    horizon2 = _create_min_source_fixture(cfg2.source_data_dir, t2, count=20)
+    assert cli_main(["--warehouse-dir", str(cfg2.warehouse_dir), "--source-data-dir", str(cfg2.source_data_dir), "init"]) == 0
+    _seed_campaign_duckdb(cfg2, outcomes=outcomes)
+
     receipt2 = run_daily_sync(
-        cfg,
+        cfg2,
         contracts=("CON.F.US.MES.Z26",),
         timeframes=("1m",),
-        capture_horizon_utc=horizon,
+        capture_horizon_utc=horizon2,
         chain_mirror=False,
         chain_gdrive_export=False,
         live_app_detected_override=False,
@@ -411,3 +423,171 @@ def test_daily_sync_integrates_milestone_alerts_and_survives_dispatch_and_write_
     )
     assert receipt2.status == "COMPLETED"
     assert receipt2.milestone_alerts.status == "DISPATCH_ERROR"
+
+
+def test_urllib_telegram_send_never_logs_credentials_and_respects_timeout(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Contract: Real stdlib urllib Telegram dispatch emits zero token/chat_id logs at DEBUG/INFO and bounds timeout <= 0.8s.
+    Defect caught: httpx INFO logs leaking /bot<TOKEN>/sendMessage URL into logs.
+    """
+    assert ma.DEFAULT_TELEGRAM_TIMEOUT_SEC <= 0.8
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    received: list[dict[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append({"path": self.path, "chat_id": str(body.get("chat_id", ""))})
+            payload = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    secret_token = "555666:LOG_LEAK_GUARD_TOKEN"
+    secret_chat = "4433221100"
+    try:
+        with caplog.at_level(logging.DEBUG):
+            res = evaluate_and_dispatch_milestone_alerts(
+                cfg,
+                env={
+                    "TELEGRAM_BOT_TOKEN": secret_token,
+                    "TELEGRAM_CHAT_ID": secret_chat,
+                    "TELEGRAM_API_BASE_URL": f"http://127.0.0.1:{port}",
+                },
+                toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SENT", "ok"),
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+    assert res.status == "ALERTED"
+    assert len(received) == 1
+    assert secret_token not in caplog.text
+    assert secret_chat not in caplog.text
+    ledger_text = res.ledger_path.read_text(encoding="utf-8")
+    assert secret_token not in ledger_text
+    assert secret_chat not in ledger_text
+
+
+def test_filled_closed_sep2026_exclusion_and_rollover_latest_revision(tmp_path: Path) -> None:
+    """Contract: Accepts FILLED_CLOSED outcomes, excludes pre-2027 (Sep 2026) rows, and counts only latest revision_seq rollovers.
+    Defect caught: Dropping FILLED_CLOSED rows, counting Sep 2026 data, or counting superseded COMMITTED rollovers.
+    """
+    cfg = _make_cfg(tmp_path)
+    sep_2026_rows = _build_clean_outcomes(20, start_day=date(2026, 9, 1), day_step=1, wins_count=10)
+    clean_2027_rows = [
+        (
+            f"fc_{i}",
+            int(
+                datetime.combine(
+                    date(2027, 1, 5) + timedelta(days=i * 2),
+                    datetime.min.time(),
+                    tzinfo=NY_TZ,
+                ).replace(hour=10).timestamp()
+            ),
+            "FILLED_CLOSED",
+            200.0 if i < 15 else -100.0,
+        )
+        for i in range(30)
+    ]
+    _seed_campaign_duckdb(cfg, outcomes=sep_2026_rows + clean_2027_rows)
+
+    # Seed rollover seq 1 with rev 1 COMMITTED superseded by rev 2 INELIGIBLE, plus valid seq 2 COMMITTED
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        roll_ts = int(datetime(2027, 3, 12, 10, 0, tzinfo=UTC).timestamp())
+        conn.execute(
+            """
+            INSERT INTO contract_rollover_ledger (
+                provider, live_mode, root_symbol, timeframe, source_kind, roll_seq, revision_seq,
+                old_contract_id, new_contract_id, roll_decision_utc, ledger_available_at_utc,
+                roll_status, missing_overlap_policy, policy_version, pre_roll_buffer_sec, reason
+            )
+            VALUES
+                ('topstepx', FALSE, 'MES', '1m', 'native', 1, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'init'),
+                ('topstepx', FALSE, 'MES', '1m', 'native', 1, 2, 'H27', 'M27', ?, ?, 'INELIGIBLE', 'INELIGIBLE', 'v1', 86400, 'superseded'),
+                ('topstepx', FALSE, 'MNQ', '1m', 'native', 2, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'valid')
+            """,
+            [roll_ts, roll_ts, roll_ts, roll_ts, roll_ts, roll_ts],
+        )
+    finally:
+        conn.close()
+
+    res = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={},
+        telegram_sender=lambda *_a: ChannelDispatchOutcome("telegram", "SENT"),
+        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SENT"),
+    )
+    assert res.progress is not None
+    assert res.progress.n_groups == 30
+    assert res.progress.wins == 15
+    assert res.progress.losses == 15
+    assert res.progress.rolls_completed == 1
+    assert res.triggered_milestones == ("S01_READY",)
+
+
+def test_concurrent_milestone_workers_dispatch_at_most_once(tmp_path: Path) -> None:
+    """Contract: Concurrent workers evaluating the same milestone under file lock + write-ahead claim dispatch strictly once total.
+    Defect caught: TOCTOU race sending duplicate milestone alerts when two processes run concurrently.
+    """
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    count_lock = threading.Lock()
+    tg_calls: list[str] = []
+    toast_calls: list[str] = []
+    barrier = threading.Barrier(2)
+
+    def tg_sender(_tok: str, _chat: str, text: str, _url: str) -> ChannelDispatchOutcome:
+        with count_lock:
+            tg_calls.append(text)
+        return ChannelDispatchOutcome("telegram", "SENT", "ok")
+
+    def toast_sender(title: str, _body: str) -> ChannelDispatchOutcome:
+        with count_lock:
+            toast_calls.append(title)
+        return ChannelDispatchOutcome("windows_toast", "SENT", "ok")
+
+    results: list[ma.MilestoneAlertRunResult] = []
+
+    def _worker() -> None:
+        barrier.wait(timeout=5.0)
+        res = evaluate_and_dispatch_milestone_alerts(
+            cfg,
+            env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+            telegram_sender=tg_sender,
+            toast_sender=toast_sender,
+            lock_timeout_sec=5.0,
+        )
+        with count_lock:
+            results.append(res)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert len(results) == 2
+    assert len(tg_calls) == 1
+    assert len(toast_calls) == 1
+    assert sorted(r.status for r in results) == ["ALERTED", "NO_NEW_MILESTONES"]

@@ -354,4 +354,88 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
     fireEvent.click(btn);
     expect(onToggleResearch).toHaveBeenCalledTimes(1);
   });
+
+  it("renders STALE_EXPORT, PENDING_RUN, DESCRIPTIVE_WARNING, and hardcodes auto_mutate_strategy: false even on mutated payload", async () => {
+    /**
+     * Contract: ResearchPanel renders STALE_EXPORT (red), PENDING_RUN (non-green amber), DESCRIPTIVE_WARNING (red),
+     * and always displays auto_mutate_strategy: false regardless of untrusted payload fields.
+     * Defect caught: Trusting payload auto_mutate_strategy or showing green REMOTE_CONFIRMED/IN_CONTROL on stale/pending states.
+     */
+    const base = makeResearchPayload();
+    const mutated = {
+      ...base,
+      heartbeat: {
+        ...base.heartbeat,
+        storage_tiers: {
+          ...base.heartbeat.storage_tiers,
+          gdrive: {
+            ...base.heartbeat.storage_tiers.gdrive,
+            status: "STALE_EXPORT",
+            off_device_protected: false,
+            exported_generation_id: "gen_0004",
+          },
+        },
+      },
+      evaluations: {
+        ...base.evaluations,
+        auto_mutate_strategy: true as unknown as false,
+        rolling_20_25: {
+          ...base.evaluations.rolling_20_25,
+          status: "DESCRIPTIVE_WARNING",
+          window_20: {
+            window_size: 20,
+            observed_trades: 20,
+            rolling_wr_fraction: 0.35,
+            win_rate_pct: 35.0,
+            rolling_net_pnl_dollars: -960,
+            status: "DESCRIPTIVE_WARNING",
+            warning_codes: ["ROLLING_20_NEGATIVE_NET_PNL"],
+            auto_mutate_strategy: false,
+          },
+          window_25: {
+            window_size: 25,
+            observed_trades: 25,
+            rolling_wr_fraction: 0.52,
+            win_rate_pct: 52.0,
+            rolling_net_pnl_dollars: 4040,
+            status: "OK",
+            warning_codes: [],
+            auto_mutate_strategy: false,
+          },
+        },
+        wp5b_cusum: {
+          ...base.evaluations.wp5b_cusum,
+          status: "PENDING_RUN",
+          detail_status: "PENDING_RUN",
+          observed_count: 65,
+          auto_mutate_strategy: true as unknown as false,
+        },
+      },
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => mutated,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<ResearchPanel isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("tier-gdrive-badge").textContent).toBe("STALE_EXPORT");
+    });
+
+    expect(screen.getByTestId("tier-gdrive-badge").className).toContain("research-badge--red");
+    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("PENDING_RUN");
+    expect(screen.getByTestId("cusum-status-badge").className).toContain("research-badge--amber");
+    expect(screen.getByTestId("cusum-status-badge").className).not.toContain(
+      "research-badge--green",
+    );
+    expect(screen.getByTestId("rolling-status-badge").textContent).toBe("DESCRIPTIVE_WARNING");
+    expect(screen.getByTestId("rolling-status-badge").className).toContain("research-badge--red");
+    expect(screen.getByTestId("auto-mutate-badge").textContent).toBe("auto_mutate_strategy: false");
+    expect(screen.getByTestId("eval-cusum-card").textContent).toContain(
+      "auto_mutate_strategy: false",
+    );
+  });
 });

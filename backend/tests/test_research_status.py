@@ -233,20 +233,37 @@ def _seed_full_warehouse(
         conn.execute(
             """
             CREATE TABLE contract_rollover_ledger (
+                provider VARCHAR NOT NULL,
+                live_mode BOOLEAN NOT NULL,
                 root_symbol VARCHAR NOT NULL,
+                timeframe VARCHAR NOT NULL,
+                source_kind VARCHAR NOT NULL,
                 roll_seq INTEGER NOT NULL,
+                revision_seq INTEGER NOT NULL,
                 roll_decision_utc BIGINT NOT NULL,
                 roll_status VARCHAR NOT NULL
             )
             """
         )
         conn.execute(
-            "INSERT INTO contract_rollover_ledger VALUES ('MES', 1, ?, 'COMPLETED')",
+            "INSERT INTO contract_rollover_ledger VALUES "
+            "('topstepx', FALSE, 'MES', '1m', 'native', 1, 1, ?, 'COMPLETED')",
             [int(datetime(2026, 12, 14, 15, 0, tzinfo=UTC).timestamp())],
         )
         conn.execute(
-            "INSERT INTO contract_rollover_ledger VALUES ('MES', 2, ?, 'COMPLETED')",
+            "INSERT INTO contract_rollover_ledger VALUES "
+            "('topstepx', FALSE, 'MES', '1m', 'native', 2, 1, ?, 'COMPLETED')",
             [int(datetime(2027, 3, 12, 15, 0, tzinfo=UTC).timestamp())],
+        )
+        # Superseded rollover (rev 1 COMMITTED -> rev 2 INELIGIBLE) must NOT count
+        conn.execute(
+            "INSERT INTO contract_rollover_ledger VALUES "
+            "('topstepx', FALSE, 'MNQ', '1m', 'native', 3, 1, ?, 'COMMITTED'), "
+            "('topstepx', FALSE, 'MNQ', '1m', 'native', 3, 2, ?, 'INELIGIBLE')",
+            [
+                int(datetime(2027, 4, 1, 15, 0, tzinfo=UTC).timestamp()),
+                int(datetime(2027, 4, 1, 15, 0, tzinfo=UTC).timestamp()),
+            ],
         )
 
         conn.execute(
@@ -583,3 +600,168 @@ async def test_research_status_ttl_cache_avoids_reopen(
         r_refresh = await client.get("/api/research/status?refresh=true")
         assert r_refresh.status_code == 200
         assert open_count == 2
+
+
+async def test_cusum_pending_run_v09_beyond_limit_and_summary_redaction(
+    tmp_path: Path,
+) -> None:
+    """Contract: n_groups>=60 without S05 returns PENDING_RUN, V09 is found past 20 newer runs,
+    rolling 20/25 checks windows independently, and summary_json strips unknown/secret keys.
+    Defect caught: False IN_CONTROL without S05, V09 dropped past LIMIT 20, or secret leak.
+    """
+    wh_dir = tmp_path / "adv_wh"
+    duckdb_path = _seed_full_warehouse(wh_dir, clean_count=62, include_oct_dec_count=5)
+
+    secret_val = "987654:LEAKED_EVAL_SUMMARY_SECRET"
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        # Add Sep 2026 row (must be excluded from clean OOS) and FILLED_CLOSED row (must count)
+        sep_ts = int(datetime(2026, 9, 10, 10, 0, tzinfo=NY_TZ).timestamp())
+        conn.execute(
+            "INSERT INTO action_outcomes VALUES "
+            "('camp_bt7h_oos_2027q1', 'sep_old', 'CHAMPION_PURE_135M', ?, 'FILLED_CLOSED', 500.0)",
+            [sep_ts],
+        )
+        # Replace clean outcomes: 37x +50, 5x +1000, 12x -100, 8x +30 (62 total)
+        conn.execute("DELETE FROM action_outcomes WHERE opportunity_id LIKE 'clean_%'")
+        pnls = [50.0] * 37 + [1000.0] * 5 + [-100.0] * 12 + [30.0] * 8
+        for idx, pnl in enumerate(pnls):
+            d = date(2027, 1, 5) + timedelta(days=idx)
+            ts = int(datetime(d.year, d.month, d.day, 10, 0, tzinfo=NY_TZ).timestamp())
+            conn.execute(
+                "INSERT INTO action_outcomes VALUES "
+                "('camp_bt7h_oos_2027q1', ?, 'CHAMPION_PURE_135M', ?, 'FILLED_CLOSED', ?)",
+                [f"trade_{idx:03d}", ts, pnl],
+            )
+
+        # Inject 25 newer evaluation runs pushing V09 beyond LIMIT 20, plus secret in summary_json
+        for idx in range(25):
+            bad_sum = json.dumps(
+                {
+                    "status": "OK",
+                    "reasons": [f"note token={secret_val}"],
+                    "telegram_bot_token": secret_val,
+                    "secret_blob": secret_val,
+                }
+            )
+            conn.execute(
+                """
+                INSERT INTO evaluation_runs VALUES (
+                    ?, 'camp_bt7h_oos_2027q1', 'S01_DECISION',
+                    'CHAMPION_PURE_135M', 'CHALLENGER_C3_BAR45_IDX', 'REJECTED', 62,
+                    NULL, 'NOT_ESTIMABLE', NULL, 'NOT_ESTIMABLE', ?, ?
+                )
+                """,
+                [f"erun_s01_{idx:02d}", bad_sum, 1806000000 + idx],
+            )
+    finally:
+        conn.close()
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+        telegram_bot_token=secret_val,
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+        alert_dispatcher_enabled=False,
+    )
+    async with _authed_client(settings) as (_app, client):
+        await _login(client)
+        resp = await client.get("/api/research/status")
+        assert resp.status_code == 200
+        assert secret_val not in resp.text
+
+        data = resp.json()
+        assert data["campaign"]["n_groups"] == 62
+        assert data["evaluations"]["v09_replay"] is not None
+        assert data["evaluations"]["v09_replay"]["outcome_status"] == "NOT_REPRODUCED"
+        assert data["evaluations"]["wp5b_cusum"]["status"] == "PENDING_RUN"
+        assert data["evaluations"]["wp5b_cusum"]["auto_mutate_strategy"] is False
+
+        rolling = data["evaluations"]["rolling_20_25"]
+        assert rolling["window_25"]["rolling_net_pnl_dollars"] > 0.0
+        assert rolling["window_25"]["status"] == "OK"
+        assert rolling["window_20"]["rolling_net_pnl_dollars"] < 0.0
+        assert rolling["window_20"]["status"] == "DESCRIPTIVE_WARNING"
+        assert rolling["status"] == "DESCRIPTIVE_WARNING"
+
+        for run in data["evaluations"]["latest_runs"]:
+            assert "telegram_bot_token" not in run["summary"]
+            assert "secret_blob" not in run["summary"]
+
+
+async def test_non_finite_receipt_stale_export_and_consecutive_lock_busy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Non-finite JSON (1e309) never 500s, unexported active generation reports
+    STALE_EXPORT, and consecutive LOCK_BUSY refreshes preserve last OK snapshot.
+    Defect caught: OverflowError on 1e309, false REMOTE_CONFIRMED on stale export, or
+    losing last OK snapshot on 2nd LOCK_BUSY.
+    """
+    wh_dir = tmp_path / "stale_wh"
+    _seed_full_warehouse(wh_dir, clean_count=32, include_oct_dec_count=5)
+
+    # Write non-finite 1e309 in receipt and make CURRENT.json point to unexported gen_0006
+    (wh_dir / "CURRENT.json").write_text(
+        json.dumps({"generation_id": "gen_20270210T140000Z_0006", "updated_at_utc": 1802000000}),
+        encoding="utf-8",
+    )
+    conn = duckdb.connect(str(wh_dir / "catalog" / "warehouse.duckdb"), read_only=False)
+    try:
+        conn.execute("UPDATE archive_generations SET is_active = FALSE")
+        conn.execute(
+            "INSERT INTO archive_generations VALUES ('gen_20270210T140000Z_0006', 1802000000, TRUE)"
+        )
+    finally:
+        conn.close()
+
+    (wh_dir / "ops" / "daily_receipts" / "daily_20270210T140000Z_badnum.json").write_text(
+        '{"status": "COMPLETED", "finished_at_utc": 1e309, "peak_rss_bytes": 1e309, '
+        '"local_sync": {"metadata": {"generation_id": "gen_20270210T140000Z_0006"}}, '
+        '"gdrive_export": {"status": "SKIPPED_UNCONFIGURED"}}',
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+        alert_dispatcher_enabled=False,
+    )
+    async with _authed_client(settings) as (_app, client):
+        await _login(client)
+        r1 = await client.get("/api/research/status")
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["heartbeat"]["warehouse_status"] == "OK"
+        assert d1["heartbeat"]["peak_rss_mb"] is None
+        assert d1["heartbeat"]["storage_tiers"]["gdrive"]["status"] == "STALE_EXPORT"
+        assert d1["heartbeat"]["storage_tiers"]["gdrive"]["off_device_protected"] is False
+        assert (
+            d1["heartbeat"]["storage_tiers"]["gdrive"]["exported_generation_id"]
+            == "gen_20270201T140000Z_0005"
+        )
+
+        # Simulate two consecutive LOCK_BUSY refreshes -> last OK campaign/policies preserved
+        class BusyDuckDb:
+            @staticmethod
+            def connect(*_args: Any, **_kwargs: Any) -> Any:
+                raise duckdb.IOException("IO Error: Conflicting lock is held")
+
+        monkeypatch.setattr(rs_mod, "_duckdb_mod", BusyDuckDb)
+        r_busy_1 = await client.get("/api/research/status")
+        r_busy_2 = await client.get("/api/research/status")
+        for r_busy in (r_busy_1, r_busy_2):
+            assert r_busy.status_code == 200
+            db = r_busy.json()
+            assert db["heartbeat"]["warehouse_status"] == "LOCK_BUSY"
+            assert db["heartbeat"]["stale_cache"] is True
+            assert db["campaign"]["campaign_id"] == "camp_bt7h_oos_2027q1"
+            assert db["campaign"]["n_groups"] == 32
+            assert len(db["policies"]) == 4
