@@ -7484,4 +7484,292 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     });
     expect(container.querySelector(".chart-pane__future-time-badge")).toBeNull();
   });
+
+  it("supports Shift+Click quick measure in cursor mode, Escape cancellation, and respects rebound/unbound measure shortcut", async () => {
+    /**
+     * Contract: When activeTool === "cursor" and chartSettings.shortcuts.measure is "Shift+Click",
+     * Shift+Click inside the plot initiates a "measure" draft that completes on 2nd click or
+     * drag-release without switching activeTool away from "cursor", cancels cleanly on Escape,
+     * and does NOT trigger when measure is rebound away from "Shift+Click" or unbound ("").
+     * Also verifies Escape while recording inside ChartSettingsDialog does not close ChartPane's dialog.
+     * Defect caught: Shift+Click failing to start/complete quick measure, firing after rebind,
+     * or ChartPane's window Escape handler closing ChartSettingsDialog during shortcut recording.
+     */
+    const bars = [
+      { time: 1700000000, open: 5000, high: 5012, low: 4996, close: 5005, volume: 25, is_closed: true },
+      { time: 1700000300, open: 5005, high: 5020, low: 5002, close: 5015, volume: 30, is_closed: true },
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    fetchDrawingsMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 1,
+      can_undo: false,
+      can_redo: false,
+      drawings: [],
+    });
+    postDrawingCommandMock.mockResolvedValue({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: { root_symbol: "MES", name: "MES", exchange: "CME", tick_size: 0.25, tick_value: 1.25, currency: "USD" },
+      scope_revision: 2,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: ["meas-1"],
+      drawings: [],
+    });
+
+    useDrawingStore.getState().setMagnetEnabled(false);
+    useDrawingStore.getState().setActiveTool("cursor");
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 400,
+      width: 600,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // 1. Two-click Shift+Click quick measure
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 1,
+        shiftKey: true,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 1,
+        shiftKey: true,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 1,
+      });
+      fireEvent.pointerDown(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 2,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 2,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "measure",
+        coordinates: {
+          anchors: [
+            { role: "start", time: 1700000000, price: 5000 },
+            { role: "end", time: 1700000300, price: 5010 },
+          ],
+        },
+      },
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+
+    // 2. Drag-to-place Shift+Click quick measure
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+        shiftKey: true,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+        shiftKey: true,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+        shiftKey: true,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+
+    // 3. Escape cancels an open Shift+Click measure draft without creating a drawing
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+        shiftKey: true,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+        shiftKey: true,
+      });
+      fireEvent.keyDown(window, { key: "Escape" });
+      // Subsequent click must NOT finalize a cancelled measure draft
+      fireEvent.pointerDown(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 5,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+
+    // 4. Rebinding measure away from "Shift+Click" or unbinding ("") disables Shift+Click quick measure
+    const rebound = cloneChartSettings(useChartSettingsStore.getState().settings);
+    rebound.shortcuts.measure = "Shift+Q";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(rebound);
+    });
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 6,
+        shiftKey: true,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 6,
+        shiftKey: true,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 6,
+        shiftKey: true,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+
+    const unbound = cloneChartSettings(useChartSettingsStore.getState().settings);
+    unbound.shortcuts.measure = "";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(unbound);
+    });
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 7,
+        shiftKey: true,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 100,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 7,
+        shiftKey: true,
+      });
+      fireEvent.pointerDown(canvas, {
+        clientX: 130,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 8,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+
+    // 5. Opening ChartSettingsDialog inside ChartPane and pressing Escape while recording keeps dialog open
+    act(() => {
+      fireEvent.contextMenu(canvas, { clientX: 200, clientY: 200 });
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Settings..." }));
+    });
+    expect(screen.getByRole("dialog", { name: "Chart settings" })).toBeTruthy();
+    act(() => {
+      fireEvent.click(screen.getByRole("tab", { name: "Shortcut key" }));
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Shortcut for Trendline" }));
+    });
+    act(() => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.getByRole("dialog", { name: "Chart settings" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Shortcut for Trendline" }).textContent).toBe("Shift+T");
+  });
 });

@@ -91,11 +91,52 @@ export interface ChartCanvasSettings {
   marginRightBars: number;
 }
 
+export type DrawingShortcutToolId =
+  | "cursor"
+  | "trendline"
+  | "ray"
+  | "hline"
+  | "vline"
+  | "rectangle"
+  | "path"
+  | "long_position"
+  | "short_position"
+  | "measure";
+
+export type ChartShortcutsSettings = Record<DrawingShortcutToolId, string>;
+
+export const DRAWING_SHORTCUT_TOOL_IDS: readonly DrawingShortcutToolId[] = [
+  "cursor",
+  "trendline",
+  "ray",
+  "hline",
+  "vline",
+  "rectangle",
+  "path",
+  "long_position",
+  "short_position",
+  "measure",
+];
+
+export const DEFAULT_DRAWING_SHORTCUTS: ChartShortcutsSettings = {
+  cursor: "Shift+M",
+  trendline: "Shift+T",
+  ray: "Shift+A",
+  hline: "Shift+H",
+  vline: "Shift+V",
+  rectangle: "Shift+R",
+  path: "Shift+P",
+  long_position: "Shift+L",
+  short_position: "Shift+S",
+  measure: "Shift+Click",
+};
+
 export interface ChartSettings {
   symbol: ChartSymbolSettings;
   statusLine: ChartStatusLineSettings;
   scales: ChartScalesSettings;
   canvas: ChartCanvasSettings;
+  shortcuts: ChartShortcutsSettings;
 }
 
 export interface ChartSettingsTemplate {
@@ -109,6 +150,7 @@ export interface ChartSettingsPatch {
   statusLine?: Partial<ChartStatusLineSettings> | undefined;
   scales?: Partial<ChartScalesSettings> | undefined;
   canvas?: Partial<ChartCanvasSettings> | undefined;
+  shortcuts?: Partial<ChartShortcutsSettings> | undefined;
 }
 
 export const MIN_HISTORY_LOOKBACK_DAYS = 1;
@@ -267,7 +309,235 @@ export const DEFAULT_CHART_SETTINGS: ChartSettings = {
     marginBottom: 20,
     marginRightBars: 8,
   },
+  shortcuts: { ...DEFAULT_DRAWING_SHORTCUTS },
 };
+
+const DISALLOWED_SHORTCUT_KEYS = new Set([
+  "escape",
+  "esc",
+  "tab",
+  "enter",
+  "return",
+  "capslock",
+  "numlock",
+  "scrolllock",
+  "contextmenu",
+  "printscreen",
+  "pause",
+  "unidentified",
+  "dead",
+  "shift",
+  "control",
+  "ctrl",
+  "alt",
+  "option",
+  "meta",
+  "cmd",
+  "command",
+  "win",
+  "super",
+  "altgraph",
+  "os",
+]);
+
+const NAMED_SHORTCUT_KEYS: Readonly<Record<string, string>> = {
+  space: "Space",
+  spacebar: "Space",
+  arrowup: "ArrowUp",
+  up: "ArrowUp",
+  arrowdown: "ArrowDown",
+  down: "ArrowDown",
+  arrowleft: "ArrowLeft",
+  left: "ArrowLeft",
+  arrowright: "ArrowRight",
+  right: "ArrowRight",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pagedown: "PageDown",
+  insert: "Insert",
+  delete: "Delete",
+  backspace: "Backspace",
+};
+
+const CODE_PUNCTUATION_MAP: Readonly<Record<string, string>> = {
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  Backquote: "`",
+};
+
+function normalizeSingleShortcutKey(rawKey: string): string | null {
+  const lower = rawKey.toLowerCase();
+  if (DISALLOWED_SHORTCUT_KEYS.has(lower)) {
+    return null;
+  }
+  if (/^[a-zA-Z]$/.test(rawKey)) {
+    return rawKey.toUpperCase();
+  }
+  if (/^[0-9]$/.test(rawKey)) {
+    return rawKey;
+  }
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(lower)) {
+    return lower.toUpperCase();
+  }
+  const named = NAMED_SHORTCUT_KEYS[lower];
+  if (named !== undefined) {
+    return named;
+  }
+  if (/^[\x21-\x2a\x2c-\x7e]$/.test(rawKey)) {
+    return rawKey;
+  }
+  return null;
+}
+
+export function normalizeShortcutCombo(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") {
+    return fallback;
+  }
+  if (raw === "") {
+    return "";
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return fallback;
+  }
+  const tokens = trimmed.split("+").map((part) => part.trim());
+  if (tokens.some((part) => part.length === 0)) {
+    return fallback;
+  }
+
+  let ctrl = false;
+  let alt = false;
+  let shift = false;
+  let meta = false;
+  let keyToken: string | null = null;
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (lower === "ctrl" || lower === "control") {
+      if (ctrl) return fallback;
+      ctrl = true;
+    } else if (lower === "alt" || lower === "option") {
+      if (alt) return fallback;
+      alt = true;
+    } else if (lower === "shift") {
+      if (shift) return fallback;
+      shift = true;
+    } else if (
+      lower === "meta" ||
+      lower === "cmd" ||
+      lower === "command" ||
+      lower === "win" ||
+      lower === "super"
+    ) {
+      if (meta) return fallback;
+      meta = true;
+    } else {
+      if (keyToken !== null) {
+        return fallback;
+      }
+      keyToken = token;
+    }
+  }
+
+  if (keyToken === null) {
+    return fallback;
+  }
+
+  if (keyToken.toLowerCase() === "click") {
+    return shift && !ctrl && !alt && !meta ? "Shift+Click" : fallback;
+  }
+
+  const normalizedKey = normalizeSingleShortcutKey(keyToken);
+  if (normalizedKey === null) {
+    return fallback;
+  }
+
+  const parts: string[] = [];
+  if (ctrl) parts.push("Ctrl");
+  if (alt) parts.push("Alt");
+  if (shift) parts.push("Shift");
+  if (meta) parts.push("Meta");
+  parts.push(normalizedKey);
+  return parts.join("+");
+}
+
+export function formatKeyboardEventToShortcut(event: KeyboardEvent): string | null {
+  const rawKey = typeof event.key === "string" ? event.key : "";
+  const lowerKey = rawKey.toLowerCase();
+  if (!rawKey || DISALLOWED_SHORTCUT_KEYS.has(lowerKey) || lowerKey === "click") {
+    return null;
+  }
+
+  const code = typeof event.code === "string" ? event.code : "";
+  let baseKey: string | null = null;
+  const keyMatch = /^Key([A-Z])$/.exec(code);
+  if (keyMatch) {
+    baseKey = keyMatch[1]!;
+  } else {
+    const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(code);
+    if (digitMatch) {
+      baseKey = digitMatch[1]!;
+    } else if (code === "Space" || rawKey === " ") {
+      baseKey = "Space";
+    } else if (code in CODE_PUNCTUATION_MAP) {
+      baseKey = CODE_PUNCTUATION_MAP[code]!;
+    } else {
+      baseKey = rawKey;
+    }
+  }
+
+  if (!baseKey || baseKey.toLowerCase() === "click") {
+    return null;
+  }
+
+  const parts: string[] = [];
+  if (event.ctrlKey) parts.push("Ctrl");
+  if (event.altKey) parts.push("Alt");
+  if (event.shiftKey) parts.push("Shift");
+  if (event.metaKey) parts.push("Meta");
+  parts.push(baseKey);
+
+  const normalized = normalizeShortcutCombo(parts.join("+"), "");
+  return normalized.length > 0 && normalized !== "Shift+Click" ? normalized : null;
+}
+
+export function matchesShortcutEvent(event: KeyboardEvent, combo: string): boolean {
+  const normalized = normalizeShortcutCombo(combo, "");
+  if (!normalized || normalized === "Shift+Click") {
+    return false;
+  }
+  const formatted = formatKeyboardEventToShortcut(event);
+  return formatted !== null && formatted === normalized;
+}
+
+export function isMeasureShiftClickShortcut(combo: string): boolean {
+  return normalizeShortcutCombo(combo, "") === "Shift+Click";
+}
+
+function sanitizeChartShortcuts(
+  raw: unknown,
+  fallback: ChartShortcutsSettings = DEFAULT_DRAWING_SHORTCUTS,
+): ChartShortcutsSettings {
+  const next: ChartShortcutsSettings = { ...fallback };
+  if (!isPlainObject(raw)) {
+    return next;
+  }
+  for (const toolId of DRAWING_SHORTCUT_TOOL_IDS) {
+    if (Object.prototype.hasOwnProperty.call(raw, toolId)) {
+      next[toolId] = normalizeShortcutCombo(raw[toolId], fallback[toolId]);
+    }
+  }
+  return next;
+}
 
 export function cloneChartSettings(settings: ChartSettings): ChartSettings {
   return {
@@ -275,6 +545,7 @@ export function cloneChartSettings(settings: ChartSettings): ChartSettings {
     statusLine: { ...settings.statusLine },
     scales: { ...settings.scales },
     canvas: { ...settings.canvas },
+    shortcuts: sanitizeChartShortcuts(settings.shortcuts),
   };
 }
 
@@ -454,7 +725,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function mergeChartSettings(raw: unknown): ChartSettings {
+export function sanitizeChartSettings(raw: unknown): ChartSettings {
   const base = cloneChartSettings(DEFAULT_CHART_SETTINGS);
   if (!isPlainObject(raw)) {
     return base;
@@ -472,7 +743,12 @@ export function mergeChartSettings(raw: unknown): ChartSettings {
     canvas: isPlainObject(raw.canvas)
       ? { ...base.canvas, ...(raw.canvas as Partial<ChartCanvasSettings>) }
       : base.canvas,
+    shortcuts: sanitizeChartShortcuts(raw.shortcuts, base.shortcuts),
   };
+}
+
+export function mergeChartSettings(raw: unknown): ChartSettings {
+  return sanitizeChartSettings(raw);
 }
 
 let settingsHydrateEpoch = 0;
@@ -603,6 +879,12 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
         statusLine: { ...state.settings.statusLine, ...patch.statusLine },
         scales: { ...state.settings.scales, ...patch.scales },
         canvas: { ...state.settings.canvas, ...patch.canvas },
+        shortcuts: patch.shortcuts
+          ? sanitizeChartShortcuts(
+              { ...state.settings.shortcuts, ...patch.shortcuts },
+              state.settings.shortcuts,
+            )
+          : state.settings.shortcuts,
       },
     }));
     persistPreferencesIfHydrated();

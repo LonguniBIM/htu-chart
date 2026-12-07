@@ -1,14 +1,18 @@
 import { useEffect, useState } from "react";
+import {
+  matchesShortcutEvent,
+  useChartSettingsStore,
+  type DrawingShortcutToolId,
+} from "../chart/chartSettingsStore";
 import type { DrawingScopeTarget } from "../store/drawingStore";
 import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
-import type { DrawingToolId } from "./types";
 
 export interface DrawingToolbarProps {
   activeScope: DrawingScopeTarget | null;
 }
 
 interface ToolButtonDef {
-  id: DrawingToolId;
+  id: DrawingShortcutToolId;
   label: string;
   shortLabel: string;
 }
@@ -29,12 +33,52 @@ const TOOL_BUTTONS: readonly ToolButtonDef[] = [
 export function DrawingToolbar({ activeScope }: DrawingToolbarProps) {
   const activeTool = useDrawingStore((s) => s.activeTool);
   const magnetEnabled = useDrawingStore((s) => s.magnetEnabled);
+  const shortcuts = useChartSettingsStore((s) => s.settings.shortcuts);
   const [ctrlHeld, setCtrlHeld] = useState(false);
 
   useEffect(() => {
+    const isEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) {
+        return false;
+      }
+      const tag = el.tagName.toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        return true;
+      }
+      if (el.isContentEditable) {
+        return true;
+      }
+      const attr = el.getAttribute("contenteditable");
+      if (attr !== null && attr.toLowerCase() !== "false") {
+        return true;
+      }
+      return el.closest('[contenteditable]:not([contenteditable="false"])') !== null;
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Control") {
         setCtrlHeld(true);
+      }
+      if (event.repeat) {
+        return;
+      }
+      if (isEditableElement(event.target) || isEditableElement(document.activeElement)) {
+        return;
+      }
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[aria-label="Chart settings"], [data-shortcut-recording="true"]') !==
+          null
+      ) {
+        return;
+      }
+      const currentShortcuts = useChartSettingsStore.getState().settings.shortcuts;
+      for (const tool of TOOL_BUTTONS) {
+        if (matchesShortcutEvent(event, currentShortcuts[tool.id])) {
+          event.preventDefault();
+          useDrawingStore.getState().setActiveTool(tool.id);
+          return;
+        }
       }
     };
     const handleKeyUp = (event: KeyboardEvent) => {
@@ -87,6 +131,8 @@ export function DrawingToolbar({ activeScope }: DrawingToolbarProps) {
       <div className="drawing-toolbar__group" role="group" aria-label="Drawing tools">
         {TOOL_BUTTONS.map((tool) => {
           const pressed = activeTool === tool.id;
+          const boundShortcut = shortcuts[tool.id];
+          const tooltip = boundShortcut ? `${tool.label} (${boundShortcut})` : tool.label;
           return (
             <button
               key={tool.id}
@@ -98,7 +144,7 @@ export function DrawingToolbar({ activeScope }: DrawingToolbarProps) {
               }
               aria-label={tool.label}
               aria-pressed={pressed}
-              title={tool.label}
+              title={tooltip}
               onClick={() => setActiveTool(tool.id)}
             >
               {tool.shortLabel}

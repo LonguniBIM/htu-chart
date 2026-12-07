@@ -2,6 +2,11 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DrawingRecord } from "../api/types";
+import {
+  DEFAULT_CHART_SETTINGS,
+  cloneChartSettings,
+  useChartSettingsStore,
+} from "../chart/chartSettingsStore";
 import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
 import { DrawingToolbar } from "./DrawingToolbar";
 
@@ -19,12 +24,14 @@ describe("DrawingToolbar (Phase 4 Part 2)", () => {
   beforeEach(() => {
     useDrawingStore.getState().setAuthErrorHandler(null);
     useDrawingStore.getState().reset();
+    useChartSettingsStore.getState().resetSettings();
   });
 
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
     useDrawingStore.getState().reset();
+    useChartSettingsStore.getState().resetSettings();
   });
 
   it("renders all 9 drawing tools, toggles options, and triggers Undo/Redo/Delete/Clear store actions", async () => {
@@ -266,5 +273,116 @@ describe("DrawingToolbar (Phase 4 Part 2)", () => {
 
     fireEvent.blur(window);
     expect(magBtn.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("displays bound shortcuts in tooltips and activates tools via global keydown while guarding inputs and ChartSettingsDialog", () => {
+    /**
+     * Contract: DrawingToolbar includes configured shortcuts in tool button titles, dispatches
+     * setActiveTool with preventDefault on matching non-repeat window keydown events, respects
+     * rebound/unbound shortcuts, and ignores events inside editable targets or when Chart settings /
+     * shortcut recording is active.
+     * Defect caught: Global drawing shortcuts failing to switch tools, omitting shortcut tooltips,
+     * or hijacking keystrokes from inputs or the ChartSettingsDialog shortcut recorder.
+     */
+    render(<DrawingToolbar activeScope={scope} />);
+
+    expect(screen.getByRole("button", { name: "Cursor tool" }).getAttribute("title")).toBe(
+      "Cursor tool (Shift+M)",
+    );
+    expect(screen.getByRole("button", { name: "Trendline tool" }).getAttribute("title")).toBe(
+      "Trendline tool (Shift+T)",
+    );
+    expect(screen.getByRole("button", { name: "Measure tool" }).getAttribute("title")).toBe(
+      "Measure tool (Shift+Click)",
+    );
+
+    const shortcutPairs: Array<{ key: string; code: string; tool: string }> = [
+      { key: "T", code: "KeyT", tool: "trendline" },
+      { key: "A", code: "KeyA", tool: "ray" },
+      { key: "H", code: "KeyH", tool: "hline" },
+      { key: "V", code: "KeyV", tool: "vline" },
+      { key: "R", code: "KeyR", tool: "rectangle" },
+      { key: "P", code: "KeyP", tool: "path" },
+      { key: "L", code: "KeyL", tool: "long_position" },
+      { key: "S", code: "KeyS", tool: "short_position" },
+      { key: "M", code: "KeyM", tool: "cursor" },
+    ];
+
+    for (const entry of shortcutPairs) {
+      const event = new KeyboardEvent("keydown", {
+        key: entry.key,
+        code: entry.code,
+        shiftKey: true,
+        cancelable: true,
+      });
+      act(() => {
+        window.dispatchEvent(event);
+      });
+      expect(useDrawingStore.getState().activeTool).toBe(entry.tool);
+      expect(event.defaultPrevented).toBe(true);
+    }
+
+    // Repeat events are ignored
+    act(() => {
+      fireEvent.keyDown(window, { key: "T", code: "KeyT", shiftKey: true, repeat: true });
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+
+    // Editable targets (INPUT / SELECT / contentEditable) are ignored
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    input.focus();
+    act(() => {
+      fireEvent.keyDown(input, { key: "T", code: "KeyT", shiftKey: true });
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+    act(() => {
+      fireEvent.keyDown(window, { key: "T", code: "KeyT", shiftKey: true });
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+    input.remove();
+
+    const editable = document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    document.body.appendChild(editable);
+    act(() => {
+      fireEvent.keyDown(editable, { key: "L", code: "KeyL", shiftKey: true });
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+    editable.remove();
+
+    // Open Chart settings dialog blocks shortcuts
+    const modal = document.createElement("div");
+    modal.setAttribute("aria-label", "Chart settings");
+    document.body.appendChild(modal);
+    act(() => {
+      fireEvent.keyDown(window, { key: "T", code: "KeyT", shiftKey: true });
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+    modal.remove();
+
+    // Rebinding & unbinding updates tooltips and key dispatch immediately
+    const custom = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+    custom.shortcuts.trendline = "";
+    custom.shortcuts.measure = "Alt+Q";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(custom);
+    });
+    expect(screen.getByRole("button", { name: "Trendline tool" }).getAttribute("title")).toBe(
+      "Trendline tool",
+    );
+    expect(screen.getByRole("button", { name: "Measure tool" }).getAttribute("title")).toBe(
+      "Measure tool (Alt+Q)",
+    );
+
+    act(() => {
+      fireEvent.keyDown(window, { key: "T", code: "KeyT", shiftKey: true });
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("cursor");
+
+    act(() => {
+      fireEvent.keyDown(window, { key: "q", code: "KeyQ", altKey: true });
+    });
+    expect(useDrawingStore.getState().activeTool).toBe("measure");
   });
 });

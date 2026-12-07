@@ -53,6 +53,7 @@ import {
   type DrawingUpdateInput,
   type OhlcvBar,
   type PaneConfig,
+  type PersistedDrawingType,
   type RootSymbol,
   type Timeframe,
 } from "../api/types";
@@ -107,6 +108,7 @@ import {
   MIN_HISTORY_LOOKBACK_DAYS,
   formatChartTimestamp,
   formatTickMarkTimestamp,
+  isMeasureShiftClickShortcut,
   normalizeHistoryLookbackDays,
   resolveDefaultLookbackDaysForTimeframe,
   resolveEffectiveLookbackDays,
@@ -662,6 +664,9 @@ export function ChartPane({
   lockedVerticalTimeRef.current = lockedVerticalTime;
   const [chartSettingsOpen, setChartSettingsOpen] = useState(false);
   const [objectTreeOpen, setObjectTreeOpen] = useState(false);
+  const contextMenuOpenRef = useRef(false);
+  contextMenuOpenRef.current =
+    contextMenuState !== null || chartContextMenu !== null || objectTreeOpen;
   const [autoFitEnabled, setAutoFitEnabled] = useState(true);
   const [customTfPopoverOpen, setCustomTfPopoverOpen] = useState(false);
   const customTfBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1643,6 +1648,37 @@ export function ChartPane({
       }
     };
 
+    const startTwoPointDraft = (
+      draftTool: PersistedDrawingType,
+      pt: { px: number; py: number; time: number; price: number },
+      pointerId: number,
+      storeState: ReturnType<typeof useDrawingStore.getState>,
+    ) => {
+      const nextDraft: DrawingDraft = {
+        tool: draftTool,
+        anchors: [
+          { role: "start", time: pt.time, price: pt.price },
+          { role: "end", time: pt.time, price: pt.price },
+        ],
+        ...(draftTool === "fvg_box" ? { fvgPreset: storeState.fvgPreset } : {}),
+        ...(draftTool === "order_block" ? { extendRight: storeState.obExtendRight } : {}),
+      };
+      draftRef.current = nextDraft;
+      placementStartPxRef.current = { px: pt.px, py: pt.py };
+      draftGestureStartedInPlotRef.current = true;
+      draftPlacementPointerIdRef.current = pointerId;
+      setDraftState(nextDraft);
+      syncOverlayPrimitive(nextDraft);
+      chart.applyOptions({ handleScroll: false, handleScale: false });
+      try {
+        if (typeof container.setPointerCapture === "function") {
+          container.setPointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore jsdom / synthetic pointer events without active capture
+      }
+    };
+
     const handlePointerDown = (event: PointerEvent) => {
       if (useReplayStore.getState().pickStartArmed) {
         return;
@@ -1650,6 +1686,7 @@ export function ChartPane({
       if (event.pointerType === "mouse" && event.button !== 0) {
         return;
       }
+      const hadOpenMenu = contextMenuOpenRef.current;
       setChartContextMenu(null);
       setObjectTreeOpen(false);
       if (dragRef.current !== null || draftPlacementPointerIdRef.current !== null) {
@@ -1699,11 +1736,32 @@ export function ChartPane({
       const liveSelectedId = storeState.selectedByScope[scopeKey] ?? null;
 
       if (tool === "cursor") {
+        if (draftRef.current !== null) {
+          if (draftRef.current.tool === "measure" && pt !== null) {
+            suppressTimeClickRef.current = true;
+            finalizeTwoPointTool(scope, draftRef.current, pt);
+          }
+          return;
+        }
         const hit = primitive.hitTestAt(px, py);
         if (hit === null) {
           suppressTimeClickRef.current = false;
           setContextMenuState(null);
           setSettingsOpen(false);
+          if (
+            !hadOpenMenu &&
+            event.shiftKey &&
+            event.button === 0 &&
+            pt !== null &&
+            isMeasureShiftClickShortcut(chartSettingsRef.current.shortcuts.measure)
+          ) {
+            if (liveSelectedId !== null) {
+              storeState.setSelectedDrawing(scope, null);
+            }
+            suppressTimeClickRef.current = true;
+            startTwoPointDraft("measure", pt, event.pointerId, storeState);
+            return;
+          }
           if (liveSelectedId !== null) {
             storeState.setSelectedDrawing(scope, null);
           }
@@ -1843,29 +1901,7 @@ export function ChartPane({
       }
 
       if (draftRef.current === null) {
-        const nextDraft: DrawingDraft = {
-          tool,
-          anchors: [
-            { role: "start", time: pt.time, price: pt.price },
-            { role: "end", time: pt.time, price: pt.price },
-          ],
-          ...(tool === "fvg_box" ? { fvgPreset: storeState.fvgPreset } : {}),
-          ...(tool === "order_block" ? { extendRight: storeState.obExtendRight } : {}),
-        };
-        draftRef.current = nextDraft;
-        placementStartPxRef.current = { px: pt.px, py: pt.py };
-        draftGestureStartedInPlotRef.current = true;
-        draftPlacementPointerIdRef.current = event.pointerId;
-        setDraftState(nextDraft);
-        syncOverlayPrimitive(nextDraft);
-        chart.applyOptions({ handleScroll: false, handleScale: false });
-        try {
-          if (typeof container.setPointerCapture === "function") {
-            container.setPointerCapture(event.pointerId);
-          }
-        } catch {
-          // Ignore jsdom / synthetic pointer events without active capture
-        }
+        startTwoPointDraft(tool, pt, event.pointerId, storeState);
       } else {
         finalizeTwoPointTool(scope, draftRef.current, pt);
       }
@@ -2744,6 +2780,15 @@ export function ChartPane({
         setChartSettingsOpen(false);
         setObjectTreeOpen(false);
         setCustomTfPopoverOpen(false);
+        if (draftRef.current !== null) {
+          draftRef.current = null;
+          placementStartPxRef.current = null;
+          draftGestureStartedInPlotRef.current = false;
+          draftPlacementPointerIdRef.current = null;
+          setDraftState(null);
+          syncOverlayPrimitive(null);
+          chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
+        }
         return;
       }
       if (event.key === "Enter" && draftRef.current?.tool === "path") {
@@ -2787,7 +2832,7 @@ export function ChartPane({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [handleResetChartView, handleScrollToRealTime]);
+  }, [handleResetChartView, handleScrollToRealTime, syncOverlayPrimitive]);
 
   useEffect(() => {
     syncOverlayPrimitive(draftState);

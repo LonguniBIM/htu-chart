@@ -2132,6 +2132,144 @@ body,
   min-width: 210px;
 }
 
+.chart-settings-shortcuts__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chart-settings-shortcuts__reset-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.chart-settings-shortcuts__notice {
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid #334155;
+  background: rgba(56, 189, 248, 0.12);
+  color: #bae6fd;
+  font-size: 11px;
+}
+
+.chart-settings-shortcuts__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chart-settings-shortcuts__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 28px;
+}
+
+.chart-settings-shortcuts__tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chart-settings-shortcuts__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid #363a45;
+  background: #131722;
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.chart-settings-shortcuts__label {
+  color: #e2e8f0;
+  font-size: 12px;
+}
+
+.chart-settings-shortcuts__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chart-settings-shortcuts__key-btn {
+  min-width: 96px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid #363a45;
+  background: #131722;
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
+.chart-settings-shortcuts__key-btn:hover {
+  border-color: #64748b;
+}
+
+.chart-settings-shortcuts__key-btn--recording {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+.chart-settings-shortcuts__key-btn--unassigned {
+  color: #64748b;
+  font-style: italic;
+}
+
+.chart-settings-shortcuts__quick-btn {
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid #334155;
+  background: #181b25;
+  color: #cbd5e1;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.chart-settings-shortcuts__quick-btn:hover {
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.chart-settings-shortcuts__clear-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid #363a45;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.chart-settings-shortcuts__clear-btn:hover:not(:disabled) {
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+
+.chart-settings-shortcuts__clear-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .chart-pane__intervals {
   display: inline-flex;
   align-items: center;

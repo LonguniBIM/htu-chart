@@ -8,7 +8,9 @@ import {
   CHART_PRECISION_OPTIONS,
   CHART_TIMEZONE_OPTIONS,
   DEFAULT_CHART_SETTINGS,
+  DEFAULT_DRAWING_SHORTCUTS,
   cloneChartSettings,
+  formatKeyboardEventToShortcut,
   type ChartBackgroundType,
   type ChartCrosshairStyle,
   type ChartDateFormat,
@@ -20,6 +22,7 @@ import {
   type ChartTimeHoursFormat,
   type ChartTimezone,
   type ChartTitleMode,
+  type DrawingShortcutToolId,
 } from "./chartSettingsStore";
 
 export interface ChartSettingsDialogProps {
@@ -31,9 +34,26 @@ export interface ChartSettingsDialogProps {
   onClose: () => void;
 }
 
-type ChartSettingsTabId = "symbol" | "status_line" | "scales" | "canvas";
+type ChartSettingsTabId = "symbol" | "status_line" | "scales" | "canvas" | "shortcuts";
 
 const FONT_SIZE_OPTIONS: readonly number[] = [10, 11, 12, 13, 14, 16];
+
+const SHORTCUT_TOOL_ROWS: readonly {
+  id: DrawingShortcutToolId;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { id: "cursor", label: "Cursor", shortLabel: "Cur" },
+  { id: "trendline", label: "Trendline", shortLabel: "TL" },
+  { id: "ray", label: "Ray", shortLabel: "Ray" },
+  { id: "hline", label: "Horizontal line", shortLabel: "HL" },
+  { id: "vline", label: "Vertical line", shortLabel: "VL" },
+  { id: "rectangle", label: "Rectangle", shortLabel: "Rect" },
+  { id: "path", label: "Path", shortLabel: "Path" },
+  { id: "long_position", label: "Long position", shortLabel: "Long" },
+  { id: "short_position", label: "Short position", shortLabel: "Short" },
+  { id: "measure", label: "Measure", shortLabel: "Meas" },
+];
 
 function stopEventPropagation(event: { stopPropagation: () => void }): void {
   event.stopPropagation();
@@ -131,13 +151,86 @@ export function ChartSettingsDialog({
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [templateName, setTemplateName] = useState("");
+  const [recordingTool, setRecordingTool] = useState<DrawingShortcutToolId | null>(null);
+  const [reassignmentNote, setReassignmentNote] = useState<string | null>(null);
   const templateBtnRef = useRef<HTMLButtonElement | null>(null);
   const closeColorPopover = () => setActiveColorPopover(null);
   const { position, dragging, handleHeaderPointerDown } = useDraggableDialog(520, 480);
 
+  const assignShortcut = (toolId: DrawingShortcutToolId, combo: string) => {
+    let reassignedFromLabel: string | null = null;
+    if (combo !== "") {
+      for (const row of SHORTCUT_TOOL_ROWS) {
+        if (row.id !== toolId && draft.shortcuts[row.id] === combo) {
+          reassignedFromLabel = row.label;
+          break;
+        }
+      }
+    }
+    setDraft((prev) => {
+      const nextShortcuts = { ...prev.shortcuts };
+      if (combo !== "") {
+        for (const row of SHORTCUT_TOOL_ROWS) {
+          if (row.id !== toolId && nextShortcuts[row.id] === combo) {
+            nextShortcuts[row.id] = "";
+          }
+        }
+      }
+      nextShortcuts[toolId] = combo;
+      return { ...prev, shortcuts: nextShortcuts };
+    });
+    setReassignmentNote(reassignedFromLabel !== null ? `Reassigned from ${reassignedFromLabel}` : null);
+  };
+
+  useEffect(() => {
+    if (recordingTool === null) {
+      return;
+    }
+    const handleRecordingKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") {
+          event.stopImmediatePropagation();
+        }
+        setRecordingTool(null);
+        return;
+      }
+      const combo = formatKeyboardEventToShortcut(event);
+      if (combo === null) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === "function") {
+        event.stopImmediatePropagation();
+      }
+      assignShortcut(recordingTool, combo);
+      setRecordingTool(null);
+    };
+    const handleOutsidePointer = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest("[data-shortcut-recorder]") !== null) {
+        return;
+      }
+      setRecordingTool(null);
+    };
+    window.addEventListener("keydown", handleRecordingKeyDown, true);
+    window.addEventListener("pointerdown", handleOutsidePointer, true);
+    window.addEventListener("mousedown", handleOutsidePointer, true);
+    return () => {
+      window.removeEventListener("keydown", handleRecordingKeyDown, true);
+      window.removeEventListener("pointerdown", handleOutsidePointer, true);
+      window.removeEventListener("mousedown", handleOutsidePointer, true);
+    };
+  });
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (recordingTool !== null) {
+          return;
+        }
         if (activeColorPopover !== null) {
           setActiveColorPopover(null);
           return;
@@ -153,7 +246,7 @@ export function ChartSettingsDialog({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [activeColorPopover, onClose, templateMenuOpen]);
+  }, [activeColorPopover, onClose, recordingTool, templateMenuOpen]);
 
   const togglePopover = (id: string) => {
     setActiveColorPopover((prev) => (prev === id ? null : id));
@@ -173,6 +266,7 @@ export function ChartSettingsDialog({
       className="chart-settings-dialog"
       role="dialog"
       aria-label="Chart settings"
+      data-shortcut-recording={recordingTool !== null ? "true" : undefined}
       style={{ left: `${position.x}px`, top: `${position.y}px` }}
       onPointerDown={stopEventPropagation}
       onMouseDown={stopEventPropagation}
@@ -204,6 +298,7 @@ export function ChartSettingsDialog({
               { id: "status_line", label: "Status line" },
               { id: "scales", label: "Scales and lines" },
               { id: "canvas", label: "Canvas" },
+              { id: "shortcuts", label: "Shortcut key" },
             ] as const
           ).map((tab) => (
             <button
@@ -219,6 +314,8 @@ export function ChartSettingsDialog({
               onClick={() => {
                 setActiveTab(tab.id);
                 setActiveColorPopover(null);
+                setRecordingTool(null);
+                setReassignmentNote(null);
               }}
             >
               {tab.label}
@@ -1095,6 +1192,96 @@ export function ChartSettingsDialog({
               </div>
             </div>
           )}
+
+          {activeTab === "shortcuts" && (
+            <div className="chart-settings-dialog__section-group">
+              <div className="chart-settings-shortcuts__header">
+                <div className="drawing-settings-dialog__section-title">DRAWING TOOLS</div>
+                <button
+                  type="button"
+                  className="terminal-button chart-settings-shortcuts__reset-btn"
+                  onClick={() => {
+                    setDraft((prev) => ({
+                      ...prev,
+                      shortcuts: { ...DEFAULT_DRAWING_SHORTCUTS },
+                    }));
+                    setRecordingTool(null);
+                    setReassignmentNote(null);
+                  }}
+                >
+                  Reset shortcuts
+                </button>
+              </div>
+
+              {reassignmentNote !== null && (
+                <div className="chart-settings-shortcuts__notice" role="status">
+                  {reassignmentNote}
+                </div>
+              )}
+
+              <div className="chart-settings-shortcuts__list">
+                {SHORTCUT_TOOL_ROWS.map((row) => {
+                  const bound = draft.shortcuts[row.id];
+                  const isRecording = recordingTool === row.id;
+                  return (
+                    <div key={row.id} className="chart-settings-shortcuts__row">
+                      <div className="chart-settings-shortcuts__tool">
+                        <span className="chart-settings-shortcuts__badge">{row.shortLabel}</span>
+                        <span className="chart-settings-shortcuts__label">{row.label}</span>
+                      </div>
+                      <div className="chart-settings-shortcuts__controls">
+                        <button
+                          type="button"
+                          data-shortcut-recorder={row.id}
+                          aria-label={`Shortcut for ${row.label}`}
+                          aria-pressed={isRecording}
+                          className={
+                            isRecording
+                              ? "chart-settings-shortcuts__key-btn chart-settings-shortcuts__key-btn--recording"
+                              : bound === ""
+                                ? "chart-settings-shortcuts__key-btn chart-settings-shortcuts__key-btn--unassigned"
+                                : "chart-settings-shortcuts__key-btn"
+                          }
+                          onClick={() => {
+                            setReassignmentNote(null);
+                            setRecordingTool((prev) => (prev === row.id ? null : row.id));
+                          }}
+                        >
+                          {isRecording ? "Press keys..." : bound || "Unassigned"}
+                        </button>
+                        {row.id === "measure" && bound !== "Shift+Click" && (
+                          <button
+                            type="button"
+                            className="chart-settings-shortcuts__quick-btn"
+                            title="Assign Shift+Click to Measure"
+                            onClick={() => {
+                              setRecordingTool(null);
+                              assignShortcut("measure", "Shift+Click");
+                            }}
+                          >
+                            Shift+Click
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="chart-settings-shortcuts__clear-btn"
+                          aria-label={`Clear ${row.label} shortcut`}
+                          title={`Clear ${row.label} shortcut`}
+                          disabled={bound === ""}
+                          onClick={() => {
+                            setRecordingTool(null);
+                            assignShortcut(row.id, "");
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1127,6 +1314,8 @@ export function ChartSettingsDialog({
                 className="drawing-popover__option"
                 onClick={() => {
                   setDraft(cloneChartSettings(DEFAULT_CHART_SETTINGS));
+                  setRecordingTool(null);
+                  setReassignmentNote(null);
                   setTemplateMenuOpen(false);
                 }}
               >
@@ -1177,6 +1366,8 @@ export function ChartSettingsDialog({
                       className="drawing-template-row__apply"
                       onClick={() => {
                         setDraft(cloneChartSettings(tpl.settings));
+                        setRecordingTool(null);
+                        setReassignmentNote(null);
                         setTemplateMenuOpen(false);
                       }}
                     >

@@ -7,9 +7,15 @@ import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
 import { ChartSettingsDialog } from "./ChartSettingsDialog";
 import {
   DEFAULT_CHART_SETTINGS,
+  DEFAULT_DRAWING_SHORTCUTS,
   cloneChartSettings,
   formatChartTimestamp,
+  formatKeyboardEventToShortcut,
+  isMeasureShiftClickShortcut,
+  matchesShortcutEvent,
+  normalizeShortcutCombo,
   resolvePrecisionFormat,
+  sanitizeChartSettings,
   useChartSettingsStore,
 } from "./chartSettingsStore";
 
@@ -465,6 +471,296 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       });
       expect(screen.queryByRole("dialog", { name: "Chart templates" })).toBeNull();
       expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", parentWindowEscape);
+    }
+  });
+
+  it("hydrates default shortcuts from legacy settings, preserves explicit empty unbindings, and validates shortcut helpers", async () => {
+    /**
+     * Contract: DEFAULT_DRAWING_SHORTCUTS provides all 10 exact defaults, sanitizeChartSettings
+     * backwards-compatibly populates missing shortcuts from legacy payloads while preserving
+     * explicit "" unbound entries and rejecting malformed combos, and pure shortcut helpers
+     * normalize/format/match keyboard events and Shift+Click deterministically.
+     * Defect caught: Legacy settings losing default shortcuts, explicit "" reverting to default,
+     * Shift+KeyT failing to match, or Shift+Click firing as a keyboard event.
+     */
+    expect(DEFAULT_DRAWING_SHORTCUTS).toEqual({
+      cursor: "Shift+M",
+      trendline: "Shift+T",
+      ray: "Shift+A",
+      hline: "Shift+H",
+      vline: "Shift+V",
+      rectangle: "Shift+R",
+      path: "Shift+P",
+      long_position: "Shift+L",
+      short_position: "Shift+S",
+      measure: "Shift+Click",
+    });
+
+    // Legacy payload missing shortcuts entirely preserves symbol/canvas and hydrates all 10 defaults
+    const legacySanitized = sanitizeChartSettings({
+      symbol: { precision: "1/1000" },
+      canvas: { watermarkVisible: true },
+    });
+    expect(legacySanitized.symbol.precision).toBe("1/1000");
+    expect(legacySanitized.canvas.watermarkVisible).toBe(true);
+    expect(legacySanitized.shortcuts).toEqual(DEFAULT_DRAWING_SHORTCUTS);
+
+    // Partial/malformed shortcuts preserve explicit "" unbound and canonicalize valid overrides
+    const partialSanitized = sanitizeChartSettings({
+      shortcuts: {
+        trendline: "shift+ctrl+q",
+        ray: "",
+        hline: "Escape",
+        vline: 42,
+        measure: "shift+click",
+      },
+    });
+    expect(partialSanitized.shortcuts.trendline).toBe("Ctrl+Shift+Q");
+    expect(partialSanitized.shortcuts.ray).toBe("");
+    expect(partialSanitized.shortcuts.hline).toBe("Shift+H");
+    expect(partialSanitized.shortcuts.vline).toBe("Shift+V");
+    expect(partialSanitized.shortcuts.measure).toBe("Shift+Click");
+
+    // Pure helpers
+    expect(normalizeShortcutCombo("alt+ctrl+shift+k", "fallback")).toBe("Ctrl+Alt+Shift+K");
+    expect(normalizeShortcutCombo("Shift", "fallback")).toBe("fallback");
+    expect(normalizeShortcutCombo("Enter", "fallback")).toBe("fallback");
+    expect(normalizeShortcutCombo("Ctrl+Click", "fallback")).toBe("fallback");
+    expect(normalizeShortcutCombo("", "fallback")).toBe("");
+
+    expect(
+      formatKeyboardEventToShortcut(new KeyboardEvent("keydown", { key: "Shift", shiftKey: true })),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(new KeyboardEvent("keydown", { key: "Escape" })),
+    ).toBeNull();
+    expect(
+      formatKeyboardEventToShortcut(
+        new KeyboardEvent("keydown", { key: "!", shiftKey: true, code: "Digit1" }),
+      ),
+    ).toBe("Shift+1");
+    expect(
+      formatKeyboardEventToShortcut(
+        new KeyboardEvent("keydown", { key: "t", shiftKey: true, code: "KeyT" }),
+      ),
+    ).toBe("Shift+T");
+
+    const shiftT = new KeyboardEvent("keydown", { key: "T", shiftKey: true, code: "KeyT" });
+    const ctrlShiftT = new KeyboardEvent("keydown", {
+      key: "T",
+      shiftKey: true,
+      ctrlKey: true,
+      code: "KeyT",
+    });
+    expect(matchesShortcutEvent(shiftT, "Shift+T")).toBe(true);
+    expect(matchesShortcutEvent(ctrlShiftT, "Shift+T")).toBe(false);
+    expect(matchesShortcutEvent(shiftT, "")).toBe(false);
+    expect(
+      matchesShortcutEvent(new KeyboardEvent("keydown", { key: "Click", shiftKey: true }), "Shift+Click"),
+    ).toBe(false);
+
+    expect(isMeasureShiftClickShortcut("Shift+Click")).toBe(true);
+    expect(isMeasureShiftClickShortcut("shift+click")).toBe(true);
+    expect(isMeasureShiftClickShortcut("Shift+Q")).toBe(false);
+    expect(isMeasureShiftClickShortcut("")).toBe(false);
+
+    // Round-trip persistence via /api/chart-settings without touching localStorage
+    let persistedPayload: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            settings: persistedPayload ?? {
+              shortcuts: {
+                trendline: "Alt+T",
+                ray: "",
+              },
+            },
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { settings: Record<string, unknown> };
+        persistedPayload = body.settings;
+        return new Response(
+          JSON.stringify({
+            settings: persistedPayload,
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      useChartSettingsStore.getState().reset();
+      await useChartSettingsStore.getState().hydrateFromServer();
+      expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("Alt+T");
+      expect(useChartSettingsStore.getState().settings.shortcuts.ray).toBe("");
+      expect(useChartSettingsStore.getState().settings.shortcuts.measure).toBe("Shift+Click");
+
+      const updated = cloneChartSettings(useChartSettingsStore.getState().settings);
+      updated.shortcuts.measure = "Shift+Q";
+      updated.shortcuts.cursor = "";
+      useChartSettingsStore.getState().updateSettings(updated);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(persistedPayload).not.toBeNull();
+      useChartSettingsStore.getState().reset();
+      await useChartSettingsStore.getState().hydrateFromServer();
+      expect(useChartSettingsStore.getState().settings.shortcuts.measure).toBe("Shift+Q");
+      expect(useChartSettingsStore.getState().settings.shortcuts.cursor).toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders Shortcut key tab, records combos with duplicate reassignment and Escape guard, and saves/cancels cleanly", () => {
+    /**
+     * Contract: ChartSettingsDialog adds a 5th "Shortcut key" tab below "Canvas" showing all 10 tools,
+     * records key combos while guarding Escape from closing the dialog, automatically clears duplicate
+     * conflicts with an inline note, supports Clear / Shift+Click quick-assign / Reset shortcuts,
+     * discards draft edits on Cancel, and persists on Ok.
+     * Defect caught: Escape closing ChartSettingsDialog while recording, duplicate shortcuts silently
+     * colliding, or Cancel/Ok failing to discard/persist draft.shortcuts.
+     */
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+    const parentWindowEscape = vi.fn((e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    });
+    window.addEventListener("keydown", parentWindowEscape);
+
+    try {
+      const { rerender } = render(
+        <ChartSettingsDialog
+          settings={DEFAULT_CHART_SETTINGS}
+          templates={[]}
+          onSave={onSave}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      const tabs = screen.getAllByRole("tab").map((el) => el.textContent);
+      expect(tabs).toEqual(["Symbol", "Status line", "Scales and lines", "Canvas", "Shortcut key"]);
+
+      act(() => {
+        fireEvent.click(screen.getByRole("tab", { name: "Shortcut key" }));
+      });
+
+      // Recording Trendline then pressing Escape cancels recording WITHOUT closing dialog
+      const trendBtn = screen.getByRole("button", { name: "Shortcut for Trendline" });
+      expect(trendBtn.textContent).toBe("Shift+T");
+      act(() => {
+        fireEvent.click(trendBtn);
+      });
+      expect(trendBtn.textContent).toBe("Press keys...");
+      expect(document.querySelector('[data-shortcut-recording="true"]')).not.toBeNull();
+
+      act(() => {
+        fireEvent.keyDown(window, { key: "Escape" });
+      });
+      expect(trendBtn.textContent).toBe("Shift+T");
+      expect(document.querySelector('[data-shortcut-recording="true"]')).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Record duplicate Shift+A (currently bound to Ray) onto Trendline -> clears Ray + shows notice
+      act(() => {
+        fireEvent.click(trendBtn);
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: "A", shiftKey: true, code: "KeyA" });
+      });
+      expect(trendBtn.textContent).toBe("Shift+A");
+      expect(screen.getByRole("button", { name: "Shortcut for Ray" }).textContent).toBe("Unassigned");
+      expect(screen.getByRole("status").textContent).toContain("Reassigned from Ray");
+
+      // Clear Measure -> shows Shift+Click quick-assign button; clicking it restores Shift+Click
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Clear Measure shortcut" }));
+      });
+      const measureBtn = screen.getByRole("button", { name: "Shortcut for Measure" });
+      expect(measureBtn.textContent).toBe("Unassigned");
+      const quickBtn = screen.getByRole("button", { name: "Shift+Click" });
+      act(() => {
+        fireEvent.click(quickBtn);
+      });
+      expect(measureBtn.textContent).toBe("Shift+Click");
+
+      // Cancel discards changes
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      });
+      expect(onSave).not.toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      // Re-open, customize, test Reset shortcuts, then customize & click Ok
+      onClose.mockClear();
+      rerender(
+        <ChartSettingsDialog
+          key="reopened"
+          settings={DEFAULT_CHART_SETTINGS}
+          templates={[]}
+          onSave={onSave}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+      act(() => {
+        fireEvent.click(screen.getByRole("tab", { name: "Shortcut key" }));
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Shortcut for Trendline" }));
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: "Q", altKey: true, code: "KeyQ" });
+      });
+      expect(screen.getByRole("button", { name: "Shortcut for Trendline" }).textContent).toBe("Alt+Q");
+
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Reset shortcuts" }));
+      });
+      expect(screen.getByRole("button", { name: "Shortcut for Trendline" }).textContent).toBe("Shift+T");
+
+      // Apply final custom binding and click Ok
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Shortcut for Measure" }));
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: "M", altKey: true, code: "KeyM" });
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Clear Ray shortcut" }));
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+      });
+
+      expect(onSave).toHaveBeenCalledTimes(1);
+      const savedSettings = onSave.mock.calls[0]![0];
+      expect(savedSettings.shortcuts.measure).toBe("Alt+M");
+      expect(savedSettings.shortcuts.ray).toBe("");
+      expect(savedSettings.shortcuts.trendline).toBe("Shift+T");
     } finally {
       window.removeEventListener("keydown", parentWindowEscape);
     }
