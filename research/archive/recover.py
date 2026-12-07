@@ -17,10 +17,13 @@ from research.archive.publisher import (
     _cleanup_pre_manifest_orphans,
     _is_valid_committed_pointer,
     _read_calendar_event_records,
+    _read_causal_feature_records,
     _read_committed_manifests,
     _read_current_pointer,
     _read_finalization_records,
+    _read_policy_records,
     _read_rollover_records,
+    _read_sim_records,
     _rebuild_ledger_jsonl,
     _sha256_file,
 )
@@ -154,6 +157,9 @@ def recover_warehouse(
         finalizations = _read_finalization_records(config)
         calendar_events = _read_calendar_event_records(config)
         rollovers = _read_rollover_records(config)
+        policies = _read_policy_records(config)
+        causal_features = _read_causal_feature_records(config)
+        sim_records = _read_sim_records(config)
         committed_ids = tuple(str(m["generation_id"]) for m, _, _ in entries)
 
         existing_ptr = _read_current_pointer(config)
@@ -215,6 +221,14 @@ def recover_warehouse(
             finalization_records=finalizations,
             calendar_events=calendar_events,
             rollover_records=rollovers,
+            policy_definitions=policies,
+            causal_features=causal_features,
+            account_cost_profiles=sim_records["account_cost_profiles"],
+            campaign_manifests=sim_records["campaign_manifests"],
+            action_outcomes=sim_records["action_outcomes"],
+            portfolio_runs=sim_records["portfolio_runs"],
+            equity_ledger_rows=sim_records["equity_ledger_rows"],
+            journal_entries=sim_records["journal_entries"],
         )
         _rebuild_ledger_jsonl(config, entries)
 

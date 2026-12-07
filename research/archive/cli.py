@@ -22,7 +22,9 @@ from research.archive.catalog import (
     init_catalog,
     list_calendar_events,
     list_catalog_tables,
+    list_causal_signal_features,
     list_finalization_records,
+    list_policy_definitions,
     list_rollover_ledger,
     open_catalog,
 )
@@ -54,6 +56,7 @@ from research.archive.recover import (
     recover_warehouse,
 )
 from research.archive.source_adapter import capture_parquet_dataset, snapshot_sqlite_metadata
+from research.features.policies import seed_policy_definitions
 from research.roll.calendar_seed import seed_calendar_events
 from research.roll.rollover import RolloverError
 
@@ -564,6 +567,17 @@ def build_parser() -> argparse.ArgumentParser:
     roll_p.add_argument("--timeframe", default=None)
     roll_p.add_argument("--as-of-utc", type=int, default=None)
 
+    sub.add_parser(
+        "seed-policies",
+        help="Seed WP3A policy_definitions (3 complete/enabled + 1 INCOMPLETE_POLICY_SPEC)",
+    )
+
+    pol_p = sub.add_parser(
+        "policy-status",
+        help="Read-only inspection of WP3A policy_definitions and causal_signal_features",
+    )
+    pol_p.add_argument("--executable-only", action="store_true")
+
     return parser
 
 
@@ -789,6 +803,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "calendar_event_count": len(cal_rows),
                 "rollover_ledger_count": len(roll_rows),
                 "rollover_ledger": roll_rows,
+            }
+            code = 0
+        elif args.command == "seed-policies":
+            p_seed = seed_policy_definitions(config)
+            result = {
+                "status": "POLICIES_SEEDED",
+                "policies_seeded": p_seed.policies_seeded,
+                "executable_policy_ids": list(p_seed.executable_policy_ids),
+                "barred_policy_ids": list(p_seed.barred_policy_ids),
+                "seed_path": str(p_seed.seed_path),
+                "updated_at_utc": p_seed.updated_at_utc,
+            }
+            code = 0
+        elif args.command == "policy-status":
+            if not config.duckdb_path.is_file():
+                raise FileNotFoundError(f"DuckDB catalog not found: {config.duckdb_path}")
+            conn = open_catalog(
+                config.duckdb_path,
+                read_only=True,
+                memory_limit=config.duckdb_memory_limit,
+                threads=config.duckdb_threads,
+            )
+            try:
+                policies = list_policy_definitions(
+                    conn,
+                    executable_only=bool(args.executable_only),
+                )
+                features = list_causal_signal_features(conn)
+            finally:
+                conn.close()
+            result = {
+                "status": "OK",
+                "policy_count": len(policies),
+                "policies": policies,
+                "causal_feature_count": len(features),
             }
             code = 0
         else:

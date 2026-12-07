@@ -30,10 +30,26 @@ WP2B_TABLES: tuple[str, ...] = (
     "contract_rollover_ledger",
 )
 
-ARCHIVE_TABLES: tuple[str, ...] = WP1_ARCHIVE_TABLES + WP2B_TABLES
+WP3A_TABLES: tuple[str, ...] = (
+    "policy_definitions",
+    "causal_signal_features",
+)
+
+WP3B_TABLES: tuple[str, ...] = (
+    "account_cost_profiles",
+    "campaign_manifests",
+    "action_outcomes",
+    "portfolio_runs",
+    "account_equity_ledger",
+    "live_execution_journal",
+)
+
+ARCHIVE_TABLES: tuple[str, ...] = WP1_ARCHIVE_TABLES + WP2B_TABLES + WP3A_TABLES + WP3B_TABLES
 
 ALLOWED_SCHEMA_TABLE_SETS: tuple[tuple[str, ...], ...] = (
     tuple(sorted(WP1_ARCHIVE_TABLES)),
+    tuple(sorted(WP1_ARCHIVE_TABLES + WP2B_TABLES)),
+    tuple(sorted(WP1_ARCHIVE_TABLES + WP2B_TABLES + WP3A_TABLES)),
     tuple(sorted(ARCHIVE_TABLES)),
 )
 
@@ -267,6 +283,256 @@ _DDL_STATEMENTS: tuple[str, ...] = (
             roll_seq,
             revision_seq
         )
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS policy_definitions (
+        policy_id VARCHAR PRIMARY KEY,
+        policy_version VARCHAR NOT NULL,
+        policy_status VARCHAR NOT NULL,
+        is_executable BOOLEAN NOT NULL,
+        spec_completeness_status VARCHAR NOT NULL,
+        mgc_role VARCHAR NOT NULL,
+        incompleteness_reason VARCHAR,
+        spec_json VARCHAR NOT NULL,
+        policy_spec_sha256 VARCHAR NOT NULL,
+        created_at_utc BIGINT NOT NULL,
+        updated_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS causal_signal_features (
+        event_id VARCHAR NOT NULL,
+        provider VARCHAR NOT NULL,
+        live_mode BOOLEAN NOT NULL,
+        contract_id VARCHAR NOT NULL,
+        timeframe VARCHAR NOT NULL,
+        source_kind VARCHAR NOT NULL,
+        feature_version VARCHAR NOT NULL,
+        root_symbol VARCHAR NOT NULL,
+        bar_135m_time_utc BIGINT NOT NULL,
+        bar_135m_close_utc BIGINT NOT NULL,
+        decision_time_utc BIGINT NOT NULL,
+        source_available_at_utc BIGINT NOT NULL,
+        mgc_source_available_at_utc BIGINT,
+        processing_delay_sec BIGINT NOT NULL,
+        order_eligible_utc BIGINT,
+        eligibility_status VARCHAR NOT NULL,
+        eligibility_reason VARCHAR NOT NULL,
+        required_support_buckets BIGINT NOT NULL,
+        observed_valid_support_buckets BIGINT NOT NULL,
+        support_complete BOOLEAN NOT NULL,
+        mgc_join_status VARCHAR NOT NULL,
+        mgc_source_bar_close_utc BIGINT,
+        zone_id VARCHAR NOT NULL,
+        zone_kind VARCHAR NOT NULL,
+        zone_activated_at_close_utc BIGINT NOT NULL,
+        zone_invalidated_at_close_utc BIGINT,
+        zone_bot DOUBLE NOT NULL,
+        zone_mid DOUBLE NOT NULL,
+        zone_top DOUBLE NOT NULL,
+        zone_width_ticks DOUBLE NOT NULL,
+        case_type VARCHAR NOT NULL,
+        trade_direction VARCHAR NOT NULL,
+        ny_session_bucket VARCHAR NOT NULL,
+        session_bucket_version VARCHAR NOT NULL,
+        bar_open DOUBLE NOT NULL,
+        bar_high DOUBLE NOT NULL,
+        bar_low DOUBLE NOT NULL,
+        bar_close DOUBLE NOT NULL,
+        bar_volume DOUBLE NOT NULL,
+        sweep_depth_ticks DOUBLE NOT NULL,
+        wick_ratio DOUBLE NOT NULL,
+        body_ratio DOUBLE NOT NULL,
+        tm_135m_value DOUBLE,
+        tm_135m_dir VARCHAR,
+        tm_135m_dist_ticks DOUBLE,
+        tm_135m_bars_since_flip INTEGER,
+        cci_135m DOUBLE,
+        atr_135m DOUBLE,
+        vol_ratio_135m DOUBLE,
+        bar_135m_dir VARCHAR,
+        tm_45m_dir VARCHAR,
+        atr_45m DOUBLE,
+        bar_45m_dir VARCHAR,
+        source_45m_bar_close_utc BIGINT,
+        tm_15m_dir VARCHAR,
+        atr_15m DOUBLE,
+        bar_15m_dir VARCHAR,
+        source_15m_bar_close_utc BIGINT,
+        tm_405m_dir VARCHAR,
+        atr_405m DOUBLE,
+        bar_405m_dir VARCHAR,
+        source_405m_bar_close_utc BIGINT,
+        mgc_tm_135m_dir VARCHAR,
+        mgc_bar_45m_dir VARCHAR,
+        mgc_tm_aligned BOOLEAN,
+        bar45_aligned BOOLEAN,
+        features_json VARCHAR NOT NULL,
+        feature_row_sha256 VARCHAR NOT NULL,
+        created_at_utc BIGINT NOT NULL,
+        PRIMARY KEY (
+            provider,
+            live_mode,
+            contract_id,
+            timeframe,
+            source_kind,
+            event_id,
+            feature_version
+        )
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS account_cost_profiles (
+        profile_id VARCHAR PRIMARY KEY,
+        program_name VARCHAR NOT NULL,
+        starting_balance DOUBLE NOT NULL,
+        dll_enabled BOOLEAN NOT NULL,
+        dll_dollars DOUBLE NOT NULL,
+        mll_dollars DOUBLE NOT NULL,
+        account_max_contracts INTEGER NOT NULL,
+        account_official_close_et VARCHAR NOT NULL,
+        account_liquidation_start_et VARCHAR NOT NULL,
+        operational_buffer_sec INTEGER NOT NULL,
+        risk_budget_dollars DOUBLE NOT NULL,
+        entry_slip_ticks INTEGER NOT NULL,
+        stop_slip_ticks INTEGER NOT NULL,
+        liquidation_slip_ticks INTEGER NOT NULL,
+        fees_json VARCHAR NOT NULL,
+        profile_sha256 VARCHAR NOT NULL,
+        created_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS campaign_manifests (
+        campaign_id VARCHAR PRIMARY KEY,
+        profile_id VARCHAR NOT NULL,
+        policy_ids_json VARCHAR NOT NULL,
+        data_generation_id VARCHAR NOT NULL,
+        manifest_sha256 VARCHAR NOT NULL,
+        status VARCHAR NOT NULL,
+        created_at_utc BIGINT NOT NULL,
+        notes VARCHAR NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS action_outcomes (
+        campaign_id VARCHAR NOT NULL,
+        run_id VARCHAR NOT NULL,
+        opportunity_id VARCHAR NOT NULL,
+        event_id VARCHAR NOT NULL,
+        policy_id VARCHAR NOT NULL,
+        policy_spec_sha256 VARCHAR NOT NULL,
+        profile_id VARCHAR NOT NULL,
+        provider VARCHAR NOT NULL,
+        live_mode BOOLEAN NOT NULL,
+        contract_id VARCHAR NOT NULL,
+        timeframe VARCHAR NOT NULL,
+        source_kind VARCHAR NOT NULL,
+        root_symbol VARCHAR NOT NULL,
+        entry_timeframe VARCHAR NOT NULL,
+        rr_target DOUBLE NOT NULL,
+        trade_direction VARCHAR NOT NULL,
+        anchor_policy VARCHAR NOT NULL,
+        decision_time_utc BIGINT NOT NULL,
+        order_eligible_utc BIGINT NOT NULL,
+        processing_delay_sec BIGINT NOT NULL,
+        effective_flatten_utc BIGINT NOT NULL,
+        entry_bar_utc BIGINT,
+        exit_bar_utc BIGINT,
+        sizing_ref_price DOUBLE NOT NULL,
+        modeled_entry_fill DOUBLE NOT NULL,
+        modeled_sl_price DOUBLE NOT NULL,
+        sl_ticks INTEGER NOT NULL,
+        modeled_fill_to_stop_ticks INTEGER NOT NULL,
+        one_c_modeled_risk_dollars DOUBLE NOT NULL,
+        qty INTEGER NOT NULL,
+        initial_modeled_risk_dollars DOUBLE NOT NULL,
+        actual_open DOUBLE,
+        actual_entry_fill DOUBLE,
+        actual_sl_price DOUBLE,
+        actual_fill_to_stop_ticks INTEGER,
+        tp_ticks INTEGER,
+        tp_price DOUBLE,
+        exit_fill DOUBLE,
+        actual_entry_to_stop_risk_dollars DOUBLE,
+        entry_gap_risk_delta_dollars DOUBLE,
+        stop_gap_overrun_dollars DOUBLE,
+        gross_pnl_dollars DOUBLE,
+        commission_dollars DOUBLE,
+        net_pnl_dollars DOUBLE,
+        net_r_deployed DOUBLE,
+        opportunity_budget_return DOUBLE,
+        outcome_status VARCHAR NOT NULL,
+        exit_reason VARCHAR NOT NULL,
+        ambiguous_1m_bar BOOLEAN NOT NULL,
+        created_at_utc BIGINT NOT NULL,
+        PRIMARY KEY (
+            campaign_id,
+            run_id,
+            event_id,
+            policy_id,
+            entry_timeframe,
+            rr_target
+        )
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS portfolio_runs (
+        run_id VARCHAR PRIMARY KEY,
+        campaign_id VARCHAR NOT NULL,
+        policy_id VARCHAR NOT NULL,
+        policy_spec_sha256 VARCHAR NOT NULL,
+        profile_id VARCHAR NOT NULL,
+        processing_delay_sec BIGINT NOT NULL,
+        offered_count INTEGER NOT NULL,
+        pre_filtered_count INTEGER NOT NULL,
+        arbitration_rejected_count INTEGER NOT NULL,
+        filled_count INTEGER NOT NULL,
+        dll_breach_count INTEGER NOT NULL,
+        mll_blown BOOLEAN NOT NULL,
+        starting_balance DOUBLE NOT NULL,
+        ending_balance DOUBLE NOT NULL,
+        total_net_pnl_dollars DOUBLE NOT NULL,
+        funnel_json VARCHAR NOT NULL,
+        created_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS account_equity_ledger (
+        run_id VARCHAR NOT NULL,
+        campaign_id VARCHAR NOT NULL,
+        bar_time_utc BIGINT NOT NULL,
+        session_date VARCHAR NOT NULL,
+        closed_balance DOUBLE NOT NULL,
+        closed_session_realized_pnl DOUBLE NOT NULL,
+        open_trade_worst_adverse_pnl_net DOUBLE NOT NULL,
+        intraday_session_equity_pnl DOUBLE NOT NULL,
+        intraday_equity_balance DOUBLE NOT NULL,
+        eod_hwm_balance DOUBLE NOT NULL,
+        mll_floor_balance DOUBLE NOT NULL,
+        dll_breached BOOLEAN NOT NULL,
+        mll_blown BOOLEAN NOT NULL,
+        ambiguous_account_limit_bar BOOLEAN NOT NULL,
+        event_note VARCHAR NOT NULL,
+        PRIMARY KEY (run_id, bar_time_utc)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS live_execution_journal (
+        journal_id VARCHAR PRIMARY KEY,
+        campaign_id VARCHAR NOT NULL,
+        opportunity_id VARCHAR NOT NULL,
+        strategy_id VARCHAR NOT NULL,
+        symbol VARCHAR NOT NULL,
+        entry_bar_utc BIGINT NOT NULL,
+        actual_fill_price DOUBLE,
+        actual_qty INTEGER,
+        match_status VARCHAR NOT NULL,
+        matched_event_id VARCHAR,
+        candidate_count INTEGER NOT NULL,
+        notes VARCHAR NOT NULL,
+        recorded_at_utc BIGINT NOT NULL
     )
     """,
 )
@@ -975,6 +1241,662 @@ def list_rollover_ledger(
     ]
 
 
+def project_policy_definition_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    """Idempotently project one WP3A policy definition into ``policy_definitions``."""
+    conn.execute(
+        """
+        INSERT INTO policy_definitions (
+            policy_id, policy_version, policy_status, is_executable,
+            spec_completeness_status, mgc_role, incompleteness_reason,
+            spec_json, policy_spec_sha256, created_at_utc, updated_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (policy_id) DO UPDATE SET
+            policy_version = excluded.policy_version,
+            policy_status = excluded.policy_status,
+            is_executable = excluded.is_executable,
+            spec_completeness_status = excluded.spec_completeness_status,
+            mgc_role = excluded.mgc_role,
+            incompleteness_reason = excluded.incompleteness_reason,
+            spec_json = excluded.spec_json,
+            policy_spec_sha256 = excluded.policy_spec_sha256,
+            updated_at_utc = excluded.updated_at_utc
+        """,
+        [
+            str(record["policy_id"]),
+            str(record["policy_version"]),
+            str(record["policy_status"]),
+            bool(record["is_executable"]),
+            str(record["spec_completeness_status"]),
+            str(record["mgc_role"]),
+            record.get("incompleteness_reason"),
+            str(record["spec_json"]),
+            str(record["policy_spec_sha256"]),
+            int(record["created_at_utc"]),
+            int(record["updated_at_utc"]),
+        ],
+    )
+
+
+def list_policy_definitions(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    executable_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Return ordered rows from ``policy_definitions``."""
+    where_sql = "WHERE is_executable = TRUE" if executable_only else ""
+    rows = conn.execute(
+        f"""
+        SELECT policy_id, policy_version, policy_status, is_executable,
+               spec_completeness_status, mgc_role, incompleteness_reason,
+               spec_json, policy_spec_sha256, created_at_utc, updated_at_utc
+        FROM policy_definitions
+        {where_sql}
+        ORDER BY policy_id
+        """
+    ).fetchall()
+    return [
+        {
+            "policy_id": str(r[0]),
+            "policy_version": str(r[1]),
+            "policy_status": str(r[2]),
+            "is_executable": bool(r[3]),
+            "spec_completeness_status": str(r[4]),
+            "mgc_role": str(r[5]),
+            "incompleteness_reason": r[6],
+            "spec_json": str(r[7]),
+            "policy_spec_sha256": str(r[8]),
+            "created_at_utc": int(r[9]),
+            "updated_at_utc": int(r[10]),
+        }
+        for r in rows
+    ]
+
+
+def project_causal_feature_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    """Idempotently project one WP3A causal feature row into ``causal_signal_features``."""
+    conn.execute(
+        """
+        INSERT INTO causal_signal_features (
+            event_id, provider, live_mode, contract_id, timeframe, source_kind,
+            feature_version, root_symbol,
+            bar_135m_time_utc, bar_135m_close_utc, decision_time_utc,
+            source_available_at_utc, mgc_source_available_at_utc,
+            processing_delay_sec, order_eligible_utc,
+            eligibility_status, eligibility_reason,
+            required_support_buckets, observed_valid_support_buckets, support_complete,
+            mgc_join_status, mgc_source_bar_close_utc,
+            zone_id, zone_kind, zone_activated_at_close_utc, zone_invalidated_at_close_utc,
+            zone_bot, zone_mid, zone_top, zone_width_ticks,
+            case_type, trade_direction, ny_session_bucket, session_bucket_version,
+            bar_open, bar_high, bar_low, bar_close, bar_volume,
+            sweep_depth_ticks, wick_ratio, body_ratio,
+            tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
+            cci_135m, atr_135m, vol_ratio_135m, bar_135m_dir,
+            tm_45m_dir, atr_45m, bar_45m_dir, source_45m_bar_close_utc,
+            tm_15m_dir, atr_15m, bar_15m_dir, source_15m_bar_close_utc,
+            tm_405m_dir, atr_405m, bar_405m_dir, source_405m_bar_close_utc,
+            mgc_tm_135m_dir, mgc_bar_45m_dir, mgc_tm_aligned, bar45_aligned,
+            features_json, feature_row_sha256, created_at_utc
+        )
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?
+        )
+        ON CONFLICT (
+            provider, live_mode, contract_id, timeframe, source_kind, event_id, feature_version
+        )
+        DO UPDATE SET
+            decision_time_utc = excluded.decision_time_utc,
+            source_available_at_utc = excluded.source_available_at_utc,
+            mgc_source_available_at_utc = excluded.mgc_source_available_at_utc,
+            processing_delay_sec = excluded.processing_delay_sec,
+            order_eligible_utc = excluded.order_eligible_utc,
+            eligibility_status = excluded.eligibility_status,
+            eligibility_reason = excluded.eligibility_reason,
+            required_support_buckets = excluded.required_support_buckets,
+            observed_valid_support_buckets = excluded.observed_valid_support_buckets,
+            support_complete = excluded.support_complete,
+            mgc_join_status = excluded.mgc_join_status,
+            mgc_source_bar_close_utc = excluded.mgc_source_bar_close_utc,
+            zone_invalidated_at_close_utc = excluded.zone_invalidated_at_close_utc,
+            mgc_tm_135m_dir = excluded.mgc_tm_135m_dir,
+            mgc_bar_45m_dir = excluded.mgc_bar_45m_dir,
+            mgc_tm_aligned = excluded.mgc_tm_aligned,
+            bar45_aligned = excluded.bar45_aligned,
+            features_json = excluded.features_json,
+            feature_row_sha256 = excluded.feature_row_sha256
+        """,
+        [
+            str(record["event_id"]),
+            str(record["provider"]),
+            bool(record["live_mode"]),
+            str(record["contract_id"]),
+            str(record["timeframe"]),
+            str(record["source_kind"]),
+            str(record["feature_version"]),
+            str(record["root_symbol"]),
+            int(record["bar_135m_time_utc"]),
+            int(record["bar_135m_close_utc"]),
+            int(record["decision_time_utc"]),
+            int(record["source_available_at_utc"]),
+            record.get("mgc_source_available_at_utc"),
+            int(record["processing_delay_sec"]),
+            record.get("order_eligible_utc"),
+            str(record["eligibility_status"]),
+            str(record["eligibility_reason"]),
+            int(record["required_support_buckets"]),
+            int(record["observed_valid_support_buckets"]),
+            bool(record["support_complete"]),
+            str(record["mgc_join_status"]),
+            record.get("mgc_source_bar_close_utc"),
+            str(record["zone_id"]),
+            str(record["zone_kind"]),
+            int(record["zone_activated_at_close_utc"]),
+            record.get("zone_invalidated_at_close_utc"),
+            float(record["zone_bot"]),
+            float(record["zone_mid"]),
+            float(record["zone_top"]),
+            float(record["zone_width_ticks"]),
+            str(record["case_type"]),
+            str(record["trade_direction"]),
+            str(record["ny_session_bucket"]),
+            str(record["session_bucket_version"]),
+            float(record["bar_open"]),
+            float(record["bar_high"]),
+            float(record["bar_low"]),
+            float(record["bar_close"]),
+            float(record["bar_volume"]),
+            float(record["sweep_depth_ticks"]),
+            float(record["wick_ratio"]),
+            float(record["body_ratio"]),
+            record.get("tm_135m_value"),
+            record.get("tm_135m_dir"),
+            record.get("tm_135m_dist_ticks"),
+            record.get("tm_135m_bars_since_flip"),
+            record.get("cci_135m"),
+            record.get("atr_135m"),
+            record.get("vol_ratio_135m"),
+            record.get("bar_135m_dir"),
+            record.get("tm_45m_dir"),
+            record.get("atr_45m"),
+            record.get("bar_45m_dir"),
+            record.get("source_45m_bar_close_utc"),
+            record.get("tm_15m_dir"),
+            record.get("atr_15m"),
+            record.get("bar_15m_dir"),
+            record.get("source_15m_bar_close_utc"),
+            record.get("tm_405m_dir"),
+            record.get("atr_405m"),
+            record.get("bar_405m_dir"),
+            record.get("source_405m_bar_close_utc"),
+            record.get("mgc_tm_135m_dir"),
+            record.get("mgc_bar_45m_dir"),
+            record.get("mgc_tm_aligned"),
+            record.get("bar45_aligned"),
+            str(record["features_json"]),
+            str(record["feature_row_sha256"]),
+            int(record["created_at_utc"]),
+        ],
+    )
+
+
+def list_causal_signal_features(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    root_symbol: str | None = None,
+    eligibility_status: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return ordered rows from ``causal_signal_features`` with optional filters."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if root_symbol is not None:
+        clauses.append("root_symbol = ?")
+        params.append(root_symbol.strip().upper())
+    if eligibility_status is not None:
+        clauses.append("eligibility_status = ?")
+        params.append(eligibility_status.strip().upper())
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT event_id, provider, live_mode, contract_id, timeframe, source_kind,
+               feature_version, root_symbol,
+               bar_135m_time_utc, bar_135m_close_utc, decision_time_utc,
+               source_available_at_utc, mgc_source_available_at_utc,
+               processing_delay_sec, order_eligible_utc,
+               eligibility_status, eligibility_reason,
+               required_support_buckets, observed_valid_support_buckets, support_complete,
+               mgc_join_status, mgc_source_bar_close_utc,
+               zone_id, zone_kind, zone_activated_at_close_utc, zone_invalidated_at_close_utc,
+               zone_bot, zone_mid, zone_top, zone_width_ticks,
+               case_type, trade_direction, ny_session_bucket, session_bucket_version,
+               bar_open, bar_high, bar_low, bar_close, bar_volume,
+               sweep_depth_ticks, wick_ratio, body_ratio,
+               tm_135m_value, tm_135m_dir, tm_135m_dist_ticks, tm_135m_bars_since_flip,
+               cci_135m, atr_135m, vol_ratio_135m, bar_135m_dir,
+               tm_45m_dir, atr_45m, bar_45m_dir, source_45m_bar_close_utc,
+               tm_15m_dir, atr_15m, bar_15m_dir, source_15m_bar_close_utc,
+               tm_405m_dir, atr_405m, bar_405m_dir, source_405m_bar_close_utc,
+               mgc_tm_135m_dir, mgc_bar_45m_dir, mgc_tm_aligned, bar45_aligned,
+               features_json, feature_row_sha256, created_at_utc
+        FROM causal_signal_features
+        {where_sql}
+        ORDER BY bar_135m_close_utc, root_symbol, event_id
+        """,
+        params,
+    ).fetchall()
+    columns = (
+        "event_id",
+        "provider",
+        "live_mode",
+        "contract_id",
+        "timeframe",
+        "source_kind",
+        "feature_version",
+        "root_symbol",
+        "bar_135m_time_utc",
+        "bar_135m_close_utc",
+        "decision_time_utc",
+        "source_available_at_utc",
+        "mgc_source_available_at_utc",
+        "processing_delay_sec",
+        "order_eligible_utc",
+        "eligibility_status",
+        "eligibility_reason",
+        "required_support_buckets",
+        "observed_valid_support_buckets",
+        "support_complete",
+        "mgc_join_status",
+        "mgc_source_bar_close_utc",
+        "zone_id",
+        "zone_kind",
+        "zone_activated_at_close_utc",
+        "zone_invalidated_at_close_utc",
+        "zone_bot",
+        "zone_mid",
+        "zone_top",
+        "zone_width_ticks",
+        "case_type",
+        "trade_direction",
+        "ny_session_bucket",
+        "session_bucket_version",
+        "bar_open",
+        "bar_high",
+        "bar_low",
+        "bar_close",
+        "bar_volume",
+        "sweep_depth_ticks",
+        "wick_ratio",
+        "body_ratio",
+        "tm_135m_value",
+        "tm_135m_dir",
+        "tm_135m_dist_ticks",
+        "tm_135m_bars_since_flip",
+        "cci_135m",
+        "atr_135m",
+        "vol_ratio_135m",
+        "bar_135m_dir",
+        "tm_45m_dir",
+        "atr_45m",
+        "bar_45m_dir",
+        "source_45m_bar_close_utc",
+        "tm_15m_dir",
+        "atr_15m",
+        "bar_15m_dir",
+        "source_15m_bar_close_utc",
+        "tm_405m_dir",
+        "atr_405m",
+        "bar_405m_dir",
+        "source_405m_bar_close_utc",
+        "mgc_tm_135m_dir",
+        "mgc_bar_45m_dir",
+        "mgc_tm_aligned",
+        "bar45_aligned",
+        "features_json",
+        "feature_row_sha256",
+        "created_at_utc",
+    )
+    return [dict(zip(columns, r, strict=True)) for r in rows]
+
+
+def project_account_cost_profile_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    """Idempotently project one WP3B account cost profile into ``account_cost_profiles``."""
+    conn.execute(
+        """
+        INSERT INTO account_cost_profiles (
+            profile_id, program_name, starting_balance, dll_enabled, dll_dollars,
+            mll_dollars, account_max_contracts, account_official_close_et,
+            account_liquidation_start_et, operational_buffer_sec, risk_budget_dollars,
+            entry_slip_ticks, stop_slip_ticks, liquidation_slip_ticks,
+            fees_json, profile_sha256, created_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (profile_id) DO UPDATE SET
+            program_name = excluded.program_name,
+            starting_balance = excluded.starting_balance,
+            dll_enabled = excluded.dll_enabled,
+            dll_dollars = excluded.dll_dollars,
+            mll_dollars = excluded.mll_dollars,
+            account_max_contracts = excluded.account_max_contracts,
+            account_official_close_et = excluded.account_official_close_et,
+            account_liquidation_start_et = excluded.account_liquidation_start_et,
+            operational_buffer_sec = excluded.operational_buffer_sec,
+            risk_budget_dollars = excluded.risk_budget_dollars,
+            entry_slip_ticks = excluded.entry_slip_ticks,
+            stop_slip_ticks = excluded.stop_slip_ticks,
+            liquidation_slip_ticks = excluded.liquidation_slip_ticks,
+            fees_json = excluded.fees_json,
+            profile_sha256 = excluded.profile_sha256
+        """,
+        [
+            str(record["profile_id"]),
+            str(record["program_name"]),
+            float(record["starting_balance"]),
+            bool(record["dll_enabled"]),
+            float(record["dll_dollars"]),
+            float(record["mll_dollars"]),
+            int(record["account_max_contracts"]),
+            str(record["account_official_close_et"]),
+            str(record["account_liquidation_start_et"]),
+            int(record["operational_buffer_sec"]),
+            float(record["risk_budget_dollars"]),
+            int(record["entry_slip_ticks"]),
+            int(record["stop_slip_ticks"]),
+            int(record["liquidation_slip_ticks"]),
+            str(record["fees_json"]),
+            str(record["profile_sha256"]),
+            int(record["created_at_utc"]),
+        ],
+    )
+
+
+def list_account_cost_profiles(conn: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT profile_id, program_name, starting_balance, dll_enabled, dll_dollars,
+               mll_dollars, account_max_contracts, account_official_close_et,
+               account_liquidation_start_et, operational_buffer_sec, risk_budget_dollars,
+               entry_slip_ticks, stop_slip_ticks, liquidation_slip_ticks,
+               fees_json, profile_sha256, created_at_utc
+        FROM account_cost_profiles
+        ORDER BY profile_id
+        """
+    ).fetchall()
+    cols = (
+        "profile_id",
+        "program_name",
+        "starting_balance",
+        "dll_enabled",
+        "dll_dollars",
+        "mll_dollars",
+        "account_max_contracts",
+        "account_official_close_et",
+        "account_liquidation_start_et",
+        "operational_buffer_sec",
+        "risk_budget_dollars",
+        "entry_slip_ticks",
+        "stop_slip_ticks",
+        "liquidation_slip_ticks",
+        "fees_json",
+        "profile_sha256",
+        "created_at_utc",
+    )
+    return [dict(zip(cols, r, strict=True)) for r in rows]
+
+
+def project_campaign_manifest_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO campaign_manifests (
+            campaign_id, profile_id, policy_ids_json, data_generation_id,
+            manifest_sha256, status, created_at_utc, notes
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (campaign_id) DO UPDATE SET
+            status = excluded.status,
+            notes = excluded.notes
+        """,
+        [
+            str(record["campaign_id"]),
+            str(record["profile_id"]),
+            str(record["policy_ids_json"]),
+            str(record["data_generation_id"]),
+            str(record["manifest_sha256"]),
+            str(record["status"]),
+            int(record["created_at_utc"]),
+            str(record["notes"]),
+        ],
+    )
+
+
+def project_action_outcome_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO action_outcomes (
+            campaign_id, run_id, opportunity_id, event_id, policy_id, policy_spec_sha256,
+            profile_id, provider, live_mode, contract_id, timeframe, source_kind,
+            root_symbol, entry_timeframe, rr_target, trade_direction, anchor_policy,
+            decision_time_utc, order_eligible_utc, processing_delay_sec, effective_flatten_utc,
+            entry_bar_utc, exit_bar_utc,
+            sizing_ref_price, modeled_entry_fill, modeled_sl_price, sl_ticks,
+            modeled_fill_to_stop_ticks, one_c_modeled_risk_dollars, qty,
+            initial_modeled_risk_dollars, actual_open, actual_entry_fill, actual_sl_price,
+            actual_fill_to_stop_ticks, tp_ticks, tp_price, exit_fill,
+            actual_entry_to_stop_risk_dollars, entry_gap_risk_delta_dollars,
+            stop_gap_overrun_dollars, gross_pnl_dollars, commission_dollars,
+            net_pnl_dollars, net_r_deployed, opportunity_budget_return,
+            outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc
+        )
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
+        ON CONFLICT (campaign_id, run_id, event_id, policy_id, entry_timeframe, rr_target)
+        DO UPDATE SET
+            outcome_status = excluded.outcome_status,
+            exit_reason = excluded.exit_reason,
+            net_pnl_dollars = excluded.net_pnl_dollars,
+            net_r_deployed = excluded.net_r_deployed
+        """,
+        [
+            str(record["campaign_id"]),
+            str(record["run_id"]),
+            str(record["opportunity_id"]),
+            str(record["event_id"]),
+            str(record["policy_id"]),
+            str(record["policy_spec_sha256"]),
+            str(record["profile_id"]),
+            str(record["provider"]),
+            bool(record["live_mode"]),
+            str(record["contract_id"]),
+            str(record["timeframe"]),
+            str(record["source_kind"]),
+            str(record["root_symbol"]),
+            str(record["entry_timeframe"]),
+            float(record["rr_target"]),
+            str(record["trade_direction"]),
+            str(record["anchor_policy"]),
+            int(record["decision_time_utc"]),
+            int(record["order_eligible_utc"]),
+            int(record["processing_delay_sec"]),
+            int(record["effective_flatten_utc"]),
+            record.get("entry_bar_utc"),
+            record.get("exit_bar_utc"),
+            float(record["sizing_ref_price"]),
+            float(record["modeled_entry_fill"]),
+            float(record["modeled_sl_price"]),
+            int(record["sl_ticks"]),
+            int(record["modeled_fill_to_stop_ticks"]),
+            float(record["one_c_modeled_risk_dollars"]),
+            int(record["qty"]),
+            float(record["initial_modeled_risk_dollars"]),
+            record.get("actual_open"),
+            record.get("actual_entry_fill"),
+            record.get("actual_sl_price"),
+            record.get("actual_fill_to_stop_ticks"),
+            record.get("tp_ticks"),
+            record.get("tp_price"),
+            record.get("exit_fill"),
+            record.get("actual_entry_to_stop_risk_dollars"),
+            record.get("entry_gap_risk_delta_dollars"),
+            record.get("stop_gap_overrun_dollars"),
+            record.get("gross_pnl_dollars"),
+            record.get("commission_dollars"),
+            record.get("net_pnl_dollars"),
+            record.get("net_r_deployed"),
+            record.get("opportunity_budget_return"),
+            str(record["outcome_status"]),
+            str(record["exit_reason"]),
+            bool(record["ambiguous_1m_bar"]),
+            int(record["created_at_utc"]),
+        ],
+    )
+
+
+def project_portfolio_run_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO portfolio_runs (
+            run_id, campaign_id, policy_id, policy_spec_sha256, profile_id,
+            processing_delay_sec, offered_count, pre_filtered_count,
+            arbitration_rejected_count, filled_count, dll_breach_count,
+            mll_blown, starting_balance, ending_balance, total_net_pnl_dollars,
+            funnel_json, created_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (run_id) DO UPDATE SET
+            ending_balance = excluded.ending_balance,
+            total_net_pnl_dollars = excluded.total_net_pnl_dollars,
+            funnel_json = excluded.funnel_json
+        """,
+        [
+            str(record["run_id"]),
+            str(record["campaign_id"]),
+            str(record["policy_id"]),
+            str(record["policy_spec_sha256"]),
+            str(record["profile_id"]),
+            int(record["processing_delay_sec"]),
+            int(record["offered_count"]),
+            int(record["pre_filtered_count"]),
+            int(record["arbitration_rejected_count"]),
+            int(record["filled_count"]),
+            int(record["dll_breach_count"]),
+            bool(record["mll_blown"]),
+            float(record["starting_balance"]),
+            float(record["ending_balance"]),
+            float(record["total_net_pnl_dollars"]),
+            str(record["funnel_json"]),
+            int(record["created_at_utc"]),
+        ],
+    )
+
+
+def project_equity_ledger_row_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO account_equity_ledger (
+            run_id, campaign_id, bar_time_utc, session_date, closed_balance,
+            closed_session_realized_pnl, open_trade_worst_adverse_pnl_net,
+            intraday_session_equity_pnl, intraday_equity_balance,
+            eod_hwm_balance, mll_floor_balance, dll_breached, mll_blown,
+            ambiguous_account_limit_bar, event_note
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (run_id, bar_time_utc) DO UPDATE SET
+            intraday_equity_balance = excluded.intraday_equity_balance,
+            dll_breached = excluded.dll_breached,
+            mll_blown = excluded.mll_blown,
+            event_note = excluded.event_note
+        """,
+        [
+            str(record["run_id"]),
+            str(record["campaign_id"]),
+            int(record["bar_time_utc"]),
+            str(record["session_date"]),
+            float(record["closed_balance"]),
+            float(record["closed_session_realized_pnl"]),
+            float(record["open_trade_worst_adverse_pnl_net"]),
+            float(record["intraday_session_equity_pnl"]),
+            float(record["intraday_equity_balance"]),
+            float(record["eod_hwm_balance"]),
+            float(record["mll_floor_balance"]),
+            bool(record["dll_breached"]),
+            bool(record["mll_blown"]),
+            bool(record["ambiguous_account_limit_bar"]),
+            str(record["event_note"]),
+        ],
+    )
+
+
+def project_journal_entry_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO live_execution_journal (
+            journal_id, campaign_id, opportunity_id, strategy_id, symbol,
+            entry_bar_utc, actual_fill_price, actual_qty, match_status,
+            matched_event_id, candidate_count, notes, recorded_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (journal_id) DO UPDATE SET
+            match_status = excluded.match_status,
+            matched_event_id = excluded.matched_event_id,
+            candidate_count = excluded.candidate_count,
+            notes = excluded.notes
+        """,
+        [
+            str(record["journal_id"]),
+            str(record["campaign_id"]),
+            str(record["opportunity_id"]),
+            str(record["strategy_id"]),
+            str(record["symbol"]),
+            int(record["entry_bar_utc"]),
+            record.get("actual_fill_price"),
+            record.get("actual_qty"),
+            str(record["match_status"]),
+            record.get("matched_event_id"),
+            int(record["candidate_count"]),
+            str(record["notes"]),
+            int(record["recorded_at_utc"]),
+        ],
+    )
+
+
 def rebuild_catalog_from_manifests(
     config: ArchiveConfig,
     manifest_entries: Iterable[tuple[dict[str, Any], str, str]],
@@ -984,8 +1906,16 @@ def rebuild_catalog_from_manifests(
     finalization_records: Iterable[dict[str, Any]] = (),
     calendar_events: Iterable[dict[str, Any]] = (),
     rollover_records: Iterable[dict[str, Any]] = (),
+    policy_definitions: Iterable[dict[str, Any]] = (),
+    causal_features: Iterable[dict[str, Any]] = (),
+    account_cost_profiles: Iterable[dict[str, Any]] = (),
+    campaign_manifests: Iterable[dict[str, Any]] = (),
+    action_outcomes: Iterable[dict[str, Any]] = (),
+    portfolio_runs: Iterable[dict[str, Any]] = (),
+    equity_ledger_rows: Iterable[dict[str, Any]] = (),
+    journal_entries: Iterable[dict[str, Any]] = (),
 ) -> None:
-    """Rebuild ``warehouse.duckdb`` purely from committed manifests, finalizations, WP2B records, and ``CURRENT.json``."""
+    """Rebuild ``warehouse.duckdb`` purely from committed manifests, finalizations, WP2B/WP3A/WP3B records, and ``CURRENT.json``."""
     config.catalog_dir.mkdir(parents=True, exist_ok=True)
     tmp_db = config.catalog_dir / f"warehouse.duckdb.rebuild.{os.getpid()}.tmp"
     tmp_wal = tmp_db.with_suffix(".tmp.wal")
@@ -1024,6 +1954,22 @@ def rebuild_catalog_from_manifests(
             project_calendar_event_to_catalog(conn, ev)
         for roll in rollover_records:
             project_rollover_to_catalog(conn, roll)
+        for policy in policy_definitions:
+            project_policy_definition_to_catalog(conn, policy)
+        for feat in causal_features:
+            project_causal_feature_to_catalog(conn, feat)
+        for prof in account_cost_profiles:
+            project_account_cost_profile_to_catalog(conn, prof)
+        for camp in campaign_manifests:
+            project_campaign_manifest_to_catalog(conn, camp)
+        for outcome in action_outcomes:
+            project_action_outcome_to_catalog(conn, outcome)
+        for prun in portfolio_runs:
+            project_portfolio_run_to_catalog(conn, prun)
+        for lrow in equity_ledger_rows:
+            project_equity_ledger_row_to_catalog(conn, lrow)
+        for jrow in journal_entries:
+            project_journal_entry_to_catalog(conn, jrow)
         if active_generation_id is not None:
             conn.execute(
                 "UPDATE archive_datasets SET active_generation_id = ?",

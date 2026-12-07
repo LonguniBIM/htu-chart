@@ -38,16 +38,8 @@ ensure_backend_engine_on_path()
 
 from app.engine.ohlcv import OHLCVBar  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
 
-FORBIDDEN_WP3_PLUS_TABLES = frozenset(
+FORBIDDEN_WP5A_PLUS_TABLES = frozenset(
     {
-        "policy_definitions",
-        "causal_signal_features",
-        "account_cost_profiles",
-        "campaign_manifests",
-        "action_outcomes",
-        "portfolio_runs",
-        "account_equity_ledger",
-        "live_execution_journal",
         "evaluation_campaigns",
         "trial_ledger",
         "strategy_registry",
@@ -89,7 +81,7 @@ def test_v05_schema_migration_and_calendar_seeding(tmp_path: Path) -> None:
         assert tables == sorted(ARCHIVE_TABLES)
         assert "calendar_events" in tables
         assert "contract_rollover_ledger" in tables
-        assert not (set(tables) & FORBIDDEN_WP3_PLUS_TABLES)
+        assert not (set(tables) & FORBIDDEN_WP5A_PLUS_TABLES)
 
         # Verify Thanksgiving 2026 early-close difference: Equity (13:00 ET) vs MGC (14:30 ET)
         mes_early = [

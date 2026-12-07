@@ -239,6 +239,18 @@ class ArchiveConfig:
         return self.warehouse_dir / "rollovers"
 
     @property
+    def policies_dir(self) -> Path:
+        return self.warehouse_dir / "policies"
+
+    @property
+    def features_dir(self) -> Path:
+        return self.warehouse_dir / "features"
+
+    @property
+    def sim_dir(self) -> Path:
+        return self.warehouse_dir / "sim"
+
+    @property
     def ops_dir(self) -> Path:
         return self.warehouse_dir / "ops"
 

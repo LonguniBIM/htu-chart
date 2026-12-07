@@ -1,0 +1,77 @@
+"""WP3B Determinate R5 Simulator, Independent Scalar Oracle, Open-Equity Ledger, and Journal."""
+
+from research.sim.engine import (
+    COUNTERFACTUAL_RR_GRID,
+    ActionOutcomeRecord,
+    AnchorPolicy,
+    CausalSizingPlan,
+    StopAnchorPlan,
+    TradeDirection,
+    compute_135m_atr_stop_plan,
+    compute_45m_structural_stop_plan,
+    compute_causal_sizing_plan,
+    simulate_counterfactual_grid,
+    simulate_single_action,
+)
+from research.sim.journal import (
+    JournalMatchRecord,
+    ManualJournalInput,
+    match_manual_journal_entry,
+    persist_journal_entries,
+)
+from research.sim.oracle import ScalarBar, ScalarOracleResult, run_scalar_oracle
+from research.sim.portfolio import (
+    DEFAULT_SYMBOL_RANK,
+    EquityLedgerRow,
+    PortfolioCandidate,
+    PortfolioRunSummary,
+    persist_portfolio_run,
+    run_portfolio_simulation,
+)
+from research.sim.profiles import (
+    PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V1,
+    AccountCostProfile,
+    CampaignManifestRecord,
+    build_campaign_manifest,
+    build_topstep_50k_combine_profile,
+    compute_effective_flatten_utc,
+    compute_session_eod_settlement_utc,
+    persist_profile_and_campaign,
+    select_target_rr,
+)
+
+__all__ = [
+    "AccountCostProfile",
+    "ActionOutcomeRecord",
+    "AnchorPolicy",
+    "COUNTERFACTUAL_RR_GRID",
+    "CampaignManifestRecord",
+    "CausalSizingPlan",
+    "DEFAULT_SYMBOL_RANK",
+    "EquityLedgerRow",
+    "JournalMatchRecord",
+    "ManualJournalInput",
+    "PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V1",
+    "PortfolioCandidate",
+    "PortfolioRunSummary",
+    "ScalarBar",
+    "ScalarOracleResult",
+    "StopAnchorPlan",
+    "TradeDirection",
+    "build_campaign_manifest",
+    "build_topstep_50k_combine_profile",
+    "compute_135m_atr_stop_plan",
+    "compute_45m_structural_stop_plan",
+    "compute_causal_sizing_plan",
+    "compute_effective_flatten_utc",
+    "compute_session_eod_settlement_utc",
+    "match_manual_journal_entry",
+    "persist_journal_entries",
+    "persist_portfolio_run",
+    "persist_profile_and_campaign",
+    "run_portfolio_simulation",
+    "run_scalar_oracle",
+    "select_target_rr",
+    "simulate_counterfactual_grid",
+    "simulate_single_action",
+]

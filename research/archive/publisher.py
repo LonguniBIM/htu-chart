@@ -716,6 +716,65 @@ def _read_rollover_records(config: ArchiveConfig) -> list[dict[str, Any]]:
     return records
 
 
+def _read_policy_records(config: ArchiveConfig) -> list[dict[str, Any]]:
+    if not config.policies_dir.is_dir():
+        return []
+    seed_path = config.policies_dir / "policy_definitions.json"
+    if not seed_path.is_file():
+        return []
+    data = json.loads(seed_path.read_text(encoding="utf-8"))
+    policies = data.get("policies", []) if isinstance(data, dict) else []
+    return [p for p in policies if isinstance(p, dict)]
+
+
+def _read_causal_feature_records(config: ArchiveConfig) -> list[dict[str, Any]]:
+    if not config.features_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for path in sorted(config.features_dir.rglob("features_*.json")):
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            rows = data.get("rows", [])
+            if isinstance(rows, list):
+                records.extend(r for r in rows if isinstance(r, dict))
+            elif "event_id" in data:
+                records.append(data)
+    records.sort(
+        key=lambda r: (
+            int(r["bar_135m_close_utc"]),
+            str(r["root_symbol"]),
+            str(r["event_id"]),
+        )
+    )
+    return records
+
+
+def _read_sim_records(config: ArchiveConfig) -> dict[str, list[dict[str, Any]]]:
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "account_cost_profiles": [],
+        "campaign_manifests": [],
+        "action_outcomes": [],
+        "portfolio_runs": [],
+        "equity_ledger_rows": [],
+        "journal_entries": [],
+    }
+    if not config.sim_dir.is_dir():
+        return buckets
+    for path in sorted(config.sim_dir.rglob("*.json")):
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            continue
+        for key in buckets:
+            items = data.get(key)
+            if isinstance(items, list):
+                buckets[key].extend(item for item in items if isinstance(item, dict))
+    return buckets
+
+
 def set_explicit_rollback(
     config: ArchiveConfig,
     *,
@@ -745,6 +804,9 @@ def set_explicit_rollback(
         finalizations = _read_finalization_records(config)
         calendar_events = _read_calendar_event_records(config)
         rollovers = _read_rollover_records(config)
+        policies = _read_policy_records(config)
+        causal_features = _read_causal_feature_records(config)
+        sim_records = _read_sim_records(config)
         run_records = []
         for m, _, _ in entries:
             rs = m.get("run_summary")
@@ -758,6 +820,14 @@ def set_explicit_rollback(
             finalization_records=finalizations,
             calendar_events=calendar_events,
             rollover_records=rollovers,
+            policy_definitions=policies,
+            causal_features=causal_features,
+            account_cost_profiles=sim_records["account_cost_profiles"],
+            campaign_manifests=sim_records["campaign_manifests"],
+            action_outcomes=sim_records["action_outcomes"],
+            portfolio_runs=sim_records["portfolio_runs"],
+            equity_ledger_rows=sim_records["equity_ledger_rows"],
+            journal_entries=sim_records["journal_entries"],
         )
         return pointer_payload
 
