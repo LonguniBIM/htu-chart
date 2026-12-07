@@ -20,7 +20,9 @@
     "cli_coordinator": {
       "selected_model": "gemini-4-neon-medium",
       "optional_t3_model": "gemini-4-neon-high",
-      "qualification_status": "production_qualified"
+      "qualification_status": "production_qualified",
+      "optional_t3_benchmark_status": "not_promoted_neon_medium_retained",
+      "t3_benchmark_evidence": "harness/evidence/cycle2-benchmarks/t3-summary.json"
     },
     "app_coordinator": {
       "required": false,
@@ -45,11 +47,12 @@
       "require_pure_domain_classification": true
     },
     "peer_escalation": {
-      "enable_escalated_peer": false,
+      "enable_escalated_peer": true,
       "escalation_only_peer_models": [
         "gemini-4-neon-medium"
       ],
-      "qualification_status": "hard_disabled_v3"
+      "qualification_status": "option1_bounded_grant_active",
+      "qualification_evidence": "harness/evidence/cycle2-benchmarks/x06-summary.json"
     },
     "independent_reviewer_primary": {
       "backend": "codex",

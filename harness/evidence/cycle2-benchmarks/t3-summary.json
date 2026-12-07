@@ -1,0 +1,154 @@
+{
+  "generated_at_utc": "2026-12-07T02:14:09.573993+00:00",
+  "base_sha": "d56051252a489935804614128b1606f856a5cd4b",
+  "mode": "t3",
+  "t3_runs": [
+    {
+      "task_id": "t3_1_globex_reconcile",
+      "model": "gemini-4-neon-medium",
+      "wall_sec": 182.57,
+      "g05_status": "VALID",
+      "g05_valid_first_try": true,
+      "g05_error_count": 0,
+      "g05_errors": [],
+      "matrix_data_rows": 7,
+      "sensitivity_statements": 7,
+      "usage": {
+        "conversation_id": "bd74521b-1edb-4843-8b9f-60c10f0c7d3c",
+        "wire_model": "gemini-4-neon-medium",
+        "input_tokens": 104759,
+        "cache_read_tokens": 558077,
+        "output_tokens": 15495,
+        "diagnostic_thinking_tokens": 4613,
+        "api_equiv_usd": 0.714125
+      }
+    },
+    {
+      "task_id": "t3_1_globex_reconcile",
+      "model": "gemini-4-neon-high",
+      "wall_sec": 242.99,
+      "g05_status": "BLOCKED_BRIEF",
+      "g05_valid_first_try": false,
+      "g05_error_count": 1,
+      "g05_errors": [
+        "Task packet is empty (0 bytes or whitespace-only)."
+      ],
+      "matrix_data_rows": 0,
+      "sensitivity_statements": 0,
+      "usage": {
+        "conversation_id": "2506ac04-7aa1-4547-8fdd-4d91e75239ec",
+        "wire_model": "gemini-4-neon-high",
+        "input_tokens": 151594,
+        "cache_read_tokens": 988688,
+        "output_tokens": 23486,
+        "diagnostic_thinking_tokens": 9213,
+        "api_equiv_usd": 1.103678
+      }
+    },
+    {
+      "task_id": "t3_2_ws_broadcaster",
+      "model": "gemini-4-neon-medium",
+      "wall_sec": 138.45,
+      "g05_status": "VALID",
+      "g05_valid_first_try": true,
+      "g05_error_count": 0,
+      "g05_errors": [],
+      "matrix_data_rows": 6,
+      "sensitivity_statements": 6,
+      "usage": {
+        "conversation_id": "377f8d5e-2775-4018-9850-fa471163b915",
+        "wire_model": "gemini-4-neon-medium",
+        "input_tokens": 92301,
+        "cache_read_tokens": 382491,
+        "output_tokens": 11171,
+        "diagnostic_thinking_tokens": 3387,
+        "api_equiv_usd": 0.559215
+      }
+    },
+    {
+      "task_id": "t3_2_ws_broadcaster",
+      "model": "gemini-4-neon-high",
+      "wall_sec": 242.94,
+      "g05_status": "BLOCKED_BRIEF",
+      "g05_valid_first_try": false,
+      "g05_error_count": 1,
+      "g05_errors": [
+        "Task packet is empty (0 bytes or whitespace-only)."
+      ],
+      "matrix_data_rows": 0,
+      "sensitivity_statements": 0,
+      "usage": {
+        "conversation_id": "1467b8cc-f433-4c75-b02c-fb1e2c74c5fc",
+        "wire_model": "gemini-4-neon-high",
+        "input_tokens": 158416,
+        "cache_read_tokens": 808614,
+        "output_tokens": 14701,
+        "diagnostic_thinking_tokens": 6900,
+        "api_equiv_usd": 0.938347
+      }
+    },
+    {
+      "task_id": "t3_3_backtest_sandbox",
+      "model": "gemini-4-neon-medium",
+      "wall_sec": 94.25,
+      "g05_status": "VALID",
+      "g05_valid_first_try": true,
+      "g05_error_count": 0,
+      "g05_errors": [],
+      "matrix_data_rows": 6,
+      "sensitivity_statements": 7,
+      "usage": {
+        "conversation_id": "a87dfd93-ba1d-432b-a41f-25b769d6705d",
+        "wire_model": "gemini-4-neon-medium",
+        "input_tokens": 78564,
+        "cache_read_tokens": 176601,
+        "output_tokens": 7979,
+        "diagnostic_thinking_tokens": 3338,
+        "api_equiv_usd": 0.408357
+      }
+    },
+    {
+      "task_id": "t3_3_backtest_sandbox",
+      "model": "gemini-4-neon-high",
+      "wall_sec": 242.51,
+      "g05_status": "BLOCKED_BRIEF",
+      "g05_valid_first_try": false,
+      "g05_error_count": 1,
+      "g05_errors": [
+        "Task packet is empty (0 bytes or whitespace-only)."
+      ],
+      "matrix_data_rows": 0,
+      "sensitivity_statements": 0,
+      "usage": {
+        "conversation_id": "acfe0fc7-9a88-4839-b2fd-a68455669bf6",
+        "wire_model": "gemini-4-neon-high",
+        "input_tokens": 289077,
+        "cache_read_tokens": 630675,
+        "output_tokens": 18352,
+        "diagnostic_thinking_tokens": 10137,
+        "api_equiv_usd": 1.331713
+      }
+    }
+  ],
+  "t3_summary": {
+    "gemini-4-neon-medium": {
+      "tasks": 3,
+      "g05_valid_first_try_count": 3,
+      "total_g05_errors": 0,
+      "avg_matrix_rows": 6.33,
+      "avg_sensitivity_stmts": 6.67,
+      "total_api_equiv_usd": 1.681697,
+      "avg_wall_sec": 138.42
+    },
+    "gemini-4-neon-high": {
+      "tasks": 3,
+      "g05_valid_first_try_count": 0,
+      "total_g05_errors": 3,
+      "avg_matrix_rows": 0.0,
+      "avg_sensitivity_stmts": 0.0,
+      "total_api_equiv_usd": 3.373738,
+      "avg_wall_sec": 242.81
+    },
+    "neon_high_to_medium_cost_ratio": 2.006
+  }
+}

@@ -2122,7 +2122,20 @@ def test_live_model_policy_v3_promotes_neon_medium_branch3() -> None:
     assert roles["cli_coordinator"]["selected_model"] == "gemini-4-neon-medium"
     assert roles["app_coordinator"]["required"] is False
     assert roles["app_coordinator"]["deprecated"] is True
-    assert roles["peer_escalation"]["enable_escalated_peer"] is False
+    assert roles["peer_escalation"]["enable_escalated_peer"] is True
+    assert roles["peer_escalation"]["qualification_status"] == "option1_bounded_grant_active"
+    assert (
+        roles["peer_escalation"]["qualification_evidence"]
+        == "harness/evidence/cycle2-benchmarks/x06-summary.json"
+    )
+    assert (
+        roles["cli_coordinator"]["optional_t3_benchmark_status"]
+        == "not_promoted_neon_medium_retained"
+    )
+    assert (
+        roles["cli_coordinator"]["t3_benchmark_evidence"]
+        == "harness/evidence/cycle2-benchmarks/t3-summary.json"
+    )
 
     routes, routes_err = codex_room_review.extract_qualified_routes(policy, excluded)
     assert routes_err is None

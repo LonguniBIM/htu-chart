@@ -1,0 +1,159 @@
+{
+  "generated_at_utc": "2026-12-07T02:33:26.655232+00:00",
+  "base_sha": "55c6bff846530516b3ad3416a041aa35a8f8a2e3",
+  "mode": "x06",
+  "x06_runs": [
+    {
+      "trial": 1,
+      "model": "gemini-4-hydrogen-high",
+      "wall_sec": 140.27,
+      "committed_new": true,
+      "own_tests_passed": true,
+      "hidden_oracle_passed": true,
+      "oracle_output": "...                                                                      [100%]\n3 passed in 0.14s",
+      "g4_status": "CHANGES_REQUESTED",
+      "g4_blocking_open": 5,
+      "g4_backend": "codex:gpt-6.2-sol",
+      "e2e_accepted": false,
+      "usage": {
+        "conversation_id": "0c4b2bee-131f-4229-8a99-39cbf8f67009",
+        "wire_model": "gemini-4-hydrogen-high",
+        "input_tokens": 61022,
+        "cache_read_tokens": 339052,
+        "output_tokens": 19964,
+        "diagnostic_thinking_tokens": 9986,
+        "api_equiv_usd": 0.107356
+      }
+    },
+    {
+      "trial": 1,
+      "model": "gemini-4-neon-medium",
+      "wall_sec": 199.53,
+      "committed_new": true,
+      "own_tests_passed": true,
+      "hidden_oracle_passed": true,
+      "oracle_output": "...                                                                      [100%]\n3 passed in 0.08s",
+      "g4_status": "PASSED",
+      "g4_blocking_open": 0,
+      "g4_backend": "agy:gemini-4-neon-medium",
+      "e2e_accepted": true,
+      "usage": {
+        "conversation_id": "2f9678b5-2bc0-4a8f-9dca-7cde572668b0",
+        "wire_model": "gemini-4-neon-medium",
+        "input_tokens": 54650,
+        "cache_read_tokens": 294993,
+        "output_tokens": 16931,
+        "diagnostic_thinking_tokens": 6644,
+        "api_equiv_usd": 0.506413
+      }
+    },
+    {
+      "trial": 2,
+      "model": "gemini-4-hydrogen-high",
+      "wall_sec": 140.31,
+      "committed_new": true,
+      "own_tests_passed": true,
+      "hidden_oracle_passed": true,
+      "oracle_output": "...                                                                      [100%]\n3 passed in 0.09s",
+      "g4_status": "PASSED",
+      "g4_blocking_open": 0,
+      "g4_backend": "agy:gemini-4-neon-medium",
+      "e2e_accepted": true,
+      "usage": {
+        "conversation_id": "55ccd11a-910e-44fa-bd5f-462bbe4f9009",
+        "wire_model": "gemini-4-hydrogen-high",
+        "input_tokens": 58150,
+        "cache_read_tokens": 278174,
+        "output_tokens": 22219,
+        "diagnostic_thinking_tokens": 13232,
+        "api_equiv_usd": 0.109641
+      }
+    },
+    {
+      "trial": 2,
+      "model": "gemini-4-neon-medium",
+      "wall_sec": 164.45,
+      "committed_new": true,
+      "own_tests_passed": true,
+      "hidden_oracle_passed": true,
+      "oracle_output": "...                                                                      [100%]\n3 passed in 0.11s",
+      "g4_status": "PASSED",
+      "g4_blocking_open": 0,
+      "g4_backend": "agy:gemini-4-neon-medium",
+      "e2e_accepted": true,
+      "usage": {
+        "conversation_id": "2977e682-9f07-45bf-be4a-c475da3ad82f",
+        "wire_model": "gemini-4-neon-medium",
+        "input_tokens": 28558,
+        "cache_read_tokens": 191853,
+        "output_tokens": 15520,
+        "diagnostic_thinking_tokens": 6735,
+        "api_equiv_usd": 0.37603
+      }
+    },
+    {
+      "trial": 3,
+      "model": "gemini-4-hydrogen-high",
+      "wall_sec": 151.17,
+      "committed_new": true,
+      "own_tests_passed": true,
+      "hidden_oracle_passed": true,
+      "oracle_output": "...                                                                      [100%]\n3 passed in 0.15s",
+      "g4_status": "PASSED",
+      "g4_blocking_open": 0,
+      "g4_backend": "agy:gemini-4-neon-medium",
+      "e2e_accepted": true,
+      "usage": {
+        "conversation_id": "cf9b5351-ca16-4033-8a7e-d49ad0d75545",
+        "wire_model": "gemini-4-hydrogen-high",
+        "input_tokens": 48034,
+        "cache_read_tokens": 172735,
+        "output_tokens": 18283,
+        "diagnostic_thinking_tokens": 9887,
+        "api_equiv_usd": 0.087503
+      }
+    },
+    {
+      "trial": 3,
+      "model": "gemini-4-neon-medium",
+      "wall_sec": 166.94,
+      "committed_new": true,
+      "own_tests_passed": true,
+      "hidden_oracle_passed": true,
+      "oracle_output": "...                                                                      [100%]\n3 passed in 0.08s",
+      "g4_status": "PASSED",
+      "g4_blocking_open": 0,
+      "g4_backend": "agy:gemini-4-neon-medium",
+      "e2e_accepted": true,
+      "usage": {
+        "conversation_id": "1e4797d2-ee9b-467f-adf5-d100b0ccdc4f",
+        "wire_model": "gemini-4-neon-medium",
+        "input_tokens": 45795,
+        "cache_read_tokens": 161491,
+        "output_tokens": 15921,
+        "diagnostic_thinking_tokens": 7129,
+        "api_equiv_usd": 0.424647
+      }
+    }
+  ],
+  "x06_summary": {
+    "gemini-4-hydrogen-high": {
+      "trials": 3,
+      "accepted_count": 2,
+      "oracle_pass_count": 3,
+      "g4_pass_count": 2,
+      "total_api_equiv_usd": 0.3045,
+      "cost_per_accepted_task_usd": 0.15225,
+      "avg_wall_sec": 143.92
+    },
+    "gemini-4-neon-medium": {
+      "trials": 3,
+      "accepted_count": 3,
+      "oracle_pass_count": 3,
+      "g4_pass_count": 3,
+      "total_api_equiv_usd": 1.30709,
+      "cost_per_accepted_task_usd": 0.435697,
+      "avg_wall_sec": 176.97
+    }
+  }
+}
