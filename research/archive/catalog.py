@@ -13,7 +13,7 @@ import duckdb
 
 from research.archive.config import ArchiveConfig
 
-ARCHIVE_TABLES: tuple[str, ...] = (
+WP1_ARCHIVE_TABLES: tuple[str, ...] = (
     "archive_datasets",
     "archive_generations",
     "archive_files",
@@ -23,6 +23,18 @@ ARCHIVE_TABLES: tuple[str, ...] = (
     "bar_integrity_failures",
     "contract_lifecycle",
     "contract_finalizations",
+)
+
+WP2B_TABLES: tuple[str, ...] = (
+    "calendar_events",
+    "contract_rollover_ledger",
+)
+
+ARCHIVE_TABLES: tuple[str, ...] = WP1_ARCHIVE_TABLES + WP2B_TABLES
+
+ALLOWED_SCHEMA_TABLE_SETS: tuple[tuple[str, ...], ...] = (
+    tuple(sorted(WP1_ARCHIVE_TABLES)),
+    tuple(sorted(ARCHIVE_TABLES)),
 )
 
 _DDL_STATEMENTS: tuple[str, ...] = (
@@ -202,6 +214,59 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         reason VARCHAR NOT NULL,
         finalized_at_utc BIGINT NOT NULL,
         PRIMARY KEY (provider, live_mode, contract_id, finalization_seq)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS calendar_events (
+        event_id VARCHAR PRIMARY KEY,
+        root_symbol VARCHAR NOT NULL,
+        contract_id VARCHAR,
+        event_type VARCHAR NOT NULL,
+        event_date VARCHAR NOT NULL,
+        event_utc BIGINT,
+        early_close_et VARCHAR,
+        is_full_close BOOLEAN NOT NULL,
+        observation_date VARCHAR,
+        is_universal_guarantee BOOLEAN NOT NULL,
+        source_tag VARCHAR NOT NULL,
+        notes VARCHAR NOT NULL,
+        updated_at_utc BIGINT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS contract_rollover_ledger (
+        provider VARCHAR NOT NULL,
+        live_mode BOOLEAN NOT NULL,
+        root_symbol VARCHAR NOT NULL,
+        timeframe VARCHAR NOT NULL,
+        source_kind VARCHAR NOT NULL,
+        roll_seq INTEGER NOT NULL,
+        revision_seq INTEGER NOT NULL,
+        old_contract_id VARCHAR NOT NULL,
+        new_contract_id VARCHAR NOT NULL,
+        roll_decision_utc BIGINT NOT NULL,
+        ledger_available_at_utc BIGINT NOT NULL,
+        overlap_bar_time_utc BIGINT,
+        overlap_bar_close_utc BIGINT,
+        old_source_available_at_utc BIGINT,
+        new_source_available_at_utc BIGINT,
+        close_old DOUBLE,
+        close_new DOUBLE,
+        basis DOUBLE,
+        roll_status VARCHAR NOT NULL,
+        missing_overlap_policy VARCHAR NOT NULL,
+        policy_version VARCHAR NOT NULL,
+        pre_roll_buffer_sec BIGINT NOT NULL,
+        reason VARCHAR NOT NULL,
+        PRIMARY KEY (
+            provider,
+            live_mode,
+            root_symbol,
+            timeframe,
+            source_kind,
+            roll_seq,
+            revision_seq
+        )
     )
     """,
 )
@@ -687,6 +752,229 @@ def list_finalization_records(conn: duckdb.DuckDBPyConnection) -> list[dict[str,
     ]
 
 
+def project_calendar_event_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    """Idempotently project one WP2B calendar event into ``calendar_events``."""
+    conn.execute(
+        """
+        INSERT INTO calendar_events (
+            event_id, root_symbol, contract_id, event_type, event_date,
+            event_utc, early_close_et, is_full_close, observation_date,
+            is_universal_guarantee, source_tag, notes, updated_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (event_id) DO UPDATE SET
+            root_symbol = excluded.root_symbol,
+            contract_id = excluded.contract_id,
+            event_type = excluded.event_type,
+            event_date = excluded.event_date,
+            event_utc = excluded.event_utc,
+            early_close_et = excluded.early_close_et,
+            is_full_close = excluded.is_full_close,
+            observation_date = excluded.observation_date,
+            is_universal_guarantee = excluded.is_universal_guarantee,
+            source_tag = excluded.source_tag,
+            notes = excluded.notes,
+            updated_at_utc = excluded.updated_at_utc
+        """,
+        [
+            str(record["event_id"]),
+            str(record["root_symbol"]),
+            record.get("contract_id"),
+            str(record["event_type"]),
+            str(record["event_date"]),
+            record.get("event_utc"),
+            record.get("early_close_et"),
+            bool(record["is_full_close"]),
+            record.get("observation_date"),
+            bool(record["is_universal_guarantee"]),
+            str(record["source_tag"]),
+            str(record["notes"]),
+            int(record["updated_at_utc"]),
+        ],
+    )
+
+
+def list_calendar_events(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    root_symbol: str | None = None,
+    event_type: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return ordered rows from ``calendar_events`` with optional root/type filters."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if root_symbol is not None:
+        clauses.append("root_symbol = ?")
+        params.append(root_symbol.strip().upper())
+    if event_type is not None:
+        clauses.append("event_type = ?")
+        params.append(event_type.strip().upper())
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT event_id, root_symbol, contract_id, event_type, event_date,
+               event_utc, early_close_et, is_full_close, observation_date,
+               is_universal_guarantee, source_tag, notes, updated_at_utc
+        FROM calendar_events
+        {where_sql}
+        ORDER BY event_date, root_symbol, event_type, event_id
+        """,
+        params,
+    ).fetchall()
+    return [
+        {
+            "event_id": str(r[0]),
+            "root_symbol": str(r[1]),
+            "contract_id": r[2],
+            "event_type": str(r[3]),
+            "event_date": str(r[4]),
+            "event_utc": r[5],
+            "early_close_et": r[6],
+            "is_full_close": bool(r[7]),
+            "observation_date": r[8],
+            "is_universal_guarantee": bool(r[9]),
+            "source_tag": str(r[10]),
+            "notes": str(r[11]),
+            "updated_at_utc": int(r[12]),
+        }
+        for r in rows
+    ]
+
+
+def project_rollover_to_catalog(
+    conn: duckdb.DuckDBPyConnection,
+    record: dict[str, Any],
+) -> None:
+    """Idempotently project one immutable WP2B rollover row into ``contract_rollover_ledger``."""
+    conn.execute(
+        """
+        INSERT INTO contract_rollover_ledger (
+            provider, live_mode, root_symbol, timeframe, source_kind,
+            roll_seq, revision_seq, old_contract_id, new_contract_id,
+            roll_decision_utc, ledger_available_at_utc,
+            overlap_bar_time_utc, overlap_bar_close_utc,
+            old_source_available_at_utc, new_source_available_at_utc,
+            close_old, close_new, basis, roll_status,
+            missing_overlap_policy, policy_version, pre_roll_buffer_sec, reason
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (
+            provider, live_mode, root_symbol, timeframe, source_kind, roll_seq, revision_seq
+        )
+        DO UPDATE SET
+            old_contract_id = excluded.old_contract_id,
+            new_contract_id = excluded.new_contract_id,
+            roll_decision_utc = excluded.roll_decision_utc,
+            ledger_available_at_utc = excluded.ledger_available_at_utc,
+            overlap_bar_time_utc = excluded.overlap_bar_time_utc,
+            overlap_bar_close_utc = excluded.overlap_bar_close_utc,
+            old_source_available_at_utc = excluded.old_source_available_at_utc,
+            new_source_available_at_utc = excluded.new_source_available_at_utc,
+            close_old = excluded.close_old,
+            close_new = excluded.close_new,
+            basis = excluded.basis,
+            roll_status = excluded.roll_status,
+            missing_overlap_policy = excluded.missing_overlap_policy,
+            policy_version = excluded.policy_version,
+            pre_roll_buffer_sec = excluded.pre_roll_buffer_sec,
+            reason = excluded.reason
+        """,
+        [
+            str(record["provider"]),
+            bool(record["live_mode"]),
+            str(record["root_symbol"]),
+            str(record["timeframe"]),
+            str(record["source_kind"]),
+            int(record["roll_seq"]),
+            int(record["revision_seq"]),
+            str(record["old_contract_id"]),
+            str(record["new_contract_id"]),
+            int(record["roll_decision_utc"]),
+            int(record["ledger_available_at_utc"]),
+            record.get("overlap_bar_time_utc"),
+            record.get("overlap_bar_close_utc"),
+            record.get("old_source_available_at_utc"),
+            record.get("new_source_available_at_utc"),
+            record.get("close_old"),
+            record.get("close_new"),
+            record.get("basis"),
+            str(record["roll_status"]),
+            str(record["missing_overlap_policy"]),
+            str(record["policy_version"]),
+            int(record["pre_roll_buffer_sec"]),
+            str(record["reason"]),
+        ],
+    )
+
+
+def list_rollover_ledger(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    root_symbol: str | None = None,
+    timeframe: str | None = None,
+    as_of_utc: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return ordered rows from ``contract_rollover_ledger`` with optional causal ``as_of_utc`` filter."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if root_symbol is not None:
+        clauses.append("root_symbol = ?")
+        params.append(root_symbol.strip().upper())
+    if timeframe is not None:
+        clauses.append("timeframe = ?")
+        params.append(timeframe.strip().lower())
+    if as_of_utc is not None:
+        clauses.append("roll_decision_utc <= ? AND ledger_available_at_utc <= ?")
+        params.extend([int(as_of_utc), int(as_of_utc)])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""
+        SELECT provider, live_mode, root_symbol, timeframe, source_kind,
+               roll_seq, revision_seq, old_contract_id, new_contract_id,
+               roll_decision_utc, ledger_available_at_utc,
+               overlap_bar_time_utc, overlap_bar_close_utc,
+               old_source_available_at_utc, new_source_available_at_utc,
+               close_old, close_new, basis, roll_status,
+               missing_overlap_policy, policy_version, pre_roll_buffer_sec, reason
+        FROM contract_rollover_ledger
+        {where_sql}
+        ORDER BY provider, live_mode, root_symbol, timeframe, source_kind, roll_seq, revision_seq
+        """,
+        params,
+    ).fetchall()
+    return [
+        {
+            "provider": str(r[0]),
+            "live_mode": bool(r[1]),
+            "root_symbol": str(r[2]),
+            "timeframe": str(r[3]),
+            "source_kind": str(r[4]),
+            "roll_seq": int(r[5]),
+            "revision_seq": int(r[6]),
+            "old_contract_id": str(r[7]),
+            "new_contract_id": str(r[8]),
+            "roll_decision_utc": int(r[9]),
+            "ledger_available_at_utc": int(r[10]),
+            "overlap_bar_time_utc": r[11],
+            "overlap_bar_close_utc": r[12],
+            "old_source_available_at_utc": r[13],
+            "new_source_available_at_utc": r[14],
+            "close_old": r[15],
+            "close_new": r[16],
+            "basis": r[17],
+            "roll_status": str(r[18]),
+            "missing_overlap_policy": str(r[19]),
+            "policy_version": str(r[20]),
+            "pre_roll_buffer_sec": int(r[21]),
+            "reason": str(r[22]),
+        }
+        for r in rows
+    ]
+
+
 def rebuild_catalog_from_manifests(
     config: ArchiveConfig,
     manifest_entries: Iterable[tuple[dict[str, Any], str, str]],
@@ -694,8 +982,10 @@ def rebuild_catalog_from_manifests(
     active_generation_id: str | None,
     run_records: Iterable[dict[str, Any]] = (),
     finalization_records: Iterable[dict[str, Any]] = (),
+    calendar_events: Iterable[dict[str, Any]] = (),
+    rollover_records: Iterable[dict[str, Any]] = (),
 ) -> None:
-    """Rebuild ``warehouse.duckdb`` purely from committed manifests, finalizations, and ``CURRENT.json``."""
+    """Rebuild ``warehouse.duckdb`` purely from committed manifests, finalizations, WP2B records, and ``CURRENT.json``."""
     config.catalog_dir.mkdir(parents=True, exist_ok=True)
     tmp_db = config.catalog_dir / f"warehouse.duckdb.rebuild.{os.getpid()}.tmp"
     tmp_wal = tmp_db.with_suffix(".tmp.wal")
@@ -730,6 +1020,10 @@ def rebuild_catalog_from_manifests(
             )
         for fin in finalization_records:
             project_finalization_to_catalog(conn, fin)
+        for ev in calendar_events:
+            project_calendar_event_to_catalog(conn, ev)
+        for roll in rollover_records:
+            project_rollover_to_catalog(conn, roll)
         if active_generation_id is not None:
             conn.execute(
                 "UPDATE archive_datasets SET active_generation_id = ?",

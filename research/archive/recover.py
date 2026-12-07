@@ -16,9 +16,11 @@ from research.archive.publisher import (
     _atomic_write_json,
     _cleanup_pre_manifest_orphans,
     _is_valid_committed_pointer,
+    _read_calendar_event_records,
     _read_committed_manifests,
     _read_current_pointer,
     _read_finalization_records,
+    _read_rollover_records,
     _rebuild_ledger_jsonl,
     _sha256_file,
 )
@@ -150,6 +152,8 @@ def recover_warehouse(
 
         _verify_committed_manifest_files(config, entries)
         finalizations = _read_finalization_records(config)
+        calendar_events = _read_calendar_event_records(config)
+        rollovers = _read_rollover_records(config)
         committed_ids = tuple(str(m["generation_id"]) for m, _, _ in entries)
 
         existing_ptr = _read_current_pointer(config)
@@ -209,6 +213,8 @@ def recover_warehouse(
             active_generation_id=active_gen_id,
             run_records=run_records,
             finalization_records=finalizations,
+            calendar_events=calendar_events,
+            rollover_records=rollovers,
         )
         _rebuild_ledger_jsonl(config, entries)
 

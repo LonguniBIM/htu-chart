@@ -231,6 +231,18 @@ class ArchiveConfig:
         return self.warehouse_dir / "finalizations"
 
     @property
+    def calendar_dir(self) -> Path:
+        return self.warehouse_dir / "calendar"
+
+    @property
+    def rollovers_dir(self) -> Path:
+        return self.warehouse_dir / "rollovers"
+
+    @property
+    def ops_dir(self) -> Path:
+        return self.warehouse_dir / "ops"
+
+    @property
     def recovery_log_path(self) -> Path:
         return self.manifests_dir / "recovery_log.jsonl"
 

@@ -20,8 +20,10 @@ from research.archive.backup import (
 )
 from research.archive.catalog import (
     init_catalog,
+    list_calendar_events,
     list_catalog_tables,
     list_finalization_records,
+    list_rollover_ledger,
     open_catalog,
 )
 from research.archive.config import (
@@ -52,6 +54,8 @@ from research.archive.recover import (
     recover_warehouse,
 )
 from research.archive.source_adapter import capture_parquet_dataset, snapshot_sqlite_metadata
+from research.roll.calendar_seed import seed_calendar_events
+from research.roll.rollover import RolloverError
 
 ensure_backend_engine_on_path()
 
@@ -546,6 +550,20 @@ def build_parser() -> argparse.ArgumentParser:
     gd_conf.add_argument("--downloaded-bundle", required=True)
     gd_conf.add_argument("--clean-restore-dir", required=True)
 
+    cal_p = sub.add_parser(
+        "seed-calendar",
+        help="Seed WP2B calendar_events (CME holidays, lifecycle milestones, dated provider observations)",
+    )
+    cal_p.add_argument("--years", default="2026,2027")
+
+    roll_p = sub.add_parser(
+        "rollover-status",
+        help="Read-only inspection of WP2B calendar_events and contract_rollover_ledger",
+    )
+    roll_p.add_argument("--root", default=None)
+    roll_p.add_argument("--timeframe", default=None)
+    roll_p.add_argument("--as-of-utc", type=int, default=None)
+
     return parser
 
 
@@ -736,6 +754,43 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "verified_files": c_res.verified_files,
             }
             code = 0
+        elif args.command == "seed-calendar":
+            years = [int(y.strip()) for y in args.years.split(",") if y.strip()]
+            c_seed = seed_calendar_events(config, years=years)
+            result = {
+                "status": "CALENDAR_SEEDED",
+                "events_seeded": c_seed.events_seeded,
+                "years": list(c_seed.years),
+                "seed_path": str(c_seed.seed_path),
+                "updated_at_utc": c_seed.updated_at_utc,
+            }
+            code = 0
+        elif args.command == "rollover-status":
+            if not config.duckdb_path.is_file():
+                raise FileNotFoundError(f"DuckDB catalog not found: {config.duckdb_path}")
+            conn = open_catalog(
+                config.duckdb_path,
+                read_only=True,
+                memory_limit=config.duckdb_memory_limit,
+                threads=config.duckdb_threads,
+            )
+            try:
+                cal_rows = list_calendar_events(conn, root_symbol=args.root)
+                roll_rows = list_rollover_ledger(
+                    conn,
+                    root_symbol=args.root,
+                    timeframe=args.timeframe,
+                    as_of_utc=args.as_of_utc,
+                )
+            finally:
+                conn.close()
+            result = {
+                "status": "OK",
+                "calendar_event_count": len(cal_rows),
+                "rollover_ledger_count": len(roll_rows),
+                "rollover_ledger": roll_rows,
+            }
+            code = 0
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2
@@ -755,6 +810,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         RecoveryError,
         LifecycleError,
         BackupError,
+        RolloverError,
         FileNotFoundError,
         ValueError,
     ) as exc:

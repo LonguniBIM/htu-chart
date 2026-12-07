@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from research.archive.catalog import (
-    ARCHIVE_TABLES,
+    ALLOWED_SCHEMA_TABLE_SETS,
     list_catalog_tables,
     open_catalog,
     project_manifest_to_catalog,
@@ -681,6 +681,41 @@ def _read_finalization_records(config: ArchiveConfig) -> list[dict[str, Any]]:
     return records
 
 
+def _read_calendar_event_records(config: ArchiveConfig) -> list[dict[str, Any]]:
+    if not config.calendar_dir.is_dir():
+        return []
+    seed_path = config.calendar_dir / "calendar_events.json"
+    if not seed_path.is_file():
+        return []
+    data = json.loads(seed_path.read_text(encoding="utf-8"))
+    events = data.get("events", []) if isinstance(data, dict) else []
+    return [ev for ev in events if isinstance(ev, dict)]
+
+
+def _read_rollover_records(config: ArchiveConfig) -> list[dict[str, Any]]:
+    if not config.rollovers_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for path in sorted(config.rollovers_dir.rglob("roll_*.json")):
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            records.append(data)
+    records.sort(
+        key=lambda r: (
+            str(r["provider"]),
+            bool(r["live_mode"]),
+            str(r["root_symbol"]),
+            str(r["timeframe"]),
+            str(r["source_kind"]),
+            int(r["roll_seq"]),
+            int(r["revision_seq"]),
+        )
+    )
+    return records
+
+
 def set_explicit_rollback(
     config: ArchiveConfig,
     *,
@@ -708,6 +743,8 @@ def set_explicit_rollback(
 
         entries = _read_committed_manifests(config)
         finalizations = _read_finalization_records(config)
+        calendar_events = _read_calendar_event_records(config)
+        rollovers = _read_rollover_records(config)
         run_records = []
         for m, _, _ in entries:
             rs = m.get("run_summary")
@@ -719,6 +756,8 @@ def set_explicit_rollback(
             active_generation_id=generation_id,
             run_records=run_records,
             finalization_records=finalizations,
+            calendar_events=calendar_events,
+            rollover_records=rollovers,
         )
         return pointer_payload
 
@@ -874,10 +913,9 @@ def verify_warehouse(config: ArchiveConfig) -> VerifyReport:
         )
         try:
             tables = list_catalog_tables(conn)
-            expected_tables = sorted(ARCHIVE_TABLES)
-            if tables != expected_tables:
+            if tuple(tables) not in ALLOWED_SCHEMA_TABLE_SETS:
                 errors.append(
-                    f"DuckDB schema table mismatch: expected {expected_tables}, got {tables}"
+                    f"DuckDB schema table mismatch: expected one of {ALLOWED_SCHEMA_TABLE_SETS}, got {tables}"
                 )
             else:
                 gen_rows = conn.execute(
