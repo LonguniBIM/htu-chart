@@ -2717,6 +2717,45 @@ class LiveFeedService:
 
         return had_gap, backfill_start, recon, bool(recon.closed_bars), non_blocking_gap_spans
 
+    async def _heal_off_session_corrupted_htf_locked(
+        self,
+        *,
+        key_htf: StorageDatasetKey,
+        c_state: ContractFeedRuntime,
+        htf: str,
+        covered_start_utc: int,
+        expected_gen: int,
+    ) -> None:
+        """Heal stale closed-maintenance CORRUPTED HTF intervals and phantom gap buckets."""
+        cov_htf_post = await self._sqlite.get_coverage_intervals(key_htf)
+        self._ensure_generation(expected_gen)
+        for iv in cov_htf_post:
+            if (
+                iv.status == "CORRUPTED"
+                and iv.start_ts < iv.end_ts
+                and iv.start_ts >= covered_start_utc
+                and not has_open_session_in_range(
+                    iv.start_ts, iv.end_ts, root_symbol=c_state.root_symbol
+                )
+            ):
+                await self._record_coverage_locked(
+                    key_htf,
+                    iv.start_ts,
+                    iv.end_ts,
+                    status="COMPLETE",
+                    expected_gen=expected_gen,
+                    c_state=c_state,
+                    increment_heal_seq=True,
+                    heal_existing=True,
+                )
+                self._clear_healed_gap_buckets(c_state, htf, iv.start_ts, iv.end_ts)
+        for gap_b in list(c_state.unhealed_gap_buckets.get(htf) or ()):
+            _, gap_b_end = bucket_bounds(gap_b, htf, root_symbol=c_state.root_symbol)
+            if gap_b >= covered_start_utc and not has_open_session_in_range(
+                gap_b, gap_b_end, root_symbol=c_state.root_symbol
+            ):
+                self._clear_healed_gap_buckets(c_state, htf, gap_b, gap_b_end)
+
     async def _recover_higher_timeframes_from_1m(
         self,
         *,
@@ -3038,6 +3077,14 @@ class LiveFeedService:
                             key_htf, recon_htf.last_closed_bar_time
                         )
                         c_state.watermarks[htf] = updated_wm.last_closed_bar_time
+
+                await self._heal_off_session_corrupted_htf_locked(
+                    key_htf=key_htf,
+                    c_state=c_state,
+                    htf=htf,
+                    covered_start_utc=covered_start_utc,
+                    expected_gen=expected_gen,
+                )
 
             for closed_evt in recon_htf.closed_bars:
                 self._ensure_generation(expected_gen)

@@ -479,6 +479,46 @@ function restoreViewportRange(
   }
 }
 
+function isTimeScaleScrolledAwayFromRight(
+  timeScale: ReturnType<IChartApi["timeScale"]> | undefined,
+  barCount: number,
+): boolean {
+  if (timeScale === undefined || barCount <= 0) {
+    return false;
+  }
+  const scrollPosFn = (timeScale as { scrollPosition?: unknown }).scrollPosition;
+  if (typeof scrollPosFn === "function") {
+    const pos = (scrollPosFn as () => unknown).call(timeScale);
+    if (typeof pos === "number" && Number.isFinite(pos)) {
+      return pos < -1;
+    }
+  }
+  if (typeof timeScale.getVisibleLogicalRange === "function") {
+    const logical = timeScale.getVisibleLogicalRange();
+    if (
+      logical !== null &&
+      typeof logical.to === "number" &&
+      Number.isFinite(logical.to)
+    ) {
+      return logical.to < barCount - 1;
+    }
+  }
+  return false;
+}
+
+function getLeftPriceScaleWidth(chart: IChartApi | null | undefined): number {
+  if (chart === null || chart === undefined || typeof chart.priceScale !== "function") {
+    return 0;
+  }
+  try {
+    const leftScale = chart.priceScale("left") as { width?: () => number } | undefined;
+    const rawWidth = typeof leftScale?.width === "function" ? leftScale.width() : 0;
+    return Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function computeFallbackHalfSpan(bars: readonly OhlcvBar[]): number {
   if (bars.length >= 2) {
     const span = bars[bars.length - 1]!.time - bars[0]!.time;
@@ -601,6 +641,20 @@ export function ChartPane({
   const [paneBounds, setPaneBounds] = useState<{ width: number; height: number }>({
     width: 600,
     height: 400,
+  });
+  const [showScrollToRecent, setShowScrollToRecent] = useState(false);
+  const [futureCrosshairBadge, setFutureCrosshairBadge] = useState<{
+    x: number;
+    label: string;
+  } | null>(null);
+  const [plotInsets, setPlotInsets] = useState<{
+    scrollBtnRight: number;
+    scrollBtnBottom: number;
+    timeAxisHeight: number;
+  }>({
+    scrollBtnRight: 70,
+    scrollBtnBottom: 38,
+    timeAxisHeight: 28,
   });
 
   const chartSettings = useChartSettingsStore((s) => s.settings);
@@ -1003,6 +1057,14 @@ export function ChartPane({
     });
   }, []);
 
+  const updateScrollToRealTimeVisibility = useCallback(() => {
+    const next = isTimeScaleScrolledAwayFromRight(
+      chartRef.current?.timeScale(),
+      barsRef.current.length,
+    );
+    setShowScrollToRecent((prev) => (prev === next ? prev : next));
+  }, []);
+
   const applyLiveBarUpdate = useCallback((bar: OhlcvBar) => {
     if (lastFullBarTimeRef.current !== null && bar.time < lastFullBarTimeRef.current) {
       return;
@@ -1057,6 +1119,7 @@ export function ChartPane({
     syncOverlayPrimitive();
     syncVerticalCursorPrimitive();
     syncBacktestPrimitive();
+    updateScrollToRealTimeVisibility();
     renderLegendForBar(bar, prevClose);
     const paneIndicators = useAgentStore.getState().indicatorsByPane[paneIdRef.current];
     if (
@@ -1066,7 +1129,13 @@ export function ChartPane({
     ) {
       void useAgentStore.getState().loadPaneIndicators(paneIdRef.current);
     }
-  }, [renderLegendForBar, syncBacktestPrimitive, syncOverlayPrimitive, syncVerticalCursorPrimitive]);
+  }, [
+    renderLegendForBar,
+    syncBacktestPrimitive,
+    syncOverlayPrimitive,
+    syncVerticalCursorPrimitive,
+    updateScrollToRealTimeVisibility,
+  ]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -1120,15 +1189,46 @@ export function ChartPane({
 
     const getPlotBounds = (rectWidth: number, rectHeight: number) => {
       const tsApi = chart.timeScale();
+      const leftWidth = getLeftPriceScaleWidth(chart);
       const tsWidth = typeof tsApi.width === "function" ? tsApi.width() : rectWidth;
+      const availableWidth = Math.max(0, rectWidth - leftWidth);
       const plotWidth =
-        Number.isFinite(tsWidth) && tsWidth > 0 && tsWidth <= rectWidth ? tsWidth : rectWidth;
+        Number.isFinite(tsWidth) && tsWidth > 0 && (availableWidth <= 0 || tsWidth <= availableWidth)
+          ? tsWidth
+          : availableWidth > 0
+            ? availableWidth
+            : rectWidth;
       const tsHeight = typeof tsApi.height === "function" ? tsApi.height() : 0;
       const plotHeight =
         Number.isFinite(tsHeight) && tsHeight > 0 && tsHeight < rectHeight
           ? rectHeight - tsHeight
           : rectHeight;
-      return { plotWidth, plotHeight };
+      return { plotWidth, plotHeight, leftWidth, tsHeight };
+    };
+
+    const syncPlotInsets = (rectWidth: number, rectHeight: number) => {
+      const { plotWidth, plotHeight, leftWidth, tsHeight } = getPlotBounds(rectWidth, rectHeight);
+      const timeAxisHeight = Number.isFinite(tsHeight) && tsHeight > 0 ? Math.round(tsHeight) : 28;
+      if (rectWidth <= 0 || rectHeight <= 0) {
+        setPlotInsets((prev) =>
+          prev.timeAxisHeight === timeAxisHeight
+            ? prev
+            : { ...prev, timeAxisHeight },
+        );
+        return;
+      }
+      const rightScaleWidth = Math.max(0, rectWidth - leftWidth - plotWidth);
+      const scrollBtnRight = Math.round(rightScaleWidth + 12);
+      const scrollBtnBottom = Math.round(
+        Math.max(12, rectHeight - plotHeight > 0 ? rectHeight - plotHeight + 10 : timeAxisHeight + 10),
+      );
+      setPlotInsets((prev) =>
+        prev.scrollBtnRight === scrollBtnRight &&
+        prev.scrollBtnBottom === scrollBtnBottom &&
+        prev.timeAxisHeight === timeAxisHeight
+          ? prev
+          : { scrollBtnRight, scrollBtnBottom, timeAxisHeight },
+      );
     };
 
     const initialBounds = getPlotBounds(
@@ -1188,6 +1288,60 @@ export function ChartPane({
             },
             prevClose,
           );
+        }
+      }
+
+      const activeBars = barsRef.current;
+      if (param.time !== undefined || param.point === undefined || activeBars.length === 0) {
+        setFutureCrosshairBadge((prev) => (prev === null ? prev : null));
+      } else {
+        const { plotWidth, plotHeight, leftWidth } = getPlotBounds(
+          Math.max(container.clientWidth, 0),
+          Math.max(container.clientHeight, 0),
+        );
+        const insideX =
+          Number.isFinite(param.point.x) &&
+          param.point.x >= 0 &&
+          (plotWidth <= 0 || param.point.x <= plotWidth);
+        const insideY =
+          Number.isFinite(param.point.y) &&
+          param.point.y >= 0 &&
+          (plotHeight <= 0 || param.point.y <= plotHeight);
+        if (!insideX || !insideY) {
+          setFutureCrosshairBadge((prev) => (prev === null ? prev : null));
+        } else {
+          const tfSec = getTimeframeSeconds(timeframeRef.current);
+          const extrapolatedTime = xToTime(
+            param.point.x,
+            chart.timeScale(),
+            activeBars,
+            tfSec,
+          );
+          const lastBarTime = activeBars[activeBars.length - 1]!.time;
+          if (
+            extrapolatedTime !== null &&
+            Number.isFinite(extrapolatedTime) &&
+            extrapolatedTime > lastBarTime
+          ) {
+            const label = formatChartTimestamp(
+              extrapolatedTime as Time,
+              chartSettingsRef.current,
+            );
+            const effPlotWidth = plotWidth > 0 ? plotWidth : Math.max(container.clientWidth, 240);
+            const edgePad = Math.min(48, Math.max(0, effPlotWidth / 2));
+            const clampedPlotX = Math.min(
+              Math.max(param.point.x, edgePad),
+              Math.max(edgePad, effPlotWidth - edgePad),
+            );
+            const clampedX = Math.round(leftWidth + clampedPlotX);
+            setFutureCrosshairBadge((prev) =>
+              prev !== null && prev.x === clampedX && prev.label === label
+                ? prev
+                : { x: clampedX, label },
+            );
+          } else {
+            setFutureCrosshairBadge((prev) => (prev === null ? prev : null));
+          }
         }
       }
 
@@ -2036,10 +2190,15 @@ export function ChartPane({
       }
     };
 
+    const handlePointerLeave = () => {
+      setFutureCrosshairBadge((prev) => (prev === null ? prev : null));
+    };
+
     container.addEventListener("pointerdown", handlePointerDown);
     container.addEventListener("pointermove", handlePointerMove);
     container.addEventListener("pointerup", handlePointerUp);
     container.addEventListener("pointercancel", handlePointerCancel);
+    container.addEventListener("pointerleave", handlePointerLeave);
     container.addEventListener("contextmenu", handleContextMenu);
     container.addEventListener("dblclick", handleDoubleClick);
 
@@ -2069,6 +2228,7 @@ export function ChartPane({
 
     const timeScale = chart.timeScale();
     const handleVisibleTimeRangeChange = (range: IRange<Time> | null) => {
+      updateScrollToRealTimeVisibility();
       if (
         range !== null &&
         typeof range.from === "number" &&
@@ -2109,6 +2269,15 @@ export function ChartPane({
       }
     };
     timeScale.subscribeVisibleTimeRangeChange(handleVisibleTimeRangeChange);
+    const handleVisibleLogicalRangeChange = () => {
+      updateScrollToRealTimeVisibility();
+    };
+    const hasLogicalSub =
+      typeof (timeScale as { subscribeVisibleLogicalRangeChange?: unknown })
+        .subscribeVisibleLogicalRangeChange === "function";
+    if (hasLogicalSub) {
+      timeScale.subscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
+    }
 
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -2124,9 +2293,12 @@ export function ChartPane({
         backtestPrimitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
         verticalCursorPrimitive.setViewportSize(nextBounds.plotWidth, nextBounds.plotHeight);
         setPaneBounds({ width: nextWidth, height: nextHeight });
+        syncPlotInsets(nextWidth, nextHeight);
+        updateScrollToRealTimeVisibility();
       }
     });
     resizeObserver.observe(container);
+    syncPlotInsets(container.clientWidth, container.clientHeight);
 
     const indicatorSeriesMap = indicatorSeriesMapRef.current;
     const agentIndicatorSeriesMap = agentIndicatorSeriesMapRef.current;
@@ -2146,6 +2318,7 @@ export function ChartPane({
       container.removeEventListener("pointermove", handlePointerMove);
       container.removeEventListener("pointerup", handlePointerUp);
       container.removeEventListener("pointercancel", handlePointerCancel);
+      container.removeEventListener("pointerleave", handlePointerLeave);
       container.removeEventListener("contextmenu", handleContextMenu);
       container.removeEventListener("dblclick", handleDoubleClick);
       finalizePathRef.current = null;
@@ -2153,6 +2326,13 @@ export function ChartPane({
       chart.unsubscribeCrosshairMove(handleCrosshair);
       chart.unsubscribeClick(handleClick);
       timeScale.unsubscribeVisibleTimeRangeChange(handleVisibleTimeRangeChange);
+      if (
+        hasLogicalSub &&
+        typeof (timeScale as { unsubscribeVisibleLogicalRangeChange?: unknown })
+          .unsubscribeVisibleLogicalRangeChange === "function"
+      ) {
+        timeScale.unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
+      }
       if (typeof candleSeries.detachPrimitive === "function") {
         candleSeries.detachPrimitive(primitive);
         candleSeries.detachPrimitive(backtestPrimitive);
@@ -2182,8 +2362,15 @@ export function ChartPane({
       barCloseByTimeRef.current.clear();
       latestBarRef.current = null;
       lastBarTimeRef.current = null;
+      setShowScrollToRecent(false);
+      setFutureCrosshairBadge(null);
     };
-  }, [cancelPendingRangeSuppressionRaf, renderLegendForBar, syncOverlayPrimitive]);
+  }, [
+    cancelPendingRangeSuppressionRaf,
+    renderLegendForBar,
+    syncOverlayPrimitive,
+    updateScrollToRealTimeVisibility,
+  ]);
 
   useEffect(() => {
     if (draftRef.current !== null && activeTool !== draftRef.current.tool) {
@@ -2444,7 +2631,20 @@ export function ChartPane({
     chart.timeScale().fitContent();
     setAutoFitEnabled(true);
     applyPriceScaleAutoFit(true);
-  }, [applyPriceScaleAutoFit]);
+    updateScrollToRealTimeVisibility();
+  }, [applyPriceScaleAutoFit, updateScrollToRealTimeVisibility]);
+
+  const handleScrollToRealTime = useCallback(() => {
+    const chart = chartRef.current;
+    if (chart === null) {
+      return;
+    }
+    const ts = chart.timeScale();
+    if (typeof ts.scrollToRealTime === "function") {
+      ts.scrollToRealTime();
+    }
+    setShowScrollToRecent(false);
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -2462,6 +2662,28 @@ export function ChartPane({
         finalizePathRef.current?.();
         return;
       }
+      if (
+        event.altKey &&
+        event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        event.key === "ArrowRight" &&
+        isActiveRef.current
+      ) {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName?.toUpperCase() ?? "";
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        event.preventDefault();
+        handleScrollToRealTime();
+        return;
+      }
       if (event.altKey && (event.key === "r" || event.key === "R") && isActiveRef.current) {
         const target = event.target as HTMLElement | null;
         const tag = target?.tagName?.toUpperCase() ?? "";
@@ -2476,7 +2698,7 @@ export function ChartPane({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [handleResetChartView]);
+  }, [handleResetChartView, handleScrollToRealTime]);
 
   useEffect(() => {
     syncOverlayPrimitive(draftState);
@@ -2646,6 +2868,8 @@ export function ChartPane({
       latestBarRef.current = null;
       lastBarTimeRef.current = null;
       lastHoveredTimeRef.current = null;
+      setShowScrollToRecent(false);
+      setFutureCrosshairBadge(null);
       syncVerticalCursorPrimitive();
       useReplayStore
         .getState()
@@ -2669,6 +2893,8 @@ export function ChartPane({
       barsRef.current = [];
       barCloseByTimeRef.current.clear();
       lastHoveredTimeRef.current = null;
+      setShowScrollToRecent(false);
+      setFutureCrosshairBadge(null);
       syncVerticalCursorPrimitive();
       useReplayStore
         .getState()
@@ -2772,6 +2998,7 @@ export function ChartPane({
             runProgrammaticVisibleRange,
           );
         }
+        updateScrollToRealTimeVisibility();
         const rawFittedRange =
           typeof chartRef.current?.timeScale().getVisibleRange === "function"
             ? chartRef.current.timeScale().getVisibleRange()
@@ -2817,6 +3044,8 @@ export function ChartPane({
           barCloseByTimeRef.current.clear();
           latestBarRef.current = null;
           lastBarTimeRef.current = null;
+          setShowScrollToRecent(false);
+          setFutureCrosshairBadge(null);
           syncVerticalCursorPrimitive();
           useReplayStore
             .getState()
@@ -2877,6 +3106,7 @@ export function ChartPane({
     syncBacktestPrimitive,
     syncOverlayPrimitive,
     syncVerticalCursorPrimitive,
+    updateScrollToRealTimeVisibility,
   ]);
 
   useEffect(() => {
@@ -2989,6 +3219,7 @@ export function ChartPane({
     }
     syncOverlayPrimitive();
     syncVerticalCursorPrimitive();
+    updateScrollToRealTimeVisibility();
   }, [
     pane.pane_id,
     pane.root_symbol,
@@ -2998,6 +3229,7 @@ export function ChartPane({
     replaySessionBars,
     syncOverlayPrimitive,
     syncVerticalCursorPrimitive,
+    updateScrollToRealTimeVisibility,
   ]);
 
   useEffect(() => {
@@ -4093,6 +4325,34 @@ export function ChartPane({
           />
         )}
         <div ref={containerRef} className="chart-pane__canvas" />
+        {showScrollToRecent && (
+          <button
+            type="button"
+            className="chart-pane__scroll-recent-btn"
+            aria-label="Scroll to the most recent bar"
+            title="Scroll to the most recent bar (Alt+Shift+→)"
+            style={{
+              right: `${plotInsets.scrollBtnRight}px`,
+              bottom: `${plotInsets.scrollBtnBottom}px`,
+            }}
+            onPointerDown={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={handleScrollToRealTime}
+          >
+            »
+          </button>
+        )}
+        {futureCrosshairBadge !== null && (
+          <div
+            className="chart-pane__future-time-badge"
+            style={{
+              left: `${futureCrosshairBadge.x}px`,
+              height: `${Math.max(18, plotInsets.timeAxisHeight - 4)}px`,
+            }}
+          >
+            {futureCrosshairBadge.label}
+          </div>
+        )}
         <button
           type="button"
           className={

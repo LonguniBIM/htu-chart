@@ -20,6 +20,7 @@ from app.engine.session_calendar import (
     first_bucket_open_at_or_after,
     has_open_session_in_range,
     is_bar_closed,
+    is_market_open,
     latest_closed_bucket_end_utc,
     normalize_timeframe,
 )
@@ -878,8 +879,14 @@ class BarAggregator:
         for bar in closed_1m_bars:
             if not isinstance(bar, OHLCVBar) or not bar.is_closed:
                 continue
+            if not is_market_open(bar.time, root_symbol=eff_root):
+                continue
             dedup_1m[bar.time] = bar
-        if open_1m_bar is not None and open_1m_bar.time not in dedup_1m:
+        if (
+            open_1m_bar is not None
+            and open_1m_bar.time not in dedup_1m
+            and is_market_open(open_1m_bar.time, root_symbol=eff_root)
+        ):
             dedup_1m[open_1m_bar.time] = open_1m_bar
 
         if not dedup_1m:

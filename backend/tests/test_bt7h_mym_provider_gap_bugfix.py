@@ -2951,3 +2951,182 @@ async def test_v3_p1_04_p2_01_concurrent_15m_corrupted_on_trigger_blocks_event_b
             await tg_http.aclose()
     finally:
         sqlite_store.close()
+
+
+async def test_mym_off_session_1700_et_1m_bar_heals_stale_corrupted_htf_and_transitions_to_live(
+    tmp_path: Path,
+) -> None:
+    """Contract: Stray 17:00 NY 1m bar in 1m.parquet heals stale HTF CORRUPTED rows and enters LIVE.
+
+    Defect caught: Off-session 2026-12-04 22:00 UTC 1m bar keeping MYM permanently DEGRADED, and
+    closed-maintenance CORRUPTED intervals ([22:00..22:05), [22:00..22:15), [22:00..23:00))
+    remaining unhealed when htf_closed_end == 22:00 UTC.
+    """
+    fri_open_utc = _et_ts(2026, 12, 3, 18, 0, 0)
+    fri_close_utc = _et_ts(2026, 12, 4, 17, 0, 0)
+    assert fri_close_utc == 1796421600
+    now_ts = fri_close_utc + 300  # Friday 17:05 NY (htf_closed_end == 1796421600)
+    tfs = ("1m", "5m", "15m", "45m", "1h", "135m", "4h", "405m", "1d")
+
+    bars_1m = [
+        OHLCVBar(ts, 44500.0, 44510.0, 44495.0, 44505.0, 5.0, is_closed=True)
+        for ts in range(fri_open_utc, fri_close_utc, 60)
+    ]
+    stray_bar = OHLCVBar(fri_close_utc, 44505.0, 44505.0, 44505.0, 44505.0, 0.0, is_closed=True)
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite_store)
+        key_1m = StorageDatasetKey("topstepx", False, CID_MYM, "1m")
+        await parquet_store.upsert_bars(
+            key_1m, [*bars_1m, stray_bar], root_symbol="MYM", now_utc=now_ts
+        )
+        await sqlite_store.record_coverage(key_1m, fri_open_utc, fri_close_utc, status="COMPLETE")
+
+        # Seed stale CORRUPTED intervals matching pre-fix production failure across all HTFs.
+        for htf in ("5m", "15m", "1h"):
+            b_s, b_e = bucket_bounds(fri_close_utc, htf, root_symbol="MYM")
+            await sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, CID_MYM, htf),
+                b_s,
+                b_e,
+                status="CORRUPTED",
+                quarantined_count=1,
+            )
+        for htf in ("45m", "135m", "4h", "405m", "1d"):
+            b_s, b_e = bucket_bounds(fri_close_utc - 60, htf, root_symbol="MYM")
+            await sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, CID_MYM, htf),
+                b_s,
+                b_e,
+                status="CORRUPTED",
+                quarantined_count=1,
+            )
+
+        class _FridayStrayRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                raw = [
+                    _wire_bar(b.time, b.open, b.high, b.low, b.close, b.volume)
+                    for b in [*bars_1m, stray_bar]
+                    if s_ts <= b.time < e_ts
+                ]
+                return type(
+                    "R",
+                    (),
+                    {"raw_bars": raw, "truncated": False, "provider_gap": False},
+                )()
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-mym-heal"})
+            )
+        ) as auth_http:
+            auth = TopstepAuthService(settings, auth_http)
+            await auth.login("alice", "key-mym")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _FridayStrayRest(),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=tfs),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=tfs,
+                initial_backfill_bars=1852,
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MYM], live_mode=False)
+                svc._last_connected_utc = now_ts - 60
+                await svc.trigger_recovery(now_utc=now_ts)
+
+                assert svc.feed_state == "LIVE"
+                c_state = svc._contracts[CID_MYM]
+                assert c_state.state == "LIVE"
+                assert c_state.unhealed_gap_starts == {}
+                assert c_state.unhealed_gap_buckets == {}
+
+                for htf in ("5m", "15m", "45m", "1h", "135m", "4h", "405m", "1d"):
+                    cov = await sqlite_store.get_coverage_intervals(
+                        StorageDatasetKey("topstepx", False, CID_MYM, htf)
+                    )
+                    assert not any(iv.status == "CORRUPTED" for iv in cov), (
+                        f"Stale CORRUPTED interval remained on {htf}: {cov}"
+                    )
+                    assert any(iv.status == "COMPLETE" for iv in cov)
+            finally:
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+async def test_mym_off_session_corrupted_heal_aborts_on_stale_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Superseding recovery generation aborts off-session CORRUPTED heal cleanly.
+
+    Defect caught: Stale recovery generation mutating SQLite coverage or gap buckets after
+    being superseded.
+    """
+    from app.services.live_feed_service import ContractFeedRuntime, _StaleGenerationAbort
+
+    fri_open_utc = _et_ts(2026, 12, 3, 18, 0, 0)
+    fri_close_utc = _et_ts(2026, 12, 4, 17, 0, 0)
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite_store)
+        key_5m = StorageDatasetKey("topstepx", False, CID_MYM, "5m")
+        b_s, b_e = bucket_bounds(fri_close_utc, "5m", root_symbol="MYM")
+        await sqlite_store.record_coverage(
+            key_5m, b_s, b_e, status="CORRUPTED", quarantined_count=1
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-gen"})
+            )
+        ) as auth_http:
+            auth = TopstepAuthService(settings, auth_http)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, None),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1m", "5m")),
+                signalr_hub=cast(Any, _StubHub()),
+            )
+            c_state = ContractFeedRuntime(contract_id=CID_MYM, live_mode=False, root_symbol="MYM")
+            c_state.unhealed_gap_buckets["5m"] = {b_s}
+            c_state.unhealed_gap_starts["5m"] = b_s
+            svc._recovery_generation = 2
+            orig_get_cov = sqlite_store.get_coverage_intervals
+
+            async def bump_gen_get_cov(key: StorageDatasetKey) -> Any:
+                rows = await orig_get_cov(key)
+                svc._recovery_generation = 3
+                return rows
+
+            monkeypatch.setattr(sqlite_store, "get_coverage_intervals", bump_gen_get_cov)
+            with pytest.raises(_StaleGenerationAbort):
+                await svc._heal_off_session_corrupted_htf_locked(
+                    key_htf=key_5m,
+                    c_state=c_state,
+                    htf="5m",
+                    covered_start_utc=fri_open_utc,
+                    expected_gen=2,
+                )
+            cov_after = await orig_get_cov(key_5m)
+            assert [(iv.start_ts, iv.end_ts, iv.status) for iv in cov_after] == [
+                (b_s, b_e, "CORRUPTED")
+            ]
+            assert c_state.unhealed_gap_starts["5m"] == b_s
+    finally:
+        sqlite_store.close()

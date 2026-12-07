@@ -29,6 +29,7 @@ import {
   DEFAULT_CHART_SETTINGS,
   clampLookbackDaysForTimeframe,
   cloneChartSettings,
+  formatChartTimestamp,
   resolveEffectiveLookbackDays,
   useChartSettingsStore,
 } from "./chartSettingsStore";
@@ -64,10 +65,14 @@ const getVisibleRangeMock = vi.fn<() => { from: number; to: number } | null>(() 
 const setVisibleRangeMock = vi.fn<(range: { from: number; to: number }) => void>();
 const getVisibleLogicalRangeMock = vi.fn<() => { from: number; to: number } | null>(() => null);
 const setVisibleLogicalRangeMock = vi.fn<(range: { from: number; to: number }) => void>();
+let scrollPositionImpl: (() => number) | undefined;
+const scrollPositionMock = vi.fn<() => number>(() => 0);
+const scrollToRealTimeMock = vi.fn();
 let timeToIndexImpl: ((time: number, findNearest?: boolean) => number | null) | undefined;
 let crosshairMoveHandlers: Array<(param: unknown) => void> = [];
 let clickHandlers: Array<(param: unknown) => void> = [];
 let visibleRangeHandlers: Array<(range: { from: number; to: number } | null) => void> = [];
+let visibleLogicalRangeHandlers: Array<(range: { from: number; to: number } | null) => void> = [];
 
 vi.mock("lightweight-charts", () => {
   const CandlestickSeries = Symbol("CandlestickSeries");
@@ -107,6 +112,20 @@ vi.mock("lightweight-charts", () => {
             visibleRangeHandlers = visibleRangeHandlers.filter((h) => h !== handler);
           },
         ),
+        subscribeVisibleLogicalRangeChange: vi.fn(
+          (handler: (range: { from: number; to: number } | null) => void) => {
+            visibleLogicalRangeHandlers.push(handler);
+          },
+        ),
+        unsubscribeVisibleLogicalRangeChange: vi.fn(
+          (handler: (range: { from: number; to: number } | null) => void) => {
+            visibleLogicalRangeHandlers = visibleLogicalRangeHandlers.filter((h) => h !== handler);
+          },
+        ),
+        get scrollPosition() {
+          return scrollPositionImpl;
+        },
+        scrollToRealTime: scrollToRealTimeMock,
         getVisibleRange: getVisibleRangeMock,
         setVisibleRange: setVisibleRangeMock,
         getVisibleLogicalRange: getVisibleLogicalRangeMock,
@@ -401,12 +420,17 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     crosshairMoveHandlers = [];
     clickHandlers = [];
     visibleRangeHandlers = [];
+    visibleLogicalRangeHandlers = [];
     getVisibleRangeMock.mockReset();
     getVisibleRangeMock.mockReturnValue(null);
     setVisibleRangeMock.mockReset();
     getVisibleLogicalRangeMock.mockReset();
     getVisibleLogicalRangeMock.mockReturnValue(null);
     setVisibleLogicalRangeMock.mockReset();
+    scrollPositionMock.mockReset();
+    scrollPositionMock.mockReturnValue(0);
+    scrollPositionImpl = scrollPositionMock;
+    scrollToRealTimeMock.mockReset();
     timeToIndexImpl = undefined;
     setCrosshairPositionMock.mockReset();
     clearCrosshairPositionMock.mockReset();
@@ -7180,5 +7204,215 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(snap.projectedAgentBoxes[0]!.x2).toBe(370);
     expect(snap.projectedAgentBoxes[1]!.x2).toBe(190);
     expect(snap.projectedAgentBoxes[2]!.x2).toBe(190);
+  });
+
+  it("shows floating scroll-to-recent-bar button when scrolled left and supports click + Alt+Shift+ArrowRight", async () => {
+    const t0 = 1700000000;
+    const bars = [
+      makeBar(t0, 5000),
+      makeBar(t0 + 300, 5005),
+      makeBar(t0 + 600, 5010),
+      makeBar(t0 + 900, 5015),
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    const wsFake = createFakeWsClient();
+    const coordinator = new PaneFetchCoordinator();
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const { rerender } = render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+        isActive={true}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // At real-time right edge (scrollPosition === 0), button must be hidden.
+    expect(screen.queryByRole("button", { name: "Scroll to the most recent bar" })).toBeNull();
+
+    // Scroll left into history -> button becomes visible with TradingView tooltip/label.
+    scrollPositionMock.mockReturnValue(-6);
+    act(() => {
+      for (const h of visibleRangeHandlers) {
+        h({ from: t0, to: t0 + 300 });
+      }
+    });
+    const scrollBtn = screen.getByRole("button", { name: "Scroll to the most recent bar" });
+    expect(scrollBtn.getAttribute("title")).toBe("Scroll to the most recent bar (Alt+Shift+→)");
+    expect(scrollBtn.textContent).toBe("»");
+
+    // Clicking calls scrollToRealTime() and hides the button.
+    fireEvent.click(scrollBtn);
+    expect(scrollToRealTimeMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Scroll to the most recent bar" })).toBeNull();
+
+    // Fallback when scrollPosition() is unavailable: logicalRange.to < bars.length - 1 shows button.
+    scrollPositionImpl = undefined;
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 0, to: 1.5 });
+    act(() => {
+      for (const h of visibleLogicalRangeHandlers) {
+        h({ from: 0, to: 1.5 });
+      }
+    });
+    expect(screen.getByRole("button", { name: "Scroll to the most recent bar" })).toBeTruthy();
+
+    // Alt+Shift+ArrowRight while focus is inside an input must be ignored.
+    const lookbackInput = screen.getByLabelText("pane-1 lookback days");
+    fireEvent.keyDown(lookbackInput, {
+      key: "ArrowRight",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(scrollToRealTimeMock).toHaveBeenCalledTimes(1);
+
+    // Alt+Shift+ArrowRight on active pane calls scrollToRealTime().
+    fireEvent.keyDown(window, {
+      key: "ArrowRight",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(scrollToRealTimeMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "Scroll to the most recent bar" })).toBeNull();
+
+    // Inactive pane ignores Alt+Shift+ArrowRight.
+    rerender(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+        isActive={false}
+      />,
+    );
+    fireEvent.keyDown(window, {
+      key: "ArrowRight",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(scrollToRealTimeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders future crosshair timestamp badge on time axis and hides when leaving future margin", async () => {
+    const t0 = 1700000000;
+    const bars = [
+      makeBar(t0, 5000),
+      makeBar(t0 + 300, 5005),
+      makeBar(t0 + 600, 5010),
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    const wsFake = createFakeWsClient();
+    const coordinator = new PaneFetchCoordinator();
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const { container } = render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Logical indices: 0->x=100, 1->x=130, 2->x=160 (last bar t0+600).
+    // Hovering at x=220 (logical=4, i.e., 2 bars = 600s after t0+600 -> t0+1200).
+    const futureTime = t0 + 1200;
+    const expectedLabel = formatChartTimestamp(
+      futureTime as never,
+      useChartSettingsStore.getState().settings,
+    );
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 220, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    const badge = container.querySelector(".chart-pane__future-time-badge") as HTMLElement | null;
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe(expectedLabel);
+    expect(badge?.style.left).toBe("220px");
+
+    // Settings updates (e.g., 12h clock) are reflected identically via formatChartTimestamp.
+    const nextSettings = cloneChartSettings(useChartSettingsStore.getState().settings);
+    nextSettings.scales.timeHoursFormat = "12h";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(nextSettings);
+    });
+    const expected12hLabel = formatChartTimestamp(futureTime as never, nextSettings);
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 220, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")?.textContent).toBe(
+      expected12hLabel,
+    );
+
+    // Hovering near the right plot edge clamps left within plot width (530 - 48 = 482px).
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 525, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    const clampedBadge = container.querySelector(
+      ".chart-pane__future-time-badge",
+    ) as HTMLElement | null;
+    expect(clampedBadge).not.toBeNull();
+    expect(Number.parseFloat(clampedBadge!.style.left)).toBeLessThanOrEqual(482);
+
+    // Moving onto an existing bar (param.time defined) hides the badge immediately.
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 160, y: 80 }, time: t0 + 600, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")).toBeNull();
+
+    // Hovering left of the last bar (x=70 -> logical=-1 < lastBar) stays hidden.
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 70, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")).toBeNull();
+
+    // Re-show in future margin, then hide when pointer leaves chart (point === undefined).
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 220, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")).not.toBeNull();
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: undefined, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")).toBeNull();
   });
 });

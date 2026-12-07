@@ -475,3 +475,92 @@ def test_default_bar_aggregator_emits_45m_135m_405m_across_globex_session() -> N
     open_tfs = {e.timeframe for e in res.events if not e.bar.is_closed}
     assert {"45m", "135m", "405m"}.issubset(closed_tfs)
     assert {"45m", "135m", "405m"}.issubset(open_tfs)
+
+
+def test_reconcile_from_1m_bars_ignores_stray_off_session_1700_et_bar_for_mym() -> None:
+    """Contract: Off-session 17:00 NY 1m bar is excluded so valid Friday HTF bars close cleanly.
+
+    Defect caught: Stray 2026-12-04 22:00 UTC (Friday 17:00 NY, V=0.0) off-session 1m bar
+    inflating 45m/135m buckets to 31/30 and creating 1/5, 1/15, 1/60 closed-maintenance buckets,
+    permanently pinning CON.F.US.MYM.Z26 in DEGRADED with incomplete_htf_source_bars.
+    """
+    cid = "CON.F.US.MYM.Z26"
+    fri_2100_utc = int(datetime(2026, 12, 4, 21, 0, 0, tzinfo=UTC).timestamp())
+    fri_2130_utc = int(datetime(2026, 12, 4, 21, 30, 0, tzinfo=UTC).timestamp())
+    stray_1700_et = int(datetime(2026, 12, 4, 22, 0, 0, tzinfo=UTC).timestamp())
+    assert stray_1700_et == 1796421600
+    now_ts = stray_1700_et + 3600
+
+    bars_30m = [
+        OHLCVBar(fri_2130_utc + (m * 60), 44500.0, 44510.0, 44495.0, 44505.0, 10.0, is_closed=True)
+        for m in range(30)
+    ]
+    stray_bar = OHLCVBar(stray_1700_et, 44505.0, 44505.0, 44505.0, 44505.0, 0.0, is_closed=True)
+
+    for tf, expected_closed_count in (("5m", 6), ("15m", 2), ("45m", 1), ("135m", 1)):
+        agg = BarAggregator(timeframes=("1m", tf))
+        recon = agg.reconcile_from_1m_bars(
+            contract_id=cid,
+            live_mode=False,
+            timeframe=tf,
+            closed_1m_bars=[*bars_30m, stray_bar],
+            now_utc=now_ts,
+            root_symbol="MYM",
+        )
+        assert recon.rejected_bars == ()
+        assert len(recon.closed_bars) == expected_closed_count
+        assert recon.last_closed_bar_time == recon.closed_bars[-1].bar.time
+
+    bars_60m = [
+        OHLCVBar(fri_2100_utc + (m * 60), 44500.0, 44510.0, 44495.0, 44505.0, 10.0, is_closed=True)
+        for m in range(60)
+    ]
+    agg_1h = BarAggregator(timeframes=("1m", "1h"))
+    recon_1h = agg_1h.reconcile_from_1m_bars(
+        contract_id=cid,
+        live_mode=False,
+        timeframe="1h",
+        closed_1m_bars=[*bars_60m, stray_bar],
+        now_utc=now_ts,
+        root_symbol="MYM",
+    )
+    assert recon_1h.rejected_bars == ()
+    assert len(recon_1h.closed_bars) == 1
+    assert recon_1h.closed_bars[0].bar.time == fri_2100_utc
+
+
+def test_reconcile_from_1m_bars_still_rejects_missing_open_session_1m_bar_with_stray_bar() -> None:
+    """Contract: Genuine missing open-session 1m bar still fails closed even with stray 17:00 bar.
+
+    Defect caught: Over-broad filtering or relaxing len(members) == expected_1m_count masking real
+    missing open-session 1m bars as complete.
+    """
+    cid = "CON.F.US.MYM.Z26"
+    fri_2130_utc = int(datetime(2026, 12, 4, 21, 30, 0, tzinfo=UTC).timestamp())
+    stray_1700_et = int(datetime(2026, 12, 4, 22, 0, 0, tzinfo=UTC).timestamp())
+    now_ts = stray_1700_et + 3600
+
+    # Drop one genuine open-session bar (minute 10) while including the stray 17:00 NY bar:
+    # 29 open bars + 1 stray bar = 30 total input bars, which must still fail closed!
+    incomplete_29m = [
+        OHLCVBar(fri_2130_utc + (m * 60), 44500.0, 44510.0, 44495.0, 44505.0, 10.0, is_closed=True)
+        for m in range(30)
+        if m != 10
+    ]
+    stray_bar = OHLCVBar(stray_1700_et, 44505.0, 44505.0, 44505.0, 44505.0, 0.0, is_closed=True)
+
+    agg = BarAggregator(timeframes=("1m", "45m"))
+    recon = agg.reconcile_from_1m_bars(
+        contract_id=cid,
+        live_mode=False,
+        timeframe="45m",
+        closed_1m_bars=[*incomplete_29m, stray_bar],
+        now_utc=now_ts,
+        root_symbol="MYM",
+    )
+    assert recon.closed_bars == ()
+    assert len(recon.rejected_bars) == 1
+    assert recon.rejected_bars[0][0] == fri_2130_utc
+    assert recon.rejected_bars[0][1] == "incomplete_htf_source_bars"
+    assert "29/30" in recon.rejected_bars[0][2]
+    assert agg.get_last_closed_time(cid, False, "45m") is None
