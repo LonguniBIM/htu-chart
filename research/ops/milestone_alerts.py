@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -45,6 +46,18 @@ DEFAULT_ALERT_LOCK_TIMEOUT_SEC = 0.2
 STAGE_BUDGET_SEC = 0.85
 MIN_TELEGRAM_BUDGET_SEC = 0.05
 MAX_TELEGRAM_RESPONSE_BYTES = 65536
+MAX_VALID_TS_UTC = 4_102_444_800  # 2100-01-01T00:00:00Z
+
+_SECRET_ENV_KEYS = frozenset(
+    {
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "TOPSTEPX_API_KEY",
+        "APP_PASSWORD_HASH",
+        "APP_SESSION_SECRET",
+    }
+)
+_SECRET_ENV_SUBSTRINGS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY")
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TELEGRAM_BOT_URL_RE = re.compile(r"/bot\d+:[^/\s?#\"'<>\\]+", re.IGNORECASE)
@@ -124,9 +137,18 @@ TelegramSender = Callable[[str, str, str, str], ChannelDispatchOutcome]
 ToastSender = Callable[[str, str], ChannelDispatchOutcome]
 
 
-def globex_trading_date(ts_utc: int) -> date:
+def globex_trading_date(ts_utc: int) -> date | None:
     """Compute CME Globex trading date in America/New_York (18:00 ET rolls to next day)."""
-    ny_dt = datetime.fromtimestamp(int(ts_utc), tz=UTC).astimezone(NY_TZ)
+    try:
+        ts = int(ts_utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if ts < 0 or ts > MAX_VALID_TS_UTC:
+        return None
+    try:
+        ny_dt = datetime.fromtimestamp(ts, tz=UTC).astimezone(NY_TZ)
+    except (OverflowError, OSError, ValueError):
+        return None
     if ny_dt.hour >= 18:
         return ny_dt.date() + timedelta(days=1)
     return ny_dt.date()
@@ -287,6 +309,19 @@ def _default_telegram_sender(
         )
 
 
+def _sanitized_toast_env(title: str, message: str) -> dict[str, str]:
+    """Build PowerShell child env stripped of all credential/secret keys (WP4-SEC-02)."""
+    child_env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        upper_k = k.upper()
+        if upper_k in _SECRET_ENV_KEYS or any(sub in upper_k for sub in _SECRET_ENV_SUBSTRINGS):
+            continue
+        child_env[k] = v
+    child_env["BT7H_TOAST_TITLE"] = title
+    child_env["BT7H_TOAST_BODY"] = message
+    return child_env
+
+
 def _default_toast_sender(title: str, message: str) -> ChannelDispatchOutcome:
     if os.name != "nt":
         return ChannelDispatchOutcome(
@@ -305,9 +340,7 @@ def _default_toast_sender(title: str, message: str) -> ChannelDispatchOutcome:
         "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
         "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('TopstepChartApp').Show($toast)"
     )
-    child_env = os.environ.copy()
-    child_env["BT7H_TOAST_TITLE"] = title
-    child_env["BT7H_TOAST_BODY"] = message
+    child_env = _sanitized_toast_env(title, message)
     try:
         subprocess.Popen(
             [
@@ -390,10 +423,13 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
                     """
                 ).fetchall()
             }
-            if {"provider", "live_mode"} <= outcome_cols:
+            has_scope_cols = {"provider", "live_mode"} <= outcome_cols
+            has_dedup_cols = {"created_at_utc", "run_id"} <= outcome_cols
+
+            if has_scope_cols:
                 order_cols = (
                     "ORDER BY created_at_utc DESC, run_id DESC"
-                    if {"created_at_utc", "run_id"} <= outcome_cols
+                    if has_dedup_cols
                     else ""
                 )
                 scope_row = conn.execute(
@@ -401,16 +437,34 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
                     SELECT provider, live_mode
                     FROM action_outcomes
                     WHERE campaign_id = ? AND policy_id = ?
+                      AND decision_time_utc > ?
                     {order_cols}
                     LIMIT 1
                     """,
-                    [campaign_id, champion_policy_id],
+                    [campaign_id, champion_policy_id, INSPECTED_OCT_DEC_2026_END_UTC],
                 ).fetchone()
                 if scope_row is not None:
                     campaign_provider = str(scope_row[0])
                     campaign_live_mode = bool(scope_row[1])
 
-            if {"created_at_utc", "run_id"} <= outcome_cols:
+            if has_scope_cols and has_dedup_cols:
+                outcome_sql = """
+                    SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
+                    FROM action_outcomes
+                    WHERE campaign_id = ? AND policy_id = ?
+                      AND provider = ? AND live_mode = ?
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY opportunity_id
+                        ORDER BY created_at_utc DESC, run_id DESC
+                    ) = 1
+                """
+                outcome_params: list[Any] = [
+                    campaign_id,
+                    champion_policy_id,
+                    campaign_provider,
+                    campaign_live_mode,
+                ]
+            elif has_dedup_cols:
                 outcome_sql = """
                     SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
                     FROM action_outcomes
@@ -420,22 +474,42 @@ def compute_clean_oos_progress(duckdb_path: Path) -> CleanOOSProgress | None:
                         ORDER BY created_at_utc DESC, run_id DESC
                     ) = 1
                 """
+                outcome_params = [campaign_id, champion_policy_id]
+            elif has_scope_cols:
+                outcome_sql = """
+                    SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
+                    FROM action_outcomes
+                    WHERE campaign_id = ? AND policy_id = ?
+                      AND provider = ? AND live_mode = ?
+                """
+                outcome_params = [
+                    campaign_id,
+                    champion_policy_id,
+                    campaign_provider,
+                    campaign_live_mode,
+                ]
             else:
                 outcome_sql = """
                     SELECT opportunity_id, decision_time_utc, outcome_status, net_pnl_dollars
                     FROM action_outcomes
                     WHERE campaign_id = ? AND policy_id = ?
                 """
+                outcome_params = [campaign_id, champion_policy_id]
 
-            outcome_rows = conn.execute(outcome_sql, [campaign_id, champion_policy_id]).fetchall()
+            outcome_rows = conn.execute(outcome_sql, outcome_params).fetchall()
             for opp_id, decision_utc_raw, outcome_status, net_pnl in outcome_rows:
-                ts = int(decision_utc_raw)
+                try:
+                    ts = int(decision_utc_raw)
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 if ts <= INSPECTED_OCT_DEC_2026_END_UTC:
                     if ts >= INSPECTED_OCT_DEC_2026_START_UTC:
                         excluded_count += 1
                     continue
-                opp_ids.add(str(opp_id))
                 g_date = globex_trading_date(ts)
+                if g_date is None:
+                    continue
+                opp_ids.add(str(opp_id))
                 globex_dates.add(g_date)
                 iso_weeks.add(globex_iso_week(g_date))
                 if str(outcome_status) in {"FILLED", "FILLED_CLOSED"} and net_pnl is not None:
@@ -534,6 +608,20 @@ def _load_ledger(ledger_path: Path) -> dict[str, Any]:
     }
 
 
+def _is_milestone_delivered(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if "delivered" in entry:
+        return entry.get("delivered") is True
+    channels = entry.get("channels")
+    if isinstance(channels, dict):
+        return any(
+            isinstance(ch, dict) and ch.get("status") in {"SENT", "DISPATCHED_ASYNC"}
+            for ch in channels.values()
+        )
+    return False
+
+
 def _format_milestone_message(milestone: str, progress: CleanOOSProgress) -> tuple[str, str]:
     title = f"BT_7H Research Milestone: {milestone}"
     body = (
@@ -545,22 +633,19 @@ def _format_milestone_message(milestone: str, progress: CleanOOSProgress) -> tup
     return title, body
 
 
-def evaluate_and_dispatch_milestone_alerts(
+def _run_milestone_alerts_inner(
     config: ArchiveConfig,
     *,
-    env: Mapping[str, str] | None = None,
-    telegram_sender: TelegramSender | None = None,
-    toast_sender: ToastSender | None = None,
-    now_utc: int | None = None,
-    lock_timeout_sec: float = DEFAULT_ALERT_LOCK_TIMEOUT_SEC,
-    stage_budget_sec: float = STAGE_BUDGET_SEC,
+    t0: float,
+    deadline: float,
+    env: Mapping[str, str] | None,
+    telegram_sender: TelegramSender | None,
+    toast_sender: ToastSender | None,
+    ts: int,
+    lock_timeout_sec: float,
 ) -> MilestoneAlertRunResult:
-    """Evaluate clean OOS readiness and idempotently dispatch newly crossed milestones."""
-    t0 = time.monotonic()
-    deadline = t0 + float(stage_budget_sec)
     ledger_path = config.ops_dir / LEDGER_FILENAME
     lock_path = config.ops_dir / ALERT_LOCK_FILENAME
-    ts = int(datetime.now(UTC).timestamp()) if now_utc is None else int(now_utc)
 
     try:
         progress = compute_clean_oos_progress(config.duckdb_path)
@@ -643,8 +728,12 @@ def evaluate_and_dispatch_milestone_alerts(
         camp_entries = ledger["campaigns"].get(progress.campaign_id)
         if not isinstance(camp_entries, dict):
             camp_entries = {}
-        already_sent = tuple(m for m in MILESTONE_ORDER if m in camp_entries)
-        pending = tuple(m for m in ready if m not in camp_entries)
+        already_sent = tuple(
+            m for m in MILESTONE_ORDER if _is_milestone_delivered(camp_entries.get(m))
+        )
+        pending = tuple(
+            m for m in ready if not _is_milestone_delivered(camp_entries.get(m))
+        )
 
         if not pending:
             return MilestoneAlertRunResult(
@@ -663,14 +752,15 @@ def evaluate_and_dispatch_milestone_alerts(
         bot_token, chat_id, api_base_url = _load_telegram_credentials(config.repo_root, env=env)
         eff_toast_sender = toast_sender or _default_toast_sender
 
-        # Write-ahead claim-before-send: persist the milestone claim atomically BEFORE
-        # dispatching Telegram/Toast so concurrent/restarted runs never double-send.
+        # Write-ahead claim-before-send with delivered=False until at least one
+        # channel confirms SENT or DISPATCHED_ASYNC (WP4-REL-02).
         claimed_records: dict[str, dict[str, Any]] = {}
         for milestone in pending:
             claimed_records[milestone] = {
                 "milestone": milestone,
                 "campaign_id": progress.campaign_id,
                 "sent_at_utc": ts,
+                "delivered": False,
                 "metrics": progress.to_metrics_dict(),
                 "channels": {
                     "telegram": {"status": "CLAIMED_PENDING"},
@@ -791,10 +881,11 @@ def evaluate_and_dispatch_milestone_alerts(
                 triggered.append(milestone)
             updated_records[milestone] = {
                 **claimed_records[milestone],
+                "delivered": bool(sent_any),
                 "channels": channels_payload,
             }
 
-        # Best-effort channel outcome update after write-ahead claim
+        # Best-effort channel outcome & delivered-flag update after write-ahead claim
         try:
             final_ledger = {
                 "schema_version": LEDGER_SCHEMA_VERSION,
@@ -830,3 +921,77 @@ def evaluate_and_dispatch_milestone_alerts(
         )
     finally:
         lock_ctx.release()
+
+
+def evaluate_and_dispatch_milestone_alerts(
+    config: ArchiveConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+    telegram_sender: TelegramSender | None = None,
+    toast_sender: ToastSender | None = None,
+    now_utc: int | None = None,
+    lock_timeout_sec: float = DEFAULT_ALERT_LOCK_TIMEOUT_SEC,
+    stage_budget_sec: float = STAGE_BUDGET_SEC,
+) -> MilestoneAlertRunResult:
+    """Evaluate clean OOS readiness and dispatch newly crossed milestones within wall-clock budget."""
+    t0 = time.monotonic()
+    eff_budget = max(0.05, float(stage_budget_sec))
+    deadline = t0 + eff_budget
+    ledger_path = config.ops_dir / LEDGER_FILENAME
+    ts = int(datetime.now(UTC).timestamp()) if now_utc is None else int(now_utc)
+
+    done_event = threading.Event()
+    result_box: list[MilestoneAlertRunResult] = []
+    exc_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            res = _run_milestone_alerts_inner(
+                config,
+                t0=t0,
+                deadline=deadline,
+                env=env,
+                telegram_sender=telegram_sender,
+                toast_sender=toast_sender,
+                ts=ts,
+                lock_timeout_sec=lock_timeout_sec,
+            )
+            result_box.append(res)
+        except BaseException as exc:  # pragma: no cover - defensive worker guard
+            exc_box.append(exc)
+        finally:
+            done_event.set()
+
+    worker = threading.Thread(target=_worker, daemon=True, name="bt7h-milestone-alerts")
+    worker.start()
+
+    remaining = max(0.01, deadline - time.monotonic())
+    if not done_event.wait(timeout=remaining):
+        return MilestoneAlertRunResult(
+            status="TIMEOUT_BUDGET_EXCEEDED",
+            campaign_id=None,
+            progress=None,
+            ready_milestones=(),
+            already_sent_milestones=(),
+            triggered_milestones=(),
+            dispatches=(),
+            errors=(f"Milestone alert stage exceeded {eff_budget:.2f}s wall-clock budget",),
+            ledger_path=ledger_path,
+            duration_sec=round(time.monotonic() - t0, 6),
+        )
+
+    if exc_box:
+        return MilestoneAlertRunResult(
+            status="DISPATCH_ERROR",
+            campaign_id=None,
+            progress=None,
+            ready_milestones=(),
+            already_sent_milestones=(),
+            triggered_milestones=(),
+            dispatches=(),
+            errors=(_redact_text(str(exc_box[0])),),
+            ledger_path=ledger_path,
+            duration_sec=round(time.monotonic() - t0, 6),
+        )
+
+    return result_box[0]

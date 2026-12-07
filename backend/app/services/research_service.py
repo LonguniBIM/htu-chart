@@ -11,7 +11,6 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -176,12 +175,10 @@ def _globex_iso_week(ts_utc: int) -> tuple[str, str] | None:
     return td.isoformat(), f"{iso.year:04d}-W{iso.week:02d}"
 
 
-@contextmanager
-def _nonblocking_warehouse_file_lock(wh_dir: Path):
-    """Coordinate non-blockingly with <warehouse>/locks/warehouse.lock when present."""
+def _probe_warehouse_lock_free(wh_dir: Path) -> None:
+    """Zero-hold non-blocking probe of <warehouse>/locks/warehouse.lock (WP4-REL-01)."""
     lock_path = wh_dir / "locks" / "warehouse.lock"
     if not lock_path.is_file():
-        yield
         return
 
     try:
@@ -203,13 +200,12 @@ def _nonblocking_warehouse_file_lock(wh_dir: Path):
                     ) from exc
             else:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except OSError as exc:
                     raise _WarehouseLockHeldError(
                         f"Warehouse lock held by writer: {lock_path}"
                     ) from exc
             locked = True
-        yield
     finally:
         if locked:
             with contextlib.suppress(OSError):
@@ -340,7 +336,7 @@ class ResearchStatusService:
         self._cached_at_mono: float | None = None
         self._last_ok_snapshot: dict[str, Any] | None = None
         self._inflight_loop: asyncio.AbstractEventLoop | None = None
-        self._inflight_future: asyncio.Future[dict[str, Any]] | None = None
+        self._inflight_task: asyncio.Task[dict[str, Any]] | None = None
 
     @property
     def warehouse_dir(self) -> Path:
@@ -431,30 +427,23 @@ class ResearchStatusService:
                     return copy.deepcopy(self._cached_snapshot)
 
         loop = asyncio.get_running_loop()
-        if (
-            self._inflight_loop is loop
-            and self._inflight_future is not None
-            and not self._inflight_future.done()
-        ):
-            shared = await asyncio.shield(self._inflight_future)
-            return copy.deepcopy(shared)
+        task = self._inflight_task if self._inflight_loop is loop else None
+        if task is None or task.done():
+            task = loop.create_task(
+                asyncio.to_thread(self.get_status_sync, force_refresh=force_refresh)
+            )
+            self._inflight_loop = loop
+            self._inflight_task = task
 
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._inflight_loop = loop
-        self._inflight_future = fut
-        try:
-            result = await asyncio.to_thread(self.get_status_sync, force_refresh=force_refresh)
-            if not fut.done():
-                fut.set_result(copy.deepcopy(result))
-            return result
-        except BaseException as exc:
-            if not fut.done():
-                fut.set_exception(exc)
-            raise
-        finally:
-            if self._inflight_future is fut:
-                self._inflight_future = None
-                self._inflight_loop = None
+            def _clear_inflight(done_task: asyncio.Task[dict[str, Any]]) -> None:
+                if self._inflight_task is done_task:
+                    self._inflight_task = None
+                    self._inflight_loop = None
+
+            task.add_done_callback(_clear_inflight)
+
+        shared = await asyncio.shield(task)
+        return copy.deepcopy(shared)
 
     def get_status_sync(self, *, force_refresh: bool = False) -> dict[str, Any]:
         """Synchronously resolve cached or refreshed read-only research snapshot."""
@@ -722,271 +711,319 @@ class ResearchStatusService:
             return fallback, self._redact(f"Artifact read error: {exc}")
 
     def _extract_duckdb_rows(self, wh_dir: Path, duckdb_path: Path) -> dict[str, Any]:
-        """Acquire non-blocking warehouse lock, read DuckDB read_only=True, and release."""
-        with _nonblocking_warehouse_file_lock(wh_dir):
-            conn = _duckdb_mod.connect(str(duckdb_path), read_only=True)
-            try:
-                tables = {
+        """Probe warehouse lock non-blockingly, read DuckDB read_only=True, and close."""
+        _probe_warehouse_lock_free(wh_dir)
+        conn = _duckdb_mod.connect(str(duckdb_path), read_only=True)
+        try:
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'main'"
+                ).fetchall()
+            }
+
+            db_active_gen: str | None = None
+            if "archive_generations" in tables:
+                gen_row = conn.execute(
+                    """
+                    SELECT generation_id
+                    FROM archive_generations
+                    WHERE is_active = TRUE
+                    ORDER BY created_at_utc DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if gen_row is not None:
+                    db_active_gen = str(gen_row[0])
+
+            camp_row = None
+            if "evaluation_campaigns" in tables:
+                camp_row = conn.execute(
+                    """
+                    SELECT campaign_id, campaign_name, status, champion_policy_id,
+                           eligibility_policy_sha256, excluded_windows_json
+                    FROM evaluation_campaigns
+                    WHERE status = 'FROZEN'
+                    ORDER BY
+                        (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
+                        frozen_at_utc DESC NULLS LAST,
+                        created_at_utc DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+
+            campaign_id = str(camp_row[0]) if camp_row is not None else None
+            champion_policy_id = str(camp_row[3]) if camp_row is not None else None
+
+            campaign_provider = "topstepx"
+            campaign_live_mode = False
+            outcome_rows: list[tuple[Any, ...]] = []
+            if "action_outcomes" in tables and campaign_id and champion_policy_id:
+                outcome_cols = {
                     str(r[0])
                     for r in conn.execute(
-                        "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = 'main'"
+                        """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'main' AND table_name = 'action_outcomes'
+                        """
                     ).fetchall()
                 }
+                has_scope_cols = {"provider", "live_mode"} <= outcome_cols
+                has_dedup_cols = {"created_at_utc", "run_id"} <= outcome_cols
 
-                db_active_gen: str | None = None
-                if "archive_generations" in tables:
-                    gen_row = conn.execute(
-                        """
-                        SELECT generation_id
-                        FROM archive_generations
-                        WHERE is_active = TRUE
-                        ORDER BY created_at_utc DESC
-                        LIMIT 1
-                        """
-                    ).fetchone()
-                    if gen_row is not None:
-                        db_active_gen = str(gen_row[0])
-
-                camp_row = None
-                if "evaluation_campaigns" in tables:
-                    camp_row = conn.execute(
-                        """
-                        SELECT campaign_id, campaign_name, status, champion_policy_id,
-                               eligibility_policy_sha256, excluded_windows_json
-                        FROM evaluation_campaigns
-                        WHERE status = 'FROZEN'
-                        ORDER BY
-                            (CASE WHEN campaign_id = 'camp_bt7h_oos_2027q1' THEN 0 ELSE 1 END) ASC,
-                            frozen_at_utc DESC NULLS LAST,
-                            created_at_utc DESC
-                        LIMIT 1
-                        """
-                    ).fetchone()
-
-                campaign_id = str(camp_row[0]) if camp_row is not None else None
-                champion_policy_id = str(camp_row[3]) if camp_row is not None else None
-
-                campaign_provider = "topstepx"
-                campaign_live_mode = False
-                outcome_rows: list[tuple[Any, ...]] = []
-                if "action_outcomes" in tables and campaign_id and champion_policy_id:
-                    outcome_cols = {
-                        str(r[0])
-                        for r in conn.execute(
-                            """
-                            SELECT column_name
-                            FROM information_schema.columns
-                            WHERE table_schema = 'main' AND table_name = 'action_outcomes'
-                            """
-                        ).fetchall()
-                    }
-                    if {"provider", "live_mode"} <= outcome_cols:
-                        if {"created_at_utc", "run_id"} <= outcome_cols:
-                            scope_sql = """
-                                SELECT provider, live_mode
-                                FROM action_outcomes
-                                WHERE campaign_id = ? AND policy_id = ?
-                                ORDER BY created_at_utc DESC, run_id DESC
-                                LIMIT 1
-                            """
-                        else:
-                            scope_sql = """
-                                SELECT provider, live_mode
-                                FROM action_outcomes
-                                WHERE campaign_id = ? AND policy_id = ?
-                                LIMIT 1
-                            """
-                        scope_row = conn.execute(
-                            scope_sql,
-                            [campaign_id, champion_policy_id],
-                        ).fetchone()
-                        if scope_row is not None:
-                            campaign_provider = str(scope_row[0])
-                            campaign_live_mode = bool(scope_row[1])
-
-                    if {"created_at_utc", "run_id"} <= outcome_cols:
-                        outcome_sql = """
-                            WITH deduped AS (
-                                SELECT opportunity_id, decision_time_utc,
-                                       outcome_status, net_pnl_dollars
-                                FROM action_outcomes
-                                WHERE campaign_id = ? AND policy_id = ?
-                                QUALIFY ROW_NUMBER() OVER (
-                                    PARTITION BY opportunity_id
-                                    ORDER BY created_at_utc DESC, run_id DESC
-                                ) = 1
-                            )
-                            SELECT opportunity_id, decision_time_utc,
-                                   outcome_status, net_pnl_dollars
-                            FROM deduped
-                            ORDER BY decision_time_utc ASC
+                if has_scope_cols:
+                    if has_dedup_cols:
+                        scope_sql = """
+                            SELECT provider, live_mode
+                            FROM action_outcomes
+                            WHERE campaign_id = ? AND policy_id = ?
+                              AND decision_time_utc > ?
+                            ORDER BY created_at_utc DESC, run_id DESC
+                            LIMIT 1
                         """
                     else:
-                        outcome_sql = """
+                        scope_sql = """
+                            SELECT provider, live_mode
+                            FROM action_outcomes
+                            WHERE campaign_id = ? AND policy_id = ?
+                              AND decision_time_utc > ?
+                            LIMIT 1
+                        """
+                    scope_row = conn.execute(
+                        scope_sql,
+                        [
+                            campaign_id,
+                            champion_policy_id,
+                            INSPECTED_OCT_DEC_2026_END_UTC,
+                        ],
+                    ).fetchone()
+                    if scope_row is not None:
+                        campaign_provider = str(scope_row[0])
+                        campaign_live_mode = bool(scope_row[1])
+
+                if has_scope_cols and has_dedup_cols:
+                    outcome_sql = """
+                        WITH deduped AS (
                             SELECT opportunity_id, decision_time_utc,
                                    outcome_status, net_pnl_dollars
                             FROM action_outcomes
                             WHERE campaign_id = ? AND policy_id = ?
-                            ORDER BY decision_time_utc ASC
-                        """
-                    outcome_rows = conn.execute(
-                        outcome_sql,
-                        [campaign_id, champion_policy_id],
-                    ).fetchall()
-
-                rolls_completed = 0
-                if "contract_rollover_ledger" in tables:
-                    roll_cols = {
-                        str(r[0])
-                        for r in conn.execute(
-                            """
-                            SELECT column_name
-                            FROM information_schema.columns
-                            WHERE table_schema = 'main'
-                              AND table_name = 'contract_rollover_ledger'
-                            """
-                        ).fetchall()
-                    }
-                    required_roll_cols = {
-                        "provider",
-                        "live_mode",
-                        "timeframe",
-                        "source_kind",
-                        "revision_seq",
-                    }
-                    if required_roll_cols <= roll_cols:
-                        roll_sql = """
-                            WITH latest_rolls AS (
-                                SELECT provider, live_mode, root_symbol, timeframe,
-                                       source_kind, roll_seq, roll_status, roll_decision_utc
-                                FROM contract_rollover_ledger
-                                WHERE provider = ? AND live_mode = ?
-                                QUALIFY ROW_NUMBER() OVER (
-                                    PARTITION BY provider, live_mode, root_symbol,
-                                                 timeframe, source_kind, roll_seq
-                                    ORDER BY revision_seq DESC
-                                ) = 1
-                            )
-                            SELECT COUNT(
-                                DISTINCT (provider, live_mode, root_symbol,
-                                          timeframe, source_kind, roll_seq)
-                            )
-                            FROM latest_rolls
-                            WHERE roll_status IN ('COMPLETED', 'COMMITTED')
-                              AND roll_decision_utc > ?
-                        """
-                        roll_params: list[Any] = [
-                            campaign_provider,
-                            campaign_live_mode,
-                            INSPECTED_OCT_DEC_2026_END_UTC,
-                        ]
-                    else:
-                        roll_sql = """
-                            SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
-                            FROM contract_rollover_ledger
-                            WHERE roll_status IN ('COMPLETED', 'COMMITTED')
-                              AND roll_decision_utc > ?
-                        """
-                        roll_params = [INSPECTED_OCT_DEC_2026_END_UTC]
-                    roll_row = conn.execute(roll_sql, roll_params).fetchone()
-                    if roll_row is not None and roll_row[0] is not None:
-                        rolls_completed = int(roll_row[0])
-
-                registry_rows: list[tuple[Any, ...]] = []
-                if "strategy_registry" in tables:
-                    if campaign_id:
-                        registry_rows = conn.execute(
-                            """
-                            SELECT policy_id, state, transition_reason, updated_at_utc
-                            FROM strategy_registry
-                            WHERE campaign_id = ?
-                            ORDER BY updated_at_utc DESC
-                            """,
-                            [campaign_id],
-                        ).fetchall()
-                    else:
-                        registry_rows = conn.execute(
-                            """
-                            SELECT policy_id, state, transition_reason, updated_at_utc
-                            FROM strategy_registry
-                            ORDER BY updated_at_utc DESC
-                            """
-                        ).fetchall()
-
-                policy_rows: list[tuple[Any, ...]] = []
-                if "policy_definitions" in tables:
-                    policy_rows = conn.execute(
-                        """
-                        SELECT policy_id, policy_version, policy_status, is_executable,
-                               spec_completeness_status, mgc_role, incompleteness_reason,
-                               updated_at_utc
-                        FROM policy_definitions
-                        ORDER BY policy_id ASC
-                        """
-                    ).fetchall()
-
-                eval_runs: list[tuple[Any, ...]] = []
-                v09_row: tuple[Any, ...] | None = None
-                cusum_row: tuple[Any, ...] | None = None
-                if "evaluation_runs" in tables:
-                    base_select = """
-                        SELECT eval_run_id, campaign_id, run_kind, champion_policy_id,
-                               challenger_policy_id, outcome_status, n_groups, pbo_value,
-                               pbo_status, psi_value, psi_status, summary_json, created_at_utc
-                        FROM evaluation_runs
+                              AND provider = ? AND live_mode = ?
+                            QUALIFY ROW_NUMBER() OVER (
+                                PARTITION BY opportunity_id
+                                ORDER BY created_at_utc DESC, run_id DESC
+                            ) = 1
+                        )
+                        SELECT opportunity_id, decision_time_utc,
+                               outcome_status, net_pnl_dollars
+                        FROM deduped
+                        ORDER BY decision_time_utc ASC
                     """
-                    if campaign_id:
-                        eval_runs = conn.execute(
-                            base_select
-                            + " WHERE campaign_id = ?"
-                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10",
-                            [campaign_id],
-                        ).fetchall()
-                        v09_row = conn.execute(
-                            base_select
-                            + " WHERE campaign_id = ? AND run_kind = 'V09_HISTORICAL_REPLAY'"
-                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
-                            [campaign_id],
-                        ).fetchone()
-                        cusum_row = conn.execute(
-                            base_select
-                            + " WHERE campaign_id = ? AND run_kind = 'S05_CUSUM_MONITOR'"
-                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
-                            [campaign_id],
-                        ).fetchone()
-                    else:
-                        eval_runs = conn.execute(
-                            base_select + " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10"
-                        ).fetchall()
-                        v09_row = conn.execute(
-                            base_select
-                            + " WHERE run_kind = 'V09_HISTORICAL_REPLAY'"
-                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
-                        ).fetchone()
-                        cusum_row = conn.execute(
-                            base_select
-                            + " WHERE run_kind = 'S05_CUSUM_MONITOR'"
-                            " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
-                        ).fetchone()
+                    outcome_params: list[Any] = [
+                        campaign_id,
+                        champion_policy_id,
+                        campaign_provider,
+                        campaign_live_mode,
+                    ]
+                elif has_dedup_cols:
+                    outcome_sql = """
+                        WITH deduped AS (
+                            SELECT opportunity_id, decision_time_utc,
+                                   outcome_status, net_pnl_dollars
+                            FROM action_outcomes
+                            WHERE campaign_id = ? AND policy_id = ?
+                            QUALIFY ROW_NUMBER() OVER (
+                                PARTITION BY opportunity_id
+                                ORDER BY created_at_utc DESC, run_id DESC
+                            ) = 1
+                        )
+                        SELECT opportunity_id, decision_time_utc,
+                               outcome_status, net_pnl_dollars
+                        FROM deduped
+                        ORDER BY decision_time_utc ASC
+                    """
+                    outcome_params = [campaign_id, champion_policy_id]
+                elif has_scope_cols:
+                    outcome_sql = """
+                        SELECT opportunity_id, decision_time_utc,
+                               outcome_status, net_pnl_dollars
+                        FROM action_outcomes
+                        WHERE campaign_id = ? AND policy_id = ?
+                          AND provider = ? AND live_mode = ?
+                        ORDER BY decision_time_utc ASC
+                    """
+                    outcome_params = [
+                        campaign_id,
+                        champion_policy_id,
+                        campaign_provider,
+                        campaign_live_mode,
+                    ]
+                else:
+                    outcome_sql = """
+                        SELECT opportunity_id, decision_time_utc,
+                               outcome_status, net_pnl_dollars
+                        FROM action_outcomes
+                        WHERE campaign_id = ? AND policy_id = ?
+                        ORDER BY decision_time_utc ASC
+                    """
+                    outcome_params = [campaign_id, champion_policy_id]
 
-                return {
-                    "tables": tables,
-                    "db_active_gen": db_active_gen,
-                    "camp_row": camp_row,
-                    "outcome_rows": outcome_rows,
-                    "rolls_completed": rolls_completed,
-                    "registry_rows": registry_rows,
-                    "policy_rows": policy_rows,
-                    "eval_runs": eval_runs,
-                    "v09_row": v09_row,
-                    "cusum_row": cusum_row,
+                outcome_rows = conn.execute(outcome_sql, outcome_params).fetchall()
+
+            rolls_completed = 0
+            if "contract_rollover_ledger" in tables:
+                roll_cols = {
+                    str(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'main'
+                          AND table_name = 'contract_rollover_ledger'
+                        """
+                    ).fetchall()
                 }
-            finally:
-                try:
-                    conn.close()
-                except Exception as close_exc:  # pragma: no cover - defensive close
-                    _ = self._redact(str(close_exc))
+                required_roll_cols = {
+                    "provider",
+                    "live_mode",
+                    "timeframe",
+                    "source_kind",
+                    "revision_seq",
+                }
+                if required_roll_cols <= roll_cols:
+                    roll_sql = """
+                        WITH latest_rolls AS (
+                            SELECT provider, live_mode, root_symbol, timeframe,
+                                   source_kind, roll_seq, roll_status, roll_decision_utc
+                            FROM contract_rollover_ledger
+                            WHERE provider = ? AND live_mode = ?
+                            QUALIFY ROW_NUMBER() OVER (
+                                PARTITION BY provider, live_mode, root_symbol,
+                                             timeframe, source_kind, roll_seq
+                                ORDER BY revision_seq DESC
+                            ) = 1
+                        )
+                        SELECT COUNT(
+                            DISTINCT (provider, live_mode, root_symbol,
+                                      timeframe, source_kind, roll_seq)
+                        )
+                        FROM latest_rolls
+                        WHERE roll_status IN ('COMPLETED', 'COMMITTED')
+                          AND roll_decision_utc > ?
+                    """
+                    roll_params: list[Any] = [
+                        campaign_provider,
+                        campaign_live_mode,
+                        INSPECTED_OCT_DEC_2026_END_UTC,
+                    ]
+                else:
+                    roll_sql = """
+                        SELECT COUNT(DISTINCT (root_symbol || ':' || CAST(roll_seq AS VARCHAR)))
+                        FROM contract_rollover_ledger
+                        WHERE roll_status IN ('COMPLETED', 'COMMITTED')
+                          AND roll_decision_utc > ?
+                    """
+                    roll_params = [INSPECTED_OCT_DEC_2026_END_UTC]
+                roll_row = conn.execute(roll_sql, roll_params).fetchone()
+                if roll_row is not None and roll_row[0] is not None:
+                    rolls_completed = int(roll_row[0])
+
+            registry_rows: list[tuple[Any, ...]] = []
+            if "strategy_registry" in tables:
+                if campaign_id:
+                    registry_rows = conn.execute(
+                        """
+                        SELECT policy_id, state, transition_reason, updated_at_utc
+                        FROM strategy_registry
+                        WHERE campaign_id = ?
+                        ORDER BY updated_at_utc DESC
+                        """,
+                        [campaign_id],
+                    ).fetchall()
+                else:
+                    registry_rows = conn.execute(
+                        """
+                        SELECT policy_id, state, transition_reason, updated_at_utc
+                        FROM strategy_registry
+                        ORDER BY updated_at_utc DESC
+                        """
+                    ).fetchall()
+
+            policy_rows: list[tuple[Any, ...]] = []
+            if "policy_definitions" in tables:
+                policy_rows = conn.execute(
+                    """
+                    SELECT policy_id, policy_version, policy_status, is_executable,
+                           spec_completeness_status, mgc_role, incompleteness_reason,
+                           updated_at_utc
+                    FROM policy_definitions
+                    ORDER BY policy_id ASC
+                    """
+                ).fetchall()
+
+            eval_runs: list[tuple[Any, ...]] = []
+            v09_row: tuple[Any, ...] | None = None
+            cusum_row: tuple[Any, ...] | None = None
+            if "evaluation_runs" in tables:
+                base_select = """
+                    SELECT eval_run_id, campaign_id, run_kind, champion_policy_id,
+                           challenger_policy_id, outcome_status, n_groups, pbo_value,
+                           pbo_status, psi_value, psi_status, summary_json, created_at_utc
+                    FROM evaluation_runs
+                """
+                if campaign_id:
+                    eval_runs = conn.execute(
+                        base_select
+                        + " WHERE campaign_id = ?"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10",
+                        [campaign_id],
+                    ).fetchall()
+                    v09_row = conn.execute(
+                        base_select
+                        + " WHERE campaign_id = ? AND run_kind = 'V09_HISTORICAL_REPLAY'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
+                        [campaign_id],
+                    ).fetchone()
+                    cusum_row = conn.execute(
+                        base_select
+                        + " WHERE campaign_id = ? AND run_kind = 'S05_CUSUM_MONITOR'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1",
+                        [campaign_id],
+                    ).fetchone()
+                else:
+                    eval_runs = conn.execute(
+                        base_select + " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 10"
+                    ).fetchall()
+                    v09_row = conn.execute(
+                        base_select
+                        + " WHERE run_kind = 'V09_HISTORICAL_REPLAY'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
+                    ).fetchone()
+                    cusum_row = conn.execute(
+                        base_select
+                        + " WHERE run_kind = 'S05_CUSUM_MONITOR'"
+                        " ORDER BY created_at_utc DESC, eval_run_id DESC LIMIT 1"
+                    ).fetchone()
+
+            return {
+                "tables": tables,
+                "db_active_gen": db_active_gen,
+                "camp_row": camp_row,
+                "outcome_rows": outcome_rows,
+                "rolls_completed": rolls_completed,
+                "registry_rows": registry_rows,
+                "policy_rows": policy_rows,
+                "eval_runs": eval_runs,
+                "v09_row": v09_row,
+                "cusum_row": cusum_row,
+            }
+        finally:
+            try:
+                conn.close()
+            except Exception as close_exc:  # pragma: no cover - defensive close
+                _ = self._redact(str(close_exc))
 
     def _build_snapshot_sync(self) -> dict[str, Any]:
         now_ts = int(self._clock())

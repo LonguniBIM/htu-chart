@@ -394,12 +394,14 @@ stateDiagram-v2
     EVALUATING --> NO_NEW_MILESTONES: "All reached milestones already in milestone_alerts_sent.json (<1s)"
     EVALUATING --> DISPATCHING: "Acquire milestone_alerts.lock -> write-ahead claim in milestone_alerts_sent.json -> dispatch"
     DISPATCHING --> ALERTED: "At least one channel SENT -> best-effort channel status update"
-    DISPATCHING --> DISPATCH_ERROR: "All channels failed/skipped (daily_sync still remains COMPLETED)"
+    DISPATCHING --> DISPATCH_ERROR: "All channels failed/skipped (delivered=false; retries next run)"
+    DISPATCHING --> TIMEOUT_BUDGET_EXCEEDED: "0.85s whole-stage budget exceeded (retries next run)"
     DISPATCHING --> LEDGER_ERROR: "Write-ahead _atomic_write_json fails -> 0 dispatches & prior ledger intact"
     NO_ACTIVE_CAMPAIGN --> [*]
     NO_NEW_MILESTONES --> [*]
     ALERTED --> [*]
     DISPATCH_ERROR --> [*]
+    TIMEOUT_BUDGET_EXCEEDED --> [*]
     LEDGER_ERROR --> [*]
 ```
 
@@ -417,5 +419,5 @@ stateDiagram-v2
 
 **Invariants**:
 - **Permanent `INSPECTED_OCT_DEC_2026` Exclusion & `R05` Globex Calendar**: Both `milestone_alerts.py` and `research_service.py` exclude `ts <= INSPECTED_OCT_DEC_2026_END_UTC` (`<= 2026-12-31T23:59:59Z`) from clean OOS `n_groups`, `active_weeks`, `globex_days`, `wins`/`losses` (`FILLED` & `FILLED_CLOSED`), and `rolls_completed` (latest `revision_seq` per rollover), and compute trading dates and ISO weeks strictly in `ZoneInfo("America/New_York")` using the 18:00 ET CME Globex rollover boundary (zero naive `utcnow()`).
-- **Zero-Secret Dispatch & Read-Only Safety (`SEC-001`, `SEC-002`)**: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are read transiently in RAM from `os.environ` or repo `.env` with `https://` enforcement for non-loopback URLs, stdlib `urllib.request.urlopen` (`<= 0.8s` timeout, zero URL INFO logs), non-blocking `Popen` Windows Toast, and never persisted to DuckDB, `milestone_alerts_sent.json`, `DailySyncReceipt`, or logs. `GET /api/research/status` enforces `Depends(require_session)`, opens DuckDB strictly with `read_only=True` and closes before reading JSON artifacts, allowlists/redacts `summary_json` keys, reports `DATA_GATED` (`detail_status="PENDING_RUN"`) when `n_groups >= 60` without an `S05_CUSUM_MONITOR` run, coordinates non-blockingly with `<warehouse>/locks/warehouse.lock`, coalesces concurrent refreshes via single-flight `asyncio.Future`, guards non-finite numbers and nanosecond timestamps, matches `active_generation_id` strictly (`STALE_EXPORT`/`NOT_EXPORTED`), evaluates independent `20`/`25` rolling windows (`DESCRIPTIVE_WARNING`), preserves `_last_ok_snapshot` across consecutive `LOCK_BUSY` refreshes, and hardcodes `auto_mutate_strategy: false` in backend and UI.
+- **Zero-Secret Dispatch & Read-Only Safety (`SEC-001`, `SEC-002`)**: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are read transiently in RAM from `os.environ` or repo `.env` with `https://` enforcement for non-loopback URLs, stdlib `urllib.request.urlopen` (`<= 0.8s` timeout, zero URL INFO logs), non-blocking `Popen` Windows Toast with secret-scrubbed environment (`_sanitized_toast_env`), and never persisted to DuckDB, `milestone_alerts_sent.json`, `DailySyncReceipt`, or logs. `GET /api/research/status` enforces `Depends(require_session)`, opens DuckDB strictly with `read_only=True` and closes before reading JSON artifacts, allowlists/redacts `summary_json` keys, reports `DATA_GATED` (`detail_status="PENDING_RUN"`) when `n_groups >= 60` without an `S05_CUSUM_MONITOR` run, performs a zero-hold probe on `<warehouse>/locks/warehouse.lock` before opening DuckDB, coalesces concurrent refreshes via single-flight `asyncio.Task` shielded from individual caller cancellation, guards non-finite numbers and nanosecond timestamps, matches `active_generation_id` strictly (`STALE_EXPORT`/`NOT_EXPORTED`), evaluates independent `20`/`25` rolling windows (`DESCRIPTIVE_WARNING`), preserves `_last_ok_snapshot` across consecutive `LOCK_BUSY` refreshes, and hardcodes `auto_mutate_strategy: false` in backend and UI.
 - **Timer-Free Frontend Drawer (`SLOP-002`)**: `ResearchPanel.tsx` fetches on panel open and explicit `Refresh` click via `AbortController` cleanup with zero `setInterval` or `setTimeout` polling loops.

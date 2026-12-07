@@ -502,4 +502,43 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
       "research-badge--red",
     );
   });
+
+  it("formats extreme out-of-range timestamps safely as Invalid without throwing RangeError", async () => {
+    /**
+     * Contract: Out-of-range numeric timestamps render "Invalid" instead of throwing RangeError in toISOString().
+     * Defect caught: Nanosecond or huge timestamp crashing ResearchPanel render tree.
+     */
+    const base = makeResearchPayload();
+    const payload = makeResearchPayload({
+      heartbeat: {
+        ...base.heartbeat,
+        last_daily_sync_utc: 1e20,
+      },
+      campaign: {
+        ...base.campaign,
+        milestone_alerts_sent: {
+          S01_READY: {
+            milestone: "S01_READY",
+            sent_at_utc: 1e20,
+            channels: { telegram: { status: "SENT" } },
+          },
+        },
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => payload,
+      }),
+    );
+
+    render(<ResearchPanel isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("milestone-sent-badge-S01_READY")).toBeDefined();
+    });
+    expect(screen.getByTestId("milestone-sent-badge-S01_READY").textContent).toContain("Invalid");
+  });
 });

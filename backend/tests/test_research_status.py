@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -952,3 +953,151 @@ async def test_nanosecond_timestamp_dedup_mode_isolation_and_recursive_redaction
         assert data["campaign"]["wins"] == 14
         assert data["campaign"]["losses"] == 16
         assert data["campaign"]["rolls_completed"] == 1
+
+
+async def test_single_flight_caller_cancellation_does_not_abort_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Cancelling one caller awaiting a shared refresh never cancels sibling callers.
+    Defect caught: Attaching single-flight refresh to first caller coroutine causing sibling cancel.
+    """
+    wh_dir = tmp_path / "shield_wh"
+    _seed_full_warehouse(wh_dir, clean_count=30)
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=20.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+
+    orig_extract = svc._extract_duckdb_rows
+    started = threading.Event()
+    release = threading.Event()
+    extract_calls = 0
+
+    def slow_extract(w_dir: Path, d_path: Path) -> dict[str, Any]:
+        nonlocal extract_calls
+        extract_calls += 1
+        started.set()
+        release.wait(timeout=2.0)
+        return orig_extract(w_dir, d_path)
+
+    monkeypatch.setattr(svc, "_extract_duckdb_rows", slow_extract)
+
+    t1 = asyncio.create_task(svc.get_status(force_refresh=True))
+    t2 = asyncio.create_task(svc.get_status(force_refresh=True))
+    while not started.is_set():
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.01)
+
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    release.set()
+    res2 = await t2
+    assert extract_calls == 1
+    assert res2["campaign"]["n_groups"] == 30
+
+
+async def test_zero_hold_warehouse_lock_probe_does_not_hold_lock_across_duckdb_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Zero-hold lock probe frees warehouse.lock before duckdb.connect or stops if held.
+    Defect caught: Holding warehouse.lock across DuckDB open blocking writer locks or deadlock.
+    """
+    wh_dir = tmp_path / "probe_wh"
+    _seed_full_warehouse(wh_dir, clean_count=30)
+    lock_file = wh_dir / "locks" / "warehouse.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_bytes(b"0")
+
+    real_duckdb = duckdb
+    connect_calls: list[bool] = []
+
+    class ProbeCheckDuckDb:
+        @staticmethod
+        def connect(path: str, *, read_only: bool = False, **kwargs: Any) -> Any:
+            connect_calls.append(read_only)
+            fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                if os.name == "nt":
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+            return real_duckdb.connect(path, read_only=read_only, **kwargs)
+
+    monkeypatch.setattr(rs_mod, "_duckdb_mod", ProbeCheckDuckDb)
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+    ok_res = await svc.get_status(force_refresh=True)
+    assert ok_res["heartbeat"]["warehouse_status"] == "OK"
+    assert connect_calls == [True]
+
+    # When writer holds exclusive lock, probe returns LOCK_BUSY without calling duckdb.connect
+    connect_calls.clear()
+    writer_fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            os.lseek(writer_fd, 0, os.SEEK_SET)
+            msvcrt.locking(writer_fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(writer_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy_res = await svc.get_status(force_refresh=True)
+        assert busy_res["heartbeat"]["warehouse_status"] == "LOCK_BUSY"
+        assert connect_calls == []
+    finally:
+        if os.name == "nt":
+            os.lseek(writer_fd, 0, os.SEEK_SET)
+            msvcrt.locking(writer_fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(writer_fd, fcntl.LOCK_UN)
+        os.close(writer_fd)
+
+
+async def test_scope_derivation_ignores_inspected_oct_dec_and_filters_live_mode(
+    tmp_path: Path,
+) -> None:
+    """Contract: Scope derivation skips INSPECTED_OCT_DEC_2026 and main query filters scope.
+    Defect caught: Oct-Dec 2026 rows hijacking (provider, live_mode) or live rows leaking into sim.
+    """
+    wh_dir = tmp_path / "scope_wh"
+    duckdb_path = _seed_full_warehouse(wh_dir, clean_count=30, include_oct_dec_count=0)
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        oct_ts = int(datetime(2026, 11, 15, 10, 0, tzinfo=NY_TZ).timestamp())
+        jan_ts = int(datetime(2027, 1, 20, 10, 0, tzinfo=NY_TZ).timestamp())
+        conn.execute(
+            "INSERT INTO action_outcomes VALUES "
+            "('camp_bt7h_oos_2027q1', 'run_0', 'oct_other', 'CHAMPION_PURE_135M', "
+            "'other', TRUE, ?, 'FILLED', 50.0, ?), "
+            "('camp_bt7h_oos_2027q1', 'run_live', 'live_1', 'CHAMPION_PURE_135M', "
+            "'topstepx', TRUE, ?, 'FILLED', 50.0, ?)",
+            [oct_ts, oct_ts, jan_ts, jan_ts],
+        )
+    finally:
+        conn.close()
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+    )
+    svc = rs_mod.ResearchStatusService(settings)
+    res = await svc.get_status(force_refresh=True)
+    assert res["campaign"]["n_groups"] == 30
+    assert res["campaign"]["rolls_completed"] == 1

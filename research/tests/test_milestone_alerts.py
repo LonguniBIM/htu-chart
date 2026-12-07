@@ -8,6 +8,7 @@ import math
 import sqlite3
 import subprocess
 import threading
+import time
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -622,12 +623,17 @@ def test_stage_budget_and_nonblocking_toast_dispatched_async(
         assert toast_res.status == "DISPATCHED_ASYNC"
         assert len(popen_calls) == 1
 
-    # Stage budget exhausted -> Telegram deferred with TIMEOUT_BUDGET_EXCEEDED
-    res = evaluate_and_dispatch_milestone_alerts(
+    # Inner channel budget exhausted -> Telegram deferred with TIMEOUT_BUDGET_EXCEEDED
+    now_mono = time.monotonic()
+    res = ma._run_milestone_alerts_inner(
         cfg,
+        t0=now_mono,
+        deadline=now_mono + 0.01,
         env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=None,
         toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "DISPATCHED_ASYNC", "ok"),
-        stage_budget_sec=0.01,
+        ts=1800000000,
+        lock_timeout_sec=0.2,
     )
     assert res.dispatches[0]["channels"]["telegram"]["status"] == "TIMEOUT_BUDGET_EXCEEDED"
     assert res.dispatches[0]["channels"]["windows_toast"]["status"] == "DISPATCHED_ASYNC"
@@ -706,3 +712,192 @@ def test_duplicate_opportunity_nan_pnl_and_live_mode_rollover_isolation(tmp_path
     assert progress.losses == 16
     assert progress.rolls_completed == 0
     assert math.isfinite(progress.wins)
+
+
+def test_scope_derivation_ignores_inspected_oct_dec_and_filters_live_mode(tmp_path: Path) -> None:
+    """Contract: Campaign (provider, live_mode) derivation ignores INSPECTED_OCT_DEC_2026 and main query filters to derived scope.
+    Defect caught: Oct-Dec 2026 row with another provider/live_mode hijacking scope or live_mode=True rows leaking into sim counts.
+    """
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    roll_ts = int(datetime(2027, 2, 10, 10, 0, tzinfo=UTC).timestamp())
+    _seed_campaign_duckdb(cfg, outcomes=outcomes, rollovers=[("MES", 1, roll_ts, "COMMITTED")])
+
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        oct_ts = int(datetime(2026, 11, 15, 10, 0, tzinfo=NY_TZ).timestamp())
+        jan_ts = int(datetime(2027, 1, 20, 10, 0, tzinfo=NY_TZ).timestamp())
+        conn.execute(
+            """
+            INSERT INTO action_outcomes (
+                campaign_id, run_id, opportunity_id, event_id, policy_id, policy_spec_sha256,
+                profile_id, provider, live_mode, contract_id, timeframe, source_kind,
+                root_symbol, entry_timeframe, rr_target, trade_direction, anchor_policy,
+                decision_time_utc, order_eligible_utc, processing_delay_sec,
+                effective_flatten_utc, sizing_ref_price, modeled_entry_fill, modeled_sl_price,
+                sl_ticks, modeled_fill_to_stop_ticks, one_c_modeled_risk_dollars, qty,
+                initial_modeled_risk_dollars, net_pnl_dollars, net_r_deployed,
+                outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc
+            )
+            VALUES
+                ('camp_bt7h_oos_2027q1', 'run_0', 'opp_oct_other', 'evt_oct', 'CHAMPION_PURE_135M', 'policy_sha',
+                 'topstep_50k', 'other', TRUE, 'CON.F.US.MES.Z26', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 50.0, 1.0, 'FILLED', 'TARGET', FALSE, ?),
+                ('camp_bt7h_oos_2027q1', 'run_live', 'opp_live_1', 'evt_live', 'CHAMPION_PURE_135M', 'policy_sha',
+                 'topstep_50k', 'topstepx', TRUE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                 2.0, 'LONG', 'WICK', ?, ?, 0, ?, 6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0,
+                 50.0, 1.0, 'FILLED', 'TARGET', FALSE, ?)
+            """,
+            [oct_ts, oct_ts, oct_ts + 3600, oct_ts, jan_ts, jan_ts, jan_ts + 3600, jan_ts],
+        )
+        conn.execute(
+            """
+            INSERT INTO contract_rollover_ledger (
+                provider, live_mode, root_symbol, timeframe, source_kind, roll_seq, revision_seq,
+                old_contract_id, new_contract_id, roll_decision_utc, ledger_available_at_utc,
+                roll_status, missing_overlap_policy, policy_version, pre_roll_buffer_sec, reason
+            )
+            VALUES ('topstepx', TRUE, 'MES', '1m', 'native', 2, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'live')
+            """,
+            [roll_ts + 100, roll_ts + 100],
+        )
+    finally:
+        conn.close()
+
+    progress = ma.compute_clean_oos_progress(cfg.duckdb_path)
+    assert progress is not None
+    assert progress.n_groups == 30
+    assert progress.rolls_completed == 1
+
+
+def test_failed_or_unconfigured_claim_sets_delivered_false_and_retries_later(tmp_path: Path) -> None:
+    """Contract: Unconfigured/failed dispatches persist delivered=False and retry on later runs until delivered=True, then suppress.
+    Defect caught: Permanently suppressing an alert after a transient failure or unconfigured channel skips all delivery.
+    """
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    r1 = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={},
+        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SKIPPED_UNSUPPORTED", "non-windows"),
+    )
+    assert r1.status == "DISPATCH_ERROR"
+    ledger_path = cfg.ops_dir / "milestone_alerts_sent.json"
+    ledger1 = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger1["campaigns"]["camp_bt7h_oos_2027q1"]["S01_READY"]["delivered"] is False
+
+    tg_calls: list[str] = []
+
+    def tg_sender(_tok: str, _chat: str, text: str, _url: str) -> ChannelDispatchOutcome:
+        tg_calls.append(text)
+        return ChannelDispatchOutcome("telegram", "SENT", "ok")
+
+    r2 = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=tg_sender,
+        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SKIPPED_UNSUPPORTED", "non-windows"),
+    )
+    assert r2.status == "ALERTED"
+    assert r2.triggered_milestones == ("S01_READY",)
+    assert len(tg_calls) == 1
+    ledger2 = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger2["campaigns"]["camp_bt7h_oos_2027q1"]["S01_READY"]["delivered"] is True
+
+    r3 = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=tg_sender,
+        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SKIPPED_UNSUPPORTED", "non-windows"),
+    )
+    assert r3.status == "NO_NEW_MILESTONES"
+    assert len(tg_calls) == 1
+
+
+def test_whole_stage_budget_enforced_across_slow_duckdb_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Whole milestone stage enforces stage_budget_sec across DuckDB read + dispatch.
+    Defect caught: Slow DuckDB read bypassing the 0.85s stage budget and delaying daily_sync.
+    """
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    release = threading.Event()
+
+    def slow_progress(*_args: object, **_kwargs: object) -> None:
+        release.wait(timeout=1.5)
+        return None
+
+    monkeypatch.setattr(ma, "compute_clean_oos_progress", slow_progress)
+    t0 = time.monotonic()
+    res = evaluate_and_dispatch_milestone_alerts(cfg, stage_budget_sec=0.15)
+    elapsed = time.monotonic() - t0
+    release.set()
+
+    assert res.status == "TIMEOUT_BUDGET_EXCEEDED"
+    assert elapsed < 0.6
+
+
+def test_nanosecond_decision_time_utc_skipped_cleanly_without_read_error(tmp_path: Path) -> None:
+    """Contract: Out-of-bounds/nanosecond decision_time_utc returns None in globex_trading_date and is skipped cleanly.
+    Defect caught: OverflowError/OSError on nanosecond timestamp causing READ_ERROR across the entire campaign.
+    """
+    assert globex_trading_date(1_800_000_000_000_000_000) is None
+    assert globex_trading_date(-10) is None
+
+    cfg = _make_cfg(tmp_path)
+    outcomes = _build_clean_outcomes(30, start_day=date(2027, 1, 5), day_step=2, wins_count=15)
+    _seed_campaign_duckdb(cfg, outcomes=outcomes)
+
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        conn.execute(
+            """
+            INSERT INTO action_outcomes (
+                campaign_id, run_id, opportunity_id, event_id, policy_id, policy_spec_sha256,
+                profile_id, provider, live_mode, contract_id, timeframe, source_kind,
+                root_symbol, entry_timeframe, rr_target, trade_direction, anchor_policy,
+                decision_time_utc, order_eligible_utc, processing_delay_sec,
+                effective_flatten_utc, sizing_ref_price, modeled_entry_fill, modeled_sl_price,
+                sl_ticks, modeled_fill_to_stop_ticks, one_c_modeled_risk_dollars, qty,
+                initial_modeled_risk_dollars, net_pnl_dollars, net_r_deployed,
+                outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc
+            )
+            VALUES (
+                'camp_bt7h_oos_2027q1', 'run_1', 'opp_ns_bad', 'evt_ns', 'CHAMPION_PURE_135M', 'policy_sha',
+                'topstep_50k', 'topstepx', FALSE, 'CON.F.US.MES.H27', '135m', 'native', 'MES', '135m',
+                2.0, 'LONG', 'WICK', 1800000000000000000, 1800000000000000000, 0, 1800000000000000000,
+                6000.0, 6000.0, 5995.0, 20, 20, 250.0, 1, 250.0, 10.0, 1.0, 'FILLED', 'TARGET', FALSE, 1800000000
+            )
+            """
+        )
+    finally:
+        conn.close()
+
+    progress = ma.compute_clean_oos_progress(cfg.duckdb_path)
+    assert progress is not None
+    assert progress.n_groups == 30
+
+
+def test_toast_subprocess_env_scrubs_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Contract: Windows Toast Popen child environment scrubs bot tokens, API keys, and *_SECRET env vars.
+    Defect caught: Leaking Telegram or TopstepX credentials into spawned PowerShell toast subprocesses.
+    """
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot_secret_value")
+    monkeypatch.setenv("TOPSTEPX_API_KEY", "topstep_secret_value")
+    monkeypatch.setenv("CUSTOM_SECRET", "other_secret_value")
+    monkeypatch.setenv("NON_SENSITIVE_VAR", "keep_me")
+
+    clean_env = ma._sanitized_toast_env("Alert Title", "Alert Body")
+    assert "TELEGRAM_BOT_TOKEN" not in clean_env
+    assert "TOPSTEPX_API_KEY" not in clean_env
+    assert "CUSTOM_SECRET" not in clean_env
+    assert clean_env["NON_SENSITIVE_VAR"] == "keep_me"
+    assert clean_env["BT7H_TOAST_TITLE"] == "Alert Title"
+    assert clean_env["BT7H_TOAST_BODY"] == "Alert Body"

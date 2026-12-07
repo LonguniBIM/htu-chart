@@ -19,7 +19,11 @@ function formatUtcTimestamp(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec) || sec <= 0) {
     return "—";
   }
-  return new Date(sec * 1000).toISOString().replace(".000Z", "Z");
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) {
+    return "Invalid";
+  }
+  return d.toISOString().replace(".000Z", "Z");
 }
 
 function formatSignedUsd(value: number | null | undefined): string {
