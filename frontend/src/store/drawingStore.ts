@@ -170,6 +170,18 @@ function reconcileSelectedId(
 const loadControllers = new Map<string, AbortController>();
 const mutationControllers = new Set<AbortController>();
 const mutationQueues = new Map<string, Promise<void>>();
+let templateMutationQueue: Promise<void> = Promise.resolve();
+let templateEpoch = 0;
+
+function enqueueTemplateMutation<T>(task: () => Promise<T>): Promise<T> {
+  const previous = templateMutationQueue;
+  const resultPromise = previous.then(task, task);
+  templateMutationQueue = resultPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  return resultPromise;
+}
 
 function enqueueScopeMutation<T>(scopeKey: string, task: () => Promise<T>): Promise<T> {
   const previous = mutationQueues.get(scopeKey) ?? Promise.resolve();
@@ -260,6 +272,36 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
           [key]: nextSelected,
         },
       };
+    });
+  };
+
+  const runSerializedTemplateMutation = <R, T>(
+    fallback: T,
+    apiCall: () => Promise<R>,
+    onSuccess: (result: R) => T,
+  ): Promise<T> => {
+    const requestEpoch = get().sessionEpoch;
+    templateEpoch += 1;
+    return enqueueTemplateMutation(async () => {
+      if (get().sessionEpoch !== requestEpoch) {
+        return fallback;
+      }
+      try {
+        const result = await apiCall();
+        if (get().sessionEpoch !== requestEpoch) {
+          return fallback;
+        }
+        templateEpoch += 1;
+        return onSuccess(result);
+      } catch (err) {
+        if (get().sessionEpoch !== requestEpoch) {
+          return fallback;
+        }
+        if (isAuthError(err)) {
+          get().authErrorHandler?.(err.status, err.detail);
+        }
+        return fallback;
+      }
     });
   };
 
@@ -477,10 +519,14 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
 
     loadTemplates: async () => {
       const requestEpoch = get().sessionEpoch;
+      const startTemplateEpoch = templateEpoch;
       try {
         const response = await fetchDrawingTemplates();
         if (get().sessionEpoch !== requestEpoch) {
           return [];
+        }
+        if (templateEpoch !== startTemplateEpoch) {
+          return get().templates;
         }
         const templates = Array.isArray(response.templates) ? response.templates : [];
         set({ templates, templatesLoaded: true });
@@ -496,94 +542,64 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
       }
     },
 
-    saveTemplate: async (input) => {
-      const requestEpoch = get().sessionEpoch;
-      try {
-        const response = await saveDrawingTemplate(input);
-        if (get().sessionEpoch !== requestEpoch) {
-          return null;
-        }
-        const saved = response.template;
-        set((state) => {
-          const filtered = state.templates.filter(
-            (t) =>
-              t.id !== saved.id &&
-              !(t.drawing_type === saved.drawing_type && t.name === saved.name),
-          );
-          const next = [...filtered, saved].sort((a, b) => a.name.localeCompare(b.name));
-          return { templates: next, templatesLoaded: true };
-        });
-        return saved;
-      } catch (err) {
-        if (get().sessionEpoch !== requestEpoch) {
-          return null;
-        }
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          get().authErrorHandler?.(err.status, err.detail);
-        }
-        return null;
-      }
-    },
-
-    removeTemplate: async (templateId) => {
-      const requestEpoch = get().sessionEpoch;
-      try {
-        await deleteDrawingTemplate(templateId);
-        if (get().sessionEpoch !== requestEpoch) {
-          return false;
-        }
-        set((state) => ({
-          templates: state.templates.filter((t) => t.id !== templateId),
-        }));
-        return true;
-      } catch (err) {
-        if (get().sessionEpoch !== requestEpoch) {
-          return false;
-        }
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          get().authErrorHandler?.(err.status, err.detail);
-        }
-        return false;
-      }
-    },
-
-    setDefaultTemplate: async (templateId, isDefault = true) => {
-      const requestEpoch = get().sessionEpoch;
-      try {
-        const response = await setDefaultDrawingTemplate(templateId, isDefault);
-        if (get().sessionEpoch !== requestEpoch) {
-          return null;
-        }
-        const saved = response.template;
-        set((state) => {
-          let found = false;
-          const next = state.templates.map((item) => {
-            if (item.id === saved.id) {
-              found = true;
-              return saved;
-            }
-            if (saved.is_default === true && item.drawing_type === saved.drawing_type) {
-              return { ...item, is_default: false };
-            }
-            return item;
+    saveTemplate: (input) =>
+      runSerializedTemplateMutation(
+        null,
+        () => saveDrawingTemplate(input),
+        (response) => {
+          const saved = response.template;
+          set((state) => {
+            const filtered = state.templates.filter(
+              (t) =>
+                t.id !== saved.id &&
+                !(t.drawing_type === saved.drawing_type && t.name === saved.name),
+            );
+            const next = [...filtered, saved].sort((a, b) => a.name.localeCompare(b.name));
+            return { templates: next, templatesLoaded: true };
           });
-          if (!found) {
-            next.push(saved);
-            next.sort((a, b) => a.name.localeCompare(b.name));
-          }
-          return { templates: next, templatesLoaded: true };
-        });
-        return saved;
-      } catch (err) {
-        if (get().sessionEpoch !== requestEpoch) {
-          return null;
-        }
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          get().authErrorHandler?.(err.status, err.detail);
-        }
-        return null;
-      }
-    },
+          return saved;
+        },
+      ),
+
+    removeTemplate: (templateId) =>
+      runSerializedTemplateMutation(
+        false,
+        () => deleteDrawingTemplate(templateId),
+        () => {
+          set((state) => ({
+            templates: state.templates.filter((t) => t.id !== templateId),
+          }));
+          return true;
+        },
+      ),
+
+    setDefaultTemplate: (templateId, isDefault = true) =>
+      runSerializedTemplateMutation(
+        null,
+        () => setDefaultDrawingTemplate(templateId, isDefault),
+        (response) => {
+          const saved = response.template;
+          set((state) => {
+            let found = false;
+            const next = state.templates.map((item) => {
+              if (item.id === saved.id) {
+                found = true;
+                return saved;
+              }
+              if (saved.is_default === true && item.drawing_type === saved.drawing_type) {
+                return { ...item, is_default: false };
+              }
+              return item;
+            });
+            if (!found) {
+              next.push(saved);
+              next.sort((a, b) => a.name.localeCompare(b.name));
+            }
+            return { templates: next, templatesLoaded: true };
+          });
+          return saved;
+        },
+      ),
 
     loadScope: async (target) => {
       const norm = normalizeScope(target);
@@ -774,6 +790,7 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
 
     reset: () => {
       abortAllControllers();
+      templateEpoch += 1;
       set((state) => ({
         activeTool: "cursor",
         magnetEnabled: false,

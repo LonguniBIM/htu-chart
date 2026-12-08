@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -342,7 +343,11 @@ async def test_set_default_drawing_template_atomicity_cross_type_unset_overwrite
         listed_after_unset = (
             await client.get("/api/drawings/templates?drawing_type=vline")
         ).json()["templates"]
-        assert all(not item["is_default"] for item in listed_after_unset)
+        assert len(listed_after_unset) == 2
+        assert {item["id"]: item["is_default"] for item in listed_after_unset} == {
+            vline_a["id"]: False,
+            vline_b["id"]: False,
+        }
 
         # Delete active default trendline C -> cleanly removed, zero defaults left
         del_c = await client.delete(
@@ -428,10 +433,10 @@ async def test_legacy_drawing_templates_migration_and_partial_unique_index(
 
         # Simulate SQLite failure on the second UPDATE inside set_default_drawing_template
         raw_conn.execute(
-            f"""
+            """
             CREATE TRIGGER fail_second_default
             BEFORE UPDATE ON drawing_templates
-            WHEN NEW.id = '{second.id}' AND NEW.is_default = 1
+            WHEN NEW.id != 'tpl-legacy-1' AND NEW.is_default = 1
             BEGIN
                 SELECT RAISE(ABORT, 'simulated failure');
             END;
@@ -452,6 +457,76 @@ async def test_legacy_drawing_templates_migration_and_partial_unique_index(
         assert after_fail[second.id].is_default is False
     finally:
         store_rollback.close()
+
+    # Rollback when target row disappears before target UPDATE (cur.rowcount == 0)
+    # and when deserialization fails before commit (_row_to_drawing_template raises)
+    raw_conn2 = sqlite3.connect(str(db_path))
+    try:
+        raw_conn2.execute("DROP TRIGGER IF EXISTS fail_second_default")
+        raw_conn2.execute(
+            """
+            CREATE TRIGGER vanish_before_target_update
+            BEFORE UPDATE ON drawing_templates
+            WHEN NEW.id != 'tpl-legacy-1' AND NEW.is_default = 1
+            BEGIN
+                DELETE FROM drawing_templates WHERE id = OLD.id;
+            END;
+            """
+        )
+        raw_conn2.commit()
+    finally:
+        raw_conn2.close()
+
+    store_edge = SqliteStore(db_path)
+    try:
+        store_edge.initialize()
+        vanished_res = await store_edge.set_default_drawing_template(second.id, is_default=True)
+        assert vanished_res is None
+        after_vanish = {t.id: t for t in await store_edge.list_drawing_templates()}
+        assert after_vanish["tpl-legacy-1"].is_default is True
+        assert after_vanish[second.id].is_default is False
+    finally:
+        store_edge.close()
+
+    # Corrupt style_json on second so _row_to_drawing_template fails after UPDATE, before commit
+    raw_conn3 = sqlite3.connect(str(db_path))
+    try:
+        raw_conn3.execute("DROP TRIGGER IF EXISTS vanish_before_target_update")
+        raw_conn3.execute(
+            "UPDATE drawing_templates SET style_json = '{bad-json' WHERE id = ?",
+            (second.id,),
+        )
+        raw_conn3.commit()
+    finally:
+        raw_conn3.close()
+
+    store_corrupt = SqliteStore(db_path)
+    try:
+        store_corrupt.initialize()
+        with pytest.raises(json.JSONDecodeError):
+            await store_corrupt.set_default_drawing_template(second.id, is_default=True)
+    finally:
+        store_corrupt.close()
+
+    # Restore valid JSON on second and verify tpl-legacy-1 stayed default (rolled back!)
+    raw_conn4 = sqlite3.connect(str(db_path))
+    try:
+        row_legacy = raw_conn4.execute(
+            "SELECT is_default FROM drawing_templates WHERE id = 'tpl-legacy-1'"
+        ).fetchone()
+        row_second = raw_conn4.execute(
+            "SELECT is_default FROM drawing_templates WHERE id = ?",
+            (second.id,),
+        ).fetchone()
+        assert row_legacy is not None and int(row_legacy[0]) == 1
+        assert row_second is not None and int(row_second[0]) == 0
+        raw_conn4.execute(
+            "UPDATE drawing_templates SET style_json = ? WHERE id = ?",
+            ('{"color":"#22c55e"}', second.id),
+        )
+        raw_conn4.commit()
+    finally:
+        raw_conn4.close()
 
     # Repeated startup on already-migrated DB is idempotent
     reopened = SqliteStore(db_path)

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DrawingTemplateRecord } from "../api/types";
 import { DrawingContextMenu, DrawingSettingsDialog } from "./DrawingContextMenu";
 import { DrawingObjectToolbar } from "./DrawingObjectToolbar";
 import type { DrawingRecord } from "./types";
@@ -728,5 +730,51 @@ describe("TradingView-style Selected Drawing Toolbar, Context Menu & Settings Di
     fireEvent.click(screen.getByRole("button", { name: "Unset default template PSH_D" }));
     expect(onSettingsSetDefault).toHaveBeenCalledWith("tpl-tl-default", false);
     expect(screen.getByRole("dialog", { name: "Drawing templates" })).toBeTruthy();
+    cleanup();
+
+    // Stateful wrapper verifies visual star flip (☆ -> ★) and single-default update while menu stays open
+    function StatefulToolbarWrapper() {
+      const [tpls, setTpls] = useState<DrawingTemplateRecord[]>([defaultTpl, nonDefaultTpl]);
+      return (
+        <DrawingObjectToolbar
+          drawing={makeDrawing()}
+          scope={scope}
+          mutating={false}
+          templates={tpls}
+          onSetDefaultTemplate={(templateId, nextDefault) => {
+            setTpls((prev) =>
+              prev.map((item) => {
+                if (item.id === templateId) {
+                  return { ...item, is_default: nextDefault };
+                }
+                if (nextDefault && item.drawing_type === "trendline") {
+                  return { ...item, is_default: false };
+                }
+                return item;
+              }),
+            );
+          }}
+          onUpdateStyle={vi.fn()}
+          onUpdateMetadata={vi.fn()}
+          onToggleLock={vi.fn()}
+          onDelete={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onToggleMoreMenu={vi.fn()}
+        />
+      );
+    }
+
+    render(<StatefulToolbarWrapper />);
+    fireEvent.click(screen.getByRole("button", { name: "Drawing templates" }));
+    fireEvent.click(screen.getByRole("button", { name: "Set template NY_Low as default" }));
+
+    expect(screen.getByRole("dialog", { name: "Drawing templates picker" })).toBeTruthy();
+    const nyStarAfter = screen.getByRole("button", { name: "Unset default template NY_Low" });
+    const pshStarAfter = screen.getByRole("button", { name: "Set template PSH_D as default" });
+    expect(nyStarAfter.textContent).toBe("★");
+    expect(nyStarAfter.getAttribute("aria-pressed")).toBe("true");
+    expect(nyStarAfter.className).toContain("drawing-template-row__default--active");
+    expect(pshStarAfter.textContent).toBe("☆");
+    expect(pshStarAfter.getAttribute("aria-pressed")).toBe("false");
   });
 });

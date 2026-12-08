@@ -4551,6 +4551,8 @@ class SqliteStore:
         with self._lock:
             conn = self._ensure_conn_locked()
             try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     """
                     SELECT id, drawing_type
@@ -4560,6 +4562,8 @@ class SqliteStore:
                     (clean_id,),
                 ).fetchone()
                 if existing is None:
+                    if conn.in_transaction:
+                        conn.rollback()
                     return None
                 drawing_type = str(existing["drawing_type"])
                 if is_default:
@@ -4571,7 +4575,7 @@ class SqliteStore:
                         """,
                         (drawing_type, clean_id),
                     )
-                conn.execute(
+                cur = conn.execute(
                     """
                     UPDATE drawing_templates
                     SET is_default = ?, updated_at_utc = ?
@@ -4579,6 +4583,10 @@ class SqliteStore:
                     """,
                     (1 if is_default else 0, now_ts, clean_id),
                 )
+                if cur.rowcount == 0:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    return None
                 updated_row = conn.execute(
                     """
                     SELECT
@@ -4589,10 +4597,13 @@ class SqliteStore:
                     """,
                     (clean_id,),
                 ).fetchone()
-                conn.commit()
                 if updated_row is None:
+                    if conn.in_transaction:
+                        conn.rollback()
                     return None
-                return self._row_to_drawing_template(updated_row)
+                record = self._row_to_drawing_template(updated_row)
+                conn.commit()
+                return record
             except BaseException:
                 if conn.in_transaction:
                     conn.rollback()
