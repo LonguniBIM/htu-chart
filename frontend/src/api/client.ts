@@ -573,6 +573,24 @@ export async function deleteDrawingTemplate(
   );
 }
 
+export async function setDefaultDrawingTemplate(
+  templateId: string,
+  isDefault = true,
+  signal?: AbortSignal,
+): Promise<{ template: DrawingTemplateRecord }> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: { is_default: isDefault },
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<{ template: DrawingTemplateRecord }>(
+    `/api/drawings/templates/${encodeURIComponent(templateId)}/default`,
+    opts,
+  );
+}
+
 export async function fetchBacktestStrategies(
   signal?: AbortSignal,
 ): Promise<BacktestStrategiesResponse> {

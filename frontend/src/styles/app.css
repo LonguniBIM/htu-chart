@@ -1778,6 +1778,26 @@ body,
   cursor: pointer;
 }
 
+.drawing-template-row__default {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.drawing-template-row__default:hover:not(:disabled) {
+  background: rgba(250, 204, 21, 0.16);
+  color: #fde047;
+}
+
+.drawing-template-row__default--active {
+  color: #facc15;
+}
+
 .drawing-template-row__delete {
   border: none;
   background: transparent;

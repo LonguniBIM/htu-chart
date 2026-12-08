@@ -504,4 +504,116 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       rev2Drawing,
     );
   });
+
+  it("sets and unsets default drawing template per drawing_type and enforces sessionEpoch + authErrorHandler guards", async () => {
+    /**
+     * Contract: setDefaultTemplate sends POST /api/drawings/templates/{id}/default with
+     * { is_default } + CSRF token, atomically clears is_default on sibling templates of the same
+     * drawing_type without affecting other types, ignores stale settlements across reset(), and
+     * invokes authErrorHandler on active-epoch 401/403.
+     * Defect caught: Multiple defaults per type in store state, cross-type clobbering, or
+     * stale response overwriting post-reset session state.
+     */
+    const authErrors: Array<{ status: number; detail: string }> = [];
+    useDrawingStore.getState().setAuthErrorHandler((status, detail) => {
+      authErrors.push({ status, detail });
+    });
+
+    const vlineA = {
+      id: "tpl-vl-a",
+      name: "VLine_A",
+      drawing_type: "vline" as const,
+      style: { color: "#38bdf8" },
+      metadata: { label: "A" },
+      is_default: true,
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    const vlineB = {
+      id: "tpl-vl-b",
+      name: "VLine_B",
+      drawing_type: "vline" as const,
+      style: { color: "#f59e0b" },
+      metadata: { label: "B" },
+      is_default: false,
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    const trendC = {
+      id: "tpl-tl-c",
+      name: "TL_C",
+      drawing_type: "trendline" as const,
+      style: { color: "#22c55e" },
+      metadata: { label: "C" },
+      is_default: true,
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    useDrawingStore.setState({
+      templates: [vlineA, vlineB, trendC],
+      templatesLoaded: true,
+    });
+
+    const recordedRequests: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+    let resolveStale!: (res: Response) => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      recordedRequests.push({ url, headers, body });
+
+      if (url === "/api/auth/login") {
+        return jsonResponse(200, { authenticated: true, csrf_token: "csrf-tpl-secret" });
+      }
+      if (url === "/api/drawings/templates/tpl-vl-b/default") {
+        const wantDefault = (body as { is_default: boolean }).is_default;
+        return jsonResponse(200, {
+          template: { ...vlineB, is_default: wantDefault, updated_at_utc: 1700000100 },
+        });
+      }
+      if (url === "/api/drawings/templates/tpl-vl-a/default") {
+        return new Promise<Response>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      if (url === "/api/drawings/templates/tpl-tl-c/default") {
+        return jsonResponse(401, { detail: "Template auth expired" });
+      }
+      return jsonResponse(500, { detail: `Unexpected ${url}` });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await login("pw");
+
+    // 1. Replace default vlineA -> vlineB; trendC remains default
+    const setRes = await useDrawingStore.getState().setDefaultTemplate("tpl-vl-b", true);
+    expect(setRes?.is_default).toBe(true);
+    expect(recordedRequests[1]!.headers["X-CSRF-Token"]).toBe("csrf-tpl-secret");
+    expect(recordedRequests[1]!.body).toEqual({ is_default: true });
+
+    const afterSet = useDrawingStore.getState().templates;
+    expect(afterSet.find((t) => t.id === "tpl-vl-a")?.is_default).toBe(false);
+    expect(afterSet.find((t) => t.id === "tpl-vl-b")?.is_default).toBe(true);
+    expect(afterSet.find((t) => t.id === "tpl-tl-c")?.is_default).toBe(true);
+
+    // 2. Unset default vlineB -> false; trendC remains default
+    const unsetRes = await useDrawingStore.getState().setDefaultTemplate("tpl-vl-b", false);
+    expect(unsetRes?.is_default).toBe(false);
+    const afterUnset = useDrawingStore.getState().templates;
+    expect(afterUnset.find((t) => t.id === "tpl-vl-b")?.is_default).toBe(false);
+    expect(afterUnset.find((t) => t.id === "tpl-tl-c")?.is_default).toBe(true);
+
+    // 3. Stale settlement across reset() must be discarded
+    const stalePromise = useDrawingStore.getState().setDefaultTemplate("tpl-vl-a", true);
+    useDrawingStore.getState().reset();
+    resolveStale(jsonResponse(200, { template: { ...vlineA, is_default: true } }));
+    expect(await stalePromise).toBeNull();
+    expect(useDrawingStore.getState().templates).toEqual([]);
+
+    // 4. Active-epoch 401 triggers authErrorHandler
+    expect(await useDrawingStore.getState().setDefaultTemplate("tpl-tl-c", true)).toBeNull();
+    expect(authErrors).toEqual([{ status: 401, detail: "Template auth expired" }]);
+  });
 });

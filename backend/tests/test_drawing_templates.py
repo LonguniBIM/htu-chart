@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from argon2 import PasswordHasher
 
 from app.config import Settings
 from app.main import create_app
+from app.storage.sqlite_store import SqliteStore
 
 TEST_PASSWORD = "drawing-templates-test-password-123"
 TEST_PASSWORD_HASH = PasswordHasher().hash(TEST_PASSWORD)
@@ -193,3 +195,271 @@ async def test_drawing_templates_auth_csrf_crud_and_symbol_route_isolation(
         )
         assert rect_tpl.status_code == 200
         assert rect_tpl.json()["template"]["drawing_type"] == "rectangle"
+        assert rect_tpl.json()["template"]["is_default"] is False
+
+
+@pytest.mark.asyncio
+async def test_set_default_drawing_template_atomicity_cross_type_unset_overwrite_and_errors(
+    tmp_path: Path,
+) -> None:
+    """
+    Contract:
+    - POST /api/drawings/templates/{id}/default requires session + CSRF, rejects extra fields (422),
+      and returns 404 template_not_found for unknown IDs.
+    - Setting a second template of the same drawing_type atomically unsets the previous default
+      while preserving defaults on other drawing_types.
+    - Unsetting with {"is_default": false} clears default; omitting body defaults to True.
+    - Overwriting an active default via POST /api/drawings/templates preserves is_default=True.
+    - Deleting an active default template leaves the drawing_type with no default.
+    Defect caught: Multiple defaults per drawing_type, cross-type clobbering, upsert resetting
+    is_default=False, or missing auth/CSRF/404 validation.
+    """
+    async with _async_client(tmp_path) as client:
+        # Unauthenticated check
+        unauth = await client.post("/api/drawings/templates/tpl-missing/default")
+        assert unauth.status_code == 401
+
+        csrf_headers = await _login(client)
+
+        # Missing CSRF check
+        no_csrf = await client.post("/api/drawings/templates/tpl-missing/default")
+        assert no_csrf.status_code == 403
+
+        # Missing template -> 404 template_not_found
+        not_found = await client.post(
+            "/api/drawings/templates/tpl-missing/default",
+            headers=csrf_headers,
+        )
+        assert not_found.status_code == 404
+        assert not_found.json()["detail"]["code"] == "template_not_found"
+
+        # Create vline A, vline B, and trendline C
+        vline_a = (
+            await client.post(
+                "/api/drawings/templates",
+                headers=csrf_headers,
+                json={
+                    "name": "VLine_A",
+                    "drawing_type": "vline",
+                    "style": {"color": "#38bdf8", "lineWidth": 2},
+                    "metadata": {"label": "NY Open"},
+                },
+            )
+        ).json()["template"]
+        vline_b = (
+            await client.post(
+                "/api/drawings/templates",
+                headers=csrf_headers,
+                json={
+                    "name": "VLine_B",
+                    "drawing_type": "vline",
+                    "style": {"color": "#f59e0b", "lineStyle": "dashed"},
+                    "metadata": {"label": "London Open"},
+                },
+            )
+        ).json()["template"]
+        tl_c = (
+            await client.post(
+                "/api/drawings/templates",
+                headers=csrf_headers,
+                json={
+                    "name": "TL_C",
+                    "drawing_type": "trendline",
+                    "style": {"color": "#22c55e"},
+                    "metadata": {"label": "Trend C"},
+                },
+            )
+        ).json()["template"]
+
+        # Reject extra fields (ConfigDict(extra="forbid"))
+        extra_resp = await client.post(
+            f"/api/drawings/templates/{vline_a['id']}/default",
+            headers=csrf_headers,
+            json={"is_default": True, "unexpected": 1},
+        )
+        assert extra_resp.status_code == 422
+
+        # Set vline A (no body -> defaults to is_default=True) and trendline C as defaults
+        set_a = await client.post(
+            f"/api/drawings/templates/{vline_a['id']}/default",
+            headers=csrf_headers,
+        )
+        assert set_a.status_code == 200
+        assert set_a.json()["template"]["is_default"] is True
+
+        set_c = await client.post(
+            f"/api/drawings/templates/{tl_c['id']}/default",
+            headers=csrf_headers,
+            json={"is_default": True},
+        )
+        assert set_c.status_code == 200
+        assert set_c.json()["template"]["is_default"] is True
+
+        # Replace vline A -> B; trendline C must remain default
+        set_b = await client.post(
+            f"/api/drawings/templates/{vline_b['id']}/default",
+            headers=csrf_headers,
+            json={"is_default": True},
+        )
+        assert set_b.status_code == 200
+        assert set_b.json()["template"]["is_default"] is True
+
+        listed = (await client.get("/api/drawings/templates")).json()["templates"]
+        by_id = {item["id"]: item for item in listed}
+        assert by_id[vline_a["id"]]["is_default"] is False
+        assert by_id[vline_b["id"]]["is_default"] is True
+        assert by_id[tl_c["id"]]["is_default"] is True
+        vline_defaults = [
+            item for item in listed if item["drawing_type"] == "vline" and item["is_default"]
+        ]
+        assert len(vline_defaults) == 1
+
+        # Overwrite active default vline B -> preserves is_default=True
+        overwritten_b = await client.post(
+            "/api/drawings/templates",
+            headers=csrf_headers,
+            json={
+                "name": "VLine_B",
+                "drawing_type": "vline",
+                "style": {"color": "#a855f7", "lineWidth": 3},
+                "metadata": {"label": "London Open v2"},
+            },
+        )
+        assert overwritten_b.status_code == 200
+        assert overwritten_b.json()["template"]["id"] == vline_b["id"]
+        assert overwritten_b.json()["template"]["is_default"] is True
+        assert overwritten_b.json()["template"]["style"]["color"] == "#a855f7"
+
+        # Unset vline B -> is_default=False
+        unset_b = await client.post(
+            f"/api/drawings/templates/{vline_b['id']}/default",
+            headers=csrf_headers,
+            json={"is_default": False},
+        )
+        assert unset_b.status_code == 200
+        assert unset_b.json()["template"]["is_default"] is False
+
+        listed_after_unset = (
+            await client.get("/api/drawings/templates?drawing_type=vline")
+        ).json()["templates"]
+        assert all(not item["is_default"] for item in listed_after_unset)
+
+        # Delete active default trendline C -> cleanly removed, zero defaults left
+        del_c = await client.delete(
+            f"/api/drawings/templates/{tl_c['id']}",
+            headers=csrf_headers,
+        )
+        assert del_c.status_code == 200
+        listed_tl = (
+            await client.get("/api/drawings/templates?drawing_type=trendline")
+        ).json()["templates"]
+        assert listed_tl == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_drawing_templates_migration_and_partial_unique_index(
+    tmp_path: Path,
+) -> None:
+    """
+    Contract: Legacy SQLite DBs created before is_default are idempotently migrated with
+    is_default INTEGER NOT NULL DEFAULT 0 and partial unique index
+    idx_drawing_templates_single_default, preserving existing rows and enforcing at most one
+    default per drawing_type at the storage layer (with rollback on SQLite error).
+    Defect caught: Missing ALTER TABLE migration, non-idempotent startup crash, or missing
+    storage-level single-default constraint.
+    """
+    db_path = tmp_path / "legacy_templates.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE drawing_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                drawing_type TEXT NOT NULL,
+                style_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at_utc INTEGER NOT NULL,
+                updated_at_utc INTEGER NOT NULL,
+                UNIQUE(drawing_type, name)
+            );
+            INSERT INTO drawing_templates (
+                id, name, drawing_type, style_json, metadata_json, created_at_utc, updated_at_utc
+            ) VALUES (
+                'tpl-legacy-1', 'LegacyHLine', 'hline', '{"color":"#38bdf8"}', '{"label":"Legacy"}',
+                1700000000, 1700000000
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = SqliteStore(db_path)
+    try:
+        # First startup migrates column + index and preserves legacy row with is_default=False
+        store.initialize()
+        templates = await store.list_drawing_templates()
+        assert len(templates) == 1
+        assert templates[0].id == "tpl-legacy-1"
+        assert templates[0].name == "LegacyHLine"
+        assert templates[0].is_default is False
+
+        second = await store.upsert_drawing_template(
+            name="SecondHLine",
+            drawing_type="hline",
+            style={"color": "#22c55e"},
+            metadata={},
+        )
+        marked = await store.set_default_drawing_template("tpl-legacy-1", is_default=True)
+        assert marked is not None and marked.is_default is True
+    finally:
+        store.close()
+
+    # Storage-layer partial unique index prevents 2 defaults of same drawing_type
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            raw_conn.execute(
+                "UPDATE drawing_templates SET is_default = 1 WHERE id = ?",
+                (second.id,),
+            )
+        raw_conn.rollback()
+
+        # Simulate SQLite failure on the second UPDATE inside set_default_drawing_template
+        raw_conn.execute(
+            f"""
+            CREATE TRIGGER fail_second_default
+            BEFORE UPDATE ON drawing_templates
+            WHEN NEW.id = '{second.id}' AND NEW.is_default = 1
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated failure');
+            END;
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    # Rollback on failure must keep tpl-legacy-1 as default (not unset both!)
+    store_rollback = SqliteStore(db_path)
+    try:
+        store_rollback.initialize()
+        with pytest.raises(sqlite3.DatabaseError, match="simulated failure"):
+            await store_rollback.set_default_drawing_template(second.id, is_default=True)
+        after_fail = {t.id: t for t in await store_rollback.list_drawing_templates()}
+        assert after_fail["tpl-legacy-1"].is_default is True
+        assert after_fail[second.id].is_default is False
+    finally:
+        store_rollback.close()
+
+    # Repeated startup on already-migrated DB is idempotent
+    reopened = SqliteStore(db_path)
+    try:
+        reopened.initialize()
+        reloaded = await reopened.list_drawing_templates()
+        by_id = {item.id: item for item in reloaded}
+        assert by_id["tpl-legacy-1"].is_default is True
+        assert by_id[second.id].is_default is False
+    finally:
+        reopened.close()

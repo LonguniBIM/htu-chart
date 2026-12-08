@@ -618,4 +618,115 @@ describe("TradingView-style Selected Drawing Toolbar, Context Menu & Settings Di
       Object.defineProperty(window, "innerHeight", { value: origInnerH, configurable: true });
     }
   });
+
+  it("toggles per-template default star (★/☆) in DrawingObjectToolbar, DrawingContextMenu, and DrawingSettingsDialog without closing the menu", () => {
+    /**
+     * Contract: DrawingTemplateMenu renders a star toggle (★ when is_default=true, ☆ otherwise)
+     * with aria-pressed and accessible labels, wires onSetDefaultTemplate across Toolbar,
+     * ContextMenu, and SettingsDialog, and keeps the menu open on star click.
+     * Defect caught: Missing star button, inverted toggle state, or closing the menu on toggle.
+     */
+    const defaultTpl = {
+      id: "tpl-tl-default",
+      name: "PSH_D",
+      drawing_type: "trendline" as const,
+      style: { color: "#ef4444" },
+      metadata: { label: "PSH_D" },
+      is_default: true,
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+    const nonDefaultTpl = {
+      id: "tpl-tl-alt",
+      name: "NY_Low",
+      drawing_type: "trendline" as const,
+      style: { color: "#22c55e" },
+      metadata: { label: "NY_Low" },
+      is_default: false,
+      created_at_utc: 1700000000,
+      updated_at_utc: 1700000000,
+    };
+
+    const onSetDefaultTemplate = vi.fn();
+    render(
+      <DrawingObjectToolbar
+        drawing={makeDrawing()}
+        scope={scope}
+        mutating={false}
+        templates={[defaultTpl, nonDefaultTpl]}
+        onSetDefaultTemplate={onSetDefaultTemplate}
+        onUpdateStyle={vi.fn()}
+        onUpdateMetadata={vi.fn()}
+        onToggleLock={vi.fn()}
+        onDelete={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onToggleMoreMenu={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Drawing templates" }));
+    const activeStar = screen.getByRole("button", { name: "Unset default template PSH_D" });
+    const inactiveStar = screen.getByRole("button", { name: "Set template NY_Low as default" });
+    expect(activeStar.textContent).toBe("★");
+    expect(activeStar.getAttribute("aria-pressed")).toBe("true");
+    expect(activeStar.className).toContain("drawing-template-row__default--active");
+    expect(inactiveStar.textContent).toBe("☆");
+    expect(inactiveStar.getAttribute("aria-pressed")).toBe("false");
+
+    // Clicking star dispatches toggle and keeps templates popover open
+    fireEvent.click(inactiveStar);
+    expect(onSetDefaultTemplate).toHaveBeenCalledWith("tpl-tl-alt", true);
+    expect(screen.getByRole("dialog", { name: "Drawing templates picker" })).toBeTruthy();
+
+    fireEvent.click(activeStar);
+    expect(onSetDefaultTemplate).toHaveBeenCalledWith("tpl-tl-default", false);
+    cleanup();
+
+    // Context menu wiring keeps context menu open on star click
+    const onContextClose = vi.fn();
+    const onContextSetDefault = vi.fn();
+    render(
+      <DrawingContextMenu
+        drawing={makeDrawing()}
+        allDrawings={[makeDrawing()]}
+        templates={[defaultTpl, nonDefaultTpl]}
+        position={{ x: 120, y: 120 }}
+        containerSize={{ width: 600, height: 400 }}
+        mutating={false}
+        onBringToFront={vi.fn()}
+        onSendToBack={vi.fn()}
+        onClone={vi.fn()}
+        onToggleLock={vi.fn()}
+        onToggleHide={vi.fn()}
+        onSelectDrawing={vi.fn()}
+        onSetDefaultTemplate={onContextSetDefault}
+        onRemove={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={onContextClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /Template/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Set template NY_Low as default" }));
+    expect(onContextSetDefault).toHaveBeenCalledWith("tpl-tl-alt", true);
+    expect(onContextClose).not.toHaveBeenCalled();
+    cleanup();
+
+    // Settings dialog wiring keeps template menu open on star click
+    const onSettingsSetDefault = vi.fn();
+    render(
+      <DrawingSettingsDialog
+        drawing={makeDrawing()}
+        tickSize={0.25}
+        mutating={false}
+        templates={[defaultTpl, nonDefaultTpl]}
+        onSetDefaultTemplate={onSettingsSetDefault}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Settings template" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unset default template PSH_D" }));
+    expect(onSettingsSetDefault).toHaveBeenCalledWith("tpl-tl-default", false);
+    expect(screen.getByRole("dialog", { name: "Drawing templates" })).toBeTruthy();
+  });
 });

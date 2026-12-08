@@ -21,6 +21,7 @@ export interface DrawingContextMenuProps {
   onSaveTemplate?: (name: string) => void;
   onApplyTemplate?: (template: DrawingTemplateRecord) => void;
   onApplyDefaultTemplate?: () => void;
+  onSetDefaultTemplate?: (templateId: string, isDefault: boolean) => void;
   onDeleteTemplate?: (templateId: string) => void;
   onRemove: () => void;
   onOpenSettings: () => void;
@@ -59,6 +60,7 @@ export function DrawingContextMenu({
   onSaveTemplate,
   onApplyTemplate,
   onApplyDefaultTemplate,
+  onSetDefaultTemplate,
   onDeleteTemplate,
   onRemove,
   onOpenSettings,
@@ -115,6 +117,7 @@ export function DrawingContextMenu({
               onSaveTemplate={(name) => onSaveTemplate?.(name)}
               onApplyTemplate={(tpl) => onApplyTemplate?.(tpl)}
               onApplyDefaultTemplate={() => onApplyDefaultTemplate?.()}
+              onSetDefaultTemplate={onSetDefaultTemplate}
               onDeleteTemplate={onDeleteTemplate}
               onClose={onClose}
             />

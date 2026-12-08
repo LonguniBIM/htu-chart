@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from app.security import SessionData, require_csrf, require_session
 from app.services.command_service import (
@@ -65,6 +65,14 @@ class DrawingTemplateUpsertRequest(BaseModel):
     @classmethod
     def _validate_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
         return _validate_json_dict(value, "metadata")
+
+
+class DrawingTemplateDefaultRequest(BaseModel):
+    """Validated optional request body for setting or unsetting a default drawing template."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_default: StrictBool = True
 
 
 def _translate_domain_error(exc: Exception) -> HTTPException:
@@ -169,6 +177,34 @@ async def upsert_drawing_template(
         return {"template": record.to_dict()}
     except (ValueError, DrawingStoreError) as exc:
         raise _translate_domain_error(exc) from exc
+
+
+@router.post("/templates/{template_id}/default")
+async def set_default_drawing_template(
+    template_id: str,
+    _session: Annotated[SessionData, Depends(require_session)],
+    _csrf: Annotated[SessionData, Depends(require_csrf)],
+    sqlite_store: Annotated[SqliteStore, Depends(_get_sqlite_store)],
+    body: Annotated[DrawingTemplateDefaultRequest | None, Body()] = None,
+) -> dict[str, Any]:
+    """Atomically set or unset a saved drawing template as default for its drawing_type."""
+    is_default = True if body is None else bool(body.is_default)
+    try:
+        record = await sqlite_store.set_default_drawing_template(
+            template_id, is_default=is_default
+        )
+    except (ValueError, DrawingStoreError) as exc:
+        raise _translate_domain_error(exc) from exc
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "template_not_found",
+                "message": f"Drawing template {template_id!r} not found",
+                "template_id": template_id,
+            },
+        )
+    return {"template": record.to_dict()}
 
 
 @router.delete("/templates/{template_id}")

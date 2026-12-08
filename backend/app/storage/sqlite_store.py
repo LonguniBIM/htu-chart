@@ -478,6 +478,7 @@ class DrawingTemplateRecord:
     metadata: dict[str, Any]
     created_at_utc: int
     updated_at_utc: int
+    is_default: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize template record to API dictionary shape."""
@@ -487,6 +488,7 @@ class DrawingTemplateRecord:
             "drawing_type": self.drawing_type,
             "style": dict(self.style),
             "metadata": dict(self.metadata),
+            "is_default": self.is_default,
             "created_at_utc": self.created_at_utc,
             "updated_at_utc": self.updated_at_utc,
         }
@@ -930,6 +932,30 @@ class SqliteStore:
                 conn.rollback()
             raise
 
+    @staticmethod
+    def _migrate_drawing_templates_locked(conn: sqlite3.Connection) -> None:
+        """Idempotently add is_default column and partial unique index on drawing_templates."""
+        try:
+            cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(drawing_templates)").fetchall()
+            }
+            if "is_default" not in cols:
+                conn.execute(
+                    "ALTER TABLE drawing_templates ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0"
+                )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_drawing_templates_single_default
+                    ON drawing_templates (drawing_type) WHERE is_default = 1
+                """
+            )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
     def _ensure_conn_locked(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
@@ -1117,6 +1143,7 @@ class SqliteStore:
                     drawing_type TEXT NOT NULL,
                     style_json TEXT NOT NULL,
                     metadata_json TEXT NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 0,
                     created_at_utc INTEGER NOT NULL,
                     updated_at_utc INTEGER NOT NULL,
                     UNIQUE(drawing_type, name)
@@ -1173,6 +1200,7 @@ class SqliteStore:
             )
             conn.commit()
             self._migrate_bt7h_tables_locked(conn)
+            self._migrate_drawing_templates_locked(conn)
         except BaseException:
             conn.close()
             raise
@@ -4377,6 +4405,7 @@ class SqliteStore:
             drawing_type=str(row["drawing_type"]),
             style=json.loads(str(row["style_json"])),
             metadata=json.loads(str(row["metadata_json"])),
+            is_default=bool(int(row["is_default"])),
             created_at_utc=int(row["created_at_utc"]),
             updated_at_utc=int(row["updated_at_utc"]),
         )
@@ -4391,7 +4420,7 @@ class SqliteStore:
                     """
                     SELECT
                         id, name, drawing_type, style_json, metadata_json,
-                        created_at_utc, updated_at_utc
+                        is_default, created_at_utc, updated_at_utc
                     FROM drawing_templates
                     WHERE drawing_type = ?
                     ORDER BY name ASC, id ASC
@@ -4403,7 +4432,7 @@ class SqliteStore:
                     """
                     SELECT
                         id, name, drawing_type, style_json, metadata_json,
-                        created_at_utc, updated_at_utc
+                        is_default, created_at_utc, updated_at_utc
                     FROM drawing_templates
                     ORDER BY drawing_type ASC, name ASC, id ASC
                     """
@@ -4435,7 +4464,7 @@ class SqliteStore:
             try:
                 existing = conn.execute(
                     """
-                    SELECT id, created_at_utc
+                    SELECT id, created_at_utc, is_default
                     FROM drawing_templates
                     WHERE drawing_type = ? AND name = ?
                     """,
@@ -4444,6 +4473,7 @@ class SqliteStore:
                 if existing is not None:
                     template_id = str(existing["id"])
                     created_at_utc = int(existing["created_at_utc"])
+                    is_default = bool(int(existing["is_default"]))
                     conn.execute(
                         """
                         UPDATE drawing_templates
@@ -4461,12 +4491,13 @@ class SqliteStore:
                         raise ScopeLimitError(MAX_DRAWING_TEMPLATES, current_count + 1)
                     template_id = f"tpl-{uuid.uuid4().hex[:16]}"
                     created_at_utc = now_ts
+                    is_default = False
                     conn.execute(
                         """
                         INSERT INTO drawing_templates (
                             id, name, drawing_type, style_json, metadata_json,
-                            created_at_utc, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            is_default, created_at_utc, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             template_id,
@@ -4474,6 +4505,7 @@ class SqliteStore:
                             clean_type,
                             style_json,
                             metadata_json,
+                            0,
                             created_at_utc,
                             now_ts,
                         ),
@@ -4485,6 +4517,7 @@ class SqliteStore:
                     drawing_type=clean_type,
                     style=dict(style),
                     metadata=dict(metadata),
+                    is_default=is_default,
                     created_at_utc=created_at_utc,
                     updated_at_utc=now_ts,
                 )
@@ -4508,6 +4541,69 @@ class SqliteStore:
             drawing_type=drawing_type,
             style=style,
             metadata=metadata,
+        )
+
+    def _set_default_drawing_template_sync(
+        self, template_id: str, is_default: bool = True
+    ) -> DrawingTemplateRecord | None:
+        clean_id = _validate_non_empty_str(template_id, "template_id")
+        now_ts = int(datetime.now(UTC).timestamp())
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                existing = conn.execute(
+                    """
+                    SELECT id, drawing_type
+                    FROM drawing_templates
+                    WHERE id = ?
+                    """,
+                    (clean_id,),
+                ).fetchone()
+                if existing is None:
+                    return None
+                drawing_type = str(existing["drawing_type"])
+                if is_default:
+                    conn.execute(
+                        """
+                        UPDATE drawing_templates
+                        SET is_default = 0
+                        WHERE drawing_type = ? AND is_default = 1 AND id != ?
+                        """,
+                        (drawing_type, clean_id),
+                    )
+                conn.execute(
+                    """
+                    UPDATE drawing_templates
+                    SET is_default = ?, updated_at_utc = ?
+                    WHERE id = ?
+                    """,
+                    (1 if is_default else 0, now_ts, clean_id),
+                )
+                updated_row = conn.execute(
+                    """
+                    SELECT
+                        id, name, drawing_type, style_json, metadata_json,
+                        is_default, created_at_utc, updated_at_utc
+                    FROM drawing_templates
+                    WHERE id = ?
+                    """,
+                    (clean_id,),
+                ).fetchone()
+                conn.commit()
+                if updated_row is None:
+                    return None
+                return self._row_to_drawing_template(updated_row)
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def set_default_drawing_template(
+        self, template_id: str, is_default: bool = True
+    ) -> DrawingTemplateRecord | None:
+        """Atomically set or unset a saved drawing template as the default for its drawing_type."""
+        return await asyncio.to_thread(
+            self._set_default_drawing_template_sync, template_id, is_default
         )
 
     def _delete_drawing_template_sync(self, template_id: str) -> bool:

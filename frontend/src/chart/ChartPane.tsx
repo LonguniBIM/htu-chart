@@ -217,6 +217,26 @@ function toVolumeDatum(bar: OhlcvBar): HistogramData<UTCTimestamp> {
   };
 }
 
+function resolveDefaultTemplatePayload(
+  drawingType: PersistedDrawingType,
+  baseMetadata?: Record<string, unknown>,
+): { style?: Record<string, unknown>; metadata?: Record<string, unknown> } {
+  const defaultTpl = useDrawingStore
+    .getState()
+    .templates.find((t) => t.drawing_type === drawingType && t.is_default === true);
+  const mergedMetadata: Record<string, unknown> = { ...(baseMetadata ?? {}) };
+  if (defaultTpl === undefined) {
+    return Object.keys(mergedMetadata).length > 0 ? { metadata: mergedMetadata } : {};
+  }
+  const tplStyle = defaultTpl.style ? { ...defaultTpl.style } : {};
+  const tplMeta = extractTemplateMetadata(defaultTpl.metadata);
+  Object.assign(mergedMetadata, tplMeta);
+  return {
+    ...(Object.keys(tplStyle).length > 0 ? { style: tplStyle } : {}),
+    ...(Object.keys(mergedMetadata).length > 0 ? { metadata: mergedMetadata } : {}),
+  };
+}
+
 interface FormatLegendOptions {
   contractId?: string | null | undefined;
   prevClose?: number | null | undefined;
@@ -1715,6 +1735,7 @@ export function ChartPane({
       restoreChartInteraction();
       setDraftState(null);
       useDrawingStore.getState().setActiveTool("cursor");
+      const tplPayload = resolveDefaultTemplatePayload(draft.tool, metadata);
       void useDrawingStore.getState().createDrawing(scope, {
         type: draft.tool,
         coordinates: {
@@ -1723,7 +1744,7 @@ export function ChartPane({
             { role: "end", time: endTime, price: endPrice },
           ],
         },
-        ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+        ...tplPayload,
       });
     };
 
@@ -1746,9 +1767,11 @@ export function ChartPane({
         syncOverlayPrimitive(null);
         return;
       }
+      const tplPayload = resolveDefaultTemplatePayload("path");
       void useDrawingStore.getState().createDrawing(scope, {
         type: "path",
         coordinates: { anchors: normalized },
+        ...tplPayload,
       });
     };
 
@@ -1933,22 +1956,26 @@ export function ChartPane({
           return;
         }
         storeState.setActiveTool("cursor");
+        const tplPayload = resolveDefaultTemplatePayload("vline");
         void storeState.createDrawing(scope, {
           type: "vline",
           coordinates: {
             anchors: [{ role: "level", time: snappedTime, price: pt.price }],
           },
+          ...tplPayload,
         });
         return;
       }
 
       if (tool === "hline") {
         storeState.setActiveTool("cursor");
+        const tplPayload = resolveDefaultTemplatePayload("hline");
         void storeState.createDrawing(scope, {
           type: "hline",
           coordinates: {
             anchors: [{ role: "level", time: pt.time, price: pt.price }],
           },
+          ...tplPayload,
         });
         return;
       }
@@ -1977,9 +2004,11 @@ export function ChartPane({
               ];
         const clampedAnchors = clampPositionAnchors(tool, rawAnchors, "entry", tickSize);
         storeState.setActiveTool("cursor");
+        const tplPayload = resolveDefaultTemplatePayload(tool);
         void storeState.createDrawing(scope, {
           type: tool,
           coordinates: { anchors: clampedAnchors },
+          ...tplPayload,
         });
         return;
       }
@@ -4420,6 +4449,13 @@ export function ChartPane({
     void useDrawingStore.getState().removeTemplate(templateId);
   }, []);
 
+  const handleSetDefaultTemplate = useCallback(
+    (templateId: string, isDefault: boolean) => {
+      void useDrawingStore.getState().setDefaultTemplate(templateId, isDefault);
+    },
+    [],
+  );
+
   const pricePrecisionDigits = resolvePrecisionFormat(
     chartSettings.symbol.precision,
     tickSizeForScope,
@@ -4753,6 +4789,7 @@ export function ChartPane({
               onSaveTemplate={handleSaveTemplateFromDrawing}
               onApplyTemplate={handleApplyTemplate}
               onApplyDefaultTemplate={handleApplyDefaultTemplate}
+              onSetDefaultTemplate={handleSetDefaultTemplate}
               onDeleteTemplate={handleDeleteTemplate}
               onUpdateStyle={handleUpdateSelectedStyle}
               onUpdateMetadata={handleUpdateSelectedMetadata}
@@ -4799,6 +4836,7 @@ export function ChartPane({
               onSaveTemplate={handleSaveTemplateFromDrawing}
               onApplyTemplate={handleApplyTemplate}
               onApplyDefaultTemplate={handleApplyDefaultTemplate}
+              onSetDefaultTemplate={handleSetDefaultTemplate}
               onDeleteTemplate={handleDeleteTemplate}
               onRemove={handleDeleteSelected}
               onOpenSettings={() => {
@@ -4818,6 +4856,7 @@ export function ChartPane({
               mutating={drawingMutating}
               templates={drawingTemplates}
               onSaveTemplatePayload={handleSaveTemplatePayload}
+              onSetDefaultTemplate={handleSetDefaultTemplate}
               onDeleteTemplate={handleDeleteTemplate}
               onSave={handleSaveSettings}
               onClose={() => setSettingsOpen(false)}

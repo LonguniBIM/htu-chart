@@ -9766,4 +9766,397 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     });
     view.unmount();
   });
+
+  it("applies active per-tool default templates to new drawings (hline, vline, order_block, fvg_box, path, long_position) while keeping Clone and factory reset isolated", async () => {
+    /**
+     * Contract:
+     * 1. When a template has is_default=true for a drawing_type, new drawings created via
+     *    ChartPane (hline, vline, order_block, fvg_box, path, long_position) inherit template
+     *    style and sanitized extractTemplateMetadata() (excluding locked/hidden/zIndex) merged
+     *    over tool-specific metadata (e.g., fvg_box direction, order_block extend_right/label).
+     * 2. Clone preserves the cloned drawing's own style/metadata rather than applying default template.
+     * 3. Apply Default Drawing Template continues to reset an existing drawing to factory defaults.
+     * 4. Unsetting the default template reverts subsequent new drawings to built-in defaults.
+     * Defect caught: Default template ignored on new drawings, locked/hidden leaking from template
+     * metadata, or Clone/factory-reset hijacked by active default template.
+     */
+    const t0 = 1700000000;
+    const bars: OhlcvBar[] = [
+      makeBar(t0, 5000),
+      makeBar(t0 + 300, 5002),
+      makeBar(t0 + 600, 5004),
+    ];
+    fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars));
+
+    const existingHline: DrawingRecord = {
+      id: "hline-existing",
+      revision: 1,
+      type: "hline",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: { anchors: [{ role: "level", time: t0, price: 4990 }] },
+      style: { color: "#f472b6", lineWidth: 4 },
+      metadata: { label: "Cloned Custom", locked: false, hidden: false },
+      created_at_utc: t0,
+      updated_at_utc: t0,
+    };
+    fetchDrawingsMock.mockResolvedValueOnce({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES",
+        name: "Micro E-mini S&P 500",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: 1,
+      can_undo: false,
+      can_redo: false,
+      drawings: [existingHline],
+    });
+
+    let rev = 1;
+    postDrawingCommandMock.mockImplementation(async (_sym, cmd) => {
+      rev += 1;
+      const drawing: DrawingRecord =
+        cmd.action === "create"
+          ? {
+              id: `created-${rev}`,
+              revision: 1,
+              type: cmd.drawing.type,
+              symbol: "MES",
+              contract_id: "CON.F.US.MES.H26",
+              pane_id: "pane-1",
+              created_by: "user",
+              source_bar_refs: [],
+              coordinates: cmd.drawing.coordinates,
+              style: cmd.drawing.style ?? {},
+              metadata: cmd.drawing.metadata ?? {},
+              created_at_utc: t0,
+              updated_at_utc: t0,
+            }
+          : {
+              ...existingHline,
+              revision: 2,
+              style: cmd.action === "update" ? (cmd.drawing.style ?? {}) : existingHline.style,
+              metadata: cmd.action === "update" ? (cmd.drawing.metadata ?? {}) : existingHline.metadata,
+            };
+      return {
+        symbol: "MES",
+        contract_id: "CON.F.US.MES.H26",
+        pane_id: "pane-1",
+        instrument: {
+          root_symbol: "MES",
+          name: "Micro E-mini S&P 500",
+          exchange: "CME",
+          tick_size: 0.25,
+          tick_value: 1.25,
+          currency: "USD",
+        },
+        scope_revision: rev,
+        can_undo: true,
+        can_redo: false,
+        deduplicated: false,
+        affected_ids: [drawing.id],
+        drawings: [existingHline, drawing],
+      };
+    });
+
+    useDrawingStore.setState({
+      templatesLoaded: true,
+      templates: [
+        {
+          id: "tpl-hline-def",
+          name: "Key Level",
+          drawing_type: "hline",
+          style: { color: "#22c55e", lineWidth: 3, lineStyle: "dashed" },
+          metadata: { label: "Key Level", locked: true, hidden: true, zIndex: 99 },
+          is_default: true,
+          created_at_utc: t0,
+          updated_at_utc: t0,
+        },
+        {
+          id: "tpl-vline-def",
+          name: "Session Open",
+          drawing_type: "vline",
+          style: { color: "#f59e0b", lineStyle: "dotted" },
+          metadata: { label: "NY Open" },
+          is_default: true,
+          created_at_utc: t0,
+          updated_at_utc: t0,
+        },
+        {
+          id: "tpl-ob-def",
+          name: "HTF OB",
+          drawing_type: "order_block",
+          style: { color: "#ef4444", fillColor: "#ef4444", fillOpacity: 0.3 },
+          metadata: { label: "HTF OB", extend_right: false, locked: true },
+          is_default: true,
+          created_at_utc: t0,
+          updated_at_utc: t0,
+        },
+        {
+          id: "tpl-fvg-def",
+          name: "15m FVG",
+          drawing_type: "fvg_box",
+          style: { fillColor: "#38bdf8", fillOpacity: 0.25 },
+          metadata: { label: "15m FVG" },
+          is_default: true,
+          created_at_utc: t0,
+          updated_at_utc: t0,
+        },
+        {
+          id: "tpl-path-def",
+          name: "Impulse Path",
+          drawing_type: "path",
+          style: { color: "#a855f7", lineWidth: 2 },
+          metadata: { label: "Wave" },
+          is_default: true,
+          created_at_utc: t0,
+          updated_at_utc: t0,
+        },
+        {
+          id: "tpl-pos-def",
+          name: "Scalp Long",
+          drawing_type: "long_position",
+          style: { targetColor: "#10b981", stopColor: "#f43f5e" },
+          metadata: { accountSize: 50000, riskAmount: 1, riskType: "percent" },
+          is_default: true,
+          created_at_utc: t0,
+          updated_at_utc: t0,
+        },
+      ],
+    });
+
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const view = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={createFakeWsClient().client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const canvas = view.container.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 400,
+      right: 600,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // 1. hline inherits default style + sanitized metadata (no locked/hidden/zIndex)
+    useDrawingStore.getState().setActiveTool("hline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+      fireEvent.pointerUp(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "create",
+        drawing: expect.objectContaining({
+          type: "hline",
+          style: { color: "#22c55e", lineWidth: 3, lineStyle: "dashed" },
+          metadata: { label: "Key Level" },
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 2. vline inherits default style + metadata
+    useDrawingStore.getState().setActiveTool("vline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 130, clientY: 200, button: 0, pointerType: "mouse", pointerId: 2 });
+      fireEvent.pointerUp(canvas, { clientX: 130, clientY: 200, button: 0, pointerType: "mouse", pointerId: 2 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "create",
+        drawing: expect.objectContaining({
+          type: "vline",
+          style: { color: "#f59e0b", lineStyle: "dotted" },
+          metadata: { label: "NY Open" },
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 3. order_block default template overrides default label="OB" and extend_right=true
+    useDrawingStore.getState().setActiveTool("order_block");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 3 });
+      fireEvent.pointerMove(canvas, { clientX: 140, clientY: 180, button: 0, pointerType: "mouse", pointerId: 3 });
+      fireEvent.pointerUp(canvas, { clientX: 140, clientY: 180, button: 0, pointerType: "mouse", pointerId: 3 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "create",
+        drawing: expect.objectContaining({
+          type: "order_block",
+          style: { color: "#ef4444", fillColor: "#ef4444", fillOpacity: 0.3 },
+          metadata: { extend_right: false, label: "HTF OB" },
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 4. fvg_box keeps auto direction="bullish" AND merges template label/style
+    useDrawingStore.getState().setActiveTool("fvg_box");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 4 });
+      fireEvent.pointerMove(canvas, { clientX: 140, clientY: 160, button: 0, pointerType: "mouse", pointerId: 4 });
+      fireEvent.pointerUp(canvas, { clientX: 140, clientY: 160, button: 0, pointerType: "mouse", pointerId: 4 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "create",
+        drawing: expect.objectContaining({
+          type: "fvg_box",
+          style: { fillColor: "#38bdf8", fillOpacity: 0.25 },
+          metadata: { direction: "bullish", label: "15m FVG" },
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 5. path inherits default style + metadata
+    useDrawingStore.getState().setActiveTool("path");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 5 });
+      fireEvent.pointerUp(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 5 });
+      fireEvent.pointerDown(canvas, { clientX: 160, clientY: 180, button: 0, pointerType: "mouse", pointerId: 6, detail: 2 });
+      fireEvent.pointerUp(canvas, { clientX: 160, clientY: 180, button: 0, pointerType: "mouse", pointerId: 6 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "create",
+        drawing: expect.objectContaining({
+          type: "path",
+          style: { color: "#a855f7", lineWidth: 2 },
+          metadata: { label: "Wave" },
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 6. long_position inherits default style + metadata
+    useDrawingStore.getState().setActiveTool("long_position");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 7 });
+      fireEvent.pointerUp(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 7 });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "create",
+        drawing: expect.objectContaining({
+          type: "long_position",
+          style: { targetColor: "#10b981", stopColor: "#f43f5e" },
+          metadata: { accountSize: 50000, riskAmount: 1, riskType: "percent" },
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 7. Clone existingHline (y=240 for price=4990) keeps cloned drawing's own style/metadata
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 150, clientY: 240, button: 0, pointerType: "mouse", pointerId: 8 });
+      fireEvent.pointerUp(canvas, { clientX: 150, clientY: 240, button: 0, pointerType: "mouse", pointerId: 8 });
+      fireEvent.contextMenu(canvas, { clientX: 150, clientY: 240 });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: /Clone/ }));
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "create",
+        drawing: expect.objectContaining({
+          type: "hline",
+          style: { color: "#f472b6", lineWidth: 4 },
+          metadata: { label: "Cloned Custom", locked: false, hidden: false },
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 8. Apply Default Drawing Template on selected cloned hline resets to factory defaults
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Drawing templates" }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Apply Default Drawing Template" }));
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+      "MES",
+      expect.objectContaining({
+        action: "update",
+        drawing_id: "created-8",
+        drawing: { style: {}, metadata: { locked: false, hidden: false } },
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 9. Clearing default template for hline reverts new hline creation to factory defaults
+    useDrawingStore.setState((state) => ({
+      templates: state.templates.map((t) =>
+        t.id === "tpl-hline-def" ? { ...t, is_default: false } : t,
+      ),
+    }));
+    useDrawingStore.getState().setActiveTool("hline");
+    await act(async () => {
+      fireEvent.pointerDown(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 9 });
+      fireEvent.pointerUp(canvas, { clientX: 100, clientY: 200, button: 0, pointerType: "mouse", pointerId: 9 });
+      await Promise.resolve();
+    });
+    const finalCreate = postDrawingCommandMock.mock.calls[postDrawingCommandMock.mock.calls.length - 1]![1];
+    expect(finalCreate.action).toBe("create");
+    if (finalCreate.action === "create") {
+      expect(finalCreate.drawing.type).toBe("hline");
+      expect(finalCreate.drawing.style).toBeUndefined();
+      expect(finalCreate.drawing.metadata).toBeUndefined();
+    }
+
+    view.unmount();
+  });
 });

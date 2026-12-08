@@ -523,6 +523,7 @@ export interface DrawingTemplateRecord {
   drawing_type: PersistedDrawingType;
   style: Record<string, unknown>;
   metadata: Record<string, unknown>;
+  is_default?: boolean;
   created_at_utc: number;
   updated_at_utc: number;
 }

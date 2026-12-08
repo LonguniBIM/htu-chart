@@ -8,6 +8,7 @@ export interface DrawingTemplateMenuProps {
   onSaveTemplate: (name: string) => void;
   onApplyTemplate: (template: DrawingTemplateRecord) => void;
   onApplyDefaultTemplate: () => void;
+  onSetDefaultTemplate?: ((templateId: string, isDefault: boolean) => void) | undefined;
   onDeleteTemplate?: ((templateId: string) => void) | undefined;
   onClose?: (() => void) | undefined;
   className?: string | undefined;
@@ -20,6 +21,7 @@ export function DrawingTemplateMenu({
   onSaveTemplate,
   onApplyTemplate,
   onApplyDefaultTemplate,
+  onSetDefaultTemplate,
   onDeleteTemplate,
   onClose,
   className = "drawing-template-menu",
@@ -113,6 +115,31 @@ export function DrawingTemplateMenu({
               >
                 {tpl.name}
               </button>
+              {onSetDefaultTemplate && (
+                <button
+                  type="button"
+                  className={
+                    tpl.is_default === true
+                      ? "drawing-template-row__default drawing-template-row__default--active"
+                      : "drawing-template-row__default"
+                  }
+                  aria-pressed={Boolean(tpl.is_default)}
+                  aria-label={
+                    tpl.is_default === true
+                      ? `Unset default template ${tpl.name}`
+                      : `Set template ${tpl.name} as default`
+                  }
+                  title={
+                    tpl.is_default === true
+                      ? `Unset default (${tpl.name})`
+                      : `Set ${tpl.name} as default`
+                  }
+                  disabled={mutating}
+                  onClick={() => onSetDefaultTemplate(tpl.id, tpl.is_default !== true)}
+                >
+                  {tpl.is_default === true ? "★" : "☆"}
+                </button>
+              )}
               {onDeleteTemplate && (
                 <button
                   type="button"

@@ -8,6 +8,7 @@ import {
   postDrawingCommand,
   redoDrawingCommand,
   saveDrawingTemplate,
+  setDefaultDrawingTemplate,
   undoDrawingCommand,
 } from "../api/client";
 import type {
@@ -69,6 +70,10 @@ export interface DrawingStoreState {
   loadTemplates: () => Promise<DrawingTemplateRecord[]>;
   saveTemplate: (input: DrawingTemplateUpsertInput) => Promise<DrawingTemplateRecord | null>;
   removeTemplate: (templateId: string) => Promise<boolean>;
+  setDefaultTemplate: (
+    templateId: string,
+    isDefault?: boolean,
+  ) => Promise<DrawingTemplateRecord | null>;
 
   loadScope: (target: DrawingScopeTarget) => Promise<DrawingScopeState | null>;
   createDrawing: (
@@ -539,6 +544,44 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
           get().authErrorHandler?.(err.status, err.detail);
         }
         return false;
+      }
+    },
+
+    setDefaultTemplate: async (templateId, isDefault = true) => {
+      const requestEpoch = get().sessionEpoch;
+      try {
+        const response = await setDefaultDrawingTemplate(templateId, isDefault);
+        if (get().sessionEpoch !== requestEpoch) {
+          return null;
+        }
+        const saved = response.template;
+        set((state) => {
+          let found = false;
+          const next = state.templates.map((item) => {
+            if (item.id === saved.id) {
+              found = true;
+              return saved;
+            }
+            if (saved.is_default === true && item.drawing_type === saved.drawing_type) {
+              return { ...item, is_default: false };
+            }
+            return item;
+          });
+          if (!found) {
+            next.push(saved);
+            next.sort((a, b) => a.name.localeCompare(b.name));
+          }
+          return { templates: next, templatesLoaded: true };
+        });
+        return saved;
+      } catch (err) {
+        if (get().sessionEpoch !== requestEpoch) {
+          return null;
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          get().authErrorHandler?.(err.status, err.detail);
+        }
+        return null;
       }
     },
 

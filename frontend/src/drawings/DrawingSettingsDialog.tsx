@@ -36,6 +36,7 @@ export interface DrawingSettingsDialogProps {
         metadata: Record<string, unknown>,
       ) => void)
     | undefined;
+  onSetDefaultTemplate?: ((templateId: string, isDefault: boolean) => void) | undefined;
   onDeleteTemplate?: ((templateId: string) => void) | undefined;
   onSave: (payload: DrawingUpdateInput) => void;
   onClose: () => void;
@@ -262,6 +263,7 @@ export function DrawingSettingsDialog({
   mutating,
   templates = [],
   onSaveTemplatePayload,
+  onSetDefaultTemplate,
   onDeleteTemplate,
   onSave,
   onClose,
@@ -1566,6 +1568,7 @@ export function DrawingSettingsDialog({
                 onApplyDefaultTemplate={() => {
                   applyFormFromStyleAndMeta({}, {}, drawing.type);
                 }}
+                onSetDefaultTemplate={onSetDefaultTemplate}
                 onDeleteTemplate={onDeleteTemplate}
                 onClose={() => setTemplateMenuOpen(false)}
               />

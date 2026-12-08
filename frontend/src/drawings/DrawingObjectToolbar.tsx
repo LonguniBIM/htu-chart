@@ -19,6 +19,7 @@ export interface DrawingObjectToolbarProps {
   onSaveTemplate?: (name: string) => void;
   onApplyTemplate?: (template: DrawingTemplateRecord) => void;
   onApplyDefaultTemplate?: () => void;
+  onSetDefaultTemplate?: (templateId: string, isDefault: boolean) => void;
   onDeleteTemplate?: (templateId: string) => void;
   onUpdateStyle: (patch: Partial<DrawingStyleConfig>) => void;
   onUpdateMetadata: (patch: Partial<DrawingMetadataConfig>) => void;
@@ -56,6 +57,7 @@ export function DrawingObjectToolbar({
   onSaveTemplate,
   onApplyTemplate,
   onApplyDefaultTemplate,
+  onSetDefaultTemplate,
   onDeleteTemplate,
   onUpdateStyle,
   onUpdateMetadata,
@@ -204,6 +206,7 @@ export function DrawingObjectToolbar({
             onSaveTemplate={(name) => onSaveTemplate?.(name)}
             onApplyTemplate={(tpl) => onApplyTemplate?.(tpl)}
             onApplyDefaultTemplate={() => onApplyDefaultTemplate?.()}
+            onSetDefaultTemplate={onSetDefaultTemplate}
             onDeleteTemplate={onDeleteTemplate}
             onClose={closePopover}
           />
