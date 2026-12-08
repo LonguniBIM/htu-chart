@@ -178,10 +178,9 @@ export function ChartSettingsDialog({
     baseSettingsRef.current = nextBase;
     setDraft((prevDraft) => {
       const localPatch = diffChartSettingsPatch(prevBase, prevDraft);
+      delete localPatch.shortcuts;
       if (touchedShortcutsRef.current.size > 0) {
-        const touchedMap: Partial<ChartShortcutsSettings> = {
-          ...(localPatch.shortcuts ?? {}),
-        };
+        const touchedMap: Partial<ChartShortcutsSettings> = {};
         for (const toolId of touchedShortcutsRef.current) {
           touchedMap[toolId] = prevDraft.shortcuts[toolId];
         }
@@ -198,7 +197,6 @@ export function ChartSettingsDialog({
       for (const row of SHORTCUT_TOOL_ROWS) {
         if (row.id !== toolId && draft.shortcuts[row.id] === combo) {
           reassignedFromLabel = row.label;
-          touchedShortcutsRef.current.add(row.id);
           break;
         }
       }
@@ -209,7 +207,6 @@ export function ChartSettingsDialog({
         for (const row of SHORTCUT_TOOL_ROWS) {
           if (row.id !== toolId && nextShortcuts[row.id] === combo) {
             nextShortcuts[row.id] = "";
-            touchedShortcutsRef.current.add(row.id);
           }
         }
       }
@@ -1468,11 +1465,9 @@ export function ChartSettingsDialog({
             type="button"
             className="terminal-button drawing-settings-dialog__ok-btn"
             onClick={() => {
-              const touched =
-                touchedShortcutsRef.current.size > 0
-                  ? { touchedShortcuts: Array.from(touchedShortcutsRef.current) }
-                  : undefined;
-              onSave(cloneChartSettings(draft), touched);
+              onSave(cloneChartSettings(draft), {
+                touchedShortcuts: Array.from(touchedShortcutsRef.current),
+              });
               onClose();
             }}
           >

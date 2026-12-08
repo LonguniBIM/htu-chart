@@ -822,18 +822,158 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       await Promise.resolve();
       expect(useChartSettingsStore.getState().settings.shortcuts.ray).toBe("Alt+Q");
       expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("");
+
+      // (a) Untouched Ok before GET resolves preserves server trendline: "Shift+Q" & measure: "" with 0 PUT calls
+      useChartSettingsStore.getState().reset();
+      let resolveNoopGet!: (res: Response) => void;
+      const noopPutPayloads: Array<Record<string, unknown>> = [];
+      fetchMock.mockImplementation((input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url === "/api/chart-settings" && method === "GET") {
+          return new Promise<Response>((resolve) => {
+            resolveNoopGet = resolve;
+          });
+        }
+        if (url === "/api/chart-settings" && method === "PUT") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { settings: Record<string, unknown> };
+          noopPutPayloads.push(body.settings);
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                settings: body.settings,
+                custom_timeframes: [],
+                crosshair_magnet_locked: false,
+                hide_bar_marks: false,
+                templates: [],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+      const noopHydrate = useChartSettingsStore.getState().hydrateFromServer();
+      render(
+        <ChartSettingsDialog
+          settings={useChartSettingsStore.getState().settings}
+          templates={[]}
+          onSave={(next, opts) => useChartSettingsStore.getState().updateSettings(next, opts)}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+      });
+      resolveNoopGet(
+        new Response(
+          JSON.stringify({
+            settings: {
+              shortcuts: {
+                trendline: "Shift+Q",
+                measure: "",
+              },
+            },
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await noopHydrate;
+      await Promise.resolve();
+      expect(noopPutPayloads).toHaveLength(0);
+      expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("Shift+Q");
+      expect(useChartSettingsStore.getState().settings.shortcuts.measure).toBe("");
+      cleanup();
+
+      // (b) Assigning Shift+A to Trendline before GET (when default Ray was Shift+A) preserves server Ray: "Shift+Q"
+      useChartSettingsStore.getState().reset();
+      let resolveAutoClearGet!: (res: Response) => void;
+      fetchMock.mockImplementation((input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url === "/api/chart-settings" && method === "GET") {
+          return new Promise<Response>((resolve) => {
+            resolveAutoClearGet = resolve;
+          });
+        }
+        if (url === "/api/chart-settings" && method === "PUT") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { settings: Record<string, unknown> };
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                settings: body.settings,
+                custom_timeframes: [],
+                crosshair_magnet_locked: false,
+                hide_bar_marks: false,
+                templates: [],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+      const autoClearHydrate = useChartSettingsStore.getState().hydrateFromServer();
+      render(
+        <ChartSettingsDialog
+          settings={useChartSettingsStore.getState().settings}
+          templates={[]}
+          onSave={(next, opts) => useChartSettingsStore.getState().updateSettings(next, opts)}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      act(() => {
+        fireEvent.click(screen.getByRole("tab", { name: "Shortcut key" }));
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Shortcut for Trendline" }));
+      });
+      act(() => {
+        fireEvent.keyDown(window, { key: "A", shiftKey: true, code: "KeyA" });
+      });
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+      });
+      resolveAutoClearGet(
+        new Response(
+          JSON.stringify({
+            settings: {
+              shortcuts: {
+                ray: "Shift+Q",
+              },
+            },
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await autoClearHydrate;
+      await Promise.resolve();
+      expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("Shift+A");
+      expect(useChartSettingsStore.getState().settings.shortcuts.ray).toBe("Shift+Q");
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("rebases ChartSettingsDialog draft when settings prop updates while open without overwriting untouched fields", () => {
+  it("rebases ChartSettingsDialog draft across consecutive settings updates without falsely carrying auto-deduplicated empty bindings", () => {
     /**
-     * Contract: When ChartSettingsDialog is opened before server hydration completes and the settings
-     * prop subsequently updates (e.g. setting precision: "1/1000" and shortcuts.ray: ""), editing an
-     * unrelated field (Precision? No, Color bars / Background) and clicking Ok preserves the newly
-     * hydrated server fields alongside the user's edit rather than saving the stale mount snapshot.
-     * Defect caught: ChartSettingsDialog saving stale pre-GET defaults on Ok when hydrated mid-edit.
+     * Contract: When ChartSettingsDialog is open and settings prop updates (once or consecutively),
+     * untouched fields and shortcuts from the latest settings prop are preserved, and an auto-cleared
+     * duplicate from an earlier update does not overwrite a non-colliding binding on a later update.
+     * Defect caught: ChartSettingsDialog saving stale pre-GET defaults or carrying over auto-deduplicated
+     * empty strings onto non-colliding updates.
      */
     const onSave = vi.fn();
     const initial = cloneChartSettings(DEFAULT_CHART_SETTINGS);
@@ -848,7 +988,7 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       />,
     );
 
-    // User edits only canvas.backgroundColor1 via Canvas tab while settings is still initial
+    // User edits canvas.backgroundColor1 AND Trendline -> Alt+Q
     act(() => {
       fireEvent.click(screen.getByRole("tab", { name: "Canvas" }));
     });
@@ -858,14 +998,23 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Background color 1 #2962ff" }));
     });
+    act(() => {
+      fireEvent.click(screen.getByRole("tab", { name: "Shortcut key" }));
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Shortcut for Trendline" }));
+    });
+    act(() => {
+      fireEvent.keyDown(window, { key: "Q", altKey: true, code: "KeyQ" });
+    });
 
-    // Server hydration finishes and updates settings prop while dialog is open
-    const hydratedSettings = cloneChartSettings(DEFAULT_CHART_SETTINGS);
-    hydratedSettings.symbol.precision = "1/1000";
-    hydratedSettings.shortcuts.ray = "";
+    // Update 1 sets Ray: "Alt+Q" (collides with Trendline) and Precision: "1/1000"
+    const update1 = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+    update1.symbol.precision = "1/1000";
+    update1.shortcuts.ray = "Alt+Q";
     rerender(
       <ChartSettingsDialog
-        settings={hydratedSettings}
+        settings={update1}
         templates={[]}
         onSave={onSave}
         onSaveTemplate={vi.fn()}
@@ -873,6 +1022,24 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         onClose={vi.fn()}
       />,
     );
+    expect(screen.getByRole("button", { name: "Shortcut for Ray" }).textContent).toBe("Unassigned");
+
+    // (c) Update 2 sets Ray: "Alt+W" (no longer collides) -> Ray becomes "Alt+W" while Trendline stays "Alt+Q"
+    const update2 = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+    update2.symbol.precision = "1/1000";
+    update2.shortcuts.ray = "Alt+W";
+    rerender(
+      <ChartSettingsDialog
+        settings={update2}
+        templates={[]}
+        onSave={onSave}
+        onSaveTemplate={vi.fn()}
+        onDeleteTemplate={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Shortcut for Ray" }).textContent).toBe("Alt+W");
+    expect(screen.getByRole("button", { name: "Shortcut for Trendline" }).textContent).toBe("Alt+Q");
 
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Ok" }));
@@ -881,7 +1048,8 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     const saved = onSave.mock.calls[0]![0];
     expect(saved.canvas.backgroundColor1).toBe("#2962ff");
     expect(saved.symbol.precision).toBe("1/1000");
-    expect(saved.shortcuts.ray).toBe("");
+    expect(saved.shortcuts.ray).toBe("Alt+W");
+    expect(saved.shortcuts.trendline).toBe("Alt+Q");
   });
 
   it("renders Shortcut key tab, records combos with duplicate reassignment and Escape guard, and saves/cancels cleanly", () => {

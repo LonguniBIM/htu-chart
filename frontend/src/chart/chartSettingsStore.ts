@@ -1077,24 +1077,24 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   updateSettings: (next, options) => {
     const sanitizedNext = cloneChartSettings(next);
-    if (!get().hydrated || !serverHydrated) {
-      const delta = diffChartSettingsPatch(get().settings, sanitizedNext);
-      if (options?.touchedShortcuts && options.touchedShortcuts.length > 0) {
-        const explicitShortcuts: Partial<ChartShortcutsSettings> = {
-          ...(delta.shortcuts ?? {}),
-        };
+    const delta = diffChartSettingsPatch(get().settings, sanitizedNext);
+    const hasTouchedShortcuts = Boolean(
+      options?.touchedShortcuts && options.touchedShortcuts.length > 0,
+    );
+    if (options?.touchedShortcuts !== undefined) {
+      delete delta.shortcuts;
+      if (options.touchedShortcuts.length > 0) {
+        const explicitShortcuts: Partial<ChartShortcutsSettings> = {};
         for (const toolId of options.touchedShortcuts) {
           explicitShortcuts[toolId] = sanitizedNext.shortcuts[toolId];
         }
         delta.shortcuts = explicitShortcuts;
-      } else if (
-        !hasAnyPatchKeys(delta) &&
-        DRAWING_SHORTCUT_TOOL_IDS.every(
-          (toolId) => sanitizedNext.shortcuts[toolId] === DEFAULT_DRAWING_SHORTCUTS[toolId],
-        )
-      ) {
-        delta.shortcuts = { ...DEFAULT_DRAWING_SHORTCUTS };
       }
+    }
+    if (!hasAnyPatchKeys(delta) && !hasTouchedShortcuts) {
+      return;
+    }
+    if (!get().hydrated || !serverHydrated) {
       pendingPreHydratePatch = mergePendingPatch(pendingPreHydratePatch, delta);
     }
     set({
