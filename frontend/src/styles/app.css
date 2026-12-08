@@ -2001,9 +2001,40 @@ body,
 .chart-settings-dialog__body {
   display: grid;
   grid-template-columns: 152px 1fr;
+  grid-template-rows: minmax(0, 1fr);
   min-height: 280px;
-  max-height: 360px;
+  max-height: min(420px, calc(100vh - 160px));
   overflow: hidden;
+}
+
+.chart-settings-dialog__sidebar,
+.chart-settings-dialog__content {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: #4b5563 #181b25;
+}
+
+.chart-settings-dialog__sidebar::-webkit-scrollbar,
+.chart-settings-dialog__content::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chart-settings-dialog__sidebar::-webkit-scrollbar-track,
+.chart-settings-dialog__content::-webkit-scrollbar-track {
+  background: #181b25;
+}
+
+.chart-settings-dialog__sidebar::-webkit-scrollbar-thumb,
+.chart-settings-dialog__content::-webkit-scrollbar-thumb {
+  background: #4b5563;
+  border-radius: 3px;
+}
+
+.chart-settings-dialog__sidebar::-webkit-scrollbar-thumb:hover,
+.chart-settings-dialog__content::-webkit-scrollbar-thumb:hover {
+  background: #6b7280;
 }
 
 .chart-settings-dialog__sidebar {
@@ -2041,7 +2072,6 @@ body,
 
 .chart-settings-dialog__content {
   padding: 12px 16px;
-  overflow-y: auto;
 }
 
 .chart-settings-dialog__section-group {

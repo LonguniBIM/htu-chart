@@ -126,6 +126,7 @@ import {
   reconcileSnapshotWithBufferedBars,
   type PaneFetchTarget,
 } from "./fetchGuard";
+import { snapFutureCrosshairTime } from "./futureCrosshair";
 
 export interface ChartPaneProps {
   pane: PaneConfig;
@@ -1385,13 +1386,13 @@ export function ChartPane({
             tfSec,
           );
           const lastBarTime = activeBars[activeBars.length - 1]!.time;
-          if (
-            extrapolatedTime !== null &&
-            Number.isFinite(extrapolatedTime) &&
-            extrapolatedTime > lastBarTime
-          ) {
+          const snappedFutureTime =
+            extrapolatedTime !== null
+              ? snapFutureCrosshairTime(extrapolatedTime, lastBarTime, tfSec)
+              : null;
+          if (snappedFutureTime !== null) {
             const label = formatChartTimestamp(
-              extrapolatedTime as Time,
+              snappedFutureTime as Time,
               chartSettingsRef.current,
             );
             const effPlotWidth = plotWidth > 0 ? plotWidth : Math.max(container.clientWidth, 240);

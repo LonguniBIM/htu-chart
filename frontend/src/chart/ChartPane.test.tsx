@@ -24,6 +24,7 @@ import { LayoutSyncController } from "../layout/syncController";
 import { useReplayStore } from "../replay/replayStore";
 import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
 import { ChartPane } from "./ChartPane";
+import { snapFutureCrosshairTime } from "./futureCrosshair";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
 import {
@@ -7484,6 +7485,139 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       }
     });
     expect(container.querySelector(".chart-pane__future-time-badge")).toBeNull();
+  });
+
+  it("snaps fractional future crosshair hover positions to exact timeframe boundaries in ChartPane", async () => {
+    /**
+     * Contract: Hovering at fractional pixel positions in the future whitespace margin
+     * must snap the displayed future crosshair badge timestamp to exact bar boundaries
+     * of the active pane's timeframe (>= 1 bar ahead of lastBarTime) with zero mid-bar minutes.
+     * Defect caught: Unsnapped xToTime extrapolation showing odd mid-bar minutes (e.g. 17:33
+     * or 17:26 on 5m, 09:52 on 15m) when hovering between bar slots in the future margin.
+     */
+    const t5m0 = 1700000100; // 2023-11-14 17:15:00 NY
+    const bars5m = [
+      makeBar(t5m0, 5000),
+      makeBar(t5m0 + 300, 5005),
+      makeBar(t5m0 + 600, 5010), // 17:25:00 NY
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars5m));
+    const wsFake = createFakeWsClient();
+    const coordinator = new PaneFetchCoordinator();
+    const pane5m: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "5m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const { container, rerender } = render(
+      <ChartPane
+        pane={pane5m}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // x=208 -> logical=3.6 (+1.6 bars = +480s -> raw 17:33:00), must snap to +2 bars (17:35).
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 208, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")?.textContent).toBe(
+      "2023-11-14 17:35",
+    );
+
+    // x=166 -> logical=2.2 (+0.2 bars = +60s -> raw 17:26:00), must clamp to >= 1 bar ahead (17:30).
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 166, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")?.textContent).toBe(
+      "2023-11-14 17:30",
+    );
+
+    // Switch to 15m aligned bars (09:00, 09:15, 09:30 NY on 2023-11-15).
+    const t15m0 = 1700056800; // 2023-11-15 09:00:00 NY
+    const bars15m = [
+      makeBar(t15m0, 5020),
+      makeBar(t15m0 + 900, 5025),
+      makeBar(t15m0 + 1800, 5030), // 09:30:00 NY
+    ];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars15m));
+    const pane15m: PaneConfig = { ...pane5m, timeframe: "15m" };
+    rerender(
+      <ChartPane
+        pane={pane15m}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // x=205 -> logical=3.5 (+1.5 bars = +1350s -> raw 09:52:30), must snap to +2 bars (10:00).
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 205, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")?.textContent).toBe(
+      "2023-11-15 10:00",
+    );
+  });
+
+  it("snapFutureCrosshairTime snaps across 5m, 15m, 1h, and 135m timeframes and rejects non-future or invalid inputs", () => {
+    /**
+     * Contract: snapFutureCrosshairTime returns null for non-finite inputs, tfSec <= 0,
+     * or extrapolatedTime <= lastBarTime; otherwise it snaps strictly >= 1 timeframe
+     * step ahead of lastBarTime using nearest-step rounding.
+     * Defect caught: Snapping backwards onto lastBarTime for small positive offsets,
+     * accepting non-finite/non-positive timeframe inputs, or drifting off CME session-anchored
+     * bar phases such as 135m (18:00 -> 20:15 -> 22:30 NY).
+     */
+    // Invalid & non-future guards
+    expect(snapFutureCrosshairTime(1700000700, 1700000700, 300)).toBeNull();
+    expect(snapFutureCrosshairTime(1700000400, 1700000700, 300)).toBeNull();
+    expect(snapFutureCrosshairTime(1700001000, 1700000700, 0)).toBeNull();
+    expect(snapFutureCrosshairTime(1700001000, 1700000700, -300)).toBeNull();
+    expect(snapFutureCrosshairTime(Number.NaN, 1700000700, 300)).toBeNull();
+    expect(snapFutureCrosshairTime(1700001000, Number.POSITIVE_INFINITY, 300)).toBeNull();
+    expect(snapFutureCrosshairTime(1700001000, 1700000700, Number.NaN)).toBeNull();
+
+    // 5m (300s): 17:25:00 NY = 1700000700
+    // +1s -> clamps to +1 bar (17:30:00 = 1700001000); +449s (~1.497 bars) -> +1 bar; +450s (1.5 bars) -> +2 bars (17:35:00 = 1700001300)
+    expect(snapFutureCrosshairTime(1700000701, 1700000700, 300)).toBe(1700001000);
+    expect(snapFutureCrosshairTime(1700001149, 1700000700, 300)).toBe(1700001000);
+    expect(snapFutureCrosshairTime(1700001150, 1700000700, 300)).toBe(1700001300);
+
+    // 15m (900s): 09:30:00 NY = 1700058600 -> +1100s (~1.22 bars) -> 09:45:00 (1700059500); +1350s (1.5 bars) -> 10:00:00 (1700060400)
+    expect(snapFutureCrosshairTime(1700059700, 1700058600, 900)).toBe(1700059500);
+    expect(snapFutureCrosshairTime(1700059950, 1700058600, 900)).toBe(1700060400);
+
+    // 1h (3600s): 10:00:00 NY = 1700060400 -> +2700s (0.75 bars) -> 11:00:00 (1700064000); +9000s (2.5 bars) -> 13:00:00 (1700071200)
+    expect(snapFutureCrosshairTime(1700063100, 1700060400, 3600)).toBe(1700064000);
+    expect(snapFutureCrosshairTime(1700069400, 1700060400, 3600)).toBe(1700071200);
+
+    // 135m (8100s) CME Globex session open 18:00:00 NY = 1700002800 (23:00 UTC)
+    // +1000s -> 20:15:00 NY (1700010900); +12150s (1.5 bars) -> 22:30:00 NY (1700019000)
+    expect(snapFutureCrosshairTime(1700003800, 1700002800, 8100)).toBe(1700010900);
+    expect(snapFutureCrosshairTime(1700014950, 1700002800, 8100)).toBe(1700019000);
   });
 
   it("supports Shift+Click quick measure in cursor mode, Escape cancellation, and respects rebound/unbound measure shortcut", async () => {
