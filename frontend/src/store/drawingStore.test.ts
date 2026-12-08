@@ -619,16 +619,19 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
     expect(authErrors).toEqual([{ status: 401, detail: "Template auth expired" }]);
   });
 
-  it("serializes concurrent template mutations in FIFO order and discards stale loadTemplates settlements", async () => {
+  it("serializes loadTemplates/saveTemplate/setDefaultTemplate in FIFO order, preserves pre-existing defaults on initial load, and detaches hanging queue on reset()", async () => {
     /**
      * Contract:
-     * 1. Concurrent template mutations (setDefaultTemplate A then B) serialize behind
-     *    enqueueTemplateMutation so B's request does not fire until A finishes and final
-     *    Zustand state reflects B (last requested operation).
-     * 2. An in-flight loadTemplates() started before a mutation cannot overwrite state
-     *    updated by that mutation when loadTemplates() resolves late.
-     * Defect caught: Out-of-order HTTP responses or stale loadTemplates overwriting newer
-     * default template state in Zustand.
+     * 1. loadTemplates, saveTemplate, removeTemplate, and setDefaultTemplate serialize behind
+     *    a per-session FIFO queue; saveTemplate/setDefaultTemplate never prematurely mark
+     *    templatesLoaded=true before loadTemplates populates existing server templates.
+     * 2. Overlapping loadTemplates() + saveTemplate() preserves both pre-existing defaults and
+     *    the newly saved template whether load or save is queued first.
+     * 3. Concurrent setDefaultTemplate A -> B executes strictly in FIFO order.
+     * 4. reset() detaches any hanging previous-session promise so session-2 template operations
+     *    run immediately without blocking.
+     * Defect caught: saveTemplate wiping pre-existing templates on initial load, out-of-order
+     * template mutations, or hanging session-1 fetch deadlocking session-2 template actions.
      */
     const tplA = {
       id: "tpl-fifo-a",
@@ -636,7 +639,7 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       drawing_type: "hline" as const,
       style: { color: "#38bdf8" },
       metadata: {},
-      is_default: false,
+      is_default: true,
       created_at_utc: 1700000000,
       updated_at_utc: 1700000000,
     };
@@ -650,11 +653,20 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       created_at_utc: 1700000000,
       updated_at_utc: 1700000000,
     };
+    const tplSaved = {
+      id: "tpl-fifo-saved",
+      name: "Gamma",
+      drawing_type: "vline" as const,
+      style: { color: "#f59e0b" },
+      metadata: { label: "Open" },
+      is_default: false,
+      created_at_utc: 1700000050,
+      updated_at_utc: 1700000050,
+    };
 
-    useDrawingStore.setState({ templates: [tplA, tplB], templatesLoaded: true });
-
-    let resolveStaleLoad!: (res: Response) => void;
+    let resolveLoad1!: (res: Response) => void;
     let resolveSetA!: (res: Response) => void;
+    let loadCount = 0;
     const callOrder: string[] = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -663,9 +675,16 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       callOrder.push(`${method} ${url}`);
 
       if (url === "/api/drawings/templates" && method === "GET") {
-        return new Promise<Response>((resolve) => {
-          resolveStaleLoad = resolve;
-        });
+        loadCount += 1;
+        if (loadCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveLoad1 = resolve;
+          });
+        }
+        return jsonResponse(200, { templates: [tplA, tplB, tplSaved] });
+      }
+      if (url === "/api/drawings/templates" && method === "POST") {
+        return jsonResponse(200, { template: tplSaved });
       }
       if (url === "/api/drawings/templates/tpl-fifo-a/default") {
         return new Promise<Response>((resolve) => {
@@ -677,22 +696,70 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
           template: { ...tplB, is_default: true, updated_at_utc: 1700000200 },
         });
       }
+      if (url === "/api/drawings/templates/tpl-hanging/default") {
+        // Intentionally never resolves (even ignoring AbortSignal) to verify reset() detachment
+        return new Promise<Response>(() => {});
+      }
       return jsonResponse(500, { detail: `Unexpected ${method} ${url}` });
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    // Start slow loadTemplates(), then fire setDefaultTemplate(A) and setDefaultTemplate(B) back-to-back
-    const loadPromise = useDrawingStore.getState().loadTemplates();
-    const setAPromise = useDrawingStore.getState().setDefaultTemplate("tpl-fifo-a", true);
-    const setBPromise = useDrawingStore.getState().setDefaultTemplate("tpl-fifo-b", true);
+    // 1. Overlapping initial loadTemplates() (templatesLoaded=false) + saveTemplate() preserves both
+    const pLoad1 = useDrawingStore.getState().loadTemplates();
+    const pSave1 = useDrawingStore.getState().saveTemplate({
+      name: "Gamma",
+      drawing_type: "vline",
+      style: { color: "#f59e0b" },
+      metadata: { label: "Open" },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    // saveTemplate waits behind loadTemplates in FIFO queue
+    expect(callOrder).toEqual(["GET /api/drawings/templates"]);
 
-    await Promise.resolve();
-    await Promise.resolve();
-    // Only GET /templates and POST A/default should have fired; B is queued behind A
+    resolveLoad1(jsonResponse(200, { templates: [tplA, tplB] }));
+    await Promise.all([pLoad1, pSave1]);
     expect(callOrder).toEqual([
       "GET /api/drawings/templates",
-      "POST /api/drawings/templates/tpl-fifo-a/default",
+      "POST /api/drawings/templates",
     ]);
+    expect(useDrawingStore.getState().templatesLoaded).toBe(true);
+    expect(useDrawingStore.getState().templates.map((t) => t.id)).toEqual([
+      "tpl-fifo-a",
+      "tpl-fifo-b",
+      "tpl-fifo-saved",
+    ]);
+    expect(useDrawingStore.getState().templates.find((t) => t.id === "tpl-fifo-a")?.is_default).toBe(
+      true,
+    );
+
+    // 2. saveTemplate() queued before loadTemplates() does not set templatesLoaded=true prematurely
+    useDrawingStore.getState().reset();
+    callOrder.length = 0;
+    const pSaveFirst = useDrawingStore.getState().saveTemplate({
+      name: "Gamma",
+      drawing_type: "vline",
+      style: { color: "#f59e0b" },
+      metadata: { label: "Open" },
+    });
+    const pLoadSecond = useDrawingStore.getState().loadTemplates();
+    await pSaveFirst;
+    expect(useDrawingStore.getState().templatesLoaded).toBe(false);
+    await pLoadSecond;
+    expect(useDrawingStore.getState().templatesLoaded).toBe(true);
+    expect(useDrawingStore.getState().templates.map((t) => t.id)).toEqual([
+      "tpl-fifo-a",
+      "tpl-fifo-b",
+      "tpl-fifo-saved",
+    ]);
+
+    // 3. Concurrent setDefaultTemplate(A) then setDefaultTemplate(B) execute in strict FIFO order
+    callOrder.length = 0;
+    const setAPromise = useDrawingStore.getState().setDefaultTemplate("tpl-fifo-a", true);
+    const setBPromise = useDrawingStore.getState().setDefaultTemplate("tpl-fifo-b", true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(callOrder).toEqual(["POST /api/drawings/templates/tpl-fifo-a/default"]);
 
     resolveSetA(
       jsonResponse(200, {
@@ -700,26 +767,25 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       }),
     );
     await Promise.all([setAPromise, setBPromise]);
-
     expect(callOrder).toEqual([
-      "GET /api/drawings/templates",
       "POST /api/drawings/templates/tpl-fifo-a/default",
       "POST /api/drawings/templates/tpl-fifo-b/default",
     ]);
-
-    // Late-settling stale GET /templates (reporting tplA as default) must be ignored
-    resolveStaleLoad(
-      jsonResponse(200, {
-        templates: [
-          { ...tplA, is_default: true },
-          { ...tplB, is_default: false },
-        ],
-      }),
-    );
-    await loadPromise;
-
     const finalTemplates = useDrawingStore.getState().templates;
     expect(finalTemplates.find((t) => t.id === "tpl-fifo-a")?.is_default).toBe(false);
     expect(finalTemplates.find((t) => t.id === "tpl-fifo-b")?.is_default).toBe(true);
+
+    // 4. Hanging session-1 request does NOT block session-2 after reset()
+    void useDrawingStore.getState().setDefaultTemplate("tpl-hanging", true);
+    await Promise.resolve();
+    await Promise.resolve();
+    useDrawingStore.getState().reset();
+    useDrawingStore.setState({ templates: [tplA, tplB], templatesLoaded: true });
+
+    const session2Res = await useDrawingStore.getState().setDefaultTemplate("tpl-fifo-b", true);
+    expect(session2Res?.is_default).toBe(true);
+    expect(useDrawingStore.getState().templates.find((t) => t.id === "tpl-fifo-b")?.is_default).toBe(
+      true,
+    );
   });
 });

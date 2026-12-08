@@ -80,6 +80,7 @@ import {
   INSTRUMENT_SPECS,
   extractTemplateMetadata,
   type DrawingAnchor,
+  type DrawingCoordinates,
   type DrawingDraft,
   type DrawingMetadataConfig,
   type DrawingRecord,
@@ -235,6 +236,34 @@ function resolveDefaultTemplatePayload(
     ...(Object.keys(tplStyle).length > 0 ? { style: tplStyle } : {}),
     ...(Object.keys(mergedMetadata).length > 0 ? { metadata: mergedMetadata } : {}),
   };
+}
+
+function createUserDrawingWithDefault(
+  scope: DrawingScopeTarget,
+  type: PersistedDrawingType,
+  coordinates: DrawingCoordinates,
+  baseMetadata?: Record<string, unknown>,
+): void {
+  const store = useDrawingStore.getState();
+  const dispatch = () => {
+    const tplPayload = resolveDefaultTemplatePayload(type, baseMetadata);
+    void useDrawingStore.getState().createDrawing(scope, {
+      type,
+      coordinates,
+      ...tplPayload,
+    });
+  };
+  if (store.templatesLoaded) {
+    dispatch();
+    return;
+  }
+  const requestEpoch = store.sessionEpoch;
+  void store.loadTemplates().then(() => {
+    if (useDrawingStore.getState().sessionEpoch !== requestEpoch) {
+      return;
+    }
+    dispatch();
+  });
 }
 
 interface FormatLegendOptions {
@@ -1735,17 +1764,17 @@ export function ChartPane({
       restoreChartInteraction();
       setDraftState(null);
       useDrawingStore.getState().setActiveTool("cursor");
-      const tplPayload = resolveDefaultTemplatePayload(draft.tool, metadata);
-      void useDrawingStore.getState().createDrawing(scope, {
-        type: draft.tool,
-        coordinates: {
+      createUserDrawingWithDefault(
+        scope,
+        draft.tool,
+        {
           anchors: [
             { role: "start", time: start.time, price: start.price },
             { role: "end", time: endTime, price: endPrice },
           ],
         },
-        ...tplPayload,
-      });
+        metadata,
+      );
     };
 
     const finalizePathTool = (scope: DrawingScopeTarget, draft: DrawingDraft) => {
@@ -1767,12 +1796,7 @@ export function ChartPane({
         syncOverlayPrimitive(null);
         return;
       }
-      const tplPayload = resolveDefaultTemplatePayload("path");
-      void useDrawingStore.getState().createDrawing(scope, {
-        type: "path",
-        coordinates: { anchors: normalized },
-        ...tplPayload,
-      });
+      createUserDrawingWithDefault(scope, "path", { anchors: normalized });
     };
 
     const releasePointerSafely = (pointerId: number) => {
@@ -1956,26 +1980,16 @@ export function ChartPane({
           return;
         }
         storeState.setActiveTool("cursor");
-        const tplPayload = resolveDefaultTemplatePayload("vline");
-        void storeState.createDrawing(scope, {
-          type: "vline",
-          coordinates: {
-            anchors: [{ role: "level", time: snappedTime, price: pt.price }],
-          },
-          ...tplPayload,
+        createUserDrawingWithDefault(scope, "vline", {
+          anchors: [{ role: "level", time: snappedTime, price: pt.price }],
         });
         return;
       }
 
       if (tool === "hline") {
         storeState.setActiveTool("cursor");
-        const tplPayload = resolveDefaultTemplatePayload("hline");
-        void storeState.createDrawing(scope, {
-          type: "hline",
-          coordinates: {
-            anchors: [{ role: "level", time: pt.time, price: pt.price }],
-          },
-          ...tplPayload,
+        createUserDrawingWithDefault(scope, "hline", {
+          anchors: [{ role: "level", time: pt.time, price: pt.price }],
         });
         return;
       }
@@ -2004,12 +2018,7 @@ export function ChartPane({
               ];
         const clampedAnchors = clampPositionAnchors(tool, rawAnchors, "entry", tickSize);
         storeState.setActiveTool("cursor");
-        const tplPayload = resolveDefaultTemplatePayload(tool);
-        void storeState.createDrawing(scope, {
-          type: tool,
-          coordinates: { anchors: clampedAnchors },
-          ...tplPayload,
-        });
+        createUserDrawingWithDefault(scope, tool, { anchors: clampedAnchors });
         return;
       }
 

@@ -170,7 +170,9 @@ function reconcileSelectedId(
 const loadControllers = new Map<string, AbortController>();
 const mutationControllers = new Set<AbortController>();
 const mutationQueues = new Map<string, Promise<void>>();
+const templateControllers = new Set<AbortController>();
 let templateMutationQueue: Promise<void> = Promise.resolve();
+let inFlightTemplateLoad: Promise<DrawingTemplateRecord[]> | null = null;
 let templateEpoch = 0;
 
 function enqueueTemplateMutation<T>(task: () => Promise<T>): Promise<T> {
@@ -208,6 +210,10 @@ function abortAllControllers(): void {
     controller.abort();
   }
   mutationControllers.clear();
+  for (const controller of templateControllers) {
+    controller.abort();
+  }
+  templateControllers.clear();
 }
 
 export const useDrawingStore = create<DrawingStoreState>((set, get) => {
@@ -277,30 +283,39 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
 
   const runSerializedTemplateMutation = <R, T>(
     fallback: T,
-    apiCall: () => Promise<R>,
+    apiCall: (signal: AbortSignal) => Promise<R>,
     onSuccess: (result: R) => T,
   ): Promise<T> => {
     const requestEpoch = get().sessionEpoch;
+    inFlightTemplateLoad = null;
     templateEpoch += 1;
     return enqueueTemplateMutation(async () => {
       if (get().sessionEpoch !== requestEpoch) {
         return fallback;
       }
+      const controller = new AbortController();
+      templateControllers.add(controller);
       try {
-        const result = await apiCall();
-        if (get().sessionEpoch !== requestEpoch) {
+        const result = await apiCall(controller.signal);
+        if (controller.signal.aborted || get().sessionEpoch !== requestEpoch) {
           return fallback;
         }
         templateEpoch += 1;
         return onSuccess(result);
       } catch (err) {
-        if (get().sessionEpoch !== requestEpoch) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          get().sessionEpoch !== requestEpoch
+        ) {
           return fallback;
         }
         if (isAuthError(err)) {
           get().authErrorHandler?.(err.status, err.detail);
         }
         return fallback;
+      } finally {
+        templateControllers.delete(controller);
       }
     });
   };
@@ -517,35 +532,56 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
       updateScope(key, target, (prev) => ({ ...prev, error: null }));
     },
 
-    loadTemplates: async () => {
+    loadTemplates: () => {
       const requestEpoch = get().sessionEpoch;
-      const startTemplateEpoch = templateEpoch;
-      try {
-        const response = await fetchDrawingTemplates();
-        if (get().sessionEpoch !== requestEpoch) {
-          return [];
-        }
-        if (templateEpoch !== startTemplateEpoch) {
-          return get().templates;
-        }
-        const templates = Array.isArray(response.templates) ? response.templates : [];
-        set({ templates, templatesLoaded: true });
-        return templates;
-      } catch (err) {
-        if (get().sessionEpoch !== requestEpoch) {
-          return [];
-        }
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          get().authErrorHandler?.(err.status, err.detail);
-        }
-        return get().templates;
+      if (inFlightTemplateLoad !== null) {
+        return inFlightTemplateLoad;
       }
+      const loadPromise = enqueueTemplateMutation(async () => {
+        if (get().sessionEpoch !== requestEpoch) {
+          return [];
+        }
+        const startTemplateEpoch = templateEpoch;
+        const controller = new AbortController();
+        templateControllers.add(controller);
+        try {
+          const response = await fetchDrawingTemplates(undefined, controller.signal);
+          if (controller.signal.aborted || get().sessionEpoch !== requestEpoch) {
+            return [];
+          }
+          if (templateEpoch !== startTemplateEpoch) {
+            return get().templates;
+          }
+          const templates = Array.isArray(response.templates) ? response.templates : [];
+          set({ templates, templatesLoaded: true });
+          return templates;
+        } catch (err) {
+          if (
+            controller.signal.aborted ||
+            isAbortError(err) ||
+            get().sessionEpoch !== requestEpoch
+          ) {
+            return [];
+          }
+          if (isAuthError(err)) {
+            get().authErrorHandler?.(err.status, err.detail);
+          }
+          return get().templates;
+        } finally {
+          templateControllers.delete(controller);
+          if (inFlightTemplateLoad === loadPromise) {
+            inFlightTemplateLoad = null;
+          }
+        }
+      });
+      inFlightTemplateLoad = loadPromise;
+      return loadPromise;
     },
 
     saveTemplate: (input) =>
       runSerializedTemplateMutation(
         null,
-        () => saveDrawingTemplate(input),
+        (signal) => saveDrawingTemplate(input, signal),
         (response) => {
           const saved = response.template;
           set((state) => {
@@ -555,7 +591,7 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
                 !(t.drawing_type === saved.drawing_type && t.name === saved.name),
             );
             const next = [...filtered, saved].sort((a, b) => a.name.localeCompare(b.name));
-            return { templates: next, templatesLoaded: true };
+            return { templates: next };
           });
           return saved;
         },
@@ -564,7 +600,7 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
     removeTemplate: (templateId) =>
       runSerializedTemplateMutation(
         false,
-        () => deleteDrawingTemplate(templateId),
+        (signal) => deleteDrawingTemplate(templateId, signal),
         () => {
           set((state) => ({
             templates: state.templates.filter((t) => t.id !== templateId),
@@ -576,7 +612,7 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
     setDefaultTemplate: (templateId, isDefault = true) =>
       runSerializedTemplateMutation(
         null,
-        () => setDefaultDrawingTemplate(templateId, isDefault),
+        (signal) => setDefaultDrawingTemplate(templateId, isDefault, signal),
         (response) => {
           const saved = response.template;
           set((state) => {
@@ -595,7 +631,7 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
               next.push(saved);
               next.sort((a, b) => a.name.localeCompare(b.name));
             }
-            return { templates: next, templatesLoaded: true };
+            return { templates: next };
           });
           return saved;
         },
@@ -790,6 +826,8 @@ export const useDrawingStore = create<DrawingStoreState>((set, get) => {
 
     reset: () => {
       abortAllControllers();
+      templateMutationQueue = Promise.resolve();
+      inFlightTemplateLoad = null;
       templateEpoch += 1;
       set((state) => ({
         activeTool: "cursor",

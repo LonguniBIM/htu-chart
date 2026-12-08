@@ -10159,4 +10159,218 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
 
     view.unmount();
   });
+
+  it("awaits initial loadTemplates() before creating a drawing when templatesLoaded is false and applies short_position default template", async () => {
+    /**
+     * Contract: When a user creates a drawing (e.g. vline or short_position) before initial
+     * loadTemplates() finishes (templatesLoaded === false), ChartPane awaits loadTemplates()
+     * and applies the loaded default template's style and sanitized metadata instead of silently
+     * dropping it.
+     * Defect caught: Drawing placed immediately after mount missing active default template or
+     * short_position omitting default template style/metadata.
+     */
+    const t0 = 1700000000;
+    const bars: OhlcvBar[] = [makeBar(t0, 5000), makeBar(t0 + 300, 5002)];
+    fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars));
+    postDrawingCommandMock.mockImplementation(async (_sym, cmd) => ({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES",
+        name: "Micro E-mini S&P 500",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: 1,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: ["created-async"],
+      drawings:
+        cmd.action === "create"
+          ? [
+              {
+                id: "created-async",
+                revision: 1,
+                type: cmd.drawing.type,
+                symbol: "MES",
+                contract_id: "CON.F.US.MES.H26",
+                pane_id: "pane-1",
+                created_by: "user",
+                source_bar_refs: [],
+                coordinates: cmd.drawing.coordinates,
+                style: cmd.drawing.style ?? {},
+                metadata: cmd.drawing.metadata ?? {},
+                created_at_utc: t0,
+                updated_at_utc: t0,
+              },
+            ]
+          : [],
+    }));
+
+    let resolveTemplatesFetch!: (res: Response) => void;
+    const fetchStub = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/drawings/templates") {
+        return new Promise<Response>((resolve) => {
+          resolveTemplatesFetch = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchStub);
+
+    try {
+      const pane: PaneConfig = {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        timeframe: "5m",
+        live_mode: false,
+        playback_mode: "live",
+      };
+
+      const view = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={createFakeWsClient().client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useDrawingStore.getState().templatesLoaded).toBe(false);
+
+      const canvas = view.container.querySelector(".chart-pane__canvas") as HTMLElement;
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 600,
+        height: 400,
+        right: 600,
+        bottom: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      // Place vline while templatesLoaded is still false
+      useDrawingStore.getState().setActiveTool("vline");
+      await act(async () => {
+        fireEvent.pointerDown(canvas, {
+          clientX: 130,
+          clientY: 200,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 1,
+        });
+        fireEvent.pointerUp(canvas, {
+          clientX: 130,
+          clientY: 200,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 1,
+        });
+        await Promise.resolve();
+      });
+
+      // createDrawing must wait for initial loadTemplates() before dispatching
+      expect(postDrawingCommandMock).not.toHaveBeenCalled();
+
+      // Now resolve GET /api/drawings/templates with active defaults for vline + short_position
+      await act(async () => {
+        resolveTemplatesFetch(
+          new Response(
+            JSON.stringify({
+              templates: [
+                {
+                  id: "tpl-vl-async",
+                  name: "Async VLine",
+                  drawing_type: "vline",
+                  style: { color: "#f59e0b", lineWidth: 3 },
+                  metadata: { label: "London", locked: true },
+                  is_default: true,
+                  created_at_utc: t0,
+                  updated_at_utc: t0,
+                },
+                {
+                  id: "tpl-short-async",
+                  name: "Async Short",
+                  drawing_type: "short_position",
+                  style: { stopColor: "#dc2626", targetColor: "#16a34a" },
+                  metadata: { accountSize: 25000, riskAmount: 2, riskType: "percent" },
+                  is_default: true,
+                  created_at_utc: t0,
+                  updated_at_utc: t0,
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+      expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+        "MES",
+        expect.objectContaining({
+          action: "create",
+          drawing: expect.objectContaining({
+            type: "vline",
+            style: { color: "#f59e0b", lineWidth: 3 },
+            metadata: { label: "London" },
+          }),
+        }),
+        expect.any(AbortSignal),
+      );
+
+      // Now place short_position -> applies short_position default template synchronously
+      useDrawingStore.getState().setActiveTool("short_position");
+      await act(async () => {
+        fireEvent.pointerDown(canvas, {
+          clientX: 100,
+          clientY: 200,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 2,
+        });
+        fireEvent.pointerUp(canvas, {
+          clientX: 100,
+          clientY: 200,
+          button: 0,
+          pointerType: "mouse",
+          pointerId: 2,
+        });
+        await Promise.resolve();
+      });
+
+      expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+      expect(postDrawingCommandMock).toHaveBeenLastCalledWith(
+        "MES",
+        expect.objectContaining({
+          action: "create",
+          drawing: expect.objectContaining({
+            type: "short_position",
+            style: { stopColor: "#dc2626", targetColor: "#16a34a" },
+            metadata: { accountSize: 25000, riskAmount: 2, riskType: "percent" },
+          }),
+        }),
+        expect.any(AbortSignal),
+      );
+
+      view.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
