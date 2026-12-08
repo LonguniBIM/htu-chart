@@ -2002,7 +2002,7 @@ body,
   display: grid;
   grid-template-columns: 152px 1fr;
   grid-template-rows: minmax(0, 1fr);
-  min-height: 280px;
+  min-height: min(280px, calc(100vh - 160px));
   max-height: min(420px, calc(100vh - 160px));
   overflow: hidden;
 }

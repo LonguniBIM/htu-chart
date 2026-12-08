@@ -7537,6 +7537,16 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       "2023-11-14 17:35",
     );
 
+    // x=202 -> logical=3.4 (+1.4 bars = +420s -> raw 17:32:00), must round to +1 bar (17:30), NOT +2 (Math.ceil).
+    act(() => {
+      for (const h of crosshairMoveHandlers) {
+        h({ point: { x: 202, y: 80 }, time: undefined, seriesData: new Map() });
+      }
+    });
+    expect(container.querySelector(".chart-pane__future-time-badge")?.textContent).toBe(
+      "2023-11-14 17:30",
+    );
+
     // x=166 -> logical=2.2 (+0.2 bars = +60s -> raw 17:26:00), must clamp to >= 1 bar ahead (17:30).
     act(() => {
       for (const h of crosshairMoveHandlers) {
@@ -7554,7 +7564,10 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       makeBar(t15m0 + 900, 5025),
       makeBar(t15m0 + 1800, 5030), // 09:30:00 NY
     ];
-    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars15m));
+    fetchBarsMock.mockResolvedValue({
+      ...makeBarsResponse("CON.F.US.MES.H26", bars15m),
+      timeframe: "15m",
+    });
     const pane15m: PaneConfig = { ...pane5m, timeframe: "15m" };
     rerender(
       <ChartPane
