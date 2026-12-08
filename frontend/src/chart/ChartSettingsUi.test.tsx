@@ -576,6 +576,12 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         new KeyboardEvent("keydown", { key: "r", ctrlKey: true, altKey: true, code: "KeyR" }),
       ),
     ).toBeNull();
+    // Dvorak layout: key='r' with Alt pressed is reserved even when physical code is KeyO
+    expect(
+      formatKeyboardEventToShortcut(
+        new KeyboardEvent("keydown", { key: "r", altKey: true, code: "KeyO" }),
+      ),
+    ).toBeNull();
     expect(
       formatKeyboardEventToShortcut(
         new KeyboardEvent("keydown", { key: "!", shiftKey: true, code: "Digit1" }),
@@ -762,9 +768,120 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         trendline: "Alt+T",
         ray: "",
       });
+
+      // Pre-hydrate ray: "Alt+Q" colliding with server trendline: "Alt+Q" clears trendline to ""
+      useChartSettingsStore.getState().reset();
+      let resolveCollisionGet!: (res: Response) => void;
+      fetchMock.mockImplementation((input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url === "/api/chart-settings" && method === "GET") {
+          return new Promise<Response>((resolve) => {
+            resolveCollisionGet = resolve;
+          });
+        }
+        if (url === "/api/chart-settings" && method === "PUT") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { settings: Record<string, unknown> };
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                settings: body.settings,
+                custom_timeframes: [],
+                crosshair_magnet_locked: false,
+                hide_bar_marks: false,
+                templates: [],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+      const collisionHydrate = useChartSettingsStore.getState().hydrateFromServer();
+      const collisionEdit = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+      collisionEdit.shortcuts.ray = "Alt+Q";
+      useChartSettingsStore.getState().updateSettings(collisionEdit);
+      resolveCollisionGet(
+        new Response(
+          JSON.stringify({
+            settings: {
+              shortcuts: {
+                trendline: "Alt+Q",
+                ray: "Shift+A",
+              },
+            },
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await collisionHydrate;
+      await Promise.resolve();
+      expect(useChartSettingsStore.getState().settings.shortcuts.ray).toBe("Alt+Q");
+      expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("");
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("rebases ChartSettingsDialog draft when settings prop updates while open without overwriting untouched fields", () => {
+    /**
+     * Contract: When ChartSettingsDialog is opened before server hydration completes and the settings
+     * prop subsequently updates (e.g. setting precision: "1/1000" and shortcuts.ray: ""), editing an
+     * unrelated field (Precision? No, Color bars / Background) and clicking Ok preserves the newly
+     * hydrated server fields alongside the user's edit rather than saving the stale mount snapshot.
+     * Defect caught: ChartSettingsDialog saving stale pre-GET defaults on Ok when hydrated mid-edit.
+     */
+    const onSave = vi.fn();
+    const initial = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+    const { rerender } = render(
+      <ChartSettingsDialog
+        settings={initial}
+        templates={[]}
+        onSave={onSave}
+        onSaveTemplate={vi.fn()}
+        onDeleteTemplate={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // User edits only canvas.backgroundColor1 via Canvas tab while settings is still initial
+    act(() => {
+      fireEvent.click(screen.getByRole("tab", { name: "Canvas" }));
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Background color 1" }));
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Background color 1 #2962ff" }));
+    });
+
+    // Server hydration finishes and updates settings prop while dialog is open
+    const hydratedSettings = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+    hydratedSettings.symbol.precision = "1/1000";
+    hydratedSettings.shortcuts.ray = "";
+    rerender(
+      <ChartSettingsDialog
+        settings={hydratedSettings}
+        templates={[]}
+        onSave={onSave}
+        onSaveTemplate={vi.fn()}
+        onDeleteTemplate={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const saved = onSave.mock.calls[0]![0];
+    expect(saved.canvas.backgroundColor1).toBe("#2962ff");
+    expect(saved.symbol.precision).toBe("1/1000");
+    expect(saved.shortcuts.ray).toBe("");
   });
 
   it("renders Shortcut key tab, records combos with duplicate reassignment and Escape guard, and saves/cancels cleanly", () => {

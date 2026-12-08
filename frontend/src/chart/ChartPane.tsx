@@ -2289,7 +2289,7 @@ export function ChartPane({
         return;
       }
       primitive.setViewportSize(plotWidth, plotHeight);
-      const hit = primitive.hitTestAt(px, py);
+      const hit = primitive.hitTestAt(plotX, py);
       if (hit === null) {
         return;
       }
@@ -2805,6 +2805,7 @@ export function ChartPane({
         return;
       }
       if (
+        !event.defaultPrevented &&
         event.altKey &&
         event.shiftKey &&
         !event.ctrlKey &&
@@ -2826,7 +2827,12 @@ export function ChartPane({
         handleScrollToRealTime();
         return;
       }
-      if (event.altKey && (event.key === "r" || event.key === "R") && isActiveRef.current) {
+      if (
+        !event.defaultPrevented &&
+        event.altKey &&
+        (event.key === "r" || event.key === "R") &&
+        isActiveRef.current
+      ) {
         const target = event.target as HTMLElement | null;
         const tag = target?.tagName?.toUpperCase() ?? "";
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
@@ -4456,7 +4462,9 @@ export function ChartPane({
           <ChartSettingsDialog
             settings={chartSettings}
             templates={chartTemplates}
-            onSave={(next) => useChartSettingsStore.getState().updateSettings(next)}
+            onSave={(next, options) =>
+              useChartSettingsStore.getState().updateSettings(next, options)
+            }
             onSaveTemplate={(name, tplSettings) => {
               useChartSettingsStore.getState().saveTemplate(name, tplSettings);
             }}

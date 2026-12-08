@@ -216,7 +216,10 @@ export interface ChartSettingsState {
   customTimeframes: string[];
   hydrateFromServer: (signal?: AbortSignal) => Promise<void>;
   reset: () => void;
-  updateSettings: (next: ChartSettings) => void;
+  updateSettings: (
+    next: ChartSettings,
+    options?: { touchedShortcuts?: readonly DrawingShortcutToolId[] },
+  ) => void;
   patchSettings: (patch: ChartSettingsPatch) => void;
   resetSettings: () => void;
   toggleCrosshairMagnetLocked: () => void;
@@ -559,14 +562,38 @@ function buildRawKeyboardCombo(event: KeyboardEvent): string | null {
 
 export function isReservedShortcutEvent(event: KeyboardEvent): boolean {
   const rawCombo = buildRawKeyboardCombo(event);
-  if (rawCombo === null) {
-    return false;
+  if (rawCombo !== null) {
+    const parsed = parseShortcutCombo(rawCombo, true);
+    if (parsed !== null && parsed !== "" && isReservedShortcutCombo(parsed)) {
+      return true;
+    }
   }
-  const parsed = parseShortcutCombo(rawCombo, true);
-  return parsed !== null && parsed !== "" && isReservedShortcutCombo(parsed);
+  const keyLower = typeof event.key === "string" ? event.key.toLowerCase() : "";
+  if (keyLower === "delete" || keyLower === "backspace") {
+    return true;
+  }
+  if ((event.ctrlKey || event.metaKey) && (keyLower === "z" || keyLower === "y")) {
+    return true;
+  }
+  if (event.altKey && keyLower === "r") {
+    return true;
+  }
+  if (
+    event.altKey &&
+    event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    event.key === "ArrowRight"
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function formatKeyboardEventToShortcut(event: KeyboardEvent): string | null {
+  if (isReservedShortcutEvent(event)) {
+    return null;
+  }
   const rawCombo = buildRawKeyboardCombo(event);
   if (rawCombo === null) {
     return null;
@@ -843,7 +870,10 @@ function diffSection<T extends object>(prev: T, next: T): Partial<T> | undefined
   return changed ? diff : undefined;
 }
 
-function diffChartSettingsPatch(prev: ChartSettings, next: ChartSettings): ChartSettingsPatch {
+export function diffChartSettingsPatch(
+  prev: ChartSettings,
+  next: ChartSettings,
+): ChartSettingsPatch {
   const delta: ChartSettingsPatch = {};
   for (const section of CHART_SETTINGS_SECTIONS) {
     const sectionDelta = diffSection(prev[section], next[section]);
@@ -886,18 +916,44 @@ function hasAnyPatchKeys(patch: ChartSettingsPatch): boolean {
   });
 }
 
-function applyChartSettingsPatch(
+function deduplicateShortcutsForPatch(
+  merged: ChartShortcutsSettings,
+  patched: Partial<ChartShortcutsSettings>,
+): ChartShortcutsSettings {
+  const next: ChartShortcutsSettings = { ...merged };
+  for (const toolId of DRAWING_SHORTCUT_TOOL_IDS) {
+    if (!Object.prototype.hasOwnProperty.call(patched, toolId)) {
+      continue;
+    }
+    const assigned = next[toolId];
+    if (assigned === "") {
+      continue;
+    }
+    for (const otherId of DRAWING_SHORTCUT_TOOL_IDS) {
+      if (otherId !== toolId && next[otherId] === assigned) {
+        next[otherId] = "";
+      }
+    }
+  }
+  return next;
+}
+
+export function applyChartSettingsPatch(
   base: ChartSettings,
   patch: ChartSettingsPatch,
 ): ChartSettings {
+  const mergedShortcuts = patch.shortcuts
+    ? deduplicateShortcutsForPatch(
+        sanitizeChartShortcuts({ ...base.shortcuts, ...patch.shortcuts }, base.shortcuts),
+        patch.shortcuts,
+      )
+    : base.shortcuts;
   return sanitizeChartSettings({
     symbol: patch.symbol ? { ...base.symbol, ...patch.symbol } : base.symbol,
     statusLine: patch.statusLine ? { ...base.statusLine, ...patch.statusLine } : base.statusLine,
     scales: patch.scales ? { ...base.scales, ...patch.scales } : base.scales,
     canvas: patch.canvas ? { ...base.canvas, ...patch.canvas } : base.canvas,
-    shortcuts: patch.shortcuts
-      ? sanitizeChartShortcuts({ ...base.shortcuts, ...patch.shortcuts }, base.shortcuts)
-      : base.shortcuts,
+    shortcuts: mergedShortcuts,
   });
 }
 
@@ -1019,10 +1075,26 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
     });
   },
 
-  updateSettings: (next) => {
+  updateSettings: (next, options) => {
     const sanitizedNext = cloneChartSettings(next);
     if (!get().hydrated || !serverHydrated) {
       const delta = diffChartSettingsPatch(get().settings, sanitizedNext);
+      if (options?.touchedShortcuts && options.touchedShortcuts.length > 0) {
+        const explicitShortcuts: Partial<ChartShortcutsSettings> = {
+          ...(delta.shortcuts ?? {}),
+        };
+        for (const toolId of options.touchedShortcuts) {
+          explicitShortcuts[toolId] = sanitizedNext.shortcuts[toolId];
+        }
+        delta.shortcuts = explicitShortcuts;
+      } else if (
+        !hasAnyPatchKeys(delta) &&
+        DRAWING_SHORTCUT_TOOL_IDS.every(
+          (toolId) => sanitizedNext.shortcuts[toolId] === DEFAULT_DRAWING_SHORTCUTS[toolId],
+        )
+      ) {
+        delta.shortcuts = { ...DEFAULT_DRAWING_SHORTCUTS };
+      }
       pendingPreHydratePatch = mergePendingPatch(pendingPreHydratePatch, delta);
     }
     set({

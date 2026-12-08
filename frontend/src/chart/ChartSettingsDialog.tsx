@@ -9,7 +9,9 @@ import {
   CHART_TIMEZONE_OPTIONS,
   DEFAULT_CHART_SETTINGS,
   DEFAULT_DRAWING_SHORTCUTS,
+  applyChartSettingsPatch,
   cloneChartSettings,
+  diffChartSettingsPatch,
   formatKeyboardEventToShortcut,
   isReservedShortcutEvent,
   type ChartBackgroundType,
@@ -20,6 +22,7 @@ import {
   type ChartScalesPlacement,
   type ChartSettings,
   type ChartSettingsTemplate,
+  type ChartShortcutsSettings,
   type ChartTimeHoursFormat,
   type ChartTimezone,
   type ChartTitleMode,
@@ -29,7 +32,10 @@ import {
 export interface ChartSettingsDialogProps {
   settings: ChartSettings;
   templates: readonly ChartSettingsTemplate[];
-  onSave: (next: ChartSettings) => void;
+  onSave: (
+    next: ChartSettings,
+    options?: { touchedShortcuts?: readonly DrawingShortcutToolId[] },
+  ) => void;
   onSaveTemplate: (name: string, settings: ChartSettings) => void;
   onDeleteTemplate: (templateId: string) => void;
   onClose: () => void;
@@ -154,16 +160,45 @@ export function ChartSettingsDialog({
   const [templateName, setTemplateName] = useState("");
   const [recordingTool, setRecordingTool] = useState<DrawingShortcutToolId | null>(null);
   const [reassignmentNote, setReassignmentNote] = useState<string | null>(null);
+  const baseSettingsRef = useRef<ChartSettings>(cloneChartSettings(settings));
+  const touchedShortcutsRef = useRef<Set<DrawingShortcutToolId>>(new Set());
+  const mountedRef = useRef(false);
   const templateBtnRef = useRef<HTMLButtonElement | null>(null);
   const closeColorPopover = () => setActiveColorPopover(null);
   const { position, dragging, handleHeaderPointerDown } = useDraggableDialog(520, 480);
 
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      baseSettingsRef.current = cloneChartSettings(settings);
+      return;
+    }
+    const prevBase = baseSettingsRef.current;
+    const nextBase = cloneChartSettings(settings);
+    baseSettingsRef.current = nextBase;
+    setDraft((prevDraft) => {
+      const localPatch = diffChartSettingsPatch(prevBase, prevDraft);
+      if (touchedShortcutsRef.current.size > 0) {
+        const touchedMap: Partial<ChartShortcutsSettings> = {
+          ...(localPatch.shortcuts ?? {}),
+        };
+        for (const toolId of touchedShortcutsRef.current) {
+          touchedMap[toolId] = prevDraft.shortcuts[toolId];
+        }
+        localPatch.shortcuts = touchedMap;
+      }
+      return applyChartSettingsPatch(nextBase, localPatch);
+    });
+  }, [settings]);
+
   const assignShortcut = (toolId: DrawingShortcutToolId, combo: string) => {
+    touchedShortcutsRef.current.add(toolId);
     let reassignedFromLabel: string | null = null;
     if (combo !== "") {
       for (const row of SHORTCUT_TOOL_ROWS) {
         if (row.id !== toolId && draft.shortcuts[row.id] === combo) {
           reassignedFromLabel = row.label;
+          touchedShortcutsRef.current.add(row.id);
           break;
         }
       }
@@ -174,6 +209,7 @@ export function ChartSettingsDialog({
         for (const row of SHORTCUT_TOOL_ROWS) {
           if (row.id !== toolId && nextShortcuts[row.id] === combo) {
             nextShortcuts[row.id] = "";
+            touchedShortcutsRef.current.add(row.id);
           }
         }
       }
@@ -1228,6 +1264,9 @@ export function ChartSettingsDialog({
                   type="button"
                   className="terminal-button chart-settings-shortcuts__reset-btn"
                   onClick={() => {
+                    for (const row of SHORTCUT_TOOL_ROWS) {
+                      touchedShortcutsRef.current.add(row.id);
+                    }
                     setDraft((prev) => ({
                       ...prev,
                       shortcuts: { ...DEFAULT_DRAWING_SHORTCUTS },
@@ -1340,6 +1379,9 @@ export function ChartSettingsDialog({
                 type="button"
                 className="drawing-popover__option"
                 onClick={() => {
+                  for (const row of SHORTCUT_TOOL_ROWS) {
+                    touchedShortcutsRef.current.add(row.id);
+                  }
                   setDraft(cloneChartSettings(DEFAULT_CHART_SETTINGS));
                   setRecordingTool(null);
                   setReassignmentNote(null);
@@ -1392,6 +1434,9 @@ export function ChartSettingsDialog({
                       type="button"
                       className="drawing-template-row__apply"
                       onClick={() => {
+                        for (const row of SHORTCUT_TOOL_ROWS) {
+                          touchedShortcutsRef.current.add(row.id);
+                        }
                         setDraft(cloneChartSettings(tpl.settings));
                         setRecordingTool(null);
                         setReassignmentNote(null);
@@ -1423,7 +1468,11 @@ export function ChartSettingsDialog({
             type="button"
             className="terminal-button drawing-settings-dialog__ok-btn"
             onClick={() => {
-              onSave(cloneChartSettings(draft));
+              const touched =
+                touchedShortcutsRef.current.size > 0
+                  ? { touchedShortcuts: Array.from(touchedShortcutsRef.current) }
+                  : undefined;
+              onSave(cloneChartSettings(draft), touched);
               onClose();
             }}
           >

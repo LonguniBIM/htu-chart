@@ -7803,13 +7803,18 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     const seededDrawing: DrawingRecord = {
       id: "d-lock-guard",
       revision: 1,
-      type: "hline",
+      type: "trendline",
       symbol: "MES",
       contract_id: "CON.F.US.MES.H26",
       pane_id: "pane-1",
       created_by: "user",
       source_bar_refs: [],
-      coordinates: { anchors: [{ role: "level", time: 1700000000, price: 5030 }] },
+      coordinates: {
+        anchors: [
+          { role: "start", time: 1700000000, price: 5030 },
+          { role: "end", time: 1700000300, price: 5030 },
+        ],
+      },
       style: {},
       metadata: {},
       created_at_utc: 1700000000,
@@ -7978,8 +7983,35 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
         action: "create",
         drawing: {
           type: "measure",
+          coordinates: {
+            anchors: [
+              { role: "start", time: 1700004200, price: 5000 },
+              { role: "end", time: 1700004400, price: 5010 },
+            ],
+          },
         },
       });
+
+      // Double-click hit-tests with plotX = px - leftWidth (trendline spans plotX [100, 130] at y=80)
+      act(() => {
+        useDrawingStore.setState((state) => ({
+          scopes: {
+            ...state.scopes,
+            [scopeKey]: {
+              ...state.scopes[scopeKey]!,
+              drawings: [seededDrawing],
+            },
+          },
+        }));
+      });
+      act(() => {
+        fireEvent.dblClick(canvas, { clientX: 110, clientY: 80 });
+      });
+      expect(screen.queryByRole("dialog", { name: "Drawing settings" })).toBeNull();
+      act(() => {
+        fireEvent.dblClick(canvas, { clientX: 165, clientY: 80 });
+      });
+      expect(screen.getByRole("dialog", { name: "Drawing settings" })).toBeTruthy();
     } finally {
       leftPriceScaleWidthMock.mockReturnValue(0);
       timeScaleWidthMock.mockReturnValue(530);
