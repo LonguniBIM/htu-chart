@@ -4077,21 +4077,25 @@ export function ChartPane({
           msg.clock !== undefined &&
           msg.clock !== null
         ) {
+          const canAcceptLiveOpen =
+            !msg.clock.market_open ||
+            countdownControllerRef.current.canAcceptLiveOpenClock(msg.clock, capturedClockSubGen);
           const prevBuffered = pendingWsClockRef.current;
           if (
-            prevBuffered === null ||
-            capturedClockSubGen > prevBuffered.gen ||
-            (capturedClockSubGen === prevBuffered.gen &&
-              compareClockRanks(
-                buildClockRank(msg.clock),
-                buildClockRank(prevBuffered.clock),
-              ) > 0)
+            canAcceptLiveOpen &&
+            (prevBuffered === null ||
+              capturedClockSubGen > prevBuffered.gen ||
+              (capturedClockSubGen === prevBuffered.gen &&
+                compareClockRanks(
+                  buildClockRank(msg.clock),
+                  buildClockRank(prevBuffered.clock),
+                ) > 0))
           ) {
             pendingWsClockRef.current = {
               clock: msg.clock,
               gen: capturedClockSubGen,
             };
-            if (msg.clock.market_open) {
+            if (msg.clock.market_open && canAcceptLiveOpen) {
               reopenRetryCancelRef.current?.();
               reopenRetryCancelRef.current = null;
               activeReopenKeyRef.current = null;

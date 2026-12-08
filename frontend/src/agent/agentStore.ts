@@ -867,6 +867,8 @@ const customIndicatorProvenance = new Map<string, CustomProvenanceEntry>();
 let activeHydrationLayoutId: string | null = null;
 let lastEagerContextRequest: AgentContextUpdateRequest | null = null;
 let inFlightContextStartupKey: string | null = null;
+let inFlightContextIdentityKey: string | null = null;
+let inFlightContextDirtyGen = 0;
 let contextStartupBudgetKey = "";
 let contextStartupAttempts = 0;
 let contextStartupExhausted = false;
@@ -1185,6 +1187,8 @@ function abortAllAgentControllers(): void {
   contextStartupRetryCancel?.();
   contextStartupRetryCancel = null;
   inFlightContextStartupKey = null;
+  inFlightContextIdentityKey = null;
+  inFlightContextDirtyGen = 0;
   contextStartupBudgetKey = "";
   contextStartupAttempts = 0;
   contextStartupExhausted = false;
@@ -1855,6 +1859,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               ? `${requestEpoch}|${canonical.workspace_id ?? get().workspaceId}|${dispatchedLayoutId}|${contextFingerprint(canonical)}`
               : null;
           inFlightContextStartupKey = dispatchedStartupKey;
+          inFlightContextIdentityKey =
+            dispatchedStartupKey ??
+            `${requestEpoch}|${canonical.workspace_id ?? get().workspaceId}||${contextFingerprint(canonical)}`;
+          inFlightContextDirtyGen = dirtyGen;
 
           try {
             const snapshot = await updateAgentContext(canonical, controller.signal);
@@ -2021,6 +2029,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             return null;
           } finally {
             inFlightContextStartupKey = null;
+            inFlightContextIdentityKey = null;
+            inFlightContextDirtyGen = 0;
             if (inFlightContextController === controller) {
               inFlightContextController = null;
             }
@@ -2466,8 +2476,26 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         return;
       }
 
+      const currentEpoch = get().sessionEpoch;
+      const currentWsId = canonical.workspace_id ?? get().workspaceId;
+      const identityKey =
+        eagerLayoutId !== null
+          ? `${currentEpoch}|${currentWsId}|${eagerLayoutId}|${fp}`
+          : `${currentEpoch}|${currentWsId}||${fp}`;
+      if (inFlightContextPromise !== null && inFlightContextIdentityKey === identityKey) {
+        clearContextSyncTimer();
+        pendingContextRequest = null;
+        pendingContextDirtyGeneration = inFlightContextDirtyGen;
+        failedContextRequest = null;
+        lastContextSyncFailed = false;
+        if (get().localDirtyGeneration !== inFlightContextDirtyGen) {
+          set({ localDirtyGeneration: inFlightContextDirtyGen });
+        }
+        return;
+      }
+
       if (eagerLayoutId !== null) {
-        const startupKey = `${get().sessionEpoch}|${canonical.workspace_id ?? get().workspaceId}|${eagerLayoutId}|${fp}`;
+        const startupKey = identityKey;
         if (
           inFlightContextPromise !== null &&
           inFlightContextStartupKey === startupKey

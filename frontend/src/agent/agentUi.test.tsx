@@ -7141,6 +7141,72 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         await vi.advanceTimersByTimeAsync(10_000);
       });
       expect(updateAgentContextMock).toHaveBeenCalledTimes(3);
+
+      // P1-001: Fast A (MES) -> B (MNQ) -> A (MES) while A's PUT is in-flight clears queued B
+      // and avoids superseded=true stranding A without hydrating.
+      updateAgentContextMock.mockReset();
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentIndicatorsMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 20,
+        replay_cursor_time: null,
+        indicators: [],
+      });
+      const reqAbaMes: AgentContextUpdateRequest = {
+        ...singlePaneReq,
+        panes: [
+          {
+            ...singlePaneReq.panes![0]!,
+            root_symbol: "MES",
+            contract_id: "CON.F.US.MES.H26",
+            timeframe: "15m",
+          },
+        ],
+      };
+      const reqAbaMnq: AgentContextUpdateRequest = {
+        ...singlePaneReq,
+        panes: [
+          {
+            ...singlePaneReq.panes![0]!,
+            root_symbol: "MNQ",
+            contract_id: "CON.F.US.MNQ.H26",
+            timeframe: "15m",
+          },
+        ],
+      };
+      const putADeferred = createDeferred<AgentWorkspaceSnapshot>();
+      const putSymbols: string[] = [];
+      updateAgentContextMock.mockImplementation((req) => {
+        putSymbols.push(req.panes?.[0]?.root_symbol ?? "");
+        if (putSymbols.length === 1) {
+          return putADeferred.promise;
+        }
+        return Promise.resolve(snapFor(req, 21));
+      });
+      useAgentStore.getState().scheduleContextSync(reqAbaMes, { layout_id: "layout-aba" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(putSymbols).toEqual(["MES"]);
+
+      // A -> B -> A while PUT A is still in-flight
+      useAgentStore.getState().scheduleContextSync(reqAbaMnq, { layout_id: "layout-aba" });
+      useAgentStore.getState().scheduleContextSync(reqAbaMes, { layout_id: "layout-aba" });
+
+      await act(async () => {
+        putADeferred.resolve(snapFor(reqAbaMes, 20));
+        await vi.advanceTimersByTimeAsync(500);
+        for (let i = 0; i < 8; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(putSymbols).toEqual(["MES"]);
+      expect(useAgentStore.getState().workspaceContext?.panes[0]?.root_symbol).toBe("MES");
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("hydrated");
     } finally {
       vi.useRealTimers();
     }

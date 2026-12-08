@@ -8727,6 +8727,95 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       });
       expect(fetchBarsMock).toHaveBeenCalledTimes(1);
       pReopenErrView.unmount();
+
+      // P1-003 & P2-002: Stale previous-session market_open=true WS clock while reopen HTTP fetch is in-flight
+      // must NOT cancel reopen retry timers; rejecting HTTP snapshot still schedules 1500ms retry.
+      const staleReopenDeferred = createDeferred<BarsResponse>();
+      fetchBarsMock.mockReset();
+      fetchBarsMock
+        .mockResolvedValueOnce({
+          ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, true)]),
+          timeframe: "405m",
+          clock: {
+            server_now_utc: nextOpen - 10,
+            server_now_ms: (nextOpen - 10) * 1000,
+            market_open: false,
+            active_bar_open_utc: null,
+            active_bar_close_utc: null,
+            session_close_utc: sessionClose,
+            next_session_open_utc: nextOpen,
+          },
+        })
+        .mockReturnValueOnce(staleReopenDeferred.promise)
+        .mockResolvedValueOnce({
+          ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, true)]),
+          timeframe: "405m",
+          clock: {
+            server_now_utc: nextOpen + 5,
+            server_now_ms: (nextOpen + 5) * 1000,
+            market_open: false,
+            active_bar_open_utc: null,
+            active_bar_close_utc: null,
+            session_close_utc: sessionClose,
+            next_session_open_utc: nextOpen,
+          },
+        });
+      const staleWs = createFakeWsClient();
+      const staleView = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={staleWs.client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fetchBarsMock.mockClear();
+      // Trigger initial reopen snapshot (in-flight)
+      await act(async () => {
+        await flushRaf(monoMs + 10_000);
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(1);
+
+      // Deliver stale previous-session market_open=true frame while reopen HTTP fetch is in-flight
+      act(() => {
+        staleWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          timeframe: "405m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: makeBar(barTime, 5955, false),
+          clock: {
+            server_now_utc: nextOpen + 1,
+            server_now_ms: (nextOpen + 1) * 1000,
+            market_open: true,
+            active_bar_open_utc: barTime,
+            active_bar_close_utc: sessionClose,
+            session_close_utc: sessionClose,
+            next_session_open_utc: nextOpen,
+          },
+        });
+      });
+
+      // Reject reopen HTTP fetchBars -> stale WS frame did NOT clear activeReopenKey, so 1500ms retry fires
+      await act(async () => {
+        staleReopenDeferred.reject(new Error("transient reopen error"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(2);
+      staleView.unmount();
     } finally {
       resetCountdownClockHubForTests();
     }

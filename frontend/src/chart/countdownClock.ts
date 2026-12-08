@@ -263,22 +263,25 @@ export class PaneCountdownController {
     return Math.max(0, this.acceptedClock.active_bar_close_utc - effSec);
   }
 
-  ingestClock(
+  /**
+   * Pure read-only check whether a candidate frame passes generation, rank, monotonic bar,
+   * closed-session fence, and self-close invariants without mutating controller state.
+   */
+  private validateCandidateClock(
     rawClock: unknown,
     capturedGen: number,
-    nowMonoMs: number = nowMonoMsDefault()
-  ): ClockIngestResult {
+  ): { incoming: MarketClockMetadata; incomingRank: ClockRankTuple; pastOwnSessionClose: boolean } | null {
     if (capturedGen !== this.clockSubGen) {
-      return { accepted: false, shouldCancelReopenRetry: false };
+      return null;
     }
     const incoming = decodeMarketClock(rawClock);
     if (incoming === null) {
-      return { accepted: false, shouldCancelReopenRetry: false };
+      return null;
     }
 
     const incomingRank = buildClockRank(incoming);
     if (this.acceptedRank !== null && compareClockRanks(incomingRank, this.acceptedRank) <= 0) {
-      return { accepted: false, shouldCancelReopenRetry: false };
+      return null;
     }
 
     if (
@@ -289,7 +292,7 @@ export class PaneCountdownController {
       incoming.active_bar_open_utc !== null &&
       incoming.active_bar_open_utc < this.acceptedClock.active_bar_open_utc
     ) {
-      return { accepted: false, shouldCancelReopenRetry: false };
+      return null;
     }
 
     if (incoming.market_open) {
@@ -301,14 +304,42 @@ export class PaneCountdownController {
           incoming.session_close_utc !== null &&
           incoming.session_close_utc > this.closedSessionFenceUtc;
         if (!openAfterFence || !closeAfterFence) {
-          return { accepted: false, shouldCancelReopenRetry: false };
+          return null;
         }
       }
-      // Also guard against a sample whose own server clock is already at/past session close.
       if (
         incoming.session_close_utc !== null &&
         incoming.server_now_utc >= incoming.session_close_utc
       ) {
+        return { incoming, incomingRank, pastOwnSessionClose: true };
+      }
+    }
+
+    return { incoming, incomingRank, pastOwnSessionClose: false };
+  }
+
+  /**
+   * Read-only predicate used before cancelling reopen retries on buffered WS open frames.
+   */
+  canAcceptLiveOpenClock(rawClock: unknown, capturedGen: number): boolean {
+    const validated = this.validateCandidateClock(rawClock, capturedGen);
+    return validated !== null && validated.incoming.market_open && !validated.pastOwnSessionClose;
+  }
+
+  ingestClock(
+    rawClock: unknown,
+    capturedGen: number,
+    nowMonoMs: number = nowMonoMsDefault()
+  ): ClockIngestResult {
+    const validated = this.validateCandidateClock(rawClock, capturedGen);
+    if (validated === null) {
+      return { accepted: false, shouldCancelReopenRetry: false };
+    }
+    const { incoming, incomingRank, pastOwnSessionClose } = validated;
+
+    if (incoming.market_open) {
+      // Also guard against a sample whose own server clock is already at/past session close.
+      if (pastOwnSessionClose && incoming.session_close_utc !== null) {
         this.closedSessionFenceUtc =
           this.closedSessionFenceUtc === null
             ? incoming.session_close_utc
