@@ -936,6 +936,8 @@ class SqliteStore:
     def _migrate_drawing_templates_locked(conn: sqlite3.Connection) -> None:
         """Idempotently add is_default column and partial unique index on drawing_templates."""
         try:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             cols = {
                 str(row["name"])
                 for row in conn.execute("PRAGMA table_info(drawing_templates)").fetchall()

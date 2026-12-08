@@ -665,6 +665,10 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
     };
 
     let resolveLoad1!: (res: Response) => void;
+    let markLoadStarted!: () => void;
+    const loadStarted = new Promise<void>((resolve) => {
+      markLoadStarted = resolve;
+    });
     let resolveSetA!: (res: Response) => void;
     let loadCount = 0;
     const callOrder: string[] = [];
@@ -677,6 +681,7 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       if (url === "/api/drawings/templates" && method === "GET") {
         loadCount += 1;
         if (loadCount === 1) {
+          markLoadStarted();
           return new Promise<Response>((resolve) => {
             resolveLoad1 = resolve;
           });
@@ -684,6 +689,12 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
         return jsonResponse(200, { templates: [tplA, tplB, tplSaved] });
       }
       if (url === "/api/drawings/templates" && method === "POST") {
+        const parsed = typeof init?.body === "string" ? (JSON.parse(init.body) as { name: string }) : null;
+        if (parsed?.name === "Beta") {
+          return jsonResponse(200, {
+            template: { ...tplB, is_default: true, updated_at_utc: 1700000150 },
+          });
+        }
         return jsonResponse(200, { template: tplSaved });
       }
       if (url === "/api/drawings/templates/tpl-fifo-a/default") {
@@ -704,8 +715,9 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    // 1. Overlapping initial loadTemplates() (templatesLoaded=false) + saveTemplate() preserves both
+    // 1. Overlapping initial loadTemplates() (actually in-flight) + saveTemplate() preserves both
     const pLoad1 = useDrawingStore.getState().loadTemplates();
+    await loadStarted;
     const pSave1 = useDrawingStore.getState().saveTemplate({
       name: "Gamma",
       drawing_type: "vline",
@@ -714,7 +726,7 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
     });
     await Promise.resolve();
     await Promise.resolve();
-    // saveTemplate waits behind loadTemplates in FIFO queue
+    // saveTemplate waits behind the already in-flight loadTemplates in FIFO queue
     expect(callOrder).toEqual(["GET /api/drawings/templates"]);
 
     resolveLoad1(jsonResponse(200, { templates: [tplA, tplB] }));
@@ -733,7 +745,22 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       true,
     );
 
-    // 2. saveTemplate() queued before loadTemplates() does not set templatesLoaded=true prematurely
+    // 2. saveTemplate() overwriting Beta when server returns is_default=true clears sibling default Alpha
+    const pSavePromoted = useDrawingStore.getState().saveTemplate({
+      name: "Beta",
+      drawing_type: "hline",
+      style: { color: "#22c55e" },
+      metadata: {},
+    });
+    await pSavePromoted;
+    expect(useDrawingStore.getState().templates.find((t) => t.id === "tpl-fifo-a")?.is_default).toBe(
+      false,
+    );
+    expect(useDrawingStore.getState().templates.find((t) => t.id === "tpl-fifo-b")?.is_default).toBe(
+      true,
+    );
+
+    // 3. saveTemplate() queued before loadTemplates() does not set templatesLoaded=true prematurely
     useDrawingStore.getState().reset();
     callOrder.length = 0;
     const pSaveFirst = useDrawingStore.getState().saveTemplate({
@@ -753,7 +780,7 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
       "tpl-fifo-saved",
     ]);
 
-    // 3. Concurrent setDefaultTemplate(A) then setDefaultTemplate(B) execute in strict FIFO order
+    // 4. Concurrent setDefaultTemplate(A) then setDefaultTemplate(B) execute in strict FIFO order
     callOrder.length = 0;
     const setAPromise = useDrawingStore.getState().setDefaultTemplate("tpl-fifo-a", true);
     const setBPromise = useDrawingStore.getState().setDefaultTemplate("tpl-fifo-b", true);
@@ -775,7 +802,7 @@ describe("useDrawingStore and api/client drawing wire contract (Phase 4 Part 2)"
     expect(finalTemplates.find((t) => t.id === "tpl-fifo-a")?.is_default).toBe(false);
     expect(finalTemplates.find((t) => t.id === "tpl-fifo-b")?.is_default).toBe(true);
 
-    // 4. Hanging session-1 request does NOT block session-2 after reset()
+    // 5. Hanging session-1 request does NOT block session-2 after reset()
     void useDrawingStore.getState().setDefaultTemplate("tpl-hanging", true);
     await Promise.resolve();
     await Promise.resolve();

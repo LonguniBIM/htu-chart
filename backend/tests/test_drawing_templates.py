@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from contextlib import asynccontextmanager
@@ -538,3 +539,51 @@ async def test_legacy_drawing_templates_migration_and_partial_unique_index(
         assert by_id[second.id].is_default is False
     finally:
         reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_legacy_drawing_templates_migration(tmp_path: Path) -> None:
+    """
+    Contract: Concurrent SqliteStore initialization on a legacy DB missing is_default
+    succeeds cleanly under BEGIN IMMEDIATE without OperationalError: duplicate column name.
+    Defect caught: Two writers racing between PRAGMA table_info and ALTER TABLE ADD COLUMN.
+    """
+    db_path = tmp_path / "concurrent_legacy_templates.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE drawing_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                drawing_type TEXT NOT NULL,
+                style_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at_utc INTEGER NOT NULL,
+                updated_at_utc INTEGER NOT NULL,
+                UNIQUE(drawing_type, name)
+            );
+            INSERT INTO drawing_templates (
+                id, name, drawing_type, style_json, metadata_json, created_at_utc, updated_at_utc
+            ) VALUES (
+                'tpl-conc-1', 'ConcHLine', 'hline', '{"color":"#38bdf8"}', '{"label":"Conc"}',
+                1700000000, 1700000000
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store_a = SqliteStore(db_path)
+    store_b = SqliteStore(db_path)
+    try:
+        res_a, res_b = await asyncio.gather(
+            store_a.list_drawing_templates(),
+            store_b.list_drawing_templates(),
+        )
+        assert len(res_a) == 1 and res_a[0].id == "tpl-conc-1" and res_a[0].is_default is False
+        assert len(res_b) == 1 and res_b[0].id == "tpl-conc-1" and res_b[0].is_default is False
+    finally:
+        store_a.close()
+        store_b.close()
