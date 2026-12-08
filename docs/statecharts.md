@@ -449,9 +449,9 @@ stateDiagram-v2
 - **Same-Millisecond Rank, Fence & Non-Regression**: Samples are strictly validated (`decodeMarketClock`), scoped by `clockSubGen`, ordered by `[server_now_ms, market_open ? 0 : 1, active_bar_open_utc ?? -1]` so closed (`1`) outranks open (`0`) at identical timestamps, and fenced by `closedSessionFenceUtc`.
 - **Axis Mutual Exclusion & Zero Raw Timers (`DR-002`, `SLOP-002`)**: `countdownClock.ts` runs a single module-level `requestAnimationFrame` hub (paused when `document.visibilityState === "hidden"`). `BarCountdownPrimitive` (`zOrder: "top"`, `MM:SS` `< 1h` / `H:MM:SS` `>= 1h`) and native `lastValueVisible` share `shouldShowCountdownBadge()`, while `candleSeries` aligns `priceScaleId` (`"left"` / `"right"`) with `minimumWidth: 68` and `volumeSeries` remains on `""`.
 
-### §12.2 Vertical Line (`vline`) Candle-Timestamp Snapping (`snapTimeToCandle`)
+### §12.2 Vertical Line (`vline`) Candle-Timestamp & Future-Slot Snapping (`snapTimeToCandle`)
 
-- Creating or dragging (`handle-drag` / `body-drag`) a `vline` in `ChartPane.tsx` always invokes `snapTimeToCandle(rawTime, bars)` regardless of Magnet Mode (`bars.length === 0` -> `null` create no-op / unchanged drag anchor; out-of-range clamped to loaded `[bars[0].time, bars[n-1].time]`; equidistant ties break to earlier bar).
+- Creating or dragging (`handle-drag` / `body-drag`) a `vline` in `ChartPane.tsx` always invokes `snapTimeToCandle(pt.rawTime, bars, tfSec)` directly regardless of Magnet Mode (`bars.length === 0` -> `null` create no-op / unchanged drag anchor; left margin `rawTime <= bars[0].time` clamped to `bars[0].time`; loaded range `rawTime <= lastBar.time` snapped to nearest bar with earlier-bar equidistant tie-break; future whitespace `rawTime > lastBar.time` snapped to `lastBar.time + Math.max(0, Math.round((rawTime - lastBar.time) / stepSec)) * stepSec` using finite `tfSec > 0` else `bars[lastIdx].time - bars[lastIdx-1].time`, fallback `lastBar.time` when `stepSec <= 0`).
 - A single UTC `anchor.time` is persisted and projected read-only via `timeToX()` across timeframe switches (`405m -> 135m -> 45m -> 15m -> 5m -> 405m`).
 
 ### §12.3 Default `135m` & Atomic Legacy Migration (`SqliteStore._ensure_default_layout_sync`, `DR-004`)

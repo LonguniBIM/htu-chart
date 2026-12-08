@@ -666,7 +666,6 @@ export function ChartPane({
     startPx: number;
     startPy: number;
     startTime: number;
-    startRawTime: number;
     startPrice: number;
     currentAnchors: DrawingAnchor[];
     hasMoved: boolean;
@@ -1906,7 +1905,6 @@ export function ChartPane({
           startPx: px,
           startPy: py,
           startTime: pt.time,
-          startRawTime: pt.rawTime,
           startPrice: pt.price,
           currentAnchors: targetDrawing.coordinates.anchors.map((a) => ({ ...a })),
           hasMoved: false,
@@ -2089,8 +2087,8 @@ export function ChartPane({
         let nextAnchors: DrawingAnchor[];
 
         if (activeDrag.originalDrawing.type === "vline") {
+          const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current, tfSec);
           if (activeDrag.anchorRole !== null) {
-            const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current, tfSec);
             nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) =>
               a.role === activeDrag.anchorRole
                 ? {
@@ -2101,16 +2099,12 @@ export function ChartPane({
                 : { ...a },
             );
           } else {
-            const deltaRawTime = pt.rawTime - activeDrag.startRawTime;
             const deltaPrice = pt.price - activeDrag.startPrice;
-            nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) => {
-              const snappedTime = snapTimeToCandle(a.time + deltaRawTime, barsRef.current, tfSec);
-              return {
-                ...a,
-                time: snappedTime !== null ? snappedTime : a.time,
-                price: Math.max(tickSize, snapPriceToTick(a.price + deltaPrice, tickSize)),
-              };
-            });
+            nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) => ({
+              ...a,
+              time: snappedTime !== null ? snappedTime : a.time,
+              price: Math.max(tickSize, snapPriceToTick(a.price + deltaPrice, tickSize)),
+            }));
           }
         } else if (activeDrag.anchorRole !== null) {
           nextAnchors = applyDrawingHandleDrag(
