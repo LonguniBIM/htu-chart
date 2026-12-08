@@ -2,6 +2,9 @@
 setlocal
 
 set "BACKEND_DIR=%~dp0backend"
+if not exist "%BACKEND_DIR%\.venv\Scripts\python.exe" (
+    set "BACKEND_DIR=D:\01_DCMvn\Workspace\Lightchart\topstep-chart-app\backend"
+)
 set "PYTHON_EXE=%BACKEND_DIR%\.venv\Scripts\python.exe"
 set "PORT=8001"
 set "LOG_DIR=%TEMP%\topstep-chart-backend"
