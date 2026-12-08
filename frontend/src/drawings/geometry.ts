@@ -80,25 +80,40 @@ function findNearestBarIndex(bars: readonly OhlcvBar[], rawTime: number): number
 }
 
 /**
- * Snap a raw timestamp to the closest loaded candle timestamp (clamped to loaded bounds;
- * earlier bar wins equidistant ties). Returns null when bars are empty or rawTime is invalid.
+ * Snap a raw timestamp to the closest loaded candle timestamp (clamped at the left margin;
+ * earlier bar wins equidistant ties), or to future bar-open slots (`lastBar.time + k * stepSec`)
+ * when `rawTime > lastBar.time`. Returns null when bars are empty or rawTime is invalid.
  */
-export function snapTimeToCandle(rawTime: number, bars: readonly OhlcvBar[]): number | null {
+export function snapTimeToCandle(
+  rawTime: number,
+  bars: readonly OhlcvBar[],
+  timeframeSec?: number,
+): number | null {
   if (!Number.isFinite(rawTime) || bars.length === 0) {
     return null;
   }
+  const lastIdx = bars.length - 1;
   const firstBar = bars[0];
-  const lastBar = bars[bars.length - 1];
+  const lastBar = bars[lastIdx];
   if (firstBar === undefined || lastBar === undefined) {
     return null;
   }
   if (rawTime <= firstBar.time) {
     return firstBar.time;
   }
-  if (rawTime >= lastBar.time) {
+  if (rawTime <= lastBar.time) {
+    return bars[findNearestBarIndex(bars, rawTime)]?.time ?? null;
+  }
+  const derivedStep = lastIdx >= 1 ? lastBar.time - bars[lastIdx - 1]!.time : 0;
+  const stepSec =
+    timeframeSec !== undefined && Number.isFinite(timeframeSec) && timeframeSec > 0
+      ? timeframeSec
+      : derivedStep;
+  if (stepSec <= 0) {
     return lastBar.time;
   }
-  return bars[findNearestBarIndex(bars, rawTime)]?.time ?? null;
+  const stepsAhead = Math.max(0, Math.round((rawTime - lastBar.time) / stepSec));
+  return Math.max(MIN_DRAWING_TIMESTAMP_SEC, lastBar.time + stepsAhead * stepSec);
 }
 
 /**

@@ -8884,8 +8884,9 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(postDrawingCommandMock).not.toHaveBeenCalled();
     emptyView.unmount();
 
-    // 2) Loaded 405m bars with Magnet OFF -> click in future right margin snaps to t2 (500px -> t2)
+    // 2) Loaded 405m bars with Magnet OFF -> click in future right margin (x=220 -> logical=4 -> t2 + 2*24300)
     fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars405m));
+    const tFuture2 = t2 + 2 * 24300;
     const vlineBase: DrawingRecord = {
       id: "vline-1",
       revision: 1,
@@ -8895,7 +8896,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       pane_id: "pane-1",
       created_by: "user",
       source_bar_refs: [],
-      coordinates: { anchors: [{ role: "level", time: t2, price: 5010 }] },
+      coordinates: { anchors: [{ role: "level", time: tFuture2, price: 5010 }] },
       style: { color: "#2962ff", line_width: 1, line_style: "solid" },
       metadata: {},
       created_at_utc: t0,
@@ -8954,7 +8955,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
 
     await act(async () => {
       useDrawingStore.getState().setActiveTool("vline");
-      // Click in future right margin (x=220 -> logical=4 > last index 2) -> clamps to t2
+      // Click in future right margin (x=220 -> logical=4 -> 2 slots ahead of t2)
       fireEvent.pointerDown(canvas, {
         clientX: 220,
         clientY: 160,
@@ -8971,12 +8972,12 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       drawing: {
         type: "vline",
         coordinates: {
-          anchors: [{ role: "level", time: t2 }],
+          anchors: [{ role: "level", time: tFuture2 }],
         },
       },
     });
 
-    // Body-drag seeded vline at t2 (x=160) to near t1 (x=136 -> logical=1.2) -> snaps to exact t1
+    // Body-drag seeded vline from future slot tFuture2 (x=220) to near t1 (x=136 -> logical=1.2) -> snaps to exact t1
     postDrawingCommandMock.mockResolvedValueOnce(
       makeCmdResp(
         {
@@ -8989,7 +8990,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     );
     await act(async () => {
       fireEvent.pointerDown(canvas, {
-        clientX: 160,
+        clientX: 220,
         clientY: 220,
         button: 0,
         pointerType: "mouse",
@@ -9220,5 +9221,348 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       });
     }
     emptyDragView.unmount();
+  });
+
+  it("places and drags vlines in future whitespace with Magnet ON/OFF, avoids <0.5 step jump, passes tfSec across gaps, and projects across TF switches", async () => {
+    /**
+     * Contract (F06): ChartPane passes tfSec to snapTimeToCandle() on vline create, handle-drag,
+     * and body-drag, uses rawTime from xToTime() so Magnet Mode ON does not clamp future vlines
+     * to lastBar.time, avoids +1 jump when < 0.5 * tfSec right of lastBar, and preserves future
+     * UTC anchors across 405m -> 135m -> 45m -> 15m -> 5m switches.
+     * Defect caught: Magnet Mode clamping vline to lastBar.time via snapToNearestOhlc, missing
+     * tfSec collapsing weekend-gap future snaps to lastBar.time, or future vlines drifting on TF switch.
+     */
+    const t0 = 1700000000;
+    const tf405 = 24300;
+    const t1 = t0 + tf405;
+    const t2 = t0 + 2 * tf405;
+    const tFuture1 = t2 + tf405;
+    const tFuture2 = t2 + 2 * tf405;
+    const tFuture3 = t2 + 3 * tf405;
+    const bars405m = [makeBar(t0, 5000), makeBar(t1, 5010), makeBar(t2, 5020)];
+
+    const makeCmdResp = (drawing: DrawingRecord, scopeRevision: number) => ({
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES" as const,
+        name: "MES",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: scopeRevision,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: [drawing.id],
+      drawings: [drawing],
+    });
+
+    const vlineOnLast: DrawingRecord = {
+      id: "vline-subhalf",
+      revision: 1,
+      type: "vline",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: { anchors: [{ role: "level", time: t2, price: 5010 }] },
+      style: { color: "#2962ff", line_width: 1, line_style: "solid" },
+      metadata: {},
+      created_at_utc: t0,
+      updated_at_utc: t0,
+    };
+    const vlineFuture2: DrawingRecord = {
+      ...vlineOnLast,
+      id: "vline-future",
+      coordinates: { anchors: [{ role: "level", time: tFuture2, price: 5018 }] },
+    };
+    const vlineFuture3: DrawingRecord = {
+      ...vlineFuture2,
+      revision: 2,
+      coordinates: { anchors: [{ role: "level", time: tFuture3, price: 5018 }] },
+    };
+    const vlineFuture1: DrawingRecord = {
+      ...vlineFuture2,
+      revision: 3,
+      coordinates: { anchors: [{ role: "level", time: tFuture1, price: 5018 }] },
+    };
+
+    fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars405m));
+    postDrawingCommandMock
+      .mockResolvedValueOnce(makeCmdResp(vlineOnLast, 1))
+      .mockResolvedValueOnce(makeCmdResp(vlineFuture2, 2))
+      .mockResolvedValueOnce(makeCmdResp(vlineFuture3, 3))
+      .mockResolvedValueOnce(makeCmdResp(vlineFuture1, 4));
+    timeToCoordinateMock.mockImplementation((t: number) =>
+      t === t0 ? 100 : t === t1 ? 130 : t === t2 ? 160 : null,
+    );
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    useDrawingStore.getState().setMagnetEnabled(false);
+    const view = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const canvas = view.container.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 400,
+      right: 600,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // 1) Magnet OFF, click 0.4 * tfSec right of lastBar (x=172 -> logical=2.4) -> snaps back to t2 (no +1 jump)
+    await act(async () => {
+      useDrawingStore.getState().setActiveTool("vline");
+      fireEvent.pointerDown(canvas, {
+        clientX: 172,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 1,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: { type: "vline", coordinates: { anchors: [{ role: "level", time: t2 }] } },
+    });
+
+    // 2) Magnet ON, click 2.3 * tfSec right of lastBar (x=229 -> logical=4.3) -> snaps to tFuture2 (NOT clamped to t2!)
+    useDrawingStore.getState().setMagnetEnabled(true);
+    await act(async () => {
+      useDrawingStore.getState().setActiveTool("vline");
+      fireEvent.pointerDown(canvas, {
+        clientX: 229,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 2,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[1]![1]).toMatchObject({
+      action: "create",
+      drawing: { type: "vline", coordinates: { anchors: [{ role: "level", time: tFuture2 }] } },
+    });
+
+    // 3) Magnet ON, handle-drag vlineFuture2 (x=220, handle y=128 for price 5018) to x=259 (logical=5.3) -> tFuture3
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 220,
+        clientY: 128,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 259,
+        clientY: 128,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 259,
+        clientY: 128,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[2]![1]).toMatchObject({
+      action: "update",
+      drawing: { coordinates: { anchors: [{ role: "level", time: tFuture3 }] } },
+    });
+
+    // 4) Magnet ON, body-drag vlineFuture3 (x=250, y=240) left to x=199 (logical=3.3) -> tFuture1
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 250,
+        clientY: 240,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 199,
+        clientY: 240,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 199,
+        clientY: 240,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock.mock.calls[3]![1]).toMatchObject({
+      action: "update",
+      drawing: { coordinates: { anchors: [{ role: "level", time: tFuture1 }] } },
+    });
+
+    // 5) Multi-TF projection of future anchor tFuture1 across 135m -> 45m -> 15m -> 5m
+    const overlayPrim = attachPrimitiveMock.mock.calls
+      .map((c) => c[0])
+      .reverse()
+      .find((p): p is DrawingsOverlayPrimitive => p instanceof DrawingsOverlayPrimitive);
+    expect(overlayPrim).toBeDefined();
+
+    const futureTfScenarios: Array<{ tf: Timeframe; tfSec: number; lastBarTime: number }> = [
+      { tf: "135m", tfSec: 8100, lastBarTime: t2 },
+      { tf: "45m", tfSec: 2700, lastBarTime: t2 },
+      { tf: "15m", tfSec: 900, lastBarTime: tFuture1 - 900 },
+      { tf: "5m", tfSec: 300, lastBarTime: tFuture1 - 300 },
+    ];
+    for (const { tf, tfSec, lastBarTime } of futureTfScenarios) {
+      const tfBars = [makeBar(lastBarTime - tfSec, 5015), makeBar(lastBarTime, 5020)];
+      fetchBarsMock.mockResolvedValueOnce({
+        ...makeBarsResponse("CON.F.US.MES.H26", tfBars),
+        timeframe: tf,
+      });
+      timeToCoordinateMock.mockImplementation((t: number) => {
+        const idx = tfBars.findIndex((b) => b.time === t);
+        return idx >= 0 ? 100 + idx * 30 : null;
+      });
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: tf }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const stored = useDrawingStore
+        .getState()
+        .scopes[buildDrawingScopeKey("MES", "CON.F.US.MES.H26", "pane-1")]?.drawings.find(
+          (d) => d.id === "vline-future",
+        );
+      expect(stored?.coordinates.anchors[0]?.time).toBe(tFuture1);
+      const expectedLogical = 1 + (tFuture1 - lastBarTime) / tfSec;
+      const expectedX = 100 + expectedLogical * 30;
+      expect(overlayPrim?.hitTestAt(expectedX, 240)?.drawingId).toBe("vline-future");
+    }
+    view.unmount();
+
+    // 6) Weekend gap on 5m proves ChartPane passes tfSec=300 to snapTimeToCandle (not 172800s gap)
+    const gapBars5m = [makeBar(1700000000, 5000), makeBar(1700172800, 5010)];
+    const expectedGapFuture = 1700172800 + 2 * 300;
+    const gapVline: DrawingRecord = {
+      ...vlineOnLast,
+      id: "vline-gap",
+      coordinates: { anchors: [{ role: "level", time: expectedGapFuture, price: 5010 }] },
+    };
+    fetchBarsMock.mockResolvedValueOnce({
+      ...makeBarsResponse("CON.F.US.MES.H26", gapBars5m),
+      timeframe: "5m",
+    });
+    fetchDrawingsMock.mockResolvedValueOnce({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES",
+        name: "MES",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: 0,
+      can_undo: false,
+      can_redo: false,
+      drawings: [],
+    });
+    postDrawingCommandMock.mockClear();
+    postDrawingCommandMock.mockResolvedValueOnce(makeCmdResp(gapVline, 1));
+    timeToCoordinateMock.mockImplementation((t: number) =>
+      t === 1700000000 ? 100 : t === 1700172800 ? 130 : null,
+    );
+    useDrawingStore.getState().setMagnetEnabled(false);
+
+    const gapView = render(
+      <ChartPane
+        pane={{ ...pane, timeframe: "5m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const gapCanvas = gapView.container.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(gapCanvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 400,
+      right: 600,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    await act(async () => {
+      useDrawingStore.getState().setActiveTool("vline");
+      // x=190 -> logical=3 (2 slots past index 1) -> 1700172800 + 2 * 300 = 1700173400
+      fireEvent.pointerDown(gapCanvas, {
+        clientX: 190,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 5,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "vline",
+        coordinates: { anchors: [{ role: "level", time: expectedGapFuture }] },
+      },
+    });
+    gapView.unmount();
   });
 });

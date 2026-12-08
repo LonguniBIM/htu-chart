@@ -516,11 +516,14 @@ describe("drawing geometry and domain math (Phase 4 Part 2)", () => {
     ]);
   });
 
-  it("snaps vline timestamps to loaded candles, clamps bounds, breaks ties earlier, and returns null on empty bars", () => {
+  it("snaps vline timestamps to loaded candles, clamps left margin, snaps future slots, and returns null on empty bars", () => {
     /**
-     * Contract (WP2 / DR-003): snapTimeToCandle returns null for empty bars, clamps
-     * out-of-range rawTime to [bars[0].time, bars[n-1].time], and breaks equidistant ties earlier.
-     * Defect caught: Allowing off-candle timestamps or crashing/clamping empty bar arrays.
+     * Contract (WP2 / DR-003 + F06): snapTimeToCandle returns null for empty/invalid inputs,
+     * clamps left margin to bars[0].time, breaks equidistant loaded-bar ties earlier, and snaps
+     * rawTime > lastBar.time to future bar-open slots (lastBar.time + stepsAhead * stepSec)
+     * with < 0.5 * stepSec snapping back to lastBar.time without a +1 jump.
+     * Defect caught: Clamping future vlines to lastBar.time, negative left extrapolation,
+     * wrong gap-derived stepSec when timeframeSec is supplied, or +1 jump near lastBar.
      */
     expect(snapTimeToCandle(1700000000, [])).toBeNull();
 
@@ -529,12 +532,80 @@ describe("drawing geometry and domain math (Phase 4 Part 2)", () => {
       makeBar(1700024300, 5005, 5015, 5000, 5010),
       makeBar(1700048600, 5010, 5020, 5005, 5015),
     ];
+    const tf405Sec = 24300;
+    const lastBar405 = bars405m[bars405m.length - 1]!.time;
 
-    expect(snapTimeToCandle(1699990000, bars405m)).toBe(1700000000);
-    expect(snapTimeToCandle(1700099999, bars405m)).toBe(1700048600);
-    // Exact midpoint between 1700000000 and 1700024300 -> earlier bar wins
-    expect(snapTimeToCandle(1700012150, bars405m)).toBe(1700000000);
-    expect(snapTimeToCandle(1700012151, bars405m)).toBe(1700024300);
-    expect(snapTimeToCandle(Number.NaN, bars405m)).toBeNull();
+    // Left margin clamp & loaded-bar tie break
+    expect(snapTimeToCandle(1699990000, bars405m, tf405Sec)).toBe(1700000000);
+    expect(snapTimeToCandle(1700012150, bars405m, tf405Sec)).toBe(1700000000);
+    expect(snapTimeToCandle(1700012151, bars405m, tf405Sec)).toBe(1700024300);
+    expect(snapTimeToCandle(lastBar405, bars405m, tf405Sec)).toBe(lastBar405);
+    expect(snapTimeToCandle(Number.NaN, bars405m, tf405Sec)).toBeNull();
+
+    // Future margin: < 0.5 * tfSec right of lastBar snaps to lastBar.time (no +1 jump)
+    expect(snapTimeToCandle(lastBar405 + 0.4 * tf405Sec, bars405m, tf405Sec)).toBe(lastBar405);
+    // Future margin: 2.3 * tfSec past lastBar snaps to lastBar.time + 2 * tfSec
+    expect(snapTimeToCandle(lastBar405 + 2.3 * tf405Sec, bars405m, tf405Sec)).toBe(
+      lastBar405 + 2 * tf405Sec,
+    );
+    // Derives stepSec from last two bars when timeframeSec is omitted
+    expect(snapTimeToCandle(lastBar405 + 1.8 * tf405Sec, bars405m)).toBe(
+      lastBar405 + 2 * tf405Sec,
+    );
+
+    // Explicit timeframeSec overrides weekend/session gap between last two loaded bars
+    const weekendGap5m: OhlcvBar[] = [
+      makeBar(1700000000, 5000, 5005, 4998, 5002),
+      makeBar(1700172800, 5002, 5008, 5000, 5006),
+    ];
+    expect(snapTimeToCandle(1700172800 + 2.2 * 300, weekendGap5m, 300)).toBe(
+      1700172800 + 2 * 300,
+    );
+
+    // Single bar: falls back to lastBar.time without timeframeSec, snaps to future slots with timeframeSec
+    const singleBar: OhlcvBar[] = [makeBar(1700000000, 5000, 5005, 4998, 5002)];
+    expect(snapTimeToCandle(1700000900, singleBar)).toBe(1700000000);
+    expect(snapTimeToCandle(1700000000 + 2.7 * 300, singleBar, 300)).toBe(1700000000 + 3 * 300);
+  });
+
+  it("preserves exact multi-TF future-slot alignment for vline across 405m -> 135m -> 45m -> 15m -> 5m", () => {
+    /**
+     * Contract (F06): A vline placed 2 slots into the future on 405m (lastBar405m + 2 * 24300)
+     * keeps its exact UTC timestamp across 135m/45m/15m/5m switches and projects onto exact
+     * integer future logical slots via timeToX / xToTime.
+     * Defect caught: Future-slot timestamps drifting or mutating across timeframe switches.
+     */
+    const t0 = 1700000000;
+    const tf405Sec = 24300;
+    const last405 = t0 + tf405Sec;
+    const bars405m = [
+      makeBar(t0, 5000, 5010, 4995, 5005),
+      makeBar(last405, 5005, 5015, 5000, 5010),
+    ];
+    const futureVlineTime = snapTimeToCandle(last405 + 2.1 * tf405Sec, bars405m, tf405Sec);
+    expect(futureVlineTime).toBe(last405 + 2 * tf405Sec);
+
+    const tfSpecs = [
+      { tfSec: 8100, subBarsInLast405: 3 },
+      { tfSec: 2700, subBarsInLast405: 9 },
+      { tfSec: 900, subBarsInLast405: 27 },
+      { tfSec: 300, subBarsInLast405: 81 },
+    ];
+
+    for (const { tfSec, subBarsInLast405 } of tfSpecs) {
+      const tfBars: OhlcvBar[] = [];
+      for (let i = 0; i < subBarsInLast405; i += 1) {
+        tfBars.push(makeBar(last405 + i * tfSec, 5005, 5015, 5000, 5010));
+      }
+      const tfLast = tfBars[tfBars.length - 1]!.time;
+      const expectedSlotsAhead = Math.round((futureVlineTime! - tfLast) / tfSec);
+      expect(futureVlineTime! - tfLast).toBe(expectedSlotsAhead * tfSec);
+      expect(snapTimeToCandle(futureVlineTime!, tfBars, tfSec)).toBe(futureVlineTime);
+
+      const scale = makeFakeTimeScale(tfBars, 20, 100);
+      const expectedX = 100 + (tfBars.length - 1 + expectedSlotsAhead) * 20;
+      expect(timeToX(futureVlineTime!, scale, tfBars, tfSec)).toBe(expectedX);
+      expect(xToTime(expectedX, scale, tfBars, tfSec)).toBe(futureVlineTime);
+    }
   });
 });

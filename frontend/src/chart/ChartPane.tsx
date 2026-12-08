@@ -1930,7 +1930,7 @@ export function ChartPane({
       const tfSec = getTimeframeSeconds(timeframeRef.current);
 
       if (tool === "vline") {
-        const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current);
+        const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current, tfSec);
         if (snappedTime === null) {
           return;
         }
@@ -2090,7 +2090,7 @@ export function ChartPane({
 
         if (activeDrag.originalDrawing.type === "vline") {
           if (activeDrag.anchorRole !== null) {
-            const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current);
+            const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current, tfSec);
             nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) =>
               a.role === activeDrag.anchorRole
                 ? {
@@ -2104,7 +2104,7 @@ export function ChartPane({
             const deltaRawTime = pt.rawTime - activeDrag.startRawTime;
             const deltaPrice = pt.price - activeDrag.startPrice;
             nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) => {
-              const snappedTime = snapTimeToCandle(a.time + deltaRawTime, barsRef.current);
+              const snappedTime = snapTimeToCandle(a.time + deltaRawTime, barsRef.current, tfSec);
               return {
                 ...a,
                 time: snappedTime !== null ? snappedTime : a.time,
