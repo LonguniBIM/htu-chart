@@ -37,7 +37,44 @@ export function getTimeframeSeconds(tf: Timeframe): number {
 export type TimeScaleCoordinateApi = Pick<
   ITimeScaleApi<Time>,
   "timeToCoordinate" | "coordinateToTime" | "logicalToCoordinate" | "coordinateToLogical"
->;
+> & {
+  timeToIndex?: ((time: Time, findNearest?: boolean) => number | null) | undefined;
+};
+
+function resolveBarChartLogical(
+  timeScale: Partial<TimeScaleCoordinateApi>,
+  barTime: number,
+  fallbackIndex: number,
+): number {
+  if (typeof timeScale.timeToIndex === "function") {
+    const chartIdx = timeScale.timeToIndex(barTime as Time, false);
+    if (typeof chartIdx === "number" && Number.isFinite(chartIdx)) {
+      return chartIdx;
+    }
+  }
+  return fallbackIndex;
+}
+
+function resolveLeftStepSec(bars: readonly OhlcvBar[], timeframeSec: number): number {
+  if (Number.isFinite(timeframeSec) && timeframeSec > 0) {
+    return timeframeSec;
+  }
+  if (bars.length >= 2) {
+    return Math.max(1, bars[1]!.time - bars[0]!.time);
+  }
+  return 60;
+}
+
+function resolveRightStepSec(bars: readonly OhlcvBar[], timeframeSec: number): number {
+  if (Number.isFinite(timeframeSec) && timeframeSec > 0) {
+    return timeframeSec;
+  }
+  const lastIdx = bars.length - 1;
+  if (bars.length >= 2) {
+    return Math.max(1, bars[lastIdx]!.time - bars[lastIdx - 1]!.time);
+  }
+  return 60;
+}
 
 function countDecimals(step: number): number {
   const str = step.toString();
@@ -152,14 +189,11 @@ export function snapToNearestOhlc(
   };
 }
 
-/**
- * Convert a domain UTC timestamp to a fractional bar logical index using binary search +
- * interpolation/extrapolation so anchors between bars or in the future margin map cleanly.
- */
-export function timeToLogicalIndex(
+function resolveInterpolatedLogicalIndex(
   timeSec: number,
   bars: readonly OhlcvBar[],
   timeframeSec: number,
+  resolveBarLogical: (barTime: number, arrayIndex: number) => number,
 ): number | null {
   if (bars.length === 0) {
     return null;
@@ -167,30 +201,20 @@ export function timeToLogicalIndex(
   const lastIdx = bars.length - 1;
   const firstBar = bars[0]!;
   const lastBar = bars[lastIdx]!;
-  const fallbackStep =
-    timeframeSec > 0
-      ? timeframeSec
-      : bars.length >= 2
-        ? Math.max(1, bars[1]!.time - firstBar.time)
-        : 60;
 
   if (timeSec <= firstBar.time) {
+    const firstLogical = resolveBarLogical(firstBar.time, 0);
     if (timeSec === firstBar.time) {
-      return 0;
+      return firstLogical;
     }
-    return (timeSec - firstBar.time) / fallbackStep;
+    return firstLogical + (timeSec - firstBar.time) / resolveLeftStepSec(bars, timeframeSec);
   }
   if (timeSec >= lastBar.time) {
+    const lastLogical = resolveBarLogical(lastBar.time, lastIdx);
     if (timeSec === lastBar.time) {
-      return lastIdx;
+      return lastLogical;
     }
-    const rightStep =
-      timeframeSec > 0
-        ? timeframeSec
-        : bars.length >= 2
-          ? Math.max(1, lastBar.time - bars[lastIdx - 1]!.time)
-          : 60;
-    return lastIdx + (timeSec - lastBar.time) / rightStep;
+    return lastLogical + (timeSec - lastBar.time) / resolveRightStepSec(bars, timeframeSec);
   }
 
   let lo = 0;
@@ -199,7 +223,7 @@ export function timeToLogicalIndex(
     const mid = (lo + hi) >> 1;
     const midTime = bars[mid]!.time;
     if (midTime === timeSec) {
-      return mid;
+      return resolveBarLogical(midTime, mid);
     }
     if (midTime < timeSec) {
       lo = mid + 1;
@@ -211,11 +235,25 @@ export function timeToLogicalIndex(
   const leftIdx = Math.max(0, rightIdx - 1);
   const leftTime = bars[leftIdx]!.time;
   const rightTime = bars[rightIdx]!.time;
+  const leftLogical = resolveBarLogical(leftTime, leftIdx);
+  const rightLogical = resolveBarLogical(rightTime, rightIdx);
   const span = rightTime - leftTime;
   if (span <= 0) {
-    return leftIdx;
+    return leftLogical;
   }
-  return leftIdx + (timeSec - leftTime) / span;
+  return leftLogical + ((timeSec - leftTime) / span) * (rightLogical - leftLogical);
+}
+
+/**
+ * Convert a domain UTC timestamp to a fractional bar logical index using binary search +
+ * interpolation/extrapolation so anchors between bars or in the future margin map cleanly.
+ */
+export function timeToLogicalIndex(
+  timeSec: number,
+  bars: readonly OhlcvBar[],
+  timeframeSec: number,
+): number | null {
+  return resolveInterpolatedLogicalIndex(timeSec, bars, timeframeSec, (_barTime, idx) => idx);
 }
 
 /**
@@ -242,7 +280,12 @@ export function timeToX(
   if (typeof timeScale.logicalToCoordinate !== "function") {
     return null;
   }
-  const logical = timeToLogicalIndex(timeSec, bars, timeframeSec);
+  const logical = resolveInterpolatedLogicalIndex(
+    timeSec,
+    bars,
+    timeframeSec,
+    (barTime, idx) => resolveBarChartLogical(timeScale, barTime, idx),
+  );
   if (logical === null || !Number.isFinite(logical)) {
     return null;
   }
@@ -270,6 +313,95 @@ export function timeToX(
     return Number(rightCoord);
   }
   return null;
+}
+
+function findBarAtChartLogical(
+  targetChartIdx: number,
+  timeScale: Partial<TimeScaleCoordinateApi>,
+  bars: readonly OhlcvBar[],
+): OhlcvBar | null {
+  let lo = 0;
+  let hi = bars.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const bar = bars[mid]!;
+    const midChartIdx = resolveBarChartLogical(timeScale, bar.time, mid);
+    if (midChartIdx === targetChartIdx) {
+      return bar;
+    }
+    if (midChartIdx < targetChartIdx) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return null;
+}
+
+function chartLogicalToTime(
+  continuousLogical: number,
+  timeScale: Partial<TimeScaleCoordinateApi>,
+  bars: readonly OhlcvBar[],
+  timeframeSec: number,
+): number {
+  const lastIdx = bars.length - 1;
+  const firstTime = bars[0]!.time;
+  const lastTime = bars[lastIdx]!.time;
+  const firstChartIdx = resolveBarChartLogical(timeScale, firstTime, 0);
+  const lastChartIdx = resolveBarChartLogical(timeScale, lastTime, lastIdx);
+
+  let resolvedTime: number;
+  if (continuousLogical <= firstChartIdx) {
+    if (Math.abs(continuousLogical - firstChartIdx) <= 1e-6) {
+      resolvedTime = firstTime;
+    } else {
+      resolvedTime =
+        firstTime + (continuousLogical - firstChartIdx) * resolveLeftStepSec(bars, timeframeSec);
+    }
+  } else if (continuousLogical >= lastChartIdx) {
+    if (Math.abs(continuousLogical - lastChartIdx) <= 1e-6) {
+      resolvedTime = lastTime;
+    } else {
+      resolvedTime =
+        lastTime + (continuousLogical - lastChartIdx) * resolveRightStepSec(bars, timeframeSec);
+    }
+  } else {
+    let lo = 0;
+    let hi = lastIdx;
+    let matchedTime: number | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const midTime = bars[mid]!.time;
+      const midChartIdx = resolveBarChartLogical(timeScale, midTime, mid);
+      if (Math.abs(continuousLogical - midChartIdx) <= 1e-6) {
+        matchedTime = midTime;
+        break;
+      }
+      if (midChartIdx < continuousLogical) {
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (matchedTime !== null) {
+      resolvedTime = matchedTime;
+    } else {
+      const leftIdx = Math.max(0, lo - 1);
+      const rightIdx = Math.min(lastIdx, lo);
+      const leftTime = bars[leftIdx]!.time;
+      const rightTime = bars[rightIdx]!.time;
+      const leftChartIdx = resolveBarChartLogical(timeScale, leftTime, leftIdx);
+      const rightChartIdx = resolveBarChartLogical(timeScale, rightTime, rightIdx);
+      const chartSpan = rightChartIdx - leftChartIdx;
+      if (chartSpan <= 0) {
+        resolvedTime = leftTime;
+      } else {
+        const frac = (continuousLogical - leftChartIdx) / chartSpan;
+        resolvedTime = leftTime + frac * (rightTime - leftTime);
+      }
+    }
+  }
+  return Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(resolvedTime));
 }
 
 /**
@@ -322,18 +454,17 @@ export function xToTime(
                     : nextSpacing;
               continuousLogical = barSpacing > 0 ? k + dx / barSpacing : k;
             }
-          } else if (
-            k >= 0 &&
-            k < bars.length &&
-            typeof timeScale.timeToCoordinate === "function"
-          ) {
-            const barCoord = timeScale.timeToCoordinate(bars[k]!.time as Time);
-            if (
-              barCoord !== null &&
-              Number.isFinite(barCoord) &&
-              Math.abs(Number(barCoord) - x) <= 0.5
-            ) {
-              return Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(bars[k]!.time));
+          } else if (typeof timeScale.timeToCoordinate === "function") {
+            const matchedBar = findBarAtChartLogical(k, timeScale, bars);
+            if (matchedBar !== null) {
+              const barCoord = timeScale.timeToCoordinate(matchedBar.time as Time);
+              if (
+                barCoord !== null &&
+                Number.isFinite(barCoord) &&
+                Math.abs(Number(barCoord) - x) <= 0.5
+              ) {
+                return Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(matchedBar.time));
+              }
             }
           }
         } else {
@@ -342,39 +473,7 @@ export function xToTime(
       }
 
       if (continuousLogical !== null) {
-        const lastIdx = bars.length - 1;
-        const nearestIdx = Math.round(continuousLogical);
-        if (
-          nearestIdx >= 0 &&
-          nearestIdx <= lastIdx &&
-          Math.abs(continuousLogical - nearestIdx) <= 1e-6
-        ) {
-          return Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(bars[nearestIdx]!.time));
-        }
-        let resolvedTime: number;
-        if (continuousLogical < 0) {
-          const leftStep =
-            timeframeSec > 0
-              ? timeframeSec
-              : bars.length >= 2
-                ? Math.max(1, bars[1]!.time - bars[0]!.time)
-                : 60;
-          resolvedTime = bars[0]!.time + continuousLogical * leftStep;
-        } else if (continuousLogical > lastIdx) {
-          const rightStep =
-            timeframeSec > 0
-              ? timeframeSec
-              : bars.length >= 2
-                ? Math.max(1, bars[lastIdx]!.time - bars[lastIdx - 1]!.time)
-                : 60;
-          resolvedTime = bars[lastIdx]!.time + (continuousLogical - lastIdx) * rightStep;
-        } else {
-          const leftIdx = Math.floor(continuousLogical);
-          const frac = continuousLogical - leftIdx;
-          resolvedTime =
-            bars[leftIdx]!.time + frac * (bars[leftIdx + 1]!.time - bars[leftIdx]!.time);
-        }
-        return Math.max(MIN_DRAWING_TIMESTAMP_SEC, Math.round(resolvedTime));
+        return chartLogicalToTime(continuousLogical, timeScale, bars, timeframeSec);
       }
     }
   }

@@ -1,4 +1,4 @@
-import type { Coordinate, Logical } from "lightweight-charts";
+import type { Coordinate, Logical, Time } from "lightweight-charts";
 import { describe, expect, it } from "vitest";
 import type { OhlcvBar } from "../api/types";
 import {
@@ -607,5 +607,125 @@ describe("drawing geometry and domain math (Phase 4 Part 2)", () => {
       expect(timeToX(futureVlineTime!, scale, tfBars, tfSec)).toBe(expectedX);
       expect(xToTime(expectedX, scale, tfBars, tfSec)).toBe(futureVlineTime);
     }
+  });
+
+  it("aligns future-margin, left-margin, and intra-bar timeToX/xToTime when indicators shift timeToIndex beyond bar array indices", () => {
+    /**
+     * Contract (F06): When secondary indicator series add timestamps to Lightweight Charts' merged
+     * TimeScale, timeToX and xToTime resolve each candle's real chart logical index via
+     * timeScale.timeToIndex(bar.time, false) rather than assuming bar array indices 0..bars.length-1.
+     * Defect caught: Future-margin vlines and intra-bar coordinates drifting leftward by K slots
+     * (e.g. timeToX returning 190 instead of 490, xToTime returning +11 bars instead of +1 bar).
+     */
+    const t0730 = 1700051400; // 2023-11-15 07:30 ET (12:30 UTC)
+    const tf135mSec = 8100;
+    const t0945 = t0730 + tf135mSec; // 1700059500
+    const t1200 = t0730 + 2 * tf135mSec; // 1700067600
+    const future1415 = t1200 + tf135mSec; // 1700075700
+    const past0515 = t0730 - tf135mSec; // 1700043300
+
+    const bars135m = [
+      makeBar(t0730, 5000, 5010, 4995, 5005),
+      makeBar(t0945, 5005, 5015, 5000, 5012),
+      makeBar(t1200, 5012, 5020, 5008, 5016),
+    ];
+
+    const makeShiftedScale = (
+      chartIndexByTime: ReadonlyMap<number, number>,
+      snapToIntegerLogical = false,
+    ): TimeScaleCoordinateApi & {
+      timeToIndex: (time: Time, findNearest?: boolean) => number | null;
+    } => {
+      const originX = 100;
+      const pxPerBar = 30;
+      return {
+        timeToCoordinate: (time) => {
+          const chartIdx = typeof time === "number" ? chartIndexByTime.get(time) : undefined;
+          return chartIdx !== undefined ? ((originX + chartIdx * pxPerBar) as Coordinate) : null;
+        },
+        coordinateToTime: () => null,
+        logicalToCoordinate: (logical) =>
+          (Number.isInteger(Number(logical))
+            ? originX + Number(logical) * pxPerBar
+            : 0) as Coordinate,
+        coordinateToLogical: (x) => {
+          const raw = (x - originX) / pxPerBar;
+          return (snapToIntegerLogical ? Math.round(raw) : raw) as Logical;
+        },
+        timeToIndex: (time) => {
+          if (typeof time !== "number") {
+            return null;
+          }
+          return chartIndexByTime.get(time) ?? null;
+        },
+      };
+    };
+
+    // Case 1: Uniform +10 shift from earlier indicator timestamps (bars at chart logicals 10, 11, 12)
+    const uniformShiftMap = new Map<number, number>([
+      [t0730, 10],
+      [t0945, 11],
+      [t1200, 12],
+    ]);
+    const shiftedScale = makeShiftedScale(uniformShiftMap);
+
+    // 1 slot right of lastBar (chart logical 12 + 1 = 13 -> x = 100 + 13 * 30 = 490)
+    expect(timeToX(future1415, shiftedScale, bars135m, tf135mSec)).toBe(490);
+    expect(xToTime(490, shiftedScale, bars135m, tf135mSec)).toBe(future1415);
+
+    // 1 slot left of firstBar (chart logical 10 - 1 = 9 -> x = 100 + 9 * 30 = 370)
+    expect(timeToX(past0515, shiftedScale, bars135m, tf135mSec)).toBe(370);
+    expect(xToTime(370, shiftedScale, bars135m, tf135mSec)).toBe(past0515);
+
+    // Case 2: Non-uniform internal extra indicator timestamps (bars at chart logicals 10, 13, 15)
+    // and snapped integer coordinateToLogical (matching LWC v5 mouse interaction behavior)
+    const nonUniformShiftMap = new Map<number, number>([
+      [t0730, 10],
+      [t0945, 13],
+      [t1200, 15],
+    ]);
+    const nonUniformScale = makeShiftedScale(nonUniformShiftMap, true);
+
+    // Midpoint between t0730 (logical 10) and t0945 (logical 13) -> logical 11.5 -> x = 100 + 11.5 * 30 = 445
+    const midTime = t0730 + 4050;
+    expect(timeToX(midTime, nonUniformScale, bars135m, tf135mSec)).toBe(445);
+    expect(xToTime(445, nonUniformScale, bars135m, tf135mSec)).toBe(midTime);
+
+    // Exact interior bar at shifted logical 13 -> x = 100 + 13 * 30 = 490
+    expect(xToTime(490, nonUniformScale, bars135m, tf135mSec)).toBe(t0945);
+
+    // Future margin after non-uniformly shifted lastBar at logical 15 (+1.5 slots -> logical 16.5 -> x = 595)
+    expect(timeToX(t1200 + 1.5 * tf135mSec, nonUniformScale, bars135m, tf135mSec)).toBe(595);
+    expect(xToTime(595, nonUniformScale, bars135m, tf135mSec)).toBe(t1200 + 1.5 * tf135mSec);
+  });
+
+  it("falls back cleanly to array indices when timeScale.timeToIndex is undefined or returns null", () => {
+    /**
+     * Contract: Backward compatibility with minimal TimeScaleCoordinateApi implementations that
+     * omit timeToIndex or return null for unmapped bars.
+     * Defect caught: Runtime crash or null coordinate/time when timeToIndex is unavailable.
+     */
+    const bars135m = [
+      makeBar(1700051400, 5000, 5010, 4995, 5005),
+      makeBar(1700059500, 5005, 5015, 5000, 5012),
+      makeBar(1700067600, 5012, 5020, 5008, 5016),
+    ];
+    const scaleWithoutTimeToIndex = makeFakeTimeScale(bars135m, 30, 100);
+    // Future slot (+1 bar past index 2 -> logical 3 -> x = 100 + 3 * 30 = 190)
+    expect(timeToX(1700075700, scaleWithoutTimeToIndex, bars135m, 8100)).toBe(190);
+    expect(xToTime(190, scaleWithoutTimeToIndex, bars135m, 8100)).toBe(1700075700);
+    // Intra-bar midpoint (between index 0 and 1 -> logical 0.5 -> x = 115)
+    expect(timeToX(1700055450, scaleWithoutTimeToIndex, bars135m, 8100)).toBe(115);
+    expect(xToTime(115, scaleWithoutTimeToIndex, bars135m, 8100)).toBe(1700055450);
+
+    // timeToIndex returning null also falls back cleanly to array indices
+    const nullIndexScale: TimeScaleCoordinateApi & {
+      timeToIndex: (time: Time, findNearest?: boolean) => number | null;
+    } = {
+      ...scaleWithoutTimeToIndex,
+      timeToIndex: () => null,
+    };
+    expect(timeToX(1700075700, nullIndexScale, bars135m, 8100)).toBe(190);
+    expect(xToTime(190, nullIndexScale, bars135m, 8100)).toBe(1700075700);
   });
 });
