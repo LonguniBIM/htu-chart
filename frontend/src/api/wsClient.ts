@@ -1,14 +1,15 @@
-import type {
-  Timeframe,
-  WsAgentContextUpdateMessage,
-  WsAgentIndicatorsUpdateMessage,
-  WsBarUpdateMessage,
-  WsDrawingsUpdateMessage,
-  WsErrorMessage,
-  WsFeedStatusMessage,
-  WsInboundMessage,
-  WsResyncRequiredMessage,
-  WsSubscribedMessage,
+import {
+  decodeMarketClock,
+  type Timeframe,
+  type WsAgentContextUpdateMessage,
+  type WsAgentIndicatorsUpdateMessage,
+  type WsBarUpdateMessage,
+  type WsDrawingsUpdateMessage,
+  type WsErrorMessage,
+  type WsFeedStatusMessage,
+  type WsInboundMessage,
+  type WsResyncRequiredMessage,
+  type WsSubscribedMessage,
 } from "./types";
 
 export type WsConnectionState = "disconnected" | "connecting" | "connected";
@@ -292,8 +293,12 @@ export class MarketWsClient {
         return;
       }
       if (parsed.type === "bar_update") {
+        const normalizedBarMessage: WsBarUpdateMessage =
+          "clock" in parsed && parsed.clock !== undefined
+            ? { ...parsed, clock: decodeMarketClock(parsed.clock) }
+            : parsed;
         for (const listener of this.barListeners) {
-          listener(parsed);
+          listener(normalizedBarMessage);
         }
       } else if (parsed.type === "feed_status") {
         for (const listener of this.feedStatusListeners) {

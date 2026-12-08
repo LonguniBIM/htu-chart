@@ -1274,4 +1274,51 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       window.removeEventListener("keydown", parentWindowEscape);
     }
   });
+
+  it("defaults showCountdown to true, sanitizes invalid values, and toggles Countdown to bar close", () => {
+    /**
+     * Contract (WP1 / DR-002): ChartSettings.scales.showCountdown defaults to true, non-boolean
+     * values sanitize back to true, and ChartSettingsDialog toggles and saves showCountdown.
+     * Defect caught: Missing showCountdown setting default/sanitization or unwired Scales checkbox.
+     */
+    expect(DEFAULT_CHART_SETTINGS.scales.showCountdown).toBe(true);
+    expect(
+      sanitizeChartSettings({
+        scales: { showCountdown: "invalid" },
+      }).scales.showCountdown,
+    ).toBe(true);
+    expect(
+      sanitizeChartSettings({
+        scales: { showCountdown: false },
+      }).scales.showCountdown,
+    ).toBe(false);
+
+    const onSave = vi.fn();
+    render(
+      <ChartSettingsDialog
+        settings={DEFAULT_CHART_SETTINGS}
+        templates={[]}
+        onSave={onSave}
+        onSaveTemplate={vi.fn()}
+        onDeleteTemplate={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    act(() => {
+      fireEvent.click(screen.getByRole("tab", { name: "Scales and lines" }));
+    });
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Countdown to bar close",
+    }) as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    act(() => {
+      fireEvent.click(checkbox);
+    });
+    expect(checkbox.checked).toBe(false);
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0]![0].scales.showCountdown).toBe(false);
+  });
 });

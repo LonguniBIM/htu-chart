@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -78,32 +79,35 @@ MAX_IDEMPOTENCY_ENTRIES_PER_SCOPE = 500
 DEFAULT_LAYOUT_ID = "layout-4-future"
 DEFAULT_LAYOUT_NAME = "4 Future"
 DEFAULT_LAYOUT_TEMPLATE_ID = "4-grid-2x2"
+DEFAULT_TF_135M_MIGRATION_KEY = "migration.default_tf_135m.v1"
+_BASELINE_PANE_IDS = ("pane-1", "pane-2", "pane-3", "pane-4")
+logger = logging.getLogger("topstep_chart.sqlite")
 DEFAULT_LAYOUT_PANES: tuple[dict[str, Any], ...] = (
     {
         "pane_id": "pane-1",
         "root_symbol": "MES",
-        "timeframe": "5m",
+        "timeframe": "135m",
         "live_mode": False,
         "playback_mode": "live",
     },
     {
         "pane_id": "pane-2",
         "root_symbol": "MNQ",
-        "timeframe": "5m",
+        "timeframe": "135m",
         "live_mode": False,
         "playback_mode": "live",
     },
     {
         "pane_id": "pane-3",
         "root_symbol": "MYM",
-        "timeframe": "5m",
+        "timeframe": "135m",
         "live_mode": False,
         "playback_mode": "live",
     },
     {
         "pane_id": "pane-4",
         "root_symbol": "MGC",
-        "timeframe": "5m",
+        "timeframe": "135m",
         "live_mode": False,
         "playback_mode": "live",
     },
@@ -2803,12 +2807,156 @@ class SqliteStore:
         if not conn.in_transaction:
             conn.execute("BEGIN")
 
+    @staticmethod
+    def _begin_immediate_tx(conn: sqlite3.Connection) -> None:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+
+    @staticmethod
+    def _write_migration_marker_locked(
+        conn: sqlite3.Connection,
+        payload: Mapping[str, Any],
+        now_ts: int,
+    ) -> None:
+        value_json = json.dumps(dict(payload), allow_nan=False, separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT INTO user_preferences (key, value_json, updated_at_utc)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (DEFAULT_TF_135M_MIGRATION_KEY, value_json, now_ts),
+        )
+
+    @staticmethod
+    def _insert_default_layout_locked(conn: sqlite3.Connection, now_ts: int) -> None:
+        panes_json = json.dumps([dict(p) for p in DEFAULT_LAYOUT_PANES])
+        sync_json = json.dumps(dict(DEFAULT_LAYOUT_SYNC_CONFIG))
+        conn.execute(
+            """
+            INSERT INTO layouts (
+                id, name, template_id, panes_json, sync_config_json,
+                is_default, created_at_utc, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                DEFAULT_LAYOUT_ID,
+                DEFAULT_LAYOUT_NAME,
+                DEFAULT_LAYOUT_TEMPLATE_ID,
+                panes_json,
+                sync_json,
+                now_ts,
+                now_ts,
+            ),
+        )
+
+    def _run_default_tf_135m_migration_step_locked(
+        self,
+        conn: sqlite3.Connection,
+        now_ts: int,
+    ) -> None:
+        marker_row = conn.execute(
+            "SELECT value_json FROM user_preferences WHERE key = ?",
+            (DEFAULT_TF_135M_MIGRATION_KEY,),
+        ).fetchone()
+        if marker_row is not None:
+            return
+
+        has_any_layout = conn.execute("SELECT 1 FROM layouts LIMIT 1").fetchone()
+        if has_any_layout is None:
+            self._insert_default_layout_locked(conn, now_ts)
+            self._write_migration_marker_locked(
+                conn,
+                {"status": "fresh_seed_135m", "at_utc": now_ts},
+                now_ts,
+            )
+            return
+
+        target_row = conn.execute(
+            "SELECT id, template_id, panes_json FROM layouts WHERE id = ?",
+            (DEFAULT_LAYOUT_ID,),
+        ).fetchone()
+        if target_row is None:
+            self._write_migration_marker_locked(
+                conn,
+                {"status": "skipped_missing", "at_utc": now_ts},
+                now_ts,
+            )
+            return
+
+        try:
+            parsed_panes = json.loads(str(target_row["panes_json"]))
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Malformed panes_json for %s during 135m migration: %s",
+                DEFAULT_LAYOUT_ID,
+                exc,
+            )
+            self._write_migration_marker_locked(
+                conn,
+                {"status": "skipped_invalid", "at_utc": now_ts},
+                now_ts,
+            )
+            return
+
+        if not isinstance(parsed_panes, list) or not all(isinstance(p, dict) for p in parsed_panes):
+            logger.warning(
+                "Invalid panes_json structure for %s during 135m migration",
+                DEFAULT_LAYOUT_ID,
+            )
+            self._write_migration_marker_locked(
+                conn,
+                {"status": "skipped_invalid", "at_utc": now_ts},
+                now_ts,
+            )
+            return
+
+        pane_ids = tuple(p.get("pane_id") for p in parsed_panes)
+        is_baseline_shape = (
+            str(target_row["template_id"]) == DEFAULT_LAYOUT_TEMPLATE_ID
+            and len(parsed_panes) == 4
+            and pane_ids == _BASELINE_PANE_IDS
+            and all(isinstance(p.get("timeframe"), str) for p in parsed_panes)
+        )
+        all_five_min = is_baseline_shape and all(p.get("timeframe") == "5m" for p in parsed_panes)
+        if not all_five_min:
+            self._write_migration_marker_locked(
+                conn,
+                {"status": "skipped_customized", "at_utc": now_ts},
+                now_ts,
+            )
+            return
+
+        original_timeframes = {str(p["pane_id"]): str(p["timeframe"]) for p in parsed_panes}
+        new_panes = [{**p, "timeframe": "135m"} for p in parsed_panes]
+        new_panes_json = json.dumps(new_panes)
+        conn.execute(
+            "UPDATE layouts SET panes_json = ?, updated_at_utc = ? WHERE id = ?",
+            (new_panes_json, now_ts, DEFAULT_LAYOUT_ID),
+        )
+        self._write_migration_marker_locked(
+            conn,
+            {
+                "status": "migrated",
+                "at_utc": now_ts,
+                "original_timeframes": original_timeframes,
+                "migrated_panes_json": new_panes_json,
+            },
+            now_ts,
+        )
+
     def _ensure_default_layout_sync(self) -> LayoutRecord:
         now_ts = self._now_utc()
         with self._lock:
             conn = self._ensure_conn_locked()
             try:
-                self._begin_tx(conn)
+                self._begin_immediate_tx(conn)
+                # Step A: Guarded one-time 5m -> 135m migration for legacy layout-4-future.
+                self._run_default_tf_135m_migration_step_locked(conn, now_ts)
+
+                # Step B: Unconditional ensure-default path (never bypassed when marker exists).
                 row = conn.execute(
                     f"""
                     {self._LAYOUT_SELECT}
@@ -2817,25 +2965,7 @@ class SqliteStore:
                     """
                 ).fetchone()
                 if row is None:
-                    panes_json = json.dumps([dict(p) for p in DEFAULT_LAYOUT_PANES])
-                    sync_json = json.dumps(dict(DEFAULT_LAYOUT_SYNC_CONFIG))
-                    conn.execute(
-                        """
-                        INSERT INTO layouts (
-                            id, name, template_id, panes_json, sync_config_json,
-                            is_default, created_at_utc, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-                        """,
-                        (
-                            DEFAULT_LAYOUT_ID,
-                            DEFAULT_LAYOUT_NAME,
-                            DEFAULT_LAYOUT_TEMPLATE_ID,
-                            panes_json,
-                            sync_json,
-                            now_ts,
-                            now_ts,
-                        ),
-                    )
+                    self._insert_default_layout_locked(conn, now_ts)
                     row = conn.execute(
                         f"{self._LAYOUT_SELECT} WHERE id = ?",
                         (DEFAULT_LAYOUT_ID,),
@@ -2857,6 +2987,86 @@ class SqliteStore:
             if row is None:
                 raise RuntimeError("Failed to read default layout after seeding")
             return self._row_to_layout_record(row)
+
+    def _revert_default_tf_135m_migration_sync(self) -> bool:
+        """Atomically restore original timeframes on unedited migrated layout-4-future."""
+        now_ts = self._now_utc()
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            try:
+                self._begin_immediate_tx(conn)
+                marker_row = conn.execute(
+                    "SELECT value_json FROM user_preferences WHERE key = ?",
+                    (DEFAULT_TF_135M_MIGRATION_KEY,),
+                ).fetchone()
+                if marker_row is None:
+                    conn.commit()
+                    return False
+                try:
+                    marker = json.loads(str(marker_row["value_json"]))
+                except (ValueError, TypeError):
+                    conn.commit()
+                    return False
+                if not isinstance(marker, dict) or marker.get("status") != "migrated":
+                    conn.commit()
+                    return False
+                orig_tfs = marker.get("original_timeframes")
+                migrated_panes_raw = marker.get("migrated_panes_json")
+                if not isinstance(orig_tfs, dict) or not isinstance(migrated_panes_raw, str):
+                    conn.commit()
+                    return False
+
+                layout_row = conn.execute(
+                    "SELECT panes_json FROM layouts WHERE id = ?",
+                    (DEFAULT_LAYOUT_ID,),
+                ).fetchone()
+                if layout_row is None:
+                    conn.commit()
+                    return False
+                try:
+                    current_panes = json.loads(str(layout_row["panes_json"]))
+                    migrated_panes = json.loads(migrated_panes_raw)
+                except (ValueError, TypeError):
+                    conn.commit()
+                    return False
+                if (
+                    not isinstance(current_panes, list)
+                    or not isinstance(migrated_panes, list)
+                    or current_panes != migrated_panes
+                ):
+                    conn.commit()
+                    return False
+
+                restored_panes: list[dict[str, Any]] = []
+                for pane in current_panes:
+                    if not isinstance(pane, dict):
+                        conn.commit()
+                        return False
+                    pid = pane.get("pane_id")
+                    if not isinstance(pid, str) or not isinstance(orig_tfs.get(pid), str):
+                        conn.commit()
+                        return False
+                    restored_panes.append({**pane, "timeframe": str(orig_tfs[pid])})
+
+                conn.execute(
+                    "UPDATE layouts SET panes_json = ?, updated_at_utc = ? WHERE id = ?",
+                    (json.dumps(restored_panes), now_ts, DEFAULT_LAYOUT_ID),
+                )
+                self._write_migration_marker_locked(
+                    conn,
+                    {"status": "reverted", "at_utc": now_ts},
+                    now_ts,
+                )
+                conn.commit()
+                return True
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def revert_default_tf_135m_migration(self) -> bool:
+        """Atomically revert the 135m migration if layout-4-future is unchanged post-migration."""
+        return await asyncio.to_thread(self._revert_default_tf_135m_migration_sync)
 
     async def ensure_default_layout(self) -> LayoutRecord:
         """Idempotently seed the default '4 Future' layout when layouts table is empty."""

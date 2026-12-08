@@ -327,7 +327,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => ({
           timeframe:
             activeLayout.sync_config.interval && referencePane !== undefined
               ? referencePane.timeframe
-              : "5m",
+              : "135m",
           live_mode: false,
           playback_mode: "live",
         };

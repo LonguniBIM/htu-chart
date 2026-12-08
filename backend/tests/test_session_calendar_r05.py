@@ -240,3 +240,50 @@ def test_r05_latest_closed_bucket_end_and_timeframe_validation() -> None:
     assert first_bucket_open_at_or_after(fall_pre, "4h") == _ts(
         datetime(2026, 11, 1, 18, 0, tzinfo=NY_TZ)
     )
+
+
+def test_r05_build_market_clock_clamps_405m_early_close_and_halt() -> None:
+    """Contract (WP1 / DR-001): build_market_clock clamps shortened 4th 405m bar (14:15->17:00 ET)
+    and MGC/MES holiday early-close bounds using session_calendar instead of bar_open + tf_sec.
+
+    Defect caught: Nominal 405m bar close (21:00 ET) or missing null active bounds on halt.
+    """
+    from app.services.ws_broadcaster import build_market_clock
+
+    # Shortened 4th 405m bar on normal Wed 2026-04-15 (14:15 ET -> 17:00 ET, not 21:00 ET)
+    bar4_mid_ms = _ts(datetime(2026, 4, 15, 15, 30, 0, tzinfo=NY_TZ)) * 1000 + 250
+    c_405 = build_market_clock("405m", root_symbol="MES", now_ms=bar4_mid_ms)
+    assert c_405["server_now_ms"] == bar4_mid_ms
+    assert c_405["server_now_utc"] == bar4_mid_ms // 1000
+    assert c_405["market_open"] is True
+    assert c_405["active_bar_open_utc"] == _ts(datetime(2026, 4, 15, 14, 15, tzinfo=NY_TZ))
+    assert c_405["active_bar_close_utc"] == _ts(datetime(2026, 4, 15, 17, 0, tzinfo=NY_TZ))
+    assert c_405["session_close_utc"] == _ts(datetime(2026, 4, 15, 17, 0, tzinfo=NY_TZ))
+    assert c_405["next_session_open_utc"] == _ts(datetime(2026, 4, 15, 18, 0, tzinfo=NY_TZ))
+
+    # Thanksgiving 2026-11-26 12:30 ET: 405m bar 3 (07:30->14:15 ET) is clamped to 13:00 ET for MES,
+    # while MGC runs full bar 3 to 14:15 ET and bar 4 (14:15->14:30 ET) clamps to 14:30 ET.
+    tg_1230_ms = _ts(datetime(2026, 11, 26, 12, 30, 0, tzinfo=NY_TZ)) * 1000 + 500
+    mes_tg = build_market_clock("405m", root_symbol="MES", now_ms=tg_1230_ms)
+    mgc_tg = build_market_clock("405m", root_symbol="MGC", now_ms=tg_1230_ms)
+    assert mes_tg["active_bar_close_utc"] == _ts(datetime(2026, 11, 26, 13, 0, tzinfo=NY_TZ))
+    assert mes_tg["session_close_utc"] == _ts(datetime(2026, 11, 26, 13, 0, tzinfo=NY_TZ))
+    assert mgc_tg["active_bar_close_utc"] == _ts(datetime(2026, 11, 26, 14, 15, tzinfo=NY_TZ))
+    assert mgc_tg["session_close_utc"] == _ts(datetime(2026, 11, 26, 14, 30, tzinfo=NY_TZ))
+
+    tg_1420_ms = _ts(datetime(2026, 11, 26, 14, 20, 0, tzinfo=NY_TZ)) * 1000
+    mgc_bar4 = build_market_clock("405m", root_symbol="MGC", now_ms=tg_1420_ms)
+    assert mgc_bar4["active_bar_open_utc"] == _ts(datetime(2026, 11, 26, 14, 15, tzinfo=NY_TZ))
+    assert mgc_bar4["active_bar_close_utc"] == _ts(datetime(2026, 11, 26, 14, 30, tzinfo=NY_TZ))
+
+    # 13:30 ET on Thanksgiving: MES is closed (active bounds None), MGC is still open
+    tg_1330_ms = _ts(datetime(2026, 11, 26, 13, 30, 0, tzinfo=NY_TZ)) * 1000
+    mes_closed = build_market_clock("135m", root_symbol="MES", now_ms=tg_1330_ms)
+    mgc_open = build_market_clock("135m", root_symbol="MGC", now_ms=tg_1330_ms)
+    assert mes_closed["market_open"] is False
+    assert mes_closed["active_bar_open_utc"] is None
+    assert mes_closed["active_bar_close_utc"] is None
+    assert mes_closed["next_session_open_utc"] == _ts(datetime(2026, 11, 26, 18, 0, tzinfo=NY_TZ))
+    assert mgc_open["market_open"] is True
+    assert mgc_open["active_bar_close_utc"] == _ts(datetime(2026, 11, 26, 14, 15, tzinfo=NY_TZ))
+    assert mgc_open["session_close_utc"] == _ts(datetime(2026, 11, 26, 14, 30, tzinfo=NY_TZ))

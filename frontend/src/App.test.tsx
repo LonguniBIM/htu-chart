@@ -3,6 +3,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api/client";
 import type {
+  AgentContextUpdateRequest,
+  AgentIndicatorsListResponse,
+  AgentWorkspaceSnapshot,
   AlertsStatusSnapshot,
   BarsResponse,
   ContractsResponse,
@@ -24,6 +27,7 @@ import type {
 } from "./api/types";
 import type { WsConnectionState } from "./api/wsClient";
 import { App } from "./App";
+import { useAgentStore } from "./agent/agentStore";
 import { useBacktestStore } from "./backtest/backtestStore";
 import { useReplayStore } from "./replay/replayStore";
 import { buildDrawingScopeKey, useDrawingStore } from "./store/drawingStore";
@@ -260,6 +264,15 @@ const setScannerEnabledMock = vi.fn<
 const sendTestTelegramAlertMock = vi.fn<
   (signal?: AbortSignal) => Promise<TestTelegramAlertResponse>
 >();
+const updateAgentContextMock = vi.fn<
+  (payload: AgentContextUpdateRequest, signal?: AbortSignal) => Promise<AgentWorkspaceSnapshot>
+>();
+const fetchAgentIndicatorsMock = vi.fn<
+  (
+    params?: { workspace_id?: string; pane_id?: string; show_closed_bt7h?: boolean },
+    signal?: AbortSignal,
+  ) => Promise<AgentIndicatorsListResponse>
+>();
 
 vi.mock("./api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api/client")>();
@@ -308,6 +321,12 @@ vi.mock("./api/client", async (importOriginal) => {
     setScannerEnabled: (enabled: boolean, signal?: AbortSignal) =>
       setScannerEnabledMock(enabled, signal),
     sendTestTelegramAlert: (signal?: AbortSignal) => sendTestTelegramAlertMock(signal),
+    updateAgentContext: (payload: AgentContextUpdateRequest, signal?: AbortSignal) =>
+      updateAgentContextMock(payload, signal),
+    fetchAgentIndicators: (
+      params?: { workspace_id?: string; pane_id?: string; show_closed_bt7h?: boolean },
+      signal?: AbortSignal,
+    ) => fetchAgentIndicatorsMock(params, signal),
     fetchChartSettings: () =>
       Promise.resolve({
         settings: null,
@@ -386,6 +405,8 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     clearDrawingsMock.mockReset();
     setScannerEnabledMock.mockReset();
     sendTestTelegramAlertMock.mockReset();
+    updateAgentContextMock.mockReset();
+    fetchAgentIndicatorsMock.mockReset();
     fetchDrawingsMock.mockResolvedValue({
       symbol: "MES",
       contract_id: "CON.F.US.MES.H26",
@@ -408,6 +429,8 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     useLayoutStore.getState().reset();
     useDrawingStore.getState().setAuthErrorHandler(null);
     useDrawingStore.getState().reset();
+    useAgentStore.getState().setAuthErrorHandler(null);
+    useAgentStore.getState().reset();
     feedStatusListeners = new Set();
     connectionStateListeners = new Set();
     barUpdateListeners = new Set();
@@ -427,6 +450,8 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     useLayoutStore.getState().reset();
     useDrawingStore.getState().setAuthErrorHandler(null);
     useDrawingStore.getState().reset();
+    useAgentStore.getState().setAuthErrorHandler(null);
+    useAgentStore.getState().reset();
     vi.unstubAllGlobals();
   });
 
@@ -4107,6 +4132,8 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     useLayoutStore.getState().reset();
     useDrawingStore.getState().setAuthErrorHandler(null);
     useDrawingStore.getState().reset();
+    useAgentStore.getState().setAuthErrorHandler(null);
+    useAgentStore.getState().reset();
     useBacktestStore.getState().setAuthErrorHandler(null);
     useBacktestStore.getState().reset();
     useReplayStore.getState().reset();
@@ -4841,5 +4868,116 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
 
     expect(setScannerEnabledMock).toHaveBeenCalledTimes(1);
     expect(setScannerEnabledMock).toHaveBeenCalledWith(false, expect.any(AbortSignal));
+  });
+
+  it("eagerly hydrates all 4 panes on mount without clicking panes 2-4 and restarts hydration on ws_reconnected", async () => {
+    /**
+     * Contract (WP4 / DR-005): App passes layout_id to scheduleContextSync so agentStore hydrates
+     * all 4 panes in parallel without pane focus, and restarts hydration on ws_reconnected.
+     * Defect caught: Only active pane hydrating on boot or stale indicators after WebSocket reconnect.
+     */
+    vi.useFakeTimers();
+    try {
+      const fourPaneLayout: LayoutRecord = {
+        ...SAMPLE_LAYOUT,
+        id: "layout-4-future",
+        template_id: "4-grid-2x2",
+        panes: [
+          { pane_id: "pane-1", root_symbol: "MES", timeframe: "135m", live_mode: false, playback_mode: "live" },
+          { pane_id: "pane-2", root_symbol: "MNQ", timeframe: "135m", live_mode: false, playback_mode: "live" },
+          { pane_id: "pane-3", root_symbol: "MYM", timeframe: "135m", live_mode: false, playback_mode: "live" },
+          { pane_id: "pane-4", root_symbol: "MGC", timeframe: "135m", live_mode: false, playback_mode: "live" },
+        ],
+      };
+
+      fetchSessionMock.mockResolvedValue({ authenticated: true, csrf_token: "csrf-1" });
+      fetchStatusMock.mockResolvedValue({
+        authenticated: true,
+        connected: true,
+        live: false,
+        user_name: "trader",
+        agent: { enabled: true },
+      } as unknown as StatusResponse);
+      listLayoutsMock.mockResolvedValue([fourPaneLayout]);
+      fetchContractsMock.mockResolvedValue({
+        live: false,
+        contracts: {
+          MES: { selected: { id: "CON.F.US.MES.Z26", name: "MES" }, error_type: null, error: null },
+          MNQ: { selected: { id: "CON.F.US.MNQ.Z26", name: "MNQ" }, error_type: null, error: null },
+          MYM: { selected: { id: "CON.F.US.MYM.Z26", name: "MYM" }, error_type: null, error: null },
+          MGC: { selected: { id: "CON.F.US.MGC.Z26", name: "MGC" }, error_type: null, error: null },
+        },
+      } as unknown as ContractsResponse);
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.Z26",
+        root_symbol: "MES",
+        timeframe: "135m",
+        start_time: 1000,
+        end_time: 2000,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [{ time: 1000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true }],
+      });
+      updateAgentContextMock.mockImplementation(async (payload) => {
+        const panes = (payload.panes ?? []).map((p) => ({
+          pane_id: p.pane_id,
+          root_symbol: p.root_symbol ?? "MES",
+          contract_id: p.contract_id ?? null,
+          timeframe: p.timeframe ?? "135m",
+          live_mode: p.live_mode ?? false,
+          playback_mode: p.playback_mode ?? ("live" as const),
+          replay_cursor_time: null,
+          visible_time_range: null,
+          selected_object_ids: [],
+        }));
+        return {
+          workspace_id: payload.workspace_id ?? "default",
+          context_revision: 1,
+          active_pane_id: payload.active_pane_id ?? "pane-1",
+          active_pane: panes[0]!,
+          panes,
+          updated_at_utc: 1700000000,
+        };
+      });
+      fetchAgentIndicatorsMock.mockImplementation(async (params) => ({
+        workspace_id: "default",
+        pane_id: params?.pane_id ?? "pane-1",
+        context_revision: 1,
+        replay_cursor_time: null,
+        indicators: [],
+      }));
+
+      render(<App />);
+      await act(async () => {
+        await flushMicrotasks(16);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+        await flushMicrotasks(12);
+      });
+
+      const fetchedPaneIds = new Set(
+        fetchAgentIndicatorsMock.mock.calls.map((call) => call[0]?.pane_id),
+      );
+      expect(fetchedPaneIds).toEqual(new Set(["pane-1", "pane-2", "pane-3", "pane-4"]));
+
+      fetchAgentIndicatorsMock.mockClear();
+      await act(async () => {
+        for (const listener of resyncListeners) {
+          listener({ type: "resync_required", contract_id: null, reason: "ws_reconnected" });
+        }
+        await flushMicrotasks();
+      });
+
+      const rehydratedPaneIds = new Set(
+        fetchAgentIndicatorsMock.mock.calls.map((call) => call[0]?.pane_id),
+      );
+      expect(rehydratedPaneIds).toEqual(new Set(["pane-1", "pane-2", "pane-3", "pane-4"]));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -140,7 +140,6 @@ export function App() {
   const prevActiveLayoutIdRef = useRef<string | null>(null);
   const activeLayoutRef = useRef<LayoutRecord | null>(null);
   activeLayoutRef.current = activeLayout;
-  const loadedAgentIndicatorsKeyRef = useRef<string>("");
 
   const isContractModeInFlight = useCallback((mode: boolean): boolean => {
     for (const modes of inFlightContractControllersRef.current.values()) {
@@ -244,7 +243,6 @@ export function App() {
       useAgentStore.getState().reset();
       useReplayStore.getState().reset();
       useChartSettingsStore.getState().reset();
-      loadedAgentIndicatorsKeyRef.current = "";
       activeLayoutRef.current = null;
       prevActiveLayoutIdRef.current = null;
       setContracts({});
@@ -592,6 +590,14 @@ export function App() {
             useAgentStore.getState().applyWsIndicatorsUpdate(msg);
           })
         : null;
+    const removeResyncRequiredListener =
+      typeof wsClient.onResyncRequired === "function"
+        ? wsClient.onResyncRequired((msg) => {
+            if (msg.reason === "ws_reconnected") {
+              useAgentStore.getState().restartPaneHydration();
+            }
+          })
+        : null;
     const removeSessionExpiredListener = wsClient.onSessionExpired(() => {
       invalidateSessionLocally(null);
     });
@@ -602,6 +608,7 @@ export function App() {
       removeDrawingsListener();
       removeAgentContextListener?.();
       removeAgentIndicatorsListener?.();
+      removeResyncRequiredListener?.();
       removeSessionExpiredListener();
     };
   }, [invalidateSessionLocally, retryUnresolvedContracts, wsClient]);
@@ -1219,22 +1226,13 @@ export function App() {
     (statusData?.agent?.enabled === true || isAgentOpen);
 
   useEffect(() => {
-    if (!isAgentSyncEnabled || agentContextUpdateRequest === null) {
-      loadedAgentIndicatorsKeyRef.current = "";
+    if (!isAgentSyncEnabled || agentContextUpdateRequest === null || activeLayout === null) {
       return;
     }
-    const refreshPaneIds: string[] = [];
-    if (activeAgentTarget !== null) {
-      const key = `${activeAgentTarget.paneId}|${activeAgentTarget.rootSymbol}|${activeAgentTarget.contractId ?? ""}|${activeAgentTarget.timeframe}|${activeAgentTarget.liveMode ? 1 : 0}`;
-      if (key !== loadedAgentIndicatorsKeyRef.current) {
-        loadedAgentIndicatorsKeyRef.current = key;
-        refreshPaneIds.push(activeAgentTarget.paneId);
-      }
-    }
     useAgentStore.getState().scheduleContextSync(agentContextUpdateRequest, {
-      refreshPaneIds,
+      layout_id: activeLayout.id,
     });
-  }, [activeAgentTarget, agentContextUpdateRequest, isAgentSyncEnabled]);
+  }, [activeLayout, agentContextUpdateRequest, isAgentSyncEnabled]);
 
   useEffect(() => {
     if (authStage !== "authenticated") {

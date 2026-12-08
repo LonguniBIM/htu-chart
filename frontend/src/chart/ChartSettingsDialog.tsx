@@ -830,6 +830,20 @@ export function ChartSettingsDialog({
                 <span>Last price label</span>
               </label>
 
+              <label className="drawing-settings-dialog__checkbox">
+                <input
+                  type="checkbox"
+                  checked={draft.scales.showCountdown}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      scales: { ...prev.scales, showCountdown: e.target.checked },
+                    }))
+                  }
+                />
+                <span>Countdown to bar close</span>
+              </label>
+
               <div className="drawing-settings-dialog__section-title">TIME SCALE</div>
 
               <label className="drawing-settings-dialog__checkbox">

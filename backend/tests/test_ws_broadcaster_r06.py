@@ -1831,3 +1831,155 @@ async def test_r06_signalr_hub_mid_send_cancel_clears_pending_and_subscribed(
     assert shared_cid in ws.upstream_trades_subs
 
 
+async def test_r06_publish_bar_clock_only_on_live_open_and_get_bars_clock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (WP1 / DR-001): WsBroadcaster.publish_bar attaches clock metadata ONLY for live
+    non-recovered open bars (clock: None for closed or recovered historical bars), and GET /api/bars
+    attaches session-clamped clock metadata matching session_calendar.
+
+    Defect caught: Recovered historical or closed bars emitting live countdown clock, or
+    GET /api/bars omitting/miscalculating shortened 405m / holiday early-close clock metadata.
+    """
+    from app.api import routes_market
+    from app.engine.session_calendar import NY_TZ
+    from app.services import ws_broadcaster as ws_broadcaster_mod
+
+    # 1) WsBroadcaster.publish_bar clock gating
+    broadcaster = WsBroadcaster(client_queue_maxsize=16, send_timeout_sec=1.0)
+    ws = _FakeWsClient()
+    broadcaster.register(ws, client_id="clk-1")
+    broadcaster.subscribe("clk-1", "CON.F.US.MES.Z26", "405m")
+
+    bar4_open = int(datetime(2026, 4, 15, 14, 15, tzinfo=NY_TZ).timestamp())
+    bar4_close = int(datetime(2026, 4, 15, 17, 0, tzinfo=NY_TZ).timestamp())
+    fixed_now_ms = int(datetime(2026, 4, 15, 15, 0, 0, tzinfo=NY_TZ).timestamp()) * 1000 + 125
+    monkeypatch.setattr(ws_broadcaster_mod, "_utc_now_ms", lambda: fixed_now_ms)
+
+    # Live open bar -> clock present and clamped to 17:00 ET
+    broadcaster.publish_bar(
+        AggregatedBarEvent(
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=False,
+            timeframe="405m",
+            bar=OHLCVBar(bar4_open, 5950.0, 5952.0, 5949.0, 5951.0, 10.0, is_closed=False),
+            is_recovered_historical=False,
+            root_symbol="MES",
+        )
+    )
+    # Closed bar -> clock is None
+    broadcaster.publish_bar(
+        AggregatedBarEvent(
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=False,
+            timeframe="405m",
+            bar=OHLCVBar(bar4_open, 5950.0, 5952.0, 5949.0, 5951.0, 10.0, is_closed=True),
+            is_recovered_historical=False,
+            root_symbol="MES",
+        )
+    )
+    # Recovered historical open bar -> clock is None
+    broadcaster.publish_bar(
+        AggregatedBarEvent(
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=False,
+            timeframe="405m",
+            bar=OHLCVBar(bar4_open, 5950.0, 5952.0, 5949.0, 5951.0, 10.0, is_closed=False),
+            is_recovered_historical=True,
+            root_symbol="MES",
+        )
+    )
+
+    await asyncio.sleep(0.05)
+    await broadcaster.close_all()
+    assert len(ws.sent) == 3
+
+    live_open_msg, closed_msg, recovered_msg = ws.sent
+    assert live_open_msg["clock"] == {
+        "server_now_utc": fixed_now_ms // 1000,
+        "server_now_ms": fixed_now_ms,
+        "market_open": True,
+        "active_bar_open_utc": bar4_open,
+        "active_bar_close_utc": bar4_close,
+        "session_close_utc": bar4_close,
+        "next_session_open_utc": int(datetime(2026, 4, 15, 18, 0, tzinfo=NY_TZ).timestamp()),
+    }
+    assert closed_msg["clock"] is None
+    assert recovered_msg["clock"] is None
+
+    # 2) GET /api/bars returns exact session-clamped clock on Thanksgiving 2026-11-26 for MGC vs MES
+    from app.engine.instruments import StorageDatasetKey
+
+    tg_now_s = int(datetime(2026, 11, 26, 14, 20, 0, tzinfo=NY_TZ).timestamp())
+    tg_now_ms = tg_now_s * 1000 + 321
+    tg_start_s = tg_now_s - 3600
+    monkeypatch.setattr(routes_market, "_utc_now_ts", lambda: tg_now_s)
+    monkeypatch.setattr(routes_market, "_utc_now_ms", lambda: tg_now_ms)
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "bars_clk",
+        signalr_enabled=False,
+    )
+    app = create_app(settings=settings)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        from functools import partial
+
+        portal = client.portal
+        assert portal is not None
+        for cid in ("CON.F.US.MES.Z26", "CON.F.US.MGC.Z26"):
+            portal.call(
+                partial(
+                    app.state.sqlite_store.record_coverage,
+                    StorageDatasetKey("topstepx", False, cid, "15m"),
+                    tg_start_s - 86400,
+                    tg_now_s + 86400,
+                    status="COMPLETE",
+                )
+            )
+        login_resp = client.post("/api/auth/login", json={"password": TEST_PASSWORD})
+        assert login_resp.status_code == 200
+
+        mes_resp = client.get(
+            "/api/bars",
+            params={
+                "contract_id": "CON.F.US.MES.Z26",
+                "timeframe": "405m",
+                "root_symbol": "MES",
+                "start_time": str(tg_start_s),
+                "end_time": str(tg_now_s),
+            },
+        )
+        assert mes_resp.status_code == 200
+        mes_clock = mes_resp.json()["clock"]
+        assert mes_clock["server_now_ms"] == tg_now_ms
+        # At 14:20 ET on Thanksgiving, MES closed at 13:00 ET while MGC is still open until 14:30 ET
+        assert mes_clock["market_open"] is False
+        assert mes_clock["active_bar_open_utc"] is None
+        assert mes_clock["active_bar_close_utc"] is None
+        assert mes_clock["session_close_utc"] == int(
+            datetime(2026, 11, 26, 13, 0, tzinfo=NY_TZ).timestamp()
+        )
+
+        mgc_resp = client.get(
+            "/api/bars",
+            params={
+                "contract_id": "CON.F.US.MGC.Z26",
+                "timeframe": "405m",
+                "root_symbol": "MGC",
+                "start_time": str(tg_start_s),
+                "end_time": str(tg_now_s),
+            },
+        )
+        assert mgc_resp.status_code == 200
+        mgc_clock = mgc_resp.json()["clock"]
+        assert mgc_clock["market_open"] is True
+        assert mgc_clock["active_bar_open_utc"] == int(
+            datetime(2026, 11, 26, 14, 15, tzinfo=NY_TZ).timestamp()
+        )
+        assert mgc_clock["active_bar_close_utc"] == int(
+            datetime(2026, 11, 26, 14, 30, tzinfo=NY_TZ).timestamp()
+        )
+
+

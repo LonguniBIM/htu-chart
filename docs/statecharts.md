@@ -423,3 +423,61 @@ stateDiagram-v2
 - **Permanent `INSPECTED_OCT_DEC_2026` Exclusion & `R05` Globex Calendar**: Both `milestone_alerts.py` and `research_service.py` exclude `ts <= INSPECTED_OCT_DEC_2026_END_UTC` (`<= 2026-12-31T23:59:59Z`) from clean OOS `n_groups`, `active_weeks`, `globex_days`, `wins`/`losses` (`FILLED` & `FILLED_CLOSED`), and `rolls_completed` (latest `revision_seq` per rollover), and compute trading dates and ISO weeks strictly in `ZoneInfo("America/New_York")` using the 18:00 ET CME Globex rollover boundary (zero naive `utcnow()`).
 - **Zero-Secret Dispatch & Read-Only Safety (`SEC-001`, `SEC-002`)**: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are read transiently in RAM from `os.environ` or repo `.env` with `https://` enforcement for non-loopback URLs, stdlib `urllib.request.urlopen` (`<= 0.8s` timeout, zero URL INFO logs), non-blocking `Popen` Windows Toast with secret-scrubbed environment (`_sanitized_toast_env`), and never persisted to DuckDB, `milestone_alerts_sent.json`, `DailySyncReceipt`, or logs. `GET /api/research/status` enforces `Depends(require_session)`, opens DuckDB strictly with `read_only=True` and closes before reading JSON artifacts, allowlists/redacts `summary_json` keys, reports `DATA_GATED` (`detail_status="PENDING_RUN"`) when `n_groups >= 60` without an `S05_CUSUM_MONITOR` run, performs a zero-hold probe on `<warehouse>/locks/warehouse.lock` before opening DuckDB, coalesces concurrent refreshes via single-flight `asyncio.Task` shielded from individual caller cancellation, guards non-finite numbers and nanosecond timestamps, matches `active_generation_id` strictly (`STALE_EXPORT`/`NOT_EXPORTED`), evaluates independent `20`/`25` rolling windows (`DESCRIPTIVE_WARNING`), preserves `_last_ok_snapshot` across consecutive `LOCK_BUSY` refreshes, and hardcodes `auto_mutate_strategy: false` in backend and UI.
 - **Timer-Free Frontend Drawer (`SLOP-002`)**: `ResearchPanel.tsx` fetches on panel open and explicit `Refresh` click via `AbortController` cleanup with zero `setInterval` or `setTimeout` polling loops.
+
+---
+
+## 12. Countdown Clock, VLine Snap, `135m` Default Migration & Eager Multi-Pane Hydration (`F03, F06, R05, R06, SLOP-002`)
+
+### §12.1 Current-Timeframe Bar Countdown Clock (`PaneCountdownController`, `BarCountdownPrimitive`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> UNINITIALIZED: "Pane mounts (clockSubGen = 1)"
+    UNINITIALIZED --> MARKET_OPEN: "Valid clock (market_open=true, gen match, passes rank & fence)"
+    UNINITIALIZED --> SESSION_CLOSED: "Valid clock (market_open=false) sets closedSessionFenceUtc"
+    MARKET_OPEN --> MARKET_OPEN: "Higher-rank open sample (non-regressing active_bar_open_utc); <= 00:00 clamp on rollover"
+    MARKET_OPEN --> SESSION_CLOSED: "Closed sample (outranks open at same ms) OR effectiveNowSec >= session_close_utc"
+    SESSION_CLOSED --> REOPEN_REFRESH: "effectiveNowSec >= next_session_open_utc triggers deduplicated (clockSubGen, next_session_open_utc) fetch + bounded retries [1500, 3000, 6000]ms"
+    REOPEN_REFRESH --> MARKET_OPEN: "Open snapshot or live WS clock passes fence (cancels pending/exhausted timer)"
+    REOPEN_REFRESH --> SESSION_CLOSED: "3 retries exhausted -> wait for next WS open clock"
+    MARKET_OPEN --> UNINITIALIZED: "Scope switch (A->B->A) or WS reconnect increments clockSubGen"
+    SESSION_CLOSED --> UNINITIALIZED: "Scope switch (A->B->A) or WS reconnect increments clockSubGen"
+```
+
+**Invariants**:
+- **Authoritative CME Clock (`R05`, `DR-001`)**: `GET /api/bars` and live non-recovered open `WsBroadcaster.publish_bar()` updates attach `clock` exclusively via `session_calendar.py` (`America/New_York` 18:00 reset, `root_symbol`-specific early-close holidays, 17:00–18:00 ET break). Closed or recovered historical WS updates emit `clock: null`.
+- **Same-Millisecond Rank, Fence & Non-Regression**: Samples are strictly validated (`decodeMarketClock`), scoped by `clockSubGen`, ordered by `[server_now_ms, market_open ? 0 : 1, active_bar_open_utc ?? -1]` so closed (`1`) outranks open (`0`) at identical timestamps, and fenced by `closedSessionFenceUtc`.
+- **Axis Mutual Exclusion & Zero Raw Timers (`DR-002`, `SLOP-002`)**: `countdownClock.ts` runs a single module-level `requestAnimationFrame` hub (paused when `document.visibilityState === "hidden"`). `BarCountdownPrimitive` (`zOrder: "top"`, `MM:SS` `< 1h` / `H:MM:SS` `>= 1h`) and native `lastValueVisible` share `shouldShowCountdownBadge()`, while `candleSeries` aligns `priceScaleId` (`"left"` / `"right"`) with `minimumWidth: 68` and `volumeSeries` remains on `""`.
+
+### §12.2 Vertical Line (`vline`) Candle-Timestamp Snapping (`snapTimeToCandle`)
+
+- Creating or dragging (`handle-drag` / `body-drag`) a `vline` in `ChartPane.tsx` always invokes `snapTimeToCandle(rawTime, bars)` regardless of Magnet Mode (`bars.length === 0` -> `null` create no-op / unchanged drag anchor; out-of-range clamped to loaded `[bars[0].time, bars[n-1].time]`; equidistant ties break to earlier bar).
+- A single UTC `anchor.time` is persisted and projected read-only via `timeToX()` across timeframe switches (`405m -> 135m -> 45m -> 15m -> 5m -> 405m`).
+
+### §12.3 Default `135m` & Atomic Legacy Migration (`SqliteStore._ensure_default_layout_sync`, `DR-004`)
+
+- Fresh defaults use `"135m"` across `DEFAULT_LAYOUT_PANES`, `PaneConfigPayload.timeframe`, and `layoutStore.ts`.
+- `_ensure_default_layout_sync()` runs inside a single `BEGIN IMMEDIATE` transaction without early-returning on the marker: **Step A** is guarded by `user_preferences['migration.default_tf_135m.v1']` and migrates `WHERE id = 'layout-4-future'` only when baseline 4-pane `5m` (`UPDATE layouts` + `INSERT user_preferences` atomically); **Step B** unconditionally resolves (`ORDER BY is_default DESC, created_at_utc ASC, id ASC LIMIT 1`) or seeds `135m` if empty.
+- `revert_default_tf_135m_migration()` atomically verifies `marker.status == "migrated"` and unchanged `panes_json == marker.migrated_panes_json`, restores `original_timeframes`, and sets marker `status: "reverted"`.
+
+### §12.4 Eager Multi-Pane Indicator Hydration (`agentStore.ts`, `DR-005`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: "scheduleContextSync(req, { layout_id }) initializes/bumps (paneId, hydrationGenByPane, scopeKey)"
+    PENDING --> CONTEXT_FAILED: "Context-sync startup budget (3 attempts: 1 + [1500, 3000]ms) exhausted -> unhydrated panes terminal without charging GET attempts"
+    PENDING --> PENDING: "loadPaneIndicators returns null due to !isPaneScopeReady -> queued in needsPostSyncHydration"
+    PENDING --> HYDRATED: "Generation & scope-matched HTTP 200 (including empty [])"
+    PENDING --> FAILED_PERMANENT: "HTTP 400 / 404 / 422 (0 retries)"
+    PENDING --> RETRYING: "Transient error / synced-ready null (attempts < 3 -> scheduleRetry [1500, 3000]ms)"
+    RETRYING --> HYDRATED: "Retry succeeds with matching (sessionEpoch, gen, scopeKey)"
+    RETRYING --> FAILED_PERMANENT: "Retry hits HTTP 400 / 404 / 422"
+    RETRYING --> EXHAUSTED: "3rd attempt fails"
+    EXHAUSTED --> PENDING: "restartPaneHydration() or scopeKey change increments gen"
+    CONTEXT_FAILED --> PENDING: "restartPaneHydration() or scopeKey change increments gen"
+    FAILED_PERMANENT --> PENDING: "restartPaneHydration() or scopeKey change increments gen"
+```
+
+**Invariants**:
+- **Separated Bounded Budgets & Generation Isolation**: Context-sync startup retries (`[1500, 3000]ms`) are isolated from per-pane `GET /api/agent/indicators` retries (`[1500, 3000]ms`). Repeated renders/context updates never reopen `retrying`, `exhausted`, `failed_permanent`, `context_failed`, or `hydrated` generations, and both `indicatorsByPane` / `indicatorScopeByPane` and `hydrationByPane` writes verify `(sessionEpoch, hydrationGenByPane[paneId], scopeKey)`.
+

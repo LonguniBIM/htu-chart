@@ -181,6 +181,94 @@ export interface BarsQuality {
   quarantined_count: number;
 }
 
+export interface MarketClockMetadata {
+  server_now_utc: number;
+  server_now_ms: number;
+  market_open: boolean;
+  active_bar_open_utc: number | null;
+  active_bar_close_utc: number | null;
+  session_close_utc: number | null;
+  next_session_open_utc: number | null;
+}
+
+const MIN_VALID_CLOCK_MS = 946_684_800_000;
+
+function isFiniteInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value);
+}
+
+export function decodeMarketClock(raw: unknown): MarketClockMetadata | null {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const serverNowMs = obj.server_now_ms;
+  const serverNowUtc = obj.server_now_utc;
+  const marketOpen = obj.market_open;
+  if (
+    !isFiniteInt(serverNowMs) ||
+    serverNowMs < MIN_VALID_CLOCK_MS ||
+    !isFiniteInt(serverNowUtc) ||
+    serverNowUtc !== Math.floor(serverNowMs / 1000) ||
+    typeof marketOpen !== "boolean"
+  ) {
+    return null;
+  }
+
+  let sessionCloseUtc: number | null = null;
+  if (obj.session_close_utc !== null && obj.session_close_utc !== undefined) {
+    if (!isFiniteInt(obj.session_close_utc) || obj.session_close_utc <= 0) {
+      return null;
+    }
+    sessionCloseUtc = obj.session_close_utc;
+  }
+
+  let nextSessionOpenUtc: number | null = null;
+  if (obj.next_session_open_utc !== null && obj.next_session_open_utc !== undefined) {
+    if (!isFiniteInt(obj.next_session_open_utc) || obj.next_session_open_utc <= 0) {
+      return null;
+    }
+    nextSessionOpenUtc = obj.next_session_open_utc;
+  }
+
+  if (marketOpen) {
+    const barOpen = obj.active_bar_open_utc;
+    const barClose = obj.active_bar_close_utc;
+    if (
+      !isFiniteInt(barOpen) ||
+      !isFiniteInt(barClose) ||
+      sessionCloseUtc === null ||
+      barOpen <= 0 ||
+      !(barOpen < barClose && barClose <= sessionCloseUtc)
+    ) {
+      return null;
+    }
+    return {
+      server_now_utc: serverNowUtc,
+      server_now_ms: serverNowMs,
+      market_open: true,
+      active_bar_open_utc: barOpen,
+      active_bar_close_utc: barClose,
+      session_close_utc: sessionCloseUtc,
+      next_session_open_utc: nextSessionOpenUtc,
+    };
+  }
+
+  if (obj.active_bar_open_utc !== null || obj.active_bar_close_utc !== null) {
+    return null;
+  }
+
+  return {
+    server_now_utc: serverNowUtc,
+    server_now_ms: serverNowMs,
+    market_open: false,
+    active_bar_open_utc: null,
+    active_bar_close_utc: null,
+    session_close_utc: sessionCloseUtc,
+    next_session_open_utc: nextSessionOpenUtc,
+  };
+}
+
 export interface BarsResponse {
   provider: string;
   live: boolean;
@@ -191,6 +279,7 @@ export interface BarsResponse {
   end_time: number;
   count: number;
   include_partial: boolean;
+  clock?: MarketClockMetadata | null | undefined;
   quality: BarsQuality;
   bars: OhlcvBar[];
 }
@@ -312,6 +401,7 @@ export interface WsBarUpdateMessage {
   is_recovered_historical: boolean;
   recovery_tag: string | null;
   bar: OhlcvBar;
+  clock?: MarketClockMetadata | null | undefined;
 }
 
 export interface WsFeedStatusMessage {

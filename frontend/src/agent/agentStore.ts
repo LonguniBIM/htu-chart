@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { scheduleRetry } from "../api/retryTimer";
 import {
   ApiError,
   applyAgentIndicator,
@@ -273,8 +274,27 @@ export interface AgentTargetPaneInfo {
 
 export type AgentOverlayFlag = "showLines" | "showBoxes" | "showMarkers" | "showPreview";
 
+export type PaneHydrationStatus =
+  | "idle"
+  | "pending"
+  | "retrying"
+  | "hydrated"
+  | "exhausted"
+  | "context_failed"
+  | "failed_permanent";
+
+export interface PaneHydrationEntry {
+  status: PaneHydrationStatus;
+  gen: number;
+  scopeKey: string;
+  attempts: number;
+  lastError?: string | null | undefined;
+}
+
 export interface ScheduleContextSyncOptions {
   refreshPaneIds?: readonly string[] | undefined;
+  layout_id?: string | undefined;
+  layoutId?: string | undefined;
 }
 
 export interface AgentReplayFilterMeta {
@@ -308,6 +328,8 @@ export interface AgentStoreState {
   previewDraftFingerprint: string | null;
   indicatorsByPane: Record<string, AgentActiveIndicator[]>;
   indicatorScopeByPane: Record<string, string>;
+  hydrationByPane: Record<string, PaneHydrationEntry>;
+  hydrationGenByPane: Record<string, number>;
 
   mcpTools: AgentMcpToolSchema[];
   mcpToolsLoaded: boolean;
@@ -367,6 +389,7 @@ export interface AgentStoreState {
   applyWsIndicatorsUpdate: (msg: WsAgentIndicatorsUpdateMessage) => void;
 
   loadPaneIndicators: (paneId: string) => Promise<AgentActiveIndicator[] | null>;
+  restartPaneHydration: (paneIds?: readonly string[]) => void;
   validateDraft: () => Promise<AgentValidateIndicatorResponse | null>;
   runPreview: (targetPane: AgentTargetPaneInfo) => Promise<AgentPreviewIndicatorResponse | null>;
   applyCurrentIndicator: (
@@ -800,6 +823,28 @@ interface CustomProvenanceEntry {
   rawOutputs: AgentIndicatorOutputs;
 }
 
+const HYDRATION_RETRY_DELAYS_MS = [1500, 3000] as const;
+const MAX_HYDRATION_ATTEMPTS = 3;
+
+interface PaneLoadOutcome {
+  kind: "ok" | "not_ready" | "stale" | "auth_error" | "http_error";
+  status?: number | null | undefined;
+  message?: string | undefined;
+}
+
+function buildHydrationScopeKey(
+  workspaceId: string,
+  layoutId: string,
+  pane: Pick<AgentContextPaneUpdateInput, "pane_id" | "root_symbol" | "contract_id" | "timeframe" | "live_mode">,
+): string {
+  const normContract = (pane.contract_id ?? "").trim().toUpperCase();
+  return `${workspaceId}|${layoutId}|${pane.pane_id}|${pane.root_symbol}|${normContract}|${pane.timeframe}|${pane.live_mode ? 1 : 0}`;
+}
+
+function isPermanentHydrationHttpStatus(status: number | null | undefined): boolean {
+  return status === 400 || status === 404 || status === 422;
+}
+
 const captureProviders = new Map<string, PaneCaptureProvider>();
 const paneTrackMeta = new Map<string, PaneTrackMeta>();
 const localRenderedPaneMeta = new Map<string, PaneTrackMeta>();
@@ -808,10 +853,20 @@ const indicatorRevisionByPane = new Map<string, number>();
 const paneIndicatorsControllers = new Map<string, AbortController>();
 const paneIndicatorsInFlight = new Map<string, Promise<AgentActiveIndicator[] | null>>();
 const paneIndicatorsPendingReload = new Set<string>();
+const lastPaneLoadOutcome = new Map<string, PaneLoadOutcome>();
+const paneHydrationRetryTimers = new Map<string, () => void>();
+const needsPostSyncHydration = new Set<string>();
 const removeControllersByPane = new Map<string, Map<string, AbortController>>();
 const pendingScopeChangePanes = new Set<string>();
 const foreignWsScopePanes = new Set<string>();
 const customIndicatorProvenance = new Map<string, CustomProvenanceEntry>();
+
+let activeHydrationLayoutId: string | null = null;
+let lastEagerContextRequest: AgentContextUpdateRequest | null = null;
+let contextStartupBudgetKey = "";
+let contextStartupAttempts = 0;
+let contextStartupExhausted = false;
+let contextStartupRetryCancel: (() => void) | null = null;
 
 let contextSyncTimerId: number | null = null;
 let pendingContextRequest: AgentContextUpdateRequest | null = null;
@@ -1038,6 +1093,10 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
   paneIndicatorsControllers.delete(paneId);
   paneIndicatorsInFlight.delete(paneId);
   paneIndicatorsPendingReload.delete(paneId);
+  lastPaneLoadOutcome.delete(paneId);
+  needsPostSyncHydration.delete(paneId);
+  paneHydrationRetryTimers.get(paneId)?.();
+  paneHydrationRetryTimers.delete(paneId);
   const removeIds: string[] = [];
   const paneRemoveMap = removeControllersByPane.get(paneId);
   if (paneRemoveMap !== undefined) {
@@ -1113,6 +1172,19 @@ function abortAllAgentControllers(): void {
   paneIndicatorsControllers.clear();
   paneIndicatorsInFlight.clear();
   paneIndicatorsPendingReload.clear();
+  lastPaneLoadOutcome.clear();
+  needsPostSyncHydration.clear();
+  for (const cancel of paneHydrationRetryTimers.values()) {
+    cancel();
+  }
+  paneHydrationRetryTimers.clear();
+  contextStartupRetryCancel?.();
+  contextStartupRetryCancel = null;
+  contextStartupBudgetKey = "";
+  contextStartupAttempts = 0;
+  contextStartupExhausted = false;
+  activeHydrationLayoutId = null;
+  lastEagerContextRequest = null;
   for (const paneMap of removeControllersByPane.values()) {
     for (const controller of paneMap.values()) {
       controller.abort();
@@ -1421,12 +1493,319 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           : {}),
       }));
     }
-    return {
-      clearedPanes,
-      timeframeChangedPanes,
-      cursorChangedPanes,
-      customPreviewInvalidatedPanes,
+      return {
+        clearedPanes,
+        timeframeChangedPanes,
+        cursorChangedPanes,
+        customPreviewInvalidatedPanes,
+      };
     };
+
+  const activeHydrationAttemptKeys = new Map<string, string>();
+
+  const cancelPaneHydrationRetry = (paneId: string): void => {
+    paneHydrationRetryTimers.get(paneId)?.();
+    paneHydrationRetryTimers.delete(paneId);
+  };
+
+  const cancelContextStartupRetry = (): void => {
+    contextStartupRetryCancel?.();
+    contextStartupRetryCancel = null;
+  };
+
+  const isPaneScopeReadyForHydration = (paneId: string): boolean => {
+    if (pendingScopeChangePanes.has(paneId) || foreignWsScopePanes.has(paneId)) {
+      return false;
+    }
+    const localScopeKey = localRenderedPaneMeta.get(paneId)?.scopeKey;
+    const trackedScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+    if (
+      localScopeKey !== undefined &&
+      trackedScopeKey !== undefined &&
+      localScopeKey !== trackedScopeKey
+    ) {
+      return false;
+    }
+    const wsPane = get().workspaceContext?.panes.find((p) => p.pane_id === paneId);
+    if (
+      localScopeKey !== undefined &&
+      wsPane !== undefined &&
+      buildPaneScopeKey(wsPane) !== localScopeKey
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const isHydrationTargetCurrent = (
+    paneId: string,
+    capturedGen: number,
+    capturedEpoch: number,
+    capturedScopeKey: string,
+  ): boolean => {
+    const state = get();
+    if (state.sessionEpoch !== capturedEpoch) {
+      return false;
+    }
+    if ((state.hydrationGenByPane[paneId] ?? 0) !== capturedGen) {
+      return false;
+    }
+    const entry = state.hydrationByPane[paneId];
+    return (
+      entry !== undefined &&
+      entry.gen === capturedGen &&
+      entry.scopeKey === capturedScopeKey
+    );
+  };
+
+  const writeHydrationEntryIfCurrent = (
+    paneId: string,
+    capturedGen: number,
+    capturedEpoch: number,
+    capturedScopeKey: string,
+    nextEntry: PaneHydrationEntry,
+  ): boolean => {
+    let wrote = false;
+    set((state) => {
+      if (
+        state.sessionEpoch !== capturedEpoch ||
+        (state.hydrationGenByPane[paneId] ?? 0) !== capturedGen
+      ) {
+        return state;
+      }
+      const current = state.hydrationByPane[paneId];
+      if (
+        current === undefined ||
+        current.gen !== capturedGen ||
+        current.scopeKey !== capturedScopeKey
+      ) {
+        return state;
+      }
+      wrote = true;
+      return {
+        hydrationByPane: {
+          ...state.hydrationByPane,
+          [paneId]: nextEntry,
+        },
+      };
+    });
+    return wrote;
+  };
+
+  const runPaneHydrationAttempt = async (
+    paneId: string,
+    capturedGen: number,
+    capturedEpoch: number,
+    capturedScopeKey: string,
+  ): Promise<void> => {
+    if (!isHydrationTargetCurrent(paneId, capturedGen, capturedEpoch, capturedScopeKey)) {
+      return;
+    }
+    const currentEntry = get().hydrationByPane[paneId];
+    if (
+      currentEntry === undefined ||
+      (currentEntry.status !== "pending" && currentEntry.status !== "retrying")
+    ) {
+      return;
+    }
+    const attemptKey = `${capturedEpoch}|${capturedGen}|${capturedScopeKey}`;
+    if (activeHydrationAttemptKeys.get(paneId) === attemptKey) {
+      return;
+    }
+    activeHydrationAttemptKeys.set(paneId, attemptKey);
+    try {
+      lastPaneLoadOutcome.delete(paneId);
+      const result = await get().loadPaneIndicators(paneId);
+      if (!isHydrationTargetCurrent(paneId, capturedGen, capturedEpoch, capturedScopeKey)) {
+        return;
+      }
+      const entryAfter = get().hydrationByPane[paneId];
+      if (
+        entryAfter === undefined ||
+        (entryAfter.status !== "pending" && entryAfter.status !== "retrying")
+      ) {
+        return;
+      }
+      const outcome = lastPaneLoadOutcome.get(paneId);
+
+      if (result !== null) {
+        needsPostSyncHydration.delete(paneId);
+        cancelPaneHydrationRetry(paneId);
+        writeHydrationEntryIfCurrent(paneId, capturedGen, capturedEpoch, capturedScopeKey, {
+          ...entryAfter,
+          status: "hydrated",
+          attempts: entryAfter.attempts + 1,
+          lastError: null,
+        });
+        return;
+      }
+
+      if (outcome?.kind === "stale" || outcome?.kind === "auth_error") {
+        return;
+      }
+
+      if (
+        outcome?.kind === "not_ready" ||
+        (outcome === undefined && !isPaneScopeReadyForHydration(paneId))
+      ) {
+        needsPostSyncHydration.add(paneId);
+        return;
+      }
+
+      if (outcome?.kind === "http_error" && isPermanentHydrationHttpStatus(outcome.status)) {
+        needsPostSyncHydration.delete(paneId);
+        cancelPaneHydrationRetry(paneId);
+        writeHydrationEntryIfCurrent(paneId, capturedGen, capturedEpoch, capturedScopeKey, {
+          ...entryAfter,
+          status: "failed_permanent",
+          attempts: entryAfter.attempts + 1,
+          lastError: outcome.message ?? `HTTP ${outcome.status ?? ""}`.trim(),
+        });
+        return;
+      }
+
+      const nextAttempts = entryAfter.attempts + 1;
+      const errMsg = outcome?.message ?? "Failed to hydrate pane indicators";
+      if (nextAttempts < MAX_HYDRATION_ATTEMPTS) {
+        const delayMs = HYDRATION_RETRY_DELAYS_MS[nextAttempts - 1] ?? 3000;
+        const wrote = writeHydrationEntryIfCurrent(
+          paneId,
+          capturedGen,
+          capturedEpoch,
+          capturedScopeKey,
+          {
+            ...entryAfter,
+            status: "retrying",
+            attempts: nextAttempts,
+            lastError: errMsg,
+          },
+        );
+        if (wrote) {
+          cancelPaneHydrationRetry(paneId);
+          const cancel = scheduleRetry(() => {
+            paneHydrationRetryTimers.delete(paneId);
+            if (isHydrationTargetCurrent(paneId, capturedGen, capturedEpoch, capturedScopeKey)) {
+              void runPaneHydrationAttempt(paneId, capturedGen, capturedEpoch, capturedScopeKey);
+            }
+          }, delayMs);
+          paneHydrationRetryTimers.set(paneId, cancel);
+        }
+      } else {
+        needsPostSyncHydration.delete(paneId);
+        cancelPaneHydrationRetry(paneId);
+        writeHydrationEntryIfCurrent(paneId, capturedGen, capturedEpoch, capturedScopeKey, {
+          ...entryAfter,
+          status: "exhausted",
+          attempts: nextAttempts,
+          lastError: errMsg,
+        });
+      }
+    } finally {
+      if (activeHydrationAttemptKeys.get(paneId) === attemptKey) {
+        activeHydrationAttemptKeys.delete(paneId);
+      }
+    }
+  };
+
+  const drainPendingHydrations = (): Set<string> => {
+    const triggered = new Set<string>();
+    const state = get();
+    const epoch = state.sessionEpoch;
+    for (const [paneId, entry] of Object.entries(state.hydrationByPane)) {
+      const wantsPostSync = needsPostSyncHydration.has(paneId);
+      if (
+        (entry.status === "pending" && !paneHydrationRetryTimers.has(paneId)) ||
+        (wantsPostSync &&
+          (entry.status === "pending" || entry.status === "retrying") &&
+          isPaneScopeReadyForHydration(paneId))
+      ) {
+        needsPostSyncHydration.delete(paneId);
+        triggered.add(paneId);
+        void runPaneHydrationAttempt(paneId, entry.gen, epoch, entry.scopeKey);
+      }
+    }
+    return triggered;
+  };
+
+  const prepareEagerHydration = (
+    canonical: AgentContextUpdateRequest,
+    options?: ScheduleContextSyncOptions,
+  ): string | null => {
+    const layoutId = options?.layout_id ?? options?.layoutId;
+    if (layoutId === undefined || !layoutId.trim()) {
+      return null;
+    }
+    const cleanLayoutId = layoutId.trim();
+    const workspaceId = canonical.workspace_id ?? get().workspaceId;
+    activeHydrationLayoutId = cleanLayoutId;
+    lastEagerContextRequest = canonical;
+
+    const panes = canonical.panes ?? [];
+    const seenPanes = new Set(panes.map((p) => p.pane_id));
+    set((state) => {
+      const nextHydrationByPane: Record<string, PaneHydrationEntry> = {};
+      const nextHydrationGenByPane: Record<string, number> = { ...state.hydrationGenByPane };
+      let changed = false;
+
+      for (const oldPid of Object.keys(state.hydrationByPane)) {
+        if (!seenPanes.has(oldPid)) {
+          cancelPaneHydrationRetry(oldPid);
+          needsPostSyncHydration.delete(oldPid);
+          changed = true;
+        }
+      }
+
+      for (const pane of panes) {
+        const pid = pane.pane_id;
+        const scopeKey = buildHydrationScopeKey(workspaceId, cleanLayoutId, pane);
+        const existing = state.hydrationByPane[pid];
+        if (existing === undefined || existing.scopeKey !== scopeKey) {
+          cancelPaneHydrationRetry(pid);
+          needsPostSyncHydration.delete(pid);
+          const nextGen = (nextHydrationGenByPane[pid] ?? 0) + 1;
+          nextHydrationGenByPane[pid] = nextGen;
+          nextHydrationByPane[pid] = {
+            status: "pending",
+            gen: nextGen,
+            scopeKey,
+            attempts: 0,
+            lastError: null,
+          };
+          changed = true;
+        } else {
+          nextHydrationByPane[pid] = existing;
+        }
+      }
+
+      if (!changed) {
+        return state;
+      }
+      return {
+        hydrationByPane: nextHydrationByPane,
+        hydrationGenByPane: nextHydrationGenByPane,
+      };
+    });
+    return cleanLayoutId;
+  };
+
+  const markUnhydratedPanesContextFailed = (errMessage: string): void => {
+    set((state) => {
+      let changed = false;
+      const nextHydrationByPane: Record<string, PaneHydrationEntry> = { ...state.hydrationByPane };
+      for (const [pid, entry] of Object.entries(state.hydrationByPane)) {
+        if (entry.status === "idle" || entry.status === "pending") {
+          cancelPaneHydrationRetry(pid);
+          needsPostSyncHydration.delete(pid);
+          nextHydrationByPane[pid] = {
+            ...entry,
+            status: "context_failed",
+            lastError: errMessage,
+          };
+          changed = true;
+        }
+      }
+      return changed ? { hydrationByPane: nextHydrationByPane } : state;
+    });
   };
 
   const drainContextSyncQueue = (): Promise<AgentWorkspaceSnapshot | null> => {
@@ -1462,6 +1841,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             }
             failedContextRequest = null;
             lastContextSyncFailed = false;
+            cancelContextStartupRetry();
+            contextStartupBudgetKey = "";
+            contextStartupAttempts = 0;
+            contextStartupExhausted = false;
             lastSnapshot = snapshot;
 
             const superseded =
@@ -1496,10 +1879,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               lastSyncedFingerprint: fp,
               syncingContext: false,
             }));
-            const triggered = new Set<string>();
+            const triggered = drainPendingHydrations();
             for (const pid of explicitRefreshPanes) {
-              triggered.add(pid);
-              void get().loadPaneIndicators(pid);
+              if (!triggered.has(pid)) {
+                triggered.add(pid);
+                void get().loadPaneIndicators(pid);
+              }
             }
             for (const pid of restoredFromForeignPanes) {
               if (!triggered.has(pid)) {
@@ -1541,6 +1926,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               }
               continue;
             }
+            const errMessage =
+              err instanceof Error ? err.message : "Failed to sync agent chart context";
             lastContextSyncFailed = true;
             failedContextRequest = {
               request: canonical,
@@ -1550,8 +1937,49 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             };
             set({
               syncingContext: false,
-              error: err instanceof Error ? err.message : "Failed to sync agent chart context",
+              error: errMessage,
             });
+            if (activeHydrationLayoutId !== null) {
+              const budgetKey = `${requestEpoch}|${canonical.workspace_id ?? get().workspaceId}|${activeHydrationLayoutId}|${contextFingerprint(canonical)}`;
+              if (contextStartupBudgetKey !== budgetKey) {
+                contextStartupBudgetKey = budgetKey;
+                contextStartupAttempts = 1;
+                contextStartupExhausted = false;
+              } else {
+                contextStartupAttempts += 1;
+              }
+              if (contextStartupAttempts < MAX_HYDRATION_ATTEMPTS) {
+                const delayMs = HYDRATION_RETRY_DELAYS_MS[contextStartupAttempts - 1] ?? 3000;
+                cancelContextStartupRetry();
+                contextStartupRetryCancel = scheduleRetry(() => {
+                  contextStartupRetryCancel = null;
+                  if (
+                    requestEpoch === get().sessionEpoch &&
+                    contextStartupBudgetKey === budgetKey &&
+                    !contextStartupExhausted &&
+                    failedContextRequest !== null &&
+                    pendingContextRequest === null &&
+                    inFlightContextPromise === null
+                  ) {
+                    pendingContextRequest = failedContextRequest.request;
+                    pendingContextDirtyGeneration = failedContextRequest.dirtyGen;
+                    for (const pid of failedContextRequest.explicitRefreshPanes) {
+                      pendingExplicitRefreshPanes.add(pid);
+                    }
+                    for (const pid of failedContextRequest.cursorRefreshPanes) {
+                      pendingCursorRefreshPanes.add(pid);
+                    }
+                    failedContextRequest = null;
+                    lastContextSyncFailed = false;
+                    void drainContextSyncQueue();
+                  }
+                }, delayMs);
+              } else {
+                cancelContextStartupRetry();
+                contextStartupExhausted = true;
+                markUnhydratedPanesContextFailed(errMessage);
+              }
+            }
             return null;
           } finally {
             if (inFlightContextController === controller) {
@@ -1644,6 +2072,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     previewDraftFingerprint: null,
     indicatorsByPane: {},
     indicatorScopeByPane: {},
+    hydrationByPane: {},
+    hydrationGenByPane: {},
 
     mcpTools: [],
     mcpToolsLoaded: false,
@@ -1905,6 +2335,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
     scheduleContextSync: (request, options) => {
       const canonical = canonicalizeAgentContextRequest(request);
+      const eagerLayoutId = prepareEagerHydration(canonical, options);
       const {
         clearedPanes,
         timeframeChangedPanes,
@@ -1966,16 +2397,22 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         pendingContextRequest = null;
         failedContextRequest = null;
         lastContextSyncFailed = false;
+        cancelContextStartupRetry();
+        contextStartupBudgetKey = "";
+        contextStartupAttempts = 0;
+        contextStartupExhausted = false;
         for (const pane of canonical.panes ?? []) {
           pendingScopeChangePanes.delete(pane.pane_id);
         }
         set((state) => ({
           syncedGeneration: Math.max(state.syncedGeneration, state.localDirtyGeneration),
         }));
-        const triggered = new Set<string>();
+        const triggered = drainPendingHydrations();
         for (const pid of pendingExplicitRefreshPanes) {
-          triggered.add(pid);
-          void get().loadPaneIndicators(pid);
+          if (!triggered.has(pid)) {
+            triggered.add(pid);
+            void get().loadPaneIndicators(pid);
+          }
         }
         for (const pid of pendingCursorRefreshPanes) {
           if (!triggered.has(pid) && (get().indicatorsByPane[pid]?.length ?? 0) > 0) {
@@ -1986,6 +2423,25 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         pendingExplicitRefreshPanes.clear();
         pendingCursorRefreshPanes.clear();
         return;
+      }
+
+      if (eagerLayoutId !== null) {
+        const startupKey = `${get().sessionEpoch}|${canonical.workspace_id ?? get().workspaceId}|${eagerLayoutId}|${fp}`;
+        if (
+          !hasForeignPane &&
+          contextStartupBudgetKey === startupKey &&
+          (contextStartupExhausted || contextStartupRetryCancel !== null) &&
+          pendingContextRequest === null &&
+          inFlightContextPromise === null
+        ) {
+          return;
+        }
+        if (contextStartupBudgetKey !== startupKey) {
+          cancelContextStartupRetry();
+          contextStartupBudgetKey = startupKey;
+          contextStartupAttempts = 0;
+          contextStartupExhausted = false;
+        }
       }
 
       failedContextRequest = null;
@@ -2015,7 +2471,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
     syncContextNow: async (request, options) => {
       clearContextSyncTimer();
+      cancelContextStartupRetry();
+      contextStartupBudgetKey = "";
+      contextStartupAttempts = 0;
+      contextStartupExhausted = false;
       const canonical = canonicalizeAgentContextRequest(request);
+      prepareEagerHydration(canonical, options);
       const {
         clearedPanes,
         timeframeChangedPanes,
@@ -2231,6 +2692,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (layoutState.activeLayout !== null && layoutState.activePaneId !== msg.active_pane_id) {
         layoutState.selectPane(msg.active_pane_id);
       }
+      if (needsPostSyncHydration.size > 0) {
+        drainPendingHydrations();
+      }
     },
 
     applyWsIndicatorsUpdate: (msg) => {
@@ -2286,6 +2750,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
     loadPaneIndicators: async (paneId) => {
       if (pendingScopeChangePanes.has(paneId) || foreignWsScopePanes.has(paneId)) {
+        lastPaneLoadOutcome.set(paneId, { kind: "not_ready" });
         return null;
       }
       const existingInFlight = paneIndicatorsInFlight.get(paneId);
@@ -2298,26 +2763,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       const capturedGen = paneScopeGen.get(paneId) ?? 0;
       const capturedScopeKey =
         paneTrackMeta.get(paneId)?.scopeKey ?? localRenderedPaneMeta.get(paneId)?.scopeKey;
-      const isPaneScopeReady = (): boolean => {
-        if (pendingScopeChangePanes.has(paneId) || foreignWsScopePanes.has(paneId)) {
-          return false;
-        }
-        const localScopeKey = localRenderedPaneMeta.get(paneId)?.scopeKey;
-        const trackedScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
-        if (
-          localScopeKey !== undefined &&
-          trackedScopeKey !== undefined &&
-          localScopeKey !== trackedScopeKey
-        ) {
-          return false;
-        }
-        const wsPane = get().workspaceContext?.panes.find((p) => p.pane_id === paneId);
-        if (localScopeKey !== undefined && wsPane !== undefined && buildPaneScopeKey(wsPane) !== localScopeKey) {
-          return false;
-        }
-        return true;
-      };
+      const capturedHydrationGen = get().hydrationGenByPane[paneId] ?? 0;
+      const capturedHydrationScopeKey = get().hydrationByPane[paneId]?.scopeKey;
+      const isPaneScopeReady = (): boolean => isPaneScopeReadyForHydration(paneId);
       if (!isPaneScopeReady()) {
+        lastPaneLoadOutcome.set(paneId, { kind: "not_ready" });
         return null;
       }
 
@@ -2334,8 +2784,15 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           if (
             requestEpoch !== get().sessionEpoch ||
             (paneScopeGen.get(paneId) ?? 0) !== capturedGen ||
-            !isPaneScopeReady()
+            (get().hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
+            (capturedHydrationScopeKey !== undefined &&
+              get().hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey)
           ) {
+            lastPaneLoadOutcome.set(paneId, { kind: "stale" });
+            return null;
+          }
+          if (!isPaneScopeReady()) {
+            lastPaneLoadOutcome.set(paneId, { kind: "not_ready" });
             return null;
           }
 
@@ -2353,9 +2810,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               controller.signal,
             );
             if (controller.signal.aborted || requestEpoch !== get().sessionEpoch) {
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
-            if ((paneScopeGen.get(paneId) ?? 0) !== capturedGen || !isPaneScopeReady()) {
+            if (
+              (paneScopeGen.get(paneId) ?? 0) !== capturedGen ||
+              (get().hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
+              (capturedHydrationScopeKey !== undefined &&
+                get().hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey)
+            ) {
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
+              return null;
+            }
+            if (!isPaneScopeReady()) {
+              lastPaneLoadOutcome.set(paneId, { kind: "not_ready" });
               return null;
             }
             const currentScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
@@ -2364,6 +2832,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               capturedScopeKey !== undefined &&
               currentScopeKey !== capturedScopeKey
             ) {
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
             const prevRev = indicatorRevisionByPane.get(res.pane_id) ?? 0;
@@ -2381,22 +2850,39 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               paneTrackMeta.get(paneId)?.bindingScopeKey ??
               localRenderedPaneMeta.get(paneId)?.bindingScopeKey ??
               (scopeToStore !== undefined ? extractIndicatorBindingScopeKey(scopeToStore) : undefined);
+            let wroteState = false;
+            set((state) => {
+              if (
+                state.sessionEpoch !== requestEpoch ||
+                (state.hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
+                (capturedHydrationScopeKey !== undefined &&
+                  state.hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey)
+              ) {
+                return state;
+              }
+              wroteState = true;
+              return {
+                contextRevision: Math.max(state.contextRevision, res.context_revision),
+                indicatorsByPane: {
+                  ...state.indicatorsByPane,
+                  [res.pane_id]: normalizedIndicators,
+                },
+                ...(bindingScopeToStore !== undefined
+                  ? {
+                      indicatorScopeByPane: {
+                        ...state.indicatorScopeByPane,
+                        [res.pane_id]: bindingScopeToStore,
+                      },
+                    }
+                  : {}),
+              };
+            });
+            if (!wroteState) {
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
+              return null;
+            }
             indicatorRevisionByPane.set(res.pane_id, res.context_revision);
-            set((state) => ({
-              contextRevision: Math.max(state.contextRevision, res.context_revision),
-              indicatorsByPane: {
-                ...state.indicatorsByPane,
-                [res.pane_id]: normalizedIndicators,
-              },
-              ...(bindingScopeToStore !== undefined
-                ? {
-                    indicatorScopeByPane: {
-                      ...state.indicatorScopeByPane,
-                      [res.pane_id]: bindingScopeToStore,
-                    },
-                  }
-                : {}),
-            }));
+            lastPaneLoadOutcome.set(paneId, { kind: "ok" });
             latestResult = normalizedIndicators;
           } catch (err: unknown) {
             if (
@@ -2404,12 +2890,17 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               isAbortError(err) ||
               requestEpoch !== get().sessionEpoch
             ) {
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
             if (handlePossibleAuthError(err, requestEpoch)) {
               paneIndicatorsPendingReload.delete(paneId);
+              lastPaneLoadOutcome.set(paneId, { kind: "auth_error" });
               return null;
             }
+            const status = err instanceof ApiError ? err.status : null;
+            const message = err instanceof Error ? err.message : "Failed to load pane indicators";
+            lastPaneLoadOutcome.set(paneId, { kind: "http_error", status, message });
             return null;
           } finally {
             if (paneIndicatorsControllers.get(paneId) === controller) {
@@ -2429,6 +2920,89 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
       paneIndicatorsInFlight.set(paneId, runPromise);
       return runPromise;
+    },
+
+    restartPaneHydration: (paneIds) => {
+      const state = get();
+      const targetIds =
+        paneIds !== undefined
+          ? Array.from(new Set(paneIds))
+          : Object.keys(state.hydrationByPane);
+      if (targetIds.length === 0) {
+        return;
+      }
+
+      cancelContextStartupRetry();
+      contextStartupBudgetKey = "";
+      contextStartupAttempts = 0;
+      contextStartupExhausted = false;
+
+      let restartedAny = false;
+      set((prev) => {
+        const nextHydrationByPane: Record<string, PaneHydrationEntry> = { ...prev.hydrationByPane };
+        const nextHydrationGenByPane: Record<string, number> = { ...prev.hydrationGenByPane };
+        let changed = false;
+
+        for (const pid of targetIds) {
+          const entry = prev.hydrationByPane[pid];
+          if (entry === undefined) {
+            continue;
+          }
+          if (paneIndicatorsInFlight.has(pid)) {
+            continue;
+          }
+          if (
+            entry.status === "pending" &&
+            (pendingContextRequest !== null || inFlightContextPromise !== null)
+          ) {
+            continue;
+          }
+          cancelPaneHydrationRetry(pid);
+          needsPostSyncHydration.delete(pid);
+          const nextGen = (nextHydrationGenByPane[pid] ?? entry.gen) + 1;
+          nextHydrationGenByPane[pid] = nextGen;
+          nextHydrationByPane[pid] = {
+            status: "pending",
+            gen: nextGen,
+            scopeKey: entry.scopeKey,
+            attempts: 0,
+            lastError: null,
+          };
+          changed = true;
+          restartedAny = true;
+        }
+
+        if (!changed) {
+          return prev;
+        }
+        return {
+          hydrationByPane: nextHydrationByPane,
+          hydrationGenByPane: nextHydrationGenByPane,
+        };
+      });
+
+      if (!restartedAny && pendingContextRequest === null && inFlightContextPromise === null) {
+        drainPendingHydrations();
+        return;
+      }
+
+      if (
+        lastEagerContextRequest !== null &&
+        (failedContextRequest !== null ||
+          lastContextSyncFailed ||
+          get().workspaceContext === null ||
+          get().localDirtyGeneration > get().syncedGeneration)
+      ) {
+        failedContextRequest = null;
+        lastContextSyncFailed = false;
+        const nextDirtyGen = get().localDirtyGeneration + 1;
+        set({ localDirtyGeneration: nextDirtyGen });
+        pendingContextRequest = lastEagerContextRequest;
+        pendingContextDirtyGeneration = nextDirtyGen;
+        void drainContextSyncQueue();
+      } else if (pendingContextRequest === null && inFlightContextPromise === null) {
+        drainPendingHydrations();
+      }
     },
 
     validateDraft: async () => {
@@ -3544,6 +4118,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         previewDraftFingerprint: null,
         indicatorsByPane: {},
         indicatorScopeByPane: {},
+        hydrationByPane: {},
+        hydrationGenByPane: {},
         mcpTools: [],
         mcpToolsLoaded: false,
         mcpToolsLoading: false,

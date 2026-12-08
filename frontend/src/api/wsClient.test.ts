@@ -869,4 +869,76 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
     expect(contextMsgs).toHaveLength(1);
     expect(indicatorMsgs).toHaveLength(1);
   });
+
+  it("validates bar_update.clock with decodeMarketClock and drops invalid payloads", () => {
+    /**
+     * Contract (WP1 / DR-001): wsClient preserves valid bar_update.clock metadata and
+     * normalizes malformed clock payloads to null so stale/corrupt clocks cannot reach panes.
+     * Defect caught: Forwarding unvalidated or corrupt WS clock fields into chart state.
+     */
+    const client = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+    const received: unknown[] = [];
+    client.onBarUpdate((msg) => {
+      received.push(msg.clock);
+    });
+    client.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitOpen();
+
+    const validClock = {
+      server_now_utc: 1765200000,
+      server_now_ms: 1765200000125,
+      market_open: true,
+      active_bar_open_utc: 1765191900,
+      active_bar_close_utc: 1765200000,
+      session_close_utc: 1765231200,
+      next_session_open_utc: 1765234800,
+    };
+    ws.emitMessage({
+      type: "bar_update",
+      contract_id: "CON.F.US.MES.Z26",
+      live_mode: false,
+      timeframe: "135m",
+      is_recovered_historical: false,
+      recovery_tag: null,
+      bar: {
+        time: 1765191900,
+        open: 5950,
+        high: 5952,
+        low: 5949,
+        close: 5951,
+        volume: 10,
+        is_closed: false,
+      },
+      clock: validClock,
+    });
+    ws.emitMessage({
+      type: "bar_update",
+      contract_id: "CON.F.US.MES.Z26",
+      live_mode: false,
+      timeframe: "135m",
+      is_recovered_historical: false,
+      recovery_tag: null,
+      bar: {
+        time: 1765191900,
+        open: 5950,
+        high: 5952,
+        low: 5949,
+        close: 5951,
+        volume: 11,
+        is_closed: false,
+      },
+      clock: {
+        server_now_utc: 1765200000,
+        server_now_ms: 1765200000125,
+        market_open: true,
+        active_bar_open_utc: 1765200000,
+        active_bar_close_utc: 1765191900,
+        session_close_utc: 1765231200,
+        next_session_open_utc: 1765234800,
+      },
+    });
+
+    expect(received).toEqual([validClock, null]);
+  });
 });

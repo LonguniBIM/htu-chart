@@ -5,20 +5,85 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any, Protocol
 
 from app.engine.bar_aggregator import DEFAULT_AGGREGATION_TIMEFRAMES, AggregatedBarEvent
 from app.engine.instruments import INSTRUMENTS, StorageDatasetKey, infer_root_symbol
-from app.engine.session_calendar import normalize_timeframe
+from app.engine.session_calendar import (
+    bucket_bounds,
+    get_session_schedule,
+    is_market_open,
+    normalize_timeframe,
+    session_trading_date,
+)
 
 logger = logging.getLogger("topstep_chart.ws")
 
 WS_CLOSE_SLOW_CONSUMER = 4008
 WS_CLOSE_TRY_AGAIN_LATER = 1013
+
+
+def _utc_now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _find_next_session_open_utc(
+    trading_date: date,
+    *,
+    root_symbol: str | None = None,
+) -> int | None:
+    cursor = trading_date + timedelta(days=1)
+    for _ in range(14):
+        sched = get_session_schedule(cursor, root_symbol=root_symbol)
+        if sched.close_utc is not None:
+            return sched.open_utc
+        cursor += timedelta(days=1)
+    return None
+
+
+def build_market_clock(
+    timeframe: str,
+    *,
+    root_symbol: str | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build session-calendar-authoritative countdown clock metadata for HTTP/WS responses."""
+    eff_now_ms = _utc_now_ms() if now_ms is None else int(now_ms)
+    server_now_utc = eff_now_ms // 1000
+    td = session_trading_date(server_now_utc)
+    sched = get_session_schedule(td, root_symbol=root_symbol)
+    market_open = is_market_open(server_now_utc, root_symbol=root_symbol)
+    next_session_open_utc = _find_next_session_open_utc(td, root_symbol=root_symbol)
+    if market_open:
+        active_open, active_close = bucket_bounds(
+            server_now_utc,
+            timeframe,
+            root_symbol=root_symbol,
+        )
+        return {
+            "server_now_utc": server_now_utc,
+            "server_now_ms": eff_now_ms,
+            "market_open": True,
+            "active_bar_open_utc": active_open,
+            "active_bar_close_utc": active_close,
+            "session_close_utc": sched.close_utc,
+            "next_session_open_utc": next_session_open_utc,
+        }
+    return {
+        "server_now_utc": server_now_utc,
+        "server_now_ms": eff_now_ms,
+        "market_open": False,
+        "active_bar_open_utc": None,
+        "active_bar_close_utc": None,
+        "session_close_utc": sched.close_utc,
+        "next_session_open_utc": next_session_open_utc,
+    }
 
 
 class WsCapacityExceededError(ValueError):
@@ -439,6 +504,13 @@ class WsBroadcaster:
     def publish_bar(self, event: AggregatedBarEvent) -> None:
         """Broadcast a bar update non-blockingly to subscribed clients."""
         sub_key = (event.contract_id.upper(), event.timeframe.lower())
+        clock_payload: dict[str, Any] | None = None
+        if not event.is_recovered_historical and not event.bar.is_closed:
+            resolved_root = event.root_symbol or infer_root_symbol(event.contract_id)
+            clock_payload = build_market_clock(
+                event.timeframe,
+                root_symbol=resolved_root,
+            )
         payload: dict[str, Any] = {
             "type": "bar_update",
             "contract_id": event.contract_id,
@@ -446,6 +518,7 @@ class WsBroadcaster:
             "timeframe": event.timeframe,
             "is_recovered_historical": event.is_recovered_historical,
             "recovery_tag": "RECOVERED_HISTORICAL" if event.is_recovered_historical else None,
+            "clock": clock_payload,
             "bar": {
                 "time": event.bar.time,
                 "open": event.bar.open,

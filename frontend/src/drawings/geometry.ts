@@ -80,6 +80,28 @@ function findNearestBarIndex(bars: readonly OhlcvBar[], rawTime: number): number
 }
 
 /**
+ * Snap a raw timestamp to the closest loaded candle timestamp (clamped to loaded bounds;
+ * earlier bar wins equidistant ties). Returns null when bars are empty or rawTime is invalid.
+ */
+export function snapTimeToCandle(rawTime: number, bars: readonly OhlcvBar[]): number | null {
+  if (!Number.isFinite(rawTime) || bars.length === 0) {
+    return null;
+  }
+  const firstBar = bars[0];
+  const lastBar = bars[bars.length - 1];
+  if (firstBar === undefined || lastBar === undefined) {
+    return null;
+  }
+  if (rawTime <= firstBar.time) {
+    return firstBar.time;
+  }
+  if (rawTime >= lastBar.time) {
+    return lastBar.time;
+  }
+  return bars[findNearestBarIndex(bars, rawTime)]?.time ?? null;
+}
+
+/**
  * Magnet Mode: snap (rawTime, rawPrice) to the nearest bar's timestamp and closest OHLC price.
  */
 export function snapToNearestOhlc(

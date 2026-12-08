@@ -60,7 +60,7 @@ class PaneConfigPayload(BaseModel):
 
     pane_id: str | None = None
     root_symbol: str
-    timeframe: str = "5m"
+    timeframe: str = "135m"
     live_mode: StrictBool = False
     playback_mode: Literal["live", "replay"] = "live"
 

@@ -132,9 +132,9 @@ describe("useLayoutStore (Phase 3 Part 2)", () => {
     let active = useLayoutStore.getState().activeLayout!;
     expect(active.panes.map((p) => [p.pane_id, p.root_symbol, p.timeframe])).toEqual([
       ["pane-1", "MGC", "15m"],
-      ["pane-2", "MNQ", "5m"],
-      ["pane-3", "MYM", "5m"],
-      ["pane-4", "MGC", "5m"],
+      ["pane-2", "MNQ", "135m"],
+      ["pane-3", "MYM", "135m"],
+      ["pane-4", "MGC", "135m"],
     ]);
 
     // Sync Symbol OFF -> only target pane changes; Sync Symbol ON -> all panes change

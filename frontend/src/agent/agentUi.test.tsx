@@ -2482,7 +2482,10 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       }
     });
 
-    expect(callOrder).toEqual(["PUT /api/agent/context", "GET /api/agent/indicators:pane-1"]);
+    expect(callOrder[0]).toBe("PUT /api/agent/context");
+    expect(new Set(callOrder.slice(1))).toEqual(
+      new Set(["GET /api/agent/indicators:pane-1", "GET /api/agent/indicators:pane-2"]),
+    );
   });
 
   it("verifies real client.ts Agent HTTP wrappers (method, URL, CSRF header, credentials, AbortSignal)", async () => {
@@ -6510,5 +6513,312 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect.any(AbortSignal),
     );
     expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.boxes).toHaveLength(2);
+  });
+
+  it("eagerly hydrates all 4 panes with separated startup/GET budgets, permanent 404/422 short-circuit, coalesced null recovery, and gen isolation", async () => {
+    /**
+     * Contract (WP4 / DR-005):
+     * - scheduleContextSync(req, { layout_id }) hydrates all 4 panes in parallel; empty [] -> 'hydrated'.
+     * - Context-sync startup failures retry 1 + [1500, 3000]ms then mark unhydrated panes 'context_failed'
+     *   without charging per-pane GET attempts.
+     * - Permanent 404/422 -> immediate 'failed_permanent' (0 retries); transient 5xx -> 'retrying' -> 'exhausted' (3 attempts).
+     * - Repeated context updates never reopen terminal/hydrated generations; layout switch with reused pane IDs
+     *   drops stale late responses on BOTH indicatorsByPane and hydrationByPane.
+     * - restartPaneHydration() bumps gen for terminal panes and re-hydrates without duplicating in-flight loads.
+     * Defect caught: Only active pane hydrating, shared startup/GET retry counters, or stale writes across layout switches.
+     */
+    vi.useFakeTimers();
+    try {
+      const make4PaneReq = (contractSuffix: string): AgentContextUpdateRequest => ({
+        workspace_id: "default",
+        active_pane_id: "pane-1",
+        panes: [
+          {
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            contract_id: `CON.F.US.MES.${contractSuffix}`,
+            timeframe: "135m",
+            live_mode: false,
+            playback_mode: "live",
+          },
+          {
+            pane_id: "pane-2",
+            root_symbol: "MNQ",
+            contract_id: `CON.F.US.MNQ.${contractSuffix}`,
+            timeframe: "135m",
+            live_mode: false,
+            playback_mode: "live",
+          },
+          {
+            pane_id: "pane-3",
+            root_symbol: "MYM",
+            contract_id: `CON.F.US.MYM.${contractSuffix}`,
+            timeframe: "135m",
+            live_mode: false,
+            playback_mode: "live",
+          },
+          {
+            pane_id: "pane-4",
+            root_symbol: "MGC",
+            contract_id: `CON.F.US.MGC.${contractSuffix}`,
+            timeframe: "135m",
+            live_mode: false,
+            playback_mode: "live",
+          },
+        ],
+      });
+
+      const snapFor = (req: AgentContextUpdateRequest, rev: number): AgentWorkspaceSnapshot => {
+        const panes = (req.panes ?? []).map((p) => ({
+          pane_id: p.pane_id,
+          root_symbol: p.root_symbol ?? "MES",
+          contract_id: p.contract_id ?? null,
+          timeframe: p.timeframe ?? "135m",
+          live_mode: p.live_mode ?? false,
+          playback_mode: p.playback_mode ?? ("live" as const),
+          replay_cursor_time: null,
+          visible_time_range: null,
+          selected_object_ids: [],
+        }));
+        return {
+          workspace_id: "default",
+          context_revision: rev,
+          active_pane_id: req.active_pane_id ?? "pane-1",
+          active_pane: panes[0]!,
+          panes,
+          updated_at_utc: 1700000000 + rev,
+        };
+      };
+
+      // 1) Startup context-sync exhaustion (3 attempts: 0 + 1500ms + 3000ms) -> 'context_failed' with 0 GET attempts
+      const reqFail = make4PaneReq("Z26");
+      updateAgentContextMock.mockRejectedValue(new ApiError(503, "unavailable"));
+      useAgentStore.getState().scheduleContextSync(reqFail, { layout_id: "layout-startup-fail" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+      });
+      expect(updateAgentContextMock).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(updateAgentContextMock).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(updateAgentContextMock).toHaveBeenCalledTimes(3);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      expect(updateAgentContextMock).toHaveBeenCalledTimes(3);
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+      for (const pid of ["pane-1", "pane-2", "pane-3", "pane-4"]) {
+        expect(useAgentStore.getState().hydrationByPane[pid]).toMatchObject({
+          status: "context_failed",
+          attempts: 0,
+        });
+      }
+
+      // Repeated scheduleContextSync on exhausted startup does NOT reopen context_failed
+      useAgentStore.getState().scheduleContextSync(reqFail, { layout_id: "layout-startup-fail" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(updateAgentContextMock).toHaveBeenCalledTimes(3);
+
+      // 2) Mixed 4-pane outcomes on layout-2: pane-1 empty [] -> hydrated, pane-2 404 -> failed_permanent (0 retries),
+      //    pane-3 transient 503 x3 -> exhausted, pane-4 503 then 200 -> hydrated
+      updateAgentContextMock.mockReset();
+      fetchAgentIndicatorsMock.mockReset();
+      const req2 = make4PaneReq("H26");
+      updateAgentContextMock.mockResolvedValue(snapFor(req2, 2));
+
+      const deferredPane1 = createDeferred<AgentIndicatorsListResponse>();
+      const deferredPane1New = createDeferred<AgentIndicatorsListResponse>();
+      let pane1Calls = 0;
+      let pane3Calls = 0;
+      let pane4Calls = 0;
+      fetchAgentIndicatorsMock.mockImplementation((params) => {
+        const pid = params?.pane_id ?? "";
+        if (pid === "pane-1") {
+          pane1Calls += 1;
+          return pane1Calls === 1 ? deferredPane1.promise : deferredPane1New.promise;
+        }
+        if (pid === "pane-2") {
+          return Promise.reject(new ApiError(404, "not found"));
+        }
+        if (pid === "pane-3") {
+          pane3Calls += 1;
+          return Promise.reject(new ApiError(503, "busy"));
+        }
+        if (pid === "pane-4") {
+          pane4Calls += 1;
+          if (pane4Calls === 1) {
+            return Promise.reject(new ApiError(503, "busy-once"));
+          }
+          return Promise.resolve({
+            workspace_id: "default",
+            pane_id: "pane-4",
+            context_revision: 2,
+            replay_cursor_time: null,
+            indicators: [],
+          });
+        }
+        return Promise.resolve({
+          workspace_id: "default",
+          pane_id: pid,
+          context_revision: 2,
+          replay_cursor_time: null,
+          indicators: [],
+        });
+      });
+
+      useAgentStore.getState().scheduleContextSync(req2, { layout_id: "layout-mixed" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(useAgentStore.getState().hydrationByPane["pane-2"]?.status).toBe("failed_permanent");
+      expect(useAgentStore.getState().hydrationByPane["pane-2"]?.attempts).toBe(1);
+      expect(useAgentStore.getState().hydrationByPane["pane-3"]?.status).toBe("retrying");
+      expect(useAgentStore.getState().hydrationByPane["pane-4"]?.status).toBe("retrying");
+
+      // Advance 1500ms -> pane-4 succeeds, pane-3 retries again
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-4"]?.status).toBe("hydrated");
+      expect(useAgentStore.getState().hydrationByPane["pane-3"]?.attempts).toBe(2);
+
+      // Advance 3000ms -> pane-3 hits 3rd failure -> terminal exhausted (never retries a 4th time)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(pane3Calls).toBe(3);
+      expect(useAgentStore.getState().hydrationByPane["pane-3"]?.status).toBe("exhausted");
+
+      // Repeated scheduleContextSync with same layout does NOT reopen pane-2/pane-3/pane-4
+      const pane2GenBefore = useAgentStore.getState().hydrationGenByPane["pane-2"];
+      useAgentStore.getState().scheduleContextSync(req2, { layout_id: "layout-mixed" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(useAgentStore.getState().hydrationGenByPane["pane-2"]).toBe(pane2GenBefore);
+      expect(useAgentStore.getState().hydrationByPane["pane-3"]?.status).toBe("exhausted");
+
+      // Layout switch while pane-1's deferred request is still in-flight -> late response dropped on BOTH stores!
+      const req3 = make4PaneReq("M26");
+      updateAgentContextMock.mockResolvedValueOnce(snapFor(req3, 3));
+      useAgentStore.getState().scheduleContextSync(req3, { layout_id: "layout-switched" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const pane1NewGen = useAgentStore.getState().hydrationGenByPane["pane-1"]!;
+      await act(async () => {
+        deferredPane1.resolve({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 2,
+          replay_cursor_time: null,
+          indicators: [
+            {
+              indicator_id: "stale-old-layout-ind",
+              name: "Stale",
+              tier: "rule_spec",
+              spec_digest: "old",
+              confirmation_timing: "on_bar_close",
+              repaint_allowed: false,
+              applied_at_utc: 1700000000,
+              outputs: { lines: [], markers: [], boxes: [] },
+            },
+          ],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useAgentStore.getState().hydrationGenByPane["pane-1"]).toBe(pane1NewGen);
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"] ?? []).toEqual([]);
+
+      // New layout pane-1 resolves with empty [] -> hydrated
+      await act(async () => {
+        deferredPane1New.resolve({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 3,
+          replay_cursor_time: null,
+          indicators: [],
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("hydrated");
+
+      // restartPaneHydration bumps gen on terminal panes and refreshes cleanly
+      fetchAgentIndicatorsMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-3",
+        context_revision: 3,
+        replay_cursor_time: null,
+        indicators: [],
+      });
+      useAgentStore.getState().restartPaneHydration(["pane-3"]);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-3"]?.status).toBe("hydrated");
+
+      // Coalesced / null waiter guarantee:
+      // (a) !isPaneScopeReady() keeps pending without charging budget until scope matches, then drains
+      const reqU = make4PaneReq("U26");
+      updateAgentContextMock.mockResolvedValueOnce(snapFor(req2, 4));
+      useAgentStore.getState().scheduleContextSync(reqU, { layout_id: "layout-null-retry" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("pending");
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.attempts).toBe(0);
+
+      // (b) Once synced and ready, synthetic null from loadPaneIndicators charges 1 retry (max 3)
+      const loadSpy = vi.spyOn(useAgentStore.getState(), "loadPaneIndicators").mockResolvedValue(null);
+      updateAgentContextMock.mockImplementation(async (payload) => snapFor(payload, 5));
+      await act(async () => {
+        await useAgentStore.getState().syncContextNow(reqU, { layout_id: "layout-null-retry" });
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("retrying");
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.attempts).toBe(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.attempts).toBe(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("exhausted");
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.attempts).toBe(3);
+      loadSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -64,6 +64,7 @@ export interface ChartScalesSettings {
   invertScale: boolean;
   lastPriceLineVisible: boolean;
   lastPriceLabelVisible: boolean;
+  showCountdown: boolean;
   showTime: boolean;
   showSeconds: boolean;
   dayOfWeekOnLabels: boolean;
@@ -287,6 +288,7 @@ export const DEFAULT_CHART_SETTINGS: ChartSettings = {
     invertScale: false,
     lastPriceLineVisible: true,
     lastPriceLabelVisible: true,
+    showCountdown: true,
     showTime: true,
     showSeconds: false,
     dayOfWeekOnLabels: false,
@@ -830,7 +832,14 @@ export function sanitizeChartSettings(raw: unknown): ChartSettings {
       ? { ...base.statusLine, ...(raw.statusLine as Partial<ChartStatusLineSettings>) }
       : base.statusLine,
     scales: isPlainObject(raw.scales)
-      ? { ...base.scales, ...(raw.scales as Partial<ChartScalesSettings>) }
+      ? {
+          ...base.scales,
+          ...(raw.scales as Partial<ChartScalesSettings>),
+          showCountdown:
+            typeof raw.scales.showCountdown === "boolean"
+              ? raw.scales.showCountdown
+              : base.scales.showCountdown,
+        }
       : base.scales,
     canvas: isPlainObject(raw.canvas)
       ? { ...base.canvas, ...(raw.canvas as Partial<ChartCanvasSettings>) }

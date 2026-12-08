@@ -14,6 +14,7 @@ import {
   hitTestAnchorHandle,
   hitTestDrawing,
   snapPriceToTick,
+  snapTimeToCandle,
   snapToNearestOhlc,
   timeToX,
   xToTime,
@@ -513,5 +514,27 @@ describe("drawing geometry and domain math (Phase 4 Part 2)", () => {
       { role: "start", time: 1699999700, price: 4998 },
       { role: "end", time: 1700000300, price: 5010 },
     ]);
+  });
+
+  it("snaps vline timestamps to loaded candles, clamps bounds, breaks ties earlier, and returns null on empty bars", () => {
+    /**
+     * Contract (WP2 / DR-003): snapTimeToCandle returns null for empty bars, clamps
+     * out-of-range rawTime to [bars[0].time, bars[n-1].time], and breaks equidistant ties earlier.
+     * Defect caught: Allowing off-candle timestamps or crashing/clamping empty bar arrays.
+     */
+    expect(snapTimeToCandle(1700000000, [])).toBeNull();
+
+    const bars405m: OhlcvBar[] = [
+      makeBar(1700000000, 5000, 5010, 4995, 5005),
+      makeBar(1700024300, 5005, 5015, 5000, 5010),
+      makeBar(1700048600, 5010, 5020, 5005, 5015),
+    ];
+
+    expect(snapTimeToCandle(1699990000, bars405m)).toBe(1700000000);
+    expect(snapTimeToCandle(1700099999, bars405m)).toBe(1700048600);
+    // Exact midpoint between 1700000000 and 1700024300 -> earlier bar wins
+    expect(snapTimeToCandle(1700012150, bars405m)).toBe(1700000000);
+    expect(snapTimeToCandle(1700012151, bars405m)).toBe(1700024300);
+    expect(snapTimeToCandle(Number.NaN, bars405m)).toBeNull();
   });
 });

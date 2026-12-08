@@ -12,7 +12,7 @@ from argon2 import PasswordHasher
 
 from app.config import Settings
 from app.main import create_app
-from app.storage.sqlite_store import SqliteStore
+from app.storage.sqlite_store import DEFAULT_TF_135M_MIGRATION_KEY, SqliteStore
 
 TEST_PASSWORD = "layout-test-password-123"
 TEST_PASSWORD_HASH = PasswordHasher().hash(TEST_PASSWORD)
@@ -141,11 +141,11 @@ async def test_layouts_require_session_and_csrf(tmp_path: Path) -> None:
 
 
 async def test_layouts_seeds_default_4_future_idempotently(tmp_path: Path) -> None:
-    """Contract: Fresh DB seeds default '4 Future' 2x2 layout with MES/MNQ/MYM/MGC 5m panes.
+    """Contract: Fresh DB seeds default '4 Future' 2x2 layout with MES/MNQ/MYM/MGC 135m panes.
 
-    Defect caught: Missing default layout seed, wrong template_id, or duplicate seeding on GET.
+    Defect caught: Missing default layout seed, wrong template_id/TF, or duplicate seeding on GET.
     """
-    async with _async_client(tmp_path) as (client, _):
+    async with _async_client(tmp_path) as (client, app):
         await _login(client)
         first = await client.get("/api/layouts")
         assert first.status_code == 200
@@ -158,11 +158,14 @@ async def test_layouts_seeds_default_4_future_idempotently(tmp_path: Path) -> No
         assert layout["is_default"] is True
         assert [p["root_symbol"] for p in layout["panes"]] == ["MES", "MNQ", "MYM", "MGC"]
         assert all(
-            p["timeframe"] == "5m"
+            p["timeframe"] == "135m"
             and p["live_mode"] is False
             and p["playback_mode"] == "live"
             for p in layout["panes"]
         )
+        marker = await app.state.sqlite_store.get_user_preference(DEFAULT_TF_135M_MIGRATION_KEY)
+        assert marker is not None
+        assert marker["status"] == "fresh_seed_135m"
         assert layout["sync_config"] == {
             "symbol": False,
             "interval": True,
@@ -631,3 +634,302 @@ async def test_layouts_initial_post_with_is_default_false_sets_default_in_sqlite
         assert len(direct_rows) == 1
         assert direct_rows[0].id == created["id"]
         assert direct_rows[0].is_default is True
+
+
+async def test_layouts_default_tf_135m_migration_exact_id_atomic_and_revert(
+    tmp_path: Path,
+) -> None:
+    """Contract (WP3 / DR-004): Legacy all-5m layout-4-future migrates atomically by exact ID even
+    alongside a custom default; mid-tx fault rolls back both layout and marker; marked empty DB
+    still seeds 135m; and revert_default_tf_135m_migration() safely compare-and-restores.
+
+    Defect caught: Migration relying on ORDER BY is_default, early-returning before Step B on empty
+    table, partial non-atomic migration, or reverting post-edited user panes.
+    """
+    import json
+
+    # 1. Legacy all-5m layout-4-future (non-default) alongside a custom default layout
+    db_path = tmp_path / "data" / "migrate_custom_default.db"
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        legacy_panes = [
+            {
+                "pane_id": f"pane-{idx + 1}",
+                "root_symbol": sym,
+                "timeframe": "5m",
+                "live_mode": idx == 0,
+                "playback_mode": "live",
+            }
+            for idx, sym in enumerate(("MES", "MNQ", "MYM", "MGC"))
+        ]
+        await store.create_layout(
+            name="4 Future",
+            template_id="4-grid-2x2",
+            panes=legacy_panes,
+            sync_config={
+                "symbol": False,
+                "interval": True,
+                "crosshair": True,
+                "time": False,
+                "dateRange": False,
+            },
+            is_default=False,
+            layout_id="layout-4-future",
+        )
+        custom_default = await store.create_layout(
+            name="My Custom Desk",
+            template_id="2-cols",
+            panes=[
+                {
+                    "pane_id": "pane-1",
+                    "root_symbol": "MES",
+                    "timeframe": "15m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                },
+                {
+                    "pane_id": "pane-2",
+                    "root_symbol": "MNQ",
+                    "timeframe": "45m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                },
+            ],
+            sync_config={
+                "symbol": False,
+                "interval": False,
+                "crosshair": True,
+                "time": False,
+                "dateRange": False,
+            },
+            is_default=True,
+        )
+
+        # Inject mid-transaction fault AFTER UPDATE layouts, BEFORE INSERT user_preferences
+        with store._lock:
+            conn = store._ensure_conn_locked()
+            conn.executescript(
+                f"""
+                CREATE TRIGGER fail_marker_insert
+                BEFORE INSERT ON user_preferences
+                WHEN NEW.key = '{DEFAULT_TF_135M_MIGRATION_KEY}'
+                BEGIN
+                    SELECT RAISE(ABORT, 'injected marker failure');
+                END;
+                """
+            )
+            conn.commit()
+
+        with pytest.raises(sqlite3.DatabaseError, match="injected marker failure"):
+            await store.ensure_default_layout()
+
+        # Verify full rollback: layout-4-future stays 5m and marker does NOT exist
+        rolled_back_legacy = await store.get_layout("layout-4-future")
+        assert rolled_back_legacy is not None
+        assert [p["timeframe"] for p in rolled_back_legacy.panes] == ["5m", "5m", "5m", "5m"]
+        assert await store.get_user_preference(DEFAULT_TF_135M_MIGRATION_KEY) is None
+
+        # Drop fault trigger and run migration cleanly
+        with store._lock:
+            conn = store._ensure_conn_locked()
+            conn.execute("DROP TRIGGER fail_marker_insert")
+            conn.commit()
+
+        active_default = await store.ensure_default_layout()
+        assert active_default.id == custom_default.id
+        assert active_default.is_default is True
+
+        migrated_legacy = await store.get_layout("layout-4-future")
+        assert migrated_legacy is not None
+        assert [p["timeframe"] for p in migrated_legacy.panes] == ["135m", "135m", "135m", "135m"]
+        # Other keys preserved
+        assert migrated_legacy.panes[0]["live_mode"] is True
+        assert migrated_legacy.is_default is False
+
+        marker = await store.get_user_preference(DEFAULT_TF_135M_MIGRATION_KEY)
+        assert marker is not None
+        assert marker["status"] == "migrated"
+        assert marker["original_timeframes"] == {
+            "pane-1": "5m",
+            "pane-2": "5m",
+            "pane-3": "5m",
+            "pane-4": "5m",
+        }
+
+        # Revert works when layout-4-future is untouched post-migration
+        reverted = await store.revert_default_tf_135m_migration()
+        assert reverted is True
+        restored_legacy = await store.get_layout("layout-4-future")
+        assert restored_legacy is not None
+        assert [p["timeframe"] for p in restored_legacy.panes] == ["5m", "5m", "5m", "5m"]
+        assert restored_legacy.panes[0]["live_mode"] is True
+
+        reverted_marker = await store.get_user_preference(DEFAULT_TF_135M_MIGRATION_KEY)
+        assert reverted_marker is not None
+        assert reverted_marker["status"] == "reverted"
+
+        # Calling ensure_default_layout() again does NOT re-migrate reverted layout
+        await store.ensure_default_layout()
+        still_reverted = await store.get_layout("layout-4-future")
+        assert still_reverted is not None
+        assert [p["timeframe"] for p in still_reverted.panes] == ["5m", "5m", "5m", "5m"]
+    finally:
+        store.close()
+
+    # 2. Revert refuses modification if user edited any pane after migration
+    db_edited = tmp_path / "data" / "migrate_edited.db"
+    store_ed = SqliteStore(db_edited)
+    store_ed.initialize()
+    try:
+        legacy_panes = [
+            {
+                "pane_id": f"pane-{idx + 1}",
+                "root_symbol": sym,
+                "timeframe": "5m",
+                "live_mode": False,
+                "playback_mode": "live",
+            }
+            for idx, sym in enumerate(("MES", "MNQ", "MYM", "MGC"))
+        ]
+        await store_ed.create_layout(
+            name="4 Future",
+            template_id="4-grid-2x2",
+            panes=legacy_panes,
+            sync_config={
+                "symbol": False,
+                "interval": True,
+                "crosshair": True,
+                "time": False,
+                "dateRange": False,
+            },
+            is_default=True,
+            layout_id="layout-4-future",
+        )
+        await store_ed.ensure_default_layout()
+        # User edits pane-2 timeframe to 45m
+        current = await store_ed.get_layout("layout-4-future")
+        assert current is not None
+        edited_panes = [dict(p) for p in current.panes]
+        edited_panes[1]["timeframe"] = "45m"
+        await store_ed.update_layout(
+            "layout-4-future",
+            name=current.name,
+            template_id=current.template_id,
+            panes=edited_panes,
+            sync_config=current.sync_config,
+        )
+        assert await store_ed.revert_default_tf_135m_migration() is False
+        after_refusal = await store_ed.get_layout("layout-4-future")
+        assert after_refusal is not None
+        assert [p["timeframe"] for p in after_refusal.panes] == ["135m", "45m", "135m", "135m"]
+    finally:
+        store_ed.close()
+
+    # 3. Marked + empty layouts table still executes Step B and returns valid 135m LayoutRecord
+    db_marked_empty = tmp_path / "data" / "marked_empty.db"
+    store_me = SqliteStore(db_marked_empty)
+    store_me.initialize()
+    try:
+        await store_me.upsert_user_preference(
+            DEFAULT_TF_135M_MIGRATION_KEY,
+            {"status": "skipped_missing", "at_utc": 1700000000},
+        )
+        seeded = await store_me.ensure_default_layout()
+        assert seeded.id == "layout-4-future"
+        assert seeded.is_default is True
+        assert [p["timeframe"] for p in seeded.panes] == ["135m", "135m", "135m", "135m"]
+    finally:
+        store_me.close()
+
+    # 4. Malformed panes_json marks skipped_invalid without crashing Step B
+    db_invalid = tmp_path / "data" / "invalid_json.db"
+    store_inv = SqliteStore(db_invalid)
+    store_inv.initialize()
+    try:
+        sync_cfg_json = json.dumps(
+            {
+                "symbol": False,
+                "interval": True,
+                "crosshair": True,
+                "time": False,
+                "dateRange": False,
+            }
+        )
+        fallback_panes_json = json.dumps(
+            [
+                {
+                    "pane_id": "pane-1",
+                    "root_symbol": "MES",
+                    "timeframe": "15m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                }
+            ]
+        )
+        with store_inv._lock:
+            conn = store_inv._ensure_conn_locked()
+            conn.execute(
+                """
+                INSERT INTO layouts (
+                    id, name, template_id, panes_json, sync_config_json,
+                    is_default, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "layout-4-future",
+                    "4 Future",
+                    "4-grid-2x2",
+                    "{not-valid-json",
+                    sync_cfg_json,
+                    0,
+                    1000,
+                    1000,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO layouts (
+                    id, name, template_id, panes_json, sync_config_json,
+                    is_default, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "valid-fallback",
+                    "Fallback",
+                    "1-single",
+                    fallback_panes_json,
+                    sync_cfg_json,
+                    1,
+                    2000,
+                    2000,
+                ),
+            )
+            conn.commit()
+        ensured = await store_inv.ensure_default_layout()
+        assert ensured.id == "valid-fallback"
+        inv_marker = await store_inv.get_user_preference(DEFAULT_TF_135M_MIGRATION_KEY)
+        assert inv_marker is not None
+        assert inv_marker["status"] == "skipped_invalid"
+    finally:
+        store_inv.close()
+
+
+async def test_layouts_pane_config_payload_defaults_to_135m(tmp_path: Path) -> None:
+    """Contract (WP3): Creating a layout omitting pane.timeframe defaults to 135m.
+
+    Defect caught: PaneConfigPayload.timeframe still defaulting to 5m on POST /api/layouts.
+    """
+    async with _async_client(tmp_path) as (client, _):
+        csrf = await _login(client)
+        resp = await client.post(
+            "/api/layouts",
+            json={
+                "name": "Default TF Layout",
+                "template_id": "1-single",
+                "panes": [{"root_symbol": "MES"}],
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert resp.status_code == 201
+        assert resp.json()["layout"]["panes"][0]["timeframe"] == "135m"

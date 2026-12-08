@@ -26,7 +26,9 @@ import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
 import { ChartPane } from "./ChartPane";
 import { snapFutureCrosshairTime } from "./futureCrosshair";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
+import { BarCountdownPrimitive } from "./BarCountdownPrimitive";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
+import { resetCountdownClockHubForTests } from "./countdownClock";
 import {
   DEFAULT_CHART_SETTINGS,
   clampLookbackDaysForTimeframe,
@@ -8163,5 +8165,511 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       leftPriceScaleWidthMock.mockReturnValue(0);
       timeScaleWidthMock.mockReturnValue(530);
     }
+  });
+
+  it("aligns candleSeries priceScaleId & minimumWidth=68, enforces BarCountdownPrimitive mutual exclusion, and drives bounded reopen refresh", async () => {
+    /**
+     * Contract (WP1 / DR-001 / DR-002):
+     * - candleSeries priceScaleId matches scalesPlacement ('left' vs 'right' for right/both) while
+     *   volumeSeries keeps ''; rightPriceScale/leftPriceScale enforce minimumWidth: 68.
+     * - Live open clock attaches BarCountdownPrimitive and disables native lastValueVisible;
+     *   toggling showCountdown, lastPriceLabelVisible=false, Replay, or silent close restores mutual exclusion.
+     * - Recovered historical / closed WS updates ignore clock; crossing next_session_open_utc runs
+     *   bounded [1500, 3000, 6000]ms reopen retries cancelled by a later live WS open clock.
+     * Defect caught: Overlapping/missing price labels, wrong left/right scale ownership, or unbounded reopen polling.
+     */
+    vi.useFakeTimers();
+    let monoMs = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => monoMs);
+    const rafQueue: Array<FrameRequestCallback> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    try {
+      const barTime = 1765221300;
+      const sessionClose = 1765231200;
+      const nextOpen = 1765234800;
+      const serverStartSec = sessionClose - 10;
+
+      fetchBarsMock.mockResolvedValue({
+        ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, false)]),
+        timeframe: "405m",
+        clock: {
+          server_now_utc: serverStartSec,
+          server_now_ms: serverStartSec * 1000,
+          market_open: true,
+          active_bar_open_utc: barTime,
+          active_bar_close_utc: sessionClose,
+          session_close_utc: sessionClose,
+          next_session_open_utc: nextOpen,
+        },
+      });
+
+      const coordinator = new PaneFetchCoordinator();
+      const fakeWs = createFakeWsClient();
+      const pane: PaneConfig = {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        timeframe: "405m",
+        live_mode: false,
+        playback_mode: "live",
+      };
+
+      const { unmount } = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Scale alignment + minimumWidth: 68 while volumeSeries keeps ""
+      expect(applyOptionsMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rightPriceScale: expect.objectContaining({ minimumWidth: 68 }),
+          leftPriceScale: expect.objectContaining({ minimumWidth: 68 }),
+        }),
+      );
+      const countdownPrim = attachPrimitiveMock.mock.calls
+        .map((call) => call[0])
+        .find((prim): prim is BarCountdownPrimitive => prim instanceof BarCountdownPrimitive);
+      expect(countdownPrim).toBeDefined();
+      expect(countdownPrim?.isBadgeVisible()).toBe(true);
+      expect(candleApplyOptionsMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          priceScaleId: "right",
+        }),
+      );
+      expect(candleApplyOptionsMock).toHaveBeenLastCalledWith({
+        lastValueVisible: false,
+      });
+
+      // Switching scalesPlacement to left moves candleSeries to "left" while keeping volumeSeries on ""
+      act(() => {
+        useChartSettingsStore.getState().updateSettings({
+          ...useChartSettingsStore.getState().settings,
+          scales: {
+            ...useChartSettingsStore.getState().settings.scales,
+            scalesPlacement: "left",
+          },
+        });
+      });
+      expect(candleApplyOptionsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          priceScaleId: "left",
+        }),
+      );
+
+      // Toggling showCountdown off restores native lastValueVisible=true and hides custom pill
+      act(() => {
+        useChartSettingsStore.getState().updateSettings({
+          ...useChartSettingsStore.getState().settings,
+          scales: {
+            ...useChartSettingsStore.getState().settings.scales,
+            showCountdown: false,
+          },
+        });
+      });
+      expect(countdownPrim?.isBadgeVisible()).toBe(false);
+      expect(candleApplyOptionsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          lastValueVisible: true,
+        }),
+      );
+
+      // Re-enable showCountdown, then set lastPriceLabelVisible=false -> both hidden
+      act(() => {
+        useChartSettingsStore.getState().updateSettings({
+          ...useChartSettingsStore.getState().settings,
+          scales: {
+            ...useChartSettingsStore.getState().settings.scales,
+            showCountdown: true,
+            lastPriceLabelVisible: false,
+          },
+        });
+      });
+      expect(countdownPrim?.isBadgeVisible()).toBe(false);
+      expect(candleApplyOptionsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          lastValueVisible: false,
+        }),
+      );
+
+      // Restore lastPriceLabelVisible=true -> custom pill active again
+      act(() => {
+        useChartSettingsStore.getState().updateSettings({
+          ...useChartSettingsStore.getState().settings,
+          scales: {
+            ...useChartSettingsStore.getState().settings.scales,
+            lastPriceLabelVisible: true,
+          },
+        });
+      });
+      expect(countdownPrim?.isBadgeVisible()).toBe(true);
+
+      // Silent close via rAF clock tick at session_close_utc -> hides pill & restores native label
+      const flushRaf = async (nextMonoMs: number) => {
+        monoMs = nextMonoMs;
+        const pending = [...rafQueue];
+        rafQueue.length = 0;
+        for (const cb of pending) {
+          cb(monoMs);
+        }
+        await Promise.resolve();
+      };
+
+      await act(async () => {
+        await flushRaf(1000 + 10_000);
+      });
+      expect(countdownPrim?.isBadgeVisible()).toBe(false);
+      expect(candleApplyOptionsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          lastValueVisible: true,
+        }),
+      );
+
+      // Cross next_session_open_utc -> triggers initial reopen snapshot + bounded retries [1500, 3000]
+      fetchBarsMock.mockClear();
+      fetchBarsMock.mockResolvedValue({
+        ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, true)]),
+        timeframe: "405m",
+        clock: {
+          server_now_utc: nextOpen,
+          server_now_ms: nextOpen * 1000,
+          market_open: false,
+          active_bar_open_utc: null,
+          active_bar_close_utc: null,
+          session_close_utc: sessionClose,
+          next_session_open_utc: nextOpen,
+        },
+      });
+      await act(async () => {
+        await flushRaf(1000 + (nextOpen - serverStartSec) * 1000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(1);
+
+      // 1500ms retry fires
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(2);
+
+      // Live WS open bar cancels remaining reopen retries (3000ms timer never fires!)
+      act(() => {
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          timeframe: "405m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: makeBar(nextOpen, 5960, false),
+          clock: {
+            server_now_utc: nextOpen + 2,
+            server_now_ms: (nextOpen + 2) * 1000,
+            market_open: true,
+            active_bar_open_utc: nextOpen,
+            active_bar_close_utc: nextOpen + 24300,
+            session_close_utc: nextOpen + 82800,
+            next_session_open_utc: nextOpen + 86400,
+          },
+        });
+      });
+      expect(countdownPrim?.isBadgeVisible()).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(2);
+
+      unmount();
+    } finally {
+      resetCountdownClockHubForTests();
+    }
+  });
+
+  it("snaps vline creation, handle-drag, and body-drag to loaded candles even with Magnet OFF and treats empty bars as no-op", async () => {
+    /**
+     * Contract (WP2 / DR-003): ChartPane enforces snapTimeToCandle() on vline create, handle-drag,
+     * and body-drag regardless of Magnet Mode; empty bars make create a no-op and drag keep anchor.
+     * Defect caught: Off-candle vline coordinates persisted when Magnet Mode is disabled or empty bars.
+     */
+    const t0 = 1700000000;
+    const t1 = 1700024300;
+    const t2 = 1700048600;
+    const bars405m = [makeBar(t0, 5000), makeBar(t1, 5010), makeBar(t2, 5020)];
+
+    // 1) Empty bars -> vline click is a no-op
+    fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", []));
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    useDrawingStore.getState().setMagnetEnabled(false);
+    const emptyView = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const emptyCanvas = emptyView.container.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(emptyCanvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 400,
+      right: 600,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    coordinateToTimeMock.mockReturnValue(t0 + 5000);
+    act(() => {
+      useDrawingStore.getState().setActiveTool("vline");
+      fireEvent.pointerDown(emptyCanvas, {
+        clientX: 250,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 1,
+      });
+    });
+    expect(postDrawingCommandMock).not.toHaveBeenCalled();
+    emptyView.unmount();
+
+    // 2) Loaded 405m bars with Magnet OFF -> click in future right margin snaps to t2 (500px -> t2)
+    fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars405m));
+    const vlineBase: DrawingRecord = {
+      id: "vline-1",
+      revision: 1,
+      type: "vline",
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      created_by: "user",
+      source_bar_refs: [],
+      coordinates: { anchors: [{ role: "level", time: t2, price: 5010 }] },
+      style: { color: "#2962ff", line_width: 1, line_style: "solid" },
+      metadata: {},
+      created_at_utc: t0,
+      updated_at_utc: t0,
+    };
+    const makeCmdResp = (drawing: DrawingRecord, scopeRevision: number) => ({
+      symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES" as const,
+        name: "MES",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: scopeRevision,
+      can_undo: true,
+      can_redo: false,
+      deduplicated: false,
+      affected_ids: [drawing.id],
+      drawings: [drawing],
+    });
+    postDrawingCommandMock.mockResolvedValueOnce(makeCmdResp(vlineBase, 1));
+    // Align timeToCoordinate with logicalToCoordinateMock (100 + idx * 30): t0=100, t1=130, t2=160
+    timeToCoordinateMock.mockImplementation((t: number) =>
+      t === t0 ? 100 : t === t1 ? 130 : t === t2 ? 160 : null,
+    );
+
+    const view = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const canvas = view.container.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 400,
+      right: 600,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    await act(async () => {
+      useDrawingStore.getState().setActiveTool("vline");
+      // Click in future right margin (x=220 -> logical=4 > last index 2) -> clamps to t2
+      fireEvent.pointerDown(canvas, {
+        clientX: 220,
+        clientY: 160,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 2,
+      });
+      await Promise.resolve();
+    });
+
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(1);
+    expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+      action: "create",
+      drawing: {
+        type: "vline",
+        coordinates: {
+          anchors: [{ role: "level", time: t2 }],
+        },
+      },
+    });
+
+    // Body-drag seeded vline at t2 (x=160) to near t1 (x=136 -> logical=1.2) -> snaps to exact t1
+    postDrawingCommandMock.mockResolvedValueOnce(
+      makeCmdResp(
+        {
+          ...vlineBase,
+          revision: 2,
+          coordinates: { anchors: [{ role: "level", time: t1, price: 5010 }] },
+        },
+        2,
+      ),
+    );
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 160,
+        clientY: 220,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 136,
+        clientY: 220,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 136,
+        clientY: 220,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(2);
+    expect(postDrawingCommandMock.mock.calls[1]![1]).toMatchObject({
+      action: "update",
+      drawing: {
+        coordinates: {
+          anchors: [{ role: "level", time: t1 }],
+        },
+      },
+    });
+
+    // Handle-drag from t1 (x=130, handle y=200) toward left margin (x=40 -> logical=-2 < 0) -> clamps to exact t0
+    postDrawingCommandMock.mockResolvedValueOnce(
+      makeCmdResp(
+        {
+          ...vlineBase,
+          revision: 3,
+          coordinates: { anchors: [{ role: "level", time: t0, price: 5010 }] },
+        },
+        3,
+      ),
+    );
+    await act(async () => {
+      fireEvent.pointerDown(canvas, {
+        clientX: 130,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+      });
+      fireEvent.pointerMove(canvas, {
+        clientX: 40,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+      });
+      fireEvent.pointerUp(canvas, {
+        clientX: 40,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 4,
+      });
+      await Promise.resolve();
+    });
+    expect(postDrawingCommandMock).toHaveBeenCalledTimes(3);
+    expect(postDrawingCommandMock.mock.calls[2]![1]).toMatchObject({
+      action: "update",
+      drawing: {
+        coordinates: {
+          anchors: [{ role: "level", time: t0 }],
+        },
+      },
+    });
+
+    // Timeframe switches 405m -> 135m -> 45m -> 15m -> 5m -> 405m preserve single UTC anchor t0
+    for (const tf of ["135m", "45m", "15m", "5m", "405m"] as const) {
+      fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars405m));
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: tf }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const stored = useDrawingStore
+        .getState()
+        .scopes[buildDrawingScopeKey("MES", "CON.F.US.MES.H26", "pane-1")]?.drawings.find(
+          (d) => d.id === "vline-1",
+        );
+      expect(stored?.coordinates.anchors[0]?.time).toBe(t0);
+    }
+
+    view.unmount();
   });
 });

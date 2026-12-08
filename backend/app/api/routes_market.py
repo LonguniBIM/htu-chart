@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -27,6 +28,7 @@ from app.services.ws_broadcaster import (
     WS_CLOSE_TRY_AGAIN_LATER,
     WsBroadcaster,
     WsCapacityExceededError,
+    build_market_clock,
 )
 from app.topstep.auth import TopstepAuthService
 from app.topstep.errors import (
@@ -74,6 +76,10 @@ def _get_history_service(request: Request) -> HistoryBackfillService:
 
 def _utc_now_ts() -> int:
     return int(datetime.now(UTC).timestamp())
+
+
+def _utc_now_ms() -> int:
+    return time.time_ns() // 1_000_000
 
 
 def _parse_query_timestamp(raw: str | None, field_name: str) -> int | None:
@@ -208,6 +214,10 @@ async def get_bars(
                 eff_timeframe = "1m"
 
             now_ts = _utc_now_ts()
+            cand_ms = _utc_now_ms()
+            clock_now_ms = (
+                cand_ms if abs((cand_ms // 1000) - now_ts) <= 1 else now_ts * 1000
+            )
             parsed_end = _parse_query_timestamp(eff_end_raw, "end_time")
             eff_end = parsed_end if parsed_end is not None else now_ts
             parsed_start = _parse_query_timestamp(eff_start_raw, "start_time")
@@ -270,6 +280,11 @@ async def get_bars(
         "end_time": eff_end,
         "count": len(result.bars),
         "include_partial": bool(eff_include_partial),
+        "clock": build_market_clock(
+            result.timeframe,
+            root_symbol=result.root_symbol,
+            now_ms=clock_now_ms,
+        ),
         "quality": {
             "is_complete": result.is_complete,
             "truncated": result.truncated,

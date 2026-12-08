@@ -70,6 +70,7 @@ import {
   constrainPointTo45Deg,
   getTimeframeSeconds,
   snapPriceToTick,
+  snapTimeToCandle,
   snapToNearestOhlc,
   timeToX,
   xToTime,
@@ -99,9 +100,11 @@ import {
   type DrawingScopeTarget,
 } from "../store/drawingStore";
 import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
+import { BarCountdownPrimitive } from "./BarCountdownPrimitive";
 import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
 import { ChartSettingsDialog } from "./ChartSettingsDialog";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
+import { PaneCountdownController, subscribeCountdownTick } from "./countdownClock";
 import {
   DEFAULT_CHART_SETTINGS,
   MAX_HISTORY_LOOKBACK_DAYS,
@@ -144,6 +147,7 @@ export interface ChartPaneProps {
 }
 
 const SNAPSHOT_RETRY_BACKOFF_MS = [1500, 3000, 6000] as const;
+const PRICE_SCALE_MINIMUM_WIDTH = 68;
 
 const LWC_SCALE_MODE_MAP: Record<ChartScaleMode, number> = {
   normal: 0,
@@ -619,6 +623,14 @@ export function ChartPane({
   >(null);
   const verticalCursorPrimitiveRef = useRef<VerticalCursorLockPrimitive | null>(null);
   const verticalCursorAttachedRef = useRef(false);
+  const [hasClockTick, setHasClockTick] = useState(false);
+  const countdownPrimitiveRef = useRef<BarCountdownPrimitive | null>(null);
+  const countdownAttachedRef = useRef(false);
+  const countdownControllerRef = useRef<PaneCountdownController>(new PaneCountdownController());
+  const reopenRetryCancelRef = useRef<(() => void) | null>(null);
+  const reopenRetryAttemptRef = useRef<number>(0);
+  const activeReopenKeyRef = useRef<string | null>(null);
+  const lastAppliedNativeLastValueRef = useRef<boolean | null>(null);
   const lastAppliedRightOffsetRef = useRef<number | null>(null);
   const lastCandleColorKeyRef = useRef<string>("");
   const lastHoveredTimeRef = useRef<UTCTimestamp | null>(null);
@@ -643,6 +655,7 @@ export function ChartPane({
     startPx: number;
     startPy: number;
     startTime: number;
+    startRawTime: number;
     startPrice: number;
     currentAnchors: DrawingAnchor[];
     hasMoved: boolean;
@@ -1086,6 +1099,66 @@ export function ChartPane({
     [],
   );
 
+  const applyNativeLastValueVisibility = useCallback((badgeVisible: boolean) => {
+    const series = candleSeriesRef.current;
+    if (series === null || typeof series.applyOptions !== "function") {
+      return;
+    }
+    const desired = chartSettingsRef.current.scales.lastPriceLabelVisible && !badgeVisible;
+    if (lastAppliedNativeLastValueRef.current !== desired) {
+      lastAppliedNativeLastValueRef.current = desired;
+      series.applyOptions({ lastValueVisible: desired });
+    }
+  }, []);
+
+  const syncCountdownPrimitive = useCallback(() => {
+    const countdownPrim = countdownPrimitiveRef.current;
+    const series = candleSeriesRef.current;
+    const settings = chartSettingsRef.current;
+    const clock = countdownControllerRef.current.getClock();
+    const latestBar = latestBarRef.current;
+    const replayActive = replayCursorTimeRef.current !== null;
+    const remainingSeconds = countdownControllerRef.current.getRemainingSeconds();
+
+    if (
+      series !== null &&
+      countdownPrim !== null &&
+      !countdownAttachedRef.current &&
+      clock !== null &&
+      clock.market_open &&
+      settings.scales.showCountdown &&
+      settings.scales.lastPriceLabelVisible &&
+      !replayActive &&
+      latestBar !== null &&
+      clock.active_bar_open_utc === latestBar.time &&
+      typeof series.attachPrimitive === "function"
+    ) {
+      series.attachPrimitive(countdownPrim);
+      countdownAttachedRef.current = true;
+    }
+
+    if (countdownPrim === null) {
+      applyNativeLastValueVisibility(false);
+      return;
+    }
+
+    const upColor = settings.symbol.bodyVisible ? settings.symbol.bodyUpColor : "#26a69a";
+    const downColor = settings.symbol.bodyVisible ? settings.symbol.bodyDownColor : "#ef5350";
+    countdownPrim.setData({
+      showCountdown: settings.scales.showCountdown,
+      lastPriceLabelVisible: settings.scales.lastPriceLabelVisible,
+      replayActive,
+      marketOpen: clock?.market_open ?? false,
+      activeBarOpenUtc: clock?.active_bar_open_utc ?? null,
+      latestBar,
+      remainingSeconds,
+      upColor,
+      downColor,
+      textColor: "#ffffff",
+    });
+    applyNativeLastValueVisibility(countdownPrim.isBadgeVisible());
+  }, [applyNativeLastValueVisibility]);
+
   const syncBacktestPrimitive = useCallback(() => {
     const btPrimitive = backtestPrimitiveRef.current;
     const staticInput = lastBacktestOverlayStaticRef.current;
@@ -1187,6 +1260,7 @@ export function ChartPane({
     syncOverlayPrimitive();
     syncVerticalCursorPrimitive();
     syncBacktestPrimitive();
+    syncCountdownPrimitive();
     updateScrollToRealTimeVisibility();
     renderLegendForBar(bar, prevClose);
     const paneIndicators = useAgentStore.getState().indicatorsByPane[paneIdRef.current];
@@ -1200,6 +1274,7 @@ export function ChartPane({
   }, [
     renderLegendForBar,
     syncBacktestPrimitive,
+    syncCountdownPrimitive,
     syncOverlayPrimitive,
     syncVerticalCursorPrimitive,
     updateScrollToRealTimeVisibility,
@@ -1227,6 +1302,10 @@ export function ChartPane({
       },
       rightPriceScale: {
         borderColor: "rgba(148, 163, 184, 0.22)",
+        minimumWidth: PRICE_SCALE_MINIMUM_WIDTH,
+      },
+      leftPriceScale: {
+        minimumWidth: PRICE_SCALE_MINIMUM_WIDTH,
       },
       timeScale: {
         borderColor: "rgba(148, 163, 184, 0.22)",
@@ -1235,12 +1314,14 @@ export function ChartPane({
       },
     });
 
+    const initialPlacement = chartSettingsRef.current.scales.scalesPlacement;
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: "#26a69a",
       downColor: "#ef5350",
       borderVisible: false,
       wickUpColor: "#26a69a",
       wickDownColor: "#ef5350",
+      priceScaleId: initialPlacement === "left" ? "left" : "right",
     });
 
     const volumeSeries = chart.addSeries(HistogramSeries, {
@@ -1319,6 +1400,12 @@ export function ChartPane({
     verticalCursorPrimitive.setViewportSize(initialBounds.plotWidth, initialBounds.plotHeight);
     verticalCursorPrimitiveRef.current = verticalCursorPrimitive;
     verticalCursorAttachedRef.current = false;
+    const countdownPrimitive = new BarCountdownPrimitive((visible) => {
+      applyNativeLastValueVisibility(visible);
+    });
+    countdownPrimitiveRef.current = countdownPrimitive;
+    countdownAttachedRef.current = false;
+    lastAppliedNativeLastValueRef.current = null;
     lastAppliedRightOffsetRef.current = null;
     lastCandleColorKeyRef.current = "";
     markersPluginRef.current =
@@ -1504,7 +1591,15 @@ export function ChartPane({
         invertMagnet?: boolean;
         anglePivot?: { px: number; py: number; time: number; price: number } | null;
       },
-    ): { px: number; py: number; time: number; price: number; plotWidth: number; plotHeight: number } | null => {
+    ): {
+      px: number;
+      py: number;
+      time: number;
+      rawTime: number;
+      price: number;
+      plotWidth: number;
+      plotHeight: number;
+    } | null => {
       const clampToPlot = options?.clampToPlot ?? false;
       const rect = container.getBoundingClientRect();
       const { plotWidth, plotHeight, leftWidth } = getPlotBounds(rect.width, rect.height);
@@ -1559,6 +1654,7 @@ export function ChartPane({
         px,
         py,
         time: finalTime,
+        rawTime,
         price: finalPrice,
         plotWidth,
         plotHeight,
@@ -1792,6 +1888,7 @@ export function ChartPane({
           startPx: px,
           startPy: py,
           startTime: pt.time,
+          startRawTime: pt.rawTime,
           startPrice: pt.price,
           currentAnchors: targetDrawing.coordinates.anchors.map((a) => ({ ...a })),
           hasMoved: false,
@@ -1814,10 +1911,25 @@ export function ChartPane({
       const tickSize = INSTRUMENT_SPECS[symbolRef.current].tickSize;
       const tfSec = getTimeframeSeconds(timeframeRef.current);
 
-      if (tool === "hline" || tool === "vline") {
+      if (tool === "vline") {
+        const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current);
+        if (snappedTime === null) {
+          return;
+        }
         storeState.setActiveTool("cursor");
         void storeState.createDrawing(scope, {
-          type: tool,
+          type: "vline",
+          coordinates: {
+            anchors: [{ role: "level", time: snappedTime, price: pt.price }],
+          },
+        });
+        return;
+      }
+
+      if (tool === "hline") {
+        storeState.setActiveTool("cursor");
+        void storeState.createDrawing(scope, {
+          type: "hline",
           coordinates: {
             anchors: [{ role: "level", time: pt.time, price: pt.price }],
           },
@@ -1958,7 +2070,31 @@ export function ChartPane({
         const tfSec = getTimeframeSeconds(timeframeRef.current);
         let nextAnchors: DrawingAnchor[];
 
-        if (activeDrag.anchorRole !== null) {
+        if (activeDrag.originalDrawing.type === "vline") {
+          if (activeDrag.anchorRole !== null) {
+            const snappedTime = snapTimeToCandle(pt.rawTime, barsRef.current);
+            nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) =>
+              a.role === activeDrag.anchorRole
+                ? {
+                    ...a,
+                    time: snappedTime !== null ? snappedTime : a.time,
+                    price: pt.price,
+                  }
+                : { ...a },
+            );
+          } else {
+            const deltaRawTime = pt.rawTime - activeDrag.startRawTime;
+            const deltaPrice = pt.price - activeDrag.startPrice;
+            nextAnchors = activeDrag.originalDrawing.coordinates.anchors.map((a) => {
+              const snappedTime = snapTimeToCandle(a.time + deltaRawTime, barsRef.current);
+              return {
+                ...a,
+                time: snappedTime !== null ? snappedTime : a.time,
+                price: Math.max(tickSize, snapPriceToTick(a.price + deltaPrice, tickSize)),
+              };
+            });
+          }
+        } else if (activeDrag.anchorRole !== null) {
           nextAnchors = applyDrawingHandleDrag(
             activeDrag.originalDrawing,
             activeDrag.anchorRole,
@@ -2472,6 +2608,9 @@ export function ChartPane({
         if (verticalCursorAttachedRef.current) {
           candleSeries.detachPrimitive(verticalCursorPrimitive);
         }
+        if (countdownAttachedRef.current) {
+          candleSeries.detachPrimitive(countdownPrimitive);
+        }
       }
       markersPluginRef.current?.detach();
       markersPluginRef.current = null;
@@ -2479,6 +2618,14 @@ export function ChartPane({
       agentIndicatorSeriesMap.clear();
       verticalCursorAttachedRef.current = false;
       verticalCursorPrimitiveRef.current = null;
+      countdownAttachedRef.current = false;
+      countdownPrimitiveRef.current = null;
+      lastAppliedNativeLastValueRef.current = null;
+      setHasClockTick(false);
+      reopenRetryCancelRef.current?.();
+      reopenRetryCancelRef.current = null;
+      activeReopenKeyRef.current = null;
+      reopenRetryAttemptRef.current = 0;
       lastAppliedRightOffsetRef.current = null;
       lastCandleColorKeyRef.current = "";
       lastHoveredTimeRef.current = null;
@@ -2499,6 +2646,7 @@ export function ChartPane({
       setFutureCrosshairBadge(null);
     };
   }, [
+    applyNativeLastValueVisibility,
     cancelPendingRangeSuppressionRaf,
     renderLegendForBar,
     syncOverlayPrimitive,
@@ -2608,6 +2756,7 @@ export function ChartPane({
           invertScale: scales.invertScale,
           borderColor: canvas.scalesLineColor,
           scaleMargins,
+          minimumWidth: PRICE_SCALE_MINIMUM_WIDTH,
         },
         leftPriceScale: {
           visible: leftVisible,
@@ -2615,6 +2764,7 @@ export function ChartPane({
           invertScale: scales.invertScale,
           borderColor: canvas.scalesLineColor,
           scaleMargins,
+          minimumWidth: PRICE_SCALE_MINIMUM_WIDTH,
         },
         timeScale: {
           borderColor: canvas.scalesLineColor,
@@ -2636,7 +2786,12 @@ export function ChartPane({
 
     if (typeof candleSeries.applyOptions === "function") {
       const tickSize = INSTRUMENT_SPECS[pane.root_symbol].tickSize;
+      const targetPriceScaleId = scales.scalesPlacement === "left" ? "left" : "right";
+      const badgeVisible = countdownPrimitiveRef.current?.isBadgeVisible() ?? false;
+      const desiredLastValueVisible = scales.lastPriceLabelVisible && !badgeVisible;
+      lastAppliedNativeLastValueRef.current = desiredLastValueVisible;
       candleSeries.applyOptions({
+        priceScaleId: targetPriceScaleId,
         upColor: symbol.bodyVisible ? symbol.bodyUpColor : "transparent",
         downColor: symbol.bodyVisible ? symbol.bodyDownColor : "transparent",
         borderVisible: symbol.borderVisible,
@@ -2646,10 +2801,11 @@ export function ChartPane({
         wickUpColor: symbol.wickUpColor,
         wickDownColor: symbol.wickDownColor,
         priceLineVisible: scales.lastPriceLineVisible,
-        lastValueVisible: scales.lastPriceLabelVisible,
+        lastValueVisible: desiredLastValueVisible,
         priceFormat: resolvePrecisionFormat(symbol.precision, tickSize),
       });
     }
+    syncCountdownPrimitive();
 
     if (volumeSeries !== null && typeof volumeSeries.applyOptions === "function") {
       volumeSeries.applyOptions({
@@ -2680,6 +2836,7 @@ export function ChartPane({
     pane.root_symbol,
     renderLegendForBar,
     runProgrammaticVisibleRange,
+    syncCountdownPrimitive,
   ]);
 
   useEffect(() => {
@@ -2877,6 +3034,13 @@ export function ChartPane({
     }
     return wsClient.onConnectionState((state) => {
       if (state === "connected") {
+        countdownControllerRef.current.bumpGeneration();
+        setHasClockTick(false);
+        reopenRetryCancelRef.current?.();
+        reopenRetryCancelRef.current = null;
+        activeReopenKeyRef.current = null;
+        reopenRetryAttemptRef.current = 0;
+        syncCountdownPrimitive();
         void useDrawingStore.getState().loadScope({
           symbol: pane.root_symbol,
           contractId: resolvedContractIdForScope,
@@ -2884,7 +3048,7 @@ export function ChartPane({
         });
       }
     });
-  }, [pane.pane_id, pane.root_symbol, resolvedContractIdForScope, wsClient]);
+  }, [pane.pane_id, pane.root_symbol, resolvedContractIdForScope, syncCountdownPrimitive, wsClient]);
 
   useEffect(() => {
     if (syncController === undefined) {
@@ -3007,6 +3171,12 @@ export function ChartPane({
       snapshotRetryCountRef.current = 0;
       retryCancelRef.current?.();
       retryCancelRef.current = null;
+      reopenRetryCancelRef.current?.();
+      reopenRetryCancelRef.current = null;
+      activeReopenKeyRef.current = null;
+      reopenRetryAttemptRef.current = 0;
+      countdownControllerRef.current.bumpGeneration();
+      setHasClockTick(false);
       candleSeriesRef.current?.setData([]);
       volumeSeriesRef.current?.setData([]);
       fullBarsRef.current = [];
@@ -3020,6 +3190,7 @@ export function ChartPane({
       setShowScrollToRecent(false);
       setFutureCrosshairBadge(null);
       syncVerticalCursorPrimitive();
+      syncCountdownPrimitive();
       useReplayStore
         .getState()
         .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
@@ -3032,6 +3203,12 @@ export function ChartPane({
       snapshotRetryCountRef.current = 0;
       retryCancelRef.current?.();
       retryCancelRef.current = null;
+      reopenRetryCancelRef.current?.();
+      reopenRetryCancelRef.current = null;
+      activeReopenKeyRef.current = null;
+      reopenRetryAttemptRef.current = 0;
+      countdownControllerRef.current.bumpGeneration();
+      setHasClockTick(false);
       coordinator.abortPane(pane.pane_id);
       activeGenerationRef.current += 1;
       pendingWsBarsRef.current = [];
@@ -3045,6 +3222,7 @@ export function ChartPane({
       setShowScrollToRecent(false);
       setFutureCrosshairBadge(null);
       syncVerticalCursorPrimitive();
+      syncCountdownPrimitive();
       useReplayStore
         .getState()
         .registerPaneBars(pane.pane_id, [], currentReplayTargetRef.current);
@@ -3056,6 +3234,7 @@ export function ChartPane({
 
     retryCancelRef.current?.();
     retryCancelRef.current = null;
+    const capturedClockGen = countdownControllerRef.current.getGeneration();
     const ticket = coordinator.beginFetch(target);
     activeGenerationRef.current = ticket.generation;
     pendingWsBarsRef.current = [];
@@ -3169,6 +3348,47 @@ export function ChartPane({
         }
         setBarsQuality(response.quality ?? null);
         setLoadStatus(`${mergedBars.length} bars`);
+        if (response.clock !== undefined && response.clock !== null) {
+          const ingestRes = countdownControllerRef.current.ingestClock(
+            response.clock,
+            capturedClockGen,
+          );
+          if (ingestRes.accepted) {
+            setHasClockTick(true);
+          }
+          if (ingestRes.shouldCancelReopenRetry) {
+            reopenRetryCancelRef.current?.();
+            reopenRetryCancelRef.current = null;
+            activeReopenKeyRef.current = null;
+            reopenRetryAttemptRef.current = 0;
+          }
+        }
+        const activeReopenKey = activeReopenKeyRef.current;
+        if (
+          activeReopenKey !== null &&
+          activeReopenKey.startsWith(`${capturedClockGen}:`) &&
+          !countdownControllerRef.current.getClock()?.market_open
+        ) {
+          const attempt = reopenRetryAttemptRef.current;
+          if (attempt < SNAPSHOT_RETRY_BACKOFF_MS.length) {
+            reopenRetryAttemptRef.current = attempt + 1;
+            const delayMs = SNAPSHOT_RETRY_BACKOFF_MS[attempt]!;
+            reopenRetryCancelRef.current?.();
+            reopenRetryCancelRef.current = scheduleRetry(() => {
+              reopenRetryCancelRef.current = null;
+              if (
+                countdownControllerRef.current.getGeneration() === capturedClockGen &&
+                activeReopenKeyRef.current === activeReopenKey &&
+                !countdownControllerRef.current.getClock()?.market_open
+              ) {
+                setResyncNonce((n) => n + 1);
+              }
+            }, delayMs);
+          } else {
+            activeReopenKeyRef.current = null;
+          }
+        }
+        syncCountdownPrimitive();
         if (didOverflow) {
           setResyncNonce((n) => n + 1);
         }
@@ -3222,6 +3442,33 @@ export function ChartPane({
           setLoadStatus(`error: ${message}`);
         }
 
+        const activeReopenKey = activeReopenKeyRef.current;
+        if (
+          activeReopenKey !== null &&
+          activeReopenKey.startsWith(`${capturedClockGen}:`) &&
+          !countdownControllerRef.current.getClock()?.market_open
+        ) {
+          const attempt = reopenRetryAttemptRef.current;
+          if (attempt < SNAPSHOT_RETRY_BACKOFF_MS.length) {
+            reopenRetryAttemptRef.current = attempt + 1;
+            const delayMs = SNAPSHOT_RETRY_BACKOFF_MS[attempt]!;
+            reopenRetryCancelRef.current?.();
+            reopenRetryCancelRef.current = scheduleRetry(() => {
+              reopenRetryCancelRef.current = null;
+              if (
+                countdownControllerRef.current.getGeneration() === capturedClockGen &&
+                activeReopenKeyRef.current === activeReopenKey &&
+                !countdownControllerRef.current.getClock()?.market_open
+              ) {
+                setResyncNonce((n) => n + 1);
+              }
+            }, delayMs);
+          } else {
+            activeReopenKeyRef.current = null;
+          }
+          return;
+        }
+
         const attempt = snapshotRetryCountRef.current;
         if (attempt < SNAPSHOT_RETRY_BACKOFF_MS.length) {
           snapshotRetryCountRef.current = attempt + 1;
@@ -3253,6 +3500,7 @@ export function ChartPane({
     resyncNonce,
     runProgrammaticVisibleRange,
     syncBacktestPrimitive,
+    syncCountdownPrimitive,
     syncOverlayPrimitive,
     syncVerticalCursorPrimitive,
     updateScrollToRealTimeVisibility,
@@ -3368,6 +3616,7 @@ export function ChartPane({
     }
     syncOverlayPrimitive();
     syncVerticalCursorPrimitive();
+    syncCountdownPrimitive();
     updateScrollToRealTimeVisibility();
   }, [
     pane.pane_id,
@@ -3376,6 +3625,7 @@ export function ChartPane({
     renderLegendForBar,
     replayCursorTime,
     replaySessionBars,
+    syncCountdownPrimitive,
     syncOverlayPrimitive,
     syncVerticalCursorPrimitive,
     updateScrollToRealTimeVisibility,
@@ -3736,6 +3986,27 @@ export function ChartPane({
         return;
       }
       applyLiveBarUpdate(msg.bar);
+      if (
+        !msg.is_recovered_historical &&
+        !msg.bar.is_closed &&
+        msg.clock !== undefined &&
+        msg.clock !== null
+      ) {
+        const ingestRes = countdownControllerRef.current.ingestClock(
+          msg.clock,
+          countdownControllerRef.current.getGeneration(),
+        );
+        if (ingestRes.accepted) {
+          setHasClockTick(true);
+        }
+        if (ingestRes.shouldCancelReopenRetry) {
+          reopenRetryCancelRef.current?.();
+          reopenRetryCancelRef.current = null;
+          activeReopenKeyRef.current = null;
+          reopenRetryAttemptRef.current = 0;
+        }
+      }
+      syncCountdownPrimitive();
     });
     const removeSubscribedListener = wsClient.onSubscribed((msg) => {
       if (
@@ -3751,7 +4022,36 @@ export function ChartPane({
       removeSubscribedListener();
       unsubscribeWs();
     };
-  }, [applyLiveBarUpdate, canSubscribeWs, contractId, pane.live_mode, pane.timeframe, wsClient]);
+  }, [
+    applyLiveBarUpdate,
+    canSubscribeWs,
+    contractId,
+    pane.live_mode,
+    pane.timeframe,
+    syncCountdownPrimitive,
+    wsClient,
+  ]);
+
+  useEffect(() => {
+    if (!hasClockTick) {
+      return;
+    }
+    return subscribeCountdownTick(() => {
+      const controller = countdownControllerRef.current;
+      const tickResult = controller.evaluateTick();
+      if (tickResult.reopenTrigger !== null) {
+        const { reopenKey } = tickResult.reopenTrigger;
+        activeReopenKeyRef.current = reopenKey;
+        reopenRetryAttemptRef.current = 0;
+        reopenRetryCancelRef.current?.();
+        reopenRetryCancelRef.current = null;
+        setResyncNonce((n) => n + 1);
+      }
+      if (tickResult.becameClosed || controller.getClock()?.market_open) {
+        syncCountdownPrimitive();
+      }
+    });
+  }, [hasClockTick, syncCountdownPrimitive]);
 
   const histOnlyLabel = !isLiveTimeframe
     ? `Hist only (${pane.timeframe} no live feed)`
