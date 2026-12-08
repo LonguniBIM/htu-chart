@@ -1657,6 +1657,12 @@ async def test_concurrency_toctou_atomic_context_resolved_contract_and_stop_race
             bars,
             root_symbol="MES",
         )
+        set_tf = await client.put(
+            "/api/agent/context",
+            headers=csrf,
+            json={"panes": [{"pane_id": "pane-1", "root_symbol": "MES", "timeframe": "5m"}]},
+        )
+        assert set_tf.status_code == 200
         # P1-003 / P2-004: atomic rollback of update_context on invalid 2nd pane / active_pane_id.
         before_ctx = (await client.get("/api/agent/context")).json()
         bad_multi = await client.put(
