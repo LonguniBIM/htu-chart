@@ -962,6 +962,66 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
       await Promise.resolve();
       expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("Shift+A");
       expect(useChartSettingsStore.getState().settings.shortcuts.ray).toBe("Shift+Q");
+
+      // Sequential colliding pre-hydrate saves (Trendline=Shift+Q then Ray=Shift+Q) preserve the latest save (Ray=Shift+Q, Trendline="")
+      useChartSettingsStore.getState().reset();
+      let resolveSeqGet!: (res: Response) => void;
+      const seqPutPayloads: Array<Record<string, unknown>> = [];
+      fetchMock.mockImplementation((input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url === "/api/chart-settings" && method === "GET") {
+          return new Promise<Response>((resolve) => {
+            resolveSeqGet = resolve;
+          });
+        }
+        if (url === "/api/chart-settings" && method === "PUT") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { settings: Record<string, unknown> };
+          seqPutPayloads.push(body.settings);
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                settings: body.settings,
+                custom_timeframes: [],
+                crosshair_magnet_locked: false,
+                hide_bar_marks: false,
+                templates: [],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+      const seqHydrate = useChartSettingsStore.getState().hydrateFromServer();
+      const seqEdit1 = cloneChartSettings(DEFAULT_CHART_SETTINGS);
+      seqEdit1.shortcuts.trendline = "Shift+Q";
+      useChartSettingsStore.getState().updateSettings(seqEdit1, { touchedShortcuts: ["trendline"] });
+      const seqEdit2 = cloneChartSettings(useChartSettingsStore.getState().settings);
+      seqEdit2.shortcuts.ray = "Shift+Q";
+      useChartSettingsStore.getState().updateSettings(seqEdit2, { touchedShortcuts: ["ray"] });
+      resolveSeqGet(
+        new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await seqHydrate;
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useChartSettingsStore.getState().settings.shortcuts.ray).toBe("Shift+Q");
+      expect(useChartSettingsStore.getState().settings.shortcuts.trendline).toBe("");
+      expect(seqPutPayloads.length).toBeGreaterThanOrEqual(1);
+      expect(seqPutPayloads[seqPutPayloads.length - 1]!.shortcuts).toMatchObject({
+        ray: "Shift+Q",
+        trendline: "",
+      });
     } finally {
       vi.unstubAllGlobals();
     }

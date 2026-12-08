@@ -897,6 +897,13 @@ function mergePendingPatch(
       if (deltaSec !== undefined) {
         for (const [key, val] of Object.entries(deltaSec)) {
           if (val !== undefined) {
+            if (section === "shortcuts" && typeof val === "string" && val !== "") {
+              for (const [otherKey, prevVal] of Object.entries(combined)) {
+                if (otherKey !== key && prevVal === val) {
+                  combined[otherKey] = "";
+                }
+              }
+            }
             combined[key] = val;
           }
         }
