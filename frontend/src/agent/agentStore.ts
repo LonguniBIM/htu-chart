@@ -1849,10 +1849,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
           const controller = new AbortController();
           inFlightContextController = controller;
-          inFlightContextStartupKey =
-            activeHydrationLayoutId !== null
-              ? `${requestEpoch}|${canonical.workspace_id ?? get().workspaceId}|${activeHydrationLayoutId}|${contextFingerprint(canonical)}`
+          const dispatchedLayoutId = activeHydrationLayoutId;
+          const dispatchedStartupKey =
+            dispatchedLayoutId !== null
+              ? `${requestEpoch}|${canonical.workspace_id ?? get().workspaceId}|${dispatchedLayoutId}|${contextFingerprint(canonical)}`
               : null;
+          inFlightContextStartupKey = dispatchedStartupKey;
 
           try {
             const snapshot = await updateAgentContext(canonical, controller.signal);
@@ -1936,15 +1938,23 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               handlePossibleAuthError(err, requestEpoch);
               return null;
             }
+            const pendingStartupKey =
+              pendingContextRequest !== null && activeHydrationLayoutId !== null
+                ? `${requestEpoch}|${pendingContextRequest.workspace_id ?? get().workspaceId}|${activeHydrationLayoutId}|${contextFingerprint(pendingContextRequest)}`
+                : null;
             const hasQueuedFollowup =
               pendingContextRequest !== null &&
-              contextFingerprint(pendingContextRequest) !== contextFingerprint(canonical);
+              (dispatchedStartupKey === null
+                ? contextFingerprint(pendingContextRequest) !== contextFingerprint(canonical)
+                : pendingStartupKey !== dispatchedStartupKey);
             if (hasQueuedFollowup) {
-              for (const pid of explicitRefreshPanes) {
-                pendingExplicitRefreshPanes.add(pid);
-              }
-              for (const pid of cursorRefreshPanes) {
-                pendingCursorRefreshPanes.add(pid);
+              if (dispatchedLayoutId === activeHydrationLayoutId) {
+                for (const pid of explicitRefreshPanes) {
+                  pendingExplicitRefreshPanes.add(pid);
+                }
+                for (const pid of cursorRefreshPanes) {
+                  pendingCursorRefreshPanes.add(pid);
+                }
               }
               continue;
             }
@@ -1964,8 +1974,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               syncingContext: false,
               error: errMessage,
             });
-            if (activeHydrationLayoutId !== null) {
-              const budgetKey = `${requestEpoch}|${canonical.workspace_id ?? get().workspaceId}|${activeHydrationLayoutId}|${contextFingerprint(canonical)}`;
+            if (
+              dispatchedStartupKey !== null &&
+              dispatchedLayoutId === activeHydrationLayoutId
+            ) {
+              const budgetKey = dispatchedStartupKey;
               if (contextStartupBudgetKey !== budgetKey) {
                 contextStartupBudgetKey = budgetKey;
                 contextStartupAttempts = 1;
@@ -2456,14 +2469,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (eagerLayoutId !== null) {
         const startupKey = `${get().sessionEpoch}|${canonical.workspace_id ?? get().workspaceId}|${eagerLayoutId}|${fp}`;
         if (
-          !hasForeignPane &&
           inFlightContextPromise !== null &&
           inFlightContextStartupKey === startupKey
         ) {
           return;
         }
         if (
-          !hasForeignPane &&
           contextStartupBudgetKey === startupKey &&
           (contextStartupExhausted || contextStartupRetryCancel !== null) &&
           pendingContextRequest === null &&

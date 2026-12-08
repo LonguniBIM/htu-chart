@@ -7030,6 +7030,117 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       });
       expect(putAttempts).toBe(3);
       expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("context_failed");
+
+      // P1-002 & P2-001: Switching A -> B (same fingerprint, different layoutId) while A's PUT
+      // is in-flight and fails with 503 must dispatch B's PUT and give B its full 3-attempt budget.
+      updateAgentContextMock.mockReset();
+      fetchAgentIndicatorsMock.mockReset();
+      const layoutAPutDeferred = createDeferred<AgentWorkspaceSnapshot>();
+      let switchPutCount = 0;
+      let layoutBFailCount = 0;
+      updateAgentContextMock.mockImplementation(() => {
+        switchPutCount += 1;
+        if (switchPutCount === 1) {
+          return layoutAPutDeferred.promise;
+        }
+        layoutBFailCount += 1;
+        return Promise.reject(new ApiError(503, `layout-b-busy-${layoutBFailCount}`));
+      });
+      const switchReq: AgentContextUpdateRequest = {
+        ...singlePaneReq,
+        panes: [
+          {
+            ...singlePaneReq.panes![0]!,
+            timeframe: "45m",
+          },
+        ],
+      };
+      useAgentStore.getState().scheduleContextSync(switchReq, { layout_id: "layout-switch-a" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(switchPutCount).toBe(1);
+
+      // Switch to layout-switch-b with identical fingerprint while layout-switch-a PUT is still in-flight
+      useAgentStore.getState().scheduleContextSync(switchReq, { layout_id: "layout-switch-b" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      // Reject A's in-flight PUT -> B's queued PUT fires (attempt #1 of B's 3-attempt budget)
+      await act(async () => {
+        layoutAPutDeferred.reject(new ApiError(503, "layout-a-503"));
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(layoutBFailCount).toBe(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(layoutBFailCount).toBe(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(layoutBFailCount).toBe(3);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(layoutBFailCount).toBe(3);
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("context_failed");
+
+      // P2-002: Marking pane-1 in foreignWsScopePanes must NOT let repeated scheduleContextSync calls
+      // bypass the 3-PUT startup cap on the same startupKey.
+      updateAgentContextMock.mockReset();
+      fetchAgentIndicatorsMock.mockReset();
+      const foreignCapPane = {
+        pane_id: "pane-1",
+        root_symbol: "MES" as const,
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "135m" as const,
+        live_mode: false,
+        playback_mode: "live" as const,
+        visible_time_range: null,
+        replay_cursor_time: null,
+        selected_object_ids: [] as string[],
+      };
+      const foreignCapReq: AgentContextUpdateRequest = {
+        ...singlePaneReq,
+        panes: [foreignCapPane],
+      };
+      const foreignMnqCtx = {
+        ...foreignCapPane,
+        root_symbol: "MNQ" as const,
+        contract_id: "CON.F.US.MNQ.H26",
+      };
+      useAgentStore.getState().applyWsContextUpdate({
+        type: "agent_context_update",
+        workspace_id: "default",
+        context_revision: 99,
+        active_pane_id: "pane-1",
+        active_pane: foreignMnqCtx,
+        panes: [foreignMnqCtx],
+        updated_at_utc: 1700000999,
+      });
+      updateAgentContextMock.mockRejectedValue(new ApiError(503, "foreign-cap-503"));
+      useAgentStore.getState().scheduleContextSync(foreignCapReq, { layout_id: "layout-foreign-cap" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        await vi.advanceTimersByTimeAsync(1500);
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(updateAgentContextMock).toHaveBeenCalledTimes(3);
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("context_failed");
+      useAgentStore.getState().scheduleContextSync(foreignCapReq, { layout_id: "layout-foreign-cap" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(updateAgentContextMock).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }

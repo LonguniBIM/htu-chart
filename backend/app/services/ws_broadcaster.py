@@ -131,6 +131,26 @@ class _CoalescingClientQueue:
         self._pending_open.clear()
         self._has_items.set()
 
+    def purge_bar_updates(self, contract_id: str, timeframe: str) -> None:
+        """Drop queued bar_update frames matching (contract_id, timeframe) on unsubscribe."""
+        target_cid = contract_id.strip().upper()
+        target_tf = normalize_timeframe(timeframe)
+        target_key = (target_cid, target_tf)
+        self._pending_open.pop(target_key, None)
+        if not self._items:
+            return
+        kept: deque[_QueueSlot] = deque()
+        for slot in self._items:
+            if slot.payload.get("type") == "bar_update":
+                slot_cid = str(slot.payload.get("contract_id", "")).strip().upper()
+                slot_tf = str(slot.payload.get("timeframe", "")).strip().lower()
+                if slot_cid == target_cid and slot_tf == target_tf:
+                    continue
+            kept.append(slot)
+        self._items = kept
+        if not self._items and not self._closed:
+            self._has_items.clear()
+
     def enqueue(self, payload: dict[str, Any]) -> bool:
         """Enqueue a payload, coalescing provisional open bars in place; False on overflow."""
         if self._closed:
@@ -372,6 +392,7 @@ class WsBroadcaster:
         session = self._clients.get(client_id)
         if session is not None:
             session.subscriptions.discard((cid, tf))
+            session.queue.purge_bar_updates(cid, tf)
 
     async def unregister(
         self,

@@ -259,7 +259,7 @@ describe("WP1 countdownClock and BarCountdownPrimitive", () => {
       ctrl.ingestClock(
         {
           server_now_utc: sessionClose - 5,
-          server_now_ms: (sessionClose + 5) * 1000,
+          server_now_ms: (sessionClose - 5) * 1000,
           market_open: true,
           active_bar_open_utc: bar4Open - 900,
           active_bar_close_utc: sessionClose,

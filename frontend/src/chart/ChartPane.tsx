@@ -4091,6 +4091,12 @@ export function ChartPane({
               clock: msg.clock,
               gen: capturedClockSubGen,
             };
+            if (msg.clock.market_open) {
+              reopenRetryCancelRef.current?.();
+              reopenRetryCancelRef.current = null;
+              activeReopenKeyRef.current = null;
+              reopenRetryAttemptRef.current = 0;
+            }
           }
         }
         return;

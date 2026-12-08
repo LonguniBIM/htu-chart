@@ -2061,3 +2061,64 @@ async def test_r06_get_bars_samples_clock_after_sync_across_1700_et_close(
         assert clock["active_bar_close_utc"] is None
 
 
+async def test_r06_unsubscribe_purges_queued_bar_updates_before_resubscribe() -> None:
+    """Contract (P1-001): unsubscribe() purges already-queued bar_update frames for (cid, tf)
+    so A -> B -> A on the same socket never delivers stale queued A1 frames after A2 subscribes.
+
+    Defect caught: session.queue still holding queued A1 bar_updates across unsubscribe(A).
+    """
+    broadcaster = WsBroadcaster(client_queue_maxsize=8, send_timeout_sec=1.0)
+    gate = asyncio.Event()
+    ws = _FakeWsClient(stall_event=gate)
+    sess = broadcaster.register(ws, client_id="rejoin-1")
+    broadcaster.subscribe("rejoin-1", "CON.F.US.MES.Z26", "405m")
+
+    # Stall sender loop on a non-A1 control message.
+    broadcaster.publish_feed_status({"feed_state": "CONNECTING"})
+    await asyncio.sleep(0.01)
+
+    # Enqueue A1 closed + open bar_update frames while sender is blocked.
+    broadcaster.publish_bar(
+        AggregatedBarEvent(
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=False,
+            timeframe="405m",
+            bar=OHLCVBar(BASE_T, 5910.0, 5912.0, 5909.0, 5911.0, 10.0, is_closed=True),
+        )
+    )
+    broadcaster.publish_bar(
+        AggregatedBarEvent(
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=False,
+            timeframe="405m",
+            bar=OHLCVBar(BASE_T + 24300, 5911.0, 5913.0, 5910.0, 5912.0, 5.0, is_closed=False),
+        )
+    )
+    assert len(sess.queue) == 2
+
+    # Unsubscribe A -> queued A1 bar_updates must be purged immediately; switch B -> A.
+    broadcaster.unsubscribe("rejoin-1", "CON.F.US.MES.Z26", "405m")
+    assert len(sess.queue) == 0
+
+    broadcaster.subscribe("rejoin-1", "CON.F.US.MNQ.Z26", "405m")
+    broadcaster.unsubscribe("rejoin-1", "CON.F.US.MNQ.Z26", "405m")
+    broadcaster.subscribe("rejoin-1", "CON.F.US.MES.Z26", "405m")
+
+    # Release sender and publish a fresh A2 bar -> only A2 bar_update may arrive.
+    gate.set()
+    broadcaster.publish_bar(
+        AggregatedBarEvent(
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=False,
+            timeframe="405m",
+            bar=OHLCVBar(BASE_T + 24300, 5920.0, 5925.0, 5919.0, 5924.0, 7.0, is_closed=False),
+        )
+    )
+    await asyncio.sleep(0.02)
+
+    bar_msgs = [m for m in ws.sent if m.get("type") == "bar_update"]
+    assert len(bar_msgs) == 1
+    assert bar_msgs[0]["bar"]["close"] == 5924.0
+    await broadcaster.close_all()
+
+

@@ -2790,7 +2790,15 @@ class SqliteStore:
     @staticmethod
     def _row_to_layout_record(row: sqlite3.Row) -> LayoutRecord:
         raw_panes = json.loads(str(row["panes_json"]))
+        if (
+            not isinstance(raw_panes, list)
+            or len(raw_panes) == 0
+            or not all(isinstance(p, dict) for p in raw_panes)
+        ):
+            raise ValueError("panes_json must be a non-empty list of pane objects")
         raw_sync = json.loads(str(row["sync_config_json"]))
+        if not isinstance(raw_sync, dict):
+            raise ValueError("sync_config_json must be a JSON object")
         return LayoutRecord(
             id=str(row["id"]),
             name=str(row["name"]),
@@ -3079,7 +3087,8 @@ class SqliteStore:
                 if (
                     not isinstance(current_panes, list)
                     or not isinstance(migrated_panes, list)
-                    or current_panes != migrated_panes
+                    or json.dumps(current_panes, sort_keys=True, separators=(",", ":"))
+                    != json.dumps(migrated_panes, sort_keys=True, separators=(",", ":"))
                 ):
                     conn.commit()
                     return False

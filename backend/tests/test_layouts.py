@@ -1021,3 +1021,153 @@ async def test_layouts_ensure_default_recovers_when_only_row_has_corrupt_panes_j
         assert len(layouts) >= 1
         assert all(item["id"] != "corrupt-extra" for item in layouts)
         assert any(item["is_default"] is True for item in layouts)
+
+
+async def test_layouts_ensure_default_recovers_when_panes_json_is_empty_object(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-004): panes_json='{}' (valid JSON dict, not a non-empty list of dicts)
+    is rejected by _row_to_layout_record and recovers to a valid 4-pane 135m default.
+
+    Defect caught: _row_to_layout_record iterating a dict '{}' and returning panes=[].
+    """
+    import json
+
+    from app.storage.sqlite_store import (
+        DEFAULT_LAYOUT_ID,
+        DEFAULT_LAYOUT_SYNC_CONFIG,
+        DEFAULT_LAYOUT_TEMPLATE_ID,
+    )
+
+    db_path = tmp_path / "empty_dict_panes.db"
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        with store._lock:
+            conn = store._ensure_conn_locked()
+            conn.execute(
+                """
+                INSERT INTO layouts (
+                    id, name, template_id, panes_json, sync_config_json,
+                    is_default, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    DEFAULT_LAYOUT_ID,
+                    "Dict Panes",
+                    DEFAULT_LAYOUT_TEMPLATE_ID,
+                    "{}",
+                    json.dumps(dict(DEFAULT_LAYOUT_SYNC_CONFIG)),
+                    1,
+                    1000,
+                    1000,
+                ),
+            )
+            conn.commit()
+
+        ensured = await store.ensure_default_layout()
+        assert ensured.is_default is True
+        assert len(ensured.panes) == 4
+        assert [p["timeframe"] for p in ensured.panes] == ["135m", "135m", "135m", "135m"]
+    finally:
+        store.close()
+
+
+async def test_layouts_revert_135m_migration_refuses_when_boolean_mutated_to_int(
+    tmp_path: Path,
+) -> None:
+    """Contract (P2-003): Mutating a pane boolean from JSON true -> 1 after migration
+    must fail the canonical JSON equality check in revert_default_tf_135m_migration().
+
+    Defect caught: Python dict equality treating True == 1 and allowing rollback after edit.
+    """
+    import json
+
+    from app.storage.sqlite_store import (
+        DEFAULT_LAYOUT_ID,
+        DEFAULT_LAYOUT_SYNC_CONFIG,
+        DEFAULT_LAYOUT_TEMPLATE_ID,
+    )
+
+    db_path = tmp_path / "bool_int_mutation.db"
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        legacy_panes = [
+            {
+                "pane_id": "pane-1",
+                "root_symbol": "MES",
+                "timeframe": "5m",
+                "live_mode": True,
+                "playback_mode": "live",
+            },
+            {
+                "pane_id": "pane-2",
+                "root_symbol": "MNQ",
+                "timeframe": "5m",
+                "live_mode": False,
+                "playback_mode": "live",
+            },
+            {
+                "pane_id": "pane-3",
+                "root_symbol": "MYM",
+                "timeframe": "5m",
+                "live_mode": False,
+                "playback_mode": "live",
+            },
+            {
+                "pane_id": "pane-4",
+                "root_symbol": "MGC",
+                "timeframe": "5m",
+                "live_mode": False,
+                "playback_mode": "live",
+            },
+        ]
+        with store._lock:
+            conn = store._ensure_conn_locked()
+            conn.execute(
+                """
+                INSERT INTO layouts (
+                    id, name, template_id, panes_json, sync_config_json,
+                    is_default, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    DEFAULT_LAYOUT_ID,
+                    "4 Future",
+                    DEFAULT_LAYOUT_TEMPLATE_ID,
+                    json.dumps(legacy_panes),
+                    json.dumps(dict(DEFAULT_LAYOUT_SYNC_CONFIG)),
+                    1,
+                    1000,
+                    1000,
+                ),
+            )
+            conn.commit()
+
+        migrated = await store.ensure_default_layout()
+        assert [p["timeframe"] for p in migrated.panes] == ["135m", "135m", "135m", "135m"]
+
+        # Mutate live_mode from JSON true -> integer 1
+        with store._lock:
+            conn = store._ensure_conn_locked()
+            row = conn.execute(
+                "SELECT panes_json FROM layouts WHERE id = ?",
+                (DEFAULT_LAYOUT_ID,),
+            ).fetchone()
+            assert row is not None
+            edited_panes = json.loads(str(row["panes_json"]))
+            edited_panes[0]["live_mode"] = 1
+            conn.execute(
+                "UPDATE layouts SET panes_json = ? WHERE id = ?",
+                (json.dumps(edited_panes), DEFAULT_LAYOUT_ID),
+            )
+            conn.commit()
+
+        reverted = await store.revert_default_tf_135m_migration()
+        assert reverted is False
+        marker = await store.get_user_preference(DEFAULT_TF_135M_MIGRATION_KEY)
+        assert marker is not None
+        assert marker["status"] == "migrated"
+    finally:
+        store.close()
