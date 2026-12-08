@@ -253,14 +253,15 @@ describe("WP1 countdownClock and BarCountdownPrimitive", () => {
     expect(ctrl.getClock()?.market_open).toBe(false);
     expect(ctrl.getClosedSessionFenceUtc()).toBe(sessionClose);
 
-    // Open frame from expired session (even with higher server_now_ms) blocked by closedSessionFenceUtc
+    // Open frame from expired session (even with server_now_utc < sessionClose and higher server_now_ms)
+    // is blocked specifically by closedSessionFenceUtc because active_bar_open_utc < fence.
     expect(
       ctrl.ingestClock(
         {
-          server_now_utc: sessionClose + 5,
+          server_now_utc: sessionClose - 5,
           server_now_ms: (sessionClose + 5) * 1000,
           market_open: true,
-          active_bar_open_utc: bar4Open,
+          active_bar_open_utc: bar4Open - 900,
           active_bar_close_utc: sessionClose,
           session_close_utc: sessionClose,
           next_session_open_utc: nextOpen,
@@ -518,5 +519,33 @@ describe("WP1 countdownClock and BarCountdownPrimitive", () => {
     });
     expect(prim.isBadgeVisible()).toBe(false);
     expect(onVisibilityChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("colors badge using prevClose when colorBarsOnPrevClose is enabled", () => {
+    const prim = new BarCountdownPrimitive();
+    const requestUpdate = vi.fn();
+    const series = makeFakeSeries({ coord: 140, formattedPrice: "101.00" });
+    prim.attached({
+      series,
+      requestUpdate,
+    } as unknown as SeriesAttachedParameter<Time, SeriesType>);
+
+    // Bullish vs open (101 >= 100), but bearish vs prevClose (101 < 102) -> downColor
+    prim.setData({
+      showCountdown: true,
+      lastPriceLabelVisible: true,
+      replayActive: false,
+      marketOpen: true,
+      activeBarOpenUtc: 1765191900,
+      latestBar: makeBar(1765191900, 100, 101),
+      prevClose: 102,
+      colorBarsOnPrevClose: true,
+      remainingSeconds: 120,
+      upColor: "#26a69a",
+      downColor: "#ef5350",
+    });
+
+    expect(prim.isBadgeVisible()).toBe(true);
+    expect(prim.getViewData()?.backgroundColor).toBe("#ef5350");
   });
 });

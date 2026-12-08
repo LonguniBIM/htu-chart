@@ -632,6 +632,8 @@ export function ChartPane({
   const verticalCursorAttachedRef = useRef(false);
   const [hasClockTick, setHasClockTick] = useState(false);
   const [wsClockEpoch, setWsClockEpoch] = useState(0);
+  const wasWsConnectedRef = useRef(false);
+  const canSubscribeWsRef = useRef(false);
   const countdownPrimitiveRef = useRef<BarCountdownPrimitive | null>(null);
   const countdownAttachedRef = useRef(false);
   const countdownControllerRef = useRef<PaneCountdownController>(new PaneCountdownController());
@@ -1153,6 +1155,11 @@ export function ChartPane({
 
     const upColor = settings.symbol.bodyVisible ? settings.symbol.bodyUpColor : "#26a69a";
     const downColor = settings.symbol.bodyVisible ? settings.symbol.bodyDownColor : "#ef5350";
+    const bars = barsRef.current;
+    const prevClose =
+      bars.length >= 2 && latestBar !== null && bars[bars.length - 1]!.time === latestBar.time
+        ? bars[bars.length - 2]!.close
+        : null;
     countdownPrim.setData({
       showCountdown: settings.scales.showCountdown,
       lastPriceLabelVisible: settings.scales.lastPriceLabelVisible,
@@ -1160,6 +1167,8 @@ export function ChartPane({
       marketOpen: clock?.market_open ?? false,
       activeBarOpenUtc: clock?.active_bar_open_utc ?? null,
       latestBar,
+      prevClose,
+      colorBarsOnPrevClose: settings.symbol.colorBarsOnPrevClose,
       remainingSeconds,
       upColor,
       downColor,
@@ -1278,7 +1287,7 @@ export function ChartPane({
       paneIndicators.length > 0 &&
       (bar.is_closed || paneIndicators.some((ind) => ind.confirmation_timing === "intrabar"))
     ) {
-      void useAgentStore.getState().loadPaneIndicators(paneIdRef.current);
+      void useAgentStore.getState().loadPaneIndicators(paneIdRef.current, { forceReload: true });
     }
   }, [
     renderLegendForBar,
@@ -3044,20 +3053,26 @@ export function ChartPane({
     }
     return wsClient.onConnectionState((state) => {
       if (state === "connected") {
-        countdownControllerRef.current.bumpGeneration();
-        pendingWsClockRef.current = null;
-        setHasClockTick(false);
-        setWsClockEpoch((n) => n + 1);
-        reopenRetryCancelRef.current?.();
-        reopenRetryCancelRef.current = null;
-        activeReopenKeyRef.current = null;
-        reopenRetryAttemptRef.current = 0;
-        syncCountdownPrimitive();
+        const isReconnect = wasWsConnectedRef.current;
+        wasWsConnectedRef.current = true;
+        if (isReconnect && canSubscribeWsRef.current) {
+          countdownControllerRef.current.bumpGeneration();
+          pendingWsClockRef.current = null;
+          setHasClockTick(false);
+          setWsClockEpoch((n) => n + 1);
+          reopenRetryCancelRef.current?.();
+          reopenRetryCancelRef.current = null;
+          activeReopenKeyRef.current = null;
+          reopenRetryAttemptRef.current = 0;
+          syncCountdownPrimitive();
+        }
         void useDrawingStore.getState().loadScope({
           symbol: pane.root_symbol,
           contractId: resolvedContractIdForScope,
           paneId: pane.pane_id,
         });
+      } else if (state === "disconnected") {
+        wasWsConnectedRef.current = true;
       }
     });
   }, [pane.pane_id, pane.root_symbol, resolvedContractIdForScope, syncCountdownPrimitive, wsClient]);
@@ -3458,6 +3473,8 @@ export function ChartPane({
           return;
         }
         const message = err instanceof Error ? err.message : "Failed to load bars";
+        const bufferedWsClock = pendingWsClockRef.current;
+        pendingWsClockRef.current = null;
         if (hasLoadedTargetKeyRef.current === nextTargetKey) {
           const buffered = [...pendingWsBarsRef.current].sort((a, b) => a.time - b.time);
           for (const bar of buffered) {
@@ -3467,6 +3484,25 @@ export function ChartPane({
           bufferOverflowRef.current = false;
           snapshotReadyGenRef.current = ticket.generation;
           setLoadStatus(`resync error: ${message}`);
+          if (bufferedWsClock !== null) {
+            const ingestRes = countdownControllerRef.current.ingestClock(
+              bufferedWsClock.clock,
+              bufferedWsClock.gen,
+            );
+            if (ingestRes.accepted) {
+              setHasClockTick(true);
+            }
+            if (ingestRes.shouldCancelReopenRetry) {
+              reopenRetryCancelRef.current?.();
+              reopenRetryCancelRef.current = null;
+              activeReopenKeyRef.current = null;
+              reopenRetryAttemptRef.current = 0;
+              snapshotRetryCountRef.current = 0;
+              syncCountdownPrimitive();
+              return;
+            }
+            syncCountdownPrimitive();
+          }
         } else {
           setLoadStatus(`error: ${message}`);
         }
@@ -3980,6 +4016,7 @@ export function ChartPane({
   const isLiveTimeframe = isLiveWsTimeframe(pane.timeframe);
   const canSubscribeWs =
     activeFeedLive !== null && pane.live_mode === activeFeedLive && isLiveTimeframe;
+  canSubscribeWsRef.current = canSubscribeWs;
 
   useEffect(() => {
     const resolvedContractId = contractId?.trim() ?? "";

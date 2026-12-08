@@ -989,3 +989,35 @@ async def test_layouts_ensure_default_recovers_when_only_row_has_corrupt_panes_j
         assert marker["status"] == "skipped_invalid"
     finally:
         store.close()
+
+    # Also verify GET /api/layouts skips corrupt rows and returns HTTP 200 with valid default.
+    async with _async_client(tmp_path / "api_corrupt") as (client, app):
+        await _login(client)
+        app_store: SqliteStore = app.state.sqlite_store
+        with app_store._lock:
+            conn = app_store._ensure_conn_locked()
+            conn.execute(
+                """
+                INSERT INTO layouts (
+                    id, name, template_id, panes_json, sync_config_json,
+                    is_default, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "corrupt-extra",
+                    "Corrupt Row",
+                    DEFAULT_LAYOUT_TEMPLATE_ID,
+                    "{bad",
+                    json.dumps(dict(DEFAULT_LAYOUT_SYNC_CONFIG)),
+                    0,
+                    2000,
+                    2000,
+                ),
+            )
+            conn.commit()
+        list_resp = await client.get("/api/layouts")
+        assert list_resp.status_code == 200
+        layouts = list_resp.json()["layouts"]
+        assert len(layouts) >= 1
+        assert all(item["id"] != "corrupt-extra" for item in layouts)
+        assert any(item["is_default"] is True for item in layouts)

@@ -20,6 +20,8 @@ export interface BarCountdownPrimitiveInput {
   marketOpen: boolean;
   activeBarOpenUtc: number | null;
   latestBar: OhlcvBar | null;
+  prevClose?: number | null | undefined;
+  colorBarsOnPrevClose?: boolean | undefined;
   remainingSeconds: number | null;
   upColor: string;
   downColor: string;
@@ -187,7 +189,13 @@ export class BarCountdownPrimitive implements ISeriesPrimitive<Time> {
       priceText = this._series.priceFormatter().format(latestBar.close);
     }
 
-    const isUp = latestBar.close >= latestBar.open;
+    const usePrevClose =
+      Boolean(this._data.colorBarsOnPrevClose) &&
+      this._data.prevClose !== null &&
+      this._data.prevClose !== undefined &&
+      Number.isFinite(this._data.prevClose);
+    const refPrice = usePrevClose ? this._data.prevClose! : latestBar.open;
+    const isUp = latestBar.close >= refPrice;
     this._viewData = {
       y: rawCoord,
       priceText,

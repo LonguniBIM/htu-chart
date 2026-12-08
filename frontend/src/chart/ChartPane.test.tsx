@@ -8608,6 +8608,125 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       expect(p4Prim).toBeDefined();
       expect(p4Prim?.isBadgeVisible()).toBe(true);
       p4View.unmount();
+
+      // P1-003 (Round 2): HTTP-only timeframe (30m) keeps valid HTTP snapshot clock when initial WS "connected" fires
+      fetchBarsMock.mockReset();
+      fetchBarsMock.mockResolvedValueOnce({
+        ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, false)]),
+        timeframe: "30m",
+        clock: {
+          server_now_utc: serverStartSec,
+          server_now_ms: serverStartSec * 1000,
+          market_open: true,
+          active_bar_open_utc: barTime,
+          active_bar_close_utc: barTime + 1800,
+          session_close_utc: sessionClose,
+          next_session_open_utc: nextOpen,
+        },
+      });
+      const p30Ws = createFakeWsClient();
+      attachPrimitiveMock.mockClear();
+      const p30View = render(
+        <ChartPane
+          pane={{ ...pane, pane_id: "pane-30m", timeframe: "30m" }}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={p30Ws.client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const p30Prim = attachPrimitiveMock.mock.calls
+        .map((c) => c[0])
+        .find((p): p is BarCountdownPrimitive => p instanceof BarCountdownPrimitive);
+      expect(p30Prim).toBeDefined();
+      expect(p30Prim?.isBadgeVisible()).toBe(true);
+      act(() => {
+        p30Ws.emitConnectionState("connected");
+      });
+      expect(p30Prim?.isBadgeVisible()).toBe(true);
+      p30View.unmount();
+
+      // P1-002 / P2-04 (Round 2): Reopen HTTP fetchBars failure after live WS open bar+clock still activates countdown immediately
+      const reopenErrDeferred = createDeferred<BarsResponse>();
+      fetchBarsMock.mockReset();
+      fetchBarsMock
+        .mockResolvedValueOnce({
+          ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, true)]),
+          timeframe: "405m",
+          clock: {
+            server_now_utc: nextOpen - 10,
+            server_now_ms: (nextOpen - 10) * 1000,
+            market_open: false,
+            active_bar_open_utc: null,
+            active_bar_close_utc: null,
+            session_close_utc: sessionClose,
+            next_session_open_utc: nextOpen,
+          },
+        })
+        .mockReturnValueOnce(reopenErrDeferred.promise);
+      const pReopenErrWs = createFakeWsClient();
+      attachPrimitiveMock.mockClear();
+      const pReopenErrView = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={pReopenErrWs.client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fetchBarsMock.mockClear();
+      // Trigger reopen snapshot (in-flight)
+      await act(async () => {
+        await flushRaf(monoMs + 10_000);
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(1);
+      // Emit live WS open bar + clock while reopen HTTP fetchBars is still in-flight
+      act(() => {
+        pReopenErrWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          timeframe: "405m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: makeBar(nextOpen, 5980, false),
+          clock: {
+            server_now_utc: nextOpen + 2,
+            server_now_ms: (nextOpen + 2) * 1000,
+            market_open: true,
+            active_bar_open_utc: nextOpen,
+            active_bar_close_utc: nextOpen + 24300,
+            session_close_utc: nextOpen + 82800,
+            next_session_open_utc: nextOpen + 86400,
+          },
+        });
+      });
+      // Reject reopen HTTP fetchBars -> buffered WS clock still activates countdown immediately and stops retries
+      await act(async () => {
+        reopenErrDeferred.reject(new Error("transient reopen error"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const pReopenErrPrim = attachPrimitiveMock.mock.calls
+        .map((c) => c[0])
+        .find((p): p is BarCountdownPrimitive => p instanceof BarCountdownPrimitive);
+      expect(pReopenErrPrim).toBeDefined();
+      expect(pReopenErrPrim?.isBadgeVisible()).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(1);
+      pReopenErrView.unmount();
     } finally {
       resetCountdownClockHubForTests();
     }

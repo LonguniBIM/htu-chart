@@ -6892,13 +6892,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       });
       expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("hydrated");
 
-      // Real promise coalescing: concurrent loadPaneIndicators while hydration GET is in-flight coalesces and hydrates
+      // Real promise coalescing: concurrent non-forced loadPaneIndicators while hydration GET is in-flight
+      // shares the single in-flight GET without scheduling a duplicate trailing reload
       const coalesceFirst = createDeferred<AgentIndicatorsListResponse>();
-      const coalesceReload = createDeferred<AgentIndicatorsListResponse>();
       let coalesceCalls = 0;
       fetchAgentIndicatorsMock.mockImplementation(() => {
         coalesceCalls += 1;
-        return coalesceCalls === 1 ? coalesceFirst.promise : coalesceReload.promise;
+        return coalesceFirst.promise;
       });
       useAgentStore.getState().scheduleContextSync(singlePaneReq, { layout_id: "layout-coalesce" });
       await act(async () => {
@@ -6908,17 +6908,11 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         }
       });
       expect(coalesceCalls).toBe(1);
-      const waiterPromise = useAgentStore.getState().loadPaneIndicators("pane-1");
+      const waiterPromise = useAgentStore
+        .getState()
+        .loadPaneIndicators("pane-1", { coalesceOnly: true });
       await act(async () => {
         coalesceFirst.resolve({
-          workspace_id: "default",
-          pane_id: "pane-1",
-          context_revision: 6,
-          replay_cursor_time: null,
-          indicators: [],
-        });
-        await Promise.resolve();
-        coalesceReload.resolve({
           workspace_id: "default",
           pane_id: "pane-1",
           context_revision: 6,
@@ -6931,7 +6925,111 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           await Promise.resolve();
         }
       });
+      expect(coalesceCalls).toBe(1);
       expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("hydrated");
+
+      // Coalesced waiter + transient 503, 503, 200 across retries -> shares bounded 3-attempt budget and hydrates
+      const firstRetryDeferred = createDeferred<AgentIndicatorsListResponse>();
+      let retryCoalesceCalls = 0;
+      fetchAgentIndicatorsMock.mockImplementation(() => {
+        retryCoalesceCalls += 1;
+        if (retryCoalesceCalls === 1) {
+          return firstRetryDeferred.promise;
+        }
+        if (retryCoalesceCalls === 2) {
+          return Promise.reject(new ApiError(503, "busy-2"));
+        }
+        return Promise.resolve({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 7,
+          replay_cursor_time: null,
+          indicators: [],
+        });
+      });
+      useAgentStore.getState().scheduleContextSync(singlePaneReq, { layout_id: "layout-coalesce-retry" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(retryCoalesceCalls).toBe(1);
+      const retryWaiterPromise = useAgentStore
+        .getState()
+        .loadPaneIndicators("pane-1", { coalesceOnly: true });
+      await act(async () => {
+        firstRetryDeferred.reject(new ApiError(503, "busy-1"));
+        await Promise.resolve();
+        const waited = await retryWaiterPromise;
+        expect(waited).toBeNull();
+        await vi.advanceTimersByTimeAsync(1500);
+        await vi.advanceTimersByTimeAsync(3000);
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(retryCoalesceCalls).toBe(3);
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("hydrated");
+
+      // P1-005: Identical scheduleContextSync while PUT /api/agent/context is in-flight skips pendingContextRequest
+      // so total PUT attempts remain capped at 3 with [1500, 3000]ms backoff before context_failed.
+      updateAgentContextMock.mockReset();
+      fetchAgentIndicatorsMock.mockReset();
+      const putDedupeReq: AgentContextUpdateRequest = {
+        ...singlePaneReq,
+        panes: [
+          {
+            ...singlePaneReq.panes![0]!,
+            timeframe: "15m",
+          },
+        ],
+      };
+      const firstPutDeferred = createDeferred<AgentWorkspaceSnapshot>();
+      let putAttempts = 0;
+      updateAgentContextMock.mockImplementation(() => {
+        putAttempts += 1;
+        if (putAttempts === 1) {
+          return firstPutDeferred.promise;
+        }
+        return Promise.reject(new ApiError(503, `put-busy-${putAttempts}`));
+      });
+      useAgentStore.getState().scheduleContextSync(putDedupeReq, { layout_id: "layout-put-dedupe" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(putAttempts).toBe(1);
+      // Enqueue identical fingerprint while PUT attempt #1 is in-flight -> must NOT queue duplicate PUT
+      useAgentStore.getState().scheduleContextSync(putDedupeReq, { layout_id: "layout-put-dedupe" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      await act(async () => {
+        firstPutDeferred.reject(new ApiError(503, "put-busy-1"));
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(putAttempts).toBe(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(putAttempts).toBe(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(putAttempts).toBe(3);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(putAttempts).toBe(3);
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("context_failed");
     } finally {
       vi.useRealTimers();
     }

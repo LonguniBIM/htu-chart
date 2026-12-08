@@ -388,7 +388,10 @@ export interface AgentStoreState {
   applyWsContextUpdate: (msg: WsAgentContextUpdateMessage) => void;
   applyWsIndicatorsUpdate: (msg: WsAgentIndicatorsUpdateMessage) => void;
 
-  loadPaneIndicators: (paneId: string) => Promise<AgentActiveIndicator[] | null>;
+  loadPaneIndicators: (
+    paneId: string,
+    options?: { forceReload?: boolean | undefined; coalesceOnly?: boolean | undefined },
+  ) => Promise<AgentActiveIndicator[] | null>;
   restartPaneHydration: (paneIds?: readonly string[]) => void;
   validateDraft: () => Promise<AgentValidateIndicatorResponse | null>;
   runPreview: (targetPane: AgentTargetPaneInfo) => Promise<AgentPreviewIndicatorResponse | null>;
@@ -863,6 +866,7 @@ const customIndicatorProvenance = new Map<string, CustomProvenanceEntry>();
 
 let activeHydrationLayoutId: string | null = null;
 let lastEagerContextRequest: AgentContextUpdateRequest | null = null;
+let inFlightContextStartupKey: string | null = null;
 let contextStartupBudgetKey = "";
 let contextStartupAttempts = 0;
 let contextStartupExhausted = false;
@@ -1180,6 +1184,7 @@ function abortAllAgentControllers(): void {
   paneHydrationRetryTimers.clear();
   contextStartupRetryCancel?.();
   contextStartupRetryCancel = null;
+  inFlightContextStartupKey = null;
   contextStartupBudgetKey = "";
   contextStartupAttempts = 0;
   contextStartupExhausted = false;
@@ -1615,7 +1620,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     activeHydrationAttemptKeys.set(paneId, attemptKey);
     try {
       lastPaneLoadOutcome.delete(paneId);
-      const result = await get().loadPaneIndicators(paneId);
+      const result = await get().loadPaneIndicators(paneId, { coalesceOnly: true });
       if (!isHydrationTargetCurrent(paneId, capturedGen, capturedEpoch, capturedScopeKey)) {
         return;
       }
@@ -1844,6 +1849,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
           const controller = new AbortController();
           inFlightContextController = controller;
+          inFlightContextStartupKey =
+            activeHydrationLayoutId !== null
+              ? `${requestEpoch}|${canonical.workspace_id ?? get().workspaceId}|${activeHydrationLayoutId}|${contextFingerprint(canonical)}`
+              : null;
 
           try {
             const snapshot = await updateAgentContext(canonical, controller.signal);
@@ -1927,7 +1936,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               handlePossibleAuthError(err, requestEpoch);
               return null;
             }
-            const hasQueuedFollowup = pendingContextRequest !== null;
+            const hasQueuedFollowup =
+              pendingContextRequest !== null &&
+              contextFingerprint(pendingContextRequest) !== contextFingerprint(canonical);
             if (hasQueuedFollowup) {
               for (const pid of explicitRefreshPanes) {
                 pendingExplicitRefreshPanes.add(pid);
@@ -1936,6 +1947,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 pendingCursorRefreshPanes.add(pid);
               }
               continue;
+            }
+            if (pendingContextRequest !== null) {
+              pendingContextRequest = null;
             }
             const errMessage =
               err instanceof Error ? err.message : "Failed to sync agent chart context";
@@ -1993,6 +2007,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             }
             return null;
           } finally {
+            inFlightContextStartupKey = null;
             if (inFlightContextController === controller) {
               inFlightContextController = null;
             }
@@ -2249,7 +2264,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       const targetPanes = Object.entries(indicatorsByPane)
         .filter(([, inds]) => inds.some(mayNeedBt7hClosedReload))
         .map(([pid]) => pid);
-      await Promise.all(targetPanes.map((pid) => get().loadPaneIndicators(pid)));
+      await Promise.all(
+        targetPanes.map((pid) => get().loadPaneIndicators(pid, { forceReload: true })),
+      );
 
       if (requestEpoch !== get().sessionEpoch || get().showClosedBt7h !== next) {
         return;
@@ -2440,6 +2457,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         const startupKey = `${get().sessionEpoch}|${canonical.workspace_id ?? get().workspaceId}|${eagerLayoutId}|${fp}`;
         if (
           !hasForeignPane &&
+          inFlightContextPromise !== null &&
+          inFlightContextStartupKey === startupKey
+        ) {
+          return;
+        }
+        if (
+          !hasForeignPane &&
           contextStartupBudgetKey === startupKey &&
           (contextStartupExhausted || contextStartupRetryCancel !== null) &&
           pendingContextRequest === null &&
@@ -2625,7 +2649,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           };
         });
         if (shouldReloadBt7hClosed) {
-          void get().loadPaneIndicators(targetPid);
+          void get().loadPaneIndicators(targetPid, { forceReload: true });
         }
       } catch (err: unknown) {
         if (
@@ -2755,18 +2779,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         };
       });
       if (shouldReloadBt7hClosed) {
-        void get().loadPaneIndicators(msg.pane_id);
+        void get().loadPaneIndicators(msg.pane_id, { forceReload: true });
       }
     },
 
-    loadPaneIndicators: async (paneId) => {
+    loadPaneIndicators: async (paneId, options) => {
       if (pendingScopeChangePanes.has(paneId) || foreignWsScopePanes.has(paneId)) {
         lastPaneLoadOutcome.set(paneId, { kind: "not_ready" });
         return null;
       }
       const existingInFlight = paneIndicatorsInFlight.get(paneId);
       if (existingInFlight !== undefined) {
-        paneIndicatorsPendingReload.add(paneId);
+        if (options?.coalesceOnly !== true) {
+          paneIndicatorsPendingReload.add(paneId);
+        }
         return existingInFlight;
       }
 
@@ -2896,6 +2922,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             lastPaneLoadOutcome.set(paneId, { kind: "ok" });
             latestResult = normalizedIndicators;
           } catch (err: unknown) {
+            paneIndicatorsPendingReload.delete(paneId);
             if (
               controller.signal.aborted ||
               isAbortError(err) ||
@@ -3404,7 +3431,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               ...(keepNewerPreview ? {} : { previewResult: null, previewDraftFingerprint: null }),
             };
           });
-          void get().loadPaneIndicators(res.pane_id);
+          void get().loadPaneIndicators(res.pane_id, { forceReload: true });
           return null;
         }
 
@@ -3635,7 +3662,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           };
         });
         if (shouldReloadBt7hClosed) {
-          void get().loadPaneIndicators(res.pane_id);
+          void get().loadPaneIndicators(res.pane_id, { forceReload: true });
         }
         return true;
       } catch (err: unknown) {

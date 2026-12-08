@@ -3128,7 +3128,17 @@ class SqliteStore:
                 ORDER BY is_default DESC, created_at_utc ASC, id ASC
                 """
             ).fetchall()
-            return [self._row_to_layout_record(row) for row in rows]
+            records: list[LayoutRecord] = []
+            for row in rows:
+                try:
+                    records.append(self._row_to_layout_record(row))
+                except (ValueError, TypeError, AttributeError) as exc:
+                    logger.warning(
+                        "Skipping corrupt layout row %s in list_layouts: %s",
+                        row["id"],
+                        exc,
+                    )
+            return records
 
     async def list_layouts(self) -> list[LayoutRecord]:
         """Return all layouts ordered by is_default DESC, created_at_utc ASC, id ASC."""
