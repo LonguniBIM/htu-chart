@@ -1727,6 +1727,15 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     return triggered;
   };
 
+  const resetPaneInFlightState = (paneId: string): void => {
+    paneIndicatorsControllers.get(paneId)?.abort();
+    paneIndicatorsControllers.delete(paneId);
+    paneIndicatorsInFlight.delete(paneId);
+    paneIndicatorsPendingReload.delete(paneId);
+    lastPaneLoadOutcome.delete(paneId);
+    activeHydrationAttemptKeys.delete(paneId);
+  };
+
   const prepareEagerHydration = (
     canonical: AgentContextUpdateRequest,
     options?: ScheduleContextSyncOptions,
@@ -1751,6 +1760,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (!seenPanes.has(oldPid)) {
           cancelPaneHydrationRetry(oldPid);
           needsPostSyncHydration.delete(oldPid);
+          resetPaneInFlightState(oldPid);
           changed = true;
         }
       }
@@ -1762,6 +1772,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (existing === undefined || existing.scopeKey !== scopeKey) {
           cancelPaneHydrationRetry(pid);
           needsPostSyncHydration.delete(pid);
+          resetPaneInFlightState(pid);
           const nextGen = (nextHydrationGenByPane[pid] ?? 0) + 1;
           nextHydrationGenByPane[pid] = nextGen;
           nextHydrationByPane[pid] = {

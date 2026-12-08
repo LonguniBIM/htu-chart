@@ -6817,6 +6817,121 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("exhausted");
       expect(useAgentStore.getState().hydrationByPane["pane-1"]?.attempts).toBe(3);
       loadSpy.mockRestore();
+
+      // P1-001 & P2-01: Layout A -> Layout B with IDENTICAL (paneId, rootSymbol, contractId, timeframe, liveMode)
+      // while Layout A's GET is in-flight aborts A's in-flight GET, fires fresh GET for B, and hydrates cleanly.
+      const singlePaneReq: AgentContextUpdateRequest = {
+        workspace_id: "default",
+        active_pane_id: "pane-1",
+        panes: [
+          {
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            contract_id: "CON.F.US.MES.Z26",
+            timeframe: "135m",
+            live_mode: false,
+            playback_mode: "live",
+          },
+        ],
+      };
+      updateAgentContextMock.mockImplementation(async (payload) => snapFor(payload, 6));
+      const inFlightA = createDeferred<AgentIndicatorsListResponse>();
+      const inFlightB = createDeferred<AgentIndicatorsListResponse>();
+      const signalsSeen: AbortSignal[] = [];
+      let abCount = 0;
+      fetchAgentIndicatorsMock.mockImplementation((_params, signal) => {
+        abCount += 1;
+        if (signal !== undefined) {
+          signalsSeen.push(signal);
+        }
+        return abCount === 1 ? inFlightA.promise : inFlightB.promise;
+      });
+
+      useAgentStore.getState().scheduleContextSync(singlePaneReq, { layout_id: "layout-identical-a" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(abCount).toBe(1);
+      expect(signalsSeen[0]?.aborted).toBe(false);
+
+      // Switch to layout-identical-b with identical pane tuple while layout-identical-a is still in-flight
+      useAgentStore.getState().scheduleContextSync(singlePaneReq, { layout_id: "layout-identical-b" });
+      expect(signalsSeen[0]?.aborted).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      // Layout B issued its own fresh GET instead of coalescing onto Layout A's stale promise!
+      expect(abCount).toBe(2);
+
+      // Resolve stale A first (ignored), then resolve B (hydrates layout-identical-b)
+      await act(async () => {
+        inFlightA.resolve({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 6,
+          replay_cursor_time: null,
+          indicators: [],
+        });
+        await Promise.resolve();
+        inFlightB.resolve({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 6,
+          replay_cursor_time: null,
+          indicators: [],
+        });
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("hydrated");
+
+      // Real promise coalescing: concurrent loadPaneIndicators while hydration GET is in-flight coalesces and hydrates
+      const coalesceFirst = createDeferred<AgentIndicatorsListResponse>();
+      const coalesceReload = createDeferred<AgentIndicatorsListResponse>();
+      let coalesceCalls = 0;
+      fetchAgentIndicatorsMock.mockImplementation(() => {
+        coalesceCalls += 1;
+        return coalesceCalls === 1 ? coalesceFirst.promise : coalesceReload.promise;
+      });
+      useAgentStore.getState().scheduleContextSync(singlePaneReq, { layout_id: "layout-coalesce" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_CONTEXT_SYNC_DEBOUNCE_MS);
+        for (let i = 0; i < 4; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(coalesceCalls).toBe(1);
+      const waiterPromise = useAgentStore.getState().loadPaneIndicators("pane-1");
+      await act(async () => {
+        coalesceFirst.resolve({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 6,
+          replay_cursor_time: null,
+          indicators: [],
+        });
+        await Promise.resolve();
+        coalesceReload.resolve({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 6,
+          replay_cursor_time: null,
+          indicators: [],
+        });
+        const waited = await waiterPromise;
+        expect(waited).toEqual([]);
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      expect(useAgentStore.getState().hydrationByPane["pane-1"]?.status).toBe("hydrated");
     } finally {
       vi.useRealTimers();
     }

@@ -26,6 +26,7 @@ import { buildDrawingScopeKey, useDrawingStore } from "../store/drawingStore";
 import { ChartPane } from "./ChartPane";
 import { snapFutureCrosshairTime } from "./futureCrosshair";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
+import { DrawingsOverlayPrimitive } from "../drawings/DrawingsOverlayPrimitive";
 import { BarCountdownPrimitive } from "./BarCountdownPrimitive";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
 import { resetCountdownClockHubForTests } from "./countdownClock";
@@ -8396,6 +8397,217 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       expect(fetchBarsMock).toHaveBeenCalledTimes(2);
 
       unmount();
+
+      // P1-007: Silent WS + all-closed/error reopen responses cap total attempts at 3 (1 initial + [1500, 3000])
+      fetchBarsMock.mockClear();
+      let p7ClockNow = nextOpen - 10;
+      fetchBarsMock.mockImplementation(async () => ({
+        ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, true)]),
+        timeframe: "405m",
+        clock: {
+          server_now_utc: p7ClockNow,
+          server_now_ms: p7ClockNow * 1000,
+          market_open: false,
+          active_bar_open_utc: null,
+          active_bar_close_utc: null,
+          session_close_utc: sessionClose,
+          next_session_open_utc: nextOpen,
+        },
+      }));
+      const p7Ws = createFakeWsClient();
+      const p7View = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={p7Ws.client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(1);
+      fetchBarsMock.mockClear();
+      p7ClockNow = nextOpen;
+
+      await act(async () => {
+        await flushRaf(monoMs + 10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(1); // attempt 1 (initial)
+
+      fetchBarsMock.mockRejectedValueOnce(new Error("transient-reopen-err"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(2); // attempt 2 (1500ms)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(3); // attempt 3 (3000ms)
+
+      // No 4th attempt (e.g. 6000ms never fires)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock).toHaveBeenCalledTimes(3);
+      p7View.unmount();
+
+      // P1-003: A -> B -> A on same socket rejects delayed frame captured from old A1 subscription
+      const p3Ws = createFakeWsClient();
+      const capturedOnBarListeners: Array<(msg: WsBarUpdateMessage) => void> = [];
+      const origOnBarUpdate = p3Ws.client.onBarUpdate.bind(p3Ws.client);
+      p3Ws.client.onBarUpdate = (cb) => {
+        capturedOnBarListeners.push(cb);
+        return origOnBarUpdate(cb);
+      };
+      const barA = 1765221300;
+      const barB = 1765224000;
+      fetchBarsMock.mockImplementation(async (params) => ({
+        ...makeBarsResponse(
+          params.contract_id,
+          [makeBar(params.contract_id === "CON.F.US.MES.Z26" ? barA : barB, 5950, false)],
+        ),
+        timeframe: params.timeframe,
+      }));
+      const p3Coord = new PaneFetchCoordinator();
+      const p3View = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={p3Ws.client}
+          coordinator={p3Coord}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const staleListenerA1 = capturedOnBarListeners[0]!;
+      // Switch A -> B -> A
+      p3View.rerender(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MNQ.Z26"
+          activeFeedLive={false}
+          wsClient={p3Ws.client}
+          coordinator={p3Coord}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      p3View.rerender(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={p3Ws.client}
+          coordinator={p3Coord}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      attachPrimitiveMock.mockClear();
+      // Delayed frame delivered to stale A1 callback is rejected by capturedClockSubGen
+      act(() => {
+        staleListenerA1({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          timeframe: "405m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: makeBar(barA, 5955, false),
+          clock: {
+            server_now_utc: barA + 10,
+            server_now_ms: (barA + 10) * 1000,
+            market_open: true,
+            active_bar_open_utc: barA,
+            active_bar_close_utc: sessionClose,
+            session_close_utc: sessionClose,
+            next_session_open_utc: nextOpen,
+          },
+        });
+      });
+      const p3Prims = attachPrimitiveMock.mock.calls
+        .map((c) => c[0])
+        .filter((p): p is BarCountdownPrimitive => p instanceof BarCountdownPrimitive);
+      expect(p3Prims).toHaveLength(0);
+      p3View.unmount();
+
+      // P1-004 & P2-02: Buffered WS live open clock while /api/bars is in-flight survives older closed HTTP snapshot
+      const p4Deferred = createDeferred<BarsResponse>();
+      fetchBarsMock.mockReset();
+      fetchBarsMock.mockReturnValueOnce(p4Deferred.promise);
+      const p4Ws = createFakeWsClient();
+      attachPrimitiveMock.mockClear();
+      const p4View = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.Z26"
+          activeFeedLive={false}
+          wsClient={p4Ws.client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      // Deliver live WS open bar + clock while HTTP snapshot is still pending
+      act(() => {
+        p4Ws.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          timeframe: "405m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: makeBar(nextOpen, 5970, false),
+          clock: {
+            server_now_utc: nextOpen + 2,
+            server_now_ms: (nextOpen + 2) * 1000,
+            market_open: true,
+            active_bar_open_utc: nextOpen,
+            active_bar_close_utc: nextOpen + 24300,
+            session_close_utc: nextOpen + 82800,
+            next_session_open_utc: nextOpen + 86400,
+          },
+        });
+      });
+      // Resolve HTTP snapshot with older closed clock -> buffered live WS open clock wins immediately
+      await act(async () => {
+        p4Deferred.resolve({
+          ...makeBarsResponse("CON.F.US.MES.Z26", [makeBar(barTime, 5950, true)]),
+          timeframe: "405m",
+          clock: {
+            server_now_utc: nextOpen - 1,
+            server_now_ms: (nextOpen - 1) * 1000,
+            market_open: false,
+            active_bar_open_utc: null,
+            active_bar_close_utc: null,
+            session_close_utc: sessionClose,
+            next_session_open_utc: nextOpen,
+          },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const p4Prim = attachPrimitiveMock.mock.calls
+        .map((c) => c[0])
+        .find((p): p is BarCountdownPrimitive => p instanceof BarCountdownPrimitive);
+      expect(p4Prim).toBeDefined();
+      expect(p4Prim?.isBadgeVisible()).toBe(true);
+      p4View.unmount();
     } finally {
       resetCountdownClockHubForTests();
     }
@@ -8646,9 +8858,45 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       },
     });
 
-    // Timeframe switches 405m -> 135m -> 45m -> 15m -> 5m -> 405m preserve single UTC anchor t0
-    for (const tf of ["135m", "45m", "15m", "5m", "405m"] as const) {
-      fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars405m));
+    // Timeframe switches 405m -> 135m -> 45m -> 15m -> 5m -> 405m use distinct bar arrays
+    // and preserve single UTC anchor t0 with exact 0px center projection (timeToX) on every TF
+    const overlayPrim = attachPrimitiveMock.mock.calls
+      .map((c) => c[0])
+      .reverse()
+      .find((p): p is DrawingsOverlayPrimitive => p instanceof DrawingsOverlayPrimitive);
+    expect(overlayPrim).toBeDefined();
+
+    const tfScenarios: Array<{ tf: Timeframe; bars: OhlcvBar[]; expectedIdx: number }> = [
+      { tf: "135m", bars: [makeBar(t0 - 8100, 4990), makeBar(t0, 5000), makeBar(t0 + 8100, 5010)], expectedIdx: 1 },
+      {
+        tf: "45m",
+        bars: [makeBar(t0 - 5400, 4985), makeBar(t0 - 2700, 4992), makeBar(t0, 5000), makeBar(t0 + 2700, 5008)],
+        expectedIdx: 2,
+      },
+      { tf: "15m", bars: [makeBar(t0 - 900, 4998), makeBar(t0, 5000), makeBar(t0 + 900, 5003)], expectedIdx: 1 },
+      {
+        tf: "5m",
+        bars: [
+          makeBar(t0 - 900, 4994),
+          makeBar(t0 - 600, 4996),
+          makeBar(t0 - 300, 4998),
+          makeBar(t0, 5000),
+          makeBar(t0 + 300, 5002),
+        ],
+        expectedIdx: 3,
+      },
+      { tf: "405m", bars: bars405m, expectedIdx: 0 },
+    ];
+
+    for (const { tf, bars: tfBars, expectedIdx } of tfScenarios) {
+      fetchBarsMock.mockResolvedValueOnce({
+        ...makeBarsResponse("CON.F.US.MES.H26", tfBars),
+        timeframe: tf,
+      });
+      timeToCoordinateMock.mockImplementation((t: number) => {
+        const idx = tfBars.findIndex((b) => b.time === t);
+        return idx >= 0 ? 100 + idx * 30 : null;
+      });
       view.rerender(
         <ChartPane
           pane={{ ...pane, timeframe: tf }}
@@ -8668,8 +8916,101 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
           (d) => d.id === "vline-1",
         );
       expect(stored?.coordinates.anchors[0]?.time).toBe(t0);
+      const expectedCenterX = 100 + expectedIdx * 30;
+      expect(overlayPrim?.hitTestAt(expectedCenterX, 220)?.drawingId).toBe("vline-1");
+      expect(overlayPrim?.hitTestAt(expectedCenterX + 18, 220)).toBeNull();
     }
 
     view.unmount();
+
+    // Dragging an existing vline when bars are empty leaves anchor.time unchanged
+    const seededVline: DrawingRecord = {
+      ...vlineBase,
+      id: "vline-empty-drag",
+      coordinates: { anchors: [{ role: "level", time: t1, price: 5010 }] },
+    };
+    fetchBarsMock.mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", []));
+    fetchDrawingsMock.mockResolvedValueOnce({
+      symbol: "MES",
+      contract_id: "CON.F.US.MES.H26",
+      pane_id: "pane-1",
+      instrument: {
+        root_symbol: "MES",
+        name: "Micro E-mini S&P 500",
+        exchange: "CME",
+        tick_size: 0.25,
+        tick_value: 1.25,
+        currency: "USD",
+      },
+      scope_revision: 1,
+      can_undo: false,
+      can_redo: false,
+      drawings: [seededVline],
+    });
+    postDrawingCommandMock.mockClear();
+    postDrawingCommandMock.mockResolvedValueOnce(makeCmdResp(seededVline, 2));
+    timeToCoordinateMock.mockImplementation((t: number) => (t === t1 ? 130 : null));
+    coordinateToTimeMock.mockImplementation(() => t2);
+
+    const emptyDragView = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const emptyDragCanvas = emptyDragView.container.querySelector(".chart-pane__canvas") as HTMLElement;
+    vi.spyOn(emptyDragCanvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 400,
+      right: 600,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    await act(async () => {
+      fireEvent.pointerDown(emptyDragCanvas, {
+        clientX: 130,
+        clientY: 220,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 5,
+      });
+      fireEvent.pointerMove(emptyDragCanvas, {
+        clientX: 160,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 5,
+      });
+      fireEvent.pointerUp(emptyDragCanvas, {
+        clientX: 160,
+        clientY: 200,
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 5,
+      });
+      await Promise.resolve();
+    });
+    if (postDrawingCommandMock.mock.calls.length > 0) {
+      expect(postDrawingCommandMock.mock.calls[0]![1]).toMatchObject({
+        action: "update",
+        drawing: {
+          coordinates: {
+            anchors: [{ role: "level", time: t1 }],
+          },
+        },
+      });
+    }
+    emptyDragView.unmount();
   });
 });

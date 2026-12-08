@@ -437,7 +437,7 @@ stateDiagram-v2
     UNINITIALIZED --> SESSION_CLOSED: "Valid clock (market_open=false) sets closedSessionFenceUtc"
     MARKET_OPEN --> MARKET_OPEN: "Higher-rank open sample (non-regressing active_bar_open_utc); <= 00:00 clamp on rollover"
     MARKET_OPEN --> SESSION_CLOSED: "Closed sample (outranks open at same ms) OR effectiveNowSec >= session_close_utc"
-    SESSION_CLOSED --> REOPEN_REFRESH: "effectiveNowSec >= next_session_open_utc triggers deduplicated (clockSubGen, next_session_open_utc) fetch + bounded retries [1500, 3000, 6000]ms"
+    SESSION_CLOSED --> REOPEN_REFRESH: "effectiveNowSec >= next_session_open_utc triggers deduplicated (clockSubGen, next_session_open_utc) fetch + bounded retries [1500, 3000]ms (max 3 total attempts)"
     REOPEN_REFRESH --> MARKET_OPEN: "Open snapshot or live WS clock passes fence (cancels pending/exhausted timer)"
     REOPEN_REFRESH --> SESSION_CLOSED: "3 retries exhausted -> wait for next WS open clock"
     MARKET_OPEN --> UNINITIALIZED: "Scope switch (A->B->A) or WS reconnect increments clockSubGen"

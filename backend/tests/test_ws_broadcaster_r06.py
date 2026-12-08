@@ -1983,3 +1983,81 @@ async def test_r06_publish_bar_clock_only_on_live_open_and_get_bars_clock(
         )
 
 
+async def test_r06_get_bars_samples_clock_after_sync_across_1700_et_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (WP1 / P1-005 / P2-03): GET /api/bars samples clock_now_ms AFTER
+    history_service.sync_and_read_bars() completes so a slow request starting at 16:59:59 ET
+    and finishing at 17:00:01 ET reports market_open=False and null active bar fields.
+
+    Defect caught: Sampling clock_now_ms before sync_and_read_bars returning stale market_open=True.
+    """
+    from functools import partial
+
+    from app.api import routes_market
+    from app.engine.instruments import StorageDatasetKey
+    from app.engine.session_calendar import NY_TZ
+
+    pre_close_s = int(datetime(2026, 4, 15, 16, 59, 59, tzinfo=NY_TZ).timestamp())
+    post_close_s = int(datetime(2026, 4, 15, 17, 0, 1, tzinfo=NY_TZ).timestamp())
+    current_s = pre_close_s
+    current_ms = pre_close_s * 1000 + 250
+
+    monkeypatch.setattr(routes_market, "_utc_now_ts", lambda: current_s)
+    monkeypatch.setattr(routes_market, "_utc_now_ms", lambda: current_ms)
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "bars_post_clock",
+        signalr_enabled=False,
+    )
+    app = create_app(settings=settings)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        portal = client.portal
+        assert portal is not None
+        portal.call(
+            partial(
+                app.state.sqlite_store.record_coverage,
+                StorageDatasetKey("topstepx", False, "CON.F.US.MES.Z26", "5m"),
+                pre_close_s - 3600,
+                pre_close_s,
+                status="COMPLETE",
+            )
+        )
+        orig_sync = app.state.history_service.sync_and_read_bars
+
+        async def _advancing_sync(*args: Any, **kwargs: Any) -> Any:
+            nonlocal current_s, current_ms
+            res = await orig_sync(*args, **kwargs)
+            current_s = post_close_s
+            current_ms = post_close_s * 1000 + 100
+            return res
+
+        monkeypatch.setattr(
+            app.state.history_service,
+            "sync_and_read_bars",
+            _advancing_sync,
+        )
+        login_resp = client.post("/api/auth/login", json={"password": TEST_PASSWORD})
+        assert login_resp.status_code == 200
+
+        resp = client.get(
+            "/api/bars",
+            params={
+                "contract_id": "CON.F.US.MES.Z26",
+                "timeframe": "5m",
+                "root_symbol": "MES",
+                "start_time": str(pre_close_s - 1800),
+                "end_time": str(pre_close_s),
+            },
+        )
+        assert resp.status_code == 200
+        clock = resp.json()["clock"]
+        assert clock["server_now_utc"] == post_close_s
+        assert clock["server_now_ms"] == post_close_s * 1000 + 100
+        assert clock["market_open"] is False
+        assert clock["active_bar_open_utc"] is None
+        assert clock["active_bar_close_utc"] is None
+
+

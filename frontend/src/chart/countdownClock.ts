@@ -74,9 +74,16 @@ export function compareClockRanks(a: ClockRankTuple, b: ClockRankTuple): number 
   return 0;
 }
 
-const tickListeners = new Set<() => void>();
+export type CountdownTickListener = (nowMonoMs: number) => void;
+
+interface CountdownSubscription {
+  listener: CountdownTickListener;
+  getEffectiveSec?: ((nowMonoMs: number) => number | null) | undefined;
+  lastNotifiedSec: number | null;
+}
+
+const tickSubscriptions = new Set<CountdownSubscription>();
 let activeRafId: number | null = null;
-let lastNotifiedMonoSec: number | null = null;
 let visibilityListenerAttached = false;
 
 function isPageHidden(): boolean {
@@ -97,18 +104,21 @@ function cancelPendingRaf(): void {
   activeRafId = null;
 }
 
-function notifyIfSecondChanged(): void {
-  const currentSec = Math.floor(nowMonoMsDefault() / 1000);
-  if (lastNotifiedMonoSec === null || currentSec > lastNotifiedMonoSec) {
-    lastNotifiedMonoSec = currentSec;
-    for (const listener of [...tickListeners]) {
-      listener();
+function notifyPhaseAlignedSubscribers(): void {
+  const nowMonoMs = nowMonoMsDefault();
+  for (const sub of [...tickSubscriptions]) {
+    const currentSec = sub.getEffectiveSec
+      ? sub.getEffectiveSec(nowMonoMs)
+      : Math.floor(nowMonoMs / 1000);
+    if (currentSec !== null && (sub.lastNotifiedSec === null || currentSec > sub.lastNotifiedSec)) {
+      sub.lastNotifiedSec = currentSec;
+      sub.listener(nowMonoMs);
     }
   }
 }
 
 function scheduleNextRaf(): void {
-  if (activeRafId !== null || tickListeners.size === 0 || isPageHidden()) {
+  if (activeRafId !== null || tickSubscriptions.size === 0 || isPageHidden()) {
     return;
   }
   if (typeof requestAnimationFrame !== "function") {
@@ -116,10 +126,10 @@ function scheduleNextRaf(): void {
   }
   activeRafId = requestAnimationFrame(() => {
     activeRafId = null;
-    if (tickListeners.size === 0 || isPageHidden()) {
+    if (tickSubscriptions.size === 0 || isPageHidden()) {
       return;
     }
-    notifyIfSecondChanged();
+    notifyPhaseAlignedSubscribers();
     scheduleNextRaf();
   });
 }
@@ -129,8 +139,8 @@ function handleVisibilityChange(): void {
     cancelPendingRaf();
     return;
   }
-  if (tickListeners.size > 0) {
-    notifyIfSecondChanged();
+  if (tickSubscriptions.size > 0) {
+    notifyPhaseAlignedSubscribers();
     scheduleNextRaf();
   }
 }
@@ -143,29 +153,38 @@ function ensureVisibilityListener(): void {
 }
 
 function cleanupVisibilityListenerIfUnused(): void {
-  if (visibilityListenerAttached && tickListeners.size === 0 && typeof document !== "undefined") {
+  if (visibilityListenerAttached && tickSubscriptions.size === 0 && typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", handleVisibilityChange);
     visibilityListenerAttached = false;
   }
 }
 
 /**
- * Subscribe to the shared module-level requestAnimationFrame second-boundary clock hub.
- * Automatically pauses when the document is hidden and notifies at most once per integer second.
+ * Subscribe to the shared module-level requestAnimationFrame clock hub.
+ * Automatically pauses when the document is hidden and notifies each subscriber at most once per
+ * phase-aligned integer effective second boundary (defaulting to monotonic seconds).
  */
-export function subscribeCountdownTick(listener: () => void): () => void {
-  tickListeners.add(listener);
-  if (lastNotifiedMonoSec === null) {
-    lastNotifiedMonoSec = Math.floor(nowMonoMsDefault() / 1000);
-  }
+export function subscribeCountdownTick(
+  listener: CountdownTickListener,
+  getEffectiveSec?: (nowMonoMs: number) => number | null,
+): () => void {
+  const initialMonoMs = nowMonoMsDefault();
+  const initialSec = getEffectiveSec
+    ? getEffectiveSec(initialMonoMs)
+    : Math.floor(initialMonoMs / 1000);
+  const sub: CountdownSubscription = {
+    listener,
+    getEffectiveSec,
+    lastNotifiedSec: initialSec,
+  };
+  tickSubscriptions.add(sub);
   ensureVisibilityListener();
   scheduleNextRaf();
 
   return () => {
-    tickListeners.delete(listener);
-    if (tickListeners.size === 0) {
+    tickSubscriptions.delete(sub);
+    if (tickSubscriptions.size === 0) {
       cancelPendingRaf();
-      lastNotifiedMonoSec = null;
       cleanupVisibilityListenerIfUnused();
     }
   };
@@ -173,9 +192,8 @@ export function subscribeCountdownTick(listener: () => void): () => void {
 
 /** Reset module-level clock hub state (intended for deterministic unit tests). */
 export function resetCountdownClockHubForTests(): void {
-  tickListeners.clear();
+  tickSubscriptions.clear();
   cancelPendingRaf();
-  lastNotifiedMonoSec = null;
   cleanupVisibilityListenerIfUnused();
 }
 

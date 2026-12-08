@@ -933,3 +933,59 @@ async def test_layouts_pane_config_payload_defaults_to_135m(tmp_path: Path) -> N
         )
         assert resp.status_code == 201
         assert resp.json()["layout"]["panes"][0]["timeframe"] == "135m"
+
+
+async def test_layouts_ensure_default_recovers_when_only_row_has_corrupt_panes_json(
+    tmp_path: Path,
+) -> None:
+    """Contract (WP3 / P1-002): When the only / top-ranked is_default=1 row (including
+    layout-4-future) has malformed panes_json = '{bad', Step B skips corrupt rows and seeds/returns
+    a valid 135m LayoutRecord without raising JSONDecodeError.
+
+    Defect caught: Step B LIMIT 1 reading corrupt top-ranked row and crashing _row_to_layout_record.
+    """
+    import json
+
+    from app.storage.sqlite_store import (
+        DEFAULT_LAYOUT_ID,
+        DEFAULT_LAYOUT_SYNC_CONFIG,
+        DEFAULT_LAYOUT_TEMPLATE_ID,
+    )
+
+    db_path = tmp_path / "corrupt_only.db"
+    store = SqliteStore(db_path)
+    store.initialize()
+    try:
+        with store._lock:
+            conn = store._ensure_conn_locked()
+            sync_cfg_json = json.dumps(dict(DEFAULT_LAYOUT_SYNC_CONFIG))
+            conn.execute(
+                """
+                INSERT INTO layouts (
+                    id, name, template_id, panes_json, sync_config_json,
+                    is_default, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    DEFAULT_LAYOUT_ID,
+                    "Corrupt Default",
+                    DEFAULT_LAYOUT_TEMPLATE_ID,
+                    "{bad",
+                    sync_cfg_json,
+                    1,
+                    1000,
+                    1000,
+                ),
+            )
+            conn.commit()
+
+        ensured = await store.ensure_default_layout()
+        assert ensured.is_default is True
+        assert len(ensured.panes) == 4
+        assert [p["timeframe"] for p in ensured.panes] == ["135m", "135m", "135m", "135m"]
+
+        marker = await store.get_user_preference(DEFAULT_TF_135M_MIGRATION_KEY)
+        assert marker is not None
+        assert marker["status"] == "skipped_invalid"
+    finally:
+        store.close()

@@ -51,6 +51,7 @@ import {
   type BarsQuality,
   type DrawingTemplateRecord,
   type DrawingUpdateInput,
+  type MarketClockMetadata,
   type OhlcvBar,
   type PaneConfig,
   type PersistedDrawingType,
@@ -104,7 +105,12 @@ import { BarCountdownPrimitive } from "./BarCountdownPrimitive";
 import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
 import { ChartSettingsDialog } from "./ChartSettingsDialog";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
-import { PaneCountdownController, subscribeCountdownTick } from "./countdownClock";
+import {
+  PaneCountdownController,
+  buildClockRank,
+  compareClockRanks,
+  subscribeCountdownTick,
+} from "./countdownClock";
 import {
   DEFAULT_CHART_SETTINGS,
   MAX_HISTORY_LOOKBACK_DAYS,
@@ -147,6 +153,7 @@ export interface ChartPaneProps {
 }
 
 const SNAPSHOT_RETRY_BACKOFF_MS = [1500, 3000, 6000] as const;
+const REOPEN_RETRY_BACKOFF_MS = [1500, 3000] as const;
 const PRICE_SCALE_MINIMUM_WIDTH = 68;
 
 const LWC_SCALE_MODE_MAP: Record<ChartScaleMode, number> = {
@@ -624,9 +631,11 @@ export function ChartPane({
   const verticalCursorPrimitiveRef = useRef<VerticalCursorLockPrimitive | null>(null);
   const verticalCursorAttachedRef = useRef(false);
   const [hasClockTick, setHasClockTick] = useState(false);
+  const [wsClockEpoch, setWsClockEpoch] = useState(0);
   const countdownPrimitiveRef = useRef<BarCountdownPrimitive | null>(null);
   const countdownAttachedRef = useRef(false);
   const countdownControllerRef = useRef<PaneCountdownController>(new PaneCountdownController());
+  const pendingWsClockRef = useRef<{ clock: MarketClockMetadata; gen: number } | null>(null);
   const reopenRetryCancelRef = useRef<(() => void) | null>(null);
   const reopenRetryAttemptRef = useRef<number>(0);
   const activeReopenKeyRef = useRef<string | null>(null);
@@ -2621,6 +2630,7 @@ export function ChartPane({
       countdownAttachedRef.current = false;
       countdownPrimitiveRef.current = null;
       lastAppliedNativeLastValueRef.current = null;
+      pendingWsClockRef.current = null;
       setHasClockTick(false);
       reopenRetryCancelRef.current?.();
       reopenRetryCancelRef.current = null;
@@ -3035,7 +3045,9 @@ export function ChartPane({
     return wsClient.onConnectionState((state) => {
       if (state === "connected") {
         countdownControllerRef.current.bumpGeneration();
+        pendingWsClockRef.current = null;
         setHasClockTick(false);
+        setWsClockEpoch((n) => n + 1);
         reopenRetryCancelRef.current?.();
         reopenRetryCancelRef.current = null;
         activeReopenKeyRef.current = null;
@@ -3176,6 +3188,7 @@ export function ChartPane({
       activeReopenKeyRef.current = null;
       reopenRetryAttemptRef.current = 0;
       countdownControllerRef.current.bumpGeneration();
+      pendingWsClockRef.current = null;
       setHasClockTick(false);
       candleSeriesRef.current?.setData([]);
       volumeSeriesRef.current?.setData([]);
@@ -3208,6 +3221,7 @@ export function ChartPane({
       activeReopenKeyRef.current = null;
       reopenRetryAttemptRef.current = 0;
       countdownControllerRef.current.bumpGeneration();
+      pendingWsClockRef.current = null;
       setHasClockTick(false);
       coordinator.abortPane(pane.pane_id);
       activeGenerationRef.current += 1;
@@ -3238,6 +3252,7 @@ export function ChartPane({
     const ticket = coordinator.beginFetch(target);
     activeGenerationRef.current = ticket.generation;
     pendingWsBarsRef.current = [];
+    pendingWsClockRef.current = null;
     bufferOverflowRef.current = false;
     setLoadStatus("loading");
 
@@ -3348,11 +3363,12 @@ export function ChartPane({
         }
         setBarsQuality(response.quality ?? null);
         setLoadStatus(`${mergedBars.length} bars`);
-        if (response.clock !== undefined && response.clock !== null) {
-          const ingestRes = countdownControllerRef.current.ingestClock(
-            response.clock,
-            capturedClockGen,
-          );
+        const bufferedWsClock = pendingWsClockRef.current;
+        pendingWsClockRef.current = null;
+        const applyIngestResult = (ingestRes: {
+          accepted: boolean;
+          shouldCancelReopenRetry: boolean;
+        }) => {
           if (ingestRes.accepted) {
             setHasClockTick(true);
           }
@@ -3362,6 +3378,19 @@ export function ChartPane({
             activeReopenKeyRef.current = null;
             reopenRetryAttemptRef.current = 0;
           }
+        };
+        if (response.clock !== undefined && response.clock !== null) {
+          applyIngestResult(
+            countdownControllerRef.current.ingestClock(response.clock, capturedClockGen),
+          );
+        }
+        if (bufferedWsClock !== null) {
+          applyIngestResult(
+            countdownControllerRef.current.ingestClock(
+              bufferedWsClock.clock,
+              bufferedWsClock.gen,
+            ),
+          );
         }
         const activeReopenKey = activeReopenKeyRef.current;
         if (
@@ -3370,9 +3399,9 @@ export function ChartPane({
           !countdownControllerRef.current.getClock()?.market_open
         ) {
           const attempt = reopenRetryAttemptRef.current;
-          if (attempt < SNAPSHOT_RETRY_BACKOFF_MS.length) {
+          if (attempt < REOPEN_RETRY_BACKOFF_MS.length) {
             reopenRetryAttemptRef.current = attempt + 1;
-            const delayMs = SNAPSHOT_RETRY_BACKOFF_MS[attempt]!;
+            const delayMs = REOPEN_RETRY_BACKOFF_MS[attempt]!;
             reopenRetryCancelRef.current?.();
             reopenRetryCancelRef.current = scheduleRetry(() => {
               reopenRetryCancelRef.current = null;
@@ -3449,9 +3478,9 @@ export function ChartPane({
           !countdownControllerRef.current.getClock()?.market_open
         ) {
           const attempt = reopenRetryAttemptRef.current;
-          if (attempt < SNAPSHOT_RETRY_BACKOFF_MS.length) {
+          if (attempt < REOPEN_RETRY_BACKOFF_MS.length) {
             reopenRetryAttemptRef.current = attempt + 1;
-            const delayMs = SNAPSHOT_RETRY_BACKOFF_MS[attempt]!;
+            const delayMs = REOPEN_RETRY_BACKOFF_MS[attempt]!;
             reopenRetryCancelRef.current?.();
             reopenRetryCancelRef.current = scheduleRetry(() => {
               reopenRetryCancelRef.current = null;
@@ -3974,6 +4003,28 @@ export function ChartPane({
     }
 
     const unsubscribeWs = wsClient.subscribe(resolvedContractId, pane.timeframe);
+    const removeSubscribedListener = wsClient.onSubscribed((msg) => {
+      if (
+        msg.contract_id.trim().toUpperCase() === resolvedContractId.toUpperCase() &&
+        msg.timeframe === pane.timeframe
+      ) {
+        setResyncNonce((n) => n + 1);
+      }
+    });
+
+    return () => {
+      removeSubscribedListener();
+      unsubscribeWs();
+    };
+  }, [canSubscribeWs, contractId, pane.timeframe, wsClient]);
+
+  useEffect(() => {
+    const resolvedContractId = contractId?.trim() ?? "";
+    if (!resolvedContractId || !canSubscribeWs) {
+      return;
+    }
+
+    const capturedClockSubGen = countdownControllerRef.current.getGeneration();
     const removeBarListener = wsClient.onBarUpdate((msg) => {
       if (!matchesWsBarTarget(msg, currentTargetRef.current)) {
         return;
@@ -3982,6 +4033,28 @@ export function ChartPane({
         const { overflowed } = appendBoundedWsBar(pendingWsBarsRef.current, msg.bar);
         if (overflowed) {
           bufferOverflowRef.current = true;
+        }
+        if (
+          !msg.is_recovered_historical &&
+          !msg.bar.is_closed &&
+          msg.clock !== undefined &&
+          msg.clock !== null
+        ) {
+          const prevBuffered = pendingWsClockRef.current;
+          if (
+            prevBuffered === null ||
+            capturedClockSubGen > prevBuffered.gen ||
+            (capturedClockSubGen === prevBuffered.gen &&
+              compareClockRanks(
+                buildClockRank(msg.clock),
+                buildClockRank(prevBuffered.clock),
+              ) > 0)
+          ) {
+            pendingWsClockRef.current = {
+              clock: msg.clock,
+              gen: capturedClockSubGen,
+            };
+          }
         }
         return;
       }
@@ -3994,7 +4067,7 @@ export function ChartPane({
       ) {
         const ingestRes = countdownControllerRef.current.ingestClock(
           msg.clock,
-          countdownControllerRef.current.getGeneration(),
+          capturedClockSubGen,
         );
         if (ingestRes.accepted) {
           setHasClockTick(true);
@@ -4008,19 +4081,9 @@ export function ChartPane({
       }
       syncCountdownPrimitive();
     });
-    const removeSubscribedListener = wsClient.onSubscribed((msg) => {
-      if (
-        msg.contract_id.trim().toUpperCase() === resolvedContractId.toUpperCase() &&
-        msg.timeframe === pane.timeframe
-      ) {
-        setResyncNonce((n) => n + 1);
-      }
-    });
 
     return () => {
       removeBarListener();
-      removeSubscribedListener();
-      unsubscribeWs();
     };
   }, [
     applyLiveBarUpdate,
@@ -4030,27 +4093,31 @@ export function ChartPane({
     pane.timeframe,
     syncCountdownPrimitive,
     wsClient,
+    wsClockEpoch,
   ]);
 
   useEffect(() => {
     if (!hasClockTick) {
       return;
     }
-    return subscribeCountdownTick(() => {
-      const controller = countdownControllerRef.current;
-      const tickResult = controller.evaluateTick();
-      if (tickResult.reopenTrigger !== null) {
-        const { reopenKey } = tickResult.reopenTrigger;
-        activeReopenKeyRef.current = reopenKey;
-        reopenRetryAttemptRef.current = 0;
-        reopenRetryCancelRef.current?.();
-        reopenRetryCancelRef.current = null;
-        setResyncNonce((n) => n + 1);
-      }
-      if (tickResult.becameClosed || controller.getClock()?.market_open) {
-        syncCountdownPrimitive();
-      }
-    });
+    return subscribeCountdownTick(
+      (nowMonoMs) => {
+        const controller = countdownControllerRef.current;
+        const tickResult = controller.evaluateTick(nowMonoMs);
+        if (tickResult.reopenTrigger !== null) {
+          const { reopenKey } = tickResult.reopenTrigger;
+          activeReopenKeyRef.current = reopenKey;
+          reopenRetryAttemptRef.current = 0;
+          reopenRetryCancelRef.current?.();
+          reopenRetryCancelRef.current = null;
+          setResyncNonce((n) => n + 1);
+        }
+        if (tickResult.becameClosed || controller.getClock()?.market_open) {
+          syncCountdownPrimitive();
+        }
+      },
+      (nowMonoMs) => countdownControllerRef.current.getEffectiveNowSec(nowMonoMs),
+    );
   }, [hasClockTick, syncCountdownPrimitive]);
 
   const histOnlyLabel = !isLiveTimeframe

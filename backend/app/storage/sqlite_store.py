@@ -2831,7 +2831,12 @@ class SqliteStore:
         )
 
     @staticmethod
-    def _insert_default_layout_locked(conn: sqlite3.Connection, now_ts: int) -> None:
+    def _insert_default_layout_locked(
+        conn: sqlite3.Connection,
+        now_ts: int,
+        *,
+        layout_id: str = DEFAULT_LAYOUT_ID,
+    ) -> None:
         panes_json = json.dumps([dict(p) for p in DEFAULT_LAYOUT_PANES])
         sync_json = json.dumps(dict(DEFAULT_LAYOUT_SYNC_CONFIG))
         conn.execute(
@@ -2842,7 +2847,7 @@ class SqliteStore:
             ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
-                DEFAULT_LAYOUT_ID,
+                layout_id,
                 DEFAULT_LAYOUT_NAME,
                 DEFAULT_LAYOUT_TEMPLATE_ID,
                 panes_json,
@@ -2957,36 +2962,78 @@ class SqliteStore:
                 self._run_default_tf_135m_migration_step_locked(conn, now_ts)
 
                 # Step B: Unconditional ensure-default path (never bypassed when marker exists).
-                row = conn.execute(
+                candidate_rows = conn.execute(
                     f"""
                     {self._LAYOUT_SELECT}
                     ORDER BY is_default DESC, created_at_utc ASC, id ASC
-                    LIMIT 1
                     """
-                ).fetchone()
-                if row is None:
-                    self._insert_default_layout_locked(conn, now_ts)
+                ).fetchall()
+                chosen_row: sqlite3.Row | None = None
+                chosen_record: LayoutRecord | None = None
+                for cand in candidate_rows:
+                    try:
+                        parsed_rec = self._row_to_layout_record(cand)
+                    except (ValueError, TypeError, AttributeError) as exc:
+                        logger.warning(
+                            "Skipping corrupt layout row %s in ensure_default_layout: %s",
+                            cand["id"],
+                            exc,
+                        )
+                        continue
+                    chosen_row = cand
+                    chosen_record = parsed_rec
+                    break
+
+                if chosen_row is None or chosen_record is None:
+                    has_default_id = (
+                        conn.execute(
+                            "SELECT 1 FROM layouts WHERE id = ?",
+                            (DEFAULT_LAYOUT_ID,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if candidate_rows:
+                        conn.execute(
+                            "UPDATE layouts SET is_default = 0, updated_at_utc = ? "
+                            "WHERE is_default != 0",
+                            (now_ts,),
+                        )
+                    seed_id = (
+                        f"{DEFAULT_LAYOUT_ID}-recovered-{uuid.uuid4().hex[:8]}"
+                        if has_default_id
+                        else DEFAULT_LAYOUT_ID
+                    )
+                    self._insert_default_layout_locked(conn, now_ts, layout_id=seed_id)
                     row = conn.execute(
                         f"{self._LAYOUT_SELECT} WHERE id = ?",
-                        (DEFAULT_LAYOUT_ID,),
+                        (seed_id,),
                     ).fetchone()
-                elif not bool(row["is_default"]):
+                    if row is None:
+                        raise RuntimeError("Failed to read default layout after seeding")
+                    chosen_record = self._row_to_layout_record(row)
+                elif not bool(chosen_row["is_default"]):
+                    conn.execute(
+                        "UPDATE layouts SET is_default = 0, updated_at_utc = ? "
+                        "WHERE is_default != 0 AND id != ?",
+                        (now_ts, str(chosen_row["id"])),
+                    )
                     conn.execute(
                         "UPDATE layouts SET is_default = 1, updated_at_utc = ? WHERE id = ?",
-                        (now_ts, str(row["id"])),
+                        (now_ts, str(chosen_row["id"])),
                     )
                     row = conn.execute(
                         f"{self._LAYOUT_SELECT} WHERE id = ?",
-                        (str(row["id"]),),
+                        (str(chosen_row["id"]),),
                     ).fetchone()
+                    if row is None:
+                        raise RuntimeError("Failed to read promoted default layout")
+                    chosen_record = self._row_to_layout_record(row)
                 conn.commit()
             except BaseException:
                 if conn.in_transaction:
                     conn.rollback()
                 raise
-            if row is None:
-                raise RuntimeError("Failed to read default layout after seeding")
-            return self._row_to_layout_record(row)
+            return chosen_record
 
     def _revert_default_tf_135m_migration_sync(self) -> bool:
         """Atomically restore original timeframes on unedited migrated layout-4-future."""

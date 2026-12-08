@@ -143,7 +143,7 @@ describe("WP1 countdownClock and BarCountdownPrimitive", () => {
     const nextOpen = 1765234800; // 18:00 ET
     const bar4Open = 1765221300; // 14:15 ET (shortened 4th 405m bar -> 17:00 ET)
 
-    // Same-ms rank: closed outranks open in BOTH arrival orders
+    // Same-ms rank Order A (closed -> open): closed outranks open
     expect(
       ctrl.ingestClock(
         {
@@ -174,6 +174,40 @@ describe("WP1 countdownClock and BarCountdownPrimitive", () => {
         1005,
       ).accepted,
     ).toBe(false);
+    expect(ctrl.getClock()?.market_open).toBe(false);
+
+    // Same-ms rank Order B (open -> closed on fresh generation): closed outranks open independently of fence
+    const gen1b = ctrl.bumpGeneration();
+    expect(
+      ctrl.ingestClock(
+        {
+          server_now_utc: sessionClose - 10,
+          server_now_ms: (sessionClose - 10) * 1000,
+          market_open: true,
+          active_bar_open_utc: bar4Open,
+          active_bar_close_utc: sessionClose,
+          session_close_utc: sessionClose,
+          next_session_open_utc: nextOpen,
+        },
+        gen1b,
+        1010,
+      ).accepted,
+    ).toBe(true);
+    expect(
+      ctrl.ingestClock(
+        {
+          server_now_utc: sessionClose - 10,
+          server_now_ms: (sessionClose - 10) * 1000,
+          market_open: false,
+          active_bar_open_utc: null,
+          active_bar_close_utc: null,
+          session_close_utc: sessionClose,
+          next_session_open_utc: nextOpen,
+        },
+        gen1b,
+        1012,
+      ).accepted,
+    ).toBe(true);
     expect(ctrl.getClock()?.market_open).toBe(false);
 
     // Bump gen (A -> B -> A) rejects stale gen1 sample
@@ -326,6 +360,61 @@ describe("WP1 countdownClock and BarCountdownPrimitive", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     expect(listener).toHaveBeenCalledTimes(2);
     expect(rafCallbacks).toHaveLength(1);
+
+    unsub();
+  });
+
+  it("triggers phase-aligned session_close_utc transition within the same monotonic second (P1-006)", () => {
+    /**
+     * Contract (WP1 / P1-006): When server_now_ms and performance.now() are out of phase
+     * (e.g. mono=100ms with 500ms left to session_close_utc), advancing to mono=650ms inside
+     * the same monotonic second 0 fires the phase-aligned callback and flips market_open=false immediately.
+     * Defect caught: Waiting up to ~999ms past session_close_utc for Math.floor(mono/1000) to increment.
+     */
+    let monoMs = 100;
+    vi.spyOn(performance, "now").mockImplementation(() => monoMs);
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    const ctrl = new PaneCountdownController();
+    const gen = ctrl.getGeneration();
+    const sessionClose = 1765231200;
+    expect(
+      ctrl.ingestClock(
+        {
+          server_now_utc: sessionClose - 1,
+          server_now_ms: (sessionClose - 1) * 1000 + 500,
+          market_open: true,
+          active_bar_open_utc: sessionClose - 900,
+          active_bar_close_utc: sessionClose,
+          session_close_utc: sessionClose,
+          next_session_open_utc: sessionClose + 3600,
+        },
+        gen,
+        100,
+      ).accepted,
+    ).toBe(true);
+
+    const onFrame = vi.fn((frameMonoMs: number) => {
+      ctrl.evaluateTick(frameMonoMs);
+    });
+    const unsub = subscribeCountdownTick(onFrame, (m) => ctrl.getEffectiveNowSec(m));
+
+    // At mono=550ms (effective ...999.95s < sessionClose): no redundant tick, still open
+    monoMs = 550;
+    rafQueue.shift()!(monoMs);
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(ctrl.getClock()?.market_open).toBe(true);
+
+    // At mono=650ms (still monotonic second 0, but effective ...200.05s >= sessionClose): flips immediately!
+    monoMs = 650;
+    rafQueue.shift()!(monoMs);
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(ctrl.getClock()?.market_open).toBe(false);
 
     unsub();
   });
