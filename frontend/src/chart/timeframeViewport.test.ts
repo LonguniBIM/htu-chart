@@ -218,9 +218,8 @@ describe("timeframeViewport", () => {
     });
     expect(htfToLtf.mode).toBe("anchored_htf_to_ltf");
     expect(htfToLtf.anchorCandleTime).toBe(bars[50]!.time);
-    const lIdx = bars.findIndex((b) => b.time === htfToLtf.leftCandleTime);
-    const rIdx = bars.findIndex((b) => b.time === htfToLtf.rightCandleTime);
-    expect(rIdx - lIdx + 1).toBe(30);
+    expect(htfToLtf.leftCandleTime).toBe(bars[36]!.time);
+    expect(htfToLtf.rightCandleTime).toBe(bars[65]!.time);
 
     // LTF -> HTF (< 20 bars) with lockedVerticalTime inside [from, to]
     const ltfToHtfLocked = computeTimeframeViewportPlan({
@@ -238,9 +237,8 @@ describe("timeframeViewport", () => {
     });
     expect(ltfToHtfLocked.mode).toBe("anchored_ltf_to_htf");
     expect(ltfToHtfLocked.anchorCandleTime).toBe(bars[41]!.time);
-    const l2 = bars.findIndex((b) => b.time === ltfToHtfLocked.leftCandleTime);
-    const r2 = bars.findIndex((b) => b.time === ltfToHtfLocked.rightCandleTime);
-    expect(r2 - l2 + 1).toBe(24);
+    expect(ltfToHtfLocked.leftCandleTime).toBe(bars[30]!.time);
+    expect(ltfToHtfLocked.rightCandleTime).toBe(bars[53]!.time);
 
     // Out-of-range lockedVerticalTime is ignored in favor of midpoint
     const ignoredLock = computeTimeframeViewportPlan({
@@ -257,6 +255,8 @@ describe("timeframeViewport", () => {
       quality: HEALTHY_QUALITY,
     });
     expect(ignoredLock.anchorCandleTime).toBe(bars[82]!.time);
+    expect(ignoredLock.leftCandleTime).toBe(bars[73]!.time);
+    expect(ignoredLock.rightCandleTime).toBe(bars[92]!.time);
   });
 
   it("attributes two-sided coverage truthfully across all 14 contract cases", () => {
@@ -516,6 +516,55 @@ describe("timeframeViewport", () => {
       "history gap",
     );
     expect(formatTimeframeCoverageNote("ok", "5m", null, rightBars, 750)).toBeNull();
+  });
+
+  it("treats provider_gap, incomplete, and truncated quality flags independently as degraded right-edge tails", () => {
+    /**
+     * Contract: Each individual quality degradation flag (provider_gap=true, is_complete=false,
+     * truncated=true) independently marks an overlapping right-edge tail as history_unavailable
+     * while leaving wholly future windows [1050, 1100] as ok.
+     * Defect caught: Degraded check accidentally requiring multiple flags simultaneously.
+     */
+    const rightBars = makeBars(700, 5, 21);
+    const degradedVariants: Array<{ label: string; quality: BarsQuality }> = [
+      { label: "provider_gap only", quality: { ...HEALTHY_QUALITY, provider_gap: true } },
+      { label: "is_complete=false only", quality: { ...HEALTHY_QUALITY, is_complete: false } },
+      { label: "truncated only", quality: { ...HEALTHY_QUALITY, truncated: true } },
+    ];
+
+    for (const variant of degradedVariants) {
+      expect(
+        resolveCoverageStatus({
+          bars: rightBars,
+          reviewedFromSec: 750,
+          reviewedToSec: 900,
+          isAtRightEdge: false,
+          responseStartSec: 700,
+          responseEndSec: 1000,
+          targetTf: "5m",
+          targetTfSec: 5,
+          historyLookbackDays: null,
+          quality: variant.quality,
+        }),
+        `${variant.label} overlapping tail`,
+      ).toBe("history_unavailable");
+
+      expect(
+        resolveCoverageStatus({
+          bars: rightBars,
+          reviewedFromSec: 1050,
+          reviewedToSec: 1100,
+          isAtRightEdge: true,
+          responseStartSec: 700,
+          responseEndSec: 1000,
+          targetTf: "5m",
+          targetTfSec: 5,
+          historyLookbackDays: null,
+          quality: variant.quality,
+        }),
+        `${variant.label} wholly future tail`,
+      ).toBe("ok");
+    }
   });
 
   it("expands Auto lookback with +2d pad and per-TF cap while keeping explicit lookback a hard ceiling", () => {

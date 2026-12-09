@@ -568,7 +568,7 @@ function buildScopeIdentity(
   liveMode: boolean,
   playbackMode: PlaybackMode,
 ): string {
-  return `${paneId}|${rootSymbol}|${contractId}|${liveMode ? 1 : 0}|${playbackMode}`;
+  return `${paneId}|${rootSymbol}|${contractId.trim().toUpperCase()}|${liveMode ? 1 : 0}|${playbackMode}`;
 }
 
 interface LastRenderedScope {
@@ -584,8 +584,8 @@ type PendingTimeframeRestore = TimeframeViewportSnapshot & {
 };
 
 type PendingInboundSync =
-  | { kind: "range"; range: VisibleTimeRange; intentRev: number }
-  | { kind: "center"; time: UTCTimestamp; intentRev: number };
+  | { kind: "range"; range: VisibleTimeRange; intentRev: number; scopeIdentity: string }
+  | { kind: "center"; time: UTCTimestamp; intentRev: number; scopeIdentity: string };
 
 type UserFocusAnchor =
   | { kind: "empty" }
@@ -1148,6 +1148,7 @@ export function ChartPane({
   const pendingWsBarsRef = useRef<OhlcvBar[]>([]);
   const bufferOverflowRef = useRef<boolean>(false);
   const lastTargetKeyRef = useRef<string>("");
+  const lastTargetScopeIdentityRef = useRef<string>("");
   const hasLoadedTargetKeyRef = useRef<string>("");
   const hasUsableBarsForTargetRef = useRef<string>("");
   const lastRenderedScopeRef = useRef<LastRenderedScope | null>(null);
@@ -1159,6 +1160,7 @@ export function ChartPane({
   const viewportOpRevRef = useRef<number>(0);
   const activeProgrammaticOpRef = useRef<ActiveProgrammaticOp | null>(null);
   const isApplyingProgrammaticRef = useRef<boolean>(false);
+  const chartInteractionLockedRef = useRef<boolean>(false);
   const panePanCandidateRef = useRef<boolean>(false);
   const snapshotRetryCountRef = useRef<number>(0);
   const retryCancelRef = useRef<(() => void) | null>(null);
@@ -1469,6 +1471,15 @@ export function ChartPane({
   const resolvedContractIdForScope = contractId?.trim() ? contractId.trim().toUpperCase() : "";
   const resolvedContractIdRef = useRef<string>(resolvedContractIdForScope);
   resolvedContractIdRef.current = resolvedContractIdForScope;
+  const currentScopeIdentity = buildScopeIdentity(
+    pane.pane_id,
+    pane.root_symbol,
+    resolvedContractIdForScope,
+    pane.live_mode,
+    pane.playback_mode,
+  );
+  const currentScopeIdentityRef = useRef<string>(currentScopeIdentity);
+  currentScopeIdentityRef.current = currentScopeIdentity;
 
   const currentReplayTarget = useMemo(
     () => ({
@@ -2329,7 +2340,13 @@ export function ChartPane({
     };
 
     const restoreChartInteraction = () => {
+      chartInteractionLockedRef.current = false;
       chart.applyOptions({ handleScroll: true, handleScale: true });
+    };
+
+    const lockChartInteraction = () => {
+      chartInteractionLockedRef.current = true;
+      chart.applyOptions({ handleScroll: false, handleScale: false });
     };
 
     const finalizeTwoPointTool = (
@@ -2431,7 +2448,7 @@ export function ChartPane({
       draftPlacementPointerIdRef.current = pointerId;
       setDraftState(nextDraft);
       syncOverlayPrimitive(nextDraft);
-      chart.applyOptions({ handleScroll: false, handleScale: false });
+      lockChartInteraction();
       try {
         if (typeof container.setPointerCapture === "function") {
           container.setPointerCapture(pointerId);
@@ -2561,7 +2578,7 @@ export function ChartPane({
           currentAnchors: targetDrawing.coordinates.anchors.map((a) => ({ ...a })),
           hasMoved: false,
         };
-        chart.applyOptions({ handleScroll: false, handleScale: false });
+        lockChartInteraction();
         try {
           if (typeof container.setPointerCapture === "function") {
             container.setPointerCapture(event.pointerId);
@@ -2642,7 +2659,7 @@ export function ChartPane({
           draftPlacementPointerIdRef.current = null;
           setDraftState(nextDraft);
           syncOverlayPrimitive(nextDraft);
-          chart.applyOptions({ handleScroll: false, handleScale: false });
+          lockChartInteraction();
           return;
         }
         if (event.detail >= 2) {
@@ -3120,8 +3137,14 @@ export function ChartPane({
       }
     };
 
-    const handleContainerWheel = () => {
-      if (barsRef.current.length === 0) {
+    const handleContainerWheel = (event: WheelEvent) => {
+      if (
+        (event.deltaX === 0 && event.deltaY === 0) ||
+        dragRef.current !== null ||
+        draftRef.current !== null ||
+        chartInteractionLockedRef.current ||
+        barsRef.current.length === 0
+      ) {
         return;
       }
       if (
@@ -3140,6 +3163,7 @@ export function ChartPane({
         useDrawingStore.getState().activeTool !== "cursor" ||
         dragRef.current !== null ||
         draftRef.current !== null ||
+        chartInteractionLockedRef.current ||
         barsRef.current.length === 0
       ) {
         if ((event.buttons & 1) === 0) {
@@ -3392,6 +3416,7 @@ export function ChartPane({
       draftPlacementPointerIdRef.current = null;
       setDraftState(null);
       syncOverlayPrimitive(null);
+      chartInteractionLockedRef.current = false;
       chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
     }
     if (activeTool !== "cursor") {
@@ -3416,6 +3441,7 @@ export function ChartPane({
     setChartSettingsOpen(false);
     setObjectTreeOpen(false);
     syncOverlayPrimitive(null);
+    chartInteractionLockedRef.current = false;
     chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
   }, [drawingScopeKey, pane.root_symbol, pane.pane_id, syncOverlayPrimitive]);
 
@@ -3728,6 +3754,7 @@ export function ChartPane({
           draftPlacementPointerIdRef.current = null;
           setDraftState(null);
           syncOverlayPrimitive(null);
+          chartInteractionLockedRef.current = false;
           chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
         }
         return;
@@ -3900,7 +3927,12 @@ export function ChartPane({
         pendingRestoreRef.current = null;
         const intentRev = ++viewportIntentRevRef.current;
         if (barsRef.current.length === 0 || hasUsableBarsForTargetRef.current === "") {
-          pendingInboundSyncRef.current = { kind: "range", range, intentRev };
+          pendingInboundSyncRef.current = {
+            kind: "range",
+            range,
+            intentRev,
+            scopeIdentity: currentScopeIdentityRef.current,
+          };
           return;
         }
         pendingInboundSyncRef.current = null;
@@ -3920,7 +3952,12 @@ export function ChartPane({
         pendingRestoreRef.current = null;
         const intentRev = ++viewportIntentRevRef.current;
         if (barsRef.current.length === 0 || hasUsableBarsForTargetRef.current === "") {
-          pendingInboundSyncRef.current = { kind: "center", time, intentRev };
+          pendingInboundSyncRef.current = {
+            kind: "center",
+            time,
+            intentRev,
+            scopeIdentity: currentScopeIdentityRef.current,
+          };
           return;
         }
         pendingInboundSyncRef.current = null;
@@ -3988,6 +4025,8 @@ export function ChartPane({
 
     if (isNewTarget) {
       lastTargetKeyRef.current = nextTargetKey;
+      const prevTargetScopeIdentity = lastTargetScopeIdentityRef.current;
+      lastTargetScopeIdentityRef.current = nextScopeIdentity;
       if (
         pendingRestoreRef.current !== null &&
         Date.now() - pendingRestoreRef.current.createdAtMs > PENDING_RESTORE_TTL_MS
@@ -4037,6 +4076,7 @@ export function ChartPane({
 
       const scopeChanged =
         !resolvedContractId ||
+        (prevTargetScopeIdentity !== "" && prevTargetScopeIdentity !== nextScopeIdentity) ||
         (prevRendered !== null && prevRendered.scopeIdentity !== nextScopeIdentity);
       if (scopeChanged) {
         pendingInboundSyncRef.current = null;
@@ -4215,9 +4255,27 @@ export function ChartPane({
         const isInitialLoadForTarget = hasLoadedTargetKeyRef.current !== nextTargetKey;
         const needsInitialViewportApply =
           isInitialLoadForTarget || hasUsableBarsForTargetRef.current !== nextTargetKey;
+        const activeInboundSync = pendingInboundSyncRef.current;
+        const hasValidPendingInbound =
+          activeInboundSync !== null &&
+          activeInboundSync.scopeIdentity === nextScopeIdentity &&
+          activeInboundSync.intentRev === viewportIntentRevRef.current;
+        const pendingActiveOp = activeProgrammaticOpRef.current;
+        const shouldPreserveActiveOp =
+          liveCursorTime === null &&
+          visibleBars.length > 0 &&
+          !needsInitialViewportApply &&
+          !hasValidPendingInbound &&
+          pendingActiveOp !== null &&
+          pendingActiveOp.intent.kind !== "fit_content" &&
+          (pendingActiveOp.intent.kind !== "user_focus" || pendingActiveOp.broadcastOnSettle);
         const prevBarsForSnapshot = barsRef.current;
         const viewportSnapshot =
-          !needsInitialViewportApply && liveCursorTime === null && visibleBars.length > 0
+          !needsInitialViewportApply &&
+          !hasValidPendingInbound &&
+          !shouldPreserveActiveOp &&
+          liveCursorTime === null &&
+          visibleBars.length > 0
             ? snapshotViewportRange(chartRef.current, prevBarsForSnapshot)
             : null;
         const candles = buildCandleSeriesData(visibleBars, chartSettingsRef.current);
@@ -4244,6 +4302,7 @@ export function ChartPane({
         renderLegendForBar(lastBar, prevClose);
 
         if (visibleBars.length === 0) {
+          hasUsableBarsForTargetRef.current = "";
           candleSeriesRef.current?.setData(candles);
           volumeSeriesRef.current?.setData(volumes);
           if (pendingRestoreRef.current !== null) {
@@ -4291,16 +4350,17 @@ export function ChartPane({
                 to: Math.min(visibleBars[visibleBars.length - 1]!.time, liveCursorTime),
               });
             }
-          } else if (needsInitialViewportApply) {
-            if (pendingInboundSyncRef.current !== null) {
-              const inbound = pendingInboundSyncRef.current;
+          } else {
+            if (activeInboundSync !== null) {
               pendingInboundSyncRef.current = null;
+            }
+            if (hasValidPendingInbound && activeInboundSync !== null) {
               pendingRestoreRef.current = null;
               setCoverageNote(null);
               const intent: ActiveViewportIntent =
-                inbound.kind === "range"
-                  ? { kind: "inbound_range", range: inbound.range }
-                  : { kind: "inbound_center", time: inbound.time };
+                activeInboundSync.kind === "range"
+                  ? { kind: "inbound_range", range: activeInboundSync.range }
+                  : { kind: "inbound_center", time: activeInboundSync.time };
               runProgrammaticVisibleRange(
                 () => {
                   candleSeriesRef.current?.setData(candles);
@@ -4310,73 +4370,92 @@ export function ChartPane({
                 intent,
                 { suppressPeer: true, broadcastOnSettle: false },
               );
-            } else if (
-              pendingRestoreRef.current !== null &&
-              pendingRestoreRef.current.scopeIdentity === nextScopeIdentity
-            ) {
-              const restoreSnap = pendingRestoreRef.current;
-              pendingRestoreRef.current = null;
-              const tsWidth =
-                typeof chartRef.current?.timeScale().width === "function"
-                  ? chartRef.current.timeScale().width()
-                  : 0;
-              const plotWidth =
-                Number.isFinite(tsWidth) && tsWidth > 0 ? tsWidth : paneBoundsRef.current.width;
-              const plan = computeTimeframeViewportPlan({
-                bars: visibleBars,
-                snapshot: restoreSnap,
-                targetTf: pane.timeframe,
-                targetTfSec: getTimeframeSeconds(pane.timeframe),
-                plotWidth,
-                responseStartSec: response.start_time,
-                responseEndSec: response.end_time,
-                historyLookbackDays: historyLookbackDaysRef.current,
-                quality: response.quality ?? null,
-              });
-              setCoverageNote(
-                formatTimeframeCoverageNote(
-                  plan.coverageStatus,
-                  pane.timeframe,
-                  historyLookbackDaysRef.current,
-                  visibleBars,
-                  restoreSnap.visibleTimeRange.from,
-                ),
-              );
+            } else if (needsInitialViewportApply) {
+              if (
+                pendingRestoreRef.current !== null &&
+                pendingRestoreRef.current.scopeIdentity === nextScopeIdentity
+              ) {
+                const restoreSnap = pendingRestoreRef.current;
+                pendingRestoreRef.current = null;
+                const tsWidth =
+                  typeof chartRef.current?.timeScale().width === "function"
+                    ? chartRef.current.timeScale().width()
+                    : 0;
+                const plotWidth =
+                  Number.isFinite(tsWidth) && tsWidth > 0 ? tsWidth : paneBoundsRef.current.width;
+                const plan = computeTimeframeViewportPlan({
+                  bars: visibleBars,
+                  snapshot: restoreSnap,
+                  targetTf: pane.timeframe,
+                  targetTfSec: getTimeframeSeconds(pane.timeframe),
+                  plotWidth,
+                  responseStartSec: response.start_time,
+                  responseEndSec: response.end_time,
+                  historyLookbackDays: historyLookbackDaysRef.current,
+                  quality: response.quality ?? null,
+                });
+                setCoverageNote(
+                  formatTimeframeCoverageNote(
+                    plan.coverageStatus,
+                    pane.timeframe,
+                    historyLookbackDaysRef.current,
+                    visibleBars,
+                    restoreSnap.visibleTimeRange.from,
+                  ),
+                );
+                runProgrammaticVisibleRange(
+                  () => {
+                    candleSeriesRef.current?.setData(candles);
+                    volumeSeriesRef.current?.setData(volumes);
+                    applyTimeframeViewportPlanToChart(chartRef.current, visibleBars, plan);
+                  },
+                  { kind: "tf_plan", plan, bars: visibleBars },
+                  { suppressPeer: true, broadcastOnSettle: true },
+                );
+              } else {
+                setCoverageNote(null);
+                runProgrammaticVisibleRange(
+                  () => {
+                    candleSeriesRef.current?.setData(candles);
+                    volumeSeriesRef.current?.setData(volumes);
+                    chartRef.current?.timeScale().fitContent();
+                  },
+                  { kind: "fit_content" },
+                  { suppressPeer: true, broadcastOnSettle: false },
+                );
+              }
+            } else if (shouldPreserveActiveOp && pendingActiveOp !== null) {
+              const preservedIntent: ActiveViewportIntent =
+                pendingActiveOp.intent.kind === "tf_plan"
+                  ? { kind: "tf_plan", plan: pendingActiveOp.intent.plan, bars: visibleBars }
+                  : pendingActiveOp.intent;
               runProgrammaticVisibleRange(
                 () => {
                   candleSeriesRef.current?.setData(candles);
                   volumeSeriesRef.current?.setData(volumes);
-                  applyTimeframeViewportPlanToChart(chartRef.current, visibleBars, plan);
+                  applyViewportIntentToChart(preservedIntent);
                 },
-                { kind: "tf_plan", plan, bars: visibleBars },
-                { suppressPeer: true, broadcastOnSettle: true },
+                preservedIntent,
+                {
+                  suppressPeer: pendingActiveOp.suppressPeer,
+                  broadcastOnSettle: pendingActiveOp.broadcastOnSettle,
+                },
               );
-            } else {
-              setCoverageNote(null);
+            } else if (viewportSnapshot !== null) {
+              const focus = captureCandleAnchoredUserFocus(chartRef.current, prevBarsForSnapshot);
               runProgrammaticVisibleRange(
                 () => {
                   candleSeriesRef.current?.setData(candles);
                   volumeSeriesRef.current?.setData(volumes);
-                  chartRef.current?.timeScale().fitContent();
+                  applyRestoredViewportRange(chartRef.current, viewportSnapshot, visibleBars);
                 },
-                { kind: "fit_content" },
+                { kind: "user_focus", focus },
                 { suppressPeer: true, broadcastOnSettle: false },
               );
+            } else {
+              candleSeriesRef.current?.setData(candles);
+              volumeSeriesRef.current?.setData(volumes);
             }
-          } else if (viewportSnapshot !== null) {
-            const focus = captureCandleAnchoredUserFocus(chartRef.current, prevBarsForSnapshot);
-            runProgrammaticVisibleRange(
-              () => {
-                candleSeriesRef.current?.setData(candles);
-                volumeSeriesRef.current?.setData(volumes);
-                applyRestoredViewportRange(chartRef.current, viewportSnapshot, visibleBars);
-              },
-              { kind: "user_focus", focus },
-              { suppressPeer: true, broadcastOnSettle: false },
-            );
-          } else {
-            candleSeriesRef.current?.setData(candles);
-            volumeSeriesRef.current?.setData(volumes);
           }
         }
 
