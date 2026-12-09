@@ -2866,4 +2866,148 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
         await upstream.aclose()
 
 
+async def test_trend_magic_mtf_replay_45m_ignores_future_15m_after_cutoff(
+    tmp_path: Path,
+) -> None:
+    """Contract: Replay MTF evaluation never probes source_tf beyond replay_cutoff_utc.
+
+    Defect caught: Unbounded end_ts=None probe detecting future 15m bars past replay_cutoff_utc
+    and skipping valid stored 45m target bars (turning an ok 45m row into no_data).
+    """
+    app, upstream, tg_client = _new_test_app(tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            start_45m = _ny_ts(2025, 1, 16, 18, 0)
+            bars_45m = _build_session_bars(start_45m, 40, "45m", tf_sec=2700, root_symbol="MES")
+            cid = "CON.F.US.MES.H26"
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "45m"),
+                bars_45m,
+                root_symbol="MES",
+            )
+
+            cursor = bars_45m[30].time
+            ctx = app.state.chart_context_service
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "45m",
+                        "live_mode": False,
+                        "playback_mode": "replay",
+                        "replay_cursor_time": cursor,
+                    }
+                ],
+            )
+            spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-replay-45m",
+                "name": "TM Replay 45m",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "atr_smoothing": "sma",
+                    "mtf_timeframes": ["45m"],
+                },
+            }
+            v = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+            p = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+            )
+            await ctx.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+                preview_token=p["preview_token"],
+            )
+
+            before_list = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            row_before = before_list["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert row_before["timeframe"] == "45m"
+            assert row_before["status"] == "ok"
+            replay_cutoff_utc = int(before_list["replay_cutoff_utc"])
+
+            # Insert a single 15m bar strictly AFTER replay_cutoff_utc (15m was empty before)
+            future_15m_time = replay_cutoff_utc + 900
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                [
+                    OHLCVBar(
+                        time=future_15m_time,
+                        open=5100.0,
+                        high=5105.0,
+                        low=5095.0,
+                        close=5102.0,
+                        volume=50.0,
+                        is_closed=True,
+                    )
+                ],
+                root_symbol="MES",
+            )
+
+            after_list = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            row_after = after_list["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert row_after == row_before
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+def test_compute_mtf_missing_bucket_count_1m_31day_gap_fast() -> None:
+    """Contract: _compute_mtf_missing_bucket_count exits on first gap in O(1) (< 50ms for 31d 1m).
+
+    Defect caught: Walking every minute of a 31-day 1m gap synchronously on the event loop (~0.79s).
+    """
+    t0 = _ny_ts(2026, 10, 1, 18, 0)
+    t1 = _ny_ts(2026, 11, 2, 18, 0)
+    bars = [
+        OHLCVBar(
+            time=t0,
+            open=5000.0,
+            high=5001.0,
+            low=4999.0,
+            close=5000.5,
+            volume=10.0,
+            is_closed=True,
+        ),
+        OHLCVBar(
+            time=t1,
+            open=5010.0,
+            high=5011.0,
+            low=5009.0,
+            close=5010.5,
+            volume=10.0,
+            is_closed=True,
+        ),
+    ]
+    t_start = time.perf_counter()
+    missing = ChartContextService._compute_mtf_missing_bucket_count(
+        bars,
+        timeframe="1m",
+        root_symbol="MES",
+        expected_closed_end_utc=t1 + 60,
+    )
+    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+    assert missing >= 1
+    assert elapsed_ms < 50.0
+
+
 

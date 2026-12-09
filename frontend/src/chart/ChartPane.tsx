@@ -667,6 +667,93 @@ function countActiveChartPaneSubscriptions(
   return count;
 }
 
+interface PendingMtfAckEntry {
+  ownerToken: symbol;
+  contractId: string;
+  timeframe: string;
+  onRefused: () => void;
+}
+
+interface ClientMtfAckTracker {
+  pending: PendingMtfAckEntry[];
+  activeRefs: number;
+  removeSubscribed: () => void;
+  removeError: () => void;
+}
+
+const mtfAckTrackersByClient = new WeakMap<MarketWsClient, ClientMtfAckTracker>();
+
+function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
+  enqueue: (entry: PendingMtfAckEntry) => void;
+  removeEntry: (entry: PendingMtfAckEntry) => void;
+  releaseOwner: (ownerToken: symbol) => void;
+} {
+  let tracker = mtfAckTrackersByClient.get(wsClient);
+  if (tracker === undefined) {
+    const pending: PendingMtfAckEntry[] = [];
+    const removeSubscribed =
+      typeof wsClient.onSubscribed === "function"
+        ? wsClient.onSubscribed((msg) => {
+            const cid = msg.contract_id.trim().toUpperCase();
+            const ackTf = msg.timeframe.trim().toLowerCase();
+            for (let i = pending.length - 1; i >= 0; i -= 1) {
+              const item = pending[i]!;
+              if (item.contractId === cid && item.timeframe === ackTf) {
+                pending.splice(i, 1);
+              }
+            }
+          })
+        : () => {};
+    const removeError =
+      typeof wsClient.onError === "function"
+        ? wsClient.onError((msg) => {
+            if (pending.length === 0) {
+              return;
+            }
+            if (!/subscription|limit|supported|enabled/i.test(msg.detail)) {
+              return;
+            }
+            const refused = pending.pop();
+            refused?.onRefused();
+          })
+        : () => {};
+    tracker = {
+      pending,
+      activeRefs: 0,
+      removeSubscribed,
+      removeError,
+    };
+    mtfAckTrackersByClient.set(wsClient, tracker);
+  }
+  tracker.activeRefs += 1;
+  const activeTracker = tracker;
+
+  return {
+    enqueue: (entry) => {
+      activeTracker.pending.push(entry);
+    },
+    removeEntry: (entry) => {
+      const idx = activeTracker.pending.indexOf(entry);
+      if (idx >= 0) {
+        activeTracker.pending.splice(idx, 1);
+      }
+    },
+    releaseOwner: (ownerToken) => {
+      for (let i = activeTracker.pending.length - 1; i >= 0; i -= 1) {
+        if (activeTracker.pending[i]!.ownerToken === ownerToken) {
+          activeTracker.pending.splice(i, 1);
+        }
+      }
+      activeTracker.activeRefs = Math.max(0, activeTracker.activeRefs - 1);
+      if (activeTracker.activeRefs === 0) {
+        activeTracker.removeSubscribed();
+        activeTracker.removeError();
+        mtfAckTrackersByClient.delete(wsClient);
+      }
+    },
+  };
+}
+
 function buildScopeIdentity(
   paneId: string,
   rootSymbol: RootSymbol,
@@ -5598,54 +5685,33 @@ export function ChartPane({
     }
 
     const activeSubs = new Map<string, () => void>();
-    const pendingAckOrder: string[] = [];
+    const ownerToken = Symbol(pane.pane_id);
+    const ackTracker = acquireClientMtfAckTracker(wsClient);
     let disposed = false;
 
-    const removeSubscribedListener =
-      typeof wsClient.onSubscribed === "function"
-        ? wsClient.onSubscribed((msg) => {
-            if (msg.contract_id.trim().toUpperCase() !== resolvedContractId) {
-              return;
-            }
-            const ackTf = msg.timeframe.trim().toLowerCase();
-            const idx = pendingAckOrder.indexOf(ackTf);
-            if (idx >= 0) {
-              pendingAckOrder.splice(idx, 1);
-            }
-          })
-        : () => {};
-
-    const removeErrorListener =
-      typeof wsClient.onError === "function"
-        ? wsClient.onError((msg) => {
-            if (disposed || pendingAckOrder.length === 0) {
-              return;
-            }
-            if (!/subscription|limit|supported|enabled/i.test(msg.detail)) {
-              return;
-            }
-            const refusedTf = pendingAckOrder.pop();
-            if (refusedTf !== undefined) {
-              const unsub = activeSubs.get(refusedTf);
-              if (unsub !== undefined) {
-                activeSubs.delete(refusedTf);
-                unsub();
-              }
-              refusedOffPaneStreamsRef.current.add(`${scopePrefix}${refusedTf}`);
-            }
-          })
-        : () => {};
-
     for (const streamTf of desiredOffPaneTfs) {
-      pendingAckOrder.push(streamTf);
+      const entry: PendingMtfAckEntry = {
+        ownerToken,
+        contractId: resolvedContractId,
+        timeframe: streamTf,
+        onRefused: () => {
+          if (disposed) {
+            return;
+          }
+          const unsub = activeSubs.get(streamTf);
+          if (unsub !== undefined) {
+            activeSubs.delete(streamTf);
+            unsub();
+          }
+          refusedOffPaneStreamsRef.current.add(`${scopePrefix}${streamTf}`);
+        },
+      };
+      ackTracker.enqueue(entry);
       try {
         const unsub = wsClient.subscribe(resolvedContractId, streamTf);
         activeSubs.set(streamTf, unsub);
       } catch {
-        const idx = pendingAckOrder.indexOf(streamTf);
-        if (idx >= 0) {
-          pendingAckOrder.splice(idx, 1);
-        }
+        ackTracker.removeEntry(entry);
         refusedOffPaneStreamsRef.current.add(`${scopePrefix}${streamTf}`);
       }
     }
@@ -5672,8 +5738,7 @@ export function ChartPane({
     return () => {
       disposed = true;
       removeBarListener();
-      removeErrorListener();
-      removeSubscribedListener();
+      ackTracker.releaseOwner(ownerToken);
       for (const unsub of activeSubs.values()) {
         unsub();
       }

@@ -3356,7 +3356,6 @@ class ChartContextService:
         if tf_sec <= 3600:
             # Sub-hourly/hourly Globex closures are >= 3600s, so consecutive aligned
             # bars spaced by tf_sec inside expected_closed_end_utc have zero missing bars.
-            missing = 0
             cur = first_bucket_open_at_or_after(eligible_bars[0].time, norm_tf)
             bar_times = sorted(present_opens)
             idx = 0
@@ -3380,23 +3379,25 @@ class ChartContextService:
                     has_open_session_in_range(b_open, b_end, root_symbol=root_symbol)
                     and b_open not in present_opens
                 ):
-                    missing += 1
+                    return 1
                 if b_end <= cur:
                     break
                 cur = first_bucket_open_at_or_after(b_end, norm_tf)
-            return missing
-        expected_opens: set[int] = set()
+            return 0
         cur = first_bucket_open_at_or_after(eligible_bars[0].time, norm_tf)
         while cur < expected_closed_end_utc:
             b_open, b_end = bucket_bounds(cur, norm_tf, root_symbol=root_symbol)
             if b_end > expected_closed_end_utc:
                 break
-            if has_open_session_in_range(b_open, b_end, root_symbol=root_symbol):
-                expected_opens.add(b_open)
+            if (
+                has_open_session_in_range(b_open, b_end, root_symbol=root_symbol)
+                and b_open not in present_opens
+            ):
+                return 1
             if b_end <= cur:
                 break
             cur = first_bucket_open_at_or_after(b_end, norm_tf)
-        return len(expected_opens - present_opens)
+        return 0
 
     async def _load_trend_magic_mtf_bars_for_tf(
         self,
@@ -3505,15 +3506,6 @@ class ChartContextService:
             source_limit = (closed_limit + 4) * source_per_target
             raw_source = await _read_closed_bars(source_key, source_limit)
             source_exists = bool(raw_source)
-            if not source_exists:
-                any_source = await self._parquet_store.read_bars(
-                    source_key,
-                    start_ts=None,
-                    end_ts=None,
-                    include_provisional=True,
-                    limit=1,
-                )
-                source_exists = bool(any_source)
 
             if source_exists:
                 used_source_key = source_key
@@ -3557,7 +3549,8 @@ class ChartContextService:
         missing_bucket_count = (
             0
             if corrupted
-            else self._compute_mtf_missing_bucket_count(
+            else await asyncio.to_thread(
+                self._compute_mtf_missing_bucket_count,
                 eligible_bars,
                 timeframe=norm_tf,
                 root_symbol=root_symbol,

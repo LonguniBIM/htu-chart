@@ -3373,6 +3373,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       );
       indicatorRevisionByPane.set(msg.pane_id, msg.context_revision);
       let shouldReloadBt7hClosed = false;
+      let shouldReloadMtfTable = false;
       set((prev) => {
         const mergedWithBt7h = preserveClosedBt7hBoxesIfEnabled(
           prev.showClosedBt7h,
@@ -3380,6 +3381,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           normalizedIndicators,
         );
         const meta = resolvePaneMtfContext(msg.pane_id, prev);
+        const tableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
         const mergedIndicators = mergeCapabilityOnlyIndicators({
           existingIndicators: prev.indicatorsByPane[msg.pane_id],
           incomingIndicators: mergedWithBt7h,
@@ -3388,10 +3390,19 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           playbackMode: meta.playbackMode,
           replayCursorTime: meta.replayCursorTime,
           mtfDemandGen: getPaneMtfDemandGen(msg.pane_id),
-          trendMagicTableVisible: useChartSettingsStore.getState().trendMagicTableVisible,
+          trendMagicTableVisible: tableVisible,
         });
         shouldReloadBt7hClosed =
           prev.showClosedBt7h && normalizedIndicators.some(mayNeedBt7hClosedReload);
+        const activeMtfInd = tableVisible
+          ? selectActiveTrendMagicTableIndicator(mergedIndicators)
+          : null;
+        const hasMtfTable =
+          activeMtfInd !== null &&
+          (activeMtfInd.outputs.tables ?? []).some(
+            (tbl) => tbl.kind === "trend_magic_mtf",
+          );
+        shouldReloadMtfTable = activeMtfInd !== null && !hasMtfTable;
         return {
           contextRevision: Math.max(prev.contextRevision, msg.context_revision),
           indicatorsByPane: {
@@ -3410,6 +3421,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       });
       if (shouldReloadBt7hClosed) {
         void get().loadPaneIndicators(msg.pane_id, { forceReload: true });
+      } else if (shouldReloadMtfTable) {
+        void get().requestPaneIndicatorsRefresh(msg.pane_id, { reason: "resync" });
       }
     },
 
@@ -3619,12 +3632,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             lastPaneLoadOutcome.set(paneId, { kind: "ok" });
             latestResult = normalizedIndicators;
           } catch (err: unknown) {
-            paneIndicatorsPendingReload.delete(paneId);
             if (
               controller.signal.aborted ||
               isAbortError(err) ||
               requestEpoch !== get().sessionEpoch
             ) {
+              paneIndicatorsPendingReload.delete(paneId);
               lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
@@ -3633,6 +3646,18 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               lastPaneLoadOutcome.set(paneId, { kind: "auth_error" });
               return null;
             }
+            if (
+              paneIndicatorsPendingReload.has(paneId) &&
+              iter + 1 < 10 &&
+              (paneScopeGen.get(paneId) ?? 0) === capturedGen &&
+              (get().hydrationGenByPane[paneId] ?? 0) === capturedHydrationGen &&
+              (capturedHydrationScopeKey === undefined ||
+                get().hydrationByPane[paneId]?.scopeKey === capturedHydrationScopeKey) &&
+              isPaneScopeReady()
+            ) {
+              continue;
+            }
+            paneIndicatorsPendingReload.delete(paneId);
             const status = err instanceof ApiError ? err.status : null;
             const message = err instanceof Error ? err.message : "Failed to load pane indicators";
             lastPaneLoadOutcome.set(paneId, { kind: "http_error", status, message });
