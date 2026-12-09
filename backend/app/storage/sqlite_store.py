@@ -10,6 +10,7 @@ import math
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -1061,7 +1062,20 @@ class SqliteStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
+            wal_deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+                    cur_mode = str(mode_row[0]).strip().lower() if mode_row else ""
+                    if cur_mode != "wal":
+                        conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and time.monotonic() < wal_deadline:
+                        time.sleep(0.02)
+                        continue
+                    raise
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 f"""
