@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
@@ -374,14 +375,18 @@ class TopstepRestClient:
         scope: CredentialRedactionScope,
     ) -> dict[str, Any]:
         max_attempts = self._settings.upstream_max_retries + 1
-        headers = {
-            "Accept": "application/json, text/plain",
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        }
+        cur_token = token
+        cur_epoch = getattr(self._auth, "auth_epoch", None)
+        auth_recovery_used = False
 
         last_exc: Exception | None = None
-        for attempt in range(max_attempts):
+        attempt = 0
+        while attempt < max_attempts:
+            headers = {
+                "Accept": "application/json, text/plain",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {cur_token}",
+            }
             try:
                 async with (
                     self._semaphore,
@@ -390,6 +395,32 @@ class TopstepRestClient:
                     raw_body = await resp.aread()
 
                 text = raw_body.decode("utf-8", errors="replace")
+                if resp.status_code == 401:
+                    if (
+                        not auth_recovery_used
+                        and hasattr(self._auth, "invalidate_token")
+                        and hasattr(self._auth, "recover_session")
+                    ):
+                        auth_recovery_used = True
+                        failed_digest = hashlib.sha256(cur_token.encode("utf-8")).hexdigest()
+                        self._auth.invalidate_token(
+                            expected_digest=failed_digest,
+                            expected_epoch=cur_epoch,
+                            reason="TopstepX REST returned HTTP 401",
+                        )
+                        cur_token = await self._auth.recover_session(
+                            failed_token_digest=failed_digest,
+                            expected_epoch=cur_epoch,
+                        )
+                        cur_epoch = getattr(self._auth, "auth_epoch", None)
+                        scope.record(cur_token)
+                        continue
+                    safe_detail = redact_secrets(text, scope.secrets())[:300]
+                    raise UpstreamHTTPError(
+                        f"Upstream client error HTTP 401: {safe_detail}",
+                        status_code=401,
+                    )
+
                 if resp.status_code >= 500:
                     last_exc = UpstreamHTTPError(
                         f"Upstream HTTP {resp.status_code}",
@@ -397,6 +428,7 @@ class TopstepRestClient:
                     )
                     if attempt + 1 < max_attempts:
                         await asyncio.sleep(0.05 * (2**attempt))
+                        attempt += 1
                         continue
                     raise last_exc
 
@@ -433,6 +465,7 @@ class TopstepRestClient:
                 last_exc = exc
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(0.05 * (2**attempt))
+                    attempt += 1
                     continue
                 if isinstance(exc, httpx.TimeoutException):
                     raise UpstreamTimeoutError("Upstream HTTP request timed out") from exc

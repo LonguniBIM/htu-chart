@@ -179,6 +179,13 @@ class Settings(BaseSettings):
     signalr_recovery_timeout_sec: float = Field(default=30.0, gt=0.0)
     signalr_reconnect_initial_delay_sec: float = Field(default=2.0, gt=0.0)
     signalr_reconnect_max_delay_sec: float = Field(default=60.0, gt=0.0)
+    signalr_replaced_reconnect_delay_sec: float = Field(default=5.0, gt=0.0)
+    signalr_replaced_max_retries: int = Field(default=3, ge=1, le=20)
+    signalr_healthy_reset_sec: float = Field(default=60.0, gt=0.0, le=3600.0)
+    signalr_429_cooldown_sec: float = Field(default=30.0, gt=0.0)
+    signalr_429_max_cooldown_sec: float = Field(default=300.0, gt=0.0)
+    signalr_429_pause_threshold_sec: float = Field(default=300.0, gt=0.0)
+    signalr_teardown_close_timeout_sec: float = Field(default=2.0, gt=0.0, le=10.0)
     signalr_ping_interval_sec: float = Field(default=15.0, gt=0.0)
     signalr_heartbeat_timeout_sec: float = Field(default=45.0, gt=0.0)
 
@@ -368,6 +375,49 @@ class Settings(BaseSettings):
             self.app_allowed_origins = [
                 o.rstrip("/").lower() for o in self.app_allowed_origins if o.strip()
             ]
+
+        return self
+
+    @model_validator(mode="after")
+    def _validate_signalr_lifecycle_settings(self) -> Settings:
+        finite_fields = (
+            ("signalr_reconnect_initial_delay_sec", self.signalr_reconnect_initial_delay_sec),
+            ("signalr_reconnect_max_delay_sec", self.signalr_reconnect_max_delay_sec),
+            ("signalr_replaced_reconnect_delay_sec", self.signalr_replaced_reconnect_delay_sec),
+            ("signalr_healthy_reset_sec", self.signalr_healthy_reset_sec),
+            ("signalr_429_cooldown_sec", self.signalr_429_cooldown_sec),
+            ("signalr_429_max_cooldown_sec", self.signalr_429_max_cooldown_sec),
+            ("signalr_429_pause_threshold_sec", self.signalr_429_pause_threshold_sec),
+            ("signalr_teardown_close_timeout_sec", self.signalr_teardown_close_timeout_sec),
+        )
+        for field_name, value in finite_fields:
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{field_name} must be a finite positive float")
+
+        if self.signalr_reconnect_initial_delay_sec > self.signalr_reconnect_max_delay_sec:
+            raise ValueError(
+                "signalr_reconnect_initial_delay_sec must be <= signalr_reconnect_max_delay_sec"
+            )
+
+        if "signalr_replaced_reconnect_delay_sec" in self.model_fields_set:
+            if self.signalr_replaced_reconnect_delay_sec > self.signalr_reconnect_max_delay_sec:
+                raise ValueError(
+                    "signalr_replaced_reconnect_delay_sec must be <= "
+                    "signalr_reconnect_max_delay_sec"
+                )
+        else:
+            self.signalr_replaced_reconnect_delay_sec = min(
+                self.signalr_replaced_reconnect_delay_sec,
+                self.signalr_reconnect_max_delay_sec,
+            )
+
+        if self.signalr_429_cooldown_sec > self.signalr_429_max_cooldown_sec:
+            raise ValueError("signalr_429_cooldown_sec must be <= signalr_429_max_cooldown_sec")
+
+        if self.signalr_429_max_cooldown_sec > self.signalr_429_pause_threshold_sec:
+            raise ValueError(
+                "signalr_429_max_cooldown_sec must be <= signalr_429_pause_threshold_sec"
+            )
 
         return self
 

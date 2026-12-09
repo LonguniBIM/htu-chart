@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -26,10 +27,11 @@ from app.security import (
 )
 from app.services.alert_service import AlertService
 from app.services.backtest_service import BacktestService
-from app.services.live_feed_service import LiveFeedService
+from app.services.live_feed_service import FeedResumeDeniedError, LiveFeedService
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
 from app.topstep.errors import (
+    AuthBackoffError,
     KeyRotationRequiredError,
     TopstepAuthError,
     UpstreamHTTPError,
@@ -198,31 +200,39 @@ async def connect_topstep(
             detail="TopstepX username and API key are required",
         )
 
-    try:
-        await topstep_auth.login(username=username, api_key=api_key, live=body.live)
-    except KeyRotationRequiredError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=redact_secrets(str(exc), (api_key, username)),
-        ) from exc
-    except TopstepAuthError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=redact_secrets(str(exc), (api_key, username)),
-        ) from exc
-    except UpstreamTimeoutError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail=redact_secrets(str(exc), (api_key, username)),
-        ) from exc
-    except UpstreamHTTPError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=redact_secrets(str(exc), (api_key, username)),
-        ) from exc
+    async with live_feed_service.lifecycle_tx_lock:
+        try:
+            await topstep_auth.login(username=username, api_key=api_key, live=body.live)
+        except KeyRotationRequiredError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=redact_secrets(str(exc), (api_key, username)),
+            ) from exc
+        except TopstepAuthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=redact_secrets(str(exc), (api_key, username)),
+            ) from exc
+        except AuthBackoffError as exc:
+            retry_after = max(1, math.ceil(exc.retry_after_sec))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=redact_secrets(str(exc), (api_key, username)),
+                headers={"Retry-After": str(retry_after)},
+            ) from exc
+        except UpstreamTimeoutError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail=redact_secrets(str(exc), (api_key, username)),
+            ) from exc
+        except UpstreamHTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=redact_secrets(str(exc), (api_key, username)),
+            ) from exc
 
-    await live_feed_service.on_auth_connected()
-    return topstep_auth.get_status()
+        await live_feed_service.on_auth_connected()
+        return topstep_auth.get_status()
 
 
 @router.post("/disconnect")
@@ -232,6 +242,29 @@ async def disconnect_topstep(
     live_feed_service: Annotated[LiveFeedService, Depends(_get_live_feed_service)],
 ) -> dict[str, Any]:
     """Clear in-memory TopstepX JWT and mark connection DISCONNECTED."""
-    await live_feed_service.on_auth_disconnected()
-    await topstep_auth.disconnect()
+    await live_feed_service.disconnect_with_auth()
     return topstep_auth.get_status()
+
+
+@router.post("/feed/resume")
+async def resume_feed(
+    _session: Annotated[SessionData, Depends(require_csrf)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    topstep_auth: Annotated[TopstepAuthService, Depends(_get_topstep_auth)],
+    live_feed_service: Annotated[LiveFeedService, Depends(_get_live_feed_service)],
+) -> dict[str, Any]:
+    """Manually resume a paused MarketHub session (available in dev and production)."""
+    secrets = (
+        *topstep_auth.active_redaction_secrets(),
+        settings.topstepx_api_key,
+        settings.app_password_hash,
+        settings.app_session_secret,
+    )
+    try:
+        return await live_feed_service.resume_feed()
+    except FeedResumeDeniedError as exc:
+        safe_msg = redact_secrets(exc.detail, secrets)
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=f"{exc.code}: {safe_msg}",
+        ) from exc

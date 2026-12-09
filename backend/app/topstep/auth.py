@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import time
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -17,10 +19,12 @@ import httpx
 from app.config import Settings
 from app.security import redact_secrets
 from app.topstep.errors import (
+    AuthBackoffError,
     KeyRotationRequiredError,
     TopstepAuthError,
     UpstreamHTTPError,
     UpstreamTimeoutError,
+    parse_retry_after_header,
 )
 
 ConnectionState = Literal["DISCONNECTED", "CONNECTED"]
@@ -81,10 +85,13 @@ class TopstepAuthService:
         settings: Settings,
         client: httpx.AsyncClient,
         semaphore: asyncio.Semaphore | None = None,
+        *,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         self._settings = settings
         self._client = client
         self._semaphore = semaphore or asyncio.Semaphore(settings.upstream_max_concurrency)
+        self._mono_clock = monotonic_clock or time.monotonic
         self._lock = asyncio.Lock()
         self._token: str | None = None
         self._session_tokens: deque[str] = deque(maxlen=8)
@@ -95,6 +102,12 @@ class TopstepAuthService:
         self._connected_at: datetime | None = None
         self._token_acquired_at: datetime | None = None
         self._token_generation: int = 0
+        self._auth_epoch: int = 0
+        self._reauth_allowed: bool = False
+        self._reauth_explicitly_disabled: bool = False
+        self._in_flight_reauth_task: asyncio.Task[str] | None = None
+        self._in_flight_reauth_epoch: int | None = None
+        self._auth_backoff_until_mono: float | None = None
         self._connection_state: ConnectionState = "DISCONNECTED"
         self._last_error: str | None = None
 
@@ -104,35 +117,173 @@ class TopstepAuthService:
         return self._token is not None
 
     @property
+    def auth_epoch(self) -> int:
+        """Monotonic epoch incremented on disconnect() and new login()."""
+        return self._auth_epoch
+
+    @property
+    def reauth_allowed(self) -> bool:
+        """Return True iff session credentials are authorized for automatic recovery."""
+        return self._reauth_allowed
+
+    @property
     def can_retry_login(self) -> bool:
         """Return True when cached session credentials remain eligible for transient re-auth."""
-        return bool(self._username and self._api_key)
+        return self._is_reauth_eligible() and bool(self._username and self._api_key)
 
-    async def retry_login(self, now: datetime | None = None) -> str:
-        """Re-authenticate using held in-memory credentials after a transient refresh failure."""
+    def _is_reauth_eligible(self) -> bool:
+        if self._reauth_allowed:
+            return True
+        return (
+            not self._reauth_explicitly_disabled
+            and self._auth_epoch == 0
+            and self._token_generation == 0
+            and bool(self._username and self._api_key)
+        )
+
+    def _on_reauth_task_done(self, task: asyncio.Task[str]) -> None:
+        if not task.cancelled():
+            with contextlib.suppress(BaseException):
+                task.exception()
+        if self._in_flight_reauth_task is task:
+            self._in_flight_reauth_task = None
+            self._in_flight_reauth_epoch = None
+
+    async def _retire_in_flight_reauth(self) -> None:
+        task = self._in_flight_reauth_task
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if self._in_flight_reauth_task is task:
+            self._in_flight_reauth_task = None
+            self._in_flight_reauth_epoch = None
+
+    def invalidate_token(
+        self,
+        *,
+        expected_digest: str | None = None,
+        expected_epoch: int | None = None,
+        reason: str = "TopstepX JWT invalidated",
+    ) -> bool:
+        """Digest- and epoch-fenced JWT invalidation without altering _reauth_allowed."""
+        if expected_epoch is not None and expected_epoch != self._auth_epoch:
+            return False
+        if self._token is None:
+            return False
+        if expected_digest is not None and self.current_token_digest != expected_digest:
+            return False
+        safe_reason = redact_secrets(reason, self.active_redaction_secrets())[:300]
+        self._clear_session_state(safe_reason, clear_credentials=False)
+        return True
+
+    async def recover_session(
+        self,
+        *,
+        now: datetime | None = None,
+        failed_token_digest: str | None = None,
+        expected_epoch: int | None = None,
+        force_refresh: bool = False,
+    ) -> str:
+        """Single-flight JWT recovery shared across Hub, Watchdog, scheduled refresh, and REST."""
+        self._enforce_key_rotation(now=now)
+        if expected_epoch is not None and expected_epoch != self._auth_epoch:
+            raise TopstepAuthError("TopstepX auth session epoch changed; recovery aborted")
+        if not self._is_reauth_eligible() or not self._username or not self._api_key:
+            raise TopstepAuthError("Cannot recover TopstepX session without active credentials")
+
+        if (
+            failed_token_digest is not None
+            and self._token is not None
+            and self.current_token_digest == failed_token_digest
+        ):
+            self.invalidate_token(
+                expected_digest=failed_token_digest,
+                expected_epoch=expected_epoch,
+                reason="TopstepX JWT rejected or logged out",
+            )
+
+        if self._token is not None and not force_refresh and not self.needs_refresh(now=now):
+            if failed_token_digest is None or self.current_token_digest != failed_token_digest:
+                self._notify_active_scopes(self._token, self._api_key)
+                return self._token
+
+        if self._auth_backoff_until_mono is not None:
+            remaining = self._auth_backoff_until_mono - self._mono_clock()
+            if remaining > 0.0:
+                raise AuthBackoffError(retry_after_sec=remaining)
+            self._auth_backoff_until_mono = None
+
+        start_epoch = self._auth_epoch
+        task = self._in_flight_reauth_task
+        if task is None or task.done() or self._in_flight_reauth_epoch != start_epoch:
+            task = asyncio.create_task(
+                self._run_single_flight_reauth(start_epoch=start_epoch, now=now),
+                name=f"topstep-reauth-epoch-{start_epoch}",
+            )
+            task.add_done_callback(self._on_reauth_task_done)
+            self._in_flight_reauth_task = task
+            self._in_flight_reauth_epoch = start_epoch
+
         try:
             return await asyncio.wait_for(
-                self._acquire_and_retry_login(now=now),
+                asyncio.shield(task),
                 timeout=self._settings.upstream_total_timeout_sec,
             )
         except TimeoutError as exc:
-            raise UpstreamTimeoutError("TopstepX login timed out") from exc
+            if self._token is not None and (force_refresh or self.needs_refresh(now=now)):
+                self._clear_session_state(
+                    "TopstepX session recovery timed out",
+                    clear_credentials=False,
+                )
+            raise UpstreamTimeoutError("TopstepX session recovery timed out") from exc
+        except asyncio.CancelledError:
+            cur_task = asyncio.current_task()
+            if cur_task is not None and cur_task.cancelling() > 0:
+                if self._token is not None and (force_refresh or self.needs_refresh(now=now)):
+                    self._clear_session_state(
+                        "TopstepX session recovery timed out",
+                        clear_credentials=False,
+                    )
+                raise
+            if not self._is_reauth_eligible() or (
+                expected_epoch is not None and self._auth_epoch != expected_epoch
+            ):
+                raise TopstepAuthError("TopstepX auth recovery was preempted") from None
+            async with self._lock:
+                if self._token is not None and self._is_reauth_eligible():
+                    return self._token
+            raise TopstepAuthError("TopstepX auth recovery was preempted") from None
 
-    async def _acquire_and_retry_login(self, now: datetime | None = None) -> str:
-        async with self._lock:
-            if self._token is not None:
+    async def _run_single_flight_reauth(
+        self,
+        *,
+        start_epoch: int,
+        now: datetime | None = None,
+    ) -> str:
+        async with asyncio.timeout(self._settings.upstream_total_timeout_sec):
+            async with self._lock:
+                if not self._is_reauth_eligible() or self._auth_epoch != start_epoch:
+                    raise TopstepAuthError("TopstepX auth recovery preempted")
+                if self._token is not None and not self.needs_refresh(now=now):
+                    self._notify_active_scopes(self._token, self._api_key)
+                    return self._token
+                if not self._username or not self._api_key:
+                    raise TopstepAuthError("Cannot retry login without active session credentials")
+                await self._login_locked(
+                    username=self._username,
+                    api_key=self._api_key,
+                    live=self._live,
+                    now=now,
+                    expected_epoch=start_epoch,
+                )
+                if self._token is None:
+                    raise TopstepAuthError("TopstepX login did not establish a session token")
                 return self._token
-            if not self._username or not self._api_key:
-                raise TopstepAuthError("Cannot retry login without active session credentials")
-            await self._login_locked(
-                username=self._username,
-                api_key=self._api_key,
-                live=self._live,
-                now=now,
-            )
-            if self._token is None:
-                raise TopstepAuthError("TopstepX login did not establish a session token")
-            return self._token
+
+    async def retry_login(self, now: datetime | None = None) -> str:
+        """Re-authenticate using held in-memory credentials via single-flight recovery."""
+        return await self.recover_session(now=now)
 
     @property
     def token_generation(self) -> int:
@@ -211,9 +362,13 @@ class TopstepAuthService:
         rotation = self.compute_key_rotation(now=now)
         if rotation.key_rotation_enforced and rotation.key_age_days is None:
             msg = "TOPSTEPX_KEY_UPDATED_AT must be configured when KEY_ROTATION_ENFORCE=true"
+            self._reauth_allowed = False
+            self._reauth_explicitly_disabled = True
             self._clear_session_state(msg)
             raise KeyRotationRequiredError(msg)
         if rotation.key_rotation_enforced and rotation.key_rotation_due:
+            self._reauth_allowed = False
+            self._reauth_explicitly_disabled = True
             self._clear_session_state("TopstepX API key rotation is due and enforced")
             raise KeyRotationRequiredError(
                 f"TopstepX API key age ({rotation.key_age_days}d) meets or exceeds "
@@ -238,6 +393,9 @@ class TopstepAuthService:
         now: datetime | None = None,
     ) -> None:
         """Authenticate with TopstepX /api/Auth/loginKey under total deadline."""
+        self._auth_epoch += 1
+        target_epoch = self._auth_epoch
+        await self._retire_in_flight_reauth()
         try:
             await asyncio.wait_for(
                 self._acquire_and_login(
@@ -245,6 +403,7 @@ class TopstepAuthService:
                     api_key=api_key,
                     live=live,
                     now=now,
+                    expected_epoch=target_epoch,
                 ),
                 timeout=self._settings.upstream_total_timeout_sec,
             )
@@ -257,9 +416,16 @@ class TopstepAuthService:
         api_key: str,
         live: bool | None = None,
         now: datetime | None = None,
+        expected_epoch: int | None = None,
     ) -> None:
         async with self._lock:
-            await self._login_locked(username=username, api_key=api_key, live=live, now=now)
+            await self._login_locked(
+                username=username,
+                api_key=api_key,
+                live=live,
+                now=now,
+                expected_epoch=expected_epoch,
+            )
 
     async def _login_locked(
         self,
@@ -267,12 +433,17 @@ class TopstepAuthService:
         api_key: str,
         live: bool | None = None,
         now: datetime | None = None,
+        expected_epoch: int | None = None,
     ) -> None:
+        if expected_epoch is not None and expected_epoch != self._auth_epoch:
+            raise TopstepAuthError("TopstepX login superseded by newer auth epoch")
         self._enforce_key_rotation(now=now)
         cleaned_user = username.strip()
         cleaned_key = api_key.strip()
         self._notify_active_scopes(cleaned_key)
         if not cleaned_user or not cleaned_key:
+            self._reauth_allowed = False
+            self._reauth_explicitly_disabled = True
             self._clear_session_state("TopstepX username and API key are required")
             raise TopstepAuthError("TopstepX username and API key are required")
 
@@ -292,7 +463,19 @@ class TopstepAuthService:
             raise
         except TopstepAuthError as exc:
             safe_msg = redact_secrets(str(exc), (cleaned_key, cleaned_user))
+            self._reauth_allowed = False
+            self._reauth_explicitly_disabled = True
             self._clear_session_state(safe_msg, clear_credentials=True)
+            raise
+        except AuthBackoffError as exc:
+            safe_msg = redact_secrets(str(exc), (cleaned_key, cleaned_user))
+            if exc.retry_after_sec > 0.0:
+                deadline = self._mono_clock() + exc.retry_after_sec
+                self._auth_backoff_until_mono = max(
+                    self._auth_backoff_until_mono or 0.0,
+                    deadline,
+                )
+            self._clear_session_state(safe_msg, clear_credentials=False)
             raise
         except UpstreamHTTPError as exc:
             safe_msg = redact_secrets(str(exc), (cleaned_key, cleaned_user))
@@ -301,8 +484,14 @@ class TopstepAuthService:
                 or exc.status_code == 429
                 or exc.status_code >= 500
             )
+            if not is_transient:
+                self._reauth_allowed = False
+                self._reauth_explicitly_disabled = True
             self._clear_session_state(safe_msg, clear_credentials=not is_transient)
             raise
+
+        if expected_epoch is not None and expected_epoch != self._auth_epoch:
+            raise TopstepAuthError("TopstepX login superseded by newer auth epoch")
 
         token = data.get("token")
         if not token or not isinstance(token, str):
@@ -310,12 +499,17 @@ class TopstepAuthService:
                 str(data.get("errorMessage") or "TopstepX login did not return a token"),
                 (cleaned_key, cleaned_user),
             )
-            self._clear_session_state(err_msg)
+            self._reauth_allowed = False
+            self._reauth_explicitly_disabled = True
+            self._clear_session_state(err_msg, clear_credentials=True)
             raise TopstepAuthError(err_msg)
 
         acquired = now or datetime.now(UTC)
         self._token = token
         self._token_generation += 1
+        self._reauth_allowed = True
+        self._reauth_explicitly_disabled = False
+        self._auth_backoff_until_mono = None
         if token not in self._session_tokens:
             self._session_tokens.append(token)
         self._notify_active_scopes(token, cleaned_key)
@@ -378,6 +572,15 @@ class TopstepAuthService:
         ):
             raw_body = await resp.aread()
         text = raw_body.decode("utf-8", errors="replace")
+        if resp.status_code == 429:
+            _, server_delay = parse_retry_after_header(resp.headers.get("Retry-After"))
+            eff_delay = (
+                server_delay
+                if server_delay is not None and server_delay > 0.0
+                else float(self._settings.signalr_429_cooldown_sec)
+            )
+            err_detail = redact_secrets(text or "HTTP 429", (api_key, username))[:300]
+            raise AuthBackoffError(err_detail, retry_after_sec=eff_delay)
         try:
             data = json.loads(text) if text else {}
         except json.JSONDecodeError as exc:
@@ -407,6 +610,17 @@ class TopstepAuthService:
             msg = data.get("errorMessage") or data.get("message") or f"HTTP {resp.status_code}"
             if resp.status_code in {401, 403}:
                 raise TopstepAuthError(redact_secrets(str(msg), (api_key, username))[:300])
+            if resp.status_code == 429:
+                _, server_delay = parse_retry_after_header(resp.headers.get("Retry-After"))
+                eff_delay = (
+                    server_delay
+                    if server_delay is not None and server_delay > 0.0
+                    else float(self._settings.signalr_429_cooldown_sec)
+                )
+                raise AuthBackoffError(
+                    redact_secrets(str(msg), (api_key, username))[:300],
+                    retry_after_sec=eff_delay,
+                )
             raise UpstreamHTTPError(
                 redact_secrets(str(msg), (api_key, username))[:300],
                 status_code=resp.status_code,
@@ -418,49 +632,26 @@ class TopstepAuthService:
         return data
 
     async def ensure_token(self, now: datetime | None = None) -> str:
-        """Return a valid JWT, refreshing automatically when token age >= jwt_refresh_hours."""
+        """Return a valid JWT, recovering or refreshing via single-flight recovery."""
         self._enforce_key_rotation(now=now)
         if self._token is None:
+            if self._is_reauth_eligible() and self._username and self._api_key:
+                return await self.recover_session(now=now)
             raise TopstepAuthError("Not connected to TopstepX")
         if self.needs_refresh(now=now):
-            try:
-                await asyncio.wait_for(
-                    self._refresh_locked(now=now),
-                    timeout=self._settings.upstream_total_timeout_sec,
-                )
-            except TimeoutError as exc:
-                raise UpstreamTimeoutError("TopstepX token refresh timed out") from exc
-        if self._token is None:
-            raise TopstepAuthError("Not connected to TopstepX")
+            return await self.recover_session(now=now, force_refresh=True)
         self._notify_active_scopes(self._token, self._api_key)
         return self._token
 
-    async def _refresh_locked(self, now: datetime | None = None) -> None:
-        async with self._lock:
-            if self._token is None:
-                raise TopstepAuthError("Not connected to TopstepX")
-            if self.needs_refresh(now=now):
-                if not self._username or not self._api_key:
-                    raise TopstepAuthError("Cannot refresh JWT without credentials")
-                await self._login_locked(
-                    username=self._username,
-                    api_key=self._api_key,
-                    live=self._live,
-                    now=now,
-                )
-
     async def disconnect(self) -> None:
-        """Clear in-memory TopstepX credentials and transition to DISCONNECTED."""
+        """Clear in-memory TopstepX credentials, retire recovery, and mark DISCONNECTED."""
+        self._auth_epoch += 1
+        self._reauth_allowed = False
+        self._reauth_explicitly_disabled = True
+        self._auth_backoff_until_mono = None
+        await self._retire_in_flight_reauth()
         async with self._lock:
-            self._notify_active_scopes(*self._session_tokens, self._token, self._api_key)
-            self._token = None
-            self._session_tokens.clear()
-            self._username = None
-            self._api_key = None
-            self._connected_at = None
-            self._token_acquired_at = None
-            self._connection_state = "DISCONNECTED"
-            self._last_error = None
+            self._clear_session_state(error_msg=None, clear_credentials=True)
 
     def active_redaction_secrets(self) -> tuple[str, ...]:
         """Return active in-memory credentials for internal redaction only."""

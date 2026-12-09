@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from app.config import Settings
 from app.engine.bar_aggregator import (
@@ -59,6 +59,7 @@ from app.storage.sqlite_store import (
 )
 from app.topstep.auth import TopstepAuthService
 from app.topstep.errors import (
+    AuthBackoffError,
     ContractNotFoundError,
     KeyRotationRequiredError,
     TopstepAuthError,
@@ -73,6 +74,7 @@ from app.topstep.signalr_hub import (
     SignalREvent,
     SignalRMalformedTickEvent,
     SignalRMarketHub,
+    SignalRTeardownEvent,
     SignalRTickEvent,
 )
 
@@ -204,6 +206,16 @@ class _StaleGenerationAbort(Exception):
     """Internal control-flow signal when a newer disconnect/recovery supersedes work."""
 
 
+class FeedResumeDeniedError(Exception):
+    """Typed barrier denial raised when manual feed resume is blocked."""
+
+    def __init__(self, status_code: int, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+
+
 @dataclass
 class _LivePersistItem:
     """Queued live persistence/broadcast item with optional in-place open-bar coalescing."""
@@ -295,6 +307,7 @@ class LiveFeedService:
             settings,
             auth_service=auth_service,
             on_event=self.handle_hub_event,
+            monotonic_clock=monotonic_clock,
         )
         # Ensure callback is attached if caller injected an external hub without on_event.
         if self._hub._on_event is None:
@@ -359,8 +372,142 @@ class LiveFeedService:
         self._auth_retry_pending = False
         self._last_auth_retry_mono: float | None = None
         self._auth_retry_delay_sec = max(0.01, settings.signalr_reconnect_initial_delay_sec)
+        self._lifecycle_tx_lock = asyncio.Lock()
         self._hub_lifecycle_lock = asyncio.Lock()
         self._coverage_write_lock = asyncio.Lock()
+        self._provider_restriction_uncertain = False
+        self._persisted_hub_paused = False
+        self._persisted_pause_reason: str | None = None
+        self._hub_restriction_loaded = False
+        self._hub_session_owner: int | None = None
+        self._hub_session_retiring: int | None = None
+        self._hub_session_last_final = 0
+        self._hub_next_session_id = 0
+        self._transport_unverified = False
+        self._last_disconnect_code: str | None = None
+        if callable(getattr(self._hub, "set_lifecycle_callbacks", None)):
+            self._hub.set_lifecycle_callbacks(
+                allocate_session=self._allocate_hub_session,
+                on_before_connect=self._on_hub_before_connect,
+                on_connect_outcome=self._on_hub_connect_outcome,
+            )
+
+    @property
+    def lifecycle_tx_lock(self) -> asyncio.Lock:
+        """Outer lifecycle transaction lock (_lifecycle_tx_lock -> _hub_lifecycle_lock -> auth)."""
+        return self._lifecycle_tx_lock
+
+    def _is_hub_blocked(self) -> bool:
+        return bool(
+            self._stopping
+            or self._transport_unverified
+            or getattr(self._hub, "transport_unverified", False)
+            or self._provider_restriction_uncertain
+            or self._persisted_hub_paused
+            or getattr(self._hub, "hub_paused", False)
+        )
+
+    async def _stop_hub_locked(self) -> None:
+        """Mark retiring owner before cancelling hub session so SignalRTeardownEvent reconciles."""
+        if self._hub_session_owner is not None and self._hub_session_retiring is None:
+            self._hub_session_retiring = self._hub_session_owner
+        await self._hub.stop()
+
+    def _allocate_hub_session(self) -> int | None:
+        if (
+            self._is_hub_blocked()
+            or self._hub_session_owner is not None
+            or self._hub_session_retiring is not None
+        ):
+            return None
+        self._hub_next_session_id += 1
+        self._hub_session_owner = self._hub_next_session_id
+        return self._hub_session_owner
+
+    async def _ensure_hub_restriction_loaded(self) -> None:
+        if self._hub_restriction_loaded:
+            return
+        self._hub_restriction_loaded = True
+        if not hasattr(self._sqlite, "load_hub_restriction_state"):
+            return
+        res = await self._sqlite.load_hub_restriction_state()
+        if res.uncertain:
+            self._provider_restriction_uncertain = True
+            self._last_error = self._redact(res.error or "Provider restriction state uncertain")
+            return
+        if res.state is not None and res.state.kind == "HOLD":
+            now_mono = self._mono_clock()
+            deadline: float | None = None
+            if res.state.duration_sec > 0:
+                deadline = now_mono + float(res.state.duration_sec)
+                self._rate_limit_cooldown_until_mono = max(
+                    self._rate_limit_cooldown_until_mono or 0.0,
+                    deadline,
+                )
+            if res.state.paused:
+                self._persisted_hub_paused = True
+                self._persisted_pause_reason = res.state.reason or "rate_limited_paused"
+            if callable(getattr(self._hub, "set_persisted_restriction", None)):
+                self._hub.set_persisted_restriction(
+                    cooldown_until_mono=deadline,
+                    paused=res.state.paused,
+                    pause_reason=self._persisted_pause_reason,
+                )
+
+    async def _on_hub_before_connect(self) -> bool:
+        await self._ensure_hub_restriction_loaded()
+        if self._is_hub_blocked():
+            return False
+        if hasattr(self._sqlite, "write_hub_restriction_state"):
+            try:
+                await self._sqlite.write_hub_restriction_state(
+                    kind="PENDING",
+                    duration_sec=0,
+                    paused=False,
+                    reason="connect_attempt",
+                )
+            except Exception as exc:
+                self._provider_restriction_uncertain = True
+                self._last_error = self._redact(
+                    f"Failed to commit PENDING hub restriction state: {exc}"
+                )
+                self._broadcast_status()
+                return False
+        return True
+
+    async def _on_hub_connect_outcome(
+        self,
+        kind: str,
+        duration_sec: float,
+        paused: bool,
+        reason: str,
+    ) -> bool:
+        now_mono = self._mono_clock()
+        if duration_sec > 0.0:
+            deadline = now_mono + float(duration_sec)
+            self._rate_limit_cooldown_until_mono = max(
+                self._rate_limit_cooldown_until_mono or 0.0,
+                deadline,
+            )
+        if paused:
+            self._persisted_hub_paused = True
+            self._persisted_pause_reason = reason or "rate_limited_paused"
+        if hasattr(self._sqlite, "write_hub_restriction_state"):
+            try:
+                await self._sqlite.write_hub_restriction_state(
+                    kind=cast(Any, kind),
+                    duration_sec=duration_sec,
+                    paused=paused,
+                    reason=self._redact(reason)[:256],
+                )
+            except Exception as exc:
+                self._provider_restriction_uncertain = True
+                self._last_error = self._redact(
+                    f"Failed to commit {kind} hub restriction state: {exc}"
+                )
+                self._broadcast_status()
+                return False
+        return True
 
     @property
     def hub(self) -> SignalRMarketHub:
@@ -551,7 +698,8 @@ class LiveFeedService:
                 and self._contracts
             ):
                 if not self._hub.is_connected:
-                    self._hub.start()
+                    if not self._is_hub_blocked():
+                        self._hub.start()
                 elif (added_or_mode_changed or removed) and not self._hub.has_pending_subscriptions:
                     await self.trigger_recovery()
             self._recompute_aggregate_state()
@@ -668,7 +816,8 @@ class LiveFeedService:
                     and self._contracts
                 ):
                     if not self._hub.is_connected:
-                        self._hub.start()
+                        if not self._is_hub_blocked():
+                            self._hub.start()
                     elif (
                         added_or_mode_changed or removed or needs_bootstrap
                     ) and not self._hub.has_pending_subscriptions:
@@ -758,7 +907,7 @@ class LiveFeedService:
                         hub_task is not None and not hub_task.done()
                     )
                     if not self._contracts and hub_active:
-                        await self._hub.stop()
+                        await self._stop_hub_locked()
                         self._feed_state = "DISCONNECTED"
                     else:
                         if (
@@ -840,7 +989,8 @@ class LiveFeedService:
 
                 if self._running and self._settings.signalr_enabled and self._auth.is_connected:
                     if not self._hub.is_connected:
-                        self._hub.start()
+                        if not self._is_hub_blocked():
+                            self._hub.start()
                     elif newly_added and not self._hub.has_pending_subscription(cid):
                         if self._is_rate_limit_cooldown_active():
                             prev_feed_state = self._feed_state
@@ -919,7 +1069,7 @@ class LiveFeedService:
             hub_task = getattr(self._hub, "_task", None)
             hub_active = self._hub.is_connected or (hub_task is not None and not hub_task.done())
             if not self._contracts and hub_active:
-                await self._hub.stop()
+                await self._stop_hub_locked()
                 self._feed_state = "DISCONNECTED"
             else:
                 self._recompute_aggregate_state()
@@ -963,6 +1113,7 @@ class LiveFeedService:
             return
         self._stopping = False
         self._running = True
+        await self._ensure_hub_restriction_loaded()
         if self._watchdog_task is None or self._watchdog_task.done():
             self._watchdog_task = asyncio.create_task(
                 self._watchdog_loop(),
@@ -972,8 +1123,11 @@ class LiveFeedService:
             self._settings.signalr_enabled
             and self._auth.is_connected
             and self._contracts
+            and not self._is_hub_blocked()
         ):
             self._hub.start()
+        elif self._provider_restriction_uncertain or self._persisted_hub_paused:
+            self._broadcast_status()
 
     def _reset_contracts_live_mode_locked(self, eff_live: bool) -> None:
         for cid, c_state in list(self._contracts.items()):
@@ -1021,7 +1175,7 @@ class LiveFeedService:
                     self._live_tick_tasks.clear()
                     self._live_persist_worker_task = None
                     self._live_persist_busy = False
-                    await self._hub.stop()
+                    await self._stop_hub_locked()
                     self._last_connected_utc = None
                     self._transition_all_contracts("DISCONNECTED")
                     if prev_scanner_ids:
@@ -1089,7 +1243,7 @@ class LiveFeedService:
                     if self._hub.is_connected or (
                         hub_task is not None and not hub_task.done()
                     ):
-                        await self._hub.stop()
+                        await self._stop_hub_locked()
                     self._feed_state = "DISCONNECTED"
                     self._broadcast_status()
                     if not self._running:
@@ -1116,7 +1270,8 @@ class LiveFeedService:
                     await self._hub.update_contracts(
                         list(self._contracts.keys()), live_mode=new_live
                     )
-                    self._hub.start()
+                    if not self._is_hub_blocked():
+                        self._hub.start()
                     self._broadcast_status()
                     return
 
@@ -1128,6 +1283,10 @@ class LiveFeedService:
                     await self._hub.update_contracts(
                         list(self._contracts.keys()), live_mode=new_live
                     )
+
+                if self._is_hub_blocked():
+                    self._broadcast_status()
+                    return
 
                 if (
                     token_changed
@@ -1145,13 +1304,134 @@ class LiveFeedService:
         """Stop active SignalR and recovery tasks when TopstepX auth disconnects."""
         await self.stop()
 
+    async def disconnect_with_auth(self) -> None:
+        """Disconnect TopstepX auth first, then stop SignalR/tasks under _lifecycle_tx_lock."""
+        async with self._lifecycle_tx_lock:
+            await self._auth.disconnect()
+            await self.on_auth_disconnected()
+
+    async def resume_feed(self) -> dict[str, Any]:
+        """Serialize manual MarketHub resume under _lifecycle_tx_lock -> _hub_lifecycle_lock."""
+        async with self._lifecycle_tx_lock:
+            async with self._hub_lifecycle_lock:
+                if self._stopping:
+                    raise FeedResumeDeniedError(
+                        409,
+                        "disconnect_in_progress",
+                        "Cannot resume MarketHub while disconnect is in progress",
+                    )
+                if self._transport_unverified or getattr(
+                    self._hub, "transport_unverified", False
+                ):
+                    raise FeedResumeDeniedError(
+                        409,
+                        "transport_teardown_unresolved",
+                        "Previous WebSocket teardown was unresolved; clean restart required",
+                    )
+                if self._provider_restriction_uncertain:
+                    raise FeedResumeDeniedError(
+                        429,
+                        "provider_restriction_uncertain",
+                        "Provider restriction state is uncertain; manual inspection required",
+                    )
+
+                hub_paused = bool(
+                    self._persisted_hub_paused or getattr(self._hub, "hub_paused", False)
+                )
+                pause_reason = (
+                    getattr(self._hub, "pause_reason", None) or self._persisted_pause_reason
+                )
+                if not hub_paused:
+                    return {
+                        "resumed": False,
+                        "reason": "not_paused",
+                        "feed_state": self._feed_state,
+                        "hub_paused": False,
+                        "pause_reason": None,
+                    }
+
+                now_mono = self._mono_clock()
+                cooldown_rem = 0.0
+                if self._rate_limit_cooldown_until_mono is not None:
+                    cooldown_rem = max(
+                        cooldown_rem, self._rate_limit_cooldown_until_mono - now_mono
+                    )
+                hub_cd = getattr(self._hub, "cooldown_remaining_sec", 0.0)
+                if isinstance(hub_cd, (int, float)):
+                    cooldown_rem = max(cooldown_rem, float(hub_cd))
+                if cooldown_rem > 0.0:
+                    raise FeedResumeDeniedError(
+                        429,
+                        "provider_cooldown_active",
+                        f"Provider cooldown active ({math.ceil(cooldown_rem)}s remaining)",
+                    )
+
+                if not self._auth.is_connected:
+                    raise FeedResumeDeniedError(
+                        409,
+                        "auth_unavailable",
+                        "TopstepX authentication is unavailable; connect before resuming feed",
+                    )
+
+                if pause_reason not in {"market_data_replaced_paused", "rate_limited_paused"}:
+                    raise FeedResumeDeniedError(
+                        409,
+                        pause_reason or "pause_ineligible",
+                        f"Pause reason {pause_reason!r} cannot be resumed manually",
+                    )
+
+                if pause_reason == "rate_limited_paused" and hasattr(
+                    self._sqlite, "write_hub_restriction_state"
+                ):
+                    try:
+                        await self._sqlite.write_hub_restriction_state(
+                            kind="HOLD",
+                            duration_sec=0,
+                            paused=False,
+                            reason="manual_resume",
+                        )
+                    except Exception as exc:
+                        self._provider_restriction_uncertain = True
+                        self._last_error = self._redact(
+                            f"Failed to commit resume HOLD state: {exc}"
+                        )
+                        self._broadcast_status()
+                        raise FeedResumeDeniedError(
+                            429,
+                            "provider_restriction_uncertain",
+                            "Failed to persist resume state cleanly",
+                        ) from exc
+
+                self._persisted_hub_paused = False
+                self._persisted_pause_reason = None
+                self._rate_limit_cooldown_until_mono = None
+                self._last_disconnect_code = None
+                if callable(getattr(self._hub, "resume", None)):
+                    self._hub.resume()
+                if (
+                    self._running
+                    and self._settings.signalr_enabled
+                    and self._contracts
+                    and not self._hub.is_connected
+                    and not self._is_hub_blocked()
+                ):
+                    self._hub.start()
+                self._broadcast_status()
+                return {
+                    "resumed": True,
+                    "reason": "resumed",
+                    "previous_pause_reason": pause_reason,
+                    "feed_state": self._feed_state,
+                    "hub_paused": False,
+                    "pause_reason": None,
+                }
+
     async def stop(self) -> None:
         """Stop SignalR, recovery tasks, and watchdog cleanly on shutdown or disconnect."""
         self._stopping = True
         self._running = False
         self._scanner_generation += 1
         self._auth_retry_pending = False
-        self._rate_limit_cooldown_until_mono = None
         self._bump_generation_and_cancel_live_tasks()
         await self._cancel_scanner_refresh_task()
         if self._watchdog_task is not None and not self._watchdog_task.done():
@@ -1171,7 +1451,7 @@ class LiveFeedService:
             for c_state in self._contracts.values():
                 c_state.subscribed_at_utc = None
             self._transition_all_contracts("DISCONNECTED")
-            await self._hub.stop()
+            await self._stop_hub_locked()
 
         for task in list(self._live_tick_tasks):
             if not task.done():
@@ -1197,14 +1477,59 @@ class LiveFeedService:
 
     def handle_hub_event(self, event: SignalREvent) -> None:
         """Handle lifecycle and tick events from SignalRMarketHub without blocking recv."""
+        if isinstance(event, SignalRTeardownEvent):
+            if event.session_id <= 0:
+                return
+            if (
+                event.session_id != self._hub_session_owner
+                or event.session_id != self._hub_session_retiring
+                or event.session_id <= self._hub_session_last_final
+            ):
+                return
+            self._hub_session_last_final = event.session_id
+            self._hub_session_owner = None
+            self._hub_session_retiring = None
+            if not event.confirmed_closed:
+                self._transport_unverified = True
+                self._persisted_hub_paused = True
+                self._persisted_pause_reason = (
+                    event.pause_reason or "transport_teardown_unresolved"
+                )
+                self._last_disconnect_code = "transport_teardown_unresolved"
+                if event.error:
+                    self._last_error = self._redact(event.error)
+            else:
+                if event.pause_reason:
+                    self._persisted_hub_paused = True
+                    self._persisted_pause_reason = event.pause_reason
+                if event.error and not self._last_error:
+                    self._last_error = self._redact(event.error)
+            self._broadcast_status()
+            return
+
         if self._stopping:
             return
+
+        if self._transport_unverified:
+            return
+
+        is_legacy_synthetic = (
+            self._hub_session_owner is None
+            and self._hub_session_last_final == 0
+            and not self._transport_unverified
+        )
+        if not is_legacy_synthetic and self._hub_session_owner is None:
+            return
+
         if isinstance(event, SignalRConnectedEvent):
+            if not is_legacy_synthetic and self._hub_session_retiring is not None:
+                return
             self._last_event_monotonic = event.connected_monotonic
             self._last_connected_utc = self._clock()
             for c_state in self._contracts.values():
                 c_state.subscribed_at_utc = None
             self._last_error = None
+            self._last_disconnect_code = None
             for cid in event.contracts:
                 self.register_contract(cid, live_mode=event.live_mode)
             self._bump_generation_and_cancel_live_tasks()
@@ -1233,11 +1558,27 @@ class LiveFeedService:
             return
 
         if isinstance(event, SignalRDisconnectedEvent):
+            if event.session_id > 0:
+                if (
+                    event.session_id != self._hub_session_owner
+                    or self._hub_session_retiring is not None
+                ):
+                    return
+                self._hub_session_retiring = self._hub_session_owner
+            elif not is_legacy_synthetic:
+                return
+
             self._last_event_monotonic = event.disconnected_monotonic
             self._last_connected_utc = None
             for c_state in self._contracts.values():
                 c_state.subscribed_at_utc = None
             self._last_error = self._redact(event.reason)
+            self._last_disconnect_code = event.code
+            if getattr(self._hub, "hub_paused", False):
+                self._persisted_hub_paused = True
+                self._persisted_pause_reason = (
+                    getattr(self._hub, "pause_reason", None) or self._persisted_pause_reason
+                )
             self._bump_generation_and_cancel_live_tasks()
             if self._recovery_task is not None and not self._recovery_task.done():
                 self._recovery_task.cancel()
@@ -4455,7 +4796,7 @@ class LiveFeedService:
                     else "TopstepX authentication invalidated"
                 )
                 self._bump_generation_and_cancel_live_tasks()
-                await self._hub.stop()
+                await self._stop_hub_locked()
                 self._transition_all_contracts("DISCONNECTED")
             return
 
@@ -4467,7 +4808,10 @@ class LiveFeedService:
                 )
                 if due_retry:
                     try:
-                        await self._auth.retry_login()
+                        if hasattr(self._auth, "recover_session"):
+                            await self._auth.recover_session()
+                        else:
+                            await self._auth.retry_login()
                         self._auth_retry_pending = False
                         self._last_auth_retry_mono = None
                         self._auth_retry_delay_sec = max(
@@ -4480,6 +4824,14 @@ class LiveFeedService:
                             self._recompute_aggregate_state()
                             self._broadcast_status()
                         return
+                    except AuthBackoffError as exc:
+                        self._last_error = self._redact(str(exc) or type(exc).__name__)
+                        self._last_auth_retry_mono = now_mono
+                        self._auth_retry_delay_sec = max(
+                            self._auth_retry_delay_sec,
+                            exc.retry_after_sec,
+                        )
+                        self._auth_retry_pending = self._auth.can_retry_login
                     except (UpstreamTimeoutError, UpstreamHTTPError) as exc:
                         self._last_error = self._redact(str(exc) or type(exc).__name__)
                         self._last_auth_retry_mono = now_mono
@@ -4499,7 +4851,7 @@ class LiveFeedService:
                     else (self._last_error or "TopstepX authentication invalidated")
                 )
                 self._bump_generation_and_cancel_live_tasks()
-                await self._hub.stop()
+                await self._stop_hub_locked()
                 self._transition_all_contracts("DISCONNECTED")
             return
 
@@ -4550,10 +4902,16 @@ class LiveFeedService:
             and self._hub.connected_token_digest != self._auth.current_token_digest
         )
         if (
-            self._feed_state == "LIVE"
-            and self._auth.is_connected
-            and self._auth.needs_refresh()
-        ) or hub_token_stale:
+            not self._is_hub_blocked()
+            and (
+                (
+                    self._feed_state == "LIVE"
+                    and self._auth.is_connected
+                    and self._auth.needs_refresh()
+                )
+                or hub_token_stale
+            )
+        ):
             try:
                 if self._auth.needs_refresh():
                     await self._auth.ensure_token()
@@ -4565,6 +4923,17 @@ class LiveFeedService:
                 self._transition_all_contracts("RECOVERING")
                 self._last_scanner_refresh_mono = None
                 await self._hub.trigger_reconnect()
+            except AuthBackoffError as exc:
+                self._last_error = self._redact(str(exc) or type(exc).__name__)
+                self._auth_retry_pending = self._auth.can_retry_login
+                self._last_auth_retry_mono = now_mono
+                self._auth_retry_delay_sec = max(
+                    self._settings.signalr_reconnect_initial_delay_sec,
+                    exc.retry_after_sec,
+                )
+                self._bump_generation_and_cancel_live_tasks()
+                await self._stop_hub_locked()
+                self._transition_all_contracts("DISCONNECTED")
             except (UpstreamTimeoutError, UpstreamHTTPError) as exc:
                 self._last_error = self._redact(str(exc) or type(exc).__name__)
                 self._auth_retry_pending = self._auth.can_retry_login
@@ -4573,13 +4942,13 @@ class LiveFeedService:
                     0.01, self._settings.signalr_reconnect_initial_delay_sec
                 )
                 self._bump_generation_and_cancel_live_tasks()
-                await self._hub.stop()
+                await self._stop_hub_locked()
                 self._transition_all_contracts("DISCONNECTED")
             except Exception as exc:
                 self._auth_retry_pending = False
                 self._last_error = self._redact(str(exc) or type(exc).__name__)
                 self._bump_generation_and_cancel_live_tasks()
-                await self._hub.stop()
+                await self._stop_hub_locked()
                 self._transition_all_contracts("DISCONNECTED")
             return
 
@@ -4685,6 +5054,35 @@ class LiveFeedService:
                     "last_135m_close_utc": c.last_135m_close_utc,
                 }
 
+        cooldown_rem = 0.0
+        now_mono = self._mono_clock()
+        if self._rate_limit_cooldown_until_mono is not None:
+            cooldown_rem = max(cooldown_rem, self._rate_limit_cooldown_until_mono - now_mono)
+        hub_cd = getattr(self._hub, "cooldown_remaining_sec", 0.0)
+        if isinstance(hub_cd, (int, float)):
+            cooldown_rem = max(cooldown_rem, float(hub_cd))
+
+        transport_unverified = bool(
+            self._transport_unverified or getattr(self._hub, "transport_unverified", False)
+        )
+        hub_paused = bool(
+            transport_unverified
+            or self._provider_restriction_uncertain
+            or self._persisted_hub_paused
+            or getattr(self._hub, "hub_paused", False)
+        )
+        if transport_unverified:
+            pause_reason: str | None = "transport_teardown_unresolved"
+        elif self._provider_restriction_uncertain:
+            pause_reason = "provider_restriction_uncertain"
+        else:
+            pause_reason = (
+                getattr(self._hub, "pause_reason", None) or self._persisted_pause_reason
+            )
+        disconnect_code = self._last_disconnect_code or getattr(
+            self._hub, "last_disconnect_code", None
+        )
+
         return {
             "feed_state": self._feed_state,
             "last_event_age_sec": last_age,
@@ -4693,6 +5091,13 @@ class LiveFeedService:
             "queue_overflow_count": self._queue_overflow_count,
             "live_alerts_enabled": self.live_alerts_enabled,
             "recovered_historical_count": self._recovered_historical_count,
+            "feed_last_error": self._redact(self._last_error) if self._last_error else None,
+            "disconnect_code": disconnect_code,
+            "cooldown_remaining_sec": round(cooldown_rem, 3),
+            "hub_paused": hub_paused,
+            "pause_reason": pause_reason,
+            "provider_restriction_uncertain": self._provider_restriction_uncertain,
+            "transport_unverified": transport_unverified,
             "contracts": contracts_summary,
             "scanner": {
                 "enabled": self._scanner_enabled,

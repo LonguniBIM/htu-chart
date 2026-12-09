@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -32,6 +33,9 @@ CoverageStatus = Literal["COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"]
 _VALID_COVERAGE_STATUSES = frozenset({"COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"})
 AlertStatus = Literal["PENDING", "DELIVERED", "EXPIRED", "FAILED"]
 _VALID_ALERT_STATUSES = frozenset({"PENDING", "DELIVERED", "EXPIRED", "FAILED"})
+HubRestrictionKind = Literal["CLEAN", "PENDING", "HOLD"]
+_VALID_HUB_RESTRICTION_KINDS = frozenset({"CLEAN", "PENDING", "HOLD"})
+HUB_RESTRICTION_MIGRATION_KEY = "migration.hub_restriction_state.v1"
 _VALID_BT7H_CASE_TYPES = frozenset(
     {
         "CASE_1_SUPER_REVERSE",
@@ -215,6 +219,26 @@ class EnqueueAlertResult:
 
     inserted: bool
     record: AlertOutboxRecord
+
+
+@dataclass(frozen=True)
+class HubRestrictionState:
+    """Durable single-row MarketHub 429/admission restriction state (BV-01)."""
+
+    kind: HubRestrictionKind
+    duration_sec: int
+    paused: bool
+    reason: str
+    updated_at_utc: int
+
+
+@dataclass(frozen=True)
+class HubRestrictionLoadResult:
+    """Startup read result for hub_restriction_state with fail-closed uncertainty flag."""
+
+    state: HubRestrictionState | None
+    uncertain: bool
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -958,16 +982,87 @@ class SqliteStore:
                 conn.rollback()
             raise
 
+    @staticmethod
+    def _ensure_hub_restriction_state_locked(conn: sqlite3.Connection) -> None:
+        """Seed CLEAN(0, 0) once on fresh DB or pre-v6.1 migration; never auto-heal deleted rows."""
+        table_exists = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'hub_restriction_state'"
+            ).fetchone()
+            is not None
+        )
+        migrated_row = conn.execute(
+            "SELECT 1 FROM user_preferences WHERE key = ?",
+            (HUB_RESTRICTION_MIGRATION_KEY,),
+        ).fetchone()
+        if table_exists or migrated_row is not None:
+            return
+
+        now_ts = int(datetime.now(UTC).timestamp())
+        conn.execute("PRAGMA synchronous = FULL")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            table_exists = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'hub_restriction_state'"
+                ).fetchone()
+                is not None
+            )
+            migrated_row = conn.execute(
+                "SELECT 1 FROM user_preferences WHERE key = ?",
+                (HUB_RESTRICTION_MIGRATION_KEY,),
+            ).fetchone()
+            if table_exists or migrated_row is not None:
+                conn.commit()
+                return
+            conn.execute(
+                """
+                CREATE TABLE hub_restriction_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    kind TEXT NOT NULL CHECK (kind IN ('CLEAN', 'PENDING', 'HOLD')),
+                    duration_sec INTEGER NOT NULL CHECK (duration_sec >= 0),
+                    paused INTEGER NOT NULL CHECK (paused IN (0, 1)),
+                    reason TEXT NOT NULL DEFAULT '',
+                    updated_at_utc INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO hub_restriction_state (
+                    id, kind, duration_sec, paused, reason, updated_at_utc
+                ) VALUES (1, 'CLEAN', 0, 0, '', ?)
+                """,
+                (now_ts,),
+            )
+            conn.execute(
+                """
+                INSERT INTO user_preferences (key, value_json, updated_at_utc)
+                VALUES (?, ?, ?)
+                """,
+                (HUB_RESTRICTION_MIGRATION_KEY, '{"seeded": true}', now_ts),
+            )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("PRAGMA synchronous = NORMAL")
+
     def _ensure_conn_locked(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(
                 f"""
                 CREATE TABLE IF NOT EXISTS datasets (
@@ -1203,6 +1298,7 @@ class SqliteStore:
             conn.commit()
             self._migrate_bt7h_tables_locked(conn)
             self._migrate_drawing_templates_locked(conn)
+            self._ensure_hub_restriction_state_locked(conn)
         except BaseException:
             conn.close()
             raise
@@ -6872,4 +6968,177 @@ class SqliteStore:
             limit=limit,
             offset=offset,
             order=order,
+        )
+
+    def _load_hub_restriction_state_sync(self) -> HubRestrictionLoadResult:
+        with self._lock:
+            try:
+                conn = self._ensure_conn_locked()
+                rows = conn.execute(
+                    """
+                    SELECT id, kind, duration_sec, paused, reason, updated_at_utc
+                    FROM hub_restriction_state
+                    """
+                ).fetchall()
+                if len(rows) != 1:
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error="Missing or duplicate hub_restriction_state row",
+                    )
+                row = rows[0]
+                row_id = row["id"]
+                if isinstance(row_id, bool) or row_id != 1:
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error=f"Invalid hub_restriction_state id: {row_id!r}",
+                    )
+                raw_kind = row["kind"]
+                if not isinstance(raw_kind, str) or raw_kind not in _VALID_HUB_RESTRICTION_KINDS:
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error=f"Invalid hub_restriction_state kind: {raw_kind!r}",
+                    )
+                raw_dur = row["duration_sec"]
+                if (
+                    isinstance(raw_dur, bool)
+                    or not isinstance(raw_dur, (int, float))
+                    or not math.isfinite(float(raw_dur))
+                    or float(raw_dur) < 0.0
+                ):
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error=f"Invalid hub_restriction_state duration_sec: {raw_dur!r}",
+                    )
+                raw_paused = row["paused"]
+                if isinstance(raw_paused, bool) or raw_paused not in (0, 1):
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error=f"Invalid hub_restriction_state paused flag: {raw_paused!r}",
+                    )
+                raw_reason = row["reason"]
+                if not isinstance(raw_reason, str):
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error="Invalid hub_restriction_state reason type",
+                    )
+                raw_updated = row["updated_at_utc"]
+                if isinstance(raw_updated, bool) or not isinstance(raw_updated, int):
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error="Invalid hub_restriction_state updated_at_utc",
+                    )
+
+                eff_dur = int(math.ceil(float(raw_dur)))
+                state = HubRestrictionState(
+                    kind=cast(HubRestrictionKind, raw_kind),
+                    duration_sec=eff_dur,
+                    paused=bool(raw_paused),
+                    reason=raw_reason,
+                    updated_at_utc=raw_updated,
+                )
+                if raw_kind == "PENDING":
+                    return HubRestrictionLoadResult(
+                        state=state,
+                        uncertain=True,
+                        error="Unfinished PENDING hub restriction state on startup",
+                    )
+                if raw_kind == "CLEAN" and (eff_dur != 0 or state.paused):
+                    return HubRestrictionLoadResult(
+                        state=None,
+                        uncertain=True,
+                        error="Corrupt CLEAN hub_restriction_state values",
+                    )
+                return HubRestrictionLoadResult(state=state, uncertain=False, error=None)
+            except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+                return HubRestrictionLoadResult(
+                    state=None,
+                    uncertain=True,
+                    error=f"Unreadable hub_restriction_state: {exc}",
+                )
+
+    async def load_hub_restriction_state(self) -> HubRestrictionLoadResult:
+        """Load persisted hub_restriction_state safely, failing closed on corruption/PENDING."""
+        return await asyncio.to_thread(self._load_hub_restriction_state_sync)
+
+    def _write_hub_restriction_state_sync(
+        self,
+        *,
+        kind: HubRestrictionKind,
+        duration_sec: float | int = 0,
+        paused: bool = False,
+        reason: str = "",
+    ) -> HubRestrictionState:
+        if kind not in _VALID_HUB_RESTRICTION_KINDS:
+            raise ValueError(f"Unsupported hub_restriction_state kind: {kind!r}")
+        if (
+            isinstance(duration_sec, bool)
+            or not isinstance(duration_sec, (int, float))
+            or not math.isfinite(float(duration_sec))
+            or float(duration_sec) < 0.0
+        ):
+            raise ValueError(f"duration_sec must be a finite non-negative number: {duration_sec!r}")
+        eff_dur = int(math.ceil(float(duration_sec)))
+        _validate_sqlite_int64(eff_dur, "duration_sec")
+        eff_paused = bool(paused)
+        eff_reason = str(reason or "")[:256]
+        now_ts = self._now_utc()
+
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            conn.execute("PRAGMA synchronous = FULL")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO hub_restriction_state (
+                        id, kind, duration_sec, paused, reason, updated_at_utc
+                    ) VALUES (1, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        kind = excluded.kind,
+                        duration_sec = excluded.duration_sec,
+                        paused = excluded.paused,
+                        reason = excluded.reason,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (kind, eff_dur, int(eff_paused), eff_reason, now_ts),
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("PRAGMA synchronous = NORMAL")
+
+        return HubRestrictionState(
+            kind=kind,
+            duration_sec=eff_dur,
+            paused=eff_paused,
+            reason=eff_reason,
+            updated_at_utc=now_ts,
+        )
+
+    async def write_hub_restriction_state(
+        self,
+        *,
+        kind: HubRestrictionKind,
+        duration_sec: float | int = 0,
+        paused: bool = False,
+        reason: str = "",
+    ) -> HubRestrictionState:
+        """Persist hub_restriction_state durably with PRAGMA synchronous=FULL + BEGIN IMMEDIATE."""
+        return await asyncio.to_thread(
+            self._write_hub_restriction_state_sync,
+            kind=kind,
+            duration_sec=duration_sec,
+            paused=paused,
+            reason=reason,
         )

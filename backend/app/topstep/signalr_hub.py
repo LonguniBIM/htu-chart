@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import math
+import secrets
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -18,10 +19,13 @@ from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import websockets
+import websockets.exceptions
+from websockets.protocol import State as WsProtocolState
 
 from app.config import Settings, validate_market_hub_url
 from app.security import SecretRedactionFilter, redact_secrets
 from app.topstep.auth import TopstepAuthService
+from app.topstep.errors import parse_retry_after_header
 
 logger = logging.getLogger("topstep_chart.signalr")
 
@@ -75,6 +79,37 @@ class SignalRDisconnectedEvent:
     reason: str
     will_reconnect: bool
     disconnected_monotonic: float
+    session_id: int = 0
+    code: str = "transport_error"
+    was_connected: bool = True
+
+
+@dataclass(frozen=True)
+class SignalRTeardownEvent:
+    """Authoritative terminal teardown event emitted once per allocated transport owner."""
+
+    session_id: int
+    confirmed_closed: bool
+    pause_reason: str | None = None
+    error: str | None = None
+    occurred_monotonic: float = 0.0
+
+
+@dataclass(frozen=True)
+class CloseOutcome:
+    """Result of verifying terminal transport closure."""
+
+    confirmed_closed: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class _LifecycleSignal:
+    """Classified MarketHub terminal lifecycle signal across all 4 protocol phases."""
+
+    code: str
+    reason: str
+    invalidate_jwt: bool
 
 
 @dataclass(frozen=True)
@@ -114,12 +149,92 @@ class SignalRErrorEvent:
 SignalREvent = (
     SignalRConnectedEvent
     | SignalRDisconnectedEvent
+    | SignalRTeardownEvent
     | SignalRTickEvent
     | SignalRMalformedTickEvent
     | SignalRErrorEvent
 )
 EventCallback = Callable[[SignalREvent], Awaitable[None] | None]
 QueueOverflowCallback = Callable[[SignalREvent, int], Awaitable[None] | None]
+AllocateSessionCallback = Callable[[], int | None]
+BeforeConnectCallback = Callable[[], Awaitable[bool] | bool]
+ConnectOutcomeCallback = Callable[[str, float, bool, str], Awaitable[bool] | bool]
+
+
+def _extract_http_429_retry_after(exc: BaseException) -> tuple[bool, bool, float | None]:
+    """Detect WebSocket HTTP 429 and parse RFC 9110 Retry-After if present."""
+    headers: Any = None
+    is_429 = False
+    if isinstance(exc, websockets.exceptions.InvalidStatus):
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) == 429:
+            is_429 = True
+            headers = getattr(resp, "headers", None)
+    elif getattr(exc, "status_code", None) == 429:
+        is_429 = True
+        headers = getattr(exc, "headers", None)
+        if headers is None:
+            resp = getattr(exc, "response", None)
+            headers = getattr(resp, "headers", None) if resp is not None else None
+
+    if not is_429:
+        return False, False, None
+
+    raw_retry_after: str | None = None
+    if headers is not None and hasattr(headers, "get"):
+        val = headers.get("Retry-After")
+        if val is None:
+            val = headers.get("retry-after")
+        if val is not None:
+            raw_retry_after = str(val)
+
+    valid, delay = parse_retry_after_header(raw_retry_after)
+    return True, valid, delay
+
+
+def _is_market_data_session_replaced_result(result: Any) -> bool:
+    """Return True iff completion result encodes documented MarketDataSessionReplaced = 4."""
+    if isinstance(result, int) and not isinstance(result, bool):
+        return result == 4
+    if isinstance(result, str):
+        return result.strip().lower() == "marketdatasessionreplaced"
+    if isinstance(result, Mapping):
+        if result.get("success") is True:
+            return False
+        for key in ("errorCode", "code"):
+            val = result.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val == 4:
+                return True
+            if isinstance(val, str) and val.strip().lower() == "marketdatasessionreplaced":
+                return True
+    return False
+
+
+def _is_normal_completion_result(result: Any) -> bool:
+    """Return True iff tracked subscription completion result indicates clean success."""
+    if result is None:
+        return True
+    if isinstance(result, bool):
+        return result is True
+    if isinstance(result, int):
+        return result == 0
+    if isinstance(result, Mapping):
+        return result.get("success") is True
+    return False
+
+
+def _is_terminal_ws_closed(ws: SignalRWebSocketTransport) -> bool | None:
+    """Return True/False when ws exposes websockets State, or None for minimal mocks."""
+    state = getattr(ws, "state", None)
+    if state is None:
+        proto = getattr(ws, "protocol", None)
+        state = getattr(proto, "state", None) if proto is not None else None
+    if state is not None:
+        return state == WsProtocolState.CLOSED
+    closed_attr = getattr(ws, "closed", None)
+    if closed_attr is not None:
+        return bool(closed_attr)
+    return None
 
 
 def _validate_market_hub_url(url: str) -> str:
@@ -476,6 +591,10 @@ class SignalRMarketHub:
         ping_interval_sec: float | None = None,
         heartbeat_timeout_sec: float | None = None,
         connect_timeout_sec: float | None = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        allocate_session: AllocateSessionCallback | None = None,
+        on_before_connect: BeforeConnectCallback | None = None,
+        on_connect_outcome: ConnectOutcomeCallback | None = None,
     ) -> None:
         self._settings = settings
         self._base_url = _validate_market_hub_url(settings.topstepx_rtc_url)
@@ -488,6 +607,10 @@ class SignalRMarketHub:
         self._on_queue_overflow = on_queue_overflow
         self._queue_overflow_count = 0
         self._pending_overflow_error = False
+        self._mono_clock = monotonic_clock
+        self._allocate_session = allocate_session
+        self._on_before_connect = on_before_connect
+        self._on_connect_outcome = on_connect_outcome
 
         self._contracts: list[str] = self._normalize_contracts(contracts)
         if live_mode is not None:
@@ -533,6 +656,18 @@ class SignalRMarketHub:
         self._task: asyncio.Task[None] | None = None
         self._active_session_task: asyncio.Task[None] | None = None
         self._session_generation = 0
+        self._standalone_session_seq = 0
+        self._consecutive_replaced_count = 0
+        self._consecutive_429_count = 0
+        self._replacement_cooldown_until_mono: float | None = None
+        self._rate_limit_cooldown_until_mono: float | None = None
+        self._hub_paused = False
+        self._pause_reason: str | None = None
+        self._transport_unverified = False
+        self._last_disconnect_code: str | None = None
+        self._last_error: str | None = None
+        self._session_connected_mono: float | None = None
+        self._session_received_valid_tick = False
         self._reconnect_now_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._recent_tokens: deque[str] = deque(maxlen=4)
@@ -545,6 +680,86 @@ class SignalRMarketHub:
             flt for flt in self._ws_logger.filters if not isinstance(flt, SecretRedactionFilter)
         ]
         self._ws_logger.addFilter(SecretRedactionFilter(self._collect_secrets))
+
+    def set_lifecycle_callbacks(
+        self,
+        *,
+        allocate_session: AllocateSessionCallback | None = None,
+        on_before_connect: BeforeConnectCallback | None = None,
+        on_connect_outcome: ConnectOutcomeCallback | None = None,
+    ) -> None:
+        """Wire BV-01/BV-02 admission and persistence callbacks without storage coupling."""
+        self._allocate_session = allocate_session
+        self._on_before_connect = on_before_connect
+        self._on_connect_outcome = on_connect_outcome
+
+    @property
+    def hub_paused(self) -> bool:
+        """Return True when the hub is paused awaiting manual resume or clean restart."""
+        return self._hub_paused
+
+    @property
+    def pause_reason(self) -> str | None:
+        """Return current pause reason if hub_paused is True."""
+        return self._pause_reason
+
+    @property
+    def transport_unverified(self) -> bool:
+        """Return True when a transport failed verified terminal closure."""
+        return self._transport_unverified
+
+    @property
+    def last_disconnect_code(self) -> str | None:
+        """Return typed disconnect code of the latest disconnect event."""
+        return self._last_disconnect_code
+
+    @property
+    def consecutive_replaced_count(self) -> int:
+        """Return count of consecutive MarketDataReplaced events since last healthy reset."""
+        return self._consecutive_replaced_count
+
+    @property
+    def cooldown_remaining_sec(self) -> float:
+        """Return remaining active provider/replacement cooldown seconds (>= 0.0)."""
+        now_mono = self._mono_clock()
+        rem = 0.0
+        for deadline in (
+            self._replacement_cooldown_until_mono,
+            self._rate_limit_cooldown_until_mono,
+        ):
+            if deadline is not None:
+                rem = max(rem, deadline - now_mono)
+        return rem
+
+    def set_persisted_restriction(
+        self,
+        *,
+        cooldown_until_mono: float | None = None,
+        paused: bool = False,
+        pause_reason: str | None = None,
+    ) -> None:
+        """Apply conservative BV-01 startup restriction without shortening active deadlines."""
+        if cooldown_until_mono is not None:
+            self._rate_limit_cooldown_until_mono = max(
+                self._rate_limit_cooldown_until_mono or 0.0,
+                cooldown_until_mono,
+            )
+        if paused:
+            self._hub_paused = True
+            self._pause_reason = pause_reason or self._pause_reason or "rate_limited_paused"
+
+    def resume(self) -> bool:
+        """Explicit operator resume from an eligible pause (never clears unverified teardown)."""
+        if self._transport_unverified or not self._hub_paused:
+            return False
+        self._hub_paused = False
+        self._pause_reason = None
+        self._consecutive_replaced_count = 0
+        self._consecutive_429_count = 0
+        self._replacement_cooldown_until_mono = None
+        self._rate_limit_cooldown_until_mono = None
+        self._reconnect_now_event.set()
+        return True
 
     @staticmethod
     def _normalize_contracts(contracts: Sequence[str]) -> list[str]:
@@ -667,7 +882,12 @@ class SignalRMarketHub:
         overflow_err = self._make_overflow_error()
         if isinstance(
             dropped_event,
-            (SignalRConnectedEvent, SignalRDisconnectedEvent, SignalRErrorEvent),
+            (
+                SignalRConnectedEvent,
+                SignalRDisconnectedEvent,
+                SignalRTeardownEvent,
+                SignalRErrorEvent,
+            ),
         ):
             tail_event: SignalREvent = dropped_event
         else:
@@ -685,7 +905,12 @@ class SignalRMarketHub:
                         for idx, ev in enumerate(items)
                         if not isinstance(
                             ev,
-                            (SignalRConnectedEvent, SignalRDisconnectedEvent, SignalRErrorEvent),
+                            (
+                                SignalRConnectedEvent,
+                                SignalRDisconnectedEvent,
+                                SignalRTeardownEvent,
+                                SignalRErrorEvent,
+                            ),
                         )
                     ),
                     None,
@@ -704,7 +929,8 @@ class SignalRMarketHub:
                 items.pop(evict_idx)
 
             if len(items) >= maxsize and isinstance(
-                dropped_event, (SignalRDisconnectedEvent, SignalRConnectedEvent)
+                dropped_event,
+                (SignalRDisconnectedEvent, SignalRConnectedEvent),
             ):
                 items.pop(0)
             if len(items) < maxsize:
@@ -879,13 +1105,12 @@ class SignalRMarketHub:
                 await self.trigger_reconnect()
 
     async def trigger_reconnect(self) -> None:
-        """Force an immediate reconnect cycle (e.g. on JWT refresh)."""
+        """Force an immediate reconnect cycle (never clearing pause or shortening cooldown)."""
+        if self._hub_paused or self._transport_unverified:
+            return
         self._session_generation += 1
-        self._reconnect_now_event.set()
-        ws = self._ws
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(ws.close(), timeout=1.0)
+        if self.cooldown_remaining_sec <= 0.0:
+            self._reconnect_now_event.set()
         session_task = self._active_session_task
         if session_task is not None and not session_task.done():
             session_task.cancel()
@@ -893,26 +1118,24 @@ class SignalRMarketHub:
                 await session_task
 
     def start(self) -> asyncio.Task[None]:
-        """Start the background SignalR Market Hub loop if not already running."""
+        """Start the background SignalR Market Hub loop if not already running or paused."""
         if self._task is not None and not self._task.done():
             return self._task
         self._stopping = False
+        if self._hub_paused or self._transport_unverified:
+            return asyncio.create_task(asyncio.sleep(0), name="signalr-paused-noop")
         self._task = asyncio.create_task(self.run(), name="signalr-market-hub")
         return self._task
 
     async def stop(self) -> None:
-        """Stop the background loop and close the active WebSocket cleanly."""
+        """Stop the background loop and await single-owner transport teardown."""
         self._stopping = True
         self._session_generation += 1
         self._reconnect_now_event.set()
-        ws = self._ws
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(ws.close(), timeout=1.0)
         session_task = self._active_session_task
         if session_task is not None and not session_task.done():
             session_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await session_task
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -924,16 +1147,54 @@ class SignalRMarketHub:
         self._connected = False
         self._stopping = False
 
-    async def _close_ws(self, ws: SignalRWebSocketTransport | None) -> None:
-        if ws is not None:
+    async def _close_transport(self, ws: SignalRWebSocketTransport | None) -> CloseOutcome:
+        """Verify terminal closure (State.CLOSED or clean mock close), aborting on timeout."""
+        if ws is None:
+            return CloseOutcome(confirmed_closed=True, error=None)
+        close_timeout = self._settings.signalr_teardown_close_timeout_sec
+        close_err: str | None = None
+        try:
+            await asyncio.wait_for(ws.close(), timeout=close_timeout)
+        except TimeoutError:
+            close_err = f"WebSocket close timed out after {close_timeout:.2f}s"
+        except Exception as exc:
+            close_err = self._redact(str(exc) or type(exc).__name__)
+
+        terminal_closed = _is_terminal_ws_closed(ws)
+        if close_err is None and terminal_closed is not False:
+            return CloseOutcome(confirmed_closed=True, error=None)
+
+        if close_err is None and terminal_closed is False:
+            close_err = "WebSocket did not reach terminal State.CLOSED after close()"
+
+        transport = getattr(ws, "transport", None)
+        if transport is not None and callable(getattr(transport, "abort", None)):
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(ws.close(), timeout=1.0)
+                transport.abort()
+            wait_closed = getattr(ws, "wait_closed", None)
+            if callable(wait_closed):
+                with contextlib.suppress(Exception, TimeoutError):
+                    await asyncio.wait_for(wait_closed(), timeout=0.25)
+            else:
+                abort_deadline = self._mono_clock() + 0.25
+                while self._mono_clock() < abort_deadline:
+                    if _is_terminal_ws_closed(ws) is True:
+                        break
+                    await asyncio.sleep(0.01)
+
+        if _is_terminal_ws_closed(ws) is True:
+            return CloseOutcome(confirmed_closed=True, error=None)
+
+        return CloseOutcome(
+            confirmed_closed=False,
+            error=close_err or "Transport failed to reach terminal State.CLOSED",
+        )
 
     async def _heartbeat_loop(self, ws: SignalRWebSocketTransport) -> None:
         check_interval = max(0.05, min(self._ping_interval, self._heartbeat_timeout / 2.0))
         while not self._stopping:
             await asyncio.sleep(check_interval)
-            now_mono = time.monotonic()
+            now_mono = self._mono_clock()
             last_mono = self._last_event_monotonic
             if last_mono is not None and (now_mono - last_mono) > self._heartbeat_timeout:
                 raise TimeoutError(
@@ -964,7 +1225,9 @@ class SignalRMarketHub:
                     fut.cancel()
         self._pending_ack_futures.clear()
 
-    def _handle_completion_frame(self, frame: Mapping[str, Any], token: str | None) -> None:
+    def _handle_completion_frame(
+        self, frame: Mapping[str, Any], token: str | None
+    ) -> _LifecycleSignal | None:
         inv_id = frame.get("invocationId")
         inv_key = str(inv_id) if inv_id is not None else None
         sub_info = self._pending_subscriptions.pop(inv_key, None) if inv_key else None
@@ -981,8 +1244,36 @@ class SignalRMarketHub:
             if fut is not None and not fut.done():
                 fut.set_exception(rej_exc)
             raise rej_exc
+
+        if sub_info is not None and sub_info[0] in {
+            "SubscribeContractQuotes",
+            "SubscribeContractTrades",
+        }:
+            result = frame.get("result")
+            if _is_market_data_session_replaced_result(result):
+                sig_exc = ConnectionError(
+                    f"SignalR subscription replaced ({sub_info[0]}({sub_info[1]}))"
+                )
+                if fut is not None and not fut.done():
+                    fut.set_exception(sig_exc)
+                return _LifecycleSignal(
+                    code="market_data_replaced",
+                    reason=f"MarketDataSessionReplaced on {sub_info[0]}({sub_info[1]})",
+                    invalidate_jwt=False,
+                )
+            if not _is_normal_completion_result(result):
+                safe_res = self._redact(str(result), token)[:200]
+                rej_exc = ConnectionError(
+                    f"Unexpected SignalR completion result ({sub_info[0]}({sub_info[1]})): "
+                    f"{safe_res}"
+                )
+                if fut is not None and not fut.done():
+                    fut.set_exception(rej_exc)
+                raise rej_exc
+
         if fut is not None and not fut.done():
             fut.set_result(None)
+        return None
 
     def _build_frame_events(
         self,
@@ -1019,30 +1310,301 @@ class SignalRMarketHub:
         recv_mono: float,
         token: str | None,
         live_mode: bool | None = None,
-    ) -> None:
-        for evt in self._build_frame_events(
+    ) -> list[SignalRTickEvent | SignalRMalformedTickEvent]:
+        events = self._build_frame_events(
             frame, recv_mono=recv_mono, token=token, live_mode=live_mode
-        ):
+        )
+        for evt in events:
             await self._emit(evt)
+        return events
+
+    def _classify_frame(
+        self,
+        frame: Mapping[str, Any],
+        *,
+        recv_mono: float,
+        token: str | None,
+        live_mode: bool,
+    ) -> tuple[_LifecycleSignal | None, list[SignalRTickEvent | SignalRMalformedTickEvent]]:
+        """Unified 4-phase SignalR MarketHub frame classifier (DR-001)."""
+        msg_type = frame.get("type")
+        if msg_type == 6:
+            return None, []
+        if msg_type == 3:
+            sig = self._handle_completion_frame(frame, token)
+            return sig, []
+        if msg_type == 7:
+            err_detail = frame.get("error") or "Server sent SignalR close frame"
+            return (
+                _LifecycleSignal(
+                    code="server_close",
+                    reason=self._redact(str(err_detail), token),
+                    invalidate_jwt=False,
+                ),
+                [],
+            )
+        if msg_type == 1:
+            target = str(frame.get("target") or "").strip()
+            target_lower = target.lower()
+            if target_lower == "gatewaymarketdatareplaced":
+                args = frame.get("arguments")
+                detail = (
+                    str(args[0])
+                    if isinstance(args, list) and args and args[0] is not None
+                    else "GatewayMarketDataReplaced"
+                )
+                return (
+                    _LifecycleSignal(
+                        code="market_data_replaced",
+                        reason=self._redact(detail, token),
+                        invalidate_jwt=False,
+                    ),
+                    [],
+                )
+            if target_lower == "gatewaylogout":
+                args = frame.get("arguments")
+                detail = (
+                    str(args[0])
+                    if isinstance(args, list) and args and args[0] is not None
+                    else "GatewayLogout"
+                )
+                return (
+                    _LifecycleSignal(
+                        code="session_revoked",
+                        reason=self._redact(detail, token),
+                        invalidate_jwt=True,
+                    ),
+                    [],
+                )
+        return None, self._build_frame_events(
+            frame, recv_mono=recv_mono, token=token, live_mode=live_mode
+        )
+
+    def _buffer_pre_connect_events(
+        self,
+        frame_events: Sequence[SignalRTickEvent | SignalRMalformedTickEvent],
+        *,
+        pre_connect_events: deque[SignalREvent],
+        pre_connect_cap: int,
+        overflow_buckets: set[tuple[str, int]],
+    ) -> int:
+        overflow_inc = 0
+        for pre_evt in frame_events:
+            if len(pre_connect_events) >= pre_connect_cap:
+                overflow_inc += 1
+                if isinstance(pre_evt, SignalRTickEvent):
+                    overflow_buckets.add((pre_evt.contract_id, int(pre_evt.timestamp_utc_sec)))
+                elif isinstance(pre_evt, SignalRMalformedTickEvent) and pre_evt.contract_id:
+                    ts_val = (
+                        pre_evt.bar_time if pre_evt.bar_time is not None else int(time.time())
+                    )
+                    overflow_buckets.add((pre_evt.contract_id, ts_val))
+                continue
+            pre_connect_events.append(pre_evt)
+        return overflow_inc
+
+    def _allocate_session_id(self) -> int | None:
+        if self._allocate_session is not None:
+            return self._allocate_session()
+        if self._stopping or self._transport_unverified or self._hub_paused:
+            return None
+        self._standalone_session_seq += 1
+        return self._standalone_session_seq
+
+    async def _invoke_before_connect(self) -> bool:
+        if self._on_before_connect is None:
+            return True
+        res = self._on_before_connect()
+        if inspect.isawaitable(res):
+            return bool(await res)
+        return bool(res)
+
+    async def _invoke_connect_outcome(
+        self,
+        kind: str,
+        duration_sec: float,
+        paused: bool,
+        reason: str,
+    ) -> bool:
+        if self._on_connect_outcome is None:
+            return True
+        res = self._on_connect_outcome(kind, duration_sec, paused, reason)
+        if inspect.isawaitable(res):
+            return bool(await res)
+        return bool(res)
+
+    def _maybe_reset_healthy_replacement_count(self) -> None:
+        if (
+            self._connected
+            and self._session_received_valid_tick
+            and self._session_connected_mono is not None
+            and (self._mono_clock() - self._session_connected_mono)
+            >= self._settings.signalr_healthy_reset_sec
+        ):
+            self._consecutive_replaced_count = 0
+
+    def _record_tick_activity(self, evt: SignalREvent) -> None:
+        if (
+            isinstance(evt, SignalRTickEvent)
+            and evt.contract_id in self._contracts
+            and evt.live_mode == self._live_mode
+        ):
+            self._session_received_valid_tick = True
+            self._maybe_reset_healthy_replacement_count()
+
+    def _apply_lifecycle_signal(
+        self,
+        sig: _LifecycleSignal,
+        *,
+        token_digest: str | None,
+        token_epoch: int | None,
+    ) -> None:
+        self._last_disconnect_code = sig.code
+        self._last_error = sig.reason
+        if sig.invalidate_jwt:
+            if self._auth_service is not None:
+                self._auth_service.invalidate_token(
+                    expected_digest=token_digest,
+                    expected_epoch=token_epoch,
+                    reason=sig.reason,
+                )
+            self._connected_token_digest = None
+
+        if sig.code == "market_data_replaced":
+            self._maybe_reset_healthy_replacement_count()
+            self._consecutive_replaced_count += 1
+            if self._consecutive_replaced_count > self._settings.signalr_replaced_max_retries:
+                self._hub_paused = True
+                self._pause_reason = "market_data_replaced_paused"
+            else:
+                base = min(
+                    self._max_delay,
+                    self._settings.signalr_replaced_reconnect_delay_sec
+                    * (2 ** (self._consecutive_replaced_count - 1)),
+                )
+                jitter_factor = 1.0 + (secrets.randbelow(201) / 1000.0)
+                delay = min(self._max_delay, base * jitter_factor)
+                deadline = self._mono_clock() + delay
+                self._replacement_cooldown_until_mono = max(
+                    self._replacement_cooldown_until_mono or 0.0,
+                    deadline,
+                )
+
+    def _apply_429_policy(
+        self,
+        *,
+        retry_after_valid: bool,
+        retry_after_sec: float | None,
+    ) -> tuple[float, bool]:
+        self._consecutive_429_count += 1
+        local_base = min(
+            self._settings.signalr_429_max_cooldown_sec,
+            self._settings.signalr_429_cooldown_sec * (2 ** (self._consecutive_429_count - 1)),
+        )
+        jitter_factor = 1.0 + (secrets.randbelow(201) / 1000.0)
+        local_delay = min(
+            self._settings.signalr_429_max_cooldown_sec,
+            local_base * jitter_factor,
+        )
+        paused = False
+        if retry_after_valid and retry_after_sec is not None:
+            if retry_after_sec > self._settings.signalr_429_pause_threshold_sec:
+                cooldown_sec = retry_after_sec
+                paused = True
+                self._hub_paused = True
+                self._pause_reason = "rate_limited_paused"
+            elif retry_after_sec == 0.0:
+                cooldown_sec = min(
+                    self._settings.signalr_429_cooldown_sec,
+                    max(1.0, self._initial_delay),
+                )
+            else:
+                cooldown_sec = retry_after_sec
+        else:
+            cooldown_sec = local_delay
+
+        deadline = self._mono_clock() + cooldown_sec
+        self._rate_limit_cooldown_until_mono = max(
+            self._rate_limit_cooldown_until_mono or 0.0,
+            deadline,
+        )
+        self._last_disconnect_code = "rate_limited_paused" if paused else "rate_limited"
+        return cooldown_sec, paused
+
+    async def _await_shielded(self, coro: Awaitable[Any]) -> Any:
+        task = asyncio.ensure_future(coro)
+        cancelled: asyncio.CancelledError | None = None
+        result: Any = None
+        while True:
+            try:
+                result = await asyncio.shield(task)
+                break
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+                if task.done():
+                    break
+        if cancelled is not None:
+            if not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
+            raise cancelled
+        return result
 
     async def _run_single_session(self, session_gen: int | None = None) -> None:
+        if self._stopping or self._transport_unverified or self._hub_paused:
+            return
+        session_id = self._allocate_session_id()
+        if session_id is None or session_id <= 0:
+            return
+
         token: str | None = None
+        token_digest: str | None = None
+        token_epoch: int | None = None
         ws: SignalRWebSocketTransport | None = None
         heartbeat_task: asyncio.Task[None] | None = None
         disconnect_reason = "Connection closed"
+        disconnect_code = "transport_error"
+        handshake_confirmed = False
+        will_reconnect_override: bool | None = None
         eff_gen = self._session_generation if session_gen is None else session_gen
 
         try:
+            try:
+                admitted = await self._invoke_before_connect()
+            except Exception as exc:
+                admitted = False
+                disconnect_reason = self._redact(str(exc) or type(exc).__name__)
+            if not admitted:
+                self._hub_paused = True
+                self._pause_reason = self._pause_reason or "provider_restriction_uncertain"
+                disconnect_code = self._pause_reason
+                disconnect_reason = (
+                    disconnect_reason
+                    if disconnect_reason != "Connection closed"
+                    else "Provider restriction admission refused"
+                )
+                will_reconnect_override = False
+                return
+
             session_live = (
                 self._auth_service.live if self._auth_service is not None else self._live_mode
             )
+            token_epoch = (
+                self._auth_service.auth_epoch if self._auth_service is not None else None
+            )
             token = await asyncio.wait_for(self._get_token(), timeout=self._connect_timeout)
+            if self._auth_service is not None:
+                token_epoch = self._auth_service.auth_epoch
+                session_live = self._auth_service.live
             if eff_gen != self._session_generation or self._stopping:
                 raise asyncio.CancelledError
             if token:
                 self._recent_tokens.append(token)
-                self._connected_token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                self._connected_token_digest = token_digest
             else:
+                token_digest = None
                 self._connected_token_digest = None
             if self._auth_service is not None:
                 self._live_mode = session_live
@@ -1065,24 +1627,59 @@ class SignalRMarketHub:
             if handshake_frames[0].get("error"):
                 raise ConnectionError(f"SignalR handshake error: {handshake_frames[0]['error']}")
 
+            handshake_confirmed = True
+            self._consecutive_429_count = 0
+            clean_ok = await self._invoke_connect_outcome("CLEAN", 0.0, False, "")
+            if not clean_ok:
+                self._hub_paused = True
+                self._pause_reason = "provider_restriction_uncertain"
+                disconnect_code = "provider_restriction_uncertain"
+                disconnect_reason = "Failed to commit CLEAN hub restriction state"
+                will_reconnect_override = False
+                return
+
             self._clear_pending_subscriptions()
             self._subscribed_contracts.clear()
-            now_mono = time.monotonic()
+            now_mono = self._mono_clock()
             self._last_event_monotonic = now_mono
 
-            await self._sync_session_subscriptions(ws)
-
-            ack_timeout = min(self._connect_timeout, self._heartbeat_timeout)
-            deadline_mono = time.monotonic() + ack_timeout
             pre_connect_cap = max(1, self._settings.signalr_recovery_queue_maxsize)
             pre_connect_events: deque[SignalREvent] = deque(maxlen=pre_connect_cap)
             pre_connect_overflow = 0
             overflow_buckets: set[tuple[str, int]] = set()
+
+            for trailing_frame in handshake_frames[1:]:
+                sig, frame_events = self._classify_frame(
+                    trailing_frame,
+                    recv_mono=now_mono,
+                    token=token,
+                    live_mode=session_live,
+                )
+                if sig is not None:
+                    self._apply_lifecycle_signal(
+                        sig,
+                        token_digest=token_digest,
+                        token_epoch=token_epoch,
+                    )
+                    disconnect_code = sig.code
+                    disconnect_reason = sig.reason
+                    return
+                pre_connect_overflow += self._buffer_pre_connect_events(
+                    frame_events,
+                    pre_connect_events=pre_connect_events,
+                    pre_connect_cap=pre_connect_cap,
+                    overflow_buckets=overflow_buckets,
+                )
+
+            await self._sync_session_subscriptions(ws)
+
+            ack_timeout = min(self._connect_timeout, self._heartbeat_timeout)
+            deadline_mono = self._mono_clock() + ack_timeout
             while self._pending_subscriptions or set(self._contracts) != self._subscribed_contracts:
                 if set(self._contracts) != self._subscribed_contracts:
                     await self._sync_session_subscriptions(ws)
                     continue
-                remaining = deadline_mono - time.monotonic()
+                remaining = deadline_mono - self._mono_clock()
                 if remaining <= 0:
                     pending_desc = ", ".join(
                         f"{tgt}({cid})" for tgt, cid, _ts in self._pending_subscriptions.values()
@@ -1092,54 +1689,49 @@ class SignalRMarketHub:
                         f"waiting for: {pending_desc}"
                     )
                 raw_msg = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                recv_mono = time.monotonic()
+                recv_mono = self._mono_clock()
                 self._last_event_monotonic = recv_mono
                 for frame in parse_market_hub_frames(raw_msg):
-                    msg_type = frame.get("type")
-                    if msg_type == 6:
-                        continue
-                    if msg_type == 3:
-                        self._handle_completion_frame(frame, token)
-                        continue
-                    if msg_type == 7:
-                        err_detail = frame.get("error") or "Server sent SignalR close frame"
-                        disconnect_reason = self._redact(str(err_detail), token)
-                        return
-                    frame_events = self._build_frame_events(
-                        frame, recv_mono=recv_mono, token=token, live_mode=session_live
+                    sig, frame_events = self._classify_frame(
+                        frame,
+                        recv_mono=recv_mono,
+                        token=token,
+                        live_mode=session_live,
                     )
-                    for pre_evt in frame_events:
-                        if len(pre_connect_events) >= pre_connect_cap:
-                            pre_connect_overflow += 1
-                            if isinstance(pre_evt, SignalRTickEvent):
-                                overflow_buckets.add(
-                                    (pre_evt.contract_id, int(pre_evt.timestamp_utc_sec))
-                                )
-                            elif (
-                                isinstance(pre_evt, SignalRMalformedTickEvent)
-                                and pre_evt.contract_id
-                            ):
-                                ts_val = (
-                                    pre_evt.bar_time
-                                    if pre_evt.bar_time is not None
-                                    else int(time.time())
-                                )
-                                overflow_buckets.add((pre_evt.contract_id, ts_val))
-                            continue
-                        pre_connect_events.append(pre_evt)
+                    if sig is not None:
+                        self._apply_lifecycle_signal(
+                            sig,
+                            token_digest=token_digest,
+                            token_epoch=token_epoch,
+                        )
+                        disconnect_code = sig.code
+                        disconnect_reason = sig.reason
+                        return
+                    pre_connect_overflow += self._buffer_pre_connect_events(
+                        frame_events,
+                        pre_connect_events=pre_connect_events,
+                        pre_connect_cap=pre_connect_cap,
+                        overflow_buckets=overflow_buckets,
+                    )
+
+            if self._stopping or eff_gen != self._session_generation:
+                raise asyncio.CancelledError
 
             self._connected = True
             self._session_connected_and_subscribed = True
+            self._session_connected_mono = self._mono_clock()
+            self._session_received_valid_tick = False
             await self._emit(
                 SignalRConnectedEvent(
                     contracts=tuple(self._contracts),
                     live_mode=session_live,
-                    connected_monotonic=time.monotonic(),
+                    connected_monotonic=self._session_connected_mono,
                     pre_connect_overflow_count=pre_connect_overflow,
                     pre_connect_overflow_buckets=tuple(sorted(overflow_buckets)),
                 )
             )
             for pre_evt in pre_connect_events:
+                self._record_tick_activity(pre_evt)
                 await self._emit(pre_evt)
 
             heartbeat_task = asyncio.create_task(self._heartbeat_loop(ws))
@@ -1149,7 +1741,7 @@ class SignalRMarketHub:
                     oldest_sent = min(
                         sent_ts for _t, _c, sent_ts in self._pending_subscriptions.values()
                     )
-                    ack_wait_timeout = max(0.0, ack_timeout - (time.monotonic() - oldest_sent))
+                    ack_wait_timeout = max(0.0, ack_timeout - (self._mono_clock() - oldest_sent))
                     if ack_wait_timeout <= 0.0:
                         pending_desc = ", ".join(
                             f"{tgt}({cid})"
@@ -1179,7 +1771,7 @@ class SignalRMarketHub:
                         recv_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await recv_task
-                    now_mono = time.monotonic()
+                    now_mono = self._mono_clock()
                     last_mono = self._last_event_monotonic
                     if (
                         last_mono is not None
@@ -1213,32 +1805,75 @@ class SignalRMarketHub:
                     break
 
                 raw_msg = recv_task.result()
-                recv_mono = time.monotonic()
+                recv_mono = self._mono_clock()
                 self._last_event_monotonic = recv_mono
                 frames = parse_market_hub_frames(raw_msg)
                 for frame in frames:
-                    msg_type = frame.get("type")
-                    if msg_type == 6:
-                        continue
-                    if msg_type == 3:
-                        self._handle_completion_frame(frame, token)
-                        continue
-                    if msg_type == 7:
-                        err_detail = frame.get("error") or "Server sent SignalR close frame"
-                        disconnect_reason = self._redact(str(err_detail), token)
-                        return
-                    await self._emit_frame_events(
-                        frame, recv_mono=recv_mono, token=token, live_mode=session_live
+                    sig, frame_events = self._classify_frame(
+                        frame,
+                        recv_mono=recv_mono,
+                        token=token,
+                        live_mode=session_live,
                     )
+                    if sig is not None:
+                        self._apply_lifecycle_signal(
+                            sig,
+                            token_digest=token_digest,
+                            token_epoch=token_epoch,
+                        )
+                        disconnect_code = sig.code
+                        disconnect_reason = sig.reason
+                        return
+                    for evt in frame_events:
+                        self._record_tick_activity(evt)
+                        await self._emit(evt)
 
         except asyncio.CancelledError:
+            disconnect_code = "cancelled"
+            disconnect_reason = "SignalR session cancelled"
             raise
         except Exception as exc:
             disconnect_reason = self._redact(str(exc) or type(exc).__name__, token)
+            is_429, retry_valid, retry_sec = _extract_http_429_retry_after(exc)
+            if is_429:
+                cooldown_sec, paused_429 = self._apply_429_policy(
+                    retry_after_valid=retry_valid,
+                    retry_after_sec=retry_sec,
+                )
+                disconnect_code = "rate_limited_paused" if paused_429 else "rate_limited"
+                hold_ok = await self._invoke_connect_outcome(
+                    "HOLD",
+                    float(math.ceil(cooldown_sec)),
+                    paused_429,
+                    disconnect_reason,
+                )
+                if not hold_ok:
+                    self._hub_paused = True
+                    self._pause_reason = "provider_restriction_uncertain"
+                    disconnect_code = "provider_restriction_uncertain"
+                    will_reconnect_override = False
+            elif not handshake_confirmed:
+                disconnect_code = "connect_error"
+                hold_ok = await self._invoke_connect_outcome(
+                    "HOLD",
+                    0.0,
+                    False,
+                    disconnect_reason,
+                )
+                if not hold_ok:
+                    self._hub_paused = True
+                    self._pause_reason = "provider_restriction_uncertain"
+                    disconnect_code = "provider_restriction_uncertain"
+                    will_reconnect_override = False
+            else:
+                disconnect_code = "transport_error"
+
+            self._last_disconnect_code = disconnect_code
+            self._last_error = disconnect_reason
             await self._emit(
                 SignalRErrorEvent(
                     message=disconnect_reason,
-                    occurred_monotonic=time.monotonic(),
+                    occurred_monotonic=self._mono_clock(),
                 )
             )
             raise
@@ -1247,29 +1882,86 @@ class SignalRMarketHub:
                 heartbeat_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await heartbeat_task
+            if disconnect_code != "market_data_replaced":
+                self._maybe_reset_healthy_replacement_count()
             was_connected = self._connected
             self._connected = False
             self._connected_token_digest = None
+            self._session_connected_mono = None
+            self._session_received_valid_tick = False
             self._ws = None
             self._clear_pending_subscriptions(ConnectionError(disconnect_reason))
             self._subscribed_contracts.clear()
-            try:
-                if was_connected:
+            self._last_disconnect_code = disconnect_code
+            if disconnect_code != "cancelled" or not self._last_error:
+                self._last_error = disconnect_reason
+
+            will_reconnect = (
+                not self._stopping
+                and not self._hub_paused
+                and not self._transport_unverified
+            )
+            if will_reconnect_override is not None:
+                will_reconnect = will_reconnect and will_reconnect_override
+
+            async def _finish_teardown() -> None:
+                if not self._stopping:
                     await self._emit(
                         SignalRDisconnectedEvent(
                             reason=disconnect_reason,
-                            will_reconnect=not self._stopping,
-                            disconnected_monotonic=time.monotonic(),
+                            will_reconnect=will_reconnect,
+                            disconnected_monotonic=self._mono_clock(),
+                            session_id=session_id,
+                            code=disconnect_code,
+                            was_connected=was_connected,
                         )
                     )
-            finally:
-                await self._close_ws(ws)
+                close_outcome = await self._close_transport(ws)
+                if not close_outcome.confirmed_closed:
+                    self._transport_unverified = True
+                    self._pause_reason = "transport_teardown_unresolved"
+                    self._hub_paused = True
+                    self._last_disconnect_code = "transport_teardown_unresolved"
+                    self._last_error = (
+                        close_outcome.error or "Transport teardown unresolved"
+                    )
+                await self._emit(
+                    SignalRTeardownEvent(
+                        session_id=session_id,
+                        confirmed_closed=close_outcome.confirmed_closed,
+                        pause_reason=self._pause_reason,
+                        error=close_outcome.error,
+                        occurred_monotonic=self._mono_clock(),
+                    )
+                )
+
+            await self._await_shielded(_finish_teardown())
 
     async def run(self) -> None:
         """Connect and maintain the SignalR Market Hub session with exponential backoff."""
         delay = self._initial_delay
         try:
-            while not self._stopping:
+            while not self._stopping and not self._hub_paused and not self._transport_unverified:
+                if self.cooldown_remaining_sec > 0.0:
+                    while (
+                        not self._stopping
+                        and not self._hub_paused
+                        and not self._transport_unverified
+                    ):
+                        rem = self.cooldown_remaining_sec
+                        if rem <= 0.0:
+                            break
+                        self._reconnect_now_event.clear()
+                        try:
+                            await asyncio.wait_for(
+                                self._reconnect_now_event.wait(),
+                                timeout=rem,
+                            )
+                        except TimeoutError:
+                            pass
+                    if self._stopping or self._hub_paused or self._transport_unverified:
+                        break
+
                 self._reconnect_now_event.clear()
                 self._session_connected_and_subscribed = False
                 self._session_generation += 1
@@ -1292,10 +1984,15 @@ class SignalRMarketHub:
                     if self._active_session_task is session_task:
                         self._active_session_task = None
 
-                if self._stopping:
+                if self._stopping or self._hub_paused or self._transport_unverified:
                     break
 
-                if self._reconnect_now_event.is_set():
+                cooldown_rem = self.cooldown_remaining_sec
+                if cooldown_rem > 0.0:
+                    wait_delay = cooldown_rem
+                    if self._session_connected_and_subscribed:
+                        delay = self._initial_delay
+                elif self._reconnect_now_event.is_set():
                     delay = self._initial_delay
                     wait_delay = 0.0
                 elif self._session_connected_and_subscribed:
@@ -1308,7 +2005,10 @@ class SignalRMarketHub:
 
                 if wait_delay > 0:
                     try:
-                        await asyncio.wait_for(self._reconnect_now_event.wait(), timeout=wait_delay)
+                        await asyncio.wait_for(
+                            self._reconnect_now_event.wait(),
+                            timeout=wait_delay,
+                        )
                     except TimeoutError:
                         pass
         except asyncio.CancelledError:
