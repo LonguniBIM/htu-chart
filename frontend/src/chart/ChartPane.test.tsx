@@ -1879,6 +1879,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       requestAnimationFrame(() => {
         for (const handler of visibleRangeHandlers) {
           handler({ from: range.from - 60, to: range.to + 60 });
+          handler({ from: range.from - 30, to: range.to + 30 });
         }
       });
     });
@@ -1897,7 +1898,7 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     }
 
     expect(sourcePane.applyVisibleTimeRange).not.toHaveBeenCalled();
-    expect(cafMock).toHaveBeenCalledTimes(1);
+    expect(rafCallbacks.size).toBe(0);
 
     // Subsequent user pan/zoom propagates normally
     visibleRangeHandlers[0]!({ from: 1100, to: 1500 });
@@ -10372,5 +10373,935 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("preserves reviewed range on same-scope TF switch via shared-axis indices, supports single_bar, and falls back to fitContent on missing timeToIndex", async () => {
+    /**
+     * Contract: Switching 135m <-> 15m on the same scope captures visible range + margin,
+     * applies setVisibleLogicalRange([chartLeft, chartRight + margin]) without outward -0.5/+0.5
+     * bleed or fitContent(), handles single_bar with [idx-0.5, idx+0.5+margin], and falls back
+     * to fitContent() when timeToIndex returns null for both exact and nearest.
+     * Defect caught: TF switch resetting chart to fitContent() or leaking raw array indices
+     * when shared-axis overlays offset timeToIndex.
+     */
+    const baseTime = 1_700_000_000;
+    const bars135m = Array.from({ length: 30 }, (_, i) => makeBar(baseTime + i * 8100, 5000 + i));
+    const bars15m = Array.from({ length: 270 }, (_, i) => makeBar(baseTime + i * 900, 5000 + i * 0.1));
+
+    fetchBarsMock
+      .mockResolvedValueOnce(makeBarsResponse("CON.F.US.MES.H26", bars135m))
+      .mockResolvedValueOnce({
+        ...makeBarsResponse("CON.F.US.MES.H26", bars15m),
+        timeframe: "15m",
+      })
+      .mockResolvedValueOnce({
+        ...makeBarsResponse("CON.F.US.MES.H26", [bars135m[10]!]),
+        timeframe: "5m",
+      })
+      .mockResolvedValueOnce({
+        ...makeBarsResponse("CON.F.US.MES.H26", bars135m),
+        timeframe: "135m",
+      });
+
+    // Shared axis has a +5 offset relative to bars15m[]
+    let activeSharedBars: OhlcvBar[] = bars135m;
+    let sharedOffset = 0;
+    let forceMissingIndex = false;
+    timeToIndexImpl = (t: number) => {
+      if (forceMissingIndex) {
+        return null;
+      }
+      const idx = activeSharedBars.findIndex((b) => b.time === t);
+      return idx >= 0 ? idx + sharedOffset : null;
+    };
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane135m: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "135m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const view = render(
+      <ChartPane
+        pane={pane135m}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Simulate user reviewing historical bars135m[5..9] (range spans 5*9 = 45 bars on 15m -> exact)
+    const revFrom = bars135m[5]!.time;
+    const revTo = bars135m[9]!.time;
+    getVisibleRangeMock.mockReturnValue({ from: revFrom, to: revTo });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 5, to: 9 });
+
+    activeSharedBars = bars15m;
+    sharedOffset = 5;
+    fitContentMock.mockClear();
+    setVisibleLogicalRangeMock.mockClear();
+
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane135m, timeframe: "15m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fitContentMock).not.toHaveBeenCalled();
+    // bars15m[45] == revFrom (chartIdx 50), bars15m[81] == revTo (chartIdx 86) -> no -0.5/+0.5 bleed
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 50, to: 86 });
+
+    // Switch to 5m with 1 bar at right edge + fractional 2.5 margin -> single_bar mode
+    activeSharedBars = [bars135m[10]!];
+    sharedOffset = 2;
+    getVisibleRangeMock.mockReturnValue({ from: bars15m[0]!.time, to: bars15m[269]!.time });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 250, to: 276.5 }); // lastChartIdx=274 => 2.5 margin
+    timeToIndexImpl = (t: number) => {
+      if (t === bars15m[269]!.time) {
+        return 274;
+      }
+      const idx = activeSharedBars.findIndex((b) => b.time === t);
+      return idx >= 0 ? idx + sharedOffset : null;
+    };
+    setVisibleLogicalRangeMock.mockClear();
+    fitContentMock.mockClear();
+
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane135m, timeframe: "5m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fitContentMock).not.toHaveBeenCalled();
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 1.5, to: 5 });
+
+    // Switch back to 135m with forced missing timeToIndex -> safe fitContent() fallback
+    getVisibleRangeMock.mockReturnValue({ from: bars135m[10]!.time, to: bars135m[10]!.time });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 1.5, to: 5 });
+    forceMissingIndex = true;
+    timeToIndexImpl = () => null;
+    fitContentMock.mockClear();
+    setVisibleLogicalRangeMock.mockClear();
+
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane135m, timeframe: "135m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+    expect(fitContentMock).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+  it("retains original A snapshot across rapid A -> B -> C and A -> B -> A timeframe switches (F06)", async () => {
+    /**
+     * Contract: Rapidly switching 405m -> 45m -> 15m (or 405m -> 45m -> 405m) while B is
+     * pending/aborted retains the original 405m viewport snapshot across empty axis clears so
+     * only the final current ticket consumes it.
+     * Defect caught: Intermediate B switch clearing pendingRestoreRef when barsRef is empty.
+     */
+    const baseTime = 1_700_000_000;
+    const bars405m = Array.from({ length: 20 }, (_, i) => makeBar(baseTime + i * 24300, 5000 + i));
+    const bars15m = Array.from({ length: 120 }, (_, i) => makeBar(baseTime + i * 900, 5000 + i));
+
+    const deferredB = createDeferred<BarsResponse>();
+    const deferredC = createDeferred<BarsResponse>();
+    const deferredB2 = createDeferred<BarsResponse>();
+    const deferredA2 = createDeferred<BarsResponse>();
+
+    fetchBarsMock
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars405m), timeframe: "405m" })
+      .mockReturnValueOnce(deferredB.promise)
+      .mockReturnValueOnce(deferredC.promise)
+      .mockReturnValueOnce(deferredB2.promise)
+      .mockReturnValueOnce(deferredA2.promise);
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const view = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    getVisibleRangeMock.mockReturnValue({ from: bars405m[2]!.time, to: bars405m[3]!.time });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 2, to: 3 });
+
+    // A (405m) -> B (45m) -> C (15m) before B resolves
+    fitContentMock.mockClear();
+    setVisibleLogicalRangeMock.mockClear();
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane, timeframe: "45m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane, timeframe: "15m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    // Late B resolves -> ignored by F06 coordinator
+    await act(async () => {
+      deferredB.resolve({ ...makeBarsResponse("CON.F.US.MES.H26", []), timeframe: "45m" });
+      await Promise.resolve();
+    });
+    expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+
+    // Final C resolves -> consumes original A snapshot
+    await act(async () => {
+      deferredC.resolve({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+      await deferredC.promise;
+    });
+    expect(fitContentMock).not.toHaveBeenCalled();
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledTimes(1);
+
+    // Now test A (15m) -> B (45m) -> A (15m)
+    getVisibleRangeMock.mockReturnValue({ from: bars15m[30]!.time, to: bars15m[55]!.time });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 30, to: 55 });
+    setVisibleLogicalRangeMock.mockClear();
+    fitContentMock.mockClear();
+
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane, timeframe: "45m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane, timeframe: "15m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+      />,
+    );
+
+    await act(async () => {
+      deferredB2.resolve({ ...makeBarsResponse("CON.F.US.MES.H26", bars405m), timeframe: "45m" });
+      deferredA2.resolve({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+      await deferredA2.promise;
+    });
+    expect(fitContentMock).not.toHaveBeenCalled();
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 30, to: 55 });
+    view.unmount();
+  });
+
+  it("retains pendingRestore across empty response, invalidates on >30s TTL expiry and retry exhaustion, and skips restore on Replay exit", async () => {
+    /**
+     * Contract:
+     * 1. Empty 15m response retains pendingRestore and applies it when subsequent resync returns bars.
+     * 2. Pending restore older than 30_000ms expires cleanly to fitContent().
+     * 3. Retry exhaustion (3 failed retries) clears pendingRestore so manual Retry falls back to fitContent().
+     * 4. Switching timeframe while Bar Replay is active does NOT capture pendingRestore and runs fitContent().
+     * Defect caught: Dropping restore on transient empty loads, honoring stale >30s snapshots,
+     * or restoring truncated replay viewport onto a new normal timeframe.
+     */
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+      const baseTime = 1_700_000_000;
+      const bars135m = Array.from({ length: 30 }, (_, i) => makeBar(baseTime + i * 8100, 5000 + i));
+      const bars15m = Array.from({ length: 270 }, (_, i) => makeBar(baseTime + i * 900, 5000 + i));
+
+      // 1. Empty -> populated
+      fetchBarsMock
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars135m), timeframe: "135m" })
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", []), timeframe: "15m" })
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" })
+        // 2. TTL expiry (> 30_000ms)
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "5m" })
+        // 3. Retry exhaustion (initial + 3 retries fail -> manual Retry succeeds)
+        .mockRejectedValueOnce(new Error("net-0"))
+        .mockRejectedValueOnce(new Error("net-1"))
+        .mockRejectedValueOnce(new Error("net-2"))
+        .mockRejectedValueOnce(new Error("net-3"))
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars135m), timeframe: "135m" })
+        // 4. Replay exit on TF switch
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+
+      const coordinator = new PaneFetchCoordinator();
+      const fakeWs = createFakeWsClient();
+      const pane: PaneConfig = {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "live",
+      };
+
+      const view = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      getVisibleRangeMock.mockReturnValue({ from: bars135m[4]!.time, to: bars135m[8]!.time });
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 4, to: 8 });
+      fitContentMock.mockClear();
+      setVisibleLogicalRangeMock.mockClear();
+
+      // Switch to 15m -> returns empty
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: "15m" }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fitContentMock).not.toHaveBeenCalled();
+      expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+
+      // WS resync returns populated 15m bars -> consumes retained pendingRestore
+      act(() => {
+        fakeWs.emitResyncRequired({
+          type: "resync_required",
+          reason: "gap",
+          contract_id: "CON.F.US.MES.H26",
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fitContentMock).not.toHaveBeenCalled();
+      expect(setVisibleLogicalRangeMock).toHaveBeenCalledTimes(1);
+
+      // 2. TTL expiry (>30s)
+      getVisibleRangeMock.mockReturnValue({ from: bars15m[20]!.time, to: bars15m[50]!.time });
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 20, to: 50 });
+      const deferredTtl = createDeferred<BarsResponse>();
+      fetchBarsMock.mockReset();
+      fetchBarsMock
+        .mockReturnValueOnce(deferredTtl.promise)
+        .mockRejectedValueOnce(new Error("net-0"))
+        .mockRejectedValueOnce(new Error("net-1"))
+        .mockRejectedValueOnce(new Error("net-2"))
+        .mockRejectedValueOnce(new Error("net-3"))
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars135m), timeframe: "135m" })
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+
+      fitContentMock.mockClear();
+      setVisibleLogicalRangeMock.mockClear();
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: "5m" }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+      vi.advanceTimersByTime(31_000);
+      await act(async () => {
+        deferredTtl.resolve({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "5m" });
+        await deferredTtl.promise;
+      });
+      expect(fitContentMock).toHaveBeenCalledTimes(1);
+      expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+
+      // 3. Retry exhaustion invalidates pendingRestore
+      fitContentMock.mockClear();
+      setVisibleLogicalRangeMock.mockClear();
+      getVisibleRangeMock.mockReturnValue({ from: bars15m[10]!.time, to: bars15m[40]!.time });
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 10, to: 40 });
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: "135m" }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      for (const ms of [1500, 3000, 6000]) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fitContentMock).toHaveBeenCalledTimes(1);
+      expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+
+      // 4. Departing active Bar Replay on TF switch skips pendingRestore -> fitContent()
+      act(() => {
+        useReplayStore.getState().startReplayAtBar(
+          {
+            paneId: "pane-1",
+            contractId: "CON.F.US.MES.H26",
+            rootSymbol: "MES",
+            timeframe: "135m",
+            liveMode: false,
+          },
+          bars135m,
+          3,
+        );
+      });
+      fitContentMock.mockClear();
+      setVisibleLogicalRangeMock.mockClear();
+      getVisibleRangeMock.mockReturnValue({ from: bars135m[0]!.time, to: bars135m[3]!.time });
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 0, to: 3 });
+
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: "15m" }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(useReplayStore.getState().session).toBeNull();
+      expect(fitContentMock).toHaveBeenCalledTimes(1);
+      expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains 32d Auto lookback expansion on 5m across ACK/resync/overflow/retry, surfaces coverage status, and releases on Lookback edit/Reset/401", async () => {
+    /**
+     * Contract: Switching 135m -> 5m in Auto mode with reviewed range 30d ago expands fetchBars
+     * days=32 and retains days=32 across WS subscribed ACK, resync_required, didOverflow, and retry,
+     * surfaces coverage note (e.g. 14d cap / 7d limit) when coverageStatus !== "ok", and releases
+     * transientExpandedLookback on explicit Lookback edit, Reset, or 401 auth error.
+     * Defect caught: ACK/resync reverting 5m back to default 14d and wiping historical bars.
+     */
+    vi.useFakeTimers();
+    try {
+      const nowSec = 1_750_000_000;
+      vi.setSystemTime(new Date(nowSec * 1000));
+      const thirtyDaysAgo = nowSec - 30 * 86400;
+      const bars135m = Array.from({ length: 40 }, (_, i) =>
+        makeBar(thirtyDaysAgo - 5 * 86400 + i * 8100, 5000 + i),
+      );
+      const bars5m = Array.from({ length: 60 }, (_, i) =>
+        makeBar(thirtyDaysAgo + i * 300, 5000 + i),
+      );
+
+      fetchBarsMock.mockImplementation(async (params) => ({
+        ...makeBarsResponse(params.contract_id, params.timeframe === "5m" ? bars5m : bars135m),
+        timeframe: params.timeframe,
+        start_time: nowSec - (params.days ?? 14) * 86400,
+        end_time: nowSec,
+      }));
+
+      const onAuthError = vi.fn();
+      const coordinator = new PaneFetchCoordinator();
+      const fakeWs = createFakeWsClient();
+      const pane: PaneConfig = {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "live",
+      };
+
+      const view = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          isActive={true}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+          onAuthError={onAuthError}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Reviewing 30d ago on 135m -> switch to 5m Auto => expands to 32d
+      getVisibleRangeMock.mockReturnValue({ from: thirtyDaysAgo, to: thirtyDaysAgo + 16200 });
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 5, to: 10 });
+
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: "5m" }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          isActive={true}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+          onAuthError={onAuthError}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(fetchBarsMock.mock.calls.at(-1)?.[0]).toMatchObject({ timeframe: "5m", days: 32 });
+
+      // WS subscribed ACK keeps days=32
+      act(() => {
+        fakeWs.emitSubscribed({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "5m",
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock.mock.calls.at(-1)?.[0]).toMatchObject({ timeframe: "5m", days: 32 });
+
+      // WS resync_required keeps days=32
+      act(() => {
+        fakeWs.emitResyncRequired({
+          type: "resync_required",
+          reason: "gap",
+          contract_id: "CON.F.US.MES.H26",
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock.mock.calls.at(-1)?.[0]).toMatchObject({ timeframe: "5m", days: 32 });
+
+      // WS >500 overflow while resync fetch is pending triggers didOverflow resync keeping days=32
+      const overflowFetch = createDeferred<BarsResponse>();
+      fetchBarsMock.mockReturnValueOnce(overflowFetch.promise);
+      act(() => {
+        fakeWs.emitResyncRequired({
+          type: "resync_required",
+          reason: "overflow-prep",
+          contract_id: "CON.F.US.MES.H26",
+        });
+      });
+      for (let i = 0; i < 505; i += 1) {
+        act(() => {
+          fakeWs.emitBarUpdate({
+            type: "bar_update",
+            contract_id: "CON.F.US.MES.H26",
+            timeframe: "5m",
+            live_mode: false,
+            is_recovered_historical: false,
+            recovery_tag: null,
+            bar: makeBar(thirtyDaysAgo + 100_000 + i * 300, 5050),
+          });
+        });
+      }
+      await act(async () => {
+        overflowFetch.resolve({
+          ...makeBarsResponse("CON.F.US.MES.H26", bars5m),
+          timeframe: "5m",
+          start_time: nowSec - 32 * 86400,
+          end_time: nowSec,
+        });
+        await overflowFetch.promise;
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock.mock.calls.at(-1)?.[0]).toMatchObject({ timeframe: "5m", days: 32 });
+
+      // Reset (Alt+R) releases transient 32d override -> next resync omits days (default Auto)
+      fireEvent.keyDown(window, { key: "r", altKey: true });
+      act(() => {
+        fakeWs.emitResyncRequired({
+          type: "resync_required",
+          reason: "post-reset",
+          contract_id: "CON.F.US.MES.H26",
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock.mock.calls.at(-1)?.[0].days).toBeUndefined();
+
+      // Switch to 1m with reviewed range 20d ago (> 14d cap) -> surfaces "14d cap" on status
+      getVisibleRangeMock.mockReturnValue({ from: nowSec - 20 * 86400, to: nowSec - 19 * 86400 });
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 2, to: 10 });
+      fetchBarsMock.mockResolvedValueOnce({
+        ...makeBarsResponse("CON.F.US.MES.H26", [makeBar(nowSec - 14 * 86400, 5000)]),
+        timeframe: "1m",
+        start_time: nowSec - 14 * 86400,
+        end_time: nowSec,
+      });
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: "1m" }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          isActive={true}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+          onAuthError={onAuthError}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector(".chart-pane__status")?.textContent).toContain("14d cap");
+
+      // Explicit lookback 7d clears transient expansion
+      act(() => {
+        useChartSettingsStore.getState().setHistoryLookbackDays(7);
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchBarsMock.mock.calls.at(-1)?.[0]).toMatchObject({ timeframe: "1m", days: 7 });
+
+      // 401 auth error clears transient state and invokes onAuthError
+      fetchBarsMock.mockRejectedValueOnce(new ApiError(401, "unauthorized"));
+      act(() => {
+        fakeWs.emitResyncRequired({
+          type: "resync_required",
+          reason: "auth",
+          contract_id: "CON.F.US.MES.H26",
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(onAuthError).toHaveBeenCalledWith(401, "API error 401: unauthorized");
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("coordinates two-pane Date range sync, empty-pane inbound queueing, wheel/drag supersession, and overlay endpoint preservation", async () => {
+    /**
+     * Contract:
+     * 1. Pane A TF switch suppresses intermediate echoes to Pane B and AgentStore, then publishes
+     *    settled range once after 1 rAF; ordinary click & drawing drag never supersede.
+     * 2. Inbound range/center while empty queues pendingInboundSync and applies on populated load.
+     * 3. Pre-draw wheel and window mousemove (in cursor mode) supersede with user_focus and
+     *    publish once on settle; overtaking overlay update preserves broadcastOnSettle and
+     *    independently re-resolves surviving candle endpoints via timeToIndex(t, false).
+     * Defect caught: Echo leaks on TF switch, dropped broadcastOnSettle on overlay overtake,
+     * ordinary clicks superseding restore, or overlay endpoint removal shifting candle bounds.
+     */
+    let nextId = 1;
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextId++;
+        rafCallbacks.set(id, cb);
+        return id;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => {
+        rafCallbacks.delete(id);
+      }),
+    );
+    const flushRaf = () => {
+      const entries = Array.from(rafCallbacks.entries());
+      rafCallbacks.clear();
+      for (const [, cb] of entries) {
+        cb(16);
+      }
+    };
+
+    const baseTime = 1_700_000_000;
+    const bars135m = Array.from({ length: 30 }, (_, i) => makeBar(baseTime + i * 8100, 5000 + i));
+    const bars15m = Array.from({ length: 120 }, (_, i) => makeBar(baseTime + i * 900, 5000 + i));
+
+    let currentSharedTimes = bars135m.map((b) => b.time);
+    timeToIndexImpl = (t: number) => {
+      const idx = currentSharedTimes.indexOf(t);
+      return idx >= 0 ? idx : null;
+    };
+
+    fetchBarsMock
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars135m), timeframe: "135m" })
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const syncController = new LayoutSyncController({
+      symbol: false,
+      interval: false,
+      crosshair: false,
+      time: true,
+      dateRange: true,
+    });
+    const peerPane = {
+      paneId: "pane-2",
+      applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
+      applyVisibleTimeRange: vi.fn(),
+      centerOnTime: vi.fn(),
+    };
+    syncController.registerPane(peerPane);
+
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "135m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const view = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    flushRaf();
+    peerPane.applyVisibleTimeRange.mockClear();
+
+    // Switch 135m -> 15m with Date range sync enabled
+    getVisibleRangeMock.mockReturnValue({ from: bars135m[2]!.time, to: bars135m[6]!.time });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 2, to: 6 });
+
+    const settled15mRange = { from: bars15m[18]!.time, to: bars15m[54]!.time };
+    setVisibleLogicalRangeMock.mockImplementationOnce(() => {
+      // Simulate synchronous + async intermediate callbacks before settle
+      visibleRangeHandlers.forEach((h) => h({ from: bars15m[0]!.time, to: bars15m[119]!.time }));
+      getVisibleRangeMock.mockReturnValue(settled15mRange);
+    });
+
+    currentSharedTimes = bars15m.map((b) => b.time);
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane, timeframe: "15m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Before 1 rAF settles: zero echoes to peerPane or stale range in AgentStore
+    expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+
+    // Ordinary click before settle must NOT supersede tf_plan
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    fireEvent.pointerDown(canvas, { clientX: 200, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+    fireEvent.pointerUp(canvas, { clientX: 200, clientY: 200, button: 0, pointerType: "mouse", pointerId: 1 });
+
+    // Overtaking indicator update in same frame preserves broadcastOnSettle and re-applies tf_plan
+    setVisibleLogicalRangeMock.mockClear();
+    currentSharedTimes = [baseTime - 900, ...bars15m.map((b) => b.time), baseTime + 120 * 900];
+    act(() => {
+      useAgentStore.setState({
+        indicatorsByPane: {
+          "pane-1": [
+            {
+              indicator_id: "ind-1",
+              name: "EMA",
+              tier: "rule_spec",
+              spec_digest: "d1",
+              confirmation_timing: "on_bar_close",
+              repaint_allowed: false,
+              applied_at_utc: baseTime,
+              computed_replay_cursor_time: null,
+              outputs: {
+                lines: [
+                  {
+                    id: "ema",
+                    name: "EMA",
+                    kind: "line",
+                    pane: "main",
+                    color: "#38bdf8",
+                    points: [
+                      { time: baseTime - 900, value: 4999 },
+                      { time: baseTime + 120 * 900, value: 5120 },
+                    ],
+                  },
+                ],
+                markers: [],
+                boxes: [],
+              },
+            },
+          ],
+        },
+      });
+    });
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 19, to: 55 });
+
+    // Now flush 1 rAF -> publishes settled range once to peerPane and AgentStore
+    flushRaf();
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledTimes(1);
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledWith(settled15mRange);
+    expect(useAgentStore.getState().visibleRangesByPane["pane-1"]).toEqual(settled15mRange);
+
+    // Removing ephemeral overlay endpoints re-resolves surviving candle bounds via timeToIndex(t, false)
+    peerPane.applyVisibleTimeRange.mockClear();
+    setVisibleLogicalRangeMock.mockClear();
+    getVisibleRangeMock.mockReturnValue({ from: baseTime - 900, to: bars15m[54]!.time });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 0, to: 55 });
+    currentSharedTimes = bars15m.map((b) => b.time);
+    act(() => {
+      useAgentStore.setState({ indicatorsByPane: { "pane-1": [] } });
+    });
+    // Left endpoint anchored at surviving bars15m[0].time -> idx 0, right at bars15m[54].time -> idx 54
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 0, to: 54 });
+    flushRaf();
+    expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+
+    // Pre-draw wheel supersession during an active programmatic op wins and publishes once
+    const deferred45m = createDeferred<BarsResponse>();
+    fetchBarsMock.mockReturnValueOnce(deferred45m.promise);
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane, timeframe: "45m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+
+    // Inbound range while empty queues pendingInboundSync and applies on load without echoing
+    const inboundRange = { from: bars15m[5]!.time as never, to: bars15m[25]!.time as never };
+    syncController.onVisibleTimeRangeChange("pane-2", inboundRange);
+    setVisibleRangeMock.mockClear();
+    await act(async () => {
+      deferred45m.resolve({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "45m" });
+      await deferred45m.promise;
+    });
+    expect(setVisibleRangeMock).toHaveBeenCalledWith(inboundRange);
+
+    // Simulate wheel before rAF settles -> supersedes with user_focus and publishes once on settle
+    const wheelRange = { from: bars15m[10]!.time, to: bars15m[30]!.time };
+    getVisibleRangeMock.mockReturnValue(wheelRange);
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 10, to: 30 });
+    setVisibleLogicalRangeMock.mockClear();
+    fireEvent.wheel(canvas, { deltaY: -100 });
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 10, to: 30 });
+    flushRaf();
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledTimes(1);
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledWith(wheelRange);
+
+    // Simulate native drag (window mousemove) during an active inbound_range op -> supersedes and publishes once
+    peerPane.applyVisibleTimeRange.mockClear();
+    syncController.onVisibleTimeRangeChange("pane-2", inboundRange);
+    const dragRange = { from: bars15m[15]!.time, to: bars15m[35]!.time };
+    getVisibleRangeMock.mockReturnValue(dragRange);
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 15, to: 35 });
+    setVisibleLogicalRangeMock.mockClear();
+    fireEvent.mouseDown(canvas, { button: 0, clientX: 200, clientY: 200 });
+    fireEvent.mouseMove(window, { buttons: 1, clientX: 240, clientY: 200 });
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 15, to: 35 });
+    fireEvent.mouseUp(window, { button: 0 });
+    flushRaf();
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledTimes(1);
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledWith(dragRange);
+    view.unmount();
   });
 });
