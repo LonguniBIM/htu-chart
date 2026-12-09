@@ -1662,6 +1662,9 @@ class SignalRMarketHub:
             if eff_gen != self._session_generation or self._stopping:
                 raise asyncio.CancelledError
 
+            pending_committed = (
+                self._on_before_connect is not None or self._on_connect_outcome is not None
+            )
             try:
                 before_ok = await self._await_shielded(self._invoke_before_connect())
             except asyncio.CancelledError:
@@ -1670,6 +1673,7 @@ class SignalRMarketHub:
                 before_ok = False
                 disconnect_reason = self._redact(str(exc) or type(exc).__name__)
             if not before_ok:
+                pending_committed = False
                 self._hub_paused = True
                 self._pause_reason = self._pause_reason or "provider_restriction_uncertain"
                 disconnect_code = self._pause_reason
@@ -1680,9 +1684,6 @@ class SignalRMarketHub:
                 )
                 will_reconnect_override = False
                 return
-            pending_committed = (
-                self._on_before_connect is not None or self._on_connect_outcome is not None
-            )
 
             if token:
                 self._recent_tokens.append(token)
@@ -1782,17 +1783,7 @@ class SignalRMarketHub:
                 )
                 disconnect_code = trailing_sig.code
                 disconnect_reason = trailing_sig.reason
-                hold_ok = await self._await_shielded(
-                    self._invoke_connect_outcome("HOLD", 0.0, False, trailing_sig.code)
-                )
-                if not hold_ok:
-                    self._hub_paused = True
-                    self._pause_reason = "provider_restriction_uncertain"
-                    disconnect_code = "provider_restriction_uncertain"
-                    will_reconnect_override = False
-                return
-
-            if handshake_parse_err is not None:
+            elif handshake_parse_err is not None:
                 raise handshake_parse_err
 
             handshake_confirmed = True
@@ -1806,6 +1797,8 @@ class SignalRMarketHub:
                 disconnect_code = "provider_restriction_uncertain"
                 disconnect_reason = "Failed to commit CLEAN hub restriction state"
                 will_reconnect_override = False
+                return
+            if trailing_sig is not None:
                 return
 
             self._clear_pending_subscriptions()
