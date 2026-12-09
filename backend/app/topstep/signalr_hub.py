@@ -1625,7 +1625,7 @@ class SignalRMarketHub:
         ws: SignalRWebSocketTransport | None = None
         heartbeat_task: asyncio.Task[None] | None = None
         disconnect_reason = "Connection closed"
-        disconnect_code = "transport_error"
+        disconnect_code: str | None = None
         handshake_confirmed = False
         pending_committed = False
         will_reconnect_override: bool | None = None
@@ -1723,6 +1723,8 @@ class SignalRMarketHub:
                         token_digest=token_digest,
                         token_epoch=token_epoch,
                     )
+                    disconnect_code = sig.code
+                    disconnect_reason = sig.reason
                     hold_ok = await self._await_shielded(
                         self._invoke_connect_outcome("HOLD", 0.0, False, sig.reason)
                     )
@@ -1731,9 +1733,6 @@ class SignalRMarketHub:
                         self._pause_reason = "provider_restriction_uncertain"
                         disconnect_code = "provider_restriction_uncertain"
                         will_reconnect_override = False
-                    else:
-                        disconnect_code = sig.code
-                    disconnect_reason = sig.reason
                     return
                 raise ConnectionError("SignalR handshake missing ACK frame")
             if "error" in first_frame:
@@ -1779,6 +1778,8 @@ class SignalRMarketHub:
                     token_digest=token_digest,
                     token_epoch=token_epoch,
                 )
+                disconnect_code = trailing_sig.code
+                disconnect_reason = trailing_sig.reason
                 hold_ok = await self._await_shielded(
                     self._invoke_connect_outcome("HOLD", 0.0, False, trailing_sig.reason)
                 )
@@ -1787,9 +1788,6 @@ class SignalRMarketHub:
                     self._pause_reason = "provider_restriction_uncertain"
                     disconnect_code = "provider_restriction_uncertain"
                     will_reconnect_override = False
-                else:
-                    disconnect_code = trailing_sig.code
-                disconnect_reason = trailing_sig.reason
                 return
 
             if handshake_parse_err is not None:
@@ -1974,8 +1972,9 @@ class SignalRMarketHub:
                     raise msg_parse_err
 
         except asyncio.CancelledError:
-            disconnect_code = "cancelled"
-            disconnect_reason = "SignalR session cancelled"
+            if disconnect_code is None:
+                disconnect_code = "cancelled"
+                disconnect_reason = "SignalR session cancelled"
             raise
         except AuthBackoffError as exc:
             disconnect_reason = self._redact(str(exc) or type(exc).__name__, token)
@@ -2056,6 +2055,8 @@ class SignalRMarketHub:
             )
             raise
         finally:
+            if disconnect_code is None:
+                disconnect_code = "transport_error"
             if heartbeat_task is not None and not heartbeat_task.done():
                 heartbeat_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):

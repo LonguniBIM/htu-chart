@@ -192,6 +192,8 @@ class TopstepAuthService:
     ) -> str:
         """Single-flight JWT recovery shared across Hub, Watchdog, scheduled refresh, and REST."""
         self._enforce_key_rotation(now=now)
+        if expected_epoch is not None and expected_epoch != self._auth_epoch:
+            raise TopstepAuthError("Authentication epoch changed during recovery")
         if self._login_in_progress > 0:
             entry_epoch = self._auth_epoch
             try:
@@ -201,13 +203,15 @@ class TopstepAuthService:
                 )
             except TimeoutError as exc:
                 raise UpstreamTimeoutError("TopstepX login timed out") from exc
+            if expected_epoch is not None and expected_epoch != self._auth_epoch:
+                raise TopstepAuthError("Authentication epoch changed during recovery")
             if self._auth_epoch != entry_epoch:
                 if self._token is not None and self._is_reauth_eligible():
                     self._notify_active_scopes(self._token, self._api_key)
                     return self._token
                 raise TopstepAuthError("TopstepX auth session changed during concurrent login")
         if expected_epoch is not None and expected_epoch != self._auth_epoch:
-            raise TopstepAuthError("TopstepX auth session epoch changed; recovery aborted")
+            raise TopstepAuthError("Authentication epoch changed during recovery")
         if not self._is_reauth_eligible() or not self._username or not self._api_key:
             raise TopstepAuthError("Cannot recover TopstepX session without active credentials")
 

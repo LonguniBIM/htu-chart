@@ -2450,6 +2450,7 @@ async def test_r3_mh01_handshake_batch_logout_invalidates_jwt_despite_trigger_re
     login_n = 0
     tokens = ["jwt-mh01-1", "jwt-mh01-2", "jwt-mh01-3"]
     dialed_tokens: list[str] = []
+    events_mh01: list[SignalREvent] = []
     connected_second = asyncio.Event()
 
     def auth_handler(req: httpx.Request) -> httpx.Response:
@@ -2488,6 +2489,7 @@ async def test_r3_mh01_handshake_batch_logout_invalidates_jwt_despite_trigger_re
         return _MockSignalRTransport()
 
     async def on_evt(evt: SignalREvent) -> None:
+        events_mh01.append(evt)
         if isinstance(evt, SignalRConnectedEvent) and len(dialed_tokens) >= 2:
             connected_second.set()
 
@@ -2519,6 +2521,12 @@ async def test_r3_mh01_handshake_batch_logout_invalidates_jwt_despite_trigger_re
                 await asyncio.gather(*reconn_tasks)
             assert dialed_tokens[:2] == ["jwt-mh01-1", "jwt-mh01-2"]
             assert login_n >= 2
+            assert any(
+                isinstance(e, SignalRDisconnectedEvent)
+                and e.code == "session_revoked"
+                and e.was_connected is False
+                for e in events_mh01
+            )
         finally:
             await hub.stop()
 
@@ -2704,6 +2712,11 @@ async def test_r3_mh04_resume_auth_invalidated_during_sqlite_await_returns_409(
             assert exc_info.value.status_code == 409
             assert exc_info.value.code == "auth_unavailable"
             assert svc._hub.hub_paused is True
+            persisted = await store.load_hub_restriction_state()
+            assert persisted.state is not None
+            assert persisted.state.kind == "HOLD"
+            assert persisted.state.paused is True
+            assert persisted.state.reason == "rate_limited_paused"
     finally:
         store.close()
 
@@ -2806,3 +2819,51 @@ async def test_r3_mh05_p2_03_ws_timeout_after_pending_keeps_pending_and_fails_cl
                 await svc.stop()
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# Review Round-4 Regression Coverage (P2-02)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r4_p2_02_rest_401_stale_epoch_does_not_retry_with_newer_login_jwt() -> None:
+    """REST 401 with stale expected_epoch during concurrent login() never retries with new JWT."""
+    settings = Settings(upstream_total_timeout_sec=2.0, upstream_max_retries=0)
+    rest_started = asyncio.Event()
+    release_rest_401 = asyncio.Event()
+    auth_headers_seen: list[str | None] = []
+    login_n = 0
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal login_n
+        if req.url.path == "/api/Auth/loginKey":
+            login_n += 1
+            if login_n >= 2:
+                await asyncio.sleep(0.02)
+            return httpx.Response(200, json={"success": True, "token": f"jwt-epoch-{login_n}"})
+        if req.url.path == "/api/Contract/search":
+            auth_headers_seen.append(req.headers.get("Authorization"))
+            rest_started.set()
+            await release_rest_401.wait()
+            return httpx.Response(401, text="Unauthorized")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        auth = TopstepAuthService(settings, client)
+        await auth.login("alice", "key-1")
+        rest = TopstepRestClient(settings, auth, client)
+
+        rest_task = asyncio.create_task(rest.search_contracts("MES", live=False))
+        await asyncio.wait_for(rest_started.wait(), timeout=2.0)
+
+        # New login advances auth_epoch and installs jwt-epoch-2 while REST awaits 401.
+        login_task = asyncio.create_task(auth.login("alice", "key-2"))
+        await asyncio.sleep(0.005)
+        release_rest_401.set()
+
+        await login_task
+        with pytest.raises(TopstepAuthError):
+            await rest_task
+        assert auth_headers_seen == ["Bearer jwt-epoch-1"]
+        assert await auth.ensure_token() == "jwt-epoch-2"

@@ -1432,6 +1432,18 @@ class LiveFeedService:
                         "auth_unavailable",
                         "TopstepX authentication is unavailable; connect before resuming feed",
                     )
+                compute_rot = getattr(self._auth, "compute_key_rotation", None)
+                if callable(compute_rot):
+                    rot = compute_rot()
+                    if getattr(rot, "key_rotation_enforced", False) and (
+                        getattr(rot, "key_age_days", None) is None
+                        or getattr(rot, "key_rotation_due", False)
+                    ):
+                        raise FeedResumeDeniedError(
+                            409,
+                            "auth_unavailable",
+                            "TopstepX API key rotation is required before resuming feed",
+                        )
 
                 if pause_reason not in {"market_data_replaced_paused", "rate_limited_paused"}:
                     raise FeedResumeDeniedError(
@@ -1440,6 +1452,7 @@ class LiveFeedService:
                         f"Pause reason {pause_reason!r} cannot be resumed manually",
                     )
 
+                wrote_resume_hold = False
                 if pause_reason == "rate_limited_paused":
                     ok = await self._write_restriction_shielded(
                         kind="HOLD",
@@ -1453,9 +1466,23 @@ class LiveFeedService:
                             "provider_restriction_uncertain",
                             "Failed to persist resume state cleanly",
                         )
+                    wrote_resume_hold = True
+
+                async def _deny_after_resume_write(
+                    status_code: int, code: str, detail: str
+                ) -> FeedResumeDeniedError:
+                    if wrote_resume_hold:
+                        with contextlib.suppress(Exception):
+                            await self._write_restriction_shielded(
+                                kind="HOLD",
+                                duration_sec=0.0,
+                                paused=True,
+                                reason="rate_limited_paused",
+                            )
+                    return FeedResumeDeniedError(status_code, code, detail)
 
                 if self._stopping:
-                    raise FeedResumeDeniedError(
+                    raise await _deny_after_resume_write(
                         409,
                         "disconnect_in_progress",
                         "Cannot resume MarketHub while disconnect is in progress",
@@ -1463,19 +1490,19 @@ class LiveFeedService:
                 if self._transport_unverified or getattr(
                     self._hub, "transport_unverified", False
                 ):
-                    raise FeedResumeDeniedError(
+                    raise await _deny_after_resume_write(
                         409,
                         "transport_teardown_unresolved",
                         "Previous WebSocket teardown was unresolved; clean restart required",
                     )
                 if self._hub_session_owner is not None or self._hub_session_retiring is not None:
-                    raise FeedResumeDeniedError(
+                    raise await _deny_after_resume_write(
                         409,
                         "transport_teardown_in_progress",
                         "WebSocket teardown is still in progress; retry after teardown completes",
                     )
                 if self._provider_restriction_uncertain:
-                    raise FeedResumeDeniedError(
+                    raise await _deny_after_resume_write(
                         429,
                         "provider_restriction_uncertain",
                         "Provider restriction state is uncertain; manual inspection required",
@@ -1487,19 +1514,18 @@ class LiveFeedService:
                     or getattr(self._auth, "reauth_allowed", False)
                 )
                 if not auth_connected and not reauth_eligible:
-                    raise FeedResumeDeniedError(
+                    raise await _deny_after_resume_write(
                         409,
                         "auth_unavailable",
                         "TopstepX authentication is unavailable; connect before resuming feed",
                     )
-                compute_rot = getattr(self._auth, "compute_key_rotation", None)
                 if callable(compute_rot):
                     rot = compute_rot()
                     if getattr(rot, "key_rotation_enforced", False) and (
                         getattr(rot, "key_age_days", None) is None
                         or getattr(rot, "key_rotation_due", False)
                     ):
-                        raise FeedResumeDeniedError(
+                        raise await _deny_after_resume_write(
                             409,
                             "auth_unavailable",
                             "TopstepX API key rotation is required before resuming feed",
@@ -1516,7 +1542,7 @@ class LiveFeedService:
                             if self._stopping
                             else "hub_resume_rejected"
                         )
-                        raise FeedResumeDeniedError(
+                        raise await _deny_after_resume_write(
                             409,
                             barrier_reason,
                             f"MarketHub resume denied ({barrier_reason})",
