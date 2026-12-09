@@ -2867,3 +2867,187 @@ async def test_r4_p2_02_rest_401_stale_epoch_does_not_retry_with_newer_login_jwt
             await rest_task
         assert auth_headers_seen == ["Bearer jwt-epoch-1"]
         assert await auth.ensure_token() == "jwt-epoch-2"
+
+
+# ---------------------------------------------------------------------------
+# Review Round-5 Regression Coverage (P1-01, P1-03, P2-01..P2-03)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r5_p1_01_p2_01_cancel_in_flight_dial_after_pending_pauses_uncertain(
+    tmp_path: Path,
+) -> None:
+    """trigger_reconnect() cancelling ws_factory after PENDING prevents second dial."""
+    store = SqliteStore(tmp_path / "r5_p1_01.db")
+    store.initialize()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    dial_entered = asyncio.Event()
+    dial_count = 0
+
+    async def ws_blocking(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+        nonlocal dial_count
+        dial_count += 1
+        dial_entered.set()
+        await asyncio.Future()
+        return _MockSignalRTransport()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-r5-p1-01"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_blocking,
+                contracts=[CID_MES],
+            )
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+                signalr_hub=hub,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.start()
+            try:
+                await asyncio.wait_for(dial_entered.wait(), timeout=2.0)
+                await hub.trigger_reconnect()
+                await asyncio.sleep(0.05)
+                assert dial_count == 1
+                assert hub.hub_paused is True
+                assert hub.pause_reason == "provider_restriction_uncertain"
+                assert svc._provider_restriction_uncertain is True
+                persisted = await store.load_hub_restriction_state()
+                assert persisted.uncertain is True
+                assert persisted.state is not None
+                assert persisted.state.kind == "PENDING"
+            finally:
+                await svc.stop()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_r5_p1_03_p2_02_cancelled_resume_restores_paused_in_sqlite(tmp_path: Path) -> None:
+    """Cancelling resume_feed() during HOLD(0, False) write restores paused=True in SQLite."""
+
+    class _SlowResumeStore(SqliteStore):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.write_started = asyncio.Event()
+            self.allow_first_write = asyncio.Event()
+            self._calls = 0
+
+        async def write_hub_restriction_state(self, **kwargs: Any) -> Any:
+            self._calls += 1
+            if self._calls == 2:
+                self.write_started.set()
+                await self.allow_first_write.wait()
+            return await super().write_hub_restriction_state(**kwargs)
+
+    store = _SlowResumeStore(tmp_path / "r5_p1_03.db")
+    store.initialize()
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
+    try:
+        await store.write_hub_restriction_state(
+            kind="HOLD",
+            duration_sec=0,
+            paused=True,
+            reason="rate_limited_paused",
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-r5-p1-03"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+            )
+            svc._persisted_hub_paused = True
+            svc._persisted_pause_reason = "rate_limited_paused"
+            svc._hub._hub_paused = True
+            svc._hub._pause_reason = "rate_limited_paused"
+
+            resume_task = asyncio.create_task(svc.resume_feed())
+            await asyncio.wait_for(store.write_started.wait(), timeout=2.0)
+            resume_task.cancel()
+            await asyncio.sleep(0.01)
+            store.allow_first_write.set()
+            with pytest.raises(asyncio.CancelledError):
+                await resume_task
+
+            persisted = await store.load_hub_restriction_state()
+            assert persisted.state is not None
+            assert persisted.state.kind == "HOLD"
+            assert persisted.state.paused is True
+            assert persisted.state.reason == "rate_limited_paused"
+            assert svc._persisted_hub_paused is True
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_r5_p2_03_batched_trailing_type7_passes_canonical_server_close_reason() -> None:
+    """Batched handshake trailing type=7 close passes canonical 'server_close' reason."""
+
+    class _BatchedType7Transport(_MockSignalRTransport):
+        async def send(self, data: str) -> None:
+            for chunk in data.split(SIGNALR_RECORD_SEPARATOR):
+                if chunk.strip():
+                    frame = json.loads(chunk)
+                    self.sent_frames.append(frame)
+                    if frame.get("protocol") == "json":
+                        batch = (
+                            json.dumps({})
+                            + SIGNALR_RECORD_SEPARATOR
+                            + json.dumps({"type": 7, "error": "Upstream raw secret/detail xyz"})
+                            + SIGNALR_RECORD_SEPARATOR
+                        )
+                        await self.incoming.put(batch)
+
+    outcomes: list[tuple[str, float, bool, str]] = []
+    outcome_seen = asyncio.Event()
+
+    async def on_outcome(kind: str, dur: float, paused: bool, reason: str) -> bool:
+        outcomes.append((kind, dur, paused, reason))
+        outcome_seen.set()
+        return True
+
+    settings = Settings(
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    hub = SignalRMarketHub(
+        settings,
+        token_provider=lambda: asyncio.sleep(0, result="jwt-r5-p2-03"),
+        ws_factory=lambda _u, _h: asyncio.sleep(0, result=_BatchedType7Transport()),
+        contracts=[CID_MES],
+        on_connect_outcome=on_outcome,
+    )
+    hub.start()
+    try:
+        await asyncio.wait_for(outcome_seen.wait(), timeout=2.0)
+        assert ("HOLD", 0.0, False, "server_close") in outcomes
+        assert all("Upstream raw secret/detail" not in r for _k, _d, _p, r in outcomes)
+    finally:
+        await hub.stop()

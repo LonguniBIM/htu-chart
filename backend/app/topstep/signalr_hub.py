@@ -1680,7 +1680,9 @@ class SignalRMarketHub:
                 )
                 will_reconnect_override = False
                 return
-            pending_committed = True
+            pending_committed = (
+                self._on_before_connect is not None or self._on_connect_outcome is not None
+            )
 
             if token:
                 self._recent_tokens.append(token)
@@ -1726,7 +1728,7 @@ class SignalRMarketHub:
                     disconnect_code = sig.code
                     disconnect_reason = sig.reason
                     hold_ok = await self._await_shielded(
-                        self._invoke_connect_outcome("HOLD", 0.0, False, sig.reason)
+                        self._invoke_connect_outcome("HOLD", 0.0, False, sig.code)
                     )
                     if not hold_ok:
                         self._hub_paused = True
@@ -1781,7 +1783,7 @@ class SignalRMarketHub:
                 disconnect_code = trailing_sig.code
                 disconnect_reason = trailing_sig.reason
                 hold_ok = await self._await_shielded(
-                    self._invoke_connect_outcome("HOLD", 0.0, False, trailing_sig.reason)
+                    self._invoke_connect_outcome("HOLD", 0.0, False, trailing_sig.code)
                 )
                 if not hold_ok:
                     self._hub_paused = True
@@ -1973,8 +1975,15 @@ class SignalRMarketHub:
 
         except asyncio.CancelledError:
             if disconnect_code is None:
-                disconnect_code = "cancelled"
-                disconnect_reason = "SignalR session cancelled"
+                if pending_committed and not handshake_confirmed:
+                    self._hub_paused = True
+                    self._pause_reason = "provider_restriction_uncertain"
+                    disconnect_code = "provider_restriction_uncertain"
+                    disconnect_reason = "SignalR session cancelled during pending connect"
+                    will_reconnect_override = False
+                else:
+                    disconnect_code = "cancelled"
+                    disconnect_reason = "SignalR session cancelled"
             raise
         except AuthBackoffError as exc:
             disconnect_reason = self._redact(str(exc) or type(exc).__name__, token)

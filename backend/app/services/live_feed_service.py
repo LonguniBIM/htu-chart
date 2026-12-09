@@ -1454,12 +1454,23 @@ class LiveFeedService:
 
                 wrote_resume_hold = False
                 if pause_reason == "rate_limited_paused":
-                    ok = await self._write_restriction_shielded(
-                        kind="HOLD",
-                        duration_sec=0.0,
-                        paused=False,
-                        reason="manual_resume",
-                    )
+                    try:
+                        ok = await self._write_restriction_shielded(
+                            kind="HOLD",
+                            duration_sec=0.0,
+                            paused=False,
+                            reason="manual_resume",
+                        )
+                    except asyncio.CancelledError:
+                        if self._persisted_hub_paused:
+                            with contextlib.suppress(BaseException):
+                                await self._write_restriction_shielded(
+                                    kind="HOLD",
+                                    duration_sec=0.0,
+                                    paused=True,
+                                    reason="rate_limited_paused",
+                                )
+                        raise
                     if not ok:
                         raise FeedResumeDeniedError(
                             429,
