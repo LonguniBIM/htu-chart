@@ -40,6 +40,7 @@ from app.engine.ohlcv import (
     validate_query_timestamp,
 )
 from app.engine.session_calendar import (
+    LIVE_AGGREGATION_TIMEFRAMES,
     TOPSTEP_UNITS,
     assign_bucket_open_utc,
     bucket_bounds,
@@ -51,6 +52,7 @@ from app.engine.session_calendar import (
     latest_closed_bucket_end_utc,
     latest_tradable_closed_bucket_end_utc,
     normalize_timeframe,
+    resolve_live_stream_timeframe,
     resolve_resample_source,
     timeframe_seconds,
 )
@@ -688,6 +690,93 @@ def _expected_open_sub_buckets(
     return expected
 
 
+def assemble_custom_forming_bar(
+    *,
+    tf: str,
+    live_source_tf: str,
+    row_capture_utc: int,
+    root_symbol: str | None,
+    closed_source_bars: Sequence[OHLCVBar],
+    source_open: OHLCVBar | None,
+) -> OHLCVBar | None:
+    """Assemble a provisional forming bar for custom tf outside LIVE_AGGREGATION_TIMEFRAMES."""
+    norm_tf = normalize_timeframe(tf)
+    if norm_tf in LIVE_AGGREGATION_TIMEFRAMES:
+        raise ValueError(
+            "assemble_custom_forming_bar only supports custom timeframes outside "
+            f"LIVE_AGGREGATION_TIMEFRAMES, got {norm_tf!r}"
+        )
+    norm_src_tf = normalize_timeframe(live_source_tf)
+    t_open = bucket_open_utc(row_capture_utc, norm_tf)
+    t_open, t_end = bucket_bounds(t_open, norm_tf, root_symbol=root_symbol)
+    if row_capture_utc >= t_end:
+        return None
+    active_source_open = bucket_open_utc(row_capture_utc, norm_src_tf)
+
+    closed_in_bucket: dict[int, OHLCVBar] = {}
+    for bar in closed_source_bars:
+        if not bar.is_closed:
+            continue
+        if not (t_open <= bar.time < t_end):
+            continue
+        if bucket_open_utc(bar.time, norm_src_tf) != bar.time:
+            continue
+        _, bar_end = bucket_bounds(bar.time, norm_src_tf, root_symbol=root_symbol)
+        if bar_end > row_capture_utc:
+            continue
+        closed_in_bucket[bar.time] = bar
+
+    # Verify every expected finalized source leg in [t_open, row_capture_utc] is present.
+    cur = first_bucket_open_at_or_after(t_open, norm_src_tf)
+    while cur < t_end:
+        cur_open, cur_end = bucket_bounds(cur, norm_src_tf, root_symbol=root_symbol)
+        if cur_end > row_capture_utc or cur_end > t_end:
+            break
+        if cur_open >= t_open and has_open_session_in_range(
+            cur_open, cur_end, root_symbol=root_symbol
+        ):
+            if cur_open not in closed_in_bucket:
+                return None
+        if cur_end <= cur:
+            break
+        cur = first_bucket_open_at_or_after(cur_end, norm_src_tf)
+
+    legs = [closed_in_bucket[ts] for ts in sorted(closed_in_bucket)]
+    if (
+        source_open is not None
+        and not source_open.is_closed
+        and source_open.time == active_source_open
+        and t_open <= source_open.time < t_end
+        and source_open.time not in closed_in_bucket
+        and not is_bar_closed(
+            source_open.time,
+            norm_src_tf,
+            row_capture_utc,
+            root_symbol=root_symbol,
+        )
+    ):
+        legs.append(source_open)
+
+    if not legs:
+        return None
+    legs.sort(key=lambda b: b.time)
+    candidate = {
+        "time": t_open,
+        "open": float(legs[0].open),
+        "high": max(float(b.high) for b in legs),
+        "low": min(float(b.low) for b in legs),
+        "close": float(legs[-1].close),
+        "volume": sum(float(b.volume) for b in legs),
+        "is_closed": False,
+    }
+    val = validate_ohlcv_bar(
+        candidate,
+        is_closed=False,
+        max_timestamp=max(row_capture_utc, t_open) + DEFAULT_MAX_FUTURE_SKEW_SEC,
+    )
+    return val.bar if val.is_valid else None
+
+
 def _resample_source_bars_with_issues(
     source_bars: Sequence[OHLCVBar],
     *,
@@ -848,6 +937,7 @@ class ChartContextService:
         sandbox_runner: SandboxRunner | None = None,
         broadcaster: WsBroadcaster | None = None,
         clock: Callable[[], int] | None = None,
+        open_bar_provider: Callable[[str, bool, str], OHLCVBar | None] | None = None,
     ) -> None:
         self._settings = settings
         self._parquet_store = parquet_store
@@ -856,6 +946,7 @@ class ChartContextService:
         self._sandbox_runner = sandbox_runner or SandboxRunner(settings)
         self._broadcaster = broadcaster
         self._clock = clock or (lambda: int(datetime.now(UTC).timestamp()))
+        self._open_bar_provider = open_bar_provider
         self._workspaces: dict[str, WorkspaceState] = {}
         self._workspace_locks: dict[str, asyncio.Lock] = {}
         self._validated_digests: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -3213,11 +3304,25 @@ class ChartContextService:
         require_complete_buckets: bool = True,
         include_forming: bool = False,
     ) -> TrendMagicMtfTimeframeInput:
-        del include_forming  # Phase 1 reads finalized closed bars; Phase 2 adds open_bar_provider.
         norm_tf = normalize_timeframe(timeframe)
+        allow_forming = include_forming and (replay_cutoff_utc is None)
         horizon_utc = (
             replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
         )
+        live_source_tf = resolve_live_stream_timeframe(norm_tf)
+        is_native_live_tf = norm_tf in LIVE_AGGREGATION_TIMEFRAMES
+
+        # Per-row open-bar-first capture BEFORE reading Parquet to prevent rollover races.
+        snap_open_bar: OHLCVBar | None = None
+        snap_source_open: OHLCVBar | None = None
+        if allow_forming and self._open_bar_provider is not None:
+            if is_native_live_tf:
+                snap_open_bar = self._open_bar_provider(contract_id, live_mode, norm_tf)
+            else:
+                snap_source_open = self._open_bar_provider(
+                    contract_id, live_mode, live_source_tf
+                )
+
         expected_closed_end_utc = latest_tradable_closed_bucket_end_utc(
             horizon_utc,
             norm_tf,
@@ -3226,6 +3331,7 @@ class ChartContextService:
         source_tf = resolve_resample_source(norm_tf)
         target_key = StorageDatasetKey("topstepx", live_mode, contract_id, norm_tf)
         eligible_bars: list[OHLCVBar] = []
+        closed_source: list[OHLCVBar] = []
         has_resample_issues = False
         used_source_key: StorageDatasetKey | None = None
 
@@ -3340,10 +3446,73 @@ class ChartContextService:
                 expected_closed_end_utc=expected_closed_end_utc,
             )
         )
+
+        target_open_bar: OHLCVBar | None = None
+        if allow_forming and not corrupted:
+            if is_native_live_tf:
+                target_open_bar = snap_open_bar
+            else:
+                t_open = bucket_open_utc(horizon_utc, norm_tf)
+                t_open, t_end = bucket_bounds(t_open, norm_tf, root_symbol=root_symbol)
+                if horizon_utc < t_end:
+                    if used_source_key is not None and source_tf == live_source_tf:
+                        live_closed_source = [
+                            bar for bar in closed_source if t_open <= bar.time < t_end
+                        ]
+                    else:
+                        live_source_key = StorageDatasetKey(
+                            "topstepx", live_mode, contract_id, live_source_tf
+                        )
+                        live_closed_source = await self._parquet_store.read_bars(
+                            live_source_key,
+                            start_ts=t_open,
+                            end_ts=horizon_utc,
+                            include_provisional=False,
+                            limit=None,
+                        )
+                    target_open_bar = assemble_custom_forming_bar(
+                        tf=norm_tf,
+                        live_source_tf=live_source_tf,
+                        row_capture_utc=horizon_utc,
+                        root_symbol=root_symbol,
+                        closed_source_bars=live_closed_source,
+                        source_open=snap_source_open,
+                    )
+
+            # 4-case supersession & rollover guard.
+            if (
+                target_open_bar is not None
+                and eligible_bars
+                and eligible_bars[-1].time >= target_open_bar.time
+            ):
+                target_open_bar = None
+            if target_open_bar is not None and (
+                target_open_bar.time != bucket_open_utc(horizon_utc, norm_tf)
+                or target_open_bar.is_closed
+                or is_bar_closed(
+                    target_open_bar.time,
+                    norm_tf,
+                    horizon_utc,
+                    root_symbol=root_symbol,
+                )
+            ):
+                target_open_bar = None
+            if target_open_bar is not None and expected_closed_end_utc is not None:
+                last_closed_close_utc = (
+                    bucket_bounds(eligible_bars[-1].time, norm_tf, root_symbol=root_symbol)[1]
+                    if eligible_bars
+                    else None
+                )
+                if (
+                    last_closed_close_utc is None
+                    or last_closed_close_utc < expected_closed_end_utc
+                ):
+                    target_open_bar = None
+
         return TrendMagicMtfTimeframeInput(
             timeframe=norm_tf,
             closed_bars=eligible_bars,
-            forming_bar=None,
+            forming_bar=target_open_bar,
             expected_closed_end_utc=expected_closed_end_utc,
             missing_bucket_count=missing_bucket_count,
             corrupted=corrupted,
@@ -3368,7 +3537,7 @@ class ChartContextService:
             max(_DEFAULT_BAR_LIMIT, max(rule.cci_period, rule.atr_period) + 200),
         )
         require_complete_buckets = True
-        include_forming = False
+        include_forming = replay_cutoff_utc is None
         mtf_inputs: dict[str, TrendMagicMtfTimeframeInput] = {}
         for raw_tf in rule.mtf_timeframes:
             norm_tf = normalize_timeframe(raw_tf)

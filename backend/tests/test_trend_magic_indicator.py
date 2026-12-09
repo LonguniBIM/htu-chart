@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,14 @@ import httpx
 import pytest
 from argon2 import PasswordHasher
 
-from app.agent.context_service import _filter_outputs_at_cursor
+from app.agent.context_service import (
+    ChartContextService,
+    _filter_outputs_at_cursor,
+    assemble_custom_forming_bar,
+)
 from app.agent.sandbox import SandboxValidationError, validate_and_normalize_sandbox_output
 from app.config import Settings
+from app.engine.bar_aggregator import NormalizedTick
 from app.engine.indicators import (
     TrendMagicDetectionRule,
     TrendMagicMtfTimeframeInput,
@@ -35,6 +41,7 @@ from app.engine.session_calendar import (
     bucket_bounds,
     has_open_session_in_range,
     latest_tradable_closed_bucket_end_utc,
+    resolve_live_stream_timeframe,
 )
 from app.main import create_app
 
@@ -705,7 +712,11 @@ def _build_session_bars(
     return bars
 
 
-def _new_test_app(tmp_path: Path) -> tuple[Any, httpx.AsyncClient, httpx.AsyncClient]:
+def _new_test_app(
+    tmp_path: Path,
+    *,
+    clock: Callable[[], int] | None = None,
+) -> tuple[Any, httpx.AsyncClient, httpx.AsyncClient]:
     settings = Settings(
         app_password_hash=PasswordHasher().hash("trend-magic-mtf-test-password-123"),
         data_dir=tmp_path / "data",
@@ -723,6 +734,7 @@ def _new_test_app(tmp_path: Path) -> tuple[Any, httpx.AsyncClient, httpx.AsyncCl
         settings=settings,
         http_client=upstream,
         telegram_http_client=tg_client,
+        clock=clock,
     )
     return app, upstream, tg_client
 
@@ -1649,4 +1661,724 @@ async def test_trend_magic_mtf_cache_isolation_rma500_parity_and_corruption_isol
     finally:
         await tg_client.aclose()
         await upstream.aclose()
+
+
+def test_resolve_live_stream_timeframe_mapping() -> None:
+    """Contract: resolve_live_stream_timeframe maps native & custom TFs without bar_aggregator.
+
+    Defect caught: Returning '3m' or '30m' directly (absent from BarAggregator streams) or
+    failing to pick the coarsest divisor in ('1h', '15m', '5m', '1m').
+    """
+    for native in ("1m", "5m", "15m", "45m", "1h", "135m", "4h", "405m", "1d"):
+        assert resolve_live_stream_timeframe(native) == native
+    assert resolve_live_stream_timeframe("d") == "1d"
+    assert resolve_live_stream_timeframe("30m") == "15m"
+    assert resolve_live_stream_timeframe("90m") == "15m"
+    assert resolve_live_stream_timeframe("9m") == "1m"
+    assert resolve_live_stream_timeframe("3m") == "1m"
+    assert resolve_live_stream_timeframe("10m") == "5m"
+    assert resolve_live_stream_timeframe("2h") == "1h"
+    with pytest.raises(ValueError):
+        resolve_live_stream_timeframe("99x")
+
+
+def _build_session_bars_until(
+    start_ts: int,
+    end_exclusive_ts: int,
+    tf: str,
+    *,
+    tf_sec: int,
+    root_symbol: str = "MES",
+    base_price: float = 5000.0,
+) -> list[OHLCVBar]:
+    bars: list[OHLCVBar] = []
+    cur = start_ts
+    idx = 0
+    while cur < end_exclusive_ts:
+        b_open, b_end = bucket_bounds(cur, tf, root_symbol=root_symbol)
+        if b_end <= end_exclusive_ts and has_open_session_in_range(
+            b_open, b_end, root_symbol=root_symbol
+        ):
+            op = base_price + (idx % 7) * 0.5
+            cl = op + (1.5 if idx % 3 != 0 else -2.0)
+            hi = max(op, cl) + 1.25
+            lo = min(op, cl) - 1.25
+            bars.append(_make_bar(b_open, op, hi, lo, cl, volume=100.0 + idx))
+            idx += 1
+        cur = b_open + tf_sec
+    return bars
+
+
+def _resample_complete_405m(bars_15m: list[OHLCVBar]) -> list[OHLCVBar]:
+    grouped: dict[int, list[OHLCVBar]] = {}
+    for b in bars_15m:
+        b_open, b_end = bucket_bounds(b.time, "405m", root_symbol="MES")
+        grouped.setdefault(b_open, []).append(b)
+    out: list[OHLCVBar] = []
+    for b_open in sorted(grouped):
+        b_open, b_end = bucket_bounds(b_open, "405m", root_symbol="MES")
+        expected_cnt = 0
+        probe = b_open
+        while probe < b_end:
+            p_open, p_end = bucket_bounds(probe, "15m", root_symbol="MES")
+            if p_end <= b_end and has_open_session_in_range(p_open, p_end, root_symbol="MES"):
+                expected_cnt += 1
+            probe = p_end
+        grp = grouped[b_open]
+        if expected_cnt > 0 and len(grp) == expected_cnt:
+            out.append(
+                _make_bar(
+                    b_open,
+                    grp[0].open,
+                    max(x.high for x in grp),
+                    min(x.low for x in grp),
+                    grp[-1].close,
+                    sum(x.volume for x in grp),
+                )
+            )
+    return out
+
+
+async def _setup_live_tm_pane(
+    ctx: ChartContextService,
+    *,
+    cid: str,
+    pane_tf: str,
+    mtf_timeframes: list[str],
+    live_mode: bool = False,
+    indicator_id: str = "tm-live-mtf",
+) -> dict[str, Any]:
+    spec = {
+        "spec_version": "1.0",
+        "indicator_id": indicator_id,
+        "name": f"TM {indicator_id}",
+        "mode": "live_indicator",
+        "confirmation_timing": "on_bar_close",
+        "repaint_allowed": False,
+        "detection_rule": {
+            "kind": "trend_magic",
+            "cci_period": 3,
+            "atr_period": 3,
+            "mtf_timeframes": mtf_timeframes,
+        },
+    }
+    await ctx.update_context(
+        workspace_id="default",
+        active_pane_id="pane-1",
+        panes=[
+            {
+                "pane_id": "pane-1",
+                "root_symbol": "MES",
+                "contract_id": cid,
+                "timeframe": pane_tf,
+                "live_mode": live_mode,
+                "playback_mode": "live",
+                "replay_cursor_time": None,
+            }
+        ],
+    )
+    val = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+    prev = await ctx.run_indicator_preview(
+        workspace_id="default",
+        pane_id="pane-1",
+        tier="rule_spec",
+        rule_spec=spec,
+        spec_digest=val["spec_digest"],
+    )
+    await ctx.apply_indicator(
+        workspace_id="default",
+        pane_id="pane-1",
+        tier="rule_spec",
+        rule_spec=spec,
+        spec_digest=val["spec_digest"],
+        preview_token=prev["preview_token"],
+    )
+    return spec
+
+
+async def test_trend_magic_mtf_live_reopen_1801_and_missing_close_stale_recovery(
+    tmp_path: Path,
+) -> None:
+    """Contract: Healthy 18:01 ET reopen admits forming bar; missing 18:15 close marks stale.
+
+    Defect caught: False staleness at 18:01 ET reopen (Case 3 against unclamped 18:00 ET), or
+    admitting an 18:15 forming bar when 18:00-18:15 close is truly missing at 18:16 ET.
+    """
+    reopen_1801 = _ny_ts(2026, 12, 8, 18, 1)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    now_box = [reopen_1801]
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: now_box[0])
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            start_15m = _ny_ts(2026, 12, 6, 18, 0)
+            bars_15m = _build_session_bars_until(
+                start_15m, close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            # Tick at 18:00:30 ET creates live open bars for 15m and 405m at 18:00 ET
+            tick_1800 = NormalizedTick(
+                contract_id=cid,
+                live_mode=False,
+                timestamp_utc_sec=reopen_1800 + 30,
+                price=5012.5,
+                volume=15.0,
+            )
+            app.state.bar_aggregator.process_tick(
+                tick_1800, now_utc=reopen_1801, root_symbol="MES"
+            )
+            ctx = app.state.chart_context_service
+            await _setup_live_tm_pane(
+                ctx, cid=cid, pane_tf="15m", mtf_timeframes=["405m", "15m"]
+            )
+            listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            rows = {
+                r["timeframe"]: r for r in listed["indicators"][0]["outputs"]["tables"][0]["rows"]
+            }
+
+            assert rows["15m"]["status"] == "ok"
+            assert rows["15m"]["is_forming"] is True
+            assert rows["15m"]["bar_time"] == reopen_1800
+
+            assert rows["405m"]["status"] == "ok"
+            assert rows["405m"]["is_forming"] is True
+            assert rows["405m"]["bar_time"] == reopen_1800
+
+            # Verify level against independent step_trend_magic fold + open bar
+            open_15m = app.state.bar_aggregator.get_open_bar(cid, False, "15m")
+            open_405m = app.state.bar_aggregator.get_open_bar(cid, False, "405m")
+            assert open_15m is not None and open_405m is not None
+
+            st_15m: TrendMagicState | None = None
+            for b in bars_15m:
+                st_15m, _ = step_trend_magic(st_15m, b, cci_period=3, atr_period=3)
+            _, pt_15m = step_trend_magic(st_15m, open_15m, cci_period=3, atr_period=3)
+            assert pt_15m is not None
+            assert rows["15m"]["level"] == pytest.approx(pt_15m.value, rel=1e-12)
+
+            bars_405m = _resample_complete_405m(bars_15m)
+            st_405m: TrendMagicState | None = None
+            for b in bars_405m:
+                st_405m, _ = step_trend_magic(st_405m, b, cci_period=3, atr_period=3)
+            _, pt_405m = step_trend_magic(st_405m, open_405m, cci_period=3, atr_period=3)
+            assert pt_405m is not None
+            assert rows["405m"]["level"] == pytest.approx(pt_405m.value, rel=1e-12)
+
+            # Test 2: Advance clock to 18:16 ET with Parquet still only through 17:00 ET
+            at_1816 = _ny_ts(2026, 12, 8, 18, 16)
+            at_1815 = _ny_ts(2026, 12, 8, 18, 15)
+            now_box[0] = at_1816
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1815 + 20,
+                    price=5020.0,
+                    volume=10.0,
+                ),
+                now_utc=at_1816,
+                root_symbol="MES",
+            )
+            stale_listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            stale_rows = {
+                r["timeframe"]: r
+                for r in stale_listed["indicators"][0]["outputs"]["tables"][0]["rows"]
+            }
+            assert stale_rows["15m"]["status"] == "stale"
+            assert stale_rows["15m"]["is_forming"] is False
+            assert stale_rows["15m"]["bar_close_time"] == close_1700
+
+            # Persisting missing 18:00-18:15 15m bar recovers to ok + is_forming=True
+            closed_1800 = _make_bar(reopen_1800, 5012.5, 5015.0, 5010.0, 5014.0, 25.0)
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                [closed_1800],
+                root_symbol="MES",
+            )
+            rec_listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            rec_rows = {
+                r["timeframe"]: r
+                for r in rec_listed["indicators"][0]["outputs"]["tables"][0]["rows"]
+            }
+            assert rec_rows["15m"]["status"] == "ok"
+            assert rec_rows["15m"]["is_forming"] is True
+            assert rec_rows["15m"]["bar_time"] == at_1815
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def test_trend_magic_mtf_positive_tick_skew_guard(tmp_path: Path) -> None:
+    """Contract: Case 2 rejects 18:15 open bar at 18:14:59 ET and admits 18:00 open bar.
+
+    Defect caught: Admitting a future-skewed open bar whose bar.time != bucket_open_utc(now).
+    """
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    at_1814_59 = reopen_1800 + 14 * 60 + 59
+    at_1815 = reopen_1800 + 15 * 60
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    now_box = [at_1814_59]
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: now_box[0])
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            bars_15m = _build_session_bars_until(
+                _ny_ts(2026, 12, 7, 18, 0), close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            # Skewed tick at 18:15:05 while system clock is 18:14:59 ET -> open bar has time=18:15
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1815 + 5,
+                    price=5025.0,
+                    volume=5.0,
+                ),
+                now_utc=at_1814_59,
+                root_symbol="MES",
+            )
+            ctx = app.state.chart_context_service
+            await _setup_live_tm_pane(ctx, cid=cid, pane_tf="15m", mtf_timeframes=["15m"])
+            skew_listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            skew_row = skew_listed["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert skew_row["is_forming"] is False
+            assert skew_row["status"] == "ok"
+            assert skew_row["bar_close_time"] == close_1700
+
+            # Reset and ingest healthy 18:00 open tick at 18:14:59 ET -> admitted
+            app.state.bar_aggregator.reset_contract(cid, False)
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1814_59 - 10,
+                    price=5018.0,
+                    volume=7.0,
+                ),
+                now_utc=at_1814_59,
+                root_symbol="MES",
+            )
+            ok_listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            ok_row = ok_listed["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert ok_row["is_forming"] is True
+            assert ok_row["status"] == "ok"
+            assert ok_row["bar_time"] == reopen_1800
+            assert ok_row["bar_close_time"] == at_1815
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+def test_assemble_custom_forming_bar_missing_tail_and_healthy_legs() -> None:
+    """Contract: Custom 90m @ 18:50 ET rejects missing finalized leg even when source_open=None.
+
+    Defect caught: Relying only on source_open presence instead of calendar-enumerating expected
+    finalized source legs in [t_open, row_capture_utc].
+    """
+    t_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    t_1815 = _ny_ts(2026, 12, 8, 18, 15)
+    t_1830 = _ny_ts(2026, 12, 8, 18, 30)
+    at_1850 = _ny_ts(2026, 12, 8, 18, 50)
+
+    leg_1800 = _make_bar(t_1800, 100.0, 105.0, 99.0, 104.0, 10.0)
+    leg_1815 = _make_bar(t_1815, 104.0, 110.0, 102.0, 103.0, 12.0)
+    leg_1830 = _make_bar(t_1830, 103.0, 107.0, 98.0, 106.0, 8.0)
+
+    # Missing 18:15 & 18:30 legs with source_open=None -> must return None
+    assert (
+        assemble_custom_forming_bar(
+            tf="90m",
+            live_source_tf="15m",
+            row_capture_utc=at_1850,
+            root_symbol="MES",
+            closed_source_bars=[leg_1800],
+            source_open=None,
+        )
+        is None
+    )
+
+    # Healthy 3-leg (18:00, 18:15, 18:30) control with source_open=None -> admitted
+    assembled = assemble_custom_forming_bar(
+        tf="90m",
+        live_source_tf="15m",
+        row_capture_utc=at_1850,
+        root_symbol="MES",
+        closed_source_bars=[leg_1800, leg_1815, leg_1830],
+        source_open=None,
+    )
+    assert assembled == OHLCVBar(
+        time=t_1800,
+        open=100.0,
+        high=110.0,
+        low=98.0,
+        close=106.0,
+        volume=30.0,
+        is_closed=False,
+    )
+
+
+async def test_trend_magic_mtf_custom_30m_and_9m_forming_and_supersession(
+    tmp_path: Path,
+) -> None:
+    """Contract: Custom 30m and 9m assemble live forming OHLCV and supersede on close.
+
+    Defect caught: Failing to combine closed + forming live_source_tf legs for 30m/9m, or
+    double-counting once finalized 30m bar lands in Parquet.
+    """
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    at_1815 = _ny_ts(2026, 12, 8, 18, 15)
+    at_1820 = _ny_ts(2026, 12, 8, 18, 20)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    now_box = [at_1820]
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: now_box[0])
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            start_hist = _ny_ts(2026, 12, 7, 18, 0)
+            bars_30m = _build_session_bars_until(
+                start_hist, close_1700, "30m", tf_sec=1800, root_symbol="MES"
+            )
+            bars_3m = _build_session_bars_until(
+                start_hist, close_1700, "3m", tf_sec=180, root_symbol="MES"
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "30m"),
+                bars_30m,
+                root_symbol="MES",
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "3m"),
+                bars_3m,
+                root_symbol="MES",
+            )
+            # 15m closed leg 100/120/95/118/10 at 18:00 ET
+            closed_15m_leg = _make_bar(reopen_1800, 100.0, 120.0, 95.0, 118.0, 10.0)
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                [closed_15m_leg],
+                root_symbol="MES",
+            )
+            # Forming 15m leg at 18:15 ET: 118/119/110/112/4 -> 30m forming = 100/120/95/112/14
+            for ts_off, price, vol in (
+                (at_1815 + 10, 118.0, 1.0),
+                (at_1815 + 30, 119.0, 1.0),
+                (at_1815 + 60, 110.0, 1.0),
+                (at_1815 + 90, 112.0, 1.0),
+            ):
+                app.state.bar_aggregator.process_tick(
+                    NormalizedTick(
+                        contract_id=cid,
+                        live_mode=False,
+                        timestamp_utc_sec=ts_off,
+                        price=price,
+                        volume=vol,
+                    ),
+                    now_utc=at_1820,
+                    root_symbol="MES",
+                )
+
+            ctx = app.state.chart_context_service
+            await _setup_live_tm_pane(
+                ctx, cid=cid, pane_tf="30m", mtf_timeframes=["30m"], indicator_id="tm-30m"
+            )
+            listed_30m = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            row_30m = listed_30m["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert row_30m["is_forming"] is True
+            assert row_30m["status"] == "ok"
+            assert row_30m["bar_time"] == reopen_1800
+
+            expected_30m_forming = _make_bar(
+                reopen_1800, 100.0, 120.0, 95.0, 112.0, 14.0, is_closed=False
+            )
+            st_30m: TrendMagicState | None = None
+            for b in bars_30m:
+                st_30m, _ = step_trend_magic(st_30m, b, cci_period=3, atr_period=3)
+            _, pt_30m_forming = step_trend_magic(
+                st_30m, expected_30m_forming, cci_period=3, atr_period=3
+            )
+            assert pt_30m_forming is not None
+            assert row_30m["level"] == pytest.approx(pt_30m_forming.value, rel=1e-12)
+
+            # Finalized supersession: persist 18:00-18:30 30m bar & advance clock to 18:31 ET
+            at_1830 = _ny_ts(2026, 12, 8, 18, 30)
+            now_box[0] = at_1830 + 60
+            finalized_30m = _make_bar(reopen_1800, 100.0, 125.0, 94.0, 122.0, 20.0)
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "30m"),
+                [finalized_30m],
+                root_symbol="MES",
+            )
+            sup_listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            sup_row = sup_listed["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert sup_row["is_forming"] is False
+            assert sup_row["bar_time"] == reopen_1800
+            assert sup_row["bar_close_time"] == at_1830
+            _, pt_30m_closed = step_trend_magic(
+                st_30m, finalized_30m, cci_period=3, atr_period=3
+            )
+            assert pt_30m_closed is not None
+            assert sup_row["level"] == pytest.approx(pt_30m_closed.value, rel=1e-12)
+
+            # Custom 9m using 1m closed legs [18:00, 18:01, 18:02] + 18:03 1m open bar
+            at_1803_30 = reopen_1800 + 3 * 60 + 30
+            now_box[0] = at_1803_30
+            app.state.bar_aggregator.reset_contract(cid, False)
+            closed_1m_legs = [
+                _make_bar(reopen_1800, 5010.0, 5014.0, 5008.0, 5012.0, 5.0),
+                _make_bar(reopen_1800 + 60, 5012.0, 5016.0, 5011.0, 5015.0, 6.0),
+                _make_bar(reopen_1800 + 120, 5015.0, 5017.0, 5009.0, 5011.0, 4.0),
+            ]
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "1m"),
+                closed_1m_legs,
+                root_symbol="MES",
+            )
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=reopen_1800 + 185,
+                    price=5019.0,
+                    volume=3.0,
+                ),
+                now_utc=at_1803_30,
+                root_symbol="MES",
+            )
+            await _setup_live_tm_pane(
+                ctx, cid=cid, pane_tf="3m", mtf_timeframes=["9m"], indicator_id="tm-9m"
+            )
+            listed_9m = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            by_id_9m = {ind["indicator_id"]: ind for ind in listed_9m["indicators"]}
+            row_9m = by_id_9m["tm-9m"]["outputs"]["tables"][0]["rows"][0]
+            assert row_9m["is_forming"] is True
+            assert row_9m["status"] == "ok"
+            assert row_9m["bar_time"] == reopen_1800
+            assert row_9m["bar_close_time"] == reopen_1800 + 9 * 60
+
+            # Group 3m closed bars by 9m calendar bucket (including 16:57-17:00 clamped close)
+            grouped_9m: dict[int, list[OHLCVBar]] = {}
+            for b in bars_3m:
+                b_open, _ = bucket_bounds(b.time, "9m", root_symbol="MES")
+                grouped_9m.setdefault(b_open, []).append(b)
+            bars_9m_closed = [
+                _make_bar(
+                    b_open,
+                    grp[0].open,
+                    max(x.high for x in grp),
+                    min(x.low for x in grp),
+                    grp[-1].close,
+                    sum(x.volume for x in grp),
+                )
+                for b_open, grp in sorted(grouped_9m.items())
+            ]
+            st_9m: TrendMagicState | None = None
+            for b in bars_9m_closed:
+                st_9m, _ = step_trend_magic(st_9m, b, cci_period=3, atr_period=3)
+            forming_9m = _make_bar(
+                reopen_1800, 5010.0, 5019.0, 5008.0, 5019.0, 18.0, is_closed=False
+            )
+            _, pt_9m = step_trend_magic(st_9m, forming_9m, cci_period=3, atr_period=3)
+            assert pt_9m is not None
+            assert row_9m["level"] == pytest.approx(pt_9m.value, rel=1e-12)
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def test_trend_magic_mtf_provisional_updates_mode_isolation_and_absent_provider(
+    tmp_path: Path,
+) -> None:
+    """Contract: Consecutive ticks update MTF row only; live/sim/replay & absent provider isolate.
+
+    Defect caught: Mutating committed pane line during provisional ticks, leaking live vs sim open
+    bars, consulting open_bar_provider in Replay, or crashing when open_bar_provider is None.
+    """
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    at_1805 = _ny_ts(2026, 12, 8, 18, 5)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    now_box = [at_1805]
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: now_box[0])
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            bars_15m = _build_session_bars_until(
+                _ny_ts(2026, 12, 7, 18, 0), close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+
+            ctx = app.state.chart_context_service
+            spec = await _setup_live_tm_pane(
+                ctx, cid=cid, pane_tf="15m", mtf_timeframes=["15m"], live_mode=False
+            )
+
+            # Tick 1 (sim live_mode=False)
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=reopen_1800 + 30,
+                    price=5010.0,
+                    volume=5.0,
+                ),
+                now_utc=at_1805,
+                root_symbol="MES",
+            )
+            res_1 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            ind_1 = res_1["indicators"][0]
+            row_1 = ind_1["outputs"]["tables"][0]["rows"][0]
+            pane_pts_1 = ind_1["outputs"]["lines"][0]["points"]
+            assert row_1["is_forming"] is True
+
+            # Tick 2 (sim live_mode=False, Parquet fixed) -> MTF level updates, pane line identical
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=reopen_1800 + 90,
+                    price=5060.0,
+                    volume=5.0,
+                ),
+                now_utc=at_1805,
+                root_symbol="MES",
+            )
+            res_2 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            ind_2 = res_2["indicators"][0]
+            row_2 = ind_2["outputs"]["tables"][0]["rows"][0]
+            assert row_2["is_forming"] is True
+            assert row_2["level"] != pytest.approx(row_1["level"], abs=1e-4)
+            assert ind_2["outputs"]["lines"][0]["points"] == pane_pts_1
+
+            # Feed radical tick on live_mode=True -> sim pane stays isolated at row_2
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=True,
+                    timestamp_utc_sec=reopen_1800 + 120,
+                    price=9000.0,
+                    volume=5.0,
+                ),
+                now_utc=at_1805,
+                root_symbol="MES",
+            )
+            sim_after = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            assert sim_after["indicators"][0]["outputs"]["tables"][0]["rows"][0] == row_2
+
+            # Evaluate a live_mode=True pane -> reflects 9000.0 open bar, isolated from sim
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-2",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                        "replay_cursor_time": None,
+                    },
+                    {
+                        "pane_id": "pane-2",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": True,
+                        "playback_mode": "live",
+                        "replay_cursor_time": None,
+                    },
+                ],
+            )
+            live_val = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+            live_prev = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-2",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=live_val["spec_digest"],
+            )
+            live_row = live_prev["tables"][0]["rows"][0]
+            assert live_row["is_forming"] is True
+            assert live_row["level"] != pytest.approx(row_2["level"], abs=1e-4)
+
+            # Replay mode on pane-1 never consults open_bar_provider
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "replay",
+                        "replay_cursor_time": bars_15m[-1].time,
+                    }
+                ],
+            )
+            replay_listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            replay_row = replay_listed["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert replay_row["is_forming"] is False
+            assert replay_row["bar_close_time"] == close_1700
+
+            # Absent open_bar_provider falls back gracefully to closed Parquet bars
+            fallback_ctx = ChartContextService(
+                app.state.settings,
+                parquet_store=app.state.parquet_store,
+                sqlite_store=app.state.sqlite_store,
+                command_service=app.state.command_service,
+                clock=lambda: now_box[0],
+                open_bar_provider=None,
+            )
+            fb_spec = {**spec, "indicator_id": "tm-live-fallback"}
+            await fallback_ctx.update_context(
+                workspace_id="fallback",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                        "replay_cursor_time": None,
+                    }
+                ],
+            )
+            fb_val = await fallback_ctx.validate_indicator(tier="rule_spec", rule_spec=fb_spec)
+            fb_prev = await fallback_ctx.run_indicator_preview(
+                workspace_id="fallback",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=fb_spec,
+                spec_digest=fb_val["spec_digest"],
+            )
+            fb_row = fb_prev["tables"][0]["rows"][0]
+            assert fb_row["status"] == "ok"
+            assert fb_row["is_forming"] is False
+            assert fb_row["bar_close_time"] == close_1700
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
 

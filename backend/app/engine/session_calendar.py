@@ -13,6 +13,18 @@ NY_TZ = ZoneInfo("America/New_York")
 
 _CUSTOM_TF_RE = re.compile(r"^([1-9]\d*)(m|h)$")
 _RESAMPLE_SOURCES: tuple[str, ...] = ("1h", "15m", "5m", "3m", "1m")
+LIVE_AGGREGATION_TIMEFRAMES: tuple[str, ...] = (
+    "1m",
+    "5m",
+    "15m",
+    "45m",
+    "1h",
+    "135m",
+    "4h",
+    "405m",
+    "1d",
+)
+_LIVE_STREAM_SOURCES: tuple[str, ...] = ("1h", "15m", "5m", "1m")
 
 TIMEFRAME_SECONDS: dict[str, int] = {
     "1m": 60,
@@ -103,6 +115,19 @@ def resolve_resample_source(tf: str) -> str | None:
         return None
     target_sec = timeframe_seconds(normalized)
     for cand in _RESAMPLE_SOURCES:
+        cand_sec = TIMEFRAME_SECONDS[cand]
+        if target_sec >= cand_sec and target_sec % cand_sec == 0:
+            return cand
+    return "1m"
+
+
+def resolve_live_stream_timeframe(tf: str) -> str:
+    """Return the live BarAggregator stream timeframe serving tf directly or as a source."""
+    normalized = normalize_timeframe(tf)
+    if normalized in LIVE_AGGREGATION_TIMEFRAMES:
+        return normalized
+    target_sec = timeframe_seconds(normalized)
+    for cand in _LIVE_STREAM_SOURCES:
         cand_sec = TIMEFRAME_SECONDS[cand]
         if target_sec >= cand_sec and target_sec % cand_sec == 0:
             return cand

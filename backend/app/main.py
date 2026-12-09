@@ -272,6 +272,7 @@ def create_app(
             sandbox_runner=sandbox_runner,
             broadcaster=ws_broadcaster,
             clock=clock,
+            open_bar_provider=bar_aggregator.get_open_bar,
         )
         mcp_server = McpServer(resolved_settings, chart_context_service)
         mcp_bridge = McpLocalBridge(mcp_server, resolved_settings.data_dir)
