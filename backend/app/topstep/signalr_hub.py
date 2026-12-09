@@ -27,6 +27,7 @@ from app.security import SecretRedactionFilter, redact_secrets
 from app.topstep.auth import TopstepAuthService
 from app.topstep.errors import (
     AuthBackoffError,
+    TopstepAuthError,
     extract_retry_after_header,
     parse_retry_after_header,
 )
@@ -227,7 +228,7 @@ def _is_normal_completion_result(result: Any) -> bool:
 
 
 def _is_terminal_ws_closed(ws: SignalRWebSocketTransport) -> bool | None:
-    """Return True/False when ws exposes websockets State, or None for minimal mocks."""
+    """Return True/False when ws exposes State/closed/is_closing, or None for mocks."""
     state = getattr(ws, "state", None)
     if state is None:
         proto = getattr(ws, "protocol", None)
@@ -237,7 +238,27 @@ def _is_terminal_ws_closed(ws: SignalRWebSocketTransport) -> bool | None:
     closed_attr = getattr(ws, "closed", None)
     if closed_attr is not None:
         return bool(closed_attr)
+    is_closing = getattr(ws, "is_closing", None)
+    if callable(is_closing) and is_closing():
+        return False
     return None
+
+
+def _is_conclusive_connect_failure(exc: Exception) -> bool:
+    """Return True iff pre-handshake connect error conclusively excluded rate-limit hold."""
+    if isinstance(exc, TimeoutError):
+        return False
+    return isinstance(
+        exc,
+        (
+            OSError,
+            websockets.exceptions.InvalidStatus,
+            websockets.exceptions.InvalidHandshake,
+            TopstepAuthError,
+            ConnectionError,
+            json.JSONDecodeError,
+        ),
+    )
 
 
 def _validate_market_hub_url(url: str) -> str:
@@ -1726,6 +1747,54 @@ class SignalRMarketHub:
                     f"{self._redact(unexpected, token)}"
                 )
 
+            now_mono = self._mono_clock()
+            self._last_event_monotonic = now_mono
+
+            pre_connect_cap = max(1, self._settings.signalr_recovery_queue_maxsize)
+            pre_connect_events: deque[SignalREvent] = deque(maxlen=pre_connect_cap)
+            pre_connect_overflow = 0
+            overflow_buckets: set[tuple[str, int]] = set()
+            trailing_sig: _LifecycleSignal | None = None
+
+            for trailing_frame in handshake_frames[1:]:
+                sig, frame_events = self._classify_frame(
+                    trailing_frame,
+                    recv_mono=now_mono,
+                    token=token,
+                    live_mode=session_live,
+                )
+                if sig is not None:
+                    trailing_sig = sig
+                    break
+                pre_connect_overflow += self._buffer_pre_connect_events(
+                    frame_events,
+                    pre_connect_events=pre_connect_events,
+                    pre_connect_cap=pre_connect_cap,
+                    overflow_buckets=overflow_buckets,
+                )
+
+            if trailing_sig is not None:
+                self._apply_lifecycle_signal(
+                    trailing_sig,
+                    token_digest=token_digest,
+                    token_epoch=token_epoch,
+                )
+                hold_ok = await self._await_shielded(
+                    self._invoke_connect_outcome("HOLD", 0.0, False, trailing_sig.reason)
+                )
+                if not hold_ok:
+                    self._hub_paused = True
+                    self._pause_reason = "provider_restriction_uncertain"
+                    disconnect_code = "provider_restriction_uncertain"
+                    will_reconnect_override = False
+                else:
+                    disconnect_code = trailing_sig.code
+                disconnect_reason = trailing_sig.reason
+                return
+
+            if handshake_parse_err is not None:
+                raise handshake_parse_err
+
             handshake_confirmed = True
             self._consecutive_429_count = 0
             clean_ok = await self._await_shielded(
@@ -1741,38 +1810,6 @@ class SignalRMarketHub:
 
             self._clear_pending_subscriptions()
             self._subscribed_contracts.clear()
-            now_mono = self._mono_clock()
-            self._last_event_monotonic = now_mono
-
-            pre_connect_cap = max(1, self._settings.signalr_recovery_queue_maxsize)
-            pre_connect_events: deque[SignalREvent] = deque(maxlen=pre_connect_cap)
-            pre_connect_overflow = 0
-            overflow_buckets: set[tuple[str, int]] = set()
-
-            for trailing_frame in handshake_frames[1:]:
-                sig, frame_events = self._classify_frame(
-                    trailing_frame,
-                    recv_mono=now_mono,
-                    token=token,
-                    live_mode=session_live,
-                )
-                if sig is not None:
-                    self._apply_lifecycle_signal(
-                        sig,
-                        token_digest=token_digest,
-                        token_epoch=token_epoch,
-                    )
-                    disconnect_code = sig.code
-                    disconnect_reason = sig.reason
-                    return
-                pre_connect_overflow += self._buffer_pre_connect_events(
-                    frame_events,
-                    pre_connect_events=pre_connect_events,
-                    pre_connect_cap=pre_connect_cap,
-                    overflow_buckets=overflow_buckets,
-                )
-            if handshake_parse_err is not None:
-                raise handshake_parse_err
 
             await self._sync_session_subscriptions(ws)
 
@@ -1982,16 +2019,24 @@ class SignalRMarketHub:
                     disconnect_code = "provider_restriction_uncertain"
                     will_reconnect_override = False
             elif not handshake_confirmed and pending_committed:
-                disconnect_code = "connect_error"
-                hold_ok = await self._await_shielded(
-                    self._invoke_connect_outcome(
-                        "HOLD",
-                        0.0,
-                        False,
-                        disconnect_reason,
+                if _is_conclusive_connect_failure(exc):
+                    disconnect_code = "connect_error"
+                    hold_ok = await self._await_shielded(
+                        self._invoke_connect_outcome(
+                            "HOLD",
+                            0.0,
+                            False,
+                            disconnect_reason,
+                        )
                     )
-                )
-                if not hold_ok:
+                    if not hold_ok:
+                        self._hub_paused = True
+                        self._pause_reason = "provider_restriction_uncertain"
+                        disconnect_code = "provider_restriction_uncertain"
+                        will_reconnect_override = False
+                else:
+                    # Unknown provider outcome (e.g., dial/handshake TimeoutError): keep
+                    # PENDING in SQLite and fail closed rather than overwriting with HOLD(0, F).
                     self._hub_paused = True
                     self._pause_reason = "provider_restriction_uncertain"
                     disconnect_code = "provider_restriction_uncertain"

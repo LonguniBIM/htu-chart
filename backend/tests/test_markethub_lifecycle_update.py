@@ -6,7 +6,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -2432,3 +2432,377 @@ async def test_r2_p1_03_04_p2_03_batch_malformed_json_completion_errors_and_hand
             assert login_n >= 2
         finally:
             await hub_b.stop()
+
+
+# ---------------------------------------------------------------------------
+# Review Round-3 Regression Coverage (MH-01..MH-05, P2-01..P2-05)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r3_mh01_handshake_batch_logout_invalidates_jwt_despite_trigger_reconnect() -> None:
+    """GatewayLogout in handshake_frames[1:] invalidates JWT even if trigger_reconnect cancels."""
+    settings = Settings(
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    login_n = 0
+    tokens = ["jwt-mh01-1", "jwt-mh01-2", "jwt-mh01-3"]
+    dialed_tokens: list[str] = []
+    connected_second = asyncio.Event()
+
+    def auth_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal login_n
+        if req.url.path == "/api/Auth/loginKey":
+            tok = tokens[min(login_n, len(tokens) - 1)]
+            login_n += 1
+            return httpx.Response(200, json={"success": True, "token": tok})
+        return httpx.Response(404)
+
+    class _HandshakeLogoutBatchTransport(_MockSignalRTransport):
+        async def send(self, data: str) -> None:
+            for chunk in data.split(SIGNALR_RECORD_SEPARATOR):
+                if chunk.strip():
+                    frame = json.loads(chunk)
+                    self.sent_frames.append(frame)
+                    if frame.get("protocol") == "json":
+                        batch = (
+                            json.dumps({})
+                            + SIGNALR_RECORD_SEPARATOR
+                            + json.dumps(
+                                {
+                                    "type": 1,
+                                    "target": "GatewayLogout",
+                                    "arguments": ["revoked-in-batch"],
+                                }
+                            )
+                            + SIGNALR_RECORD_SEPARATOR
+                        )
+                        await self.incoming.put(batch)
+
+    async def ws_factory(url: str, headers: dict[str, str]) -> _MockSignalRTransport:
+        dialed_tokens.append(_extract_ws_token(url, headers))
+        if len(dialed_tokens) == 1:
+            return _HandshakeLogoutBatchTransport()
+        return _MockSignalRTransport()
+
+    async def on_evt(evt: SignalREvent) -> None:
+        if isinstance(evt, SignalRConnectedEvent) and len(dialed_tokens) >= 2:
+            connected_second.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(auth_handler)) as client:
+        auth = TopstepAuthService(settings, client)
+        await auth.login("alice", "api-key")
+        hub: SignalRMarketHub
+
+        reconn_tasks: list[asyncio.Task[None]] = []
+
+        async def _outcome(kind: str, _dur: float, _paused: bool, _reason: str) -> bool:
+            if len(dialed_tokens) == 1 and kind == "HOLD":
+                reconn_tasks.append(asyncio.create_task(hub.trigger_reconnect()))
+                await asyncio.sleep(0.01)
+            return True
+
+        hub = SignalRMarketHub(
+            settings,
+            auth_service=auth,
+            ws_factory=ws_factory,
+            on_event=on_evt,
+            contracts=[CID_MES],
+            on_connect_outcome=_outcome,
+        )
+        hub.start()
+        try:
+            await asyncio.wait_for(connected_second.wait(), timeout=2.0)
+            if reconn_tasks:
+                await asyncio.gather(*reconn_tasks)
+            assert dialed_tokens[:2] == ["jwt-mh01-1", "jwt-mh01-2"]
+            assert login_n >= 2
+        finally:
+            await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_r3_mh02_login_retiring_recovery_blocks_concurrent_ensure_token_old_key() -> None:
+    """Concurrent ensure_token() waits for login() instead of reusing old credentials."""
+    settings = Settings(upstream_total_timeout_sec=2.0, upstream_max_retries=0)
+    old_recover_started = asyncio.Event()
+    allow_old_recover_finish = asyncio.Event()
+    allow_new_login_finish = asyncio.Event()
+    keys_posted: list[str] = []
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path != "/api/Auth/loginKey":
+            return httpx.Response(404)
+        body = json.loads(req.content.decode("utf-8"))
+        api_key = str(body.get("apiKey", ""))
+        keys_posted.append(api_key)
+        if len(keys_posted) == 1:
+            return httpx.Response(200, json={"success": True, "token": "jwt-old-1"})
+        if api_key == "old-key":
+            old_recover_started.set()
+            await allow_old_recover_finish.wait()
+            return httpx.Response(200, json={"success": True, "token": "jwt-old-recovered"})
+        await allow_new_login_finish.wait()
+        return httpx.Response(200, json={"success": True, "token": "jwt-new-2"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        auth = TopstepAuthService(settings, client)
+        await auth.login("alice", "old-key")
+        auth.invalidate_token(expected_digest=auth.current_token_digest)
+
+        old_rec = asyncio.create_task(auth.recover_session())
+        await asyncio.wait_for(old_recover_started.wait(), timeout=2.0)
+
+        new_login = asyncio.create_task(auth.login("alice", "new-key"))
+        await asyncio.sleep(0.02)
+        allow_old_recover_finish.set()
+
+        # Concurrent ensure_token() while login() is in progress MUST wait and get jwt-new-2.
+        ensure_t = asyncio.create_task(auth.ensure_token())
+        await asyncio.sleep(0.02)
+        allow_new_login_finish.set()
+
+        await new_login
+        tok = await ensure_t
+        try:
+            await old_rec
+        except TopstepAuthError:
+            pass
+
+        assert tok == "jwt-new-2"
+        assert keys_posted.count("old-key") == 2
+        assert keys_posted[-1] == "new-key"
+
+
+@pytest.mark.asyncio
+async def test_r3_p2_01_key_rotation_enforced_mid_login_blocks_jwt_install() -> None:
+    """Key rotation enforced while login HTTP is in-flight prevents token/reauth install."""
+    stale_date = (datetime.now(UTC) - timedelta(days=45)).date().isoformat()
+    settings = Settings(
+        topstepx_key_updated_at=stale_date,
+        key_rotation_days=30,
+        key_rotation_enforce=False,
+        upstream_total_timeout_sec=2.0,
+    )
+    in_http = asyncio.Event()
+    release_http = asyncio.Event()
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/Auth/loginKey":
+            in_http.set()
+            await release_http.wait()
+            return httpx.Response(200, json={"success": True, "token": "jwt-must-not-install"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        auth = TopstepAuthService(settings, client)
+        login_task = asyncio.create_task(auth.login("alice", "api-key"))
+        await asyncio.wait_for(in_http.wait(), timeout=2.0)
+
+        settings.key_rotation_enforce = True
+        release_http.set()
+        with pytest.raises(KeyRotationRequiredError):
+            await login_task
+        assert auth.is_connected is False
+        assert auth.reauth_allowed is False
+        assert auth.can_retry_login is False
+
+
+@pytest.mark.asyncio
+async def test_r3_mh03_p2_05_resume_on_healthy_live_session_returns_not_paused(
+    tmp_path: Path,
+) -> None:
+    """POST /api/feed/resume returns 200 resumed=False reason=not_paused when LIVE and unpaused."""
+    settings = Settings(
+        app_env="production",
+        app_password_hash=TEST_PW_HASH,
+        app_session_secret="session-secret-r3-mh03",
+        data_dir=tmp_path / "data",
+        signalr_enabled=False,
+    )
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-mh03"})
+        )
+    )
+    app = create_app(settings=settings, http_client=upstream)
+    try:
+        async with app.router.lifespan_context(app):
+            asgi = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+            async with httpx.AsyncClient(
+                transport=asgi,
+                base_url="http://127.0.0.1:8000",
+            ) as client:
+                login_r = await client.post("/api/auth/login", json={"password": TEST_PW})
+                assert login_r.status_code == 200
+                csrf = login_r.json()["csrf_token"]
+                svc: LiveFeedService = app.state.live_feed_service
+                svc._hub_session_owner = 1
+                svc._hub_session_retiring = None
+                svc._persisted_hub_paused = False
+                svc._feed_state = "LIVE"
+
+                resp = await client.post("/api/feed/resume", headers={"X-CSRF-Token": csrf})
+                assert resp.status_code == 200
+                body = resp.json()
+                assert body["resumed"] is False
+                assert body["reason"] == "not_paused"
+                assert body["feed_state"] == "LIVE"
+    finally:
+        await upstream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r3_mh04_resume_auth_invalidated_during_sqlite_await_returns_409(
+    tmp_path: Path,
+) -> None:
+    """Auth invalidated while resume_feed awaits HOLD(0, False) raises 409 auth_unavailable."""
+    from app.services.live_feed_service import FeedResumeDeniedError
+
+    class _DisconnectDuringWriteStore(SqliteStore):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.on_write: Callable[[], Awaitable[None]] | None = None
+
+        async def write_hub_restriction_state(self, **kwargs: Any) -> Any:
+            res = await super().write_hub_restriction_state(**kwargs)
+            if self.on_write is not None:
+                await self.on_write()
+            return res
+
+    store = _DisconnectDuringWriteStore(tmp_path / "r3_mh04.db")
+    store.initialize()
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-mh04"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+            )
+            svc._persisted_hub_paused = True
+            svc._persisted_pause_reason = "rate_limited_paused"
+            svc._hub._hub_paused = True
+            svc._hub._pause_reason = "rate_limited_paused"
+
+            async def _drop_auth() -> None:
+                await auth.disconnect()
+
+            store.on_write = _drop_auth
+            with pytest.raises(FeedResumeDeniedError) as exc_info:
+                await svc.resume_feed()
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.code == "auth_unavailable"
+            assert svc._hub.hub_paused is True
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_r3_p2_04_is_closing_only_mock_transport_returns_unverified() -> None:
+    """Mock transport exposing only is_closing() -> True yields confirmed_closed=False."""
+
+    class _IsClosingOnlyWs:
+        def __init__(self) -> None:
+            self.incoming: asyncio.Queue[str | Exception] = asyncio.Queue()
+
+        async def send(self, _data: str) -> None:
+            await self.incoming.put("{}" + SIGNALR_RECORD_SEPARATOR)
+
+        async def recv(self) -> str:
+            item = await self.incoming.get()
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        async def close(self) -> None:
+            return None
+
+        def is_closing(self) -> bool:
+            return True
+
+    settings = Settings(signalr_teardown_close_timeout_sec=0.05)
+    hub = SignalRMarketHub(
+        settings,
+        token_provider=lambda: asyncio.sleep(0, result="jwt-p2-04"),
+        ws_factory=lambda _u, _h: asyncio.sleep(0, result=_IsClosingOnlyWs()),
+        contracts=[CID_MES],
+    )
+    outcome = await hub._close_transport(cast(Any, _IsClosingOnlyWs()))
+    assert outcome.confirmed_closed is False
+    assert outcome.error is not None
+
+
+@pytest.mark.asyncio
+async def test_r3_mh05_p2_03_ws_timeout_after_pending_keeps_pending_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """ws_factory TimeoutError after PENDING commit keeps PENDING in SQLite and fails closed."""
+    store = SqliteStore(tmp_path / "r3_mh05.db")
+    store.initialize()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    dial_count = 0
+
+    async def ws_timeout(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+        nonlocal dial_count
+        dial_count += 1
+        raise TimeoutError("dial timed out")
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-mh05"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_timeout,
+                contracts=[CID_MES],
+            )
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+                signalr_hub=hub,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.start()
+            try:
+                for _ in range(50):
+                    if svc.get_status_snapshot()["provider_restriction_uncertain"]:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.03)
+                assert dial_count == 1
+                assert svc._provider_restriction_uncertain is True
+                assert hub.hub_paused is True
+                assert hub.pause_reason == "provider_restriction_uncertain"
+                persisted = await store.load_hub_restriction_state()
+                assert persisted.uncertain is True
+                assert persisted.state is not None
+                assert persisted.state.kind == "PENDING"
+            finally:
+                await svc.stop()
+    finally:
+        store.close()

@@ -108,6 +108,9 @@ class TopstepAuthService:
         self._reauth_explicitly_disabled: bool = False
         self._in_flight_reauth_task: asyncio.Task[str] | None = None
         self._in_flight_reauth_epoch: int | None = None
+        self._login_in_progress: int = 0
+        self._login_idle_event = asyncio.Event()
+        self._login_idle_event.set()
         self._auth_backoff_until_mono: float | None = None
         self._connection_state: ConnectionState = "DISCONNECTED"
         self._last_error: str | None = None
@@ -189,6 +192,20 @@ class TopstepAuthService:
     ) -> str:
         """Single-flight JWT recovery shared across Hub, Watchdog, scheduled refresh, and REST."""
         self._enforce_key_rotation(now=now)
+        if self._login_in_progress > 0:
+            entry_epoch = self._auth_epoch
+            try:
+                await asyncio.wait_for(
+                    self._login_idle_event.wait(),
+                    timeout=self._settings.upstream_total_timeout_sec,
+                )
+            except TimeoutError as exc:
+                raise UpstreamTimeoutError("TopstepX login timed out") from exc
+            if self._auth_epoch != entry_epoch:
+                if self._token is not None and self._is_reauth_eligible():
+                    self._notify_active_scopes(self._token, self._api_key)
+                    return self._token
+                raise TopstepAuthError("TopstepX auth session changed during concurrent login")
         if expected_epoch is not None and expected_epoch != self._auth_epoch:
             raise TopstepAuthError("TopstepX auth session epoch changed; recovery aborted")
         if not self._is_reauth_eligible() or not self._username or not self._api_key:
@@ -386,11 +403,13 @@ class TopstepAuthService:
         rotation = self.compute_key_rotation(now=now)
         if rotation.key_rotation_enforced and rotation.key_age_days is None:
             msg = "TOPSTEPX_KEY_UPDATED_AT must be configured when KEY_ROTATION_ENFORCE=true"
+            self._auth_epoch += 1
             self._reauth_allowed = False
             self._reauth_explicitly_disabled = True
             self._clear_session_state(msg)
             raise KeyRotationRequiredError(msg)
         if rotation.key_rotation_enforced and rotation.key_rotation_due:
+            self._auth_epoch += 1
             self._reauth_allowed = False
             self._reauth_explicitly_disabled = True
             self._clear_session_state("TopstepX API key rotation is due and enforced")
@@ -419,8 +438,10 @@ class TopstepAuthService:
         """Authenticate with TopstepX /api/Auth/loginKey under total deadline."""
         self._auth_epoch += 1
         target_epoch = self._auth_epoch
-        await self._retire_in_flight_reauth()
+        self._login_in_progress += 1
+        self._login_idle_event.clear()
         try:
+            await self._retire_in_flight_reauth()
             await asyncio.wait_for(
                 self._acquire_and_login(
                     username=username,
@@ -433,6 +454,10 @@ class TopstepAuthService:
             )
         except TimeoutError as exc:
             raise UpstreamTimeoutError("TopstepX login timed out") from exc
+        finally:
+            self._login_in_progress -= 1
+            if self._login_in_progress == 0:
+                self._login_idle_event.set()
 
     async def _acquire_and_login(
         self,
@@ -516,6 +541,7 @@ class TopstepAuthService:
 
         if expected_epoch is not None and expected_epoch != self._auth_epoch:
             raise TopstepAuthError("TopstepX login superseded by newer auth epoch")
+        self._enforce_key_rotation(now=now)
 
         token = data.get("token")
         if not token or not isinstance(token, str):

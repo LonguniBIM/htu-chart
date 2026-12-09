@@ -1379,12 +1379,6 @@ class LiveFeedService:
                         "transport_teardown_unresolved",
                         "Previous WebSocket teardown was unresolved; clean restart required",
                     )
-                if self._hub_session_owner is not None or self._hub_session_retiring is not None:
-                    raise FeedResumeDeniedError(
-                        409,
-                        "transport_teardown_in_progress",
-                        "WebSocket teardown is still in progress; retry after teardown completes",
-                    )
                 if self._provider_restriction_uncertain:
                     raise FeedResumeDeniedError(
                         429,
@@ -1406,6 +1400,15 @@ class LiveFeedService:
                         "hub_paused": False,
                         "pause_reason": None,
                     }
+
+                if self._hub_session_retiring is not None or (
+                    hub_paused and self._hub_session_owner is not None
+                ):
+                    raise FeedResumeDeniedError(
+                        409,
+                        "transport_teardown_in_progress",
+                        "WebSocket teardown is still in progress; retry after teardown completes",
+                    )
 
                 now_mono = self._mono_clock()
                 cooldown_rem = 0.0
@@ -1477,6 +1480,30 @@ class LiveFeedService:
                         "provider_restriction_uncertain",
                         "Provider restriction state is uncertain; manual inspection required",
                     )
+
+                auth_connected = bool(self._auth.is_connected)
+                reauth_eligible = bool(
+                    getattr(self._auth, "can_retry_login", False)
+                    or getattr(self._auth, "reauth_allowed", False)
+                )
+                if not auth_connected and not reauth_eligible:
+                    raise FeedResumeDeniedError(
+                        409,
+                        "auth_unavailable",
+                        "TopstepX authentication is unavailable; connect before resuming feed",
+                    )
+                compute_rot = getattr(self._auth, "compute_key_rotation", None)
+                if callable(compute_rot):
+                    rot = compute_rot()
+                    if getattr(rot, "key_rotation_enforced", False) and (
+                        getattr(rot, "key_age_days", None) is None
+                        or getattr(rot, "key_rotation_due", False)
+                    ):
+                        raise FeedResumeDeniedError(
+                            409,
+                            "auth_unavailable",
+                            "TopstepX API key rotation is required before resuming feed",
+                        )
 
                 hub_was_paused = bool(getattr(self._hub, "hub_paused", False))
                 if callable(getattr(self._hub, "resume", None)) and hub_was_paused:
@@ -1595,6 +1622,8 @@ class LiveFeedService:
                 if event.pause_reason:
                     self._persisted_hub_paused = True
                     self._persisted_pause_reason = event.pause_reason
+                    if event.pause_reason == "provider_restriction_uncertain":
+                        self._provider_restriction_uncertain = True
                 if event.error and not self._last_error:
                     self._last_error = self._redact(event.error)
             self._broadcast_status()
