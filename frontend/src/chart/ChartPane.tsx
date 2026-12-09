@@ -607,7 +607,8 @@ type ActiveViewportIntent =
   | { kind: "tf_plan"; plan: TimeframeViewportPlan; bars: readonly OhlcvBar[] }
   | { kind: "inbound_range"; range: VisibleTimeRange }
   | { kind: "inbound_center"; time: UTCTimestamp }
-  | { kind: "fit_content" }
+  | { kind: "initial_fit" }
+  | { kind: "reset_view" }
   | { kind: "scroll_to_realtime" }
   | { kind: "user_focus"; focus: UserFocusAnchor };
 
@@ -1162,6 +1163,11 @@ export function ChartPane({
   const isApplyingProgrammaticRef = useRef<boolean>(false);
   const chartInteractionLockedRef = useRef<boolean>(false);
   const panePanCandidateRef = useRef<boolean>(false);
+  const mouseDownOriginRef = useRef<{
+    clientX: number;
+    clientY: number;
+    logicalRange: { from: number; to: number } | null;
+  } | null>(null);
   const snapshotRetryCountRef = useRef<number>(0);
   const retryCancelRef = useRef<(() => void) | null>(null);
   const suppressRangeRafRef = useRef<number | null>(null);
@@ -1329,7 +1335,8 @@ export function ChartPane({
         });
         break;
       }
-      case "fit_content":
+      case "initial_fit":
+      case "reset_view":
         timeScale.fitContent();
         break;
       case "scroll_to_realtime":
@@ -1346,7 +1353,7 @@ export function ChartPane({
   const runProgrammaticVisibleRange = useCallback(
     (
       apply: () => void,
-      intent: ActiveViewportIntent = { kind: "fit_content" },
+      intent: ActiveViewportIntent = { kind: "initial_fit" },
       options?: { suppressPeer?: boolean; broadcastOnSettle?: boolean },
     ) => {
       const suppressPeer = options?.suppressPeer ?? true;
@@ -3132,8 +3139,26 @@ export function ChartPane({
         !useReplayStore.getState().pickStartArmed
       ) {
         panePanCandidateRef.current = true;
+        const rawLogical =
+          typeof chart.timeScale().getVisibleLogicalRange === "function"
+            ? chart.timeScale().getVisibleLogicalRange()
+            : null;
+        const logicalRange =
+          rawLogical !== null &&
+          typeof rawLogical.from === "number" &&
+          typeof rawLogical.to === "number" &&
+          Number.isFinite(rawLogical.from) &&
+          Number.isFinite(rawLogical.to)
+            ? { from: rawLogical.from, to: rawLogical.to }
+            : null;
+        mouseDownOriginRef.current = {
+          clientX: event.clientX,
+          clientY: event.clientY,
+          logicalRange,
+        };
       } else {
         panePanCandidateRef.current = false;
+        mouseDownOriginRef.current = null;
       }
     };
 
@@ -3168,7 +3193,34 @@ export function ChartPane({
       ) {
         if ((event.buttons & 1) === 0) {
           panePanCandidateRef.current = false;
+          mouseDownOriginRef.current = null;
         }
+        return;
+      }
+      const origin = mouseDownOriginRef.current;
+      if (origin === null) {
+        return;
+      }
+      const movedPx = Math.hypot(event.clientX - origin.clientX, event.clientY - origin.clientY);
+      const rawCurrentLogical =
+        typeof chart.timeScale().getVisibleLogicalRange === "function"
+          ? chart.timeScale().getVisibleLogicalRange()
+          : null;
+      const currentLogical =
+        rawCurrentLogical !== null &&
+        typeof rawCurrentLogical.from === "number" &&
+        typeof rawCurrentLogical.to === "number" &&
+        Number.isFinite(rawCurrentLogical.from) &&
+        Number.isFinite(rawCurrentLogical.to)
+          ? { from: rawCurrentLogical.from, to: rawCurrentLogical.to }
+          : null;
+      const logicalChanged =
+        (origin.logicalRange === null) !== (currentLogical === null) ||
+        (origin.logicalRange !== null &&
+          currentLogical !== null &&
+          (currentLogical.from !== origin.logicalRange.from ||
+            currentLogical.to !== origin.logicalRange.to));
+      if (movedPx < 5 && !logicalChanged) {
         return;
       }
       if (
@@ -3182,6 +3234,7 @@ export function ChartPane({
 
     const handleWindowMouseUpOrBlur = () => {
       panePanCandidateRef.current = false;
+      mouseDownOriginRef.current = null;
     };
 
     container.addEventListener("pointerdown", handlePointerDown);
@@ -3228,7 +3281,9 @@ export function ChartPane({
       if (isApplyingProgrammaticRef.current) {
         return;
       }
-      if (activeOp !== null && activeOp.intent.kind !== "fit_content") {
+      // Keep passive initial_fit transparent to AgentStore so immediate post-mount callbacks
+      // report directly, while explicit reset_view suppresses pre-settle noise until rAF.
+      if (activeOp !== null && activeOp.intent.kind !== "initial_fit") {
         if (activeOp.suppressPeer) {
           return;
         }
@@ -3323,6 +3378,7 @@ export function ChartPane({
       cancelPendingRangeSuppressionRaf();
       activeProgrammaticOpRef.current = null;
       panePanCandidateRef.current = false;
+      mouseDownOriginRef.current = null;
       suppressTimeClickRef.current = false;
       dragRef.current = null;
       draftRef.current = null;
@@ -3709,7 +3765,7 @@ export function ChartPane({
       () => {
         chart.timeScale().fitContent();
       },
-      { kind: "fit_content" },
+      { kind: "reset_view" },
       { suppressPeer: true, broadcastOnSettle: false },
     );
     setAutoFitEnabled(true);
@@ -4261,13 +4317,15 @@ export function ChartPane({
           activeInboundSync.scopeIdentity === nextScopeIdentity &&
           activeInboundSync.intentRev === viewportIntentRevRef.current;
         const pendingActiveOp = activeProgrammaticOpRef.current;
+        // Preserve active programmatic intents (including explicit reset_view) except passive initial_fit
+        // so immediate pre-rAF user zoom snapshots on resync still inspect live viewport bounds.
         const shouldPreserveActiveOp =
           liveCursorTime === null &&
           visibleBars.length > 0 &&
           !needsInitialViewportApply &&
           !hasValidPendingInbound &&
           pendingActiveOp !== null &&
-          pendingActiveOp.intent.kind !== "fit_content" &&
+          pendingActiveOp.intent.kind !== "initial_fit" &&
           (pendingActiveOp.intent.kind !== "user_focus" || pendingActiveOp.broadcastOnSettle);
         const prevBarsForSnapshot = barsRef.current;
         const viewportSnapshot =
@@ -4302,7 +4360,6 @@ export function ChartPane({
         renderLegendForBar(lastBar, prevClose);
 
         if (visibleBars.length === 0) {
-          hasUsableBarsForTargetRef.current = "";
           candleSeriesRef.current?.setData(candles);
           volumeSeriesRef.current?.setData(volumes);
           if (pendingRestoreRef.current !== null) {
@@ -4420,7 +4477,7 @@ export function ChartPane({
                     volumeSeriesRef.current?.setData(volumes);
                     chartRef.current?.timeScale().fitContent();
                   },
-                  { kind: "fit_content" },
+                  { kind: "initial_fit" },
                   { suppressPeer: true, broadcastOnSettle: false },
                 );
               }
