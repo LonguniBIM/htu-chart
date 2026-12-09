@@ -301,21 +301,36 @@ def _parse_finite_number(val: Any) -> float | None:
     return fval
 
 
-def parse_market_hub_frames(raw_message: str | bytes) -> list[dict[str, Any]]:
-    """Decode one or more SignalR JSON frames delimited by record separator 0x1e."""
+def parse_market_hub_frames_partial(
+    raw_message: str | bytes,
+) -> tuple[list[dict[str, Any]], json.JSONDecodeError | None]:
+    """Decode valid 0x1e-delimited SignalR JSON frames, returning any malformed trailing error."""
     if isinstance(raw_message, bytes):
         text = raw_message.decode("utf-8", errors="replace")
     else:
         text = raw_message
 
     frames: list[dict[str, Any]] = []
+    parse_error: json.JSONDecodeError | None = None
     for chunk in text.split(SIGNALR_RECORD_SEPARATOR):
         stripped = chunk.strip()
         if not stripped:
             continue
-        parsed = json.loads(stripped)
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            parse_error = exc
+            break
         if isinstance(parsed, dict):
             frames.append(parsed)
+    return frames, parse_error
+
+
+def parse_market_hub_frames(raw_message: str | bytes) -> list[dict[str, Any]]:
+    """Decode one or more SignalR JSON frames delimited by record separator 0x1e."""
+    frames, parse_error = parse_market_hub_frames_partial(raw_message)
+    if parse_error is not None:
+        raise parse_error
     return frames
 
 
@@ -1241,13 +1256,21 @@ class SignalRMarketHub:
         sub_info = self._pending_subscriptions.pop(inv_key, None) if inv_key else None
         fut = self._pending_ack_futures.pop(inv_key, None) if inv_key else None
         err_msg = frame.get("error")
-        if err_msg:
-            safe_err = self._redact(str(err_msg), token)
-            target_desc = (
-                f"{sub_info[0]}({sub_info[1]})"
-                if sub_info is not None
-                else f"invocation={inv_id}"
-            )
+        if sub_info is None:
+            if fut is not None and not fut.done():
+                fut.cancel()
+            if err_msg is not None:
+                safe_err = self._redact(str(err_msg), token)[:200]
+                logger.debug(
+                    "Ignoring untracked SignalR type=3 completion error (invocation=%s): %s",
+                    inv_id,
+                    safe_err,
+                )
+            return None
+        if err_msg is not None:
+            err_text = str(err_msg) if str(err_msg) else "empty error"
+            safe_err = self._redact(err_text, token)
+            target_desc = f"{sub_info[0]}({sub_info[1]})"
             rej_exc = ConnectionError(f"SignalR invocation rejected ({target_desc}): {safe_err}")
             if fut is not None and not fut.done():
                 fut.set_exception(rej_exc)
@@ -1660,12 +1683,12 @@ class SignalRMarketHub:
 
             await asyncio.wait_for(ws.send(SIGNALR_HANDSHAKE_FRAME), timeout=self._connect_timeout)
             handshake_raw = await asyncio.wait_for(ws.recv(), timeout=self._connect_timeout)
-            handshake_frames = parse_market_hub_frames(handshake_raw)
+            handshake_frames, handshake_parse_err = parse_market_hub_frames_partial(handshake_raw)
             if not handshake_frames:
+                if handshake_parse_err is not None:
+                    raise handshake_parse_err
                 raise ConnectionError("SignalR handshake returned empty response")
             first_frame = handshake_frames[0]
-            if first_frame.get("error"):
-                raise ConnectionError(f"SignalR handshake error: {first_frame['error']}")
             if "type" in first_frame:
                 sig, _ = self._classify_frame(
                     first_frame,
@@ -1692,6 +1715,16 @@ class SignalRMarketHub:
                     disconnect_reason = sig.reason
                     return
                 raise ConnectionError("SignalR handshake missing ACK frame")
+            if "error" in first_frame:
+                err_val = first_frame.get("error")
+                err_text = str(err_val) if err_val not in (None, "") else "empty error"
+                raise ConnectionError(f"SignalR handshake error: {self._redact(err_text, token)}")
+            if not set(first_frame.keys()).issubset({"minorVersion"}):
+                unexpected = ", ".join(sorted(str(k) for k in first_frame.keys()))
+                raise ConnectionError(
+                    "Unexpected SignalR handshake response keys: "
+                    f"{self._redact(unexpected, token)}"
+                )
 
             handshake_confirmed = True
             self._consecutive_429_count = 0
@@ -1738,6 +1771,8 @@ class SignalRMarketHub:
                     pre_connect_cap=pre_connect_cap,
                     overflow_buckets=overflow_buckets,
                 )
+            if handshake_parse_err is not None:
+                raise handshake_parse_err
 
             await self._sync_session_subscriptions(ws)
 
@@ -1759,7 +1794,8 @@ class SignalRMarketHub:
                 raw_msg = await asyncio.wait_for(ws.recv(), timeout=remaining)
                 recv_mono = self._mono_clock()
                 self._last_event_monotonic = recv_mono
-                for frame in parse_market_hub_frames(raw_msg):
+                ack_frames, ack_parse_err = parse_market_hub_frames_partial(raw_msg)
+                for frame in ack_frames:
                     sig, frame_events = self._classify_frame(
                         frame,
                         recv_mono=recv_mono,
@@ -1781,6 +1817,8 @@ class SignalRMarketHub:
                         pre_connect_cap=pre_connect_cap,
                         overflow_buckets=overflow_buckets,
                     )
+                if ack_parse_err is not None:
+                    raise ack_parse_err
 
             if self._stopping or eff_gen != self._session_generation:
                 raise asyncio.CancelledError
@@ -1875,7 +1913,7 @@ class SignalRMarketHub:
                 raw_msg = recv_task.result()
                 recv_mono = self._mono_clock()
                 self._last_event_monotonic = recv_mono
-                frames = parse_market_hub_frames(raw_msg)
+                frames, msg_parse_err = parse_market_hub_frames_partial(raw_msg)
                 for frame in frames:
                     sig, frame_events = self._classify_frame(
                         frame,
@@ -1895,6 +1933,8 @@ class SignalRMarketHub:
                     for evt in frame_events:
                         self._record_tick_activity(evt)
                         await self._emit(evt)
+                if msg_parse_err is not None:
+                    raise msg_parse_err
 
         except asyncio.CancelledError:
             disconnect_code = "cancelled"

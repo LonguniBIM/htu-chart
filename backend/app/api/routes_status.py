@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 from typing import Annotated, Any
 
@@ -237,11 +238,19 @@ async def connect_topstep(
 
 @router.post("/disconnect")
 async def disconnect_topstep(
+    request: Request,
     _session: Annotated[SessionData, Depends(require_csrf)],
     topstep_auth: Annotated[TopstepAuthService, Depends(_get_topstep_auth)],
     live_feed_service: Annotated[LiveFeedService, Depends(_get_live_feed_service)],
 ) -> dict[str, Any]:
     """Clear in-memory TopstepX JWT and mark connection DISCONNECTED."""
+    auto_task = getattr(request.app.state, "auto_connect_task", None)
+    if auto_task is not None and hasattr(auto_task, "cancel"):
+        if not auto_task.done():
+            auto_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await auto_task
+        request.app.state.auto_connect_task = None
     await live_feed_service.disconnect_with_auth()
     return topstep_auth.get_status()
 

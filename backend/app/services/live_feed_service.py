@@ -379,6 +379,7 @@ class LiveFeedService:
         self._persisted_hub_paused = False
         self._persisted_pause_reason: str | None = None
         self._hub_restriction_loaded = False
+        self._restriction_load_lock = asyncio.Lock()
         self._hub_session_owner: int | None = None
         self._hub_session_retiring: int | None = None
         self._hub_session_last_final = 0
@@ -428,37 +429,42 @@ class LiveFeedService:
     async def _ensure_hub_restriction_loaded(self) -> None:
         if self._hub_restriction_loaded:
             return
-        self._hub_restriction_loaded = True
-        if not hasattr(self._sqlite, "load_hub_restriction_state"):
-            return
-        res = await self._sqlite.load_hub_restriction_state()
-        if res.uncertain:
-            self._provider_restriction_uncertain = True
-            self._last_error = self._redact(res.error or "Provider restriction state uncertain")
-            return
-        if res.state is not None and res.state.kind == "HOLD":
-            now_mono = self._mono_clock()
-            deadline: float | None = None
-            if res.state.duration_sec > 0:
-                deadline = now_mono + float(res.state.duration_sec)
-                self._rate_limit_cooldown_until_mono = max(
-                    self._rate_limit_cooldown_until_mono or 0.0,
-                    deadline,
+        async with self._restriction_load_lock:
+            if self._hub_restriction_loaded:
+                return
+            if not hasattr(self._sqlite, "load_hub_restriction_state"):
+                self._hub_restriction_loaded = True
+                return
+            res = await self._sqlite.load_hub_restriction_state()
+            if res.uncertain:
+                self._provider_restriction_uncertain = True
+                self._last_error = self._redact(
+                    res.error or "Provider restriction state uncertain"
                 )
-            if res.state.paused:
-                self._persisted_hub_paused = True
-                self._persisted_pause_reason = "rate_limited_paused"
-                if res.state.reason and res.state.reason not in {
-                    "rate_limited_paused",
-                    "http_429_rate_limit",
-                }:
-                    self._last_error = self._redact(res.state.reason)
-            if callable(getattr(self._hub, "set_persisted_restriction", None)):
-                self._hub.set_persisted_restriction(
-                    cooldown_until_mono=deadline,
-                    paused=res.state.paused,
-                    pause_reason=self._persisted_pause_reason,
-                )
+            elif res.state is not None and res.state.kind == "HOLD":
+                now_mono = self._mono_clock()
+                deadline: float | None = None
+                if res.state.duration_sec > 0:
+                    deadline = now_mono + float(res.state.duration_sec)
+                    self._rate_limit_cooldown_until_mono = max(
+                        self._rate_limit_cooldown_until_mono or 0.0,
+                        deadline,
+                    )
+                if res.state.paused:
+                    self._persisted_hub_paused = True
+                    self._persisted_pause_reason = "rate_limited_paused"
+                    if res.state.reason and res.state.reason not in {
+                        "rate_limited_paused",
+                        "http_429_rate_limit",
+                    }:
+                        self._last_error = self._redact(res.state.reason)
+                if callable(getattr(self._hub, "set_persisted_restriction", None)):
+                    self._hub.set_persisted_restriction(
+                        cooldown_until_mono=deadline,
+                        paused=res.state.paused,
+                        pause_reason=self._persisted_pause_reason,
+                    )
+            self._hub_restriction_loaded = True
 
     async def _write_restriction_shielded(
         self,
@@ -1155,8 +1161,10 @@ class LiveFeedService:
         if self._running:
             return
         self._stopping = False
-        self._running = True
         await self._ensure_hub_restriction_loaded()
+        if self._stopping or self._running:
+            return
+        self._running = True
         if self._watchdog_task is None or self._watchdog_task.done():
             self._watchdog_task = asyncio.create_task(
                 self._watchdog_loop(),
@@ -1371,6 +1379,12 @@ class LiveFeedService:
                         "transport_teardown_unresolved",
                         "Previous WebSocket teardown was unresolved; clean restart required",
                     )
+                if self._hub_session_owner is not None or self._hub_session_retiring is not None:
+                    raise FeedResumeDeniedError(
+                        409,
+                        "transport_teardown_in_progress",
+                        "WebSocket teardown is still in progress; retry after teardown completes",
+                    )
                 if self._provider_restriction_uncertain:
                     raise FeedResumeDeniedError(
                         429,
@@ -1437,12 +1451,54 @@ class LiveFeedService:
                             "Failed to persist resume state cleanly",
                         )
 
+                if self._stopping:
+                    raise FeedResumeDeniedError(
+                        409,
+                        "disconnect_in_progress",
+                        "Cannot resume MarketHub while disconnect is in progress",
+                    )
+                if self._transport_unverified or getattr(
+                    self._hub, "transport_unverified", False
+                ):
+                    raise FeedResumeDeniedError(
+                        409,
+                        "transport_teardown_unresolved",
+                        "Previous WebSocket teardown was unresolved; clean restart required",
+                    )
+                if self._hub_session_owner is not None or self._hub_session_retiring is not None:
+                    raise FeedResumeDeniedError(
+                        409,
+                        "transport_teardown_in_progress",
+                        "WebSocket teardown is still in progress; retry after teardown completes",
+                    )
+                if self._provider_restriction_uncertain:
+                    raise FeedResumeDeniedError(
+                        429,
+                        "provider_restriction_uncertain",
+                        "Provider restriction state is uncertain; manual inspection required",
+                    )
+
+                hub_was_paused = bool(getattr(self._hub, "hub_paused", False))
+                if callable(getattr(self._hub, "resume", None)) and hub_was_paused:
+                    resumed_ok = self._hub.resume()
+                    if not resumed_ok:
+                        barrier_reason = (
+                            "transport_teardown_unresolved"
+                            if getattr(self._hub, "transport_unverified", False)
+                            else "disconnect_in_progress"
+                            if self._stopping
+                            else "hub_resume_rejected"
+                        )
+                        raise FeedResumeDeniedError(
+                            409,
+                            barrier_reason,
+                            f"MarketHub resume denied ({barrier_reason})",
+                        )
+
                 self._persisted_hub_paused = False
                 self._persisted_pause_reason = None
                 self._rate_limit_cooldown_until_mono = None
                 self._last_disconnect_code = None
-                if callable(getattr(self._hub, "resume", None)):
-                    self._hub.resume()
                 if (
                     self._running
                     and self._settings.signalr_enabled
@@ -1465,6 +1521,8 @@ class LiveFeedService:
         """Stop SignalR, recovery tasks, and watchdog cleanly on shutdown or disconnect."""
         self._stopping = True
         self._running = False
+        if self._hub_session_owner is not None and self._hub_session_retiring is None:
+            self._hub_session_retiring = self._hub_session_owner
         self._scanner_generation += 1
         self._auth_retry_pending = False
         self._bump_generation_and_cancel_live_tasks()

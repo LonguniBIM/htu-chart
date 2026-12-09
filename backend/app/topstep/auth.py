@@ -185,6 +185,7 @@ class TopstepAuthService:
         failed_token_digest: str | None = None,
         expected_epoch: int | None = None,
         force_refresh: bool = False,
+        expected_token_digest: str | None = None,
     ) -> str:
         """Single-flight JWT recovery shared across Hub, Watchdog, scheduled refresh, and REST."""
         self._enforce_key_rotation(now=now)
@@ -203,6 +204,14 @@ class TopstepAuthService:
                 expected_epoch=expected_epoch,
                 reason="TopstepX JWT rejected or logged out",
             )
+
+        if (
+            self._token is not None
+            and expected_token_digest is not None
+            and self.current_token_digest != expected_token_digest
+        ):
+            self._notify_active_scopes(self._token, self._api_key)
+            return self._token
 
         if self._token is not None and not force_refresh and not self.needs_refresh(now=now):
             if failed_token_digest is None or self.current_token_digest != failed_token_digest:
@@ -223,6 +232,7 @@ class TopstepAuthService:
                     start_epoch=start_epoch,
                     now=now,
                     force_refresh=force_refresh,
+                    expected_token_digest=expected_token_digest,
                 ),
                 name=f"topstep-reauth-epoch-{start_epoch}",
             )
@@ -256,6 +266,7 @@ class TopstepAuthService:
         start_epoch: int,
         now: datetime | None = None,
         force_refresh: bool = False,
+        expected_token_digest: str | None = None,
     ) -> str:
         owner_timeout = max(0.01, self._settings.upstream_total_timeout_sec * 0.9)
         try:
@@ -263,6 +274,13 @@ class TopstepAuthService:
                 async with self._lock:
                     if not self._is_reauth_eligible() or self._auth_epoch != start_epoch:
                         raise TopstepAuthError("TopstepX auth recovery preempted")
+                    if (
+                        self._token is not None
+                        and expected_token_digest is not None
+                        and self.current_token_digest != expected_token_digest
+                    ):
+                        self._notify_active_scopes(self._token, self._api_key)
+                        return self._token
                     if (
                         not force_refresh
                         and self._token is not None
@@ -647,7 +665,11 @@ class TopstepAuthService:
                 return await self.recover_session(now=now)
             raise TopstepAuthError("Not connected to TopstepX")
         if self.needs_refresh(now=now):
-            return await self.recover_session(now=now, force_refresh=True)
+            return await self.recover_session(
+                now=now,
+                force_refresh=True,
+                expected_token_digest=self.current_token_digest,
+            )
         self._notify_active_scopes(self._token, self._api_key)
         return self._token
 

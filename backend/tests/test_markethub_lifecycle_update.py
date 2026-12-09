@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -27,7 +28,6 @@ from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
 from app.topstep.errors import (
-    AuthBackoffError,
     KeyRotationRequiredError,
     TopstepAuthError,
     UpstreamHTTPError,
@@ -41,7 +41,6 @@ from app.topstep.signalr_hub import (
     SignalRErrorEvent,
     SignalREvent,
     SignalRMarketHub,
-    SignalRTeardownEvent,
     SignalRTickEvent,
 )
 
@@ -628,17 +627,25 @@ async def test_v2_replacement_option_b_healthy_reset_and_pause() -> None:
     )
     hub.start()
     try:
-        # Session 1 connects, stays >=60s WITHOUT any tick -> replacement count MUST NOT reset.
+        # Session 1 gets replaced immediately -> _consecutive_replaced_count becomes 1 (> 0).
         await asyncio.wait_for(conn_event.wait(), timeout=2.0)
+        conn_event.clear()
+        await transports[-1].push_frame(
+            {"type": 1, "target": "GatewayMarketDataReplaced", "arguments": ["r0"]}
+        )
+        await asyncio.wait_for(conn_event.wait(), timeout=2.0)
+        assert hub.consecutive_replaced_count == 1
+
+        # Session 2 stays >=60s WITHOUT any tick -> replacement count MUST NOT reset (1 -> 2).
         conn_event.clear()
         mono_offset[0] += 70.0
         await transports[-1].push_frame(
             {"type": 1, "target": "GatewayMarketDataReplaced", "arguments": ["r1"]}
         )
         await asyncio.wait_for(conn_event.wait(), timeout=2.0)
-        assert hub.consecutive_replaced_count == 1
+        assert hub.consecutive_replaced_count == 2
 
-        # Session 2 gets a valid tick and stays >=60s -> next replacement resets counter to 0 -> 1.
+        # Session 3 gets a valid tick and stays >=60s -> next replacement resets (2 -> 0 -> 1).
         conn_event.clear()
         await transports[-1].push_frame(
             {
@@ -1061,6 +1068,8 @@ async def test_v3_bv02_unverified_is_closing_only_and_abort_teardown(tmp_path: P
 
     Defect caught: Treating is_closing() as closed or allowing reconnects after unverified close.
     """
+    from app.topstep.signalr_hub import SignalRTeardownEvent
+
     settings = Settings(
         data_dir=tmp_path / "data",
         signalr_teardown_close_timeout_sec=0.05,
@@ -1169,6 +1178,8 @@ async def test_v3_fca_retiring_generation_isolation_and_f03_per_contract_alerts(
     Defect caught: Zero-gen teardown mutating state, duplicate disconnect bumping _generation,
     or stop() dropping final teardown.
     """
+    from app.topstep.signalr_hub import SignalRTeardownEvent
+
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
     store = SqliteStore(tmp_path / "meta.db")
     store.initialize()
@@ -1364,6 +1375,8 @@ async def test_v4_single_flight_auth_shield_epoch_and_terminal_halts() -> None:
     Defect caught: Duplicate /api/Auth/loginKey stampede, waiter cancel killing siblings, or
     stale logout invalidating newly recovered JWT.
     """
+    from app.topstep.errors import AuthBackoffError
+
     settings = Settings(upstream_max_retries=0)
     login_calls = 0
     in_login = asyncio.Event()
@@ -1466,10 +1479,11 @@ async def test_v5_rest_401_single_retry_and_redaction() -> None:
     Defect caught: Skipping 401 recovery when upstream_max_retries=0 or on last attempt,
     looping indefinitely on repeated 401, or leaking JWT in error message.
     """
-    # Case 1: upstream_max_retries=0 -> 401 recovers once and succeeds
+    # Case 1: upstream_max_retries=0 -> 401 recovers once and succeeds with new Bearer header
     seq: list[int] = [401, 200]
     login_n = 0
     rest_n = 0
+    seen_auth_headers: list[str | None] = []
 
     async def handler1(req: httpx.Request) -> httpx.Response:
         nonlocal login_n, rest_n
@@ -1477,6 +1491,7 @@ async def test_v5_rest_401_single_retry_and_redaction() -> None:
             login_n += 1
             return httpx.Response(200, json={"success": True, "token": f"jwt-r-{login_n}"})
         if req.url.path == "/api/Contract/search":
+            seen_auth_headers.append(req.headers.get("Authorization"))
             status_code = seq[min(rest_n, len(seq) - 1)]
             rest_n += 1
             if status_code == 401:
@@ -1495,6 +1510,7 @@ async def test_v5_rest_401_single_retry_and_redaction() -> None:
         assert contracts == [{"id": CID_MES}]
         assert login_n == 2
         assert rest_n == 2
+        assert seen_auth_headers == ["Bearer jwt-r-1", "Bearer jwt-r-2"]
 
     # Case 2: upstream_max_retries=2 with [503, 503, 401, 200] (last-attempt 401)
     seq = [503, 503, 401, 200]
@@ -1818,6 +1834,8 @@ async def test_p1_03_05_07_and_p2_04_edge_cases(tmp_path: Path) -> None:
         await hub_hs.stop()
 
     # AuthBackoffError during token fetch must NOT touch MarketHub 429 count or hub_paused.
+    from app.topstep.errors import AuthBackoffError
+
     async def _raise_auth_backoff() -> str:
         raise AuthBackoffError("auth cooldown active", retry_after_sec=9.0)
 
@@ -1899,3 +1917,518 @@ async def test_p1_04_waiter_cancel_force_refresh_does_not_wipe_new_token_and_dis
             await preempt_task
         assert auth.is_connected is False
         assert auth.reauth_allowed is False
+
+
+# ---------------------------------------------------------------------------
+# Review Round-2 P1/P2 Regression Coverage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_01_stop_mid_await_marks_retiring_and_reconciles(tmp_path: Path) -> None:
+    """stop() sets _hub_session_retiring before awaiting tasks so teardown clears owner."""
+    db_path = tmp_path / "r2_p1_01.db"
+    store = SqliteStore(db_path)
+    store.initialize()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    transports: list[_MockSignalRTransport] = []
+
+    async def ws_factory(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+        t = _MockSignalRTransport()
+        transports.append(t)
+        return t
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-r2-p1-01"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                contracts=[CID_MES],
+            )
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+                signalr_hub=hub,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.start()
+            for _ in range(50):
+                if hub.is_connected:
+                    break
+                await asyncio.sleep(0.01)
+            assert svc._hub_session_owner == 1
+
+            # Inject a watchdog task that emits a transport disconnect+teardown while cancelling.
+            watchdog_gate = asyncio.Event()
+
+            async def _fake_watchdog() -> None:
+                try:
+                    await watchdog_gate.wait()
+                except asyncio.CancelledError:
+                    await transports[-1].drop(ConnectionError("drop during stop await"))
+                    await asyncio.sleep(0.02)
+                    raise
+
+            if svc._watchdog_task is not None and not svc._watchdog_task.done():
+                svc._watchdog_task.cancel()
+                try:
+                    await svc._watchdog_task
+                except asyncio.CancelledError:
+                    pass
+            svc._watchdog_task = asyncio.create_task(_fake_watchdog())
+
+            await svc.stop()
+            assert svc._hub_session_owner is None
+            assert svc._hub_session_retiring is None
+            assert svc._hub_session_last_final == 1
+
+            # Subsequent start() cleanly allocates session 2 and reconnects.
+            await svc.start()
+            for _ in range(50):
+                if hub.is_connected and len(transports) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert hub.is_connected is True
+            assert svc._hub_session_owner == 2
+            await svc.stop()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_02_concurrent_set_active_contracts_waits_for_sqlite_hold(
+    tmp_path: Path,
+) -> None:
+    """Concurrent set_active_contracts() during start() SQLite load sees HOLD with 0 dials."""
+    from app.storage.sqlite_store import HubRestrictionLoadResult, HubRestrictionState
+
+    load_entered = asyncio.Event()
+    release_load = asyncio.Event()
+
+    class _SlowHoldStore(SqliteStore):
+        async def load_hub_restriction_state(self) -> HubRestrictionLoadResult:
+            load_entered.set()
+            await release_load.wait()
+            return HubRestrictionLoadResult(
+                state=HubRestrictionState(
+                    kind="HOLD",
+                    duration_sec=120,
+                    paused=True,
+                    reason="rate_limited_paused",
+                    updated_at_utc=100,
+                ),
+                uncertain=False,
+            )
+
+    store = _SlowHoldStore(tmp_path / "r2_p1_02.db")
+    store.initialize()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    dial_count = 0
+
+    async def ws_factory(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+        nonlocal dial_count
+        dial_count += 1
+        return _MockSignalRTransport()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-r2-p1-02"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_factory,
+                contracts=[CID_MES],
+            )
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+                signalr_hub=hub,
+            )
+            t_start = asyncio.create_task(svc.start())
+            await asyncio.wait_for(load_entered.wait(), timeout=2.0)
+
+            t_contracts = asyncio.create_task(
+                svc.set_active_contracts([CID_MES], live_mode=False)
+            )
+            await asyncio.sleep(0.02)
+            assert dial_count == 0
+            assert svc._hub_restriction_loaded is False
+
+            release_load.set()
+            await asyncio.gather(t_start, t_contracts)
+            await asyncio.sleep(0.02)
+            assert dial_count == 0
+            assert svc._hub_restriction_loaded is True
+            assert svc._persisted_hub_paused is True
+            await svc.stop()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_p2_01_ensure_token_concurrent_with_explicit_login_no_dup_login(
+    tmp_path: Path,
+) -> None:
+    """Concurrent ensure_token() scheduled refresh yields to newer login() token cleanly."""
+    login_calls = 0
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal login_calls
+        if req.url.path == "/api/Auth/loginKey":
+            login_calls += 1
+            return httpx.Response(
+                200, json={"success": True, "token": f"jwt-p2-01-{login_calls}"}
+            )
+        return httpx.Response(404)
+
+    settings = Settings(data_dir=tmp_path / "data_p2_01", jwt_refresh_hours=1.0)
+    t0 = datetime(2026, 11, 10, 14, 0, 0, tzinfo=UTC)
+    t_refresh = t0 + timedelta(hours=2)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        auth = TopstepAuthService(settings, client)
+        await auth.login("alice", "api-key-1", now=t0)
+        old_digest = auth.current_token_digest
+
+        # Explicit login installs fresh token jwt-p2-01-2 concurrently with stale expected digest.
+        await auth.login("alice", "api-key-2", now=t_refresh)
+        assert login_calls == 2
+
+        tok = await auth.recover_session(
+            now=t_refresh,
+            force_refresh=True,
+            expected_token_digest=old_digest,
+        )
+        assert tok == "jwt-p2-01-2"
+        assert login_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_r2_p2_02_disconnect_cancels_background_auto_connect_task(
+    tmp_path: Path,
+) -> None:
+    """POST /api/disconnect cancels and clears app.state.auto_connect_task."""
+
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-auto"})
+        )
+    )
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_env="development",
+        app_password_hash=TEST_PW_HASH,
+        signalr_enabled=False,
+    )
+    app = create_app(settings=settings, http_client=upstream)
+    try:
+        async with app.router.lifespan_context(app):
+            gate = asyncio.Event()
+            auto_task = asyncio.create_task(gate.wait())
+            app.state.auto_connect_task = auto_task
+            asgi = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+            async with httpx.AsyncClient(
+                transport=asgi,
+                base_url="http://127.0.0.1:8000",
+            ) as client:
+                login_r = await client.post("/api/auth/login", json={"password": TEST_PW})
+                assert login_r.status_code == 200
+                csrf = login_r.json()["csrf_token"]
+                dis_r = await client.post("/api/disconnect", headers={"X-CSRF-Token": csrf})
+                assert dis_r.status_code == 200
+                assert auto_task.cancelled() is True
+                assert app.state.auto_connect_task is None
+    finally:
+        await upstream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_05_p2_04_resume_denied_during_teardown_and_post_await_barrier(
+    tmp_path: Path,
+) -> None:
+    """POST /api/feed/resume rejects 409 during teardown or when hub.resume() fails."""
+    from app.services.live_feed_service import FeedResumeDeniedError
+
+    class _FlipUnverifiedStore(SqliteStore):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.on_write_cb: Callable[[], None] | None = None
+
+        async def write_hub_restriction_state(self, **kwargs: Any) -> Any:
+            res = await super().write_hub_restriction_state(**kwargs)
+            if self.on_write_cb is not None:
+                self.on_write_cb()
+            return res
+
+    store = _FlipUnverifiedStore(tmp_path / "r2_p1_05.db")
+    store.initialize()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=False,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1-05"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+            )
+            svc._persisted_hub_paused = True
+            svc._persisted_pause_reason = "rate_limited_paused"
+            svc._hub_session_owner = 1
+
+            with pytest.raises(FeedResumeDeniedError) as exc1:
+                await svc.resume_feed()
+            assert exc1.value.status_code == 409
+            assert exc1.value.code == "transport_teardown_in_progress"
+
+            # Now simulate transport becoming unverified while HOLD(0, False) is awaiting commit.
+            svc._hub_session_owner = None
+            svc._hub._hub_paused = True
+            svc._hub._pause_reason = "rate_limited_paused"
+
+            def _mark_unverified() -> None:
+                svc._hub._transport_unverified = True
+
+            store.on_write_cb = _mark_unverified
+            with pytest.raises(FeedResumeDeniedError) as exc2:
+                await svc.resume_feed()
+            assert exc2.value.status_code == 409
+            assert exc2.value.code == "transport_teardown_unresolved"
+            assert svc._persisted_hub_paused is True
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_03_04_p2_03_batch_malformed_json_completion_errors_and_handshake_schema(
+    tmp_path: Path,
+) -> None:
+    """Verify P1-03 partial batch logout, P1-04 untracked/empty type=3, P2-03 bad handshake,
+    and dynamic subscribe type=3 result=4.
+    """
+    # P2-03: handshake {"result": 1} must NOT commit CLEAN and commits HOLD(0, False).
+    class _RawHandshakeTransport(_MockSignalRTransport):
+        async def send(self, _data: str) -> None:
+            return None
+
+    outcomes: list[tuple[str, float, bool]] = []
+
+    async def on_outcome(kind: str, duration: float, paused: bool, _reason: str) -> None:
+        outcomes.append((kind, duration, paused))
+
+    async def ws_bad_hs(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+        t = _RawHandshakeTransport()
+        await t.incoming.put(json.dumps({"result": 1}) + SIGNALR_RECORD_SEPARATOR)
+        return t
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    hub_bad_hs = SignalRMarketHub(
+        settings,
+        token_provider=lambda: asyncio.sleep(0, result="jwt-bad-hs"),
+        ws_factory=ws_bad_hs,
+        contracts=[CID_MES],
+        on_connect_outcome=on_outcome,
+    )
+    hub_bad_hs.start()
+    try:
+        for _ in range(40):
+            if outcomes:
+                break
+            await asyncio.sleep(0.01)
+        assert ("CLEAN", 0.0, False) not in outcomes
+        assert ("HOLD", 0.0, False) in outcomes
+    finally:
+        await hub_bad_hs.stop()
+
+    # P1-04 + dynamic subscribe type=3 result=4:
+    # 1) untracked type=3 error keeps hub connected
+    # 2) dynamic update_contracts([CID_MES, CID_MNQ]) receiving result=4 disconnects with replaced
+    # 3) tracked type=3 error="" rejects subscription cleanly
+    transports_dyn: list[_MockSignalRTransport] = []
+    events_dyn: list[SignalREvent] = []
+    conn_dyn = asyncio.Event()
+    disc_dyn = asyncio.Event()
+
+    class _DynamicSubTransport(_MockSignalRTransport):
+        def __init__(self, reply_on_mnq: Any) -> None:
+            super().__init__()
+            self._reply_on_mnq = reply_on_mnq
+
+        async def send(self, data: str) -> None:
+            for chunk in data.split(SIGNALR_RECORD_SEPARATOR):
+                if chunk.strip():
+                    frame = json.loads(chunk)
+                    self.sent_frames.append(frame)
+                    if frame.get("protocol") == "json":
+                        await self.incoming.put("{}" + SIGNALR_RECORD_SEPARATOR)
+                    elif frame.get("target") in {
+                        "SubscribeContractQuotes",
+                        "SubscribeContractTrades",
+                    }:
+                        args = frame.get("arguments") or []
+                        cid = args[0] if args else ""
+                        comp: dict[str, Any] = {
+                            "type": 3,
+                            "invocationId": frame["invocationId"],
+                        }
+                        if cid == CID_MNQ:
+                            if isinstance(self._reply_on_mnq, dict):
+                                comp.update(self._reply_on_mnq)
+                            else:
+                                comp["result"] = self._reply_on_mnq
+                        await self.incoming.put(json.dumps(comp) + SIGNALR_RECORD_SEPARATOR)
+
+    async def on_evt_dyn(evt: SignalREvent) -> None:
+        events_dyn.append(evt)
+        if isinstance(evt, SignalRConnectedEvent):
+            conn_dyn.set()
+        if isinstance(evt, SignalRDisconnectedEvent):
+            disc_dyn.set()
+
+    hub_dyn = SignalRMarketHub(
+        settings,
+        token_provider=lambda: asyncio.sleep(0, result="jwt-dyn"),
+        ws_factory=lambda _u, _h: asyncio.sleep(
+            0,
+            result=transports_dyn.append(_DynamicSubTransport(4)) or transports_dyn[-1],
+        ),
+        on_event=on_evt_dyn,
+        contracts=[CID_MES],
+    )
+    hub_dyn.start()
+    try:
+        await asyncio.wait_for(conn_dyn.wait(), timeout=2.0)
+        await transports_dyn[-1].push_frame(
+            {"type": 3, "invocationId": "untracked-999", "error": "stale unsub"}
+        )
+        await asyncio.sleep(0.03)
+        assert hub_dyn.is_connected is True
+        disc_dyn.clear()
+        await hub_dyn.update_contracts([CID_MES, CID_MNQ])
+        await asyncio.wait_for(disc_dyn.wait(), timeout=2.0)
+        discs = [e for e in events_dyn if isinstance(e, SignalRDisconnectedEvent)]
+        assert any(d.code == "market_data_replaced" for d in discs)
+    finally:
+        await hub_dyn.stop()
+
+    # Tracked type=3 error="" rejects subscription cleanly.
+    events_empty_err: list[SignalREvent] = []
+    err_ev = asyncio.Event()
+
+    async def on_evt_empty(evt: SignalREvent) -> None:
+        events_empty_err.append(evt)
+        if isinstance(evt, SignalRErrorEvent):
+            err_ev.set()
+
+    ws_empty = _DynamicSubTransport({"error": ""})
+    hub_empty = SignalRMarketHub(
+        settings,
+        token_provider=lambda: asyncio.sleep(0, result="jwt-empty"),
+        ws_factory=lambda _u, _h: asyncio.sleep(0, result=ws_empty),
+        on_event=on_evt_empty,
+        contracts=[CID_MNQ],
+    )
+    hub_empty.start()
+    try:
+        await asyncio.wait_for(err_ev.wait(), timeout=2.0)
+        assert any(
+            isinstance(e, SignalRErrorEvent) and "empty error" in e.message
+            for e in events_empty_err
+        )
+    finally:
+        await hub_empty.stop()
+
+    # P1-03: Batch containing GatewayLogout followed by broken JSON still invalidates JWT.
+    login_n = 0
+    tokens = ["jwt-batch-1", "jwt-batch-2"]
+
+    def auth_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal login_n
+        if req.url.path == "/api/Auth/loginKey":
+            tok = tokens[min(login_n, len(tokens) - 1)]
+            login_n += 1
+            return httpx.Response(200, json={"success": True, "token": tok})
+        return httpx.Response(404)
+
+    batch_transports: list[_MockSignalRTransport] = []
+    conn_b = asyncio.Event()
+
+    async def on_evt_b(evt: SignalREvent) -> None:
+        if isinstance(evt, SignalRConnectedEvent):
+            conn_b.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(auth_handler)) as client:
+        auth = TopstepAuthService(settings, client)
+        await auth.login("alice", "api-key")
+        hub_b = SignalRMarketHub(
+            settings,
+            auth_service=auth,
+            ws_factory=lambda _u, _h: asyncio.sleep(
+                0,
+                result=batch_transports.append(_MockSignalRTransport()) or batch_transports[-1],
+            ),
+            on_event=on_evt_b,
+            contracts=[CID_MES],
+        )
+        hub_b.start()
+        try:
+            await asyncio.wait_for(conn_b.wait(), timeout=2.0)
+            conn_b.clear()
+            await batch_transports[0].incoming.put(
+                json.dumps({"type": 1, "target": "GatewayLogout", "arguments": ["bye"]})
+                + SIGNALR_RECORD_SEPARATOR
+                + "{BROKEN_JSON"
+                + SIGNALR_RECORD_SEPARATOR
+            )
+            await asyncio.wait_for(conn_b.wait(), timeout=2.0)
+            assert login_n >= 2
+        finally:
+            await hub_b.stop()
