@@ -8636,7 +8636,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       "CON.F.US.MNQ.H26|5m",
     ]);
 
-    // Emit ONE subscription-limit error while both off-pane streams (MES|15m then MNQ|5m) await ACK
+    // Emit ONE subscription-limit error while both off-pane streams await ACK.
+    // Because pane-1 re-evaluated ordinarySubVersion after pane-2 mounted, MES|15m is the
+    // last-queued pending entry and is the ONLY stream degraded; MNQ|5m stays subscribed.
     await act(async () => {
       sharedWs.emitError({
         type: "error",
@@ -8645,14 +8647,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await Promise.resolve();
     });
 
-    // Only MNQ|5m (last pending entry) is degraded; MES|15m stays subscribed
     expect(sharedWs.getActiveKeys().sort()).toEqual([
-      "CON.F.US.MES.H26|15m",
       "CON.F.US.MES.H26|405m",
       "CON.F.US.MNQ.H26|405m",
+      "CON.F.US.MNQ.H26|5m",
     ]);
 
-    // Closed bar_update on MES|15m still triggers refresh for pane-1
+    // Refused MES|15m no longer triggers off-pane refresh; surviving MNQ|5m triggers pane-2 refresh
     fetchAgentIndicatorsMock.mockClear();
     await act(async () => {
       sharedWs.emitBarUpdate({
@@ -8675,8 +8676,31 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      sharedWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MNQ.H26",
+        timeframe: "5m",
+        live_mode: false,
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: {
+          time: t0 + 300,
+          open: 21000,
+          high: 21010,
+          low: 20995,
+          close: 21008,
+          volume: 100,
+          is_closed: true,
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
-    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-1");
+    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-2");
 
     view.unmount();
     expect(sharedWs.getActiveKeys()).toEqual([]);
