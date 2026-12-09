@@ -12172,4 +12172,156 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps inbound range across mousedown + vertical mousemove and preserves reset_view across an intermediate empty refetch", async () => {
+    /**
+     * Contract:
+     * 1. When mousedown captures range X, an independent programmatic inbound range Y updates the
+     *    axis, and a purely vertical mousemove (dx=0, dy=20) fires, the pane does NOT misattribute
+     *    the programmatic logical delta to the mouse drag -> keeps range Y with 0 peer echoes.
+     * 2. Triggering Reset chart view (Alt+R) followed pre-rAF by an empty same-target refetch ([])
+     *    preserves the active reset_view op so a subsequent populated same-target refetch executes
+     *    fitContent() rather than falling back to stale zoom.
+     * Defect caught: G4 H2 P1-03 (programmatic delta triggering vertical-drag supersession) and
+     * P1-02 (empty same-target refetch overwriting active reset_view with clear_series).
+     */
+    let nextId = 1;
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextId++;
+        rafCallbacks.set(id, cb);
+        return id;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => {
+        rafCallbacks.delete(id);
+      }),
+    );
+    const flushRaf = () => {
+      const entries = Array.from(rafCallbacks.entries());
+      rafCallbacks.clear();
+      for (const [, cb] of entries) {
+        cb(16);
+      }
+    };
+
+    const baseTime = 1_700_000_000;
+    const bars15m = Array.from({ length: 100 }, (_, i) => makeBar(baseTime + i * 900, 5000 + i));
+
+    fetchBarsMock
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" })
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", []), timeframe: "15m" })
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const syncController = new LayoutSyncController({
+      symbol: false,
+      interval: false,
+      crosshair: false,
+      time: false,
+      dateRange: true,
+    });
+    const peerPane = {
+      paneId: "pane-2",
+      applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
+      applyVisibleTimeRange: vi.fn(),
+      centerOnTime: vi.fn(),
+    };
+    syncController.registerPane(peerPane);
+
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "15m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const view = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    flushRaf();
+    peerPane.applyVisibleTimeRange.mockClear();
+
+    // 1. Mousedown at range X -> inbound sync applies range Y -> vertical mousemove (dx=0, dy=20)
+    const rangeXTime = { from: bars15m[10]!.time, to: bars15m[30]!.time };
+    const rangeYTime = { from: bars15m[40]!.time as never, to: bars15m[60]!.time as never };
+    getVisibleRangeMock.mockReturnValue(rangeXTime);
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 10, to: 30 });
+
+    const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+    fireEvent.mouseDown(canvas, { button: 0, clientX: 200, clientY: 200 });
+
+    setVisibleRangeMock.mockImplementationOnce(() => {
+      getVisibleRangeMock.mockReturnValue(rangeYTime);
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 40, to: 60 });
+    });
+    setVisibleLogicalRangeMock.mockClear();
+    syncController.onVisibleTimeRangeChange("pane-2", rangeYTime);
+    expect(setVisibleRangeMock).toHaveBeenCalledWith(rangeYTime);
+
+    fireEvent.mouseMove(window, { buttons: 1, clientX: 200, clientY: 220 });
+    expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+    fireEvent.mouseUp(window, { button: 0 });
+    flushRaf();
+    expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+
+    // 2. Reset chart view (Alt+R) -> empty same-target refetch pre-rAF -> populated same-target refetch
+    fitContentMock.mockClear();
+    fireEvent.keyDown(window, { key: "r", altKey: true });
+    expect(fitContentMock).toHaveBeenCalledTimes(1);
+
+    // Empty same-target refetch pre-rAF must preserve reset_view
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "empty-during-reset",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Next populated same-target refetch pre-rAF must still execute fitContent()
+    fitContentMock.mockClear();
+    setVisibleLogicalRangeMock.mockClear();
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "recovered-during-reset",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fitContentMock).toHaveBeenCalledTimes(1);
+    expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+    flushRaf();
+    expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+
+    view.unmount();
+  });
 });

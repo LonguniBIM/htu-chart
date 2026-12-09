@@ -1358,21 +1358,29 @@ export function ChartPane({
   );
 
   const clearSeriesProgrammatically = useCallback(
-    (candles: CandlestickData<Time>[], volumes: HistogramData<Time>[], rethrow = false) => {
-      cancelPendingRangeSuppressionRaf();
-      const opRev = ++viewportOpRevRef.current;
-      activeProgrammaticOpRef.current = {
-        opRev,
-        intent: { kind: "clear_series" },
-        suppressPeer: true,
-        broadcastOnSettle: false,
-      };
+    (
+      candles: CandlestickData<Time>[],
+      volumes: HistogramData<Time>[],
+      rethrow = false,
+      preserveExistingOp = false,
+    ) => {
+      let opRev = viewportOpRevRef.current;
+      if (!preserveExistingOp) {
+        cancelPendingRangeSuppressionRaf();
+        opRev = ++viewportOpRevRef.current;
+        activeProgrammaticOpRef.current = {
+          opRev,
+          intent: { kind: "clear_series" },
+          suppressPeer: true,
+          broadcastOnSettle: false,
+        };
+      }
       isApplyingProgrammaticRef.current = true;
       try {
         candleSeriesRef.current?.setData(candles);
         volumeSeriesRef.current?.setData(volumes);
       } catch (err: unknown) {
-        if (viewportOpRevRef.current === opRev) {
+        if (!preserveExistingOp && viewportOpRevRef.current === opRev) {
           activeProgrammaticOpRef.current = null;
         }
         if (rethrow) {
@@ -1405,6 +1413,24 @@ export function ChartPane({
       isApplyingProgrammaticRef.current = true;
       try {
         apply();
+        if (mouseDownOriginRef.current !== null) {
+          const ts = chartRef.current?.timeScale();
+          const rawLogical =
+            ts !== undefined && typeof ts.getVisibleLogicalRange === "function"
+              ? ts.getVisibleLogicalRange()
+              : null;
+          mouseDownOriginRef.current = {
+            ...mouseDownOriginRef.current,
+            logicalRange:
+              rawLogical !== null &&
+              typeof rawLogical.from === "number" &&
+              typeof rawLogical.to === "number" &&
+              Number.isFinite(rawLogical.from) &&
+              Number.isFinite(rawLogical.to)
+                ? { from: rawLogical.from, to: rawLogical.to }
+                : null,
+          };
+        }
       } catch (err: unknown) {
         if (viewportOpRevRef.current === opRev) {
           activeProgrammaticOpRef.current = null;
@@ -3259,7 +3285,11 @@ export function ChartPane({
           currentLogical !== null &&
           (currentLogical.from !== origin.logicalRange.from ||
             currentLogical.to !== origin.logicalRange.to));
-      const hasPanMovement = origin.logicalRange !== null ? logicalChanged : movedPx >= 5;
+      const horizontalMoved = Math.abs(event.clientX - origin.clientX) > 0;
+      const hasPanMovement =
+        origin.logicalRange !== null
+          ? horizontalMoved && logicalChanged
+          : horizontalMoved && movedPx >= 5;
       if (!hasPanMovement) {
         return;
       }
@@ -4378,7 +4408,8 @@ export function ChartPane({
         let computedReplayVisibleRange: { from: number; to: number } | null | undefined;
 
         if (visibleBars.length === 0) {
-          clearSeriesProgrammatically(candles, volumes, true);
+          const preserveResetView = pendingActiveOp?.intent.kind === "reset_view";
+          clearSeriesProgrammatically(candles, volumes, true, preserveResetView);
           if (pendingRestoreRef.current !== null) {
             nextCoverageNote = formatTimeframeCoverageNote(
               "history_unavailable",
