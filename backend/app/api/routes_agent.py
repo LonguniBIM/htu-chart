@@ -107,6 +107,7 @@ class IndicatorPreviewRequest(BaseModel):
     limit: StrictInt | None = Field(default=None, ge=1, le=100000)
     resample_from: str | None = None
     replay_cursor_time: StrictInt | None = None
+    include_mtf_table: StrictBool = True
 
 
 class IndicatorApplyRequest(BaseModel):
@@ -132,6 +133,7 @@ class IndicatorApplyRequest(BaseModel):
     limit: StrictInt | None = Field(default=None, ge=1, le=100000)
     resample_from: str | None = None
     replay_cursor_time: StrictInt | None = None
+    include_mtf_table: StrictBool = True
 
 
 class McpCallRequest(BaseModel):
@@ -393,6 +395,7 @@ async def list_agent_indicators(
     workspace_id: Annotated[str, Query()] = "default",
     pane_id: Annotated[str | None, Query()] = None,
     show_closed_bt7h: Annotated[bool | None, Query()] = None,
+    include_mtf_table: Annotated[bool, Query()] = True,
 ) -> dict[str, Any]:
     """List active indicators on target pane evaluated causally against replay cursor."""
     _require_agent_enabled(settings)
@@ -401,6 +404,7 @@ async def list_agent_indicators(
             workspace_id=workspace_id,
             pane_id=pane_id,
             show_closed_bt7h=show_closed_bt7h,
+            include_mtf_table=include_mtf_table,
         )
     except Exception as exc:
         raise _translate_agent_error(exc, settings) from exc
@@ -452,6 +456,7 @@ async def preview_agent_indicator(
             limit=body.limit,
             resample_from=body.resample_from,
             replay_cursor_time=body.replay_cursor_time,
+            include_mtf_table=body.include_mtf_table,
         )
     except Exception as exc:
         raise _translate_agent_error(exc, settings) from exc
@@ -486,6 +491,7 @@ async def apply_agent_indicator(
             limit=body.limit,
             resample_from=body.resample_from,
             replay_cursor_time=body.replay_cursor_time,
+            include_mtf_table=body.include_mtf_table,
         )
     except Exception as exc:
         raise _translate_agent_error(exc, settings) from exc

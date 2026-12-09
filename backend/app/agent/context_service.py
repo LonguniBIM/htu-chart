@@ -449,6 +449,36 @@ def _extract_pane_provenance(
     return expected_contract_id, expected_live_mode, expected_pane_tf, eff_cutoff
 
 
+def _build_mtf_table_spec(tm_rule: TrendMagicDetectionRule) -> dict[str, Any]:
+    """Build capability metadata for a Trend Magic MTF table without reading Parquet."""
+    return {
+        "eligible": bool(tm_rule.show_mtf_table),
+        "default_position": tm_rule.mtf_table_position,
+        "timeframes": list(tm_rule.mtf_timeframes),
+    }
+
+
+def _snapshot_indicator_record(rec: ActiveIndicatorRecord) -> ActiveIndicatorRecord:
+    """Create a shallow immutable-safe snapshot of an ActiveIndicatorRecord for lock-free I/O."""
+    return ActiveIndicatorRecord(
+        indicator_id=rec.indicator_id,
+        name=rec.name,
+        tier=rec.tier,
+        spec_digest=rec.spec_digest,
+        confirmation_timing=rec.confirmation_timing,
+        repaint_allowed=rec.repaint_allowed,
+        rule_spec=rec.rule_spec,
+        code=rec.code,
+        params=dict(rec.params),
+        cached_outputs=dict(rec.cached_outputs),
+        applied_at_utc=rec.applied_at_utc,
+        scope_key=rec.scope_key,
+        resolved_contract_id=rec.resolved_contract_id,
+        evaluated_timeframe=rec.evaluated_timeframe,
+        evaluated_replay_cursor_time=rec.evaluated_replay_cursor_time,
+    )
+
+
 def _validate_and_copy_mtf_table(
     table: Any,
     *,
@@ -1491,18 +1521,35 @@ class ChartContextService:
             "has_corrupted_coverage": has_corrupted,
         }
 
-    async def _evaluate_active_indicators_for_pane(
+    async def _evaluate_indicator_records(
         self,
-        ws: WorkspaceState,
-        pane: PaneState,
+        records: Sequence[ActiveIndicatorRecord],
+        pane_snapshot: Mapping[str, Any],
         *,
         effective_cursor: int | None,
         show_closed_bt7h: bool | None = None,
-    ) -> list[dict[str, Any]]:
-        records = list(ws.active_indicators.get(pane.pane_id, {}).values())
+        include_mtf_table: bool = True,
+    ) -> tuple[list[dict[str, Any]], dict[str, tuple[dict[str, Any], str, int | None]]]:
         if not records:
-            return []
+            return [], {}
+        pane_id = str(pane_snapshot["pane_id"])
+        root_symbol = str(pane_snapshot["root_symbol"])
+        pane_timeframe = str(pane_snapshot["timeframe"])
+        pane_contract_id = (
+            str(pane_snapshot["contract_id"])
+            if pane_snapshot.get("contract_id") is not None
+            else None
+        )
+        pane_live_mode = bool(pane_snapshot["live_mode"])
+        pane_scope_probe = PaneState(
+            pane_id=pane_id,
+            root_symbol=root_symbol,
+            contract_id=pane_contract_id,
+            timeframe=pane_timeframe,
+            live_mode=pane_live_mode,
+        )
         result: list[dict[str, Any]] = []
+        custom_cache_updates: dict[str, tuple[dict[str, Any], str, int | None]] = {}
         bars_cache: dict[tuple[str, Literal["on_bar_close", "intrabar"]], list[OHLCVBar]] = {}
         mtf_load_cache: dict[
             tuple[str, bool, str, int, int | None, bool, bool],
@@ -1513,29 +1560,28 @@ class ChartContextService:
             tuple[str, Literal["on_bar_close", "intrabar"]],
             tuple[int | None, float | None],
         ] = {}
-        inst = get_instrument_spec(pane.root_symbol)
-        pane_snapshot = pane.to_dict()
+        inst = get_instrument_spec(root_symbol)
         replay_cutoff_utc = self._resolve_replay_cutoff_utc(
             effective_cursor,
-            pane_timeframe=pane.timeframe,
-            root_symbol=pane.root_symbol,
+            pane_timeframe=pane_timeframe,
+            root_symbol=root_symbol,
         )
 
         for rec in records:
-            if not self._indicator_scope_matches(rec.scope_key, pane):
+            if not self._indicator_scope_matches(rec.scope_key, pane_scope_probe):
                 continue
             outputs: dict[str, Any]
             eval_cursor: int | None = None
             if rec.tier == "rule_spec" and rec.rule_spec is not None:
-                eff_cid = pane.contract_id or rec.resolved_contract_id
+                eff_cid = pane_contract_id or rec.resolved_contract_id
                 if eff_cid is None:
                     outputs = {"lines": [], "markers": [], "boxes": []}
                 elif isinstance(rec.rule_spec.detection_rule, Bt7hDetectionRule):
                     if eff_cid not in bt7h_eval_cache:
                         bt7h_eval_cache[eff_cid] = await self._prepare_bt7h_eval_inputs(
                             contract_id=eff_cid,
-                            root_symbol=pane.root_symbol,
-                            live_mode=pane.live_mode,
+                            root_symbol=root_symbol,
+                            live_mode=pane_live_mode,
                             effective_cursor=effective_cursor,
                             limit=None,
                         )
@@ -1579,9 +1625,9 @@ class ChartContextService:
                         right_edge_time_utc=right_edge,
                         reference_price=eff_ref_price,
                         provider="topstepx",
-                        live_mode=pane.live_mode,
+                        live_mode=pane_live_mode,
                         contract_id=eff_cid,
-                        root_symbol=pane.root_symbol,
+                        root_symbol=root_symbol,
                         initial_state=initial_state,
                         history_truncated=history_truncated,
                     )
@@ -1602,12 +1648,12 @@ class ChartContextService:
                     horizon_utc = (
                         replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
                     )
-                    if tm_rule.show_mtf_table:
+                    if tm_rule.show_mtf_table and include_mtf_table:
                         mtf_inputs = await self._load_trend_magic_mtf_inputs(
                             rule=tm_rule,
                             contract_id=eff_cid,
-                            root_symbol=pane.root_symbol,
-                            live_mode=pane.live_mode,
+                            root_symbol=root_symbol,
+                            live_mode=pane_live_mode,
                             replay_cutoff_utc=replay_cutoff_utc,
                             cache=mtf_load_cache,
                         )
@@ -1616,12 +1662,12 @@ class ChartContextService:
                         rec.rule_spec,
                         bars_cache[cache_key],
                         tick_size=inst.tick_size,
-                        live_mode=pane.live_mode,
+                        live_mode=pane_live_mode,
                         contract_id=eff_cid,
-                        root_symbol=pane.root_symbol,
+                        root_symbol=root_symbol,
                         mtf_inputs=mtf_inputs,
                         indicator_id=rec.indicator_id,
-                        pane_timeframe=pane.timeframe,
+                        pane_timeframe=pane_timeframe,
                         playback_mode="replay" if effective_cursor is not None else "live",
                         replay_cursor_time=effective_cursor,
                         replay_cutoff_utc=replay_cutoff_utc,
@@ -1630,7 +1676,7 @@ class ChartContextService:
                     outputs = _filter_outputs_at_cursor(
                         raw_eval,
                         effective_cursor,
-                        pane=pane,
+                        pane=pane_snapshot,
                         contract_id=eff_cid,
                         expected_cutoff_utc=replay_cutoff_utc,
                     )
@@ -1654,11 +1700,11 @@ class ChartContextService:
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
             elif rec.tier == "custom_code":
                 cache_matches_pane = (
-                    rec.evaluated_timeframe == pane.timeframe
+                    rec.evaluated_timeframe == pane_timeframe
                     and rec.evaluated_replay_cursor_time == effective_cursor
                 )
                 if rec.code is not None and not cache_matches_pane:
-                    eff_cid = pane.contract_id or rec.resolved_contract_id
+                    eff_cid = pane_contract_id or rec.resolved_contract_id
                     if eff_cid is None:
                         outputs = {"lines": [], "markers": [], "boxes": []}
                         eval_cursor = None
@@ -1680,15 +1726,17 @@ class ChartContextService:
                                 max_allowed_time=effective_cursor,
                             )
                             outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
-                            rec.cached_outputs = dict(outputs)
-                            rec.evaluated_timeframe = pane.timeframe
-                            rec.evaluated_replay_cursor_time = effective_cursor
+                            custom_cache_updates[rec.indicator_id] = (
+                                dict(outputs),
+                                pane_timeframe,
+                                effective_cursor,
+                            )
                             eval_cursor = effective_cursor
                         except Exception as exc:
                             logger.warning(
                                 "Failed to re-evaluate custom_code indicator %s on %s: %s",
                                 rec.indicator_id,
-                                pane.timeframe,
+                                pane_timeframe,
                                 exc,
                             )
                             outputs = {"lines": [], "markers": [], "boxes": []}
@@ -1698,7 +1746,7 @@ class ChartContextService:
                         rec.evaluated_timeframe
                         or (rec.scope_key[2] if len(rec.scope_key) == 4 else None)
                     )
-                    != pane.timeframe
+                    != pane_timeframe
                     or (
                         effective_cursor is not None
                         and rec.evaluated_replay_cursor_time != effective_cursor
@@ -1730,13 +1778,35 @@ class ChartContextService:
             if rec.rule_spec is not None and isinstance(
                 rec.rule_spec.detection_rule, TrendMagicDetectionRule
             ):
-                tm_rule = rec.rule_spec.detection_rule
-                entry["mtf_table_spec"] = {
-                    "eligible": bool(tm_rule.show_mtf_table),
-                    "default_position": tm_rule.mtf_table_position,
-                    "timeframes": list(tm_rule.mtf_timeframes),
-                }
+                entry["mtf_table_spec"] = _build_mtf_table_spec(rec.rule_spec.detection_rule)
             result.append(entry)
+        return result, custom_cache_updates
+
+    async def _evaluate_active_indicators_for_pane(
+        self,
+        ws: WorkspaceState,
+        pane: PaneState,
+        *,
+        effective_cursor: int | None,
+        show_closed_bt7h: bool | None = None,
+        include_mtf_table: bool = True,
+    ) -> list[dict[str, Any]]:
+        pane_records = ws.active_indicators.get(pane.pane_id, {})
+        if not pane_records:
+            return []
+        result, custom_cache_updates = await self._evaluate_indicator_records(
+            list(pane_records.values()),
+            pane.to_dict(),
+            effective_cursor=effective_cursor,
+            show_closed_bt7h=show_closed_bt7h,
+            include_mtf_table=include_mtf_table,
+        )
+        for ind_id, (cached_out, eval_tf, eval_cur) in custom_cache_updates.items():
+            rec = pane_records.get(ind_id)
+            if rec is not None:
+                rec.cached_outputs = cached_out
+                rec.evaluated_timeframe = eval_tf
+                rec.evaluated_replay_cursor_time = eval_cur
         return result
 
     def _serialize_workspace_snapshot(self, ws: WorkspaceState) -> dict[str, Any]:
@@ -1940,6 +2010,7 @@ class ChartContextService:
                 ws,
                 pane,
                 effective_cursor=eff_cursor,
+                include_mtf_table=False,
             )
             capture_rec = ws.captures.get(pane.pane_id)
             has_valid_capture = bool(
@@ -1983,6 +2054,7 @@ class ChartContextService:
         include_partial: bool = False,
         resample_from: str | None = None,
         replay_cursor_time: int | None = None,
+        include_mtf_table: bool = True,
     ) -> dict[str, Any]:
         """Read OHLCV bars for target pane clamped strictly to effective replay_cursor_time."""
         self._require_enabled()
@@ -3279,6 +3351,40 @@ class ChartContextService:
         if not eligible_bars or expected_closed_end_utc is None:
             return 0
         norm_tf = normalize_timeframe(timeframe)
+        tf_sec = timeframe_seconds(norm_tf)
+        present_opens = {bar.time for bar in eligible_bars}
+        if tf_sec <= 3600:
+            # Sub-hourly/hourly Globex closures are >= 3600s, so consecutive aligned
+            # bars spaced by tf_sec inside expected_closed_end_utc have zero missing bars.
+            missing = 0
+            cur = first_bucket_open_at_or_after(eligible_bars[0].time, norm_tf)
+            bar_times = sorted(present_opens)
+            idx = 0
+            n_bars = len(bar_times)
+            while cur < expected_closed_end_utc:
+                while idx < n_bars and bar_times[idx] < cur:
+                    idx += 1
+                if (
+                    idx + 1 < n_bars
+                    and bar_times[idx] == cur
+                    and bar_times[idx + 1] == cur + tf_sec
+                    and cur + tf_sec <= expected_closed_end_utc
+                ):
+                    cur += tf_sec
+                    idx += 1
+                    continue
+                b_open, b_end = bucket_bounds(cur, norm_tf, root_symbol=root_symbol)
+                if b_end > expected_closed_end_utc:
+                    break
+                if (
+                    has_open_session_in_range(b_open, b_end, root_symbol=root_symbol)
+                    and b_open not in present_opens
+                ):
+                    missing += 1
+                if b_end <= cur:
+                    break
+                cur = first_bucket_open_at_or_after(b_end, norm_tf)
+            return missing
         expected_opens: set[int] = set()
         cur = first_bucket_open_at_or_after(eligible_bars[0].time, norm_tf)
         while cur < expected_closed_end_utc:
@@ -3290,7 +3396,7 @@ class ChartContextService:
             if b_end <= cur:
                 break
             cur = first_bucket_open_at_or_after(b_end, norm_tf)
-        return len(expected_opens - {bar.time for bar in eligible_bars})
+        return len(expected_opens - present_opens)
 
     async def _load_trend_magic_mtf_bars_for_tf(
         self,
@@ -3303,6 +3409,10 @@ class ChartContextService:
         replay_cutoff_utc: int | None,
         require_complete_buckets: bool = True,
         include_forming: bool = False,
+        shared_raw_reads: (
+            dict[tuple[str, bool, str, int], tuple[int, asyncio.Task[list[OHLCVBar]]]] | None
+        ) = None,
+        dataset_max_limits: Mapping[str, int] | None = None,
     ) -> TrendMagicMtfTimeframeInput:
         norm_tf = normalize_timeframe(timeframe)
         allow_forming = include_forming and (replay_cutoff_utc is None)
@@ -3323,6 +3433,40 @@ class ChartContextService:
                     contract_id, live_mode, live_source_tf
                 )
 
+        async def _read_closed_bars(
+            key: StorageDatasetKey, needed_limit: int
+        ) -> list[OHLCVBar]:
+            if shared_raw_reads is None:
+                return await self._parquet_store.read_bars(
+                    key,
+                    start_ts=None,
+                    end_ts=horizon_utc,
+                    include_provisional=False,
+                    limit=needed_limit,
+                )
+            cache_k = (key.contract_id, key.live_mode, key.timeframe, horizon_utc)
+            entry = shared_raw_reads.get(cache_k)
+            hint_limit = (
+                dataset_max_limits.get(key.timeframe, needed_limit)
+                if dataset_max_limits
+                else needed_limit
+            )
+            fetch_limit = max(needed_limit, hint_limit)
+            if entry is None or entry[0] < needed_limit:
+                task = asyncio.create_task(
+                    self._parquet_store.read_bars(
+                        key,
+                        start_ts=None,
+                        end_ts=horizon_utc,
+                        include_provisional=False,
+                        limit=fetch_limit,
+                    )
+                )
+                entry = (fetch_limit, task)
+                shared_raw_reads[cache_k] = entry
+            rows = await entry[1]
+            return rows[-needed_limit:] if len(rows) > needed_limit else list(rows)
+
         expected_closed_end_utc = latest_tradable_closed_bucket_end_utc(
             horizon_utc,
             norm_tf,
@@ -3335,33 +3479,31 @@ class ChartContextService:
         has_resample_issues = False
         used_source_key: StorageDatasetKey | None = None
 
-        if source_tf is None:
-            raw_target = await self._parquet_store.read_bars(
-                target_key,
-                start_ts=None,
-                end_ts=horizon_utc,
-                include_provisional=False,
-                limit=closed_limit + 4,
-            )
-            eligible_bars = [
+        def _filter_closed_causal(
+            bars: Sequence[OHLCVBar], tf_name: str
+        ) -> list[OHLCVBar]:
+            max_dur = 90000 if tf_name == "1d" else timeframe_seconds(tf_name)
+            safe_cutoff = horizon_utc - max_dur
+            return [
                 bar
-                for bar in raw_target
+                for bar in bars
                 if bar.is_closed
-                and bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)[1] <= horizon_utc
-            ][-closed_limit:]
+                and (
+                    bar.time <= safe_cutoff
+                    or bucket_bounds(bar.time, tf_name, root_symbol=root_symbol)[1] <= horizon_utc
+                )
+            ]
+
+        if source_tf is None:
+            raw_target = await _read_closed_bars(target_key, closed_limit + 4)
+            eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]
         else:
             source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
             src_sec = max(1, timeframe_seconds(source_tf))
             dst_sec = max(1, timeframe_seconds(norm_tf))
             source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
             source_limit = (closed_limit + 4) * source_per_target
-            raw_source = await self._parquet_store.read_bars(
-                source_key,
-                start_ts=None,
-                end_ts=horizon_utc,
-                include_provisional=False,
-                limit=source_limit,
-            )
+            raw_source = await _read_closed_bars(source_key, source_limit)
             source_exists = bool(raw_source)
             if not source_exists:
                 any_source = await self._parquet_store.read_bars(
@@ -3375,13 +3517,7 @@ class ChartContextService:
 
             if source_exists:
                 used_source_key = source_key
-                closed_source = [
-                    bar
-                    for bar in raw_source
-                    if bar.is_closed
-                    and bucket_bounds(bar.time, source_tf, root_symbol=root_symbol)[1]
-                    <= horizon_utc
-                ]
+                closed_source = _filter_closed_causal(raw_source, source_tf)
                 if closed_source:
                     resampled, issues, _ = await asyncio.to_thread(
                         _resample_source_bars_with_issues,
@@ -3396,28 +3532,10 @@ class ChartContextService:
                         causal_closed_bounds=True,
                     )
                     has_resample_issues = bool(issues)
-                    eligible_bars = [
-                        bar
-                        for bar in resampled
-                        if bar.is_closed
-                        and bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)[1]
-                        <= horizon_utc
-                    ][-closed_limit:]
+                    eligible_bars = _filter_closed_causal(resampled, norm_tf)[-closed_limit:]
             else:
-                raw_target = await self._parquet_store.read_bars(
-                    target_key,
-                    start_ts=None,
-                    end_ts=horizon_utc,
-                    include_provisional=False,
-                    limit=closed_limit + 4,
-                )
-                eligible_bars = [
-                    bar
-                    for bar in raw_target
-                    if bar.is_closed
-                    and bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)[1]
-                    <= horizon_utc
-                ][-closed_limit:]
+                raw_target = await _read_closed_bars(target_key, closed_limit + 4)
+                eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]
 
         q_start = eligible_bars[0].time if len(eligible_bars) >= closed_limit else 0
         q_target = await self._compute_quality_metadata(
@@ -3463,13 +3581,40 @@ class ChartContextService:
                         live_source_key = StorageDatasetKey(
                             "topstepx", live_mode, contract_id, live_source_tf
                         )
-                        live_closed_source = await self._parquet_store.read_bars(
-                            live_source_key,
-                            start_ts=t_open,
-                            end_ts=horizon_utc,
-                            include_provisional=False,
-                            limit=None,
+                        cached_entry = (
+                            shared_raw_reads.get(
+                                (contract_id, live_mode, live_source_tf, horizon_utc)
+                            )
+                            if shared_raw_reads is not None
+                            else None
                         )
+                        if cached_entry is not None:
+                            cached_limit, cached_task = cached_entry
+                            cached_bars = await cached_task
+                            if len(cached_bars) < cached_limit or (
+                                cached_bars and cached_bars[0].time <= t_open
+                            ):
+                                live_closed_source = [
+                                    bar
+                                    for bar in cached_bars
+                                    if t_open <= bar.time <= horizon_utc
+                                ]
+                            else:
+                                live_closed_source = await self._parquet_store.read_bars(
+                                    live_source_key,
+                                    start_ts=t_open,
+                                    end_ts=horizon_utc,
+                                    include_provisional=False,
+                                    limit=None,
+                                )
+                        else:
+                            live_closed_source = await self._parquet_store.read_bars(
+                                live_source_key,
+                                start_ts=t_open,
+                                end_ts=horizon_utc,
+                                include_provisional=False,
+                                limit=None,
+                            )
                     target_open_bar = assemble_custom_forming_bar(
                         tf=norm_tf,
                         live_source_tf=live_source_tf,
@@ -3539,6 +3684,8 @@ class ChartContextService:
         require_complete_buckets = True
         include_forming = replay_cutoff_utc is None
         mtf_inputs: dict[str, TrendMagicMtfTimeframeInput] = {}
+        pending_loads: list[tuple[str, tuple[str, bool, str, int, int | None, bool, bool]]] = []
+        seen_keys: set[tuple[str, bool, str, int, int | None, bool, bool]] = set()
         for raw_tf in rule.mtf_timeframes:
             norm_tf = normalize_timeframe(raw_tf)
             cache_key = (
@@ -3553,19 +3700,65 @@ class ChartContextService:
             if cache is not None and cache_key in cache:
                 mtf_inputs[norm_tf] = cache[cache_key]
                 continue
-            loaded = await self._load_trend_magic_mtf_bars_for_tf(
-                contract_id=contract_id,
-                root_symbol=root_symbol,
-                live_mode=live_mode,
-                timeframe=norm_tf,
-                closed_limit=closed_limit,
-                replay_cutoff_utc=replay_cutoff_utc,
-                require_complete_buckets=require_complete_buckets,
-                include_forming=include_forming,
-            )
-            if cache is not None:
-                cache[cache_key] = loaded
-            mtf_inputs[norm_tf] = loaded
+            if cache_key not in seen_keys:
+                seen_keys.add(cache_key)
+                pending_loads.append((norm_tf, cache_key))
+
+        if pending_loads:
+            if len(pending_loads) == 1:
+                norm_tf, cache_key = pending_loads[0]
+                loaded = await self._load_trend_magic_mtf_bars_for_tf(
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    timeframe=norm_tf,
+                    closed_limit=closed_limit,
+                    replay_cutoff_utc=replay_cutoff_utc,
+                    require_complete_buckets=require_complete_buckets,
+                    include_forming=include_forming,
+                )
+                if cache is not None:
+                    cache[cache_key] = loaded
+                mtf_inputs[norm_tf] = loaded
+            else:
+                dataset_max_limits: dict[str, int] = {}
+                for norm_tf, _ in pending_loads:
+                    dataset_max_limits[norm_tf] = max(
+                        dataset_max_limits.get(norm_tf, 0), closed_limit + 4
+                    )
+                    src_tf = resolve_resample_source(norm_tf)
+                    if src_tf is not None:
+                        src_sec = max(1, timeframe_seconds(src_tf))
+                        dst_sec = max(1, timeframe_seconds(norm_tf))
+                        per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
+                        src_lim = (closed_limit + 4) * per_target
+                        dataset_max_limits[src_tf] = max(
+                            dataset_max_limits.get(src_tf, 0), src_lim
+                        )
+                shared_raw_reads: dict[
+                    tuple[str, bool, str, int], tuple[int, asyncio.Task[list[OHLCVBar]]]
+                ] = {}
+                results = await asyncio.gather(
+                    *(
+                        self._load_trend_magic_mtf_bars_for_tf(
+                            contract_id=contract_id,
+                            root_symbol=root_symbol,
+                            live_mode=live_mode,
+                            timeframe=norm_tf,
+                            closed_limit=closed_limit,
+                            replay_cutoff_utc=replay_cutoff_utc,
+                            require_complete_buckets=require_complete_buckets,
+                            include_forming=include_forming,
+                            shared_raw_reads=shared_raw_reads,
+                            dataset_max_limits=dataset_max_limits,
+                        )
+                        for norm_tf, _ in pending_loads
+                    )
+                )
+                for (norm_tf, cache_key), loaded in zip(pending_loads, results, strict=True):
+                    if cache is not None:
+                        cache[cache_key] = loaded
+                    mtf_inputs[norm_tf] = loaded
         return mtf_inputs
 
     async def _evaluate_rule_spec_for_pane(
@@ -3579,6 +3772,7 @@ class ChartContextService:
         limit: int | None,
         resample_from: str | None,
         indicator_id: str | None = None,
+        include_mtf_table: bool = True,
     ) -> tuple[dict[str, Any], int]:
         inst = get_instrument_spec(pane_snapshot["root_symbol"])
         if isinstance(parsed.detection_rule, Bt7hDetectionRule):
@@ -3653,7 +3847,7 @@ class ChartContextService:
                     live_mode=live_mode,
                     replay_cutoff_utc=replay_cutoff_utc,
                 )
-                if tm_rule.show_mtf_table
+                if tm_rule.show_mtf_table and include_mtf_table
                 else None
             )
             raw_outputs = await asyncio.to_thread(
@@ -3698,6 +3892,7 @@ class ChartContextService:
         limit: int | None = None,
         resample_from: str | None = None,
         replay_cursor_time: int | None = None,
+        include_mtf_table: bool = True,
     ) -> dict[str, Any]:
         """Execute validated Tier 1 or Tier 2 indicator over causal bars (mandatory gate)."""
         self._require_enabled()
@@ -3754,6 +3949,7 @@ class ChartContextService:
                 confirmation_timing=eff_timing,
                 limit=limit,
                 resample_from=resample_from,
+                include_mtf_table=include_mtf_table,
             )
         else:
             if norm_code is None:
@@ -3857,6 +4053,7 @@ class ChartContextService:
         limit: int | None = None,
         resample_from: str | None = None,
         replay_cursor_time: int | None = None,
+        include_mtf_table: bool = True,
     ) -> dict[str, Any]:
         """Apply a previously validated and previewed indicator onto target pane."""
         self._require_enabled()
@@ -3931,6 +4128,7 @@ class ChartContextService:
                 limit=limit,
                 resample_from=resample_from,
                 indicator_id=eff_ind_id,
+                include_mtf_table=include_mtf_table,
             )
             if parsed.mode == "one_off_draw":
                 if expected_revision is None:
@@ -4108,6 +4306,7 @@ class ChartContextService:
                 ws,
                 pane,
                 effective_cursor=eff_cursor,
+                include_mtf_table=False,
             )
 
         broadcast_payload = {
@@ -4119,7 +4318,7 @@ class ChartContextService:
         if self._broadcaster is not None:
             self._broadcaster.publish_agent_indicators_update(broadcast_payload)
 
-        return {
+        apply_resp: dict[str, Any] = {
             "applied": True,
             "mode": "live_indicator",
             "indicator_id": eff_ind_id,
@@ -4134,6 +4333,9 @@ class ChartContextService:
             "replay_cutoff_utc": replay_cutoff_utc,
             "outputs": filtered,
         }
+        if parsed is not None and isinstance(parsed.detection_rule, TrendMagicDetectionRule):
+            apply_resp["mtf_table_spec"] = _build_mtf_table_spec(parsed.detection_rule)
+        return apply_resp
 
     async def remove_indicator(
         self,
@@ -4166,6 +4368,7 @@ class ChartContextService:
                 ws,
                 pane,
                 effective_cursor=eff_cursor,
+                include_mtf_table=False,
             )
 
         broadcast_payload = {
@@ -4192,32 +4395,106 @@ class ChartContextService:
         workspace_id: str = "default",
         pane_id: str | None = None,
         show_closed_bt7h: bool | None = None,
+        include_mtf_table: bool = True,
     ) -> dict[str, Any]:
         """List active indicators on target pane evaluated causally against replay cursor."""
         self._require_enabled()
         norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
-        async with self._workspace_lock(norm_ws):
-            ws = await self._ensure_workspace(norm_ws)
-            pane, _, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
-            indicators = await self._evaluate_active_indicators_for_pane(
-                ws,
-                pane,
-                effective_cursor=eff_cursor,
-                show_closed_bt7h=show_closed_bt7h,
-            )
-            replay_cutoff_utc = self._resolve_replay_cutoff_utc(
-                eff_cursor,
-                pane_timeframe=pane.timeframe,
-                root_symbol=pane.root_symbol,
-            )
-            return {
-                "workspace_id": norm_ws,
-                "pane_id": pane.pane_id,
-                "context_revision": ws.context_revision,
-                "replay_cursor_time": eff_cursor,
-                "replay_cutoff_utc": replay_cutoff_utc,
-                "indicators": indicators,
-            }
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            async with self._workspace_lock(norm_ws):
+                ws = await self._ensure_workspace(norm_ws)
+                pane, _, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+                replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+                    eff_cursor,
+                    pane_timeframe=pane.timeframe,
+                    root_symbol=pane.root_symbol,
+                )
+                pane_records = ws.active_indicators.get(pane.pane_id, {})
+                if attempt == max_attempts - 1:
+                    indicators = await self._evaluate_active_indicators_for_pane(
+                        ws,
+                        pane,
+                        effective_cursor=eff_cursor,
+                        show_closed_bt7h=show_closed_bt7h,
+                        include_mtf_table=include_mtf_table,
+                    )
+                    return {
+                        "workspace_id": norm_ws,
+                        "pane_id": pane.pane_id,
+                        "context_revision": ws.context_revision,
+                        "replay_cursor_time": eff_cursor,
+                        "replay_cutoff_utc": replay_cutoff_utc,
+                        "indicators": indicators,
+                    }
+                pane_snapshot = pane.to_dict()
+                initial_scope = (
+                    pane.scope_key(),
+                    pane.playback_mode,
+                    pane.replay_cursor_time,
+                )
+                initial_context_revision = ws.context_revision
+                matching_records = [
+                    _snapshot_indicator_record(rec)
+                    for rec in pane_records.values()
+                    if self._indicator_scope_matches(rec.scope_key, pane)
+                ]
+                initial_indicator_sigs = [
+                    (rec.indicator_id, rec.spec_digest) for rec in matching_records
+                ]
+
+            if not matching_records:
+                indicators = []
+                custom_cache_updates: dict[str, tuple[dict[str, Any], str, int | None]] = {}
+            else:
+                indicators, custom_cache_updates = await self._evaluate_indicator_records(
+                    matching_records,
+                    pane_snapshot,
+                    effective_cursor=eff_cursor,
+                    show_closed_bt7h=show_closed_bt7h,
+                    include_mtf_table=include_mtf_table,
+                )
+
+            async with self._workspace_lock(norm_ws):
+                ws = await self._ensure_workspace(norm_ws)
+                cur_pane = ws.panes.get(str(pane_snapshot["pane_id"]))
+                if cur_pane is None:
+                    raise PaneNotFoundError(
+                        f"Pane {pane_snapshot['pane_id']!r} not found in workspace "
+                        f"{ws.workspace_id!r}"
+                    )
+                cur_scope = (
+                    cur_pane.scope_key(),
+                    cur_pane.playback_mode,
+                    cur_pane.replay_cursor_time,
+                )
+                cur_records = ws.active_indicators.get(cur_pane.pane_id, {})
+                cur_indicator_sigs = [
+                    (rec.indicator_id, rec.spec_digest)
+                    for rec in cur_records.values()
+                    if self._indicator_scope_matches(rec.scope_key, cur_pane)
+                ]
+                if (
+                    cur_scope == initial_scope
+                    and ws.context_revision == initial_context_revision
+                    and cur_indicator_sigs == initial_indicator_sigs
+                ):
+                    for ind_id, (cached_out, eval_tf, eval_cur) in custom_cache_updates.items():
+                        rec = cur_records.get(ind_id)
+                        if rec is not None:
+                            rec.cached_outputs = cached_out
+                            rec.evaluated_timeframe = eval_tf
+                            rec.evaluated_replay_cursor_time = eval_cur
+                    return {
+                        "workspace_id": norm_ws,
+                        "pane_id": cur_pane.pane_id,
+                        "context_revision": ws.context_revision,
+                        "replay_cursor_time": eff_cursor,
+                        "replay_cutoff_utc": replay_cutoff_utc,
+                        "indicators": indicators,
+                    }
+
+        raise RuntimeError("list_indicators failed to converge")
 
     def get_status_snapshot(self) -> dict[str, Any]:
         """Return strictly redacted agent and sandbox readiness status for /api/status."""

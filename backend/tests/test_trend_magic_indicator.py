@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
 import json
+import math
+import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -39,6 +42,7 @@ from app.engine.session_calendar import (
     NY_TZ,
     HolidaySpec,
     bucket_bounds,
+    bucket_open_utc,
     has_open_session_in_range,
     latest_tradable_closed_bucket_end_utc,
     resolve_live_stream_timeframe,
@@ -708,7 +712,9 @@ def _build_session_bars(
             lo = min(op, cl) - 1.25
             bars.append(_make_bar(b_open, op, hi, lo, cl, volume=100.0 + idx))
             idx += 1
-        cur = b_open + tf_sec
+        cur = max(b_end, b_open + tf_sec)
+        if bucket_open_utc(cur, tf) == b_open:
+            _, cur = bucket_bounds(cur, tf, root_symbol=root_symbol)
     return bars
 
 
@@ -716,6 +722,7 @@ def _new_test_app(
     tmp_path: Path,
     *,
     clock: Callable[[], int] | None = None,
+    agent_sandbox_runtime: str = "auto",
 ) -> tuple[Any, httpx.AsyncClient, httpx.AsyncClient]:
     settings = Settings(
         app_password_hash=PasswordHasher().hash("trend-magic-mtf-test-password-123"),
@@ -723,6 +730,7 @@ def _new_test_app(
         signalr_enabled=False,
         agent_enabled=True,
         agent_custom_code_enabled=False,
+        agent_sandbox_runtime=agent_sandbox_runtime,
     )
     upstream = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _r: httpx.Response(404, json={}))
@@ -1705,7 +1713,9 @@ def _build_session_bars_until(
             lo = min(op, cl) - 1.25
             bars.append(_make_bar(b_open, op, hi, lo, cl, volume=100.0 + idx))
             idx += 1
-        cur = b_open + tf_sec
+        cur = max(b_end, b_open + tf_sec)
+        if bucket_open_utc(cur, tf) == b_open:
+            _, cur = bucket_bounds(cur, tf, root_symbol=root_symbol)
     return bars
 
 
@@ -2040,7 +2050,11 @@ async def test_trend_magic_mtf_custom_30m_and_9m_forming_and_supersession(
     at_1820 = _ny_ts(2026, 12, 8, 18, 20)
     close_1700 = _ny_ts(2026, 12, 8, 17, 0)
     now_box = [at_1820]
-    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: now_box[0])
+    app, upstream, tg_client = _new_test_app(
+        tmp_path,
+        clock=lambda: now_box[0],
+        agent_sandbox_runtime="disabled",
+    )
     try:
         async with app.router.lifespan_context(app):
             cid = "CON.F.US.MES.H26"
@@ -2380,5 +2394,476 @@ async def test_trend_magic_mtf_provisional_updates_mode_isolation_and_absent_pro
     finally:
         await tg_client.aclose()
         await upstream.aclose()
+
+
+def _percentile(samples_ms: list[float], pct: float) -> float:
+    ordered = sorted(samples_ms)
+    if not ordered:
+        return 0.0
+    idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return ordered[idx]
+
+
+async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Path) -> None:
+    """Contract: VAL-001 hidden-path zero-read gate, lock-free I/O revalidation, and 4/8-row p95.
+
+    Defect caught: Hidden endpoints (GET /context, PUT /context, DELETE, WS broadcast, or
+    include_mtf_table=false GET /indicators & POST /apply) reading MTF Parquet datasets, holding
+    _workspace_lock across Parquet I/O, returning stale pre-mutation state after lock-free I/O,
+    or exceeding 150ms (4-row) / 300ms (8-row) / 120ms lock-hold budgets.
+    """
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    at_1820 = _ny_ts(2026, 12, 8, 18, 20)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    start_hist = _ny_ts(2026, 11, 10, 18, 0)
+    now_box = [at_1820]
+    app, upstream, tg_client = _new_test_app(
+        tmp_path,
+        clock=lambda: now_box[0],
+        agent_sandbox_runtime="disabled",
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            bars_1d = _build_session_bars(
+                _ny_ts(2026, 10, 1, 18, 0), 30, "1d", tf_sec=86400, root_symbol="MES"
+            )
+            bars_4h = _build_session_bars_until(
+                start_hist, close_1700, "4h", tf_sec=14400, root_symbol="MES"
+            )
+            bars_1h = _build_session_bars_until(
+                start_hist, close_1700, "1h", tf_sec=3600, root_symbol="MES"
+            )
+            bars_15m = _build_session_bars_until(
+                _ny_ts(2026, 12, 1, 18, 0), close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            bars_5m = _build_session_bars_until(
+                _ny_ts(2026, 12, 4, 18, 0), close_1700, "5m", tf_sec=300, root_symbol="MES"
+            )
+            bars_1m = _build_session_bars(
+                reopen_1800 - 30 * 60, 20, "1m", tf_sec=60, root_symbol="MES"
+            )
+            for tf, dataset_bars in (
+                ("1d", bars_1d),
+                ("4h", bars_4h),
+                ("1h", bars_1h),
+                ("15m", bars_15m),
+                ("5m", bars_5m),
+                ("1m", bars_1m),
+            ):
+                await app.state.parquet_store.upsert_bars(
+                    StorageDatasetKey("topstepx", False, cid, tf),
+                    dataset_bars,
+                    root_symbol="MES",
+                )
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1820 - 30,
+                    price=5012.5,
+                    volume=5.0,
+                ),
+                now_utc=at_1820,
+                root_symbol="MES",
+            )
+
+            # Instrument Parquet reads, workspace lock holds, and WS indicator broadcasts.
+            read_tfs: list[str] = []
+            orig_read_bars = app.state.parquet_store.read_bars
+            on_read_hook: list[Callable[[str], Any] | None] = [None]
+
+            async def _spied_read_bars(key: StorageDatasetKey, *args: Any, **kwargs: Any) -> Any:
+                read_tfs.append(key.timeframe)
+                hook = on_read_hook[0]
+                if hook is not None:
+                    res = hook(key.timeframe)
+                    if asyncio.iscoroutine(res):
+                        await res
+                return await orig_read_bars(key, *args, **kwargs)
+
+            app.state.parquet_store.read_bars = _spied_read_bars
+
+            ctx = app.state.chart_context_service
+            lock_holds_ms: list[float] = []
+            orig_workspace_lock = ctx._workspace_lock
+
+            class _TimedLock:
+                def __init__(self, inner: asyncio.Lock) -> None:
+                    self._inner = inner
+                    self._entered = 0.0
+
+                async def __aenter__(self) -> None:
+                    await self._inner.acquire()
+                    self._entered = time.perf_counter()
+
+                async def __aexit__(self, *exc_info: Any) -> None:
+                    elapsed = (time.perf_counter() - self._entered) * 1000.0
+                    lock_holds_ms.append(elapsed)
+                    self._inner.release()
+
+            def _spied_workspace_lock(ws_id: str) -> Any:
+                return _TimedLock(orig_workspace_lock(ws_id))
+
+            ctx._workspace_lock = _spied_workspace_lock
+
+            ws_indicator_events: list[dict[str, Any]] = []
+            if app.state.ws_broadcaster is not None:
+                orig_pub = app.state.ws_broadcaster.publish_agent_indicators_update
+
+                def _spied_pub(payload: dict[str, Any]) -> None:
+                    ws_indicator_events.append(copy.deepcopy(payload))
+                    orig_pub(payload)
+
+                app.state.ws_broadcaster.publish_agent_indicators_update = _spied_pub
+
+            asgi = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+            async with httpx.AsyncClient(
+                transport=asgi, base_url="http://127.0.0.1:8000"
+            ) as client:
+                login_resp = await client.post(
+                    "/api/auth/login",
+                    json={"password": "trend-magic-mtf-test-password-123"},
+                )
+                assert login_resp.status_code == 200
+                csrf = {"X-CSRF-Token": str(login_resp.json()["csrf_token"])}
+
+                pane1_cfg = {
+                    "pane_id": "pane-1",
+                    "root_symbol": "MES",
+                    "contract_id": cid,
+                    "timeframe": "5m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                    "replay_cursor_time": None,
+                }
+                pane2_cfg = {
+                    "pane_id": "pane-2",
+                    "root_symbol": "MES",
+                    "contract_id": cid,
+                    "timeframe": "15m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                    "replay_cursor_time": None,
+                }
+                put_resp = await client.put(
+                    "/api/agent/context",
+                    headers=csrf,
+                    json={
+                        "workspace_id": "default",
+                        "active_pane_id": "pane-1",
+                        "panes": [pane1_cfg, pane2_cfg],
+                    },
+                )
+                assert put_resp.status_code == 200
+
+                async def _apply_tm(
+                    pane_id: str,
+                    indicator_id: str,
+                    mtf_timeframes: list[str],
+                    *,
+                    show_mtf_table: bool = True,
+                    include_mtf_table: bool = False,
+                ) -> tuple[dict[str, Any], str, float, int]:
+                    spec = {
+                        "spec_version": "1.0",
+                        "indicator_id": indicator_id,
+                        "name": f"TM {indicator_id}",
+                        "mode": "live_indicator",
+                        "confirmation_timing": "on_bar_close",
+                        "repaint_allowed": False,
+                        "detection_rule": {
+                            "kind": "trend_magic",
+                            "cci_period": 3,
+                            "atr_period": 3,
+                            "show_mtf_table": show_mtf_table,
+                            "mtf_timeframes": mtf_timeframes,
+                        },
+                    }
+                    v = await client.post(
+                        "/api/agent/indicators/validate",
+                        headers=csrf,
+                        json={"tier": "rule_spec", "rule_spec": spec},
+                    )
+                    assert v.status_code == 200
+                    digest = v.json()["spec_digest"]
+                    p = await client.post(
+                        "/api/agent/indicators/preview",
+                        headers=csrf,
+                        json={
+                            "workspace_id": "default",
+                            "pane_id": pane_id,
+                            "tier": "rule_spec",
+                            "rule_spec": spec,
+                            "spec_digest": digest,
+                        },
+                    )
+                    assert p.status_code == 200
+                    read_tfs.clear()
+                    t_apply_0 = time.perf_counter()
+                    a = await client.post(
+                        "/api/agent/indicators/apply",
+                        headers=csrf,
+                        json={
+                            "workspace_id": "default",
+                            "pane_id": pane_id,
+                            "tier": "rule_spec",
+                            "rule_spec": spec,
+                            "spec_digest": digest,
+                            "preview_token": p.json()["preview_token"],
+                            "include_mtf_table": include_mtf_table,
+                        },
+                    )
+                    apply_ms = (time.perf_counter() - t_apply_0) * 1000.0
+                    apply_reads = len(read_tfs)
+                    assert a.status_code == 200
+                    return a.json(), digest, apply_ms, apply_reads
+
+                async def _bench_http(
+                    fn: Any, *, warmup: int = 3, iters: int = 20
+                ) -> tuple[float, int]:
+                    for _ in range(warmup):
+                        await fn()
+                    read_tfs.clear()
+                    times: list[float] = []
+                    for _ in range(iters):
+                        t0 = time.perf_counter()
+                        await fn()
+                        times.append((time.perf_counter() - t0) * 1000.0)
+                    return _percentile(times, 95.0), len(read_tfs)
+
+                # 1) Hidden-path baseline (show_mtf_table=False) vs 8-row visible spec
+                tfs_8 = ["1d", "4h", "405m", "135m", "45m", "30m", "15m", "5m"]
+                tfs_4 = ["405m", "135m", "45m", "15m"]
+
+                base_apply_res, _, base_apply_ms, base_apply_reads = await _apply_tm(
+                    "pane-1",
+                    "tm-val-hidden-base",
+                    tfs_8,
+                    show_mtf_table=False,
+                    include_mtf_table=False,
+                )
+                assert "tables" not in base_apply_res["outputs"]
+                assert base_apply_res["mtf_table_spec"]["eligible"] is False
+
+                list_hidden_url = (
+                    "/api/agent/indicators?pane_id=pane-1&include_mtf_table=false"
+                )
+                list_visible_url = (
+                    "/api/agent/indicators?pane_id=pane-1&include_mtf_table=true"
+                )
+                list_visible_p2_url = (
+                    "/api/agent/indicators?pane_id=pane-2&include_mtf_table=true"
+                )
+                put_ctx_body = {
+                    "workspace_id": "default",
+                    "active_pane_id": "pane-1",
+                    "panes": [pane1_cfg, pane2_cfg],
+                }
+
+                base_list_p95, base_list_reads = await _bench_http(
+                    lambda: client.get(list_hidden_url)
+                )
+                base_ctx_p95, base_ctx_reads = await _bench_http(
+                    lambda: client.get("/api/agent/context?pane_id=pane-1")
+                )
+                base_put_p95, base_put_reads = await _bench_http(
+                    lambda: client.put("/api/agent/context", headers=csrf, json=put_ctx_body)
+                )
+                read_tfs.clear()
+                t_del_0 = time.perf_counter()
+                del_base = await client.delete(
+                    "/api/agent/indicators/tm-val-hidden-base?pane_id=pane-1", headers=csrf
+                )
+                base_del_ms = (time.perf_counter() - t_del_0) * 1000.0
+                assert del_base.status_code == 200
+                base_del_reads = len(read_tfs)
+
+                # Apply 8-row show_mtf_table=True with include_mtf_table=False (frontend path)
+                ws_indicator_events.clear()
+                app_hidden_res, _, app_hidden_ms, app_hidden_reads = await _apply_tm(
+                    "pane-1", "tm-val-8", tfs_8, show_mtf_table=True, include_mtf_table=False
+                )
+                assert "tables" not in app_hidden_res["outputs"]
+                assert app_hidden_res["mtf_table_spec"] == {
+                    "eligible": True,
+                    "default_position": "top_right",
+                    "timeframes": tfs_8,
+                }
+                assert ws_indicator_events
+                ws_last = ws_indicator_events[-1]["indicators"][0]
+                assert "tables" not in ws_last["outputs"]
+                assert ws_last["mtf_table_spec"]["eligible"] is True
+
+                mtf_list_p95, mtf_list_reads = await _bench_http(
+                    lambda: client.get(list_hidden_url)
+                )
+                mtf_ctx_p95, mtf_ctx_reads = await _bench_http(
+                    lambda: client.get("/api/agent/context?pane_id=pane-1")
+                )
+                mtf_put_p95, mtf_put_reads = await _bench_http(
+                    lambda: client.put("/api/agent/context", headers=csrf, json=put_ctx_body)
+                )
+
+                list_hidden_resp = await client.get(list_hidden_url)
+                assert list_hidden_resp.status_code == 200
+                list_hidden_ind = list_hidden_resp.json()["indicators"][0]
+                assert "tables" not in list_hidden_ind["outputs"]
+                assert list_hidden_ind["mtf_table_spec"]["eligible"] is True
+
+                ctx_resp = await client.get("/api/agent/context?pane_id=pane-1")
+                assert ctx_resp.status_code == 200
+                ctx_ind = ctx_resp.json()["active_indicators"][0]
+                assert "tables" not in ctx_ind["outputs"]
+                assert ctx_ind["mtf_table_spec"]["eligible"] is True
+
+                assert mtf_list_reads - base_list_reads == 0
+                assert mtf_ctx_reads - base_ctx_reads == 0
+                assert mtf_put_reads == 0 and base_put_reads == 0
+                assert app_hidden_reads - base_apply_reads == 0
+                assert app_hidden_reads <= 2  # only pane bars/coverage read, 0 off-pane MTF reads
+                assert mtf_list_p95 - base_list_p95 <= 5.0
+                assert mtf_ctx_p95 - base_ctx_p95 <= 5.0
+                assert mtf_put_p95 - base_put_p95 <= 5.0
+                assert app_hidden_ms - base_apply_ms <= 5.0
+
+                # Test DELETE capability-only (0 MTF reads, <=5ms delta vs baseline)
+                read_tfs.clear()
+                ws_indicator_events.clear()
+                t_del_1 = time.perf_counter()
+                del_mtf = await client.delete(
+                    "/api/agent/indicators/tm-val-8?pane_id=pane-1", headers=csrf
+                )
+                mtf_del_ms = (time.perf_counter() - t_del_1) * 1000.0
+                assert del_mtf.status_code == 200
+                del_extra_reads = len(read_tfs) - base_del_reads
+                assert del_extra_reads == 0
+                assert mtf_del_ms - base_del_ms <= 5.0
+
+                # 2) Active-row writer VAL-001 benchmark: 4-row (1-pane & 2-pane)
+                await _apply_tm(
+                    "pane-1", "tm-4-p1", tfs_4, show_mtf_table=True, include_mtf_table=False
+                )
+                await _apply_tm(
+                    "pane-2", "tm-4-p2", tfs_4, show_mtf_table=True, include_mtf_table=False
+                )
+
+                lock_holds_ms.clear()
+                p95_4_1pane, _ = await _bench_http(lambda: client.get(list_visible_url))
+                lock_4_1pane_p95 = _percentile(lock_holds_ms, 95.0)
+                r4 = (await client.get(list_visible_url)).json()
+                assert len(r4["indicators"][0]["outputs"]["tables"][0]["rows"]) == 4
+
+                lock_holds_ms.clear()
+                p95_4_2pane, _ = await _bench_http(
+                    lambda: asyncio.gather(
+                        client.get(list_visible_url),
+                        client.get(list_visible_p2_url),
+                    ),
+                    iters=15,
+                )
+                lock_4_2pane_p95 = _percentile(lock_holds_ms, 95.0)
+
+                assert p95_4_1pane <= 150.0
+                assert p95_4_2pane <= 150.0
+                assert lock_4_1pane_p95 <= 120.0
+                assert lock_4_2pane_p95 <= 120.0
+
+                await client.delete("/api/agent/indicators/tm-4-p1?pane_id=pane-1", headers=csrf)
+                await client.delete("/api/agent/indicators/tm-4-p2?pane_id=pane-2", headers=csrf)
+
+                # 3) Active-row writer VAL-001 benchmark: 8-row (1-pane & 2-pane)
+                await _apply_tm(
+                    "pane-1", "tm-8-p1", tfs_8, show_mtf_table=True, include_mtf_table=False
+                )
+                await _apply_tm(
+                    "pane-2", "tm-8-p2", tfs_8, show_mtf_table=True, include_mtf_table=False
+                )
+
+                lock_holds_ms.clear()
+                p95_8_1pane, _ = await _bench_http(lambda: client.get(list_visible_url))
+                lock_8_1pane_p95 = _percentile(lock_holds_ms, 95.0)
+                r8 = (await client.get(list_visible_url)).json()
+                assert len(r8["indicators"][0]["outputs"]["tables"][0]["rows"]) == 8
+
+                lock_holds_ms.clear()
+                p95_8_2pane, _ = await _bench_http(
+                    lambda: asyncio.gather(
+                        client.get(list_visible_url),
+                        client.get(list_visible_p2_url),
+                    ),
+                    iters=15,
+                )
+                lock_8_2pane_p95 = _percentile(lock_holds_ms, 95.0)
+
+                assert p95_8_1pane <= 300.0
+                assert p95_8_2pane <= 300.0
+                assert lock_8_1pane_p95 <= 120.0
+                assert lock_8_2pane_p95 <= 120.0
+
+                # 4) Lock-free revalidation: mutate context mid-I/O and verify retry returns new rev
+                triggered_mutation = False
+
+                async def _mid_io_mutate(tf: str) -> None:
+                    nonlocal triggered_mutation
+                    if not triggered_mutation and tf == "1d":
+                        triggered_mutation = True
+                        panes_mut = [
+                            {
+                                **pane1_cfg,
+                                "visible_time_range": {
+                                    "from": close_1700 - 3600,
+                                    "to": close_1700,
+                                },
+                            },
+                            pane2_cfg,
+                        ]
+                        await ctx.update_context(
+                            workspace_id="default",
+                            active_pane_id="pane-1",
+                            panes=panes_mut,
+                        )
+
+                on_read_hook[0] = _mid_io_mutate
+                ctx_before = await ctx.get_chart_context(
+                    workspace_id="default", pane_id="pane-1"
+                )
+                rev_before = ctx_before["context_revision"]
+                reval_res = await ctx.list_indicators(
+                    workspace_id="default", pane_id="pane-1", include_mtf_table=True
+                )
+                on_read_hook[0] = None
+                assert triggered_mutation is True
+                assert reval_res["context_revision"] == rev_before + 1
+
+                hidden_reads_summary = (
+                    f"list:{mtf_list_reads - base_list_reads},"
+                    f"ctx:{mtf_ctx_reads - base_ctx_reads},"
+                    f"put:{mtf_put_reads},"
+                    f"apply:{app_hidden_reads - base_apply_reads},"
+                    f"del:{del_extra_reads}"
+                )
+                hidden_delta_summary = (
+                    f"list:{mtf_list_p95 - base_list_p95:.2f},"
+                    f"ctx:{mtf_ctx_p95 - base_ctx_p95:.2f},"
+                    f"put:{mtf_put_p95 - base_put_p95:.2f},"
+                    f"del:{mtf_del_ms - base_del_ms:.2f},"
+                    f"apply:{app_hidden_ms - base_apply_ms:.2f}"
+                )
+                print(
+                    f"\nVAL-001 metrics: "
+                    f"hidden_extra_reads={{{hidden_reads_summary}}}, "
+                    f"hidden_p95_delta_ms={{{hidden_delta_summary}}}, "
+                    f"4row_p95_ms={{1pane:{p95_4_1pane:.2f},2pane:{p95_4_2pane:.2f}}}, "
+                    f"4row_lock_p95_ms={{1pane:{lock_4_1pane_p95:.2f},"
+                    f"2pane:{lock_4_2pane_p95:.2f}}}, "
+                    f"8row_p95_ms={{1pane:{p95_8_1pane:.2f},2pane:{p95_8_2pane:.2f}}}, "
+                    f"8row_lock_p95_ms={{1pane:{lock_8_1pane_p95:.2f},"
+                    f"2pane:{lock_8_2pane_p95:.2f}}}"
+                )
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
 
 

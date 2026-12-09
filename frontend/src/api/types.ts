@@ -922,6 +922,63 @@ export type AgentIndicatorMode = "one_off_draw" | "live_indicator";
 export type AgentConfirmationTiming = "on_bar_close" | "intrabar";
 export type AgentTouchInvalidationRule = "none" | "wick_cross" | "close_through";
 
+export type MtfTablePosition = "top_right" | "bottom_right";
+export type TrendMagicMtfTableRowStatus =
+  | "ok"
+  | "warmup"
+  | "stale"
+  | "incomplete"
+  | "corrupted"
+  | "no_data";
+
+export interface TrendMagicMtfTableRow {
+  timeframe: Timeframe;
+  level: number | null;
+  is_bull: boolean | null;
+  direction: "bull" | "bear" | null;
+  bar_time: number | null;
+  bar_close_time: number | null;
+  is_forming: boolean;
+  status: TrendMagicMtfTableRowStatus;
+}
+
+export interface AgentIndicatorTable {
+  id: string;
+  indicator_id: string;
+  kind: "trend_magic_mtf" | string;
+  position: MtfTablePosition;
+  playback_mode: PlaybackMode;
+  contract_id: string;
+  live_mode: boolean;
+  pane_timeframe: Timeframe;
+  replay_cursor_time: number | null;
+  replay_cutoff_utc: number | null;
+  as_of_time: number | null;
+  rows: TrendMagicMtfTableRow[];
+}
+
+export interface AgentMtfTableSpec {
+  eligible: boolean;
+  default_position: MtfTablePosition;
+  timeframes: Timeframe[];
+}
+
+export interface TrendMagicDetectionRule {
+  kind: "trend_magic";
+  cci_period?: number | undefined;
+  atr_period?: number | undefined;
+  atr_multiplier?: number | undefined;
+  use_typical_price?: boolean | undefined;
+  atr_smoothing?: "sma" | "rma" | undefined;
+  disconnect_on_flip?: boolean | undefined;
+  reset_on_flip?: boolean | undefined;
+  bull_color?: string | null | undefined;
+  bear_color?: string | null | undefined;
+  show_mtf_table?: boolean | undefined;
+  mtf_table_position?: MtfTablePosition | undefined;
+  mtf_timeframes?: Timeframe[] | undefined;
+}
+
 export type AgentDetectionRule =
   | {
       kind: "fvg";
@@ -968,18 +1025,7 @@ export type AgentDetectionRule =
       op: "gt" | "gte" | "lt" | "lte" | "crosses_above" | "crosses_below";
       level: number;
     }
-  | {
-      kind: "trend_magic";
-      cci_period?: number | undefined;
-      atr_period?: number | undefined;
-      atr_multiplier?: number | undefined;
-      use_typical_price?: boolean | undefined;
-      atr_smoothing?: "sma" | "rma" | undefined;
-      disconnect_on_flip?: boolean | undefined;
-      reset_on_flip?: boolean | undefined;
-      bull_color?: string | null | undefined;
-      bear_color?: string | null | undefined;
-    }
+  | TrendMagicDetectionRule
   | {
       kind: "bt7h";
       color?: string | undefined;
@@ -1065,6 +1111,7 @@ export interface AgentIndicatorOutputs {
   lines: AgentIndicatorLine[];
   markers: AgentIndicatorMarker[];
   boxes: AgentIndicatorBox[];
+  tables?: AgentIndicatorTable[] | undefined;
   history_truncated?: boolean | undefined;
 }
 
@@ -1103,6 +1150,7 @@ export interface AgentPreviewIndicatorRequest {
   limit?: number | null | undefined;
   resample_from?: Timeframe | null | undefined;
   replay_cursor_time?: number | null | undefined;
+  include_mtf_table?: boolean | undefined;
 }
 
 export interface AgentPreviewIndicatorResponse extends AgentIndicatorOutputs {
@@ -1117,6 +1165,7 @@ export interface AgentPreviewIndicatorResponse extends AgentIndicatorOutputs {
   timeframe: Timeframe;
   bar_count: number;
   replay_cursor_time: number | null;
+  replay_cutoff_utc?: number | null | undefined;
   drawing_candidates: Array<Record<string, unknown>>;
 }
 
@@ -1139,6 +1188,7 @@ export interface AgentApplyIndicatorRequest {
   limit?: number | null | undefined;
   resample_from?: Timeframe | null | undefined;
   replay_cursor_time?: number | null | undefined;
+  include_mtf_table?: boolean | undefined;
 }
 
 export interface AgentApplyOneOffResponse {
@@ -1165,6 +1215,8 @@ export interface AgentApplyLiveIndicatorResponse {
   pane_id: string;
   context_revision: number;
   replay_cursor_time: number | null;
+  replay_cutoff_utc?: number | null | undefined;
+  mtf_table_spec?: AgentMtfTableSpec | null | undefined;
   outputs: AgentIndicatorOutputs;
 }
 
@@ -1182,6 +1234,7 @@ export interface AgentActiveIndicator {
   repaint_allowed: boolean;
   applied_at_utc: number;
   computed_replay_cursor_time?: number | null | undefined;
+  mtf_table_spec?: AgentMtfTableSpec | null | undefined;
   outputs: AgentIndicatorOutputs;
 }
 
@@ -1190,6 +1243,7 @@ export interface AgentIndicatorsListResponse {
   pane_id: string;
   context_revision: number;
   replay_cursor_time: number | null;
+  replay_cutoff_utc?: number | null | undefined;
   indicators: AgentActiveIndicator[];
 }
 

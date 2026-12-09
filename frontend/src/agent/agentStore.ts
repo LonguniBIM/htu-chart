@@ -14,38 +14,62 @@ import {
   uploadAgentCapture,
   validateAgentIndicator,
 } from "../api/client";
-import type {
-  AgentActiveIndicator,
-  AgentApplyIndicatorRequest,
-  AgentApplyIndicatorResponse,
-  AgentCaptureUploadResponse,
-  AgentConfirmationTiming,
-  AgentContextPaneUpdateInput,
-  AgentContextUpdateRequest,
-  AgentIndicatorBox,
-  AgentIndicatorLine,
-  AgentIndicatorMarker,
-  AgentIndicatorOutputs,
-  AgentIndicatorTier,
-  AgentMcpToolSchema,
-  AgentPreviewIndicatorRequest,
-  AgentPreviewIndicatorResponse,
-  AgentRuleSpec,
-  AgentValidateIndicatorResponse,
-  AgentVisibleTimeRange,
-  AgentWorkspaceSnapshot,
-  PlaybackMode,
-  RootSymbol,
-  Timeframe,
-  WsAgentContextUpdateMessage,
-  WsAgentIndicatorsUpdateMessage,
+import {
+  timeframeToSeconds,
+  type AgentActiveIndicator,
+  type AgentApplyIndicatorRequest,
+  type AgentApplyIndicatorResponse,
+  type AgentCaptureUploadResponse,
+  type AgentConfirmationTiming,
+  type AgentContextPaneUpdateInput,
+  type AgentContextUpdateRequest,
+  type AgentIndicatorBox,
+  type AgentIndicatorLine,
+  type AgentIndicatorMarker,
+  type AgentIndicatorOutputs,
+  type AgentIndicatorTable,
+  type AgentIndicatorTier,
+  type AgentMcpToolSchema,
+  type AgentMtfTableSpec,
+  type AgentPreviewIndicatorRequest,
+  type AgentPreviewIndicatorResponse,
+  type AgentRuleSpec,
+  type AgentValidateIndicatorResponse,
+  type AgentVisibleTimeRange,
+  type AgentWorkspaceSnapshot,
+  type PlaybackMode,
+  type RootSymbol,
+  type Timeframe,
+  type TrendMagicMtfTableRowStatus,
+  type WsAgentContextUpdateMessage,
+  type WsAgentIndicatorsUpdateMessage,
 } from "../api/types";
+import { useChartSettingsStore } from "../chart/chartSettingsStore";
 import { useDrawingStore, type DrawingScopeTarget, buildDrawingScopeKey } from "../store/drawingStore";
 import { type AuthErrorHandler, useLayoutStore } from "../store/layoutStore";
 
 export const AGENT_CONTEXT_SYNC_DEBOUNCE_MS = 150;
+export const MTF_FORMING_TICK_MIN_INTERVAL_MS = 1500;
 export const MIN_AGENT_TIMESTAMP_SEC = 946_684_800;
 export const MAX_AGENT_TIMESTAMP_SEC = 4_102_444_800;
+
+export type PaneIndicatorsRefreshReason =
+  | "bar_close"
+  | "mtf_boundary"
+  | "forming_tick"
+  | "table_shown"
+  | "resync";
+
+export interface MergeCapabilityIndicatorsParams {
+  existingIndicators: readonly AgentActiveIndicator[] | undefined;
+  incomingIndicators: readonly AgentActiveIndicator[];
+  paneId: string;
+  scopeKey: string | undefined;
+  playbackMode: PlaybackMode;
+  replayCursorTime: number | null;
+  mtfDemandGen: number;
+  trendMagicTableVisible: boolean;
+}
 
 export type AgentRulePresetKey =
   | "fvg"
@@ -301,6 +325,11 @@ export interface AgentReplayFilterMeta {
   tier?: AgentIndicatorTier | undefined;
   computedReplayCursorTime?: number | null | undefined;
   evaluatedMaxTime?: number | null | undefined;
+  contractId?: string | null | undefined;
+  liveMode?: boolean | undefined;
+  paneTimeframe?: Timeframe | undefined;
+  playbackMode?: PlaybackMode | undefined;
+  expectedReplayCutoffUtc?: number | null | undefined;
 }
 
 export interface AgentStoreState {
@@ -392,6 +421,11 @@ export interface AgentStoreState {
     paneId: string,
     options?: { forceReload?: boolean | undefined; coalesceOnly?: boolean | undefined },
   ) => Promise<AgentActiveIndicator[] | null>;
+  requestPaneIndicatorsRefresh: (
+    paneId: string,
+    options: { reason: PaneIndicatorsRefreshReason },
+  ) => Promise<AgentActiveIndicator[] | null>;
+  clearPaneIndicatorsRefreshTimer: (paneId: string) => void;
   restartPaneHydration: (paneIds?: readonly string[]) => void;
   validateDraft: () => Promise<AgentValidateIndicatorResponse | null>;
   runPreview: (targetPane: AgentTargetPaneInfo) => Promise<AgentPreviewIndicatorResponse | null>;
@@ -459,11 +493,181 @@ export function getAgentOutputsMaxTime(outputs: AgentIndicatorOutputs): number |
   return maxTime;
 }
 
+const VALID_MTF_TABLE_POSITIONS = new Set(["top_right", "bottom_right"]);
+const VALID_MTF_ROW_STATUSES = new Set<TrendMagicMtfTableRowStatus>([
+  "ok",
+  "warmup",
+  "stale",
+  "incomplete",
+  "corrupted",
+  "no_data",
+]);
+
+function isValidMtfTableAtCursor(
+  table: AgentIndicatorTable,
+  cursorTime: number | null,
+  meta?: AgentReplayFilterMeta,
+): boolean {
+  if (
+    typeof table !== "object" ||
+    table === null ||
+    typeof table.id !== "string" ||
+    !table.id.trim() ||
+    typeof table.indicator_id !== "string" ||
+    !table.indicator_id.trim() ||
+    typeof table.kind !== "string" ||
+    !table.kind.trim() ||
+    typeof table.contract_id !== "string" ||
+    !table.contract_id.trim() ||
+    typeof table.pane_timeframe !== "string" ||
+    !table.pane_timeframe.trim() ||
+    !VALID_MTF_TABLE_POSITIONS.has(table.position) ||
+    typeof table.live_mode !== "boolean" ||
+    (table.playback_mode !== "live" && table.playback_mode !== "replay") ||
+    !Array.isArray(table.rows)
+  ) {
+    return false;
+  }
+  if (meta?.contractId) {
+    if (table.contract_id.trim().toUpperCase() !== meta.contractId.trim().toUpperCase()) {
+      return false;
+    }
+  }
+  if (meta?.liveMode !== undefined && table.live_mode !== meta.liveMode) {
+    return false;
+  }
+  const tableTfNorm = table.pane_timeframe.trim().toLowerCase();
+  if (meta?.paneTimeframe !== undefined && tableTfNorm !== meta.paneTimeframe.trim().toLowerCase()) {
+    return false;
+  }
+  if (meta?.playbackMode !== undefined && table.playback_mode !== meta.playbackMode) {
+    return false;
+  }
+
+  let expectedCutoff: number | null = null;
+  if (cursorTime === null) {
+    if (table.playback_mode !== "live") {
+      return false;
+    }
+    if (table.replay_cursor_time !== null || table.replay_cutoff_utc !== null) {
+      return false;
+    }
+  } else {
+    if (table.playback_mode !== "replay" || table.replay_cursor_time !== cursorTime) {
+      return false;
+    }
+    const paneTfSec = timeframeToSeconds(meta?.paneTimeframe ?? table.pane_timeframe);
+    if (meta?.expectedReplayCutoffUtc !== undefined) {
+      if (
+        meta.expectedReplayCutoffUtc === null ||
+        !Number.isInteger(meta.expectedReplayCutoffUtc)
+      ) {
+        return false;
+      }
+      expectedCutoff = meta.expectedReplayCutoffUtc;
+    } else if (
+      typeof table.replay_cutoff_utc === "number" &&
+      Number.isInteger(table.replay_cutoff_utc)
+    ) {
+      expectedCutoff = table.replay_cutoff_utc;
+    } else {
+      return false;
+    }
+    if (
+      expectedCutoff < cursorTime ||
+      expectedCutoff > cursorTime + paneTfSec ||
+      table.replay_cutoff_utc !== expectedCutoff
+    ) {
+      return false;
+    }
+    if (
+      typeof table.as_of_time !== "number" ||
+      !Number.isInteger(table.as_of_time) ||
+      table.as_of_time > expectedCutoff
+    ) {
+      return false;
+    }
+  }
+
+  for (const row of table.rows) {
+    if (
+      typeof row !== "object" ||
+      row === null ||
+      typeof row.timeframe !== "string" ||
+      !row.timeframe.trim() ||
+      !VALID_MTF_ROW_STATUSES.has(row.status) ||
+      typeof row.is_forming !== "boolean"
+    ) {
+      return false;
+    }
+    if (cursorTime !== null && row.is_forming) {
+      return false;
+    }
+    if (row.level !== null) {
+      if (
+        typeof row.level !== "number" ||
+        !Number.isFinite(row.level) ||
+        typeof row.is_bull !== "boolean" ||
+        row.direction !== (row.is_bull ? "bull" : "bear") ||
+        typeof row.bar_time !== "number" ||
+        !Number.isInteger(row.bar_time) ||
+        typeof row.bar_close_time !== "number" ||
+        !Number.isInteger(row.bar_close_time) ||
+        row.bar_time >= row.bar_close_time
+      ) {
+        return false;
+      }
+    } else {
+      if (row.is_bull !== null || row.direction !== null) {
+        return false;
+      }
+      if (row.bar_time !== null || row.bar_close_time !== null) {
+        if (
+          typeof row.bar_time !== "number" ||
+          !Number.isInteger(row.bar_time) ||
+          typeof row.bar_close_time !== "number" ||
+          !Number.isInteger(row.bar_close_time) ||
+          row.bar_time >= row.bar_close_time
+        ) {
+          return false;
+        }
+      }
+    }
+    if (cursorTime !== null && expectedCutoff !== null && row.bar_close_time !== null) {
+      if (
+        typeof row.bar_time !== "number" ||
+        row.bar_time >= row.bar_close_time ||
+        row.bar_close_time > expectedCutoff
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function filterTablesAtReplayCursor(
+  rawTables: readonly AgentIndicatorTable[] | undefined,
+  cursorTime: number | null,
+  meta?: AgentReplayFilterMeta,
+): AgentIndicatorTable[] | undefined {
+  if (rawTables === undefined) {
+    return undefined;
+  }
+  return rawTables
+    .filter((tbl) => isValidMtfTableAtCursor(tbl, cursorTime, meta))
+    .map((tbl) => ({
+      ...tbl,
+      rows: tbl.rows.map((row) => ({ ...row })),
+    }));
+}
+
 export function filterAgentOutputsByReplayCursor(
   outputs: AgentIndicatorOutputs,
   cursorTime: number | null,
   meta?: AgentReplayFilterMeta,
 ): AgentIndicatorOutputs {
+  const filteredTables = filterTablesAtReplayCursor(outputs.tables, cursorTime, meta);
   if (cursorTime === null) {
     return {
       lines: outputs.lines.map((line) => ({
@@ -472,6 +676,7 @@ export function filterAgentOutputsByReplayCursor(
       })),
       markers: outputs.markers.map((marker) => ({ ...marker })),
       boxes: outputs.boxes.map((box) => ({ ...box })),
+      ...(filteredTables !== undefined ? { tables: filteredTables } : {}),
       ...(outputs.history_truncated !== undefined
         ? { history_truncated: outputs.history_truncated }
         : {}),
@@ -538,6 +743,7 @@ export function filterAgentOutputsByReplayCursor(
     lines,
     markers,
     boxes,
+    ...(filteredTables !== undefined ? { tables: filteredTables } : {}),
     ...(outputs.history_truncated !== undefined
       ? { history_truncated: outputs.history_truncated }
       : {}),
@@ -672,6 +878,25 @@ export function extractIndicatorBindingScopeKey(scopeKey: string): string {
     return `${parts[0]}|${parts[1]}|${parts[3]}`;
   }
   return scopeKey;
+}
+
+export function selectActiveTrendMagicTableIndicator(
+  indicators: readonly AgentActiveIndicator[],
+): AgentActiveIndicator | null {
+  let best: AgentActiveIndicator | null = null;
+  for (const ind of indicators) {
+    if (ind.detection_kind !== "trend_magic" || ind.mtf_table_spec?.eligible !== true) {
+      continue;
+    }
+    if (
+      best === null ||
+      ind.applied_at_utc > best.applied_at_utc ||
+      (ind.applied_at_utc === best.applied_at_utc && ind.indicator_id < best.indicator_id)
+    ) {
+      best = ind;
+    }
+  }
+  return best;
 }
 
 export function isBt7hActiveIndicator(ind: AgentActiveIndicator): boolean {
@@ -846,6 +1071,219 @@ function buildHydrationScopeKey(
 
 function isPermanentHydrationHttpStatus(status: number | null | undefined): boolean {
   return status === 400 || status === 404 || status === 422;
+}
+
+interface MtfTableProvenanceEntry {
+  indicatorId: string;
+  specDigest: string;
+  scopeKey: string;
+  playbackMode: PlaybackMode;
+  replayCursorTime: number | null;
+  mtfDemandGen: number;
+}
+
+let globalMtfDemandGen = 0;
+const paneMtfDemandGen = new Map<string, number>();
+const mtfTableProvenanceByPane = new Map<string, Map<string, MtfTableProvenanceEntry>>();
+const paneFormingRefreshLastAtMs = new Map<string, number>();
+const paneFormingFlushTimer = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function getPaneMtfDemandGen(paneId: string): number {
+  return globalMtfDemandGen + (paneMtfDemandGen.get(paneId) ?? 0);
+}
+
+function bumpPaneMtfDemandGen(paneId: string): number {
+  paneMtfDemandGen.set(paneId, (paneMtfDemandGen.get(paneId) ?? 0) + 1);
+  return getPaneMtfDemandGen(paneId);
+}
+
+function clearPaneFormingFlushTimer(paneId: string): void {
+  const timerId = paneFormingFlushTimer.get(paneId);
+  if (timerId !== undefined) {
+    clearTimeout(timerId);
+    paneFormingFlushTimer.delete(paneId);
+  }
+}
+
+function clearAllPaneFormingFlushTimers(): void {
+  for (const timerId of paneFormingFlushTimer.values()) {
+    clearTimeout(timerId);
+  }
+  paneFormingFlushTimer.clear();
+}
+
+function resolvePaneMtfContext(
+  paneId: string,
+  state?: Pick<AgentStoreState, "workspaceContext" | "indicatorScopeByPane">,
+): {
+  scopeKey: string | undefined;
+  playbackMode: PlaybackMode;
+  replayCursorTime: number | null;
+} {
+  const tracked = paneTrackMeta.get(paneId) ?? localRenderedPaneMeta.get(paneId);
+  if (tracked !== undefined) {
+    return {
+      scopeKey: tracked.scopeKey,
+      playbackMode: tracked.playbackMode,
+      replayCursorTime: tracked.replayCursorTime,
+    };
+  }
+  const wsPane = state?.workspaceContext?.panes.find((p) => p.pane_id === paneId);
+  if (wsPane !== undefined) {
+    return {
+      scopeKey: buildPaneScopeKey(wsPane),
+      playbackMode: wsPane.playback_mode,
+      replayCursorTime: wsPane.replay_cursor_time,
+    };
+  }
+  const rawScope = state?.indicatorScopeByPane[paneId];
+  if (rawScope !== undefined && rawScope.split("|").length === 4) {
+    return {
+      scopeKey: rawScope,
+      playbackMode: "live",
+      replayCursorTime: null,
+    };
+  }
+  return {
+    scopeKey: undefined,
+    playbackMode: "live",
+    replayCursorTime: null,
+  };
+}
+
+function doesTableMatchPaneProvenance(
+  table: AgentIndicatorTable,
+  expectedIndicatorId: string,
+  scopeKey: string,
+  playbackMode: PlaybackMode,
+  replayCursorTime: number | null,
+): boolean {
+  if (table.indicator_id !== expectedIndicatorId) {
+    return false;
+  }
+  if (table.playback_mode !== playbackMode || table.replay_cursor_time !== replayCursorTime) {
+    return false;
+  }
+  const parts = scopeKey.split("|");
+  if (parts.length === 4) {
+    const cid = (parts[1] ?? "").trim().toUpperCase();
+    const tf = (parts[2] ?? "").trim().toLowerCase();
+    const live = parts[3] === "1";
+    if (cid && table.contract_id.trim().toUpperCase() !== cid) {
+      return false;
+    }
+    if (tf && table.pane_timeframe.trim().toLowerCase() !== tf) {
+      return false;
+    }
+    if (table.live_mode !== live) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function recordMtfTableProvenance(
+  paneId: string,
+  indicators: readonly AgentActiveIndicator[],
+  params: {
+    scopeKey: string | undefined;
+    playbackMode: PlaybackMode;
+    replayCursorTime: number | null;
+    mtfDemandGen: number;
+  },
+): void {
+  if (params.scopeKey === undefined) {
+    mtfTableProvenanceByPane.delete(paneId);
+    return;
+  }
+  const nextMap = new Map<string, MtfTableProvenanceEntry>();
+  for (const ind of indicators) {
+    if (Array.isArray(ind.outputs.tables) && ind.outputs.tables.length > 0) {
+      nextMap.set(ind.indicator_id, {
+        indicatorId: ind.indicator_id,
+        specDigest: ind.spec_digest,
+        scopeKey: params.scopeKey,
+        playbackMode: params.playbackMode,
+        replayCursorTime: params.replayCursorTime,
+        mtfDemandGen: params.mtfDemandGen,
+      });
+    }
+  }
+  if (nextMap.size > 0) {
+    mtfTableProvenanceByPane.set(paneId, nextMap);
+  } else {
+    mtfTableProvenanceByPane.delete(paneId);
+  }
+}
+
+export function mergeCapabilityOnlyIndicators(
+  params: MergeCapabilityIndicatorsParams,
+): AgentActiveIndicator[] {
+  const existingById = new Map(
+    (params.existingIndicators ?? []).map((ind) => [ind.indicator_id, ind]),
+  );
+  const provMap = mtfTableProvenanceByPane.get(params.paneId);
+  const incomingIds = new Set(params.incomingIndicators.map((ind) => ind.indicator_id));
+  if (provMap !== undefined) {
+    for (const key of provMap.keys()) {
+      if (!incomingIds.has(key)) {
+        provMap.delete(key);
+      }
+    }
+  }
+
+  return params.incomingIndicators.map((incoming) => {
+    const { tables: _droppedTables, ...baseOutputs } = incoming.outputs;
+    const prev = existingById.get(incoming.indicator_id);
+    const prevTables = prev?.outputs.tables;
+    const prov = provMap?.get(incoming.indicator_id);
+    const canPreserveTables =
+      params.trendMagicTableVisible === true &&
+      params.scopeKey !== undefined &&
+      prev !== undefined &&
+      prev.spec_digest === incoming.spec_digest &&
+      incoming.mtf_table_spec?.eligible !== false &&
+      Array.isArray(prevTables) &&
+      prevTables.length > 0 &&
+      (prov === undefined ||
+        (prov.indicatorId === incoming.indicator_id &&
+          prov.specDigest === incoming.spec_digest &&
+          prov.scopeKey === params.scopeKey &&
+          prov.playbackMode === params.playbackMode &&
+          prov.replayCursorTime === params.replayCursorTime &&
+          prov.mtfDemandGen === params.mtfDemandGen)) &&
+      prevTables.every((tbl) =>
+        doesTableMatchPaneProvenance(
+          tbl,
+          incoming.indicator_id,
+          params.scopeKey!,
+          params.playbackMode,
+          params.replayCursorTime,
+        ),
+      );
+
+    if (canPreserveTables) {
+      if (incoming.outputs.tables === undefined && prev === incoming) {
+        return incoming;
+      }
+      return {
+        ...incoming,
+        outputs: {
+          ...baseOutputs,
+          tables: prevTables,
+        },
+      };
+    }
+
+    provMap?.delete(incoming.indicator_id);
+    if (incoming.outputs.tables === undefined) {
+      return incoming;
+    }
+    return {
+      ...incoming,
+      outputs: baseOutputs,
+    };
+  });
 }
 
 const captureProviders = new Map<string, PaneCaptureProvider>();
@@ -1095,6 +1533,10 @@ interface AbortedPaneOps {
 }
 
 function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
+  clearPaneFormingFlushTimer(paneId);
+  paneFormingRefreshLastAtMs.delete(paneId);
+  mtfTableProvenanceByPane.delete(paneId);
+  bumpPaneMtfDemandGen(paneId);
   paneIndicatorsControllers.get(paneId)?.abort();
   paneIndicatorsControllers.delete(paneId);
   paneIndicatorsInFlight.delete(paneId);
@@ -1149,6 +1591,11 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
 
 function abortAllAgentControllers(): void {
   clearContextSyncTimer();
+  clearAllPaneFormingFlushTimers();
+  paneFormingRefreshLastAtMs.clear();
+  mtfTableProvenanceByPane.clear();
+  globalMtfDemandGen += 1;
+  paneMtfDemandGen.clear();
   pendingContextRequest = null;
   pendingExplicitRefreshPanes.clear();
   pendingCursorRefreshPanes.clear();
@@ -1459,6 +1906,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           prev.replayCursorTime !== nextCursor
         ) {
           cursorChangedPanes.push(pid);
+          clearPaneFormingFlushTimer(pid);
+          paneFormingRefreshLastAtMs.delete(pid);
+          mtfTableProvenanceByPane.delete(pid);
+          bumpPaneMtfDemandGen(pid);
           if (
             preview !== null &&
             preview.pane_id === pid &&
@@ -1902,13 +2353,38 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               }
             }
             const fp = snapshotToFingerprint(snapshot);
-            set((state) => ({
-              workspaceContext: snapshot,
-              contextRevision: Math.max(state.contextRevision, snapshot.context_revision),
-              syncedGeneration: Math.max(state.syncedGeneration, dirtyGen),
-              lastSyncedFingerprint: fp,
-              syncingContext: false,
-            }));
+            set((state) => {
+              const nextIndicatorsByPane = { ...state.indicatorsByPane };
+              let indicatorsChanged = false;
+              const visible = useChartSettingsStore.getState().trendMagicTableVisible;
+              for (const pane of snapshot.panes) {
+                const existing = state.indicatorsByPane[pane.pane_id];
+                if (existing !== undefined && existing.length > 0) {
+                  const merged = mergeCapabilityOnlyIndicators({
+                    existingIndicators: existing,
+                    incomingIndicators: existing,
+                    paneId: pane.pane_id,
+                    scopeKey: buildPaneScopeKey(pane),
+                    playbackMode: pane.playback_mode,
+                    replayCursorTime: pane.replay_cursor_time,
+                    mtfDemandGen: getPaneMtfDemandGen(pane.pane_id),
+                    trendMagicTableVisible: visible,
+                  });
+                  if (merged.some((ind, idx) => ind !== existing[idx])) {
+                    nextIndicatorsByPane[pane.pane_id] = merged;
+                    indicatorsChanged = true;
+                  }
+                }
+              }
+              return {
+                workspaceContext: snapshot,
+                contextRevision: Math.max(state.contextRevision, snapshot.context_revision),
+                syncedGeneration: Math.max(state.syncedGeneration, dirtyGen),
+                lastSyncedFingerprint: fp,
+                syncingContext: false,
+                ...(indicatorsChanged ? { indicatorsByPane: nextIndicatorsByPane } : {}),
+              };
+            });
             const triggered = drainPendingHydrations();
             for (const pid of explicitRefreshPanes) {
               if (!triggered.has(pid)) {
@@ -2399,6 +2875,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (
         clearedPanes.length > 0 ||
         timeframeChangedPanes.length > 0 ||
+        cursorChangedPanes.length > 0 ||
         customPreviewInvalidatedPanes.length > 0
       ) {
         set((state) => {
@@ -2407,6 +2884,23 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           for (const pid of clearedPanes) {
             delete nextIndicators[pid];
             delete nextIndicatorScopes[pid];
+          }
+          const visible = useChartSettingsStore.getState().trendMagicTableVisible;
+          for (const pid of [...timeframeChangedPanes, ...cursorChangedPanes]) {
+            const existing = nextIndicators[pid];
+            if (existing !== undefined && existing.length > 0) {
+              const meta = resolvePaneMtfContext(pid, state);
+              nextIndicators[pid] = mergeCapabilityOnlyIndicators({
+                existingIndicators: existing,
+                incomingIndicators: existing,
+                paneId: pid,
+                scopeKey: meta.scopeKey,
+                playbackMode: meta.playbackMode,
+                replayCursorTime: meta.replayCursorTime,
+                mtfDemandGen: getPaneMtfDemandGen(pid),
+                trendMagicTableVisible: visible,
+              });
+            }
           }
           const shouldClearPreview =
             state.previewResult !== null &&
@@ -2563,6 +3057,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (
         clearedPanes.length > 0 ||
         timeframeChangedPanes.length > 0 ||
+        cursorChangedPanes.length > 0 ||
         customPreviewInvalidatedPanes.length > 0
       ) {
         set((state) => {
@@ -2571,6 +3066,23 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           for (const pid of clearedPanes) {
             delete nextIndicators[pid];
             delete nextIndicatorScopes[pid];
+          }
+          const visible = useChartSettingsStore.getState().trendMagicTableVisible;
+          for (const pid of [...timeframeChangedPanes, ...cursorChangedPanes]) {
+            const existing = nextIndicators[pid];
+            if (existing !== undefined && existing.length > 0) {
+              const meta = resolvePaneMtfContext(pid, state);
+              nextIndicators[pid] = mergeCapabilityOnlyIndicators({
+                existingIndicators: existing,
+                incomingIndicators: existing,
+                paneId: pid,
+                scopeKey: meta.scopeKey,
+                playbackMode: meta.playbackMode,
+                replayCursorTime: meta.replayCursorTime,
+                mtfDemandGen: getPaneMtfDemandGen(pid),
+                trendMagicTableVisible: visible,
+              });
+            }
           }
           const shouldClearPreview =
             state.previewResult !== null &&
@@ -2654,13 +3166,26 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           if (canUpdateIndicators) {
             indicatorRevisionByPane.set(targetPid, detail.context_revision);
           }
-          const mergedIndicators = canUpdateIndicators
+          const mergedWithBt7h = canUpdateIndicators
             ? preserveClosedBt7hBoxesIfEnabled(
                 state.showClosedBt7h,
                 state.indicatorsByPane[targetPid],
                 normalizedIndicators,
               )
             : undefined;
+          const mergedIndicators =
+            mergedWithBt7h !== undefined
+              ? mergeCapabilityOnlyIndicators({
+                  existingIndicators: state.indicatorsByPane[targetPid],
+                  incomingIndicators: mergedWithBt7h,
+                  paneId: targetPid,
+                  scopeKey: detailScopeKey,
+                  playbackMode: detail.target_pane.playback_mode,
+                  replayCursorTime: detail.target_pane.replay_cursor_time,
+                  mtfDemandGen: getPaneMtfDemandGen(targetPid),
+                  trendMagicTableVisible: useChartSettingsStore.getState().trendMagicTableVisible,
+                })
+              : undefined;
           shouldReloadBt7hClosed =
             canUpdateIndicators &&
             state.showClosedBt7h &&
@@ -2733,7 +3258,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         panes: msg.panes,
         updated_at_utc: msg.updated_at_utc,
       };
-      const { clearedPanes, timeframeChangedPanes, customPreviewInvalidatedPanes } =
+      const { clearedPanes, timeframeChangedPanes, cursorChangedPanes, customPreviewInvalidatedPanes } =
         applyPaneTrackingUpdates(msg.panes, {
           source: "ws",
         });
@@ -2745,6 +3270,23 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         for (const pid of clearedPanes) {
           delete nextIndicators[pid];
           delete nextIndicatorScopes[pid];
+        }
+        const visible = useChartSettingsStore.getState().trendMagicTableVisible;
+        for (const pid of [...timeframeChangedPanes, ...cursorChangedPanes]) {
+          const existing = nextIndicators[pid];
+          if (existing !== undefined && existing.length > 0) {
+            const meta = resolvePaneMtfContext(pid, prev);
+            nextIndicators[pid] = mergeCapabilityOnlyIndicators({
+              existingIndicators: existing,
+              incomingIndicators: existing,
+              paneId: pid,
+              scopeKey: meta.scopeKey,
+              playbackMode: meta.playbackMode,
+              replayCursorTime: meta.replayCursorTime,
+              mtfDemandGen: getPaneMtfDemandGen(pid),
+              trendMagicTableVisible: visible,
+            });
+          }
         }
         const shouldClearPreview =
           prev.previewResult !== null &&
@@ -2794,11 +3336,22 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       indicatorRevisionByPane.set(msg.pane_id, msg.context_revision);
       let shouldReloadBt7hClosed = false;
       set((prev) => {
-        const mergedIndicators = preserveClosedBt7hBoxesIfEnabled(
+        const mergedWithBt7h = preserveClosedBt7hBoxesIfEnabled(
           prev.showClosedBt7h,
           prev.indicatorsByPane[msg.pane_id],
           normalizedIndicators,
         );
+        const meta = resolvePaneMtfContext(msg.pane_id, prev);
+        const mergedIndicators = mergeCapabilityOnlyIndicators({
+          existingIndicators: prev.indicatorsByPane[msg.pane_id],
+          incomingIndicators: mergedWithBt7h,
+          paneId: msg.pane_id,
+          scopeKey: meta.scopeKey,
+          playbackMode: meta.playbackMode,
+          replayCursorTime: meta.replayCursorTime,
+          mtfDemandGen: getPaneMtfDemandGen(msg.pane_id),
+          trendMagicTableVisible: useChartSettingsStore.getState().trendMagicTableVisible,
+        });
         shouldReloadBt7hClosed =
           prev.showClosedBt7h && normalizedIndicators.some(mayNeedBt7hClosedReload);
         return {
@@ -2872,6 +3425,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             return null;
           }
 
+          const capturedMtfDemandGen = getPaneMtfDemandGen(paneId);
+          const tableVisibleAtStart = useChartSettingsStore.getState().trendMagicTableVisible;
+          const iterPaneCtx = resolvePaneMtfContext(paneId, get());
+          const iterScopeKey = iterPaneCtx.scopeKey ?? capturedScopeKey;
+          const iterPlaybackMode = iterPaneCtx.playbackMode;
+          const iterReplayCursorTime = iterPaneCtx.replayCursorTime;
+
           const controller = new AbortController();
           paneIndicatorsControllers.set(paneId, controller);
 
@@ -2882,6 +3442,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 workspace_id: get().workspaceId,
                 pane_id: paneId,
                 ...(showClosedBt7h ? { show_closed_bt7h: true } : {}),
+                ...(!tableVisibleAtStart ? { include_mtf_table: false } : {}),
               },
               controller.signal,
             );
@@ -2911,17 +3472,59 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
+            const nowVisible = useChartSettingsStore.getState().trendMagicTableVisible;
+            if (
+              getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
+              nowVisible !== tableVisibleAtStart ||
+              res.replay_cursor_time !== iterReplayCursorTime
+            ) {
+              if (paneIndicatorsPendingReload.has(paneId)) {
+                latestResult = null;
+                continue;
+              }
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
+              return null;
+            }
             const prevRev = indicatorRevisionByPane.get(res.pane_id) ?? 0;
             if (res.context_revision < prevRev) {
               latestResult = null;
               continue;
             }
+            const scopeParts = iterScopeKey?.split("|");
+            const expectedCid =
+              scopeParts && scopeParts.length === 4 && scopeParts[1] ? scopeParts[1] : undefined;
+            const expectedTf =
+              scopeParts && scopeParts.length === 4 && scopeParts[2] ? scopeParts[2] : undefined;
+            const expectedLive =
+              scopeParts && scopeParts.length === 4 ? scopeParts[3] === "1" : undefined;
             const normalizedIndicators = normalizeServerIndicators(
               res.pane_id,
               res.indicators,
               res.context_revision,
-            );
-            const scopeToStore = currentScopeKey ?? capturedScopeKey;
+            ).map((ind) => {
+              if (ind.outputs.tables === undefined) {
+                return ind;
+              }
+              if (!tableVisibleAtStart || !nowVisible) {
+                const { tables: _droppedTables, ...restOutputs } = ind.outputs;
+                return { ...ind, outputs: restOutputs };
+              }
+              const validated = filterAgentOutputsByReplayCursor(
+                ind.outputs,
+                iterReplayCursorTime,
+                {
+                  contractId: expectedCid,
+                  liveMode: expectedLive,
+                  paneTimeframe: expectedTf,
+                  playbackMode: iterPlaybackMode,
+                  ...(res.replay_cutoff_utc !== undefined
+                    ? { expectedReplayCutoffUtc: res.replay_cutoff_utc }
+                    : {}),
+                },
+              );
+              return { ...ind, outputs: validated };
+            });
+            const scopeToStore = currentScopeKey ?? iterScopeKey ?? capturedScopeKey;
             const bindingScopeToStore =
               paneTrackMeta.get(paneId)?.bindingScopeKey ??
               localRenderedPaneMeta.get(paneId)?.bindingScopeKey ??
@@ -2932,7 +3535,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 state.sessionEpoch !== requestEpoch ||
                 (state.hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
                 (capturedHydrationScopeKey !== undefined &&
-                  state.hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey)
+                  state.hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey) ||
+                getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
+                useChartSettingsStore.getState().trendMagicTableVisible !== tableVisibleAtStart
               ) {
                 return state;
               }
@@ -2957,6 +3562,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
+            recordMtfTableProvenance(res.pane_id, normalizedIndicators, {
+              scopeKey: scopeToStore,
+              playbackMode: iterPlaybackMode,
+              replayCursorTime: iterReplayCursorTime,
+              mtfDemandGen: capturedMtfDemandGen,
+            });
             indicatorRevisionByPane.set(res.pane_id, res.context_revision);
             lastPaneLoadOutcome.set(paneId, { kind: "ok" });
             latestResult = normalizedIndicators;
@@ -2997,6 +3608,86 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
       paneIndicatorsInFlight.set(paneId, runPromise);
       return runPromise;
+    },
+
+    clearPaneIndicatorsRefreshTimer: (paneId) => {
+      clearPaneFormingFlushTimer(paneId);
+    },
+
+    requestPaneIndicatorsRefresh: async (paneId, options) => {
+      if (pendingScopeChangePanes.has(paneId) || foreignWsScopePanes.has(paneId)) {
+        return null;
+      }
+      if (!isPaneScopeReadyForHydration(paneId)) {
+        return null;
+      }
+      const reason = options.reason;
+      if (reason !== "forming_tick") {
+        clearPaneFormingFlushTimer(paneId);
+        paneFormingRefreshLastAtMs.set(paneId, Date.now());
+        return get().loadPaneIndicators(paneId, { forceReload: true });
+      }
+
+      const state = get();
+      const paneIndicators = state.indicatorsByPane[paneId] ?? [];
+      const meta = resolvePaneMtfContext(paneId, state);
+      const tableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
+      const hasIntrabar = paneIndicators.some((ind) => ind.confirmation_timing === "intrabar");
+      const hasVisibleMtf =
+        meta.playbackMode !== "replay" &&
+        meta.replayCursorTime === null &&
+        tableVisible &&
+        selectActiveTrendMagicTableIndicator(paneIndicators) !== null;
+      if (!hasIntrabar && !hasVisibleMtf) {
+        clearPaneFormingFlushTimer(paneId);
+        return null;
+      }
+
+      const now = Date.now();
+      const lastAt = paneFormingRefreshLastAtMs.get(paneId);
+      const elapsed = lastAt !== undefined ? now - lastAt : MTF_FORMING_TICK_MIN_INTERVAL_MS;
+      if (lastAt === undefined || elapsed >= MTF_FORMING_TICK_MIN_INTERVAL_MS) {
+        clearPaneFormingFlushTimer(paneId);
+        paneFormingRefreshLastAtMs.set(paneId, now);
+        return get().loadPaneIndicators(paneId, { forceReload: true });
+      }
+
+      if (!paneFormingFlushTimer.has(paneId)) {
+        const delayMs = Math.max(1, MTF_FORMING_TICK_MIN_INTERVAL_MS - elapsed);
+        const capturedEpoch = state.sessionEpoch;
+        const capturedScopeGen = paneScopeGen.get(paneId) ?? 0;
+        const capturedMtfDemand = getPaneMtfDemandGen(paneId);
+        const timerId = setTimeout(() => {
+          paneFormingFlushTimer.delete(paneId);
+          const curState = get();
+          if (
+            curState.sessionEpoch !== capturedEpoch ||
+            (paneScopeGen.get(paneId) ?? 0) !== capturedScopeGen ||
+            getPaneMtfDemandGen(paneId) !== capturedMtfDemand ||
+            pendingScopeChangePanes.has(paneId) ||
+            foreignWsScopePanes.has(paneId) ||
+            !isPaneScopeReadyForHydration(paneId)
+          ) {
+            return;
+          }
+          const curInds = curState.indicatorsByPane[paneId] ?? [];
+          const curMeta = resolvePaneMtfContext(paneId, curState);
+          const curTableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
+          const stillIntrabar = curInds.some((ind) => ind.confirmation_timing === "intrabar");
+          const stillVisibleMtf =
+            curMeta.playbackMode !== "replay" &&
+            curMeta.replayCursorTime === null &&
+            curTableVisible &&
+            selectActiveTrendMagicTableIndicator(curInds) !== null;
+          if (!stillIntrabar && !stillVisibleMtf) {
+            return;
+          }
+          paneFormingRefreshLastAtMs.set(paneId, Date.now());
+          void get().loadPaneIndicators(paneId, { forceReload: true });
+        }, delayMs);
+        paneFormingFlushTimer.set(paneId, timerId);
+      }
+      return paneIndicatorsInFlight.get(paneId) ?? null;
     },
 
     restartPaneHydration: (paneIds) => {
@@ -3423,6 +4114,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         ...(targetPane.replayCursorTime !== null
           ? { replay_cursor_time: targetPane.replayCursorTime }
           : {}),
+        include_mtf_table: false,
       };
 
       try {
@@ -3521,6 +4213,22 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           });
         }
 
+        const fallbackMtfSpec: AgentMtfTableSpec | null | undefined =
+          parsed.tier === "rule_spec" && parsed.ruleSpec?.detection_rule.kind === "trend_magic"
+            ? {
+                eligible: parsed.ruleSpec.detection_rule.show_mtf_table ?? true,
+                default_position: parsed.ruleSpec.detection_rule.mtf_table_position ?? "top_right",
+                timeframes: parsed.ruleSpec.detection_rule.mtf_timeframes ?? [
+                  "405m",
+                  "135m",
+                  "45m",
+                  "15m",
+                ],
+              }
+            : undefined;
+        const resolvedMtfSpec =
+          res.mtf_table_spec !== undefined ? res.mtf_table_spec : fallbackMtfSpec;
+        const { tables: _applyDroppedTables, ...applyBaseOutputs } = res.outputs;
         const nextRecord: AgentActiveIndicator = {
           indicator_id: res.indicator_id,
           name: res.name,
@@ -3538,19 +4246,31 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           ...(res.tier === "custom_code"
             ? { computed_replay_cursor_time: appliedProvenance }
             : {}),
-          outputs: res.outputs,
+          ...(resolvedMtfSpec !== undefined ? { mtf_table_spec: resolvedMtfSpec } : {}),
+          outputs: applyBaseOutputs,
         };
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
         set((state) => {
           const keepNewerPreview = state.previewResult !== preview;
           const existing = state.indicatorsByPane[res.pane_id] ?? [];
           const filtered = existing.filter((item) => item.indicator_id !== res.indicator_id);
+          const paneMeta = resolvePaneMtfContext(res.pane_id, state);
+          const mergedIndicators = mergeCapabilityOnlyIndicators({
+            existingIndicators: existing,
+            incomingIndicators: [...filtered, nextRecord],
+            paneId: res.pane_id,
+            scopeKey: paneMeta.scopeKey ?? targetScopeKey,
+            playbackMode: paneMeta.playbackMode ?? targetPane.playbackMode,
+            replayCursorTime: paneMeta.replayCursorTime ?? targetPane.replayCursorTime,
+            mtfDemandGen: getPaneMtfDemandGen(res.pane_id),
+            trendMagicTableVisible: useChartSettingsStore.getState().trendMagicTableVisible,
+          });
           return {
             applying: false,
             contextRevision: Math.max(state.contextRevision, res.context_revision),
             indicatorsByPane: {
               ...state.indicatorsByPane,
-              [res.pane_id]: [...filtered, nextRecord],
+              [res.pane_id]: mergedIndicators,
             },
             indicatorScopeByPane: {
               ...state.indicatorScopeByPane,
@@ -3561,6 +4281,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             notice: `Applied indicator "${res.name}" (${res.indicator_id}).`,
           };
         });
+        if (
+          useChartSettingsStore.getState().trendMagicTableVisible &&
+          resolvedMtfSpec?.eligible === true
+        ) {
+          void get().requestPaneIndicatorsRefresh(res.pane_id, { reason: "resync" });
+        }
         return res;
       } catch (err: unknown) {
         if (
@@ -3675,11 +4401,22 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         indicatorRevisionByPane.set(res.pane_id, res.context_revision);
         let shouldReloadBt7hClosed = false;
         set((state) => {
-          const mergedIndicators = preserveClosedBt7hBoxesIfEnabled(
+          const mergedWithBt7h = preserveClosedBt7hBoxesIfEnabled(
             state.showClosedBt7h,
             state.indicatorsByPane[res.pane_id],
             normalizedIndicators,
           );
+          const meta = resolvePaneMtfContext(res.pane_id, state);
+          const mergedIndicators = mergeCapabilityOnlyIndicators({
+            existingIndicators: state.indicatorsByPane[res.pane_id],
+            incomingIndicators: mergedWithBt7h,
+            paneId: res.pane_id,
+            scopeKey: meta.scopeKey ?? currentScopeKey ?? capturedScopeKey,
+            playbackMode: meta.playbackMode,
+            replayCursorTime: meta.replayCursorTime,
+            mtfDemandGen: getPaneMtfDemandGen(res.pane_id),
+            trendMagicTableVisible: useChartSettingsStore.getState().trendMagicTableVisible,
+          });
           shouldReloadBt7hClosed =
             state.showClosedBt7h && normalizedIndicators.some(mayNeedBt7hClosedReload);
           return {
@@ -4219,4 +4956,50 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }));
     },
   };
+});
+
+let lastObservedTrendMagicTableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
+useChartSettingsStore.subscribe((settingsState) => {
+  const nextVisible = settingsState.trendMagicTableVisible;
+  if (nextVisible === lastObservedTrendMagicTableVisible) {
+    return;
+  }
+  lastObservedTrendMagicTableVisible = nextVisible;
+  globalMtfDemandGen += 1;
+  clearAllPaneFormingFlushTimers();
+  if (!nextVisible) {
+    mtfTableProvenanceByPane.clear();
+    useAgentStore.setState((agentState) => {
+      let changed = false;
+      const nextIndicatorsByPane: Record<string, AgentActiveIndicator[]> = {
+        ...agentState.indicatorsByPane,
+      };
+      for (const [pid, inds] of Object.entries(agentState.indicatorsByPane)) {
+        const meta = resolvePaneMtfContext(pid, agentState);
+        const sanitized = mergeCapabilityOnlyIndicators({
+          existingIndicators: inds,
+          incomingIndicators: inds,
+          paneId: pid,
+          scopeKey: meta.scopeKey,
+          playbackMode: meta.playbackMode,
+          replayCursorTime: meta.replayCursorTime,
+          mtfDemandGen: getPaneMtfDemandGen(pid),
+          trendMagicTableVisible: false,
+        });
+        if (sanitized.some((ind, idx) => ind !== inds[idx])) {
+          nextIndicatorsByPane[pid] = sanitized;
+          changed = true;
+        }
+      }
+      return changed ? { indicatorsByPane: nextIndicatorsByPane } : agentState;
+    });
+    return;
+  }
+
+  const agentState = useAgentStore.getState();
+  for (const [pid, inds] of Object.entries(agentState.indicatorsByPane)) {
+    if (selectActiveTrendMagicTableIndicator(inds) !== null) {
+      void agentState.requestPaneIndicatorsRefresh(pid, { reason: "table_shown" });
+    }
+  }
 });

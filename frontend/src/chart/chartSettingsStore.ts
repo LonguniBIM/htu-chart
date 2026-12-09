@@ -6,7 +6,7 @@ import {
   saveChartSettingsState,
   upsertChartSettingTemplate,
 } from "../api/client";
-import { DEFAULT_DISPLAY_TIMEFRAMES } from "../api/types";
+import { DEFAULT_DISPLAY_TIMEFRAMES, type MtfTablePosition } from "../api/types";
 
 export type ChartPrecision = "default" | "1/10" | "1/100" | "1/1000" | "1/10000";
 
@@ -213,6 +213,8 @@ export interface ChartSettingsState {
   crosshairMagnetLocked: boolean;
   hideBarMarks: boolean;
   historyLookbackDays: number | null;
+  trendMagicTableVisible: boolean;
+  trendMagicTablePosition: MtfTablePosition | null;
   templates: ChartSettingsTemplate[];
   customTimeframes: string[];
   hydrateFromServer: (signal?: AbortSignal) => Promise<void>;
@@ -228,6 +230,9 @@ export interface ChartSettingsState {
   toggleHideBarMarks: () => void;
   setHideBarMarks: (hidden: boolean) => void;
   setHistoryLookbackDays: (days: number | null) => void;
+  setTrendMagicTableVisible: (visible: boolean) => void;
+  toggleTrendMagicTableVisible: () => void;
+  setTrendMagicTablePosition: (position: MtfTablePosition | null) => void;
   saveTemplate: (name: string, settings: ChartSettings) => ChartSettingsTemplate | null;
   deleteTemplate: (templateId: string) => void;
   addCustomTimeframe: (tf: string) => boolean;
@@ -1025,6 +1030,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   crosshairMagnetLocked: false,
   hideBarMarks: false,
   historyLookbackDays: null,
+  trendMagicTableVisible: true,
+  trendMagicTablePosition: null,
   templates: [],
   customTimeframes: [],
 
@@ -1086,6 +1093,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       crosshairMagnetLocked: false,
       hideBarMarks: false,
       historyLookbackDays: null,
+      trendMagicTableVisible: true,
+      trendMagicTablePosition: null,
       templates: [],
       customTimeframes: [],
     });
@@ -1135,6 +1144,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
       crosshairMagnetLocked: false,
       hideBarMarks: false,
+      trendMagicTableVisible: true,
+      trendMagicTablePosition: null,
     });
     persistPreferencesIfHydrated();
   },
@@ -1177,6 +1188,21 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
     }
     set({ historyLookbackDays: normalized });
     persistPreferencesIfHydrated();
+  },
+
+  setTrendMagicTableVisible: (visible) => {
+    set({ trendMagicTableVisible: Boolean(visible) });
+  },
+
+  toggleTrendMagicTableVisible: () => {
+    set((state) => ({ trendMagicTableVisible: !state.trendMagicTableVisible }));
+  },
+
+  setTrendMagicTablePosition: (position) => {
+    if (position !== null && position !== "top_right" && position !== "bottom_right") {
+      return;
+    }
+    set({ trendMagicTablePosition: position });
   },
 
   saveTemplate: (name, settings) => {

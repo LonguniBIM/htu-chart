@@ -19,6 +19,7 @@ import type {
   AgentValidateIndicatorRequest,
   AgentValidateIndicatorResponse,
   AgentWorkspaceSnapshot,
+  AgentIndicatorTable,
   BarsResponse,
   ContractsResponse,
   DrawingCommandRequest,
@@ -31,12 +32,18 @@ import type {
   RootSymbol,
   StatusResponse,
   WsBarUpdateMessage,
+  WsErrorMessage,
+  WsSubscribedMessage,
 } from "../api/types";
 import type { MarketWsClient } from "../api/wsClient";
 import { App } from "../App";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { useBacktestStore } from "../backtest/backtestStore";
-import { ChartPane } from "../chart/ChartPane";
+import {
+  ChartPane,
+  MAX_WS_SUBSCRIPTIONS_PER_CLIENT,
+  resolveLiveStreamTimeframe,
+} from "../chart/ChartPane";
 import { useChartSettingsStore } from "../chart/chartSettingsStore";
 import { PaneFetchCoordinator } from "../chart/fetchGuard";
 import { TopToolbar } from "../layout/TopToolbar";
@@ -47,10 +54,14 @@ import { AgentPanel } from "./AgentPanel";
 import {
   AGENT_CONTEXT_SYNC_DEBOUNCE_MS,
   AGENT_RULE_PRESETS,
+  MTF_FORMING_TICK_MIN_INTERVAL_MS,
   filterAgentOutputsByReplayCursor,
   getAgentOutputsMaxTime,
+  getPaneMtfDemandGen,
   isBt7hActiveIndicator,
+  mergeCapabilityOnlyIndicators,
   registerPaneCaptureProvider,
+  selectActiveTrendMagicTableIndicator,
   useAgentStore,
   type AgentTargetPaneInfo,
 } from "./agentStore";
@@ -213,7 +224,12 @@ const uploadAgentCaptureMock = vi.fn<
 >();
 const fetchAgentIndicatorsMock = vi.fn<
   (
-    params?: { workspace_id?: string; pane_id?: string },
+    params?: {
+      workspace_id?: string | undefined;
+      pane_id?: string | undefined;
+      show_closed_bt7h?: boolean | undefined;
+      include_mtf_table?: boolean | undefined;
+    },
     signal?: AbortSignal,
   ) => Promise<AgentIndicatorsListResponse>
 >();
@@ -284,7 +300,12 @@ vi.mock("../api/client", async (importOriginal) => {
     uploadAgentCapture: (payload: AgentCaptureUploadRequest, signal?: AbortSignal) =>
       uploadAgentCaptureMock(payload, signal),
     fetchAgentIndicators: (
-      params?: { workspace_id?: string; pane_id?: string },
+      params?: {
+        workspace_id?: string | undefined;
+        pane_id?: string | undefined;
+        show_closed_bt7h?: boolean | undefined;
+        include_mtf_table?: boolean | undefined;
+      },
       signal?: AbortSignal,
     ) => fetchAgentIndicatorsMock(params, signal),
     validateAgentIndicator: (payload: AgentValidateIndicatorRequest, signal?: AbortSignal) =>
@@ -341,6 +362,78 @@ function createInteractiveFakeWsClient() {
     client: stub as unknown as MarketWsClient,
     emitBarUpdate: (msg: WsBarUpdateMessage) => {
       for (const listener of barListeners) {
+        listener(msg);
+      }
+    },
+  };
+}
+
+function createInteractiveMtfWsClient() {
+  const barListeners = new Set<(msg: WsBarUpdateMessage) => void>();
+  const subscribedListeners = new Set<(msg: WsSubscribedMessage) => void>();
+  const errorListeners = new Set<(msg: WsErrorMessage) => void>();
+  const activeCounts = new Map<string, number>();
+  const subscribeCalls: Array<{ contractId: string; timeframe: string }> = [];
+  const unsubscribeCalls: Array<{ contractId: string; timeframe: string }> = [];
+
+  const stub = {
+    subscribe: vi.fn((contractId: string, timeframe: string) => {
+      const key = `${contractId.trim().toUpperCase()}|${timeframe.trim().toLowerCase()}`;
+      subscribeCalls.push({ contractId, timeframe });
+      activeCounts.set(key, (activeCounts.get(key) ?? 0) + 1);
+      let disposed = false;
+      return () => {
+        if (disposed) {
+          return;
+        }
+        disposed = true;
+        unsubscribeCalls.push({ contractId, timeframe });
+        const next = (activeCounts.get(key) ?? 1) - 1;
+        if (next <= 0) {
+          activeCounts.delete(key);
+        } else {
+          activeCounts.set(key, next);
+        }
+      };
+    }),
+    onBarUpdate: vi.fn((listener: (msg: WsBarUpdateMessage) => void) => {
+      barListeners.add(listener);
+      return () => {
+        barListeners.delete(listener);
+      };
+    }),
+    onResyncRequired: vi.fn(() => vi.fn()),
+    onSubscribed: vi.fn((listener: (msg: WsSubscribedMessage) => void) => {
+      subscribedListeners.add(listener);
+      return () => {
+        subscribedListeners.delete(listener);
+      };
+    }),
+    onError: vi.fn((listener: (msg: WsErrorMessage) => void) => {
+      errorListeners.add(listener);
+      return () => {
+        errorListeners.delete(listener);
+      };
+    }),
+    onConnectionState: vi.fn(() => vi.fn()),
+  };
+  return {
+    client: stub as unknown as MarketWsClient,
+    subscribeCalls,
+    unsubscribeCalls,
+    getActiveKeys: () => Array.from(activeCounts.keys()),
+    emitBarUpdate: (msg: WsBarUpdateMessage) => {
+      for (const listener of barListeners) {
+        listener(msg);
+      }
+    },
+    emitSubscribed: (msg: WsSubscribedMessage) => {
+      for (const listener of subscribedListeners) {
+        listener(msg);
+      }
+    },
+    emitError: (msg: WsErrorMessage) => {
+      for (const listener of errorListeners) {
         listener(msg);
       }
     },
@@ -7210,5 +7303,845 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("preserves matching outputs.tables across delayed same-rev POST /apply and capability-only producers while invalidating on digest/visibility/scope/replay changes", async () => {
+    /**
+     * Contract:
+     * 1. selectActiveTrendMagicTableIndicator picks max(applied_at_utc) with ascending indicator_id tie-break.
+     * 2. Guarded GET /indicators is the sole writer of outputs.tables; delayed same-revision POST /apply,
+     *    GET /context, PUT /context, DELETE, and WS agent_indicators_update route through
+     *    mergeCapabilityOnlyIndicators, preserving matching tables with zero blank interval.
+     * 3. Changing spec_digest, trendMagicTableVisible, scope, or replay cursor drops stale tables
+     *    immediately, and late pre-hide GET responses cannot commit pre-hide tables.
+     * Defect caught: Capability-only producers clobbering active MTF tables on delayed apply/WS/context,
+     * or retaining stale tables across digest/visibility/scope/replay transitions.
+     */
+    const cid = "CON.F.US.MES.H26";
+    const mkTable = (indicatorId: string): AgentIndicatorTable => ({
+      id: `${indicatorId}-mtf-table`,
+      indicator_id: indicatorId,
+      kind: "trend_magic_mtf",
+      position: "top_right",
+      playback_mode: "live",
+      contract_id: cid,
+      live_mode: false,
+      pane_timeframe: "5m",
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      as_of_time: 1700000300,
+      rows: [
+        {
+          timeframe: "15m",
+          level: 5002.5,
+          is_bull: true,
+          direction: "bull",
+          bar_time: 1700000100,
+          bar_close_time: 1700001000,
+          is_forming: true,
+          status: "ok",
+        },
+      ],
+    });
+    const tmSpec = AGENT_RULE_PRESETS.trend_magic;
+    const mkTmInd = (
+      id: string,
+      digest: string,
+      appliedAt: number,
+      eligible = true,
+      tables?: AgentIndicatorTable[],
+    ): AgentActiveIndicator => ({
+      indicator_id: id,
+      name: `TM ${id}`,
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: digest,
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: appliedAt,
+      mtf_table_spec: {
+        eligible,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: {
+        lines: [
+          {
+            id,
+            name: `TM ${id}`,
+            kind: "trend_magic",
+            pane: "main",
+            color: "#2962ff",
+            points: [{ time: 1700000000, value: 5001.0 }],
+          },
+        ],
+        markers: [],
+        boxes: [],
+        ...(tables !== undefined ? { tables } : {}),
+      },
+    });
+
+    // Selection tie-break: max(applied_at_utc), tie-break ascending indicator_id
+    const sel = selectActiveTrendMagicTableIndicator([
+      mkTmInd("tm-z", "d-z", 200, true),
+      mkTmInd("tm-a", "d-a", 200, true),
+      mkTmInd("tm-inelig", "d-i", 300, false),
+    ]);
+    expect(sel?.indicator_id).toBe("tm-a");
+
+    const pane5m = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: cid,
+      timeframe: "5m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    };
+    updateAgentContextMock.mockResolvedValue({
+      workspace_id: "default",
+      context_revision: 5,
+      active_pane_id: "pane-1",
+      active_pane: pane5m,
+      panes: [pane5m],
+      updated_at_utc: 1700000300,
+    });
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [
+        mkTmInd("agent-trend-magic-20-5", "dig-tm-1", 100, true, [
+          mkTable("agent-trend-magic-20-5"),
+        ]),
+        mkTmInd("tm-secondary", "dig-tm-2", 90, true, [mkTable("tm-secondary")]),
+      ],
+    });
+
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [pane5m],
+    });
+    await useAgentStore.getState().loadPaneIndicators("pane-1", { forceReload: true });
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toHaveLength(1);
+
+    // Prepare validated + previewed state for delayed same-revision POST /apply
+    useAgentStore.getState().selectPreset("trend_magic");
+    validateAgentIndicatorMock.mockResolvedValue({
+      valid: true,
+      tier: "rule_spec",
+      spec_digest: "dig-tm-1",
+      validation_token: "val-tm-1",
+      normalized_spec: tmSpec,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    });
+    await useAgentStore.getState().validateDraft();
+    previewAgentIndicatorMock.mockResolvedValue({
+      preview_token: "prev-tm-1",
+      spec_digest: "dig-tm-1",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: cid,
+      timeframe: "5m",
+      bar_count: 10,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      lines: [],
+      markers: [],
+      boxes: [],
+      drawing_candidates: [],
+    });
+    await useAgentStore.getState().runPreview(TARGET_PANE_1);
+
+    // Delayed POST /apply (same rev 5, same indicator_id & spec_digest, capability-only)
+    const deferredApply = createDeferred<AgentApplyIndicatorResponse>();
+    applyAgentIndicatorMock.mockReturnValueOnce(deferredApply.promise);
+    const applyPromise = useAgentStore.getState().applyCurrentIndicator(TARGET_PANE_1, null);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Fresh GET resolves BEFORE delayed apply completes
+    fetchAgentIndicatorsMock.mockClear();
+    const resyncDeferred = createDeferred<AgentIndicatorsListResponse>();
+    fetchAgentIndicatorsMock.mockReturnValueOnce(resyncDeferred.promise);
+
+    deferredApply.resolve({
+      applied: true,
+      mode: "live_indicator",
+      indicator_id: "agent-trend-magic-20-5",
+      name: "Trend Magic Updated Line",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-tm-1",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: {
+        lines: [
+          {
+            id: "agent-trend-magic-20-5",
+            name: "Trend Magic Updated Line",
+            kind: "trend_magic",
+            pane: "main",
+            color: "#ef5350",
+            points: [{ time: 1700000300, value: 5005.0 }],
+          },
+        ],
+        markers: [],
+        boxes: [],
+      },
+    });
+    await applyPromise;
+
+    // Must have sent include_mtf_table: false and scheduled resync GET
+    expect(applyAgentIndicatorMock).toHaveBeenCalledWith(
+      expect.objectContaining({ include_mtf_table: false }),
+      expect.any(AbortSignal),
+    );
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+
+    // Zero blank interval: matching tables on BOTH applied indicator and secondary indicator preserved!
+    const afterApply = useAgentStore.getState().indicatorsByPane["pane-1"]!;
+    const appliedInd = afterApply.find((i) => i.indicator_id === "agent-trend-magic-20-5")!;
+    const secondaryInd = afterApply.find((i) => i.indicator_id === "tm-secondary")!;
+    expect(appliedInd.outputs.tables).toHaveLength(1);
+    expect(appliedInd.outputs.lines[0]!.color).toBe("#ef5350");
+    expect(secondaryInd.outputs.tables).toHaveLength(1);
+
+    // Resolve resync GET cleanly
+    resyncDeferred.resolve({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 5,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [
+        mkTmInd("agent-trend-magic-20-5", "dig-tm-1", 100, true, [
+          mkTable("agent-trend-magic-20-5"),
+        ]),
+        mkTmInd("tm-secondary", "dig-tm-2", 90, true, [mkTable("tm-secondary")]),
+      ],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Capability-only GET /context, WS update, and DELETE preserve matching tables on remaining indicator
+    fetchAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 5,
+      active_pane_id: "pane-1",
+      active_pane: pane5m,
+      panes: [pane5m],
+      updated_at_utc: 1700000300,
+      target_pane: pane5m,
+      has_capture: false,
+      custom_code_enabled: false,
+      sandbox_available: false,
+      active_indicators: [
+        mkTmInd("agent-trend-magic-20-5", "dig-tm-1", 100, true),
+        mkTmInd("tm-secondary", "dig-tm-2", 90, true),
+      ],
+    });
+    await useAgentStore.getState().loadContextDetail("pane-1");
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toHaveLength(1);
+
+    useAgentStore.getState().applyWsIndicatorsUpdate({
+      type: "agent_indicators_update",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 6,
+      indicators: [
+        mkTmInd("agent-trend-magic-20-5", "dig-tm-1", 100, true),
+        mkTmInd("tm-secondary", "dig-tm-2", 90, true),
+      ],
+    });
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toHaveLength(1);
+
+    removeAgentIndicatorMock.mockResolvedValueOnce({
+      removed: true,
+      indicator_id: "tm-secondary",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 7,
+      indicators: [mkTmInd("agent-trend-magic-20-5", "dig-tm-1", 100, true)],
+    });
+    await useAgentStore.getState().removeActiveIndicator("pane-1", "tm-secondary");
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toHaveLength(1);
+
+    // Changed spec_digest via mergeCapabilityOnlyIndicators drops old tables immediately
+    const changedDigestMerged = mergeCapabilityOnlyIndicators({
+      existingIndicators: useAgentStore.getState().indicatorsByPane["pane-1"],
+      incomingIndicators: [mkTmInd("agent-trend-magic-20-5", "dig-tm-new", 105, true)],
+      paneId: "pane-1",
+      scopeKey: "MES|CON.F.US.MES.H26|5m|0",
+      playbackMode: "live",
+      replayCursorTime: null,
+      mtfDemandGen: getPaneMtfDemandGen("pane-1"),
+      trendMagicTableVisible: true,
+    });
+    expect(changedDigestMerged[0]?.outputs.tables).toBeUndefined();
+
+    // Late GET started while visible must NOT commit pre-hide tables after visibility flips false
+    const lateGetDeferred = createDeferred<AgentIndicatorsListResponse>();
+    fetchAgentIndicatorsMock.mockReturnValueOnce(lateGetDeferred.promise);
+    const lateLoadPromise = useAgentStore
+      .getState()
+      .loadPaneIndicators("pane-1", { forceReload: true });
+    await Promise.resolve();
+    useChartSettingsStore.getState().setTrendMagicTableVisible(false);
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toBeUndefined();
+    lateGetDeferred.resolve({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 7,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [
+        mkTmInd("agent-trend-magic-20-5", "dig-tm-1", 100, true, [
+          mkTable("agent-trend-magic-20-5"),
+        ]),
+      ],
+    });
+    await lateLoadPromise;
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toBeUndefined();
+
+    // Toggling visibility back true triggers table_shown refresh
+    fetchAgentIndicatorsMock.mockClear();
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 7,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [
+        mkTmInd("agent-trend-magic-20-5", "dig-tm-1", 100, true, [
+          mkTable("agent-trend-magic-20-5"),
+        ]),
+      ],
+    });
+    useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toHaveLength(1);
+
+    // Scope change (5m -> 15m) drops old tables immediately
+    const pane15m = { ...pane5m, timeframe: "15m" as const };
+    updateAgentContextMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      context_revision: 8,
+      active_pane_id: "pane-1",
+      active_pane: pane15m,
+      panes: [pane15m],
+      updated_at_utc: 1700000400,
+    });
+    fetchAgentIndicatorsMock.mockResolvedValueOnce({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 8,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [],
+    });
+    await useAgentStore.getState().syncContextNow({
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      panes: [pane15m],
+    });
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.[0]?.outputs.tables,
+    ).toBeUndefined();
+  });
+
+  it("enforces full pane provenance and replay_cutoff_utc in filterAgentOutputsByReplayCursor", () => {
+    /**
+     * Contract:
+     * filterAgentOutputsByReplayCursor accepts MTF tables matching contract_id, live_mode,
+     * pane_timeframe, playback_mode='replay', replay_cursor_time, expectedReplayCutoffUtc <=
+     * cursor + timeframeSeconds(paneTimeframe), as_of_time <= expectedCutoff, is_forming === false,
+     * and bar_time < bar_close_time <= expectedCutoff; rejects any violation fail-closed.
+     * Defect caught: Leaking wrong-pane, forming, or future-cutoff MTF tables during replay.
+     */
+    const cursor = 1700000100;
+    const cutoff = 1700000400; // cursor + 300s (5m)
+    const validTable: AgentIndicatorTable = {
+      id: "tm-mtf-table",
+      indicator_id: "tm-1",
+      kind: "trend_magic_mtf",
+      position: "top_right",
+      playback_mode: "replay",
+      contract_id: "CON.F.US.MES.H26",
+      live_mode: false,
+      pane_timeframe: "5m",
+      replay_cursor_time: cursor,
+      replay_cutoff_utc: cutoff,
+      as_of_time: cutoff,
+      rows: [
+        {
+          timeframe: "15m",
+          level: 5001.25,
+          is_bull: true,
+          direction: "bull",
+          bar_time: 1699999500,
+          bar_close_time: cutoff,
+          is_forming: false,
+          status: "ok",
+        },
+      ],
+    };
+    const meta = {
+      contractId: "CON.F.US.MES.H26",
+      liveMode: false,
+      paneTimeframe: "5m",
+      playbackMode: "replay" as const,
+      expectedReplayCutoffUtc: cutoff,
+    };
+
+    const okOut = filterAgentOutputsByReplayCursor(
+      { lines: [], markers: [], boxes: [], tables: [validTable] },
+      cursor,
+      meta,
+    );
+    expect(okOut.tables).toEqual([validTable]);
+
+    const invalidCases: Array<{ label: string; tbl: AgentIndicatorTable; m?: typeof meta }> = [
+      { label: "wrong contract", tbl: { ...validTable, contract_id: "CON.F.US.MNQ.H26" } },
+      { label: "wrong live_mode", tbl: { ...validTable, live_mode: true } },
+      { label: "wrong pane_timeframe", tbl: { ...validTable, pane_timeframe: "15m" } },
+      { label: "wrong playback_mode", tbl: { ...validTable, playback_mode: "live" } },
+      { label: "wrong replay_cursor_time", tbl: { ...validTable, replay_cursor_time: cursor + 300 } },
+      {
+        label: "cutoff exceeds cursor + paneTf",
+        tbl: { ...validTable, replay_cutoff_utc: cursor + 900, as_of_time: cursor + 900 },
+        m: { ...meta, expectedReplayCutoffUtc: cursor + 900 },
+      },
+      { label: "as_of_time > cutoff", tbl: { ...validTable, as_of_time: cutoff + 1 } },
+      {
+        label: "forming row in replay",
+        tbl: {
+          ...validTable,
+          rows: [{ ...validTable.rows[0]!, is_forming: true }],
+        },
+      },
+      {
+        label: "bar_close_time > cutoff",
+        tbl: {
+          ...validTable,
+          rows: [{ ...validTable.rows[0]!, bar_close_time: cutoff + 60 }],
+        },
+      },
+    ];
+    for (const tc of invalidCases) {
+      const res = filterAgentOutputsByReplayCursor(
+        { lines: [], markers: [], boxes: [], tables: [tc.tbl] },
+        cursor,
+        tc.m ?? meta,
+      );
+      expect(res.tables, tc.label).toEqual([]);
+    }
+  });
+
+  it("routes off-pane WS bar_update closes immediately and throttles forming bursts to <=3 refreshes/3s with zero idle timers", async () => {
+    /**
+     * Contract:
+     * 1. resolveLiveStreamTimeframe maps 30m->15m, 9m->1m, 3m->1m, native->native.
+     * 2. 405m pane with eligible Trend Magic acquires off-pane WS subs (135m, 45m, 15m) without
+     *    duplicating 405m; 15m WS close fires mtf_boundary refresh immediately without touching chart series.
+     * 3. 20 forming ticks over 3s trigger <=3 refreshes and leave zero idle timers; hide or replay
+     *    releases all off-pane WS subs immediately.
+     * Defect caught: Off-pane candles corrupting chart series, missing off-pane routing, forming burst
+     * storming backend, or leaked timers/subscriptions on hide/replay/unmount.
+     */
+    expect(resolveLiveStreamTimeframe("30m")).toBe("15m");
+    expect(resolveLiveStreamTimeframe("9m")).toBe("1m");
+    expect(resolveLiveStreamTimeframe("3m")).toBe("1m");
+    expect(resolveLiveStreamTimeframe("405m")).toBe("405m");
+    expect(resolveLiveStreamTimeframe("15m")).toBe("15m");
+
+    vi.useFakeTimers();
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+      fetchAgentIndicatorsMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 1,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        indicators: [],
+      });
+
+      const tmInd: AgentActiveIndicator = {
+        indicator_id: "tm-405",
+        name: "TM 405",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-tm-405",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m", "135m", "45m", "15m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+      useAgentStore.setState({
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+        indicatorsByPane: { "pane-1": [tmInd] },
+      });
+
+      const fakeWs = createInteractiveMtfWsClient();
+      const paneConfig: PaneConfig = {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        timeframe: "405m",
+        live_mode: false,
+        playback_mode: "live",
+      };
+
+      const { unmount } = render(
+        <ChartPane
+          pane={paneConfig}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(fakeWs.getActiveKeys().sort()).toEqual([
+        "CON.F.US.MES.H26|135m",
+        "CON.F.US.MES.H26|15m",
+        "CON.F.US.MES.H26|405m",
+        "CON.F.US.MES.H26|45m",
+      ]);
+
+      // 15m WS close arrives with no 405m boundary -> immediate refresh, chart series untouched
+      fetchAgentIndicatorsMock.mockClear();
+      candleSetData.mockClear();
+      await act(async () => {
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+          live: false,
+          bar: {
+            time: t0 + 900,
+            open: 5001,
+            high: 5009,
+            low: 4999,
+            close: 5008,
+            volume: 200,
+            is_closed: true,
+          },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+      expect(candleSetData).not.toHaveBeenCalled();
+
+      // Advance past 1500ms cooldown, then fire 20 15m forming ticks over 3000ms
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
+      });
+      fetchAgentIndicatorsMock.mockClear();
+
+      for (let i = 0; i < 20; i += 1) {
+        await act(async () => {
+          fakeWs.emitBarUpdate({
+            type: "bar_update",
+            contract_id: "CON.F.US.MES.H26",
+            timeframe: "15m",
+            live: false,
+            bar: {
+              time: t0 + 1800,
+              open: 5008,
+              high: 5010 + i,
+              low: 5007,
+              close: 5009 + i * 0.25,
+              volume: 10 + i,
+              is_closed: false,
+            },
+          });
+          await vi.advanceTimersByTimeAsync(150);
+        });
+      }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
+      });
+      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Hide table -> immediately releases off-pane subs while keeping 405m ordinary sub
+      await act(async () => {
+        useChartSettingsStore.getState().setTrendMagicTableVisible(false);
+        await Promise.resolve();
+      });
+      expect(fakeWs.getActiveKeys()).toEqual(["CON.F.US.MES.H26|405m"]);
+
+      // Re-show -> re-acquires off-pane subs, then entering replay releases them
+      await act(async () => {
+        useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+        await Promise.resolve();
+      });
+      expect(fakeWs.getActiveKeys().sort()).toEqual([
+        "CON.F.US.MES.H26|135m",
+        "CON.F.US.MES.H26|15m",
+        "CON.F.US.MES.H26|405m",
+        "CON.F.US.MES.H26|45m",
+      ]);
+
+      await act(async () => {
+        useReplayStore.getState().startReplayAtBar(
+          {
+            paneId: "pane-1",
+            contractId: "CON.F.US.MES.H26",
+            rootSymbol: "MES",
+            timeframe: "405m",
+            liveMode: false,
+          },
+          [makeBar(t0, 5000)],
+          0,
+        );
+        await Promise.resolve();
+      });
+      expect(fakeWs.getActiveKeys()).toEqual(["CON.F.US.MES.H26|405m"]);
+
+      unmount();
+      expect(fakeWs.getActiveKeys()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      useReplayStore.getState().reset();
+      useAgentStore.getState().reset();
+      useChartSettingsStore.getState().reset();
+    }
+  });
+
+  it("prioritizes ordinary chart pane subscriptions under cap=16 and degrades refused off-pane streams cleanly", async () => {
+    /**
+     * Contract:
+     * 1. When activeChartPaneSubscriptionCount = 14 (offPaneBudget = max(0, 16 - 14 - 2) = 0),
+     *    ordinary chart pane WS subscription stays intact and zero off-pane MTF subs are attempted.
+     * 2. When server sends WS error while an off-pane subscription is awaiting ACK, the refused
+     *    off-pane stream is unsubscribed cleanly without error loops while ordinary chart subs stay intact.
+     * Defect caught: Off-pane MTF subscriptions starving ordinary chart pane feeds or retrying in a loop.
+     */
+    const t0 = 1700000000;
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "405m",
+      start_time: t0,
+      end_time: t0,
+      count: 1,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars: [makeBar(t0, 5000)],
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+    const tmInd: AgentActiveIndicator = {
+      indicator_id: "tm-cap",
+      name: "TM Cap",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-tm-cap",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: t0,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+
+    // Part A: 14 active chart pane streams across layout -> offPaneBudget = 0
+    const manyTfs = [
+      "1m",
+      "5m",
+      "15m",
+      "45m",
+      "1h",
+      "135m",
+      "4h",
+      "405m",
+      "1d",
+      "1m",
+      "5m",
+      "15m",
+      "45m",
+      "1h",
+    ];
+    const manySyms: RootSymbol[] = [
+      "MES",
+      "MES",
+      "MES",
+      "MES",
+      "MES",
+      "MES",
+      "MES",
+      "MES",
+      "MES",
+      "MNQ",
+      "MNQ",
+      "MNQ",
+      "MNQ",
+      "MNQ",
+    ];
+    expect(MAX_WS_SUBSCRIPTIONS_PER_CLIENT).toBe(16);
+    useLayoutStore.setState({
+      activeLayout: {
+        ...SAMPLE_LAYOUT,
+        panes: manyTfs.map((tf, idx) => ({
+          pane_id: idx === 0 ? "pane-1" : `pane-${idx + 1}`,
+          root_symbol: idx === 0 ? "MES" : manySyms[idx]!,
+          timeframe: idx === 0 ? "405m" : tf,
+          live_mode: false,
+          playback_mode: "live",
+        })),
+      },
+    });
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+      indicatorsByPane: { "pane-1": [tmInd] },
+    });
+
+    const cappedWs = createInteractiveMtfWsClient();
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+    const renderedA = render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={cappedWs.client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(cappedWs.getActiveKeys()).toEqual(["CON.F.US.MES.H26|405m"]);
+    renderedA.unmount();
+
+    // Part B: Server error refusal while awaiting ACK degrades refused off-pane stream cleanly
+    useLayoutStore.setState({ activeLayout: null });
+    const refusedWs = createInteractiveMtfWsClient();
+    const renderedB = render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={refusedWs.client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(refusedWs.getActiveKeys().sort()).toEqual([
+      "CON.F.US.MES.H26|135m",
+      "CON.F.US.MES.H26|15m",
+      "CON.F.US.MES.H26|405m",
+      "CON.F.US.MES.H26|45m",
+    ]);
+
+    const subCallsBeforeRefusal = refusedWs.subscribeCalls.length;
+    await act(async () => {
+      refusedWs.emitSubscribed({
+        type: "subscribed",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "405m",
+      });
+      refusedWs.emitSubscribed({
+        type: "subscribed",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "135m",
+      });
+      refusedWs.emitSubscribed({
+        type: "subscribed",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "45m",
+      });
+      // 15m is still awaiting ACK -> server error refuses 15m
+      refusedWs.emitError({
+        type: "error",
+        detail: "Subscription limit exceeded (maximum 16 per client)",
+      });
+      await Promise.resolve();
+    });
+
+    expect(refusedWs.getActiveKeys().sort()).toEqual([
+      "CON.F.US.MES.H26|135m",
+      "CON.F.US.MES.H26|405m",
+      "CON.F.US.MES.H26|45m",
+    ]);
+    // No retry storm after refusal
+    expect(refusedWs.subscribeCalls.length).toBe(subCallsBeforeRefusal);
+
+    renderedB.unmount();
+    expect(refusedWs.getActiveKeys()).toEqual([]);
   });
 });

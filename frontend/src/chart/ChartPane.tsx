@@ -34,16 +34,19 @@ import {
   getAgentOutputsMaxTime,
   isBt7hActiveIndicator,
   registerPaneCaptureProvider,
+  selectActiveTrendMagicTableIndicator,
   useAgentStore,
 } from "../agent/agentStore";
 import { ApiError, fetchBars } from "../api/client";
 import { scheduleRetry } from "../api/retryTimer";
 import {
   DEFAULT_DISPLAY_TIMEFRAMES,
+  LIVE_WS_TIMEFRAMES,
   ROOT_SYMBOLS,
   formatTimeframeLabel,
   isLiveWsTimeframe,
   parseCustomInterval,
+  timeframeToSeconds,
   type AgentActiveIndicator,
   type AgentIndicatorLinePoint,
   type AgentOverlayBox,
@@ -106,6 +109,7 @@ import {
   useDrawingStore,
   type DrawingScopeTarget,
 } from "../store/drawingStore";
+import { useLayoutStore } from "../store/layoutStore";
 import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
 import { BarCountdownPrimitive } from "./BarCountdownPrimitive";
 import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
@@ -559,6 +563,126 @@ function applyRestoredViewportRange(
       to: to as UTCTimestamp,
     });
   }
+}
+
+const LIVE_STREAM_SOURCES: readonly string[] = ["1h", "15m", "5m", "1m"];
+
+export const MAX_WS_SUBSCRIPTIONS_PER_CLIENT = 16;
+const OFF_PANE_MTF_RESERVE = 2;
+
+export function resolveLiveStreamTimeframe(tf: string): string {
+  const norm = tf.trim().toLowerCase();
+  const canonical = norm === "d" ? "1d" : norm;
+  if (LIVE_WS_TIMEFRAMES.includes(canonical)) {
+    return canonical;
+  }
+  const targetSec = timeframeToSeconds(canonical);
+  for (const cand of LIVE_STREAM_SOURCES) {
+    const candSec = timeframeToSeconds(cand);
+    if (targetSec >= candSec && targetSec % candSec === 0) {
+      return cand;
+    }
+  }
+  return "1m";
+}
+
+interface ClientOrdinarySubTracker {
+  streams: Map<string, Set<string>>;
+  paneIds: Set<string>;
+  listeners: Set<() => void>;
+}
+
+const ordinaryChartSubsByClient = new WeakMap<MarketWsClient, ClientOrdinarySubTracker>();
+
+function getOrCreateOrdinaryTracker(wsClient: MarketWsClient): ClientOrdinarySubTracker {
+  let tracker = ordinaryChartSubsByClient.get(wsClient);
+  if (tracker === undefined) {
+    tracker = {
+      streams: new Map(),
+      paneIds: new Set(),
+      listeners: new Set(),
+    };
+    ordinaryChartSubsByClient.set(wsClient, tracker);
+  }
+  return tracker;
+}
+
+function notifyOrdinarySubListeners(tracker: ClientOrdinarySubTracker): void {
+  for (const listener of tracker.listeners) {
+    listener();
+  }
+}
+
+function registerOrdinaryChartSub(
+  wsClient: MarketWsClient,
+  paneId: string,
+  contractId: string,
+  timeframe: Timeframe,
+): () => void {
+  const tracker = getOrCreateOrdinaryTracker(wsClient);
+  const key = `${contractId.trim().toUpperCase()}|${timeframe.trim().toLowerCase()}`;
+  let holders = tracker.streams.get(key);
+  if (holders === undefined) {
+    holders = new Set();
+    tracker.streams.set(key, holders);
+  }
+  holders.add(paneId);
+  tracker.paneIds.add(paneId);
+  notifyOrdinarySubListeners(tracker);
+  return () => {
+    const curHolders = tracker.streams.get(key);
+    if (curHolders !== undefined) {
+      curHolders.delete(paneId);
+      if (curHolders.size === 0) {
+        tracker.streams.delete(key);
+      }
+    }
+    let stillPresent = false;
+    for (const s of tracker.streams.values()) {
+      if (s.has(paneId)) {
+        stillPresent = true;
+        break;
+      }
+    }
+    if (!stillPresent) {
+      tracker.paneIds.delete(paneId);
+    }
+    notifyOrdinarySubListeners(tracker);
+  };
+}
+
+function subscribeOrdinaryChartSubCount(
+  wsClient: MarketWsClient,
+  listener: () => void,
+): () => void {
+  const tracker = getOrCreateOrdinaryTracker(wsClient);
+  tracker.listeners.add(listener);
+  return () => {
+    tracker.listeners.delete(listener);
+  };
+}
+
+function countActiveChartPaneSubscriptions(
+  wsClient: MarketWsClient,
+  activeFeedLive: boolean | null,
+): number {
+  const tracker = ordinaryChartSubsByClient.get(wsClient);
+  let count = tracker?.streams.size ?? 0;
+  const layoutPanes = useLayoutStore.getState().activeLayout?.panes;
+  if (layoutPanes !== undefined && activeFeedLive !== null) {
+    const unmountedStreamKeys = new Set<string>();
+    for (const p of layoutPanes) {
+      if (
+        p.live_mode === activeFeedLive &&
+        isLiveWsTimeframe(p.timeframe) &&
+        !(tracker?.paneIds.has(p.pane_id) ?? false)
+      ) {
+        unmountedStreamKeys.add(`${p.root_symbol}|${p.timeframe.trim().toLowerCase()}`);
+      }
+    }
+    count += unmountedStreamKeys.size;
+  }
+  return count;
 }
 
 function buildScopeIdentity(
@@ -1609,9 +1733,13 @@ export function ChartPane({
               tier: ind.tier,
               computedReplayCursorTime: ind.computed_replay_cursor_time,
               evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
+              contractId: resolvedContractIdForScope || null,
+              liveMode: pane.live_mode,
+              paneTimeframe: pane.timeframe,
+              playbackMode: "replay",
             }),
           })),
-    [activeAgentIndicators, replayCursorTime],
+    [activeAgentIndicators, pane.live_mode, pane.timeframe, replayCursorTime, resolvedContractIdForScope],
   );
   const activeAgentIndicatorsRef = useRef<readonly AgentActiveIndicator[]>(
     replayFilteredAgentIndicators,
@@ -2014,12 +2142,22 @@ export function ChartPane({
     updateScrollToRealTimeVisibility();
     renderLegendForBar(bar, prevClose);
     const paneIndicators = useAgentStore.getState().indicatorsByPane[paneIdRef.current];
-    if (
-      paneIndicators !== undefined &&
-      paneIndicators.length > 0 &&
-      (bar.is_closed || paneIndicators.some((ind) => ind.confirmation_timing === "intrabar"))
-    ) {
-      void useAgentStore.getState().loadPaneIndicators(paneIdRef.current, { forceReload: true });
+    if (paneIndicators !== undefined && paneIndicators.length > 0) {
+      if (bar.is_closed) {
+        void useAgentStore
+          .getState()
+          .requestPaneIndicatorsRefresh(paneIdRef.current, { reason: "bar_close" });
+      } else {
+        const tableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
+        const hasIntrabar = paneIndicators.some((ind) => ind.confirmation_timing === "intrabar");
+        const hasVisibleMtf =
+          tableVisible && selectActiveTrendMagicTableIndicator(paneIndicators) !== null;
+        if (hasIntrabar || hasVisibleMtf) {
+          void useAgentStore
+            .getState()
+            .requestPaneIndicatorsRefresh(paneIdRef.current, { reason: "forming_tick" });
+        }
+      }
     }
   }, [
     renderLegendForBar,
@@ -5343,6 +5481,12 @@ export function ChartPane({
       return;
     }
 
+    const unregisterOrdinary = registerOrdinaryChartSub(
+      wsClient,
+      pane.pane_id,
+      resolvedContractId,
+      pane.timeframe,
+    );
     const unsubscribeWs = wsClient.subscribe(resolvedContractId, pane.timeframe);
     const removeSubscribedListener = wsClient.onSubscribed((msg) => {
       if (
@@ -5356,8 +5500,197 @@ export function ChartPane({
     return () => {
       removeSubscribedListener();
       unsubscribeWs();
+      unregisterOrdinary();
     };
-  }, [canSubscribeWs, contractId, pane.timeframe, wsClient]);
+  }, [canSubscribeWs, contractId, pane.pane_id, pane.timeframe, wsClient]);
+
+  const trendMagicTableVisible = useChartSettingsStore((s) => s.trendMagicTableVisible);
+  const selectedMtfIndicator = useMemo(
+    () => selectActiveTrendMagicTableIndicator(activeAgentIndicators),
+    [activeAgentIndicators],
+  );
+  const hasEligibleTrendMagicOnPane = selectedMtfIndicator !== null;
+  const mtfSpecTimeframesKey = useMemo(
+    () =>
+      (selectedMtfIndicator?.mtf_table_spec?.timeframes ?? [])
+        .map((tf) => tf.trim().toLowerCase())
+        .join(","),
+    [selectedMtfIndicator],
+  );
+  const [ordinarySubVersion, setOrdinarySubVersion] = useState(0);
+  const refusedOffPaneStreamsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    refusedOffPaneStreamsRef.current.clear();
+  }, [
+    contractId,
+    mtfSpecTimeframesKey,
+    pane.live_mode,
+    pane.playback_mode,
+    replayCursorTime,
+    trendMagicTableVisible,
+  ]);
+
+  useEffect(() => {
+    const unsubTracker = subscribeOrdinaryChartSubCount(wsClient, () => {
+      setOrdinarySubVersion((v) => v + 1);
+    });
+    const unsubLayout = useLayoutStore.subscribe(() => {
+      setOrdinarySubVersion((v) => v + 1);
+    });
+    return () => {
+      unsubLayout();
+      unsubTracker();
+    };
+  }, [wsClient]);
+
+  useEffect(() => {
+    return () => {
+      useAgentStore.getState().clearPaneIndicatorsRefreshTimer(pane.pane_id);
+    };
+  }, [pane.pane_id]);
+
+  const canSubscribeMtfOffPane =
+    Boolean(resolvedContractIdForScope) &&
+    activeFeedLive !== null &&
+    pane.live_mode === activeFeedLive &&
+    hasEligibleTrendMagicOnPane &&
+    trendMagicTableVisible &&
+    replayCursorTime === null &&
+    pane.playback_mode === "live";
+
+  useEffect(() => {
+    if (!canSubscribeMtfOffPane) {
+      useAgentStore.getState().clearPaneIndicatorsRefreshTimer(pane.pane_id);
+      return;
+    }
+    const resolvedContractId = resolvedContractIdForScope;
+    const rawTimeframes = mtfSpecTimeframesKey ? mtfSpecTimeframesKey.split(",") : [];
+    const paneOwnStreamTf = canSubscribeWs ? pane.timeframe.trim().toLowerCase() : null;
+    const activeChartSubCount = countActiveChartPaneSubscriptions(wsClient, activeFeedLive);
+    const offPaneBudget = Math.max(
+      0,
+      MAX_WS_SUBSCRIPTIONS_PER_CLIENT - activeChartSubCount - OFF_PANE_MTF_RESERVE,
+    );
+    const scopePrefix = `${resolvedContractId}|${pane.live_mode ? 1 : 0}|`;
+
+    const uniqueStreamTfs: string[] = [];
+    const seenTfs = new Set<string>();
+    for (const rawTf of rawTimeframes) {
+      if (!rawTf) {
+        continue;
+      }
+      const streamTf = resolveLiveStreamTimeframe(rawTf);
+      if (streamTf === paneOwnStreamTf || seenTfs.has(streamTf)) {
+        continue;
+      }
+      if (refusedOffPaneStreamsRef.current.has(`${scopePrefix}${streamTf}`)) {
+        continue;
+      }
+      seenTfs.add(streamTf);
+      uniqueStreamTfs.push(streamTf);
+    }
+
+    const desiredOffPaneTfs = uniqueStreamTfs.slice(0, offPaneBudget);
+    if (desiredOffPaneTfs.length === 0) {
+      return;
+    }
+
+    const activeSubs = new Map<string, () => void>();
+    const pendingAckOrder: string[] = [];
+    let disposed = false;
+
+    const removeSubscribedListener =
+      typeof wsClient.onSubscribed === "function"
+        ? wsClient.onSubscribed((msg) => {
+            if (msg.contract_id.trim().toUpperCase() !== resolvedContractId) {
+              return;
+            }
+            const ackTf = msg.timeframe.trim().toLowerCase();
+            const idx = pendingAckOrder.indexOf(ackTf);
+            if (idx >= 0) {
+              pendingAckOrder.splice(idx, 1);
+            }
+          })
+        : () => {};
+
+    const removeErrorListener =
+      typeof wsClient.onError === "function"
+        ? wsClient.onError((msg) => {
+            if (disposed || pendingAckOrder.length === 0) {
+              return;
+            }
+            if (!/subscription|limit|supported|enabled/i.test(msg.detail)) {
+              return;
+            }
+            const refusedTf = pendingAckOrder.pop();
+            if (refusedTf !== undefined) {
+              const unsub = activeSubs.get(refusedTf);
+              if (unsub !== undefined) {
+                activeSubs.delete(refusedTf);
+                unsub();
+              }
+              refusedOffPaneStreamsRef.current.add(`${scopePrefix}${refusedTf}`);
+            }
+          })
+        : () => {};
+
+    for (const streamTf of desiredOffPaneTfs) {
+      pendingAckOrder.push(streamTf);
+      try {
+        const unsub = wsClient.subscribe(resolvedContractId, streamTf);
+        activeSubs.set(streamTf, unsub);
+      } catch {
+        const idx = pendingAckOrder.indexOf(streamTf);
+        if (idx >= 0) {
+          pendingAckOrder.splice(idx, 1);
+        }
+        refusedOffPaneStreamsRef.current.add(`${scopePrefix}${streamTf}`);
+      }
+    }
+
+    const removeBarListener = wsClient.onBarUpdate((msg) => {
+      if (disposed || replayCursorTimeRef.current !== null) {
+        return;
+      }
+      if (
+        msg.contract_id.trim().toUpperCase() !== resolvedContractId ||
+        msg.live !== pane.live_mode
+      ) {
+        return;
+      }
+      const msgTf = msg.timeframe.trim().toLowerCase();
+      if (!activeSubs.has(msgTf)) {
+        return;
+      }
+      void useAgentStore.getState().requestPaneIndicatorsRefresh(pane.pane_id, {
+        reason: msg.bar.is_closed ? "mtf_boundary" : "forming_tick",
+      });
+    });
+
+    return () => {
+      disposed = true;
+      removeBarListener();
+      removeErrorListener();
+      removeSubscribedListener();
+      for (const unsub of activeSubs.values()) {
+        unsub();
+      }
+      activeSubs.clear();
+      useAgentStore.getState().clearPaneIndicatorsRefreshTimer(pane.pane_id);
+    };
+  }, [
+    activeFeedLive,
+    canSubscribeMtfOffPane,
+    canSubscribeWs,
+    mtfSpecTimeframesKey,
+    ordinarySubVersion,
+    pane.live_mode,
+    pane.pane_id,
+    pane.timeframe,
+    resolvedContractIdForScope,
+    wsClient,
+  ]);
 
   useEffect(() => {
     const resolvedContractId = contractId?.trim() ?? "";

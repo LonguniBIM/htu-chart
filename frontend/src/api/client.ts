@@ -789,6 +789,7 @@ export async function fetchAgentIndicators(
     workspace_id?: string | undefined;
     pane_id?: string | undefined;
     show_closed_bt7h?: boolean | undefined;
+    include_mtf_table?: boolean | undefined;
   },
   signal?: AbortSignal,
 ): Promise<AgentIndicatorsListResponse> {
@@ -801,6 +802,9 @@ export async function fetchAgentIndicators(
   }
   if (params?.show_closed_bt7h !== undefined) {
     query.set("show_closed_bt7h", String(params.show_closed_bt7h));
+  }
+  if (params?.include_mtf_table !== undefined) {
+    query.set("include_mtf_table", String(params.include_mtf_table));
   }
   const qs = query.toString();
   const opts: RequestOptions = {};
