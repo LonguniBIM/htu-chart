@@ -1291,6 +1291,8 @@ export interface ChartSettingsPersistedStatePayload {
   crosshair_magnet_locked: boolean;
   hide_bar_marks: boolean;
   history_lookback_days?: number | null | undefined;
+  trend_magic_table_visible?: boolean | undefined;
+  trend_magic_table_position?: MtfTablePosition | null | undefined;
 }
 
 export interface ChartSettingsPersistedStateResponse {
@@ -1299,6 +1301,8 @@ export interface ChartSettingsPersistedStateResponse {
   crosshair_magnet_locked: boolean;
   hide_bar_marks: boolean;
   history_lookback_days?: number | null | undefined;
+  trend_magic_table_visible?: boolean | undefined;
+  trend_magic_table_position?: MtfTablePosition | null | undefined;
   templates: ChartSettingTemplateRecord[];
 }
 

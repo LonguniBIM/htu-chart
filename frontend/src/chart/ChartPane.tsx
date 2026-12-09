@@ -114,6 +114,7 @@ import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
 import { BarCountdownPrimitive } from "./BarCountdownPrimitive";
 import { ChartContextMenu, ChartObjectTreePopover } from "./ChartContextMenu";
 import { ChartSettingsDialog } from "./ChartSettingsDialog";
+import { TrendMagicMtfTable } from "./TrendMagicMtfTable";
 import { VerticalCursorLockPrimitive } from "./VerticalCursorLockPrimitive";
 import {
   PaneCountdownController,
@@ -5486,11 +5487,30 @@ export function ChartPane({
   }, [canSubscribeWs, contractId, pane.pane_id, pane.timeframe, wsClient]);
 
   const trendMagicTableVisible = useChartSettingsStore((s) => s.trendMagicTableVisible);
+  const trendMagicTablePosition = useChartSettingsStore((s) => s.trendMagicTablePosition);
   const selectedMtfIndicator = useMemo(
-    () => selectActiveTrendMagicTableIndicator(activeAgentIndicators),
-    [activeAgentIndicators],
+    () => selectActiveTrendMagicTableIndicator(replayFilteredAgentIndicators),
+    [replayFilteredAgentIndicators],
   );
   const hasEligibleTrendMagicOnPane = selectedMtfIndicator !== null;
+  const activeTrendMagicTable = useMemo(() => {
+    if (selectedMtfIndicator === null) {
+      return null;
+    }
+    const tables = selectedMtfIndicator.outputs.tables ?? [];
+    return (
+      tables.find(
+        (tbl) =>
+          tbl.kind === "trend_magic_mtf" &&
+          tbl.indicator_id === selectedMtfIndicator.indicator_id,
+      ) ?? null
+    );
+  }, [selectedMtfIndicator]);
+  const effectiveTrendMagicTablePosition =
+    trendMagicTablePosition ??
+    activeTrendMagicTable?.position ??
+    selectedMtfIndicator?.mtf_table_spec?.default_position ??
+    "top_right";
   const mtfSpecTimeframesKey = useMemo(
     () =>
       (selectedMtfIndicator?.mtf_table_spec?.timeframes ?? [])
@@ -6331,6 +6351,16 @@ export function ChartPane({
               {showClosedBt7h ? "Closed BT7H: On" : "Closed BT7H: Off"}
             </button>
           )}
+          {hasEligibleTrendMagicOnPane && (
+            <button
+              type="button"
+              className={`chart-pane__tf-btn${trendMagicTableVisible ? " chart-pane__tf-btn--active" : ""}`}
+              aria-pressed={trendMagicTableVisible}
+              onClick={() => useChartSettingsStore.getState().toggleTrendMagicTableVisible()}
+            >
+              {trendMagicTableVisible ? "TM Table: On" : "TM Table: Off"}
+            </button>
+          )}
           {qualityWarning !== null && (
             <span className="chart-pane__quality-warning" role="status">
               {qualityWarning}
@@ -6505,6 +6535,10 @@ export function ChartPane({
           <ChartSettingsDialog
             settings={chartSettings}
             templates={chartTemplates}
+            trendMagicTablePosition={trendMagicTablePosition}
+            onSaveTrendMagicTablePosition={(position) => {
+              useChartSettingsStore.getState().setTrendMagicTablePosition(position);
+            }}
             onSave={(next, options) =>
               useChartSettingsStore.getState().updateSettings(next, options)
             }
@@ -6518,6 +6552,17 @@ export function ChartPane({
           />
         )}
         <div ref={containerRef} className="chart-pane__canvas" />
+        {hasEligibleTrendMagicOnPane &&
+          trendMagicTableVisible &&
+          activeTrendMagicTable !== null && (
+            <TrendMagicMtfTable
+              table={activeTrendMagicTable}
+              position={effectiveTrendMagicTablePosition}
+              rightOffsetPx={plotInsets.scrollBtnRight}
+              bottomOffsetPx={plotInsets.scrollBtnBottom + (showScrollToRecent ? 36 : 0)}
+              precisionDigits={pricePrecisionDigits}
+            />
+          )}
         {showScrollToRecent && (
           <button
             type="button"

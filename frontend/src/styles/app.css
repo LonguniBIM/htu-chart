@@ -2739,3 +2739,109 @@ body,
   flex-wrap: wrap;
   gap: 4px;
 }
+
+/* Trend Magic Multi-Timeframe Floating Table */
+.tm-mtf-table-wrap {
+  z-index: 9;
+  background: rgba(15, 19, 28, 0.92);
+  border: 1px solid #2a2e39;
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  user-select: none;
+}
+
+.tm-mtf-table {
+  border-collapse: collapse;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  color: #e2e8f0;
+}
+
+.tm-mtf-table th {
+  padding: 4px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #94a3b8;
+  text-align: left;
+  border-bottom: 1px solid #2a2e39;
+  background: rgba(19, 24, 35, 0.95);
+  white-space: nowrap;
+}
+
+.tm-mtf-table th:not(:last-child),
+.tm-mtf-table td:not(:last-child) {
+  border-right: 1px solid #2a2e39;
+}
+
+.tm-mtf-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid rgba(42, 46, 57, 0.65);
+  white-space: nowrap;
+}
+
+.tm-mtf-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.tm-mtf-table__cell--tf {
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.tm-mtf-table__cell--level {
+  text-align: right;
+  color: #f8fafc;
+}
+
+.tm-mtf-table__cell--dir {
+  text-align: center;
+}
+
+.tm-mtf-table__dir-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.tm-mtf-table__dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.tm-mtf-table__dot--bull {
+  background-color: #22c55e;
+}
+
+.tm-mtf-table__dot--bear {
+  background-color: #ef5350;
+}
+
+.tm-mtf-table__dot--unavailable {
+  background-color: #64748b;
+}
+
+.tm-mtf-table__row--degraded .tm-mtf-table__cell--tf {
+  color: #fbbf24;
+}
+
+.tm-mtf-table__status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fbbf24;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}

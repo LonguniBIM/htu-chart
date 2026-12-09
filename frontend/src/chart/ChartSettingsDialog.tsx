@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { MtfTablePosition } from "../api/types";
 import { AnchoredPortalPopover } from "../components/AnchoredPortalPopover";
 import { TRADINGVIEW_COLOR_GRID } from "../drawings/types";
 import { useDraggableDialog } from "../drawings/useDraggableDialog";
@@ -14,6 +15,7 @@ import {
   diffChartSettingsPatch,
   formatKeyboardEventToShortcut,
   isReservedShortcutEvent,
+  useChartSettingsStore,
   type ChartBackgroundType,
   type ChartCrosshairStyle,
   type ChartDateFormat,
@@ -32,6 +34,8 @@ import {
 export interface ChartSettingsDialogProps {
   settings: ChartSettings;
   templates: readonly ChartSettingsTemplate[];
+  trendMagicTablePosition?: MtfTablePosition | null | undefined;
+  onSaveTrendMagicTablePosition?: ((position: MtfTablePosition | null) => void) | undefined;
   onSave: (
     next: ChartSettings,
     options?: { touchedShortcuts?: readonly DrawingShortcutToolId[] },
@@ -147,13 +151,21 @@ function ChartColorButton({
 export function ChartSettingsDialog({
   settings,
   templates,
+  trendMagicTablePosition,
+  onSaveTrendMagicTablePosition,
   onSave,
   onSaveTemplate,
   onDeleteTemplate,
   onClose,
 }: ChartSettingsDialogProps) {
+  const storeTablePosition = useChartSettingsStore((s) => s.trendMagicTablePosition);
+  const externalTablePosition =
+    trendMagicTablePosition !== undefined ? trendMagicTablePosition : storeTablePosition;
   const [activeTab, setActiveTab] = useState<ChartSettingsTabId>("symbol");
   const [draft, setDraft] = useState<ChartSettings>(() => cloneChartSettings(settings));
+  const [draftTablePosition, setDraftTablePosition] = useState<MtfTablePosition | null>(
+    externalTablePosition,
+  );
   const [activeColorPopover, setActiveColorPopover] = useState<string | null>(null);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [savingTemplate, setSavingTemplate] = useState(false);
@@ -162,10 +174,17 @@ export function ChartSettingsDialog({
   const [reassignmentNote, setReassignmentNote] = useState<string | null>(null);
   const baseSettingsRef = useRef<ChartSettings>(cloneChartSettings(settings));
   const touchedShortcutsRef = useRef<Set<DrawingShortcutToolId>>(new Set());
+  const tablePositionTouchedRef = useRef(false);
   const mountedRef = useRef(false);
   const templateBtnRef = useRef<HTMLButtonElement | null>(null);
   const closeColorPopover = () => setActiveColorPopover(null);
   const { position, dragging, handleHeaderPointerDown } = useDraggableDialog(520, 480);
+
+  useEffect(() => {
+    if (!tablePositionTouchedRef.current) {
+      setDraftTablePosition(externalTablePosition);
+    }
+  }, [externalTablePosition]);
 
   useEffect(() => {
     if (!mountedRef.current) {
@@ -732,6 +751,34 @@ export function ChartSettingsDialog({
                   />
                   <span className="chart-settings-dialog__unit">{draft.statusLine.backgroundOpacity}%</span>
                 </div>
+              </div>
+
+              <div className="drawing-settings-dialog__section-title">TREND MAGIC MTF TABLE</div>
+
+              <div className="chart-settings-dialog__row">
+                <label
+                  className="drawing-settings-dialog__kv-label"
+                  htmlFor="chart-tm-table-position-select"
+                >
+                  Trend Magic Table Position
+                </label>
+                <select
+                  id="chart-tm-table-position-select"
+                  aria-label="Trend Magic Table Position"
+                  className="drawing-settings-dialog__select"
+                  value={draftTablePosition ?? "default"}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    tablePositionTouchedRef.current = true;
+                    setDraftTablePosition(
+                      val === "top_right" || val === "bottom_right" ? val : null,
+                    );
+                  }}
+                >
+                  <option value="default">Follow Indicator Default</option>
+                  <option value="top_right">Top Right</option>
+                  <option value="bottom_right">Bottom Right</option>
+                </select>
               </div>
             </div>
           )}
@@ -1393,6 +1440,8 @@ export function ChartSettingsDialog({
                   for (const row of SHORTCUT_TOOL_ROWS) {
                     touchedShortcutsRef.current.add(row.id);
                   }
+                  tablePositionTouchedRef.current = true;
+                  setDraftTablePosition(null);
                   setDraft(cloneChartSettings(DEFAULT_CHART_SETTINGS));
                   setRecordingTool(null);
                   setReassignmentNote(null);
@@ -1482,6 +1531,16 @@ export function ChartSettingsDialog({
               onSave(cloneChartSettings(draft), {
                 touchedShortcuts: Array.from(touchedShortcutsRef.current),
               });
+              if (onSaveTrendMagicTablePosition !== undefined) {
+                if (tablePositionTouchedRef.current || draftTablePosition !== externalTablePosition) {
+                  onSaveTrendMagicTablePosition(draftTablePosition);
+                }
+              } else if (
+                tablePositionTouchedRef.current ||
+                draftTablePosition !== storeTablePosition
+              ) {
+                useChartSettingsStore.getState().setTrendMagicTablePosition(draftTablePosition);
+              }
               onClose();
             }}
           >

@@ -12473,4 +12473,265 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
 
     view.unmount();
   });
+
+  it("renders TM Table header toggle from mtf_table_spec.eligible, toggles without dropping chart line, and honors plotInsets & position overrides", async () => {
+    /**
+     * Contract:
+     * 1. When trendMagicTableVisible=false after reload and outputs.tables is empty/suppressed,
+     *    TM Table: Off button remains visible via mtf_table_spec.eligible while Trend Magic chart line stays rendered.
+     * 2. Clicking TM Table: Off dispatches table_shown GET refresh and renders <TrendMagicMtfTable /> for the
+     *    newest eligible indicator (ignoring eligible=false); clicking TM Table: On hides table and retains line.
+     * 3. top_right default vs bottom_right override clears plotInsets.scrollBtnBottom + 36 when Scroll to recent is visible,
+     *    and adapts rightOffsetPx to left vs right scale placement.
+     * Defect caught: Disappearing toggle button when hidden, line removal on hide, or table overlapping price scale / scroll button.
+     */
+    const t0 = 1700000000;
+    const t1 = 1700000900;
+    const bars = [makeBar(t0, 5000), makeBar(t1, 5010)];
+    fetchBarsMock.mockResolvedValue(makeBarsResponse("CON.F.US.MES.H26", bars));
+    fetchAgentIndicatorsMock.mockReset();
+
+    const tmOlder: import("../api/types").AgentActiveIndicator = {
+      indicator_id: "tm-older",
+      name: "TM Older",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-tm-older",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 100,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: {
+        lines: [
+          {
+            id: "tm-older-line",
+            name: "TM Older",
+            kind: "trend_magic",
+            pane: "main",
+            color: "#2962ff",
+            points: [{ time: t0, value: 4998 }],
+          },
+        ],
+        markers: [],
+        boxes: [],
+      },
+    };
+    const tmPrimaryNoTables: import("../api/types").AgentActiveIndicator = {
+      indicator_id: "agent-trend-magic-20-5",
+      name: "Trend Magic (20, 5, 1.0)",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-tm-primary",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 200,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: {
+        lines: [
+          {
+            id: "tm-primary-line",
+            name: "Trend Magic",
+            kind: "trend_magic",
+            pane: "main",
+            color: "#2962ff",
+            points: [
+              { time: t0, value: 4999.5 },
+              { time: t1, value: 5005.25 },
+            ],
+          },
+        ],
+        markers: [],
+        boxes: [],
+      },
+    };
+    const tmDisabledNewest: import("../api/types").AgentActiveIndicator = {
+      indicator_id: "tm-disabled",
+      name: "TM Disabled",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-tm-disabled",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 300,
+      mtf_table_spec: {
+        eligible: false,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+    const tmPrimaryWithTables: import("../api/types").AgentActiveIndicator = {
+      ...tmPrimaryNoTables,
+      outputs: {
+        ...tmPrimaryNoTables.outputs,
+        tables: [
+          {
+            id: "tm-mtf-table",
+            indicator_id: "agent-trend-magic-20-5",
+            kind: "trend_magic_mtf",
+            position: "top_right",
+            playback_mode: "live",
+            contract_id: "CON.F.US.MES.H26",
+            live_mode: false,
+            pane_timeframe: "405m",
+            replay_cursor_time: null,
+            replay_cutoff_utc: null,
+            as_of_time: t1,
+            rows: [
+              {
+                timeframe: "405m",
+                level: 5005.25,
+                is_bull: true,
+                direction: "bull",
+                bar_time: t0,
+                bar_close_time: t1,
+                is_forming: true,
+                status: "ok",
+              },
+              {
+                timeframe: "135m",
+                level: 5002.5,
+                is_bull: false,
+                direction: "bear",
+                bar_time: t0,
+                bar_close_time: t1,
+                is_forming: false,
+                status: "ok",
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    // Start hidden (reload simulation with suppressed tables)
+    useChartSettingsStore.getState().setTrendMagicTableVisible(false);
+    useChartSettingsStore.getState().setTrendMagicTablePosition(null);
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+      indicatorsByPane: { "pane-1": [tmOlder, tmPrimaryNoTables, tmDisabledNewest] },
+    });
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 4,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [tmOlder, tmPrimaryWithTables, tmDisabledNewest],
+    });
+
+    const wsFake = createFakeWsClient();
+    const coordinator = new PaneFetchCoordinator();
+    const paneConfig: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "405m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const view = render(
+      <ChartPane
+        pane={paneConfig}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={coordinator}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Header button visible as TM Table: Off even while table is hidden & outputs.tables is absent
+    const tmToggleBtn = screen.getByRole("button", { name: "TM Table: Off" });
+    expect(tmToggleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByRole("table", { name: "Trend Magic Multi-Timeframe Table" })).toBeNull();
+    // Trend Magic line must still be plotted on the chart
+    expect(lineSetData).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ time: t0, value: 4999.5 }),
+        expect.objectContaining({ time: t1, value: 5005.25 }),
+      ]),
+    );
+
+    // Click TM Table: Off -> triggers table_shown GET refresh and displays floating table
+    fetchAgentIndicatorsMock.mockClear();
+    await act(async () => {
+      fireEvent.click(tmToggleBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useChartSettingsStore.getState().trendMagicTableVisible).toBe(true);
+    expect(tmToggleBtn.textContent).toBe("TM Table: On");
+    expect(tmToggleBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+
+    const tableEl = screen.getByRole("table", {
+      name: "Trend Magic Multi-Timeframe Table",
+    });
+    expect(within(tableEl).getByText("405m")).toBeTruthy();
+    expect(within(tableEl).getByText("5005.25")).toBeTruthy();
+    const tableWrap = tableEl.parentElement as HTMLElement;
+    expect(tableWrap.dataset.position).toBe("top_right");
+
+    // Override position to bottom_right + scroll left -> clears scrollBtnBottom + 36 & left/right scale insets
+    scrollPositionMock.mockReturnValue(-6);
+    leftPriceScaleWidthMock.mockReturnValue(72);
+    timeScaleWidthMock.mockReturnValue(528);
+    const leftScaleSettings = cloneChartSettings(useChartSettingsStore.getState().settings);
+    leftScaleSettings.scales.scalesPlacement = "left";
+    act(() => {
+      useChartSettingsStore.getState().setTrendMagicTablePosition("bottom_right");
+      useChartSettingsStore.getState().updateSettings(leftScaleSettings);
+      for (const h of visibleRangeHandlers) {
+        h({ from: t0, to: t0 + 300 });
+      }
+    });
+
+    const scrollBtn = screen.getByRole("button", { name: "Scroll to the most recent bar" }) as HTMLElement;
+    const scrollBottom = Number.parseFloat(scrollBtn.style.bottom);
+    expect(tableWrap.dataset.position).toBe("bottom_right");
+    expect(tableWrap.style.right).toBe("12px");
+    expect(tableWrap.style.bottom).toBe(`${scrollBottom + 36}px`);
+
+    // Switching back to right scale shifts rightOffsetPx with right price scale width
+    leftPriceScaleWidthMock.mockReturnValue(0);
+    timeScaleWidthMock.mockReturnValue(528);
+    const rightScaleSettings = cloneChartSettings(useChartSettingsStore.getState().settings);
+    rightScaleSettings.scales.scalesPlacement = "right";
+    act(() => {
+      useChartSettingsStore.getState().updateSettings(rightScaleSettings);
+    });
+    expect(tableWrap.style.right).toBe("84px");
+
+    // Toggle back Off -> table disappears while Trend Magic line remains on chart
+    lineSetData.mockClear();
+    await act(async () => {
+      fireEvent.click(tmToggleBtn);
+      await Promise.resolve();
+    });
+    expect(tmToggleBtn.textContent).toBe("TM Table: Off");
+    expect(screen.queryByRole("table", { name: "Trend Magic Multi-Timeframe Table" })).toBeNull();
+    expect(
+      useAgentStore
+        .getState()
+        .indicatorsByPane["pane-1"]?.find((i) => i.indicator_id === "agent-trend-magic-20-5")
+        ?.outputs.lines,
+    ).toHaveLength(1);
+
+    view.unmount();
+    useChartSettingsStore.getState().reset();
+  });
 });

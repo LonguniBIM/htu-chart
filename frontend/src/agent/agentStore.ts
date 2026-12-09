@@ -227,6 +227,9 @@ export const AGENT_RULE_PRESETS: Record<AgentRulePresetKey, AgentRuleSpec> = {
       reset_on_flip: false,
       bull_color: "#2962ff",
       bear_color: "#ef5350",
+      show_mtf_table: true,
+      mtf_table_position: "top_right",
+      mtf_timeframes: ["405m", "135m", "45m", "15m"],
     },
   },
   bt7h: {
@@ -5041,7 +5044,14 @@ useChartSettingsStore.subscribe((settingsState) => {
   }
 
   const agentState = useAgentStore.getState();
+  const visiblePaneIds =
+    agentState.workspaceContext !== null
+      ? new Set(agentState.workspaceContext.panes.map((p) => p.pane_id))
+      : null;
   for (const [pid, inds] of Object.entries(agentState.indicatorsByPane)) {
+    if (visiblePaneIds !== null && !visiblePaneIds.has(pid)) {
+      continue;
+    }
     if (selectActiveTrendMagicTableIndicator(inds) !== null) {
       void agentState.requestPaneIndicatorsRefresh(pid, { reason: "table_shown" });
     }

@@ -489,3 +489,20 @@ stateDiagram-v2
 **Invariants**:
 - **Separated Bounded Budgets & Generation Isolation**: Context-sync startup retries (`[1500, 3000]ms`) are isolated from per-pane `GET /api/agent/indicators` retries (`[1500, 3000]ms`). Repeated renders/context updates never reopen `retrying`, `exhausted`, `failed_permanent`, `context_failed`, or `hydrated` generations, and both `indicatorsByPane` / `indicatorScopeByPane` and `hydrationByPane` writes verify `(sessionEpoch, hydrationGenByPane[paneId], scopeKey)`.
 
+### §12.5 Trend Magic MTF Table Single Active-Row Writer & Visibility Lifecycle (`agentStore.ts`, `chartSettingsStore.ts`, `TrendMagicMtfTable.tsx`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> HIDDEN: "trendMagicTableVisible=false (mtf_table_spec.eligible preserves TM Table: Off button)"
+    [*] --> VISIBLE_PENDING: "trendMagicTableVisible=true with eligible Trend Magic rule"
+    HIDDEN --> VISIBLE_PENDING: "User toggles TM Table: On -> mtfDemandGen += 1 -> requestPaneIndicatorsRefresh(table_shown)"
+    VISIBLE_PENDING --> VISIBLE_READY: "Guarded GET /api/agent/indicators?include_mtf_table=true commits provenance-matched tables"
+    VISIBLE_READY --> VISIBLE_READY: "Capability-only merges (POST /apply, GET/PUT /context, DELETE, WS) preserve matching tables; mtf_boundary/forming_tick refresh"
+    VISIBLE_READY --> HIDDEN: "User toggles TM Table: Off -> mtfDemandGen += 1 -> strip tables (chart line retained)"
+    VISIBLE_READY --> VISIBLE_PENDING: "Scope change or spec_digest change clears stale tables until fresh GET"
+```
+
+**Invariants**:
+- **Single Active-Row Writer & Zero-Blank Merges**: Guarded `GET /api/agent/indicators` (`include_mtf_table=true` when `trendMagicTableVisible` is `true`, fenced by `sessionEpoch`, `paneScopeGen`, `mtfDemandGen`, and `(paneId, scopeKey, playbackMode, replayCursorTime)`) is the sole writer of active pane `outputs.tables`. Capability-only responses (`GET/PUT /api/agent/context`, `DELETE /api/agent/indicators/{id}`, `POST /api/agent/indicators/apply` with `include_mtf_table=false`, and WS `agent_indicators_update`) pass through `mergeCapabilityOnlyIndicators` to preserve valid matching tables without flicker while dropping tables on scope/digest/visibility changes.
+- **Persisted Preferences & Placement (`routes_chart_settings.py`, `ChartSettingsDialog.tsx`, `ChartPane.tsx`)**: `/api/chart-settings` persists `trend_magic_table_visible` (default `true`) and `trend_magic_table_position` (`"top_right" | "bottom_right" | null`, default `null` = follow indicator `mtf_table_spec.default_position`) with backward-compatible legacy JSON migration and partial-`PUT` preservation. `TM Table: On/Off` visibility in `ChartPane` header and `AgentPanel` relies strictly on `mtf_table_spec.eligible` (remaining clickable even when hidden and `outputs.tables` is suppressed), and `<TrendMagicMtfTable />` clears `ChartPane` `plotInsets` (`scrollBtnRight` and `scrollBtnBottom + (showScrollToRecent ? 36 : 0)`).
+

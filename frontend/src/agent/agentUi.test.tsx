@@ -600,6 +600,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       reset_on_flip: false,
       bull_color: "#2962ff",
       bear_color: "#ef5350",
+      show_mtf_table: true,
+      mtf_table_position: "top_right",
+      mtf_timeframes: ["405m", "135m", "45m", "15m"],
     });
     for (const spec of Object.values(AGENT_RULE_PRESETS)) {
       expect(spec.spec_version).toBe("1.0");
@@ -8144,5 +8147,146 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
 
     renderedB.unmount();
     expect(refusedWs.getActiveKeys()).toEqual([]);
+  });
+
+  it("exposes MTF defaults in AGENT_RULE_PRESETS.trend_magic and toggles TM Table from AgentPanel across eligible visible panes", async () => {
+    /**
+     * Contract:
+     * 1. AGENT_RULE_PRESETS.trend_magic includes show_mtf_table=true, mtf_table_position="top_right",
+     *    and mtf_timeframes=["405m", "135m", "45m", "15m"].
+     * 2. AgentPanel renders TM Table: On/Off in .backtest-toggles shared with useChartSettingsStore;
+     *    toggling Off -> On increments mtfDemandGen and triggers table_shown GET refresh only on
+     *    visible panes with an eligible Trend Magic indicator.
+     * Defect caught: Missing MTF fields on trend_magic preset, unwired AgentPanel TM Table toggle,
+     * or missed multi-pane refresh when toggling back On.
+     */
+    expect(AGENT_RULE_PRESETS.trend_magic.indicator_id).toBe("agent-trend-magic-20-5");
+    expect(AGENT_RULE_PRESETS.trend_magic.detection_rule).toMatchObject({
+      kind: "trend_magic",
+      show_mtf_table: true,
+      mtf_table_position: "top_right",
+      mtf_timeframes: ["405m", "135m", "45m", "15m"],
+    });
+
+    const mkTm = (id: string, eligible: boolean): AgentActiveIndicator => ({
+      indicator_id: id,
+      name: id,
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: `dig-${id}`,
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000500,
+      mtf_table_spec: {
+        eligible,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: { lines: [], markers: [], boxes: [] },
+    });
+    const emaInd: AgentActiveIndicator = {
+      indicator_id: "agent-ema-20",
+      name: "EMA (20)",
+      tier: "rule_spec",
+      detection_kind: "ema",
+      spec_digest: "dig-ema",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000500,
+      outputs: { lines: [], markers: [], boxes: [] },
+    };
+
+    const pane1 = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "405m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [],
+    };
+    const pane2 = { ...pane1, pane_id: "pane-2", root_symbol: "MNQ" as const, contract_id: "CON.F.US.MNQ.H26" };
+    const pane3 = { ...pane1, pane_id: "pane-3" };
+
+    useAgentStore.setState({
+      isOpen: true,
+      workspaceContext: {
+        workspace_id: "default",
+        context_revision: 2,
+        active_pane_id: "pane-1",
+        active_pane: pane1,
+        panes: [pane1, pane2, pane3],
+        updated_at_utc: 1700000500,
+      },
+      indicatorsByPane: {
+        "pane-1": [mkTm("tm-1", true)],
+        "pane-2": [mkTm("tm-2", true)],
+        "pane-3": [emaInd],
+        "pane-hidden": [mkTm("tm-hidden", true)],
+      },
+      indicatorScopeByPane: {
+        "pane-1": "MES|CON.F.US.MES.H26|405m|0",
+        "pane-2": "MNQ|CON.F.US.MNQ.H26|405m|0",
+        "pane-3": "MES|CON.F.US.MES.H26|405m|0",
+        "pane-hidden": "MES|CON.F.US.MES.H26|405m|0",
+      },
+    });
+
+    fetchAgentIndicatorsMock.mockReset();
+    fetchAgentIndicatorsMock.mockResolvedValue({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 2,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [],
+    });
+
+    const { container, unmount } = render(
+      <AgentPanel
+        activeTarget={TARGET_PANE_1}
+        activeDrawingScope={{
+          symbol: "MES",
+          contractId: "CON.F.US.MES.H26",
+          paneId: "pane-1",
+        }}
+        statusData={{ connected: true, live: false, agent: { enabled: true, custom_code_enabled: false } }}
+      />,
+    );
+
+    const togglesRow = container.querySelector(".backtest-toggles") as HTMLElement;
+    const tmBtn = within(togglesRow).getByRole("button", { name: "TM Table: On" });
+    expect(tmBtn.getAttribute("aria-pressed")).toBe("true");
+
+    const genBefore = getPaneMtfDemandGen("pane-1");
+    await act(async () => {
+      fireEvent.click(tmBtn);
+      await Promise.resolve();
+    });
+    expect(useChartSettingsStore.getState().trendMagicTableVisible).toBe(false);
+    expect(tmBtn.textContent).toBe("TM Table: Off");
+    expect(tmBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(getPaneMtfDemandGen("pane-1")).toBeGreaterThan(genBefore);
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    const genWhileOff = getPaneMtfDemandGen("pane-1");
+    await act(async () => {
+      fireEvent.click(tmBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useChartSettingsStore.getState().trendMagicTableVisible).toBe(true);
+    expect(tmBtn.textContent).toBe("TM Table: On");
+    expect(getPaneMtfDemandGen("pane-1")).toBeGreaterThan(genWhileOff);
+
+    const refreshedPaneIds = fetchAgentIndicatorsMock.mock.calls
+      .map(([params]) => params?.pane_id)
+      .sort();
+    expect(refreshedPaneIds).toEqual(["pane-1", "pane-2"]);
+
+    unmount();
+    useChartSettingsStore.getState().reset();
   });
 });

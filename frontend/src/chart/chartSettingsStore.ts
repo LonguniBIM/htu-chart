@@ -172,6 +172,13 @@ export function normalizeHistoryLookbackDays(raw: unknown): number | null {
   return null;
 }
 
+export function normalizeTrendMagicTablePosition(raw: unknown): MtfTablePosition | null {
+  if (raw === "top_right" || raw === "bottom_right") {
+    return raw;
+  }
+  return null;
+}
+
 export function resolveDefaultLookbackDaysForTimeframe(timeframe: string): number {
   const norm = timeframe.trim().toLowerCase();
   return EXTENDED_LOOKBACK_TIMEFRAMES.includes(norm)
@@ -862,6 +869,8 @@ let serverHydrated = false;
 let persistInFlight = false;
 let persistDirty = false;
 let historyLookbackDirtyBeforeHydrate = false;
+let trendMagicTableVisibleDirtyBeforeHydrate = false;
+let trendMagicTablePositionDirtyBeforeHydrate = false;
 let pendingPreHydratePatch: ChartSettingsPatch = {};
 
 const CHART_SETTINGS_SECTIONS = [
@@ -999,6 +1008,8 @@ async function runPersistLoop(): Promise<void> {
           crosshair_magnet_locked: state.crosshairMagnetLocked,
           hide_bar_marks: state.hideBarMarks,
           history_lookback_days: state.historyLookbackDays,
+          trend_magic_table_visible: state.trendMagicTableVisible,
+          trend_magic_table_position: state.trendMagicTablePosition,
         });
       } catch {
         // Non-blocking persistence: local store remains authoritative and next edit retries.
@@ -1044,7 +1055,11 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
       }
       serverHydrated = true;
       const preserveLocalLookback = historyLookbackDirtyBeforeHydrate;
+      const preserveLocalTableVisible = trendMagicTableVisibleDirtyBeforeHydrate;
+      const preserveLocalTablePosition = trendMagicTablePositionDirtyBeforeHydrate;
       historyLookbackDirtyBeforeHydrate = false;
+      trendMagicTableVisibleDirtyBeforeHydrate = false;
+      trendMagicTablePositionDirtyBeforeHydrate = false;
       const preHydratePatch = pendingPreHydratePatch;
       pendingPreHydratePatch = {};
       const hasPreHydrateSettings = hasAnyPatchKeys(preHydratePatch);
@@ -1064,6 +1079,14 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
           historyLookbackDays: preserveLocalLookback
             ? state.historyLookbackDays
             : normalizeHistoryLookbackDays(res.history_lookback_days),
+          trendMagicTableVisible: preserveLocalTableVisible
+            ? state.trendMagicTableVisible
+            : typeof res.trend_magic_table_visible === "boolean"
+              ? res.trend_magic_table_visible
+              : true,
+          trendMagicTablePosition: preserveLocalTablePosition
+            ? state.trendMagicTablePosition
+            : normalizeTrendMagicTablePosition(res.trend_magic_table_position),
           templates: res.templates.map((tpl) => ({
             id: tpl.id,
             name: tpl.name,
@@ -1071,7 +1094,12 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
           })),
         };
       });
-      if (preserveLocalLookback || hasPreHydrateSettings) {
+      if (
+        preserveLocalLookback ||
+        preserveLocalTableVisible ||
+        preserveLocalTablePosition ||
+        hasPreHydrateSettings
+      ) {
         persistPreferencesIfHydrated();
       }
     } catch (err: unknown) {
@@ -1086,6 +1114,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
     serverHydrated = false;
     persistDirty = false;
     historyLookbackDirtyBeforeHydrate = false;
+    trendMagicTableVisibleDirtyBeforeHydrate = false;
+    trendMagicTablePositionDirtyBeforeHydrate = false;
     pendingPreHydratePatch = {};
     set({
       hydrated: false,
@@ -1140,6 +1170,8 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
 
   resetSettings: () => {
     pendingPreHydratePatch = {};
+    trendMagicTableVisibleDirtyBeforeHydrate = false;
+    trendMagicTablePositionDirtyBeforeHydrate = false;
     set({
       settings: cloneChartSettings(DEFAULT_CHART_SETTINGS),
       crosshairMagnetLocked: false,
@@ -1191,18 +1223,30 @@ export const useChartSettingsStore = create<ChartSettingsState>((set, get) => ({
   },
 
   setTrendMagicTableVisible: (visible) => {
+    if (!get().hydrated || !serverHydrated) {
+      trendMagicTableVisibleDirtyBeforeHydrate = true;
+    }
     set({ trendMagicTableVisible: Boolean(visible) });
+    persistPreferencesIfHydrated();
   },
 
   toggleTrendMagicTableVisible: () => {
+    if (!get().hydrated || !serverHydrated) {
+      trendMagicTableVisibleDirtyBeforeHydrate = true;
+    }
     set((state) => ({ trendMagicTableVisible: !state.trendMagicTableVisible }));
+    persistPreferencesIfHydrated();
   },
 
   setTrendMagicTablePosition: (position) => {
     if (position !== null && position !== "top_right" && position !== "bottom_right") {
       return;
     }
+    if (!get().hydrated || !serverHydrated) {
+      trendMagicTablePositionDirtyBeforeHydrate = true;
+    }
     set({ trendMagicTablePosition: position });
+    persistPreferencesIfHydrated();
   },
 
   saveTemplate: (name, settings) => {

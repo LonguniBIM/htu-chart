@@ -1321,4 +1321,183 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave.mock.calls[0]![0].scales.showCountdown).toBe(false);
   });
+
+  it("hydrates and persists trendMagicTableVisible/Position with pre-hydrate edit preservation and 3-option dialog selector", async () => {
+    /**
+     * Contract:
+     * 1. hydrateFromServer hydrates trend_magic_table_visible (default true when absent) and
+     *    trend_magic_table_position (default null when absent) and preserves pre-hydrate edits.
+     * 2. ChartSettingsDialog Status line tab renders Trend Magic Table Position selector with
+     *    Follow Indicator Default (null), Top Right ("top_right"), and Bottom Right ("bottom_right"),
+     *    persisting overrides and null resets cleanly on Ok while ignoring changes on Cancel.
+     * Defect caught: Lost Trend Magic table position/visibility on reload, pre-hydrate edit clobber,
+     * or inability to override / reset back to indicator default (null).
+     */
+    const putPayloads: Array<Record<string, unknown>> = [];
+    let resolveInFlightGet!: (res: Response) => void;
+    let getMode: "legacy" | "deferred" = "legacy";
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/chart-settings" && method === "GET") {
+        if (getMode === "deferred") {
+          return new Promise<Response>((resolve) => {
+            resolveInFlightGet = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/chart-settings" && method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        putPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            ...body,
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      // 1. Legacy server payload missing MTF keys -> defaults true / null
+      useChartSettingsStore.getState().reset();
+      await useChartSettingsStore.getState().hydrateFromServer();
+      expect(useChartSettingsStore.getState().trendMagicTableVisible).toBe(true);
+      expect(useChartSettingsStore.getState().trendMagicTablePosition).toBeNull();
+
+      // 2. Pre-hydrate edit preservation over server values
+      getMode = "deferred";
+      useChartSettingsStore.getState().reset();
+      const hydratePromise = useChartSettingsStore.getState().hydrateFromServer();
+      useChartSettingsStore.getState().setTrendMagicTableVisible(false);
+      useChartSettingsStore.getState().setTrendMagicTablePosition("bottom_right");
+      resolveInFlightGet(
+        new Response(
+          JSON.stringify({
+            settings: {},
+            custom_timeframes: [],
+            crosshair_magnet_locked: false,
+            hide_bar_marks: false,
+            trend_magic_table_visible: true,
+            trend_magic_table_position: "top_right",
+            templates: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await hydratePromise;
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useChartSettingsStore.getState().trendMagicTableVisible).toBe(false);
+      expect(useChartSettingsStore.getState().trendMagicTablePosition).toBe("bottom_right");
+      expect(putPayloads.length).toBeGreaterThanOrEqual(1);
+      expect(putPayloads[putPayloads.length - 1]).toMatchObject({
+        trend_magic_table_visible: false,
+        trend_magic_table_position: "bottom_right",
+      });
+
+      // 3. ChartSettingsDialog Status line 3-option selector: Cancel ignores, Ok saves Top Right & null reset
+      const onSave = vi.fn();
+      const onClose = vi.fn();
+      const firstOpen = render(
+        <ChartSettingsDialog
+          settings={DEFAULT_CHART_SETTINGS}
+          templates={[]}
+          onSave={onSave}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      act(() => {
+        fireEvent.click(screen.getByRole("tab", { name: "Status line" }));
+      });
+      const selectEl = screen.getByLabelText("Trend Magic Table Position") as HTMLSelectElement;
+      expect(selectEl.value).toBe("bottom_right");
+      expect(Array.from(selectEl.options).map((o) => o.text)).toEqual([
+        "Follow Indicator Default",
+        "Top Right",
+        "Bottom Right",
+      ]);
+
+      // Cancel must NOT mutate store
+      act(() => {
+        fireEvent.change(selectEl, { target: { value: "top_right" } });
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      });
+      expect(useChartSettingsStore.getState().trendMagicTablePosition).toBe("bottom_right");
+      firstOpen.unmount();
+
+      // Re-open, select Top Right, Ok -> saves "top_right"
+      const secondOpen = render(
+        <ChartSettingsDialog
+          settings={DEFAULT_CHART_SETTINGS}
+          templates={[]}
+          onSave={onSave}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+      act(() => {
+        fireEvent.click(screen.getByRole("tab", { name: "Status line" }));
+      });
+      const selectReopened = screen.getByLabelText("Trend Magic Table Position") as HTMLSelectElement;
+      act(() => {
+        fireEvent.change(selectReopened, { target: { value: "top_right" } });
+        fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useChartSettingsStore.getState().trendMagicTablePosition).toBe("top_right");
+      expect(putPayloads[putPayloads.length - 1]).toMatchObject({
+        trend_magic_table_position: "top_right",
+      });
+      secondOpen.unmount();
+
+      // Re-open, select Follow Indicator Default -> saves null
+      const thirdOpen = render(
+        <ChartSettingsDialog
+          settings={DEFAULT_CHART_SETTINGS}
+          templates={[]}
+          onSave={onSave}
+          onSaveTemplate={vi.fn()}
+          onDeleteTemplate={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+      act(() => {
+        fireEvent.click(screen.getByRole("tab", { name: "Status line" }));
+      });
+      const selectForReset = screen.getByLabelText("Trend Magic Table Position") as HTMLSelectElement;
+      act(() => {
+        fireEvent.change(selectForReset, { target: { value: "default" } });
+        fireEvent.click(screen.getByRole("button", { name: "Ok" }));
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useChartSettingsStore.getState().trendMagicTablePosition).toBeNull();
+      expect(putPayloads[putPayloads.length - 1]).toMatchObject({
+        trend_magic_table_position: null,
+      });
+      thirdOpen.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
 });

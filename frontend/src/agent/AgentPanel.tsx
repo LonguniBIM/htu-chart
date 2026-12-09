@@ -5,6 +5,7 @@ import type {
   AgentRuleSpec,
   StatusResponse,
 } from "../api/types";
+import { useChartSettingsStore } from "../chart/chartSettingsStore";
 import { filterDrawingsByReplayCursor } from "../replay/replayEngine";
 import { useReplayStore } from "../replay/replayStore";
 import {
@@ -85,6 +86,8 @@ export function AgentPanel({
   const showMarkers = useAgentStore((s) => s.showMarkers);
   const showPreview = useAgentStore((s) => s.showPreview);
   const showClosedBt7h = useAgentStore((s) => s.showClosedBt7h);
+  const trendMagicTableVisible = useChartSettingsStore((s) => s.trendMagicTableVisible);
+  const toggleTrendMagicTableVisible = useChartSettingsStore((s) => s.toggleTrendMagicTableVisible);
 
   const syncingContext = useAgentStore((s) => s.syncingContext);
   const validating = useAgentStore((s) => s.validating);
@@ -605,6 +608,14 @@ export function AgentPanel({
             onClick={() => void toggleShowClosedBt7h()}
           >
             {showClosedBt7h ? "Closed BT7H: On" : "Closed BT7H: Off"}
+          </button>
+          <button
+            type="button"
+            className={`sync-controls__toggle ${trendMagicTableVisible ? "sync-controls__toggle--active" : ""}`}
+            aria-pressed={trendMagicTableVisible}
+            onClick={() => toggleTrendMagicTableVisible()}
+          >
+            {trendMagicTableVisible ? "TM Table: On" : "TM Table: Off"}
           </button>
         </div>
 

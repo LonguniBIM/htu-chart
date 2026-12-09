@@ -357,3 +357,111 @@ async def test_active_agent_indicators_survive_server_restart_and_delete(
         listed3 = await client3.get("/api/agent/indicators?workspace_id=default&pane_id=pane-2")
         assert listed3.status_code == 200
         assert listed3.json()["indicators"] == []
+
+
+async def test_chart_settings_trend_magic_mtf_migration_partial_put_and_restart(
+    tmp_path: Path,
+) -> None:
+    """Contract: Legacy chart_settings JSON defaults Trend Magic MTF visibility/position cleanly,
+    partial PUT preserves existing values, and explicit updates/null resets survive restarts.
+
+    Defect caught: Missing migration defaults, partial PUT clobbering saved MTF position/visibility,
+    or inability to reset trend_magic_table_position back to null.
+    """
+    sample_settings: dict[str, Any] = {
+        "symbol": {"precision": "1/100"},
+        "statusLine": {"showTitle": True},
+    }
+
+    # 1. Seed legacy SQLite JSON lacking trend_magic_table_visible & trend_magic_table_position
+    async with _async_client(tmp_path) as (client1, app1):
+        headers1 = await _login(client1)
+        await app1.state.sqlite_store.upsert_user_preference(
+            "chart_settings_state",
+            {
+                "settings": sample_settings,
+                "custom_timeframes": ["135m"],
+                "crosshair_magnet_locked": True,
+                "hide_bar_marks": False,
+            },
+        )
+
+        legacy_get = await client1.get("/api/chart-settings")
+        assert legacy_get.status_code == 200
+        legacy_data = legacy_get.json()
+        assert legacy_data["trend_magic_table_visible"] is True
+        assert legacy_data["trend_magic_table_position"] is None
+
+        # Reject invalid position values with 422
+        bad_pos = await client1.put(
+            "/api/chart-settings",
+            json={"settings": sample_settings, "trend_magic_table_position": "bottom_left"},
+            headers=headers1,
+        )
+        assert bad_pos.status_code == 422
+
+        # Save explicit visibility=False and position="bottom_right"
+        put_bottom = await client1.put(
+            "/api/chart-settings",
+            json={
+                "settings": sample_settings,
+                "trend_magic_table_visible": False,
+                "trend_magic_table_position": "bottom_right",
+            },
+            headers=headers1,
+        )
+        assert put_bottom.status_code == 200
+        assert put_bottom.json()["trend_magic_table_visible"] is False
+        assert put_bottom.json()["trend_magic_table_position"] == "bottom_right"
+
+        # Partial PUT omitting both fields must preserve False and "bottom_right"
+        partial_put = await client1.put(
+            "/api/chart-settings",
+            json={"settings": {"symbol": {"precision": "1/1000"}}},
+            headers=headers1,
+        )
+        assert partial_put.status_code == 200
+        assert partial_put.json()["trend_magic_table_visible"] is False
+        assert partial_put.json()["trend_magic_table_position"] == "bottom_right"
+
+    # 2. Restart backend and verify persisted False / "bottom_right" survive
+    async with _async_client(tmp_path) as (client2, _app2):
+        headers2 = await _login(client2)
+        reloaded = await client2.get("/api/chart-settings")
+        assert reloaded.status_code == 200
+        assert reloaded.json()["trend_magic_table_visible"] is False
+        assert reloaded.json()["trend_magic_table_position"] == "bottom_right"
+
+        # Update to "top_right", then explicitly reset back to None + True
+        put_top = await client2.put(
+            "/api/chart-settings",
+            json={
+                "settings": sample_settings,
+                "trend_magic_table_visible": True,
+                "trend_magic_table_position": "top_right",
+            },
+            headers=headers2,
+        )
+        assert put_top.status_code == 200
+        assert put_top.json()["trend_magic_table_visible"] is True
+        assert put_top.json()["trend_magic_table_position"] == "top_right"
+
+        reset_null = await client2.put(
+            "/api/chart-settings",
+            json={
+                "settings": sample_settings,
+                "trend_magic_table_position": None,
+            },
+            headers=headers2,
+        )
+        assert reset_null.status_code == 200
+        assert reset_null.json()["trend_magic_table_visible"] is True
+        assert reset_null.json()["trend_magic_table_position"] is None
+
+    # 3. Restart again and verify None + True persist
+    async with _async_client(tmp_path) as (client3, _app3):
+        await _login(client3)
+        final_get = await client3.get("/api/chart-settings")
+        assert final_get.status_code == 200
+        assert final_get.json()["trend_magic_table_visible"] is True
+        assert final_get.json()["trend_magic_table_position"] is None

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -61,6 +61,8 @@ class ChartSettingsStateRequest(BaseModel):
     crosshair_magnet_locked: bool = False
     hide_bar_marks: bool = False
     history_lookback_days: int | None = None
+    trend_magic_table_visible: bool = True
+    trend_magic_table_position: Literal["top_right", "bottom_right"] | None = None
 
     @field_validator("settings")
     @classmethod
@@ -139,10 +141,25 @@ def _extract_custom_timeframes(pref: dict[str, Any] | None) -> list[str]:
     return []
 
 
-def _extract_bool_flag(pref: dict[str, Any] | None, key: str) -> bool:
-    if isinstance(pref, dict):
-        return bool(pref.get(key, False))
-    return False
+def _extract_bool_flag(
+    pref: dict[str, Any] | None,
+    key: str,
+    default: bool = False,
+) -> bool:
+    if isinstance(pref, dict) and key in pref and pref[key] is not None:
+        return bool(pref[key])
+    return default
+
+
+def _extract_valid_mtf_table_position(
+    pref: dict[str, Any] | None,
+) -> Literal["top_right", "bottom_right"] | None:
+    if not isinstance(pref, dict):
+        return None
+    raw = pref.get("trend_magic_table_position")
+    if raw in ("top_right", "bottom_right"):
+        return raw
+    return None
 
 
 def _format_state_response(
@@ -155,6 +172,10 @@ def _format_state_response(
         "crosshair_magnet_locked": _extract_bool_flag(pref, "crosshair_magnet_locked"),
         "hide_bar_marks": _extract_bool_flag(pref, "hide_bar_marks"),
         "history_lookback_days": _extract_valid_lookback_days(pref),
+        "trend_magic_table_visible": _extract_bool_flag(
+            pref, "trend_magic_table_visible", default=True
+        ),
+        "trend_magic_table_position": _extract_valid_mtf_table_position(pref),
         "templates": templates,
     }
 
@@ -202,6 +223,16 @@ async def put_chart_settings_state(
                 body.history_lookback_days
                 if "history_lookback_days" in fields
                 else _extract_valid_lookback_days(existing)
+            ),
+            "trend_magic_table_visible": (
+                body.trend_magic_table_visible
+                if "trend_magic_table_visible" in fields
+                else _extract_bool_flag(existing, "trend_magic_table_visible", default=True)
+            ),
+            "trend_magic_table_position": (
+                body.trend_magic_table_position
+                if "trend_magic_table_position" in fields
+                else _extract_valid_mtf_table_position(existing)
             ),
         }
         saved = await sqlite_store.upsert_user_preference(_PREF_KEY, payload)
