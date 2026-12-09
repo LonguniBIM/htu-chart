@@ -11378,10 +11378,10 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     peerPane.applyVisibleTimeRange.mockClear();
     syncController.onVisibleTimeRangeChange("pane-2", inboundRange);
     const dragRange = { from: bars15m[15]!.time, to: bars15m[35]!.time };
-    getVisibleRangeMock.mockReturnValue(dragRange);
-    getVisibleLogicalRangeMock.mockReturnValue({ from: 15, to: 35 });
     setVisibleLogicalRangeMock.mockClear();
     fireEvent.mouseDown(canvas, { button: 0, clientX: 200, clientY: 200 });
+    getVisibleRangeMock.mockReturnValue(dragRange);
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 15, to: 35 });
     fireEvent.mouseMove(window, { buttons: 1, clientX: 240, clientY: 200 });
     expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 15, to: 35 });
     fireEvent.mouseUp(window, { button: 0 });
@@ -11984,5 +11984,192 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
     expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith(zoomedLogical);
 
     view.unmount();
+  });
+
+  it("ignores vertical non-panning mousemove, suppresses isNewTarget setData([]) echoes, and propagates setData errors without consuming pendingRestore", async () => {
+    /**
+     * Contract:
+     * 1. When origin.logicalRange is available, vertical/non-panning mousemove (dx=0, dy=20 with
+     *    unchanged logicalRange) does NOT supersede an active tf_plan or publish to peers;
+     *    only logicalRange change triggers supersession.
+     * 2. Wrapping isNewTarget setData([]) in clear_series guard suppresses intermediate visible-range
+     *    callbacks (both synchronous and pre-rAF) from reaching LayoutSyncController or AgentStore.
+     * 3. A series setData() error during fetchBars.then propagates to error handling (reporting
+     *    error status instead of loaded bar count) and preserves pendingRestoreRef so retry recovers.
+     * Defect caught: G4 Round 3 P1-01/P2-F06-01 (vertical mousemove supersession), P1-02 (unguarded
+     * setData([]) range leak), and P1-03 (swallowed setData exception falsely claiming success).
+     */
+    vi.useFakeTimers();
+    try {
+      let nextId = 1;
+      const rafCallbacks = new Map<number, FrameRequestCallback>();
+      vi.stubGlobal(
+        "requestAnimationFrame",
+        vi.fn((cb: FrameRequestCallback) => {
+          const id = nextId++;
+          rafCallbacks.set(id, cb);
+          return id;
+        }),
+      );
+      vi.stubGlobal(
+        "cancelAnimationFrame",
+        vi.fn((id: number) => {
+          rafCallbacks.delete(id);
+        }),
+      );
+      const flushRaf = () => {
+        const entries = Array.from(rafCallbacks.entries());
+        rafCallbacks.clear();
+        for (const [, cb] of entries) {
+          cb(16);
+        }
+      };
+
+      const baseTime = 1_700_000_000;
+      const bars135m = Array.from({ length: 30 }, (_, i) => makeBar(baseTime + i * 8100, 5000 + i));
+      const bars15m = Array.from({ length: 120 }, (_, i) => makeBar(baseTime + i * 900, 5000 + i));
+
+      fetchBarsMock
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars135m), timeframe: "135m" })
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" })
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" })
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+
+      const coordinator = new PaneFetchCoordinator();
+      const fakeWs = createFakeWsClient();
+      const syncController = new LayoutSyncController({
+        symbol: false,
+        interval: false,
+        crosshair: false,
+        time: false,
+        dateRange: true,
+      });
+      const peerPane = {
+        paneId: "pane-2",
+        applyCrosshairTime: vi.fn(),
+        applyLockedVerticalTime: vi.fn(),
+        applyVisibleTimeRange: vi.fn(),
+        centerOnTime: vi.fn(),
+      };
+      syncController.registerPane(peerPane);
+
+      const pane: PaneConfig = {
+        pane_id: "pane-1",
+        root_symbol: "MES",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "live",
+      };
+
+      const view = render(
+        <ChartPane
+          pane={pane}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          isActive={true}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+          syncController={syncController}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      flushRaf();
+      peerPane.applyVisibleTimeRange.mockClear();
+
+      // Switch 135m -> 15m and inject synchronous + pre-rAF callbacks during isNewTarget setData([])
+      getVisibleRangeMock.mockReturnValue({ from: bars135m[2]!.time, to: bars135m[6]!.time });
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 2, to: 6 });
+
+      const deferred15m = createDeferred<BarsResponse>();
+      fetchBarsMock.mockReset();
+      fetchBarsMock
+        .mockReturnValueOnce(deferred15m.promise)
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" })
+        .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+
+      const overlayOnlyRange = { from: baseTime - 3600, to: baseTime + 3600 };
+      candleSetData.mockImplementationOnce(() => {
+        // Synchronous visible-range callback triggered by setData([])
+        visibleRangeHandlers.forEach((h) => h(overlayOnlyRange));
+      });
+
+      view.rerender(
+        <ChartPane
+          pane={{ ...pane, timeframe: "15m" }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          isActive={true}
+          wsClient={fakeWs.client}
+          coordinator={coordinator}
+          syncController={syncController}
+        />,
+      );
+
+      // Simulate async LWC callback on empty series while clear_series is pending pre-rAF
+      visibleRangeHandlers.forEach((h) => h(overlayOnlyRange));
+      expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+      expect(useAgentStore.getState().visibleRangesByPane["pane-1"]).toBeUndefined();
+
+      // First 15m setData throws -> must route to error handler & preserve pendingRestoreRef
+      candleSetData.mockImplementationOnce(() => {
+        throw new Error("series-write-failed");
+      });
+      await act(async () => {
+        deferred15m.resolve({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+        await deferred15m.promise;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const statusText = document.querySelector(".chart-pane__status")?.textContent ?? "";
+      expect(statusText).toContain("error: series-write-failed");
+      expect(statusText).not.toContain("120 bars");
+      expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+
+      // Retry recovers and consumes preserved pendingRestoreRef (tf_plan for bars135m[2..6] -> bars15m[18..54])
+      const settled15mRange = { from: bars15m[18]!.time, to: bars15m[54]!.time };
+      setVisibleLogicalRangeMock.mockImplementationOnce(() => {
+        getVisibleRangeMock.mockReturnValue(settled15mRange);
+        getVisibleLogicalRangeMock.mockReturnValue({ from: 18, to: 54 });
+      });
+      fitContentMock.mockClear();
+      setVisibleLogicalRangeMock.mockClear();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(fitContentMock).not.toHaveBeenCalled();
+      expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 18, to: 54 });
+      expect(document.querySelector(".chart-pane__status")?.textContent).toContain("120 bars");
+
+      // Vertical mousemove (dx=0, dy=20, logicalChanged=false) must NOT supersede active tf_plan
+      const canvas = document.querySelector(".chart-pane__canvas") as HTMLElement;
+      setVisibleLogicalRangeMock.mockClear();
+      peerPane.applyVisibleTimeRange.mockClear();
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 200, clientY: 200 });
+      fireEvent.mouseMove(window, { buttons: 1, clientX: 200, clientY: 220 });
+      expect(setVisibleLogicalRangeMock).not.toHaveBeenCalled();
+      expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+
+      // Horizontal pan changing logicalRange DOES supersede and publish panned range on settle
+      const pannedRange = { from: bars15m[22]!.time, to: bars15m[58]!.time };
+      getVisibleRangeMock.mockReturnValue(pannedRange);
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 22, to: 58 });
+      fireEvent.mouseMove(window, { buttons: 1, clientX: 204, clientY: 220 });
+      expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 22, to: 58 });
+      fireEvent.mouseUp(window, { button: 0 });
+      flushRaf();
+      expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledTimes(1);
+      expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledWith(pannedRange);
+
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

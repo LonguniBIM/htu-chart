@@ -608,6 +608,7 @@ type ActiveViewportIntent =
   | { kind: "inbound_range"; range: VisibleTimeRange }
   | { kind: "inbound_center"; time: UTCTimestamp }
   | { kind: "initial_fit" }
+  | { kind: "clear_series" }
   | { kind: "reset_view" }
   | { kind: "scroll_to_realtime" }
   | { kind: "user_focus"; focus: UserFocusAnchor };
@@ -1313,51 +1314,86 @@ export function ChartPane({
     }
   }, []);
 
-  const applyViewportIntentToChart = useCallback((intent: ActiveViewportIntent) => {
-    const chart = chartRef.current;
-    if (chart === null) {
-      return;
-    }
-    const timeScale = chart.timeScale();
-    switch (intent.kind) {
-      case "tf_plan":
-        applyTimeframeViewportPlanToChart(chart, intent.bars, intent.plan);
-        break;
-      case "inbound_range":
-        timeScale.setVisibleRange(intent.range);
-        break;
-      case "inbound_center": {
-        const halfSpan = computeCurrentOrFallbackHalfSpan(chart, barsRef.current);
-        const center = Number(intent.time);
-        timeScale.setVisibleRange({
-          from: (center - halfSpan) as UTCTimestamp,
-          to: (center + halfSpan) as UTCTimestamp,
-        });
-        break;
+  const applyViewportIntentToChart = useCallback(
+    (intent: ActiveViewportIntent, barsOverride?: readonly OhlcvBar[]) => {
+      const chart = chartRef.current;
+      if (chart === null) {
+        return;
       }
-      case "initial_fit":
-      case "reset_view":
-        timeScale.fitContent();
-        break;
-      case "scroll_to_realtime":
-        if (typeof timeScale.scrollToRealTime === "function") {
-          timeScale.scrollToRealTime();
+      const activeBars = barsOverride ?? barsRef.current;
+      const timeScale = chart.timeScale();
+      switch (intent.kind) {
+        case "tf_plan":
+          applyTimeframeViewportPlanToChart(chart, barsOverride ?? intent.bars, intent.plan);
+          break;
+        case "inbound_range":
+          timeScale.setVisibleRange(intent.range);
+          break;
+        case "inbound_center": {
+          const halfSpan = computeCurrentOrFallbackHalfSpan(chart, activeBars);
+          const center = Number(intent.time);
+          timeScale.setVisibleRange({
+            from: (center - halfSpan) as UTCTimestamp,
+            to: (center + halfSpan) as UTCTimestamp,
+          });
+          break;
         }
-        break;
-      case "user_focus":
-        applyUserFocusToChart(chart, barsRef.current, intent.focus);
-        break;
-    }
-  }, []);
+        case "initial_fit":
+        case "reset_view":
+          timeScale.fitContent();
+          break;
+        case "clear_series":
+          break;
+        case "scroll_to_realtime":
+          if (typeof timeScale.scrollToRealTime === "function") {
+            timeScale.scrollToRealTime();
+          }
+          break;
+        case "user_focus":
+          applyUserFocusToChart(chart, activeBars, intent.focus);
+          break;
+      }
+    },
+    [],
+  );
+
+  const clearSeriesProgrammatically = useCallback(
+    (candles: CandlestickData<Time>[], volumes: HistogramData<Time>[], rethrow = false) => {
+      cancelPendingRangeSuppressionRaf();
+      const opRev = ++viewportOpRevRef.current;
+      activeProgrammaticOpRef.current = {
+        opRev,
+        intent: { kind: "clear_series" },
+        suppressPeer: true,
+        broadcastOnSettle: false,
+      };
+      isApplyingProgrammaticRef.current = true;
+      try {
+        candleSeriesRef.current?.setData(candles);
+        volumeSeriesRef.current?.setData(volumes);
+      } catch (err: unknown) {
+        if (viewportOpRevRef.current === opRev) {
+          activeProgrammaticOpRef.current = null;
+        }
+        if (rethrow) {
+          throw err;
+        }
+      } finally {
+        isApplyingProgrammaticRef.current = false;
+      }
+    },
+    [cancelPendingRangeSuppressionRaf],
+  );
 
   const runProgrammaticVisibleRange = useCallback(
     (
       apply: () => void,
       intent: ActiveViewportIntent = { kind: "initial_fit" },
-      options?: { suppressPeer?: boolean; broadcastOnSettle?: boolean },
+      options?: { suppressPeer?: boolean; broadcastOnSettle?: boolean; rethrow?: boolean },
     ) => {
       const suppressPeer = options?.suppressPeer ?? true;
       const broadcastOnSettle = options?.broadcastOnSettle ?? false;
+      const rethrow = options?.rethrow ?? false;
       cancelPendingRangeSuppressionRaf();
       const opRev = ++viewportOpRevRef.current;
       activeProgrammaticOpRef.current = {
@@ -1369,9 +1405,12 @@ export function ChartPane({
       isApplyingProgrammaticRef.current = true;
       try {
         apply();
-      } catch {
+      } catch (err: unknown) {
         if (viewportOpRevRef.current === opRev) {
           activeProgrammaticOpRef.current = null;
+        }
+        if (rethrow) {
+          throw err;
         }
         return;
       } finally {
@@ -3220,7 +3259,8 @@ export function ChartPane({
           currentLogical !== null &&
           (currentLogical.from !== origin.logicalRange.from ||
             currentLogical.to !== origin.logicalRange.to));
-      if (movedPx < 5 && !logicalChanged) {
+      const hasPanMovement = origin.logicalRange !== null ? logicalChanged : movedPx >= 5;
+      if (!hasPanMovement) {
         return;
       }
       if (
@@ -4177,8 +4217,7 @@ export function ChartPane({
       countdownControllerRef.current.bumpGeneration();
       pendingWsClockRef.current = null;
       setHasClockTick(false);
-      candleSeriesRef.current?.setData([]);
-      volumeSeriesRef.current?.setData([]);
+      clearSeriesProgrammatically([], []);
       fullBarsRef.current = [];
       latestFullBarRef.current = null;
       lastFullBarTimeRef.current = null;
@@ -4277,13 +4316,6 @@ export function ChartPane({
           response.bars,
           pendingWsBarsRef.current,
         );
-        fullBarsRef.current = mergedBars;
-        latestFullBarRef.current = mergedBars[mergedBars.length - 1] ?? null;
-        lastFullBarTimeRef.current = latestFullBarRef.current?.time ?? null;
-        useReplayStore
-          .getState()
-          .registerPaneBars(pane.pane_id, mergedBars, currentReplayTargetRef.current);
-
         const liveReplay = useReplayStore.getState();
         const liveReplayMatchesPane =
           liveReplay.session !== null &&
@@ -4318,7 +4350,7 @@ export function ChartPane({
           activeInboundSync.intentRev === viewportIntentRevRef.current;
         const pendingActiveOp = activeProgrammaticOpRef.current;
         // Preserve active programmatic intents (including explicit reset_view) except passive initial_fit
-        // so immediate pre-rAF user zoom snapshots on resync still inspect live viewport bounds.
+        // and clear_series so immediate pre-rAF user zoom snapshots on resync still inspect live viewport bounds.
         const shouldPreserveActiveOp =
           liveCursorTime === null &&
           visibleBars.length > 0 &&
@@ -4326,6 +4358,7 @@ export function ChartPane({
           !hasValidPendingInbound &&
           pendingActiveOp !== null &&
           pendingActiveOp.intent.kind !== "initial_fit" &&
+          pendingActiveOp.intent.kind !== "clear_series" &&
           (pendingActiveOp.intent.kind !== "user_focus" || pendingActiveOp.broadcastOnSettle);
         const prevBarsForSnapshot = barsRef.current;
         const viewportSnapshot =
@@ -4339,6 +4372,159 @@ export function ChartPane({
         const candles = buildCandleSeriesData(visibleBars, chartSettingsRef.current);
         const volumes = visibleBars.map(toVolumeDatum);
 
+        let nextCoverageNote: string | null | undefined;
+        let consumePendingRestore = false;
+        let consumePendingInbound = false;
+        let computedReplayVisibleRange: { from: number; to: number } | null | undefined;
+
+        if (visibleBars.length === 0) {
+          clearSeriesProgrammatically(candles, volumes, true);
+          if (pendingRestoreRef.current !== null) {
+            nextCoverageNote = formatTimeframeCoverageNote(
+              "history_unavailable",
+              pane.timeframe,
+              historyLookbackDaysRef.current,
+              visibleBars,
+              pendingRestoreRef.current.visibleTimeRange.from,
+            );
+          }
+          computedReplayVisibleRange = null;
+        } else if (liveCursorTime !== null) {
+          candleSeriesRef.current?.setData(candles);
+          volumeSeriesRef.current?.setData(volumes);
+          const rawReplayRange =
+            typeof chartRef.current?.timeScale().getVisibleRange === "function"
+              ? chartRef.current.timeScale().getVisibleRange()
+              : null;
+          if (
+            rawReplayRange !== null &&
+            typeof rawReplayRange.from === "number" &&
+            typeof rawReplayRange.to === "number"
+          ) {
+            const clampedTo = Math.min(rawReplayRange.to, liveCursorTime);
+            const clampedFrom = Math.min(rawReplayRange.from, clampedTo);
+            computedReplayVisibleRange = { from: clampedFrom, to: clampedTo };
+          } else {
+            computedReplayVisibleRange = {
+              from: visibleBars[0]!.time,
+              to: Math.min(visibleBars[visibleBars.length - 1]!.time, liveCursorTime),
+            };
+          }
+        } else if (hasValidPendingInbound && activeInboundSync !== null) {
+          const intent: ActiveViewportIntent =
+            activeInboundSync.kind === "range"
+              ? { kind: "inbound_range", range: activeInboundSync.range }
+              : { kind: "inbound_center", time: activeInboundSync.time };
+          runProgrammaticVisibleRange(
+            () => {
+              candleSeriesRef.current?.setData(candles);
+              volumeSeriesRef.current?.setData(volumes);
+              applyViewportIntentToChart(intent, visibleBars);
+            },
+            intent,
+            { suppressPeer: true, broadcastOnSettle: false, rethrow: true },
+          );
+          consumePendingInbound = true;
+          consumePendingRestore = true;
+          nextCoverageNote = null;
+        } else if (needsInitialViewportApply) {
+          if (
+            pendingRestoreRef.current !== null &&
+            pendingRestoreRef.current.scopeIdentity === nextScopeIdentity
+          ) {
+            const restoreSnap = pendingRestoreRef.current;
+            const tsWidth =
+              typeof chartRef.current?.timeScale().width === "function"
+                ? chartRef.current.timeScale().width()
+                : 0;
+            const plotWidth =
+              Number.isFinite(tsWidth) && tsWidth > 0 ? tsWidth : paneBoundsRef.current.width;
+            const plan = computeTimeframeViewportPlan({
+              bars: visibleBars,
+              snapshot: restoreSnap,
+              targetTf: pane.timeframe,
+              targetTfSec: getTimeframeSeconds(pane.timeframe),
+              plotWidth,
+              responseStartSec: response.start_time,
+              responseEndSec: response.end_time,
+              historyLookbackDays: historyLookbackDaysRef.current,
+              quality: response.quality ?? null,
+            });
+            runProgrammaticVisibleRange(
+              () => {
+                candleSeriesRef.current?.setData(candles);
+                volumeSeriesRef.current?.setData(volumes);
+                applyTimeframeViewportPlanToChart(chartRef.current, visibleBars, plan);
+              },
+              { kind: "tf_plan", plan, bars: visibleBars },
+              { suppressPeer: true, broadcastOnSettle: true, rethrow: true },
+            );
+            consumePendingInbound = activeInboundSync !== null;
+            consumePendingRestore = true;
+            nextCoverageNote = formatTimeframeCoverageNote(
+              plan.coverageStatus,
+              pane.timeframe,
+              historyLookbackDaysRef.current,
+              visibleBars,
+              restoreSnap.visibleTimeRange.from,
+            );
+          } else {
+            runProgrammaticVisibleRange(
+              () => {
+                candleSeriesRef.current?.setData(candles);
+                volumeSeriesRef.current?.setData(volumes);
+                chartRef.current?.timeScale().fitContent();
+              },
+              { kind: "initial_fit" },
+              { suppressPeer: true, broadcastOnSettle: false, rethrow: true },
+            );
+            consumePendingInbound = activeInboundSync !== null;
+            nextCoverageNote = null;
+          }
+        } else if (shouldPreserveActiveOp && pendingActiveOp !== null) {
+          const preservedIntent: ActiveViewportIntent =
+            pendingActiveOp.intent.kind === "tf_plan"
+              ? { kind: "tf_plan", plan: pendingActiveOp.intent.plan, bars: visibleBars }
+              : pendingActiveOp.intent;
+          runProgrammaticVisibleRange(
+            () => {
+              candleSeriesRef.current?.setData(candles);
+              volumeSeriesRef.current?.setData(volumes);
+              applyViewportIntentToChart(preservedIntent, visibleBars);
+            },
+            preservedIntent,
+            {
+              suppressPeer: pendingActiveOp.suppressPeer,
+              broadcastOnSettle: pendingActiveOp.broadcastOnSettle,
+              rethrow: true,
+            },
+          );
+          consumePendingInbound = activeInboundSync !== null;
+        } else if (viewportSnapshot !== null) {
+          const focus = captureCandleAnchoredUserFocus(chartRef.current, prevBarsForSnapshot);
+          runProgrammaticVisibleRange(
+            () => {
+              candleSeriesRef.current?.setData(candles);
+              volumeSeriesRef.current?.setData(volumes);
+              applyRestoredViewportRange(chartRef.current, viewportSnapshot, visibleBars);
+            },
+            { kind: "user_focus", focus },
+            { suppressPeer: true, broadcastOnSettle: false, rethrow: true },
+          );
+          consumePendingInbound = activeInboundSync !== null;
+        } else {
+          candleSeriesRef.current?.setData(candles);
+          volumeSeriesRef.current?.setData(volumes);
+          consumePendingInbound = activeInboundSync !== null;
+        }
+
+        // Commit pane refs/store state only after series setData() & viewport calls succeed.
+        fullBarsRef.current = mergedBars;
+        latestFullBarRef.current = mergedBars[mergedBars.length - 1] ?? null;
+        lastFullBarTimeRef.current = latestFullBarRef.current?.time ?? null;
+        useReplayStore
+          .getState()
+          .registerPaneBars(pane.pane_id, mergedBars, currentReplayTargetRef.current);
         barsRef.current = visibleBars;
         const closeMap = new Map<number, number>();
         for (const bar of visibleBars) {
@@ -4359,22 +4545,16 @@ export function ChartPane({
         const prevClose = visibleBars.length >= 2 ? visibleBars[visibleBars.length - 2]!.close : null;
         renderLegendForBar(lastBar, prevClose);
 
-        if (visibleBars.length === 0) {
-          candleSeriesRef.current?.setData(candles);
-          volumeSeriesRef.current?.setData(volumes);
-          if (pendingRestoreRef.current !== null) {
-            setCoverageNote(
-              formatTimeframeCoverageNote(
-                "history_unavailable",
-                pane.timeframe,
-                historyLookbackDaysRef.current,
-                visibleBars,
-                pendingRestoreRef.current.visibleTimeRange.from,
-              ),
-            );
-          }
-          useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, null);
-        } else {
+        if (consumePendingInbound) {
+          pendingInboundSyncRef.current = null;
+        }
+        if (consumePendingRestore) {
+          pendingRestoreRef.current = null;
+        }
+        if (nextCoverageNote !== undefined) {
+          setCoverageNote(nextCoverageNote);
+        }
+        if (visibleBars.length > 0) {
           hasUsableBarsForTargetRef.current = nextTargetKey;
           lastRenderedScopeRef.current = {
             scopeIdentity: nextScopeIdentity,
@@ -4382,138 +4562,9 @@ export function ChartPane({
             hasUsableBars: true,
             wasReplayActive: liveCursorTime !== null,
           };
-
-          if (liveCursorTime !== null) {
-            candleSeriesRef.current?.setData(candles);
-            volumeSeriesRef.current?.setData(volumes);
-            const rawReplayRange =
-              typeof chartRef.current?.timeScale().getVisibleRange === "function"
-                ? chartRef.current.timeScale().getVisibleRange()
-                : null;
-            if (
-              rawReplayRange !== null &&
-              typeof rawReplayRange.from === "number" &&
-              typeof rawReplayRange.to === "number"
-            ) {
-              const clampedTo = Math.min(rawReplayRange.to, liveCursorTime);
-              const clampedFrom = Math.min(rawReplayRange.from, clampedTo);
-              useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, {
-                from: clampedFrom,
-                to: clampedTo,
-              });
-            } else {
-              useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, {
-                from: visibleBars[0]!.time,
-                to: Math.min(visibleBars[visibleBars.length - 1]!.time, liveCursorTime),
-              });
-            }
-          } else {
-            if (activeInboundSync !== null) {
-              pendingInboundSyncRef.current = null;
-            }
-            if (hasValidPendingInbound && activeInboundSync !== null) {
-              pendingRestoreRef.current = null;
-              setCoverageNote(null);
-              const intent: ActiveViewportIntent =
-                activeInboundSync.kind === "range"
-                  ? { kind: "inbound_range", range: activeInboundSync.range }
-                  : { kind: "inbound_center", time: activeInboundSync.time };
-              runProgrammaticVisibleRange(
-                () => {
-                  candleSeriesRef.current?.setData(candles);
-                  volumeSeriesRef.current?.setData(volumes);
-                  applyViewportIntentToChart(intent);
-                },
-                intent,
-                { suppressPeer: true, broadcastOnSettle: false },
-              );
-            } else if (needsInitialViewportApply) {
-              if (
-                pendingRestoreRef.current !== null &&
-                pendingRestoreRef.current.scopeIdentity === nextScopeIdentity
-              ) {
-                const restoreSnap = pendingRestoreRef.current;
-                pendingRestoreRef.current = null;
-                const tsWidth =
-                  typeof chartRef.current?.timeScale().width === "function"
-                    ? chartRef.current.timeScale().width()
-                    : 0;
-                const plotWidth =
-                  Number.isFinite(tsWidth) && tsWidth > 0 ? tsWidth : paneBoundsRef.current.width;
-                const plan = computeTimeframeViewportPlan({
-                  bars: visibleBars,
-                  snapshot: restoreSnap,
-                  targetTf: pane.timeframe,
-                  targetTfSec: getTimeframeSeconds(pane.timeframe),
-                  plotWidth,
-                  responseStartSec: response.start_time,
-                  responseEndSec: response.end_time,
-                  historyLookbackDays: historyLookbackDaysRef.current,
-                  quality: response.quality ?? null,
-                });
-                setCoverageNote(
-                  formatTimeframeCoverageNote(
-                    plan.coverageStatus,
-                    pane.timeframe,
-                    historyLookbackDaysRef.current,
-                    visibleBars,
-                    restoreSnap.visibleTimeRange.from,
-                  ),
-                );
-                runProgrammaticVisibleRange(
-                  () => {
-                    candleSeriesRef.current?.setData(candles);
-                    volumeSeriesRef.current?.setData(volumes);
-                    applyTimeframeViewportPlanToChart(chartRef.current, visibleBars, plan);
-                  },
-                  { kind: "tf_plan", plan, bars: visibleBars },
-                  { suppressPeer: true, broadcastOnSettle: true },
-                );
-              } else {
-                setCoverageNote(null);
-                runProgrammaticVisibleRange(
-                  () => {
-                    candleSeriesRef.current?.setData(candles);
-                    volumeSeriesRef.current?.setData(volumes);
-                    chartRef.current?.timeScale().fitContent();
-                  },
-                  { kind: "initial_fit" },
-                  { suppressPeer: true, broadcastOnSettle: false },
-                );
-              }
-            } else if (shouldPreserveActiveOp && pendingActiveOp !== null) {
-              const preservedIntent: ActiveViewportIntent =
-                pendingActiveOp.intent.kind === "tf_plan"
-                  ? { kind: "tf_plan", plan: pendingActiveOp.intent.plan, bars: visibleBars }
-                  : pendingActiveOp.intent;
-              runProgrammaticVisibleRange(
-                () => {
-                  candleSeriesRef.current?.setData(candles);
-                  volumeSeriesRef.current?.setData(volumes);
-                  applyViewportIntentToChart(preservedIntent);
-                },
-                preservedIntent,
-                {
-                  suppressPeer: pendingActiveOp.suppressPeer,
-                  broadcastOnSettle: pendingActiveOp.broadcastOnSettle,
-                },
-              );
-            } else if (viewportSnapshot !== null) {
-              const focus = captureCandleAnchoredUserFocus(chartRef.current, prevBarsForSnapshot);
-              runProgrammaticVisibleRange(
-                () => {
-                  candleSeriesRef.current?.setData(candles);
-                  volumeSeriesRef.current?.setData(volumes);
-                  applyRestoredViewportRange(chartRef.current, viewportSnapshot, visibleBars);
-                },
-                { kind: "user_focus", focus },
-                { suppressPeer: true, broadcastOnSettle: false },
-              );
-            } else {
-              candleSeriesRef.current?.setData(candles);
-              volumeSeriesRef.current?.setData(volumes);
-            }
-          }
+        }
+        if (computedReplayVisibleRange !== undefined) {
+          useAgentStore.getState().reportPaneVisibleTimeRange(pane.pane_id, computedReplayVisibleRange);
         }
 
         syncOverlayPrimitive();
@@ -4707,6 +4758,7 @@ export function ChartPane({
   }, [
     applyLiveBarUpdate,
     applyViewportIntentToChart,
+    clearSeriesProgrammatically,
     contractId,
     coordinator,
     effectiveLookbackDays,
