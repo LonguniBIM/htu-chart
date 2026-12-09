@@ -2966,6 +2966,29 @@ async def test_trend_magic_mtf_replay_45m_ignores_future_15m_after_cutoff(
             )
             row_after = after_list["indicators"][0]["outputs"]["tables"][0]["rows"][0]
             assert row_after == row_before
+
+            # Also insert a straddling 15m bar whose open equals replay_cutoff_utc
+            # (closes at replay_cutoff_utc + 900): must still fall back to 45m target bars
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                [
+                    OHLCVBar(
+                        time=replay_cutoff_utc,
+                        open=5150.0,
+                        high=5155.0,
+                        low=5145.0,
+                        close=5152.0,
+                        volume=60.0,
+                        is_closed=True,
+                    )
+                ],
+                root_symbol="MES",
+            )
+            after_straddle = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            row_straddle = after_straddle["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert row_straddle == row_before
     finally:
         await tg_client.aclose()
         await upstream.aclose()

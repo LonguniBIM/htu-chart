@@ -3505,26 +3505,25 @@ class ChartContextService:
             source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
             source_limit = (closed_limit + 4) * source_per_target
             raw_source = await _read_closed_bars(source_key, source_limit)
-            source_exists = bool(raw_source)
+            closed_source = _filter_closed_causal(raw_source, source_tf)
+            source_exists = bool(closed_source)
 
             if source_exists:
                 used_source_key = source_key
-                closed_source = _filter_closed_causal(raw_source, source_tf)
-                if closed_source:
-                    resampled, issues, _ = await asyncio.to_thread(
-                        _resample_source_bars_with_issues,
-                        closed_source,
-                        source_tf=source_tf,
-                        target_tf=norm_tf,
-                        root_symbol=root_symbol,
-                        include_provisional=False,
-                        effective_cursor=horizon_utc if replay_cutoff_utc is not None else None,
-                        now_utc=horizon_utc,
-                        require_complete_buckets=require_complete_buckets,
-                        causal_closed_bounds=True,
-                    )
-                    has_resample_issues = bool(issues)
-                    eligible_bars = _filter_closed_causal(resampled, norm_tf)[-closed_limit:]
+                resampled, issues, _ = await asyncio.to_thread(
+                    _resample_source_bars_with_issues,
+                    closed_source,
+                    source_tf=source_tf,
+                    target_tf=norm_tf,
+                    root_symbol=root_symbol,
+                    include_provisional=False,
+                    effective_cursor=horizon_utc if replay_cutoff_utc is not None else None,
+                    now_utc=horizon_utc,
+                    require_complete_buckets=require_complete_buckets,
+                    causal_closed_bounds=True,
+                )
+                has_resample_issues = bool(issues)
+                eligible_bars = _filter_closed_causal(resampled, norm_tf)[-closed_limit:]
             else:
                 raw_target = await _read_closed_bars(target_key, closed_limit + 4)
                 eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]

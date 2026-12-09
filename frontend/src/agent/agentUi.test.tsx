@@ -8706,4 +8706,125 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(sharedWs.getActiveKeys()).toEqual([]);
     useChartSettingsStore.getState().reset();
   });
+
+  it("commits Trend Magic line and mtf_table_spec with tables stripped when trendMagicTableVisible flips true -> false mid-GET (P1-02)", async () => {
+    /**
+     * Contract:
+     * When initial GET /api/agent/indicators starts with default trendMagicTableVisible=true and
+     * hydrateFromServer() sets trendMagicTableVisible=false while that GET is in flight,
+     * resolving the GET commits lines/markers/boxes and mtf_table_spec with outputs.tables stripped
+     * (so chart lines and TM Table: Off button hydrate cleanly without discarding the response).
+     * Defect caught: Initial hydration dropping Trend Magic chart line and TM Table: Off toggle
+     * when persisted trend_magic_table_visible=false arrives mid-flight.
+     */
+    const t0 = 1700000000;
+    const pane1 = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "405m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [],
+    };
+    const tmWithLineAndTable: AgentActiveIndicator = {
+      indicator_id: "agent-trend-magic-20-5",
+      name: "Trend Magic (20, 5, 1.0)",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-hydrate-off",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: t0,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: {
+        lines: [
+          {
+            id: "tm-line",
+            name: "Trend Magic",
+            kind: "trend_magic",
+            pane: "main",
+            color: "#2962ff",
+            points: [{ time: t0, value: 5002.5 }],
+          },
+        ],
+        markers: [],
+        boxes: [],
+        tables: [
+          {
+            id: "tm-mtf-table",
+            indicator_id: "agent-trend-magic-20-5",
+            kind: "trend_magic_mtf",
+            position: "top_right",
+            playback_mode: "live",
+            contract_id: "CON.F.US.MES.H26",
+            live_mode: false,
+            pane_timeframe: "405m",
+            replay_cursor_time: null,
+            replay_cutoff_utc: null,
+            as_of_time: t0,
+            rows: [
+              {
+                timeframe: "405m",
+                level: 5002.5,
+                is_bull: true,
+                direction: "bull",
+                bar_time: t0,
+                bar_close_time: t0 + 24300,
+                is_forming: true,
+                status: "ok",
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+    useAgentStore.setState({
+      workspaceContext: {
+        workspace_id: "default",
+        context_revision: 1,
+        active_pane_id: "pane-1",
+        active_pane: pane1,
+        panes: [pane1],
+        updated_at_utc: t0,
+      },
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+    });
+
+    const deferredGet = createDeferred<AgentIndicatorsListResponse>();
+    fetchAgentIndicatorsMock.mockReset();
+    fetchAgentIndicatorsMock.mockReturnValueOnce(deferredGet.promise);
+
+    const loadPromise = useAgentStore.getState().loadPaneIndicators("pane-1");
+    await Promise.resolve();
+
+    // Simulate hydrateFromServer flipping trendMagicTableVisible false while initial GET is in flight
+    useChartSettingsStore.getState().setTrendMagicTableVisible(false);
+
+    deferredGet.resolve({
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 1,
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      indicators: [tmWithLineAndTable],
+    });
+    const committed = await loadPromise;
+
+    expect(committed).toHaveLength(1);
+    const paneInds = useAgentStore.getState().indicatorsByPane["pane-1"] ?? [];
+    expect(paneInds).toHaveLength(1);
+    expect(paneInds[0]!.mtf_table_spec?.eligible).toBe(true);
+    expect(paneInds[0]!.outputs.lines).toHaveLength(1);
+    expect(paneInds[0]!.outputs.tables).toBeUndefined();
+    useChartSettingsStore.getState().reset();
+  });
 });

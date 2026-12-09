@@ -3524,13 +3524,20 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return null;
             }
             const nowVisible = useChartSettingsStore.getState().trendMagicTableVisible;
-            if (
-              getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
-              nowVisible !== tableVisibleAtStart ||
-              (iterPaneCtx.hasPlaybackState &&
-                res.replay_cursor_time !== undefined &&
-                res.replay_cursor_time !== iterReplayCursorTime)
-            ) {
+            const mtfDemandChanged = getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen;
+            const cursorChanged =
+              iterPaneCtx.hasPlaybackState &&
+              res.replay_cursor_time !== undefined &&
+              res.replay_cursor_time !== iterReplayCursorTime;
+            if (cursorChanged) {
+              if (paneIndicatorsPendingReload.has(paneId)) {
+                latestResult = null;
+                continue;
+              }
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
+              return null;
+            }
+            if ((mtfDemandChanged || nowVisible !== tableVisibleAtStart) && nowVisible) {
               if (paneIndicatorsPendingReload.has(paneId)) {
                 latestResult = null;
                 continue;
@@ -3591,13 +3598,17 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               (scopeToStore !== undefined ? extractIndicatorBindingScopeKey(scopeToStore) : undefined);
             let wroteState = false;
             set((state) => {
+              const curVisible = useChartSettingsStore.getState().trendMagicTableVisible;
+              const demandChangedWhileVisible =
+                curVisible &&
+                (getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
+                  curVisible !== tableVisibleAtStart);
               if (
                 state.sessionEpoch !== requestEpoch ||
                 (state.hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
                 (capturedHydrationScopeKey !== undefined &&
                   state.hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey) ||
-                getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
-                useChartSettingsStore.getState().trendMagicTableVisible !== tableVisibleAtStart
+                demandChangedWhileVisible
               ) {
                 return state;
               }
@@ -3619,6 +3630,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               };
             });
             if (!wroteState) {
+              if (paneIndicatorsPendingReload.has(paneId)) {
+                latestResult = null;
+                continue;
+              }
               lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
