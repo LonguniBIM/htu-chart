@@ -15,6 +15,7 @@ import {
   validateAgentIndicator,
 } from "../api/client";
 import {
+  LIVE_WS_TIMEFRAMES,
   timeframeToSeconds,
   type AgentActiveIndicator,
   type AgentApplyIndicatorRequest,
@@ -50,8 +51,37 @@ import { type AuthErrorHandler, useLayoutStore } from "../store/layoutStore";
 
 export const AGENT_CONTEXT_SYNC_DEBOUNCE_MS = 150;
 export const MTF_FORMING_TICK_MIN_INTERVAL_MS = 1500;
+export const MAX_WS_SUBSCRIPTIONS_PER_CLIENT = 16;
 export const MIN_AGENT_TIMESTAMP_SEC = 946_684_800;
 export const MAX_AGENT_TIMESTAMP_SEC = 4_102_444_800;
+
+const LIVE_STREAM_SOURCES: readonly string[] = ["1h", "15m", "5m", "1m"];
+
+/** Map any timeframe to the coarsest native live WS aggregation stream that feeds it. */
+export function resolveLiveStreamTimeframe(tf: string): string {
+  const norm = tf.trim().toLowerCase();
+  const canonical = norm === "d" ? "1d" : norm;
+  if (LIVE_WS_TIMEFRAMES.includes(canonical)) {
+    return canonical;
+  }
+  const targetSec = timeframeToSeconds(canonical);
+  for (const cand of LIVE_STREAM_SOURCES) {
+    const candSec = timeframeToSeconds(cand);
+    if (targetSec >= candSec && targetSec % candSec === 0) {
+      return cand;
+    }
+  }
+  return "1m";
+}
+
+function stripTablesFromOutputs(outputs: AgentIndicatorOutputs): AgentIndicatorOutputs {
+  if (outputs.tables === undefined) {
+    return outputs;
+  }
+  const copy: AgentIndicatorOutputs = { ...outputs };
+  delete copy.tables;
+  return copy;
+}
 
 export type PaneIndicatorsRefreshReason =
   | "bar_close"
@@ -1119,6 +1149,7 @@ function resolvePaneMtfContext(
   scopeKey: string | undefined;
   playbackMode: PlaybackMode;
   replayCursorTime: number | null;
+  hasPlaybackState: boolean;
 } {
   const tracked = paneTrackMeta.get(paneId) ?? localRenderedPaneMeta.get(paneId);
   if (tracked !== undefined) {
@@ -1126,6 +1157,7 @@ function resolvePaneMtfContext(
       scopeKey: tracked.scopeKey,
       playbackMode: tracked.playbackMode,
       replayCursorTime: tracked.replayCursorTime,
+      hasPlaybackState: true,
     };
   }
   const wsPane = state?.workspaceContext?.panes.find((p) => p.pane_id === paneId);
@@ -1134,6 +1166,7 @@ function resolvePaneMtfContext(
       scopeKey: buildPaneScopeKey(wsPane),
       playbackMode: wsPane.playback_mode,
       replayCursorTime: wsPane.replay_cursor_time,
+      hasPlaybackState: true,
     };
   }
   const rawScope = state?.indicatorScopeByPane[paneId];
@@ -1142,12 +1175,14 @@ function resolvePaneMtfContext(
       scopeKey: rawScope,
       playbackMode: "live",
       replayCursorTime: null,
+      hasPlaybackState: false,
     };
   }
   return {
     scopeKey: undefined,
     playbackMode: "live",
     replayCursorTime: null,
+    hasPlaybackState: false,
   };
 }
 
@@ -1233,7 +1268,7 @@ export function mergeCapabilityOnlyIndicators(
   }
 
   return params.incomingIndicators.map((incoming) => {
-    const { tables: _droppedTables, ...baseOutputs } = incoming.outputs;
+    const baseOutputs = stripTablesFromOutputs(incoming.outputs);
     const prev = existingById.get(incoming.indicator_id);
     const prevTables = prev?.outputs.tables;
     const prov = provMap?.get(incoming.indicator_id);
@@ -3476,7 +3511,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             if (
               getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
               nowVisible !== tableVisibleAtStart ||
-              res.replay_cursor_time !== iterReplayCursorTime
+              (iterPaneCtx.hasPlaybackState &&
+                res.replay_cursor_time !== undefined &&
+                res.replay_cursor_time !== iterReplayCursorTime)
             ) {
               if (paneIndicatorsPendingReload.has(paneId)) {
                 latestResult = null;
@@ -3485,6 +3522,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
+            const effectiveReplayCursorTime: number | null = iterPaneCtx.hasPlaybackState
+              ? iterReplayCursorTime
+              : (res.replay_cursor_time ?? null);
+            const effectivePlaybackMode: PlaybackMode = iterPaneCtx.hasPlaybackState
+              ? iterPlaybackMode
+              : effectiveReplayCursorTime !== null
+                ? "replay"
+                : "live";
             const prevRev = indicatorRevisionByPane.get(res.pane_id) ?? 0;
             if (res.context_revision < prevRev) {
               latestResult = null;
@@ -3506,17 +3551,16 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 return ind;
               }
               if (!tableVisibleAtStart || !nowVisible) {
-                const { tables: _droppedTables, ...restOutputs } = ind.outputs;
-                return { ...ind, outputs: restOutputs };
+                return { ...ind, outputs: stripTablesFromOutputs(ind.outputs) };
               }
               const validated = filterAgentOutputsByReplayCursor(
                 ind.outputs,
-                iterReplayCursorTime,
+                effectiveReplayCursorTime,
                 {
                   contractId: expectedCid,
                   liveMode: expectedLive,
                   paneTimeframe: expectedTf,
-                  playbackMode: iterPlaybackMode,
+                  playbackMode: effectivePlaybackMode,
                   ...(res.replay_cutoff_utc !== undefined
                     ? { expectedReplayCutoffUtc: res.replay_cutoff_utc }
                     : {}),
@@ -3564,8 +3608,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             }
             recordMtfTableProvenance(res.pane_id, normalizedIndicators, {
               scopeKey: scopeToStore,
-              playbackMode: iterPlaybackMode,
-              replayCursorTime: iterReplayCursorTime,
+              playbackMode: effectivePlaybackMode,
+              replayCursorTime: effectiveReplayCursorTime,
               mtfDemandGen: capturedMtfDemandGen,
             });
             indicatorRevisionByPane.set(res.pane_id, res.context_revision);
@@ -4228,7 +4272,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             : undefined;
         const resolvedMtfSpec =
           res.mtf_table_spec !== undefined ? res.mtf_table_spec : fallbackMtfSpec;
-        const { tables: _applyDroppedTables, ...applyBaseOutputs } = res.outputs;
+        const applyBaseOutputs = stripTablesFromOutputs(res.outputs);
         const nextRecord: AgentActiveIndicator = {
           indicator_id: res.indicator_id,
           name: res.name,

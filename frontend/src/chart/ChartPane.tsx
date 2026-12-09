@@ -29,11 +29,13 @@ import {
   type WhitespaceData,
 } from "lightweight-charts";
 import {
+  MAX_WS_SUBSCRIPTIONS_PER_CLIENT,
   extractIndicatorBindingScopeKey,
   filterAgentOutputsByReplayCursor,
   getAgentOutputsMaxTime,
   isBt7hActiveIndicator,
   registerPaneCaptureProvider,
+  resolveLiveStreamTimeframe,
   selectActiveTrendMagicTableIndicator,
   useAgentStore,
 } from "../agent/agentStore";
@@ -41,12 +43,10 @@ import { ApiError, fetchBars } from "../api/client";
 import { scheduleRetry } from "../api/retryTimer";
 import {
   DEFAULT_DISPLAY_TIMEFRAMES,
-  LIVE_WS_TIMEFRAMES,
   ROOT_SYMBOLS,
   formatTimeframeLabel,
   isLiveWsTimeframe,
   parseCustomInterval,
-  timeframeToSeconds,
   type AgentActiveIndicator,
   type AgentIndicatorLinePoint,
   type AgentOverlayBox,
@@ -565,26 +565,7 @@ function applyRestoredViewportRange(
   }
 }
 
-const LIVE_STREAM_SOURCES: readonly string[] = ["1h", "15m", "5m", "1m"];
-
-export const MAX_WS_SUBSCRIPTIONS_PER_CLIENT = 16;
 const OFF_PANE_MTF_RESERVE = 2;
-
-export function resolveLiveStreamTimeframe(tf: string): string {
-  const norm = tf.trim().toLowerCase();
-  const canonical = norm === "d" ? "1d" : norm;
-  if (LIVE_WS_TIMEFRAMES.includes(canonical)) {
-    return canonical;
-  }
-  const targetSec = timeframeToSeconds(canonical);
-  for (const cand of LIVE_STREAM_SOURCES) {
-    const candSec = timeframeToSeconds(cand);
-    if (targetSec >= candSec && targetSec % candSec === 0) {
-      return cand;
-    }
-  }
-  return "1m";
-}
 
 interface ClientOrdinarySubTracker {
   streams: Map<string, Set<string>>;
@@ -5655,7 +5636,7 @@ export function ChartPane({
       }
       if (
         msg.contract_id.trim().toUpperCase() !== resolvedContractId ||
-        msg.live !== pane.live_mode
+        msg.live_mode !== pane.live_mode
       ) {
         return;
       }

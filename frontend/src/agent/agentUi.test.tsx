@@ -39,11 +39,7 @@ import type { MarketWsClient } from "../api/wsClient";
 import { App } from "../App";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { useBacktestStore } from "../backtest/backtestStore";
-import {
-  ChartPane,
-  MAX_WS_SUBSCRIPTIONS_PER_CLIENT,
-  resolveLiveStreamTimeframe,
-} from "../chart/ChartPane";
+import { ChartPane } from "../chart/ChartPane";
 import { useChartSettingsStore } from "../chart/chartSettingsStore";
 import { PaneFetchCoordinator } from "../chart/fetchGuard";
 import { TopToolbar } from "../layout/TopToolbar";
@@ -54,6 +50,7 @@ import { AgentPanel } from "./AgentPanel";
 import {
   AGENT_CONTEXT_SYNC_DEBOUNCE_MS,
   AGENT_RULE_PRESETS,
+  MAX_WS_SUBSCRIPTIONS_PER_CLIENT,
   MTF_FORMING_TICK_MIN_INTERVAL_MS,
   filterAgentOutputsByReplayCursor,
   getAgentOutputsMaxTime,
@@ -61,6 +58,7 @@ import {
   isBt7hActiveIndicator,
   mergeCapabilityOnlyIndicators,
   registerPaneCaptureProvider,
+  resolveLiveStreamTimeframe,
   selectActiveTrendMagicTableIndicator,
   useAgentStore,
   type AgentTargetPaneInfo,
@@ -7875,7 +7873,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           type: "bar_update",
           contract_id: "CON.F.US.MES.H26",
           timeframe: "15m",
-          live: false,
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
           bar: {
             time: t0 + 900,
             open: 5001,
@@ -7904,7 +7904,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
             type: "bar_update",
             contract_id: "CON.F.US.MES.H26",
             timeframe: "15m",
-            live: false,
+            live_mode: false,
+            is_recovered_historical: false,
+            recovery_tag: null,
             bar: {
               time: t0 + 1800,
               open: 5008,
