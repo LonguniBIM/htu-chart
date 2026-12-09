@@ -426,6 +426,7 @@ async def test_bug1_scanner_bootstrap_heals_derived_htf_pgap_and_preserves_corru
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
     )
     sqlite2 = SqliteStore(tmp_path / "meta.db")
     sqlite2.initialize()
@@ -946,6 +947,7 @@ async def test_p1_01_p2_01_stale_direct_htf_never_overwrites_15m_after_bootstrap
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -1303,6 +1305,7 @@ async def test_p1_01_partial_15m_complete_inside_405m_does_not_clear_pgap_or_exp
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()

@@ -388,6 +388,7 @@ class LiveFeedService:
         if callable(getattr(self._hub, "set_lifecycle_callbacks", None)):
             self._hub.set_lifecycle_callbacks(
                 allocate_session=self._allocate_hub_session,
+                on_check_admission=self._on_hub_check_admission,
                 on_before_connect=self._on_hub_before_connect,
                 on_connect_outcome=self._on_hub_connect_outcome,
             )
@@ -446,7 +447,12 @@ class LiveFeedService:
                 )
             if res.state.paused:
                 self._persisted_hub_paused = True
-                self._persisted_pause_reason = res.state.reason or "rate_limited_paused"
+                self._persisted_pause_reason = "rate_limited_paused"
+                if res.state.reason and res.state.reason not in {
+                    "rate_limited_paused",
+                    "http_429_rate_limit",
+                }:
+                    self._last_error = self._redact(res.state.reason)
             if callable(getattr(self._hub, "set_persisted_restriction", None)):
                 self._hub.set_persisted_restriction(
                     cooldown_until_mono=deadline,
@@ -454,26 +460,73 @@ class LiveFeedService:
                     pause_reason=self._persisted_pause_reason,
                 )
 
+    async def _write_restriction_shielded(
+        self,
+        *,
+        kind: str,
+        duration_sec: float,
+        paused: bool,
+        reason: str,
+    ) -> bool:
+        if not hasattr(self._sqlite, "write_hub_restriction_state"):
+            return True
+        task = asyncio.ensure_future(
+            self._sqlite.write_hub_restriction_state(
+                kind=cast(Any, kind),
+                duration_sec=duration_sec,
+                paused=paused,
+                reason=self._redact(reason)[:256],
+            )
+        )
+        cancelled: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await asyncio.shield(task)
+                break
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+                if task.done():
+                    break
+            except Exception:
+                break
+        if task.cancelled():
+            self._provider_restriction_uncertain = True
+            self._last_error = self._redact(
+                f"Cancelled {kind} hub restriction state write"
+            )
+            self._broadcast_status()
+            if cancelled is not None:
+                raise cancelled
+            return False
+        exc_obj = task.exception()
+        if exc_obj is not None:
+            self._provider_restriction_uncertain = True
+            self._last_error = self._redact(
+                f"Failed to commit {kind} hub restriction state: {exc_obj}"
+            )
+            self._broadcast_status()
+            if cancelled is not None:
+                raise cancelled
+            return False
+        if cancelled is not None:
+            raise cancelled
+        return True
+
+    async def _on_hub_check_admission(self) -> bool:
+        await self._ensure_hub_restriction_loaded()
+        return not self._is_hub_blocked()
+
     async def _on_hub_before_connect(self) -> bool:
         await self._ensure_hub_restriction_loaded()
         if self._is_hub_blocked():
             return False
-        if hasattr(self._sqlite, "write_hub_restriction_state"):
-            try:
-                await self._sqlite.write_hub_restriction_state(
-                    kind="PENDING",
-                    duration_sec=0,
-                    paused=False,
-                    reason="connect_attempt",
-                )
-            except Exception as exc:
-                self._provider_restriction_uncertain = True
-                self._last_error = self._redact(
-                    f"Failed to commit PENDING hub restriction state: {exc}"
-                )
-                self._broadcast_status()
-                return False
-        return True
+        return await self._write_restriction_shielded(
+            kind="PENDING",
+            duration_sec=0.0,
+            paused=False,
+            reason="connect_attempt",
+        )
 
     async def _on_hub_connect_outcome(
         self,
@@ -491,23 +544,13 @@ class LiveFeedService:
             )
         if paused:
             self._persisted_hub_paused = True
-            self._persisted_pause_reason = reason or "rate_limited_paused"
-        if hasattr(self._sqlite, "write_hub_restriction_state"):
-            try:
-                await self._sqlite.write_hub_restriction_state(
-                    kind=cast(Any, kind),
-                    duration_sec=duration_sec,
-                    paused=paused,
-                    reason=self._redact(reason)[:256],
-                )
-            except Exception as exc:
-                self._provider_restriction_uncertain = True
-                self._last_error = self._redact(
-                    f"Failed to commit {kind} hub restriction state: {exc}"
-                )
-                self._broadcast_status()
-                return False
-        return True
+            self._persisted_pause_reason = "rate_limited_paused"
+        return await self._write_restriction_shielded(
+            kind=kind,
+            duration_sec=duration_sec,
+            paused=paused,
+            reason=reason,
+        )
 
     @property
     def hub(self) -> SignalRMarketHub:
@@ -1380,27 +1423,19 @@ class LiveFeedService:
                         f"Pause reason {pause_reason!r} cannot be resumed manually",
                     )
 
-                if pause_reason == "rate_limited_paused" and hasattr(
-                    self._sqlite, "write_hub_restriction_state"
-                ):
-                    try:
-                        await self._sqlite.write_hub_restriction_state(
-                            kind="HOLD",
-                            duration_sec=0,
-                            paused=False,
-                            reason="manual_resume",
-                        )
-                    except Exception as exc:
-                        self._provider_restriction_uncertain = True
-                        self._last_error = self._redact(
-                            f"Failed to commit resume HOLD state: {exc}"
-                        )
-                        self._broadcast_status()
+                if pause_reason == "rate_limited_paused":
+                    ok = await self._write_restriction_shielded(
+                        kind="HOLD",
+                        duration_sec=0.0,
+                        paused=False,
+                        reason="manual_resume",
+                    )
+                    if not ok:
                         raise FeedResumeDeniedError(
                             429,
                             "provider_restriction_uncertain",
                             "Failed to persist resume state cleanly",
-                        ) from exc
+                        )
 
                 self._persisted_hub_paused = False
                 self._persisted_pause_reason = None

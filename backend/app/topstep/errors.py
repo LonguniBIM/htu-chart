@@ -6,8 +6,32 @@ import math
 import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 _RETRY_AFTER_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def extract_retry_after_header(headers: Any) -> str | None:
+    """Safely extract single Retry-After header value across httpx/websockets header types."""
+    if headers is None:
+        return None
+    if hasattr(headers, "get_all"):
+        try:
+            values = headers.get_all("Retry-After")
+        except Exception:
+            return None
+        if not values or len(values) != 1:
+            return None
+        return str(values[0])
+    if hasattr(headers, "get"):
+        try:
+            val = headers.get("Retry-After")
+            if val is None:
+                val = headers.get("retry-after")
+        except Exception:
+            return None
+        return str(val) if val is not None else None
+    return None
 
 
 def parse_retry_after_header(
@@ -17,8 +41,8 @@ def parse_retry_after_header(
 ) -> tuple[bool, float | None]:
     """Parse RFC 9110 Retry-After (delay-seconds or HTTP-date).
 
-    Returns ``(is_valid, delay_seconds)`` where invalid, negative, malformed, or past
-    values return ``(False, None)`` so callers can fall back to local backoff.
+    Returns ``(is_valid, delay_seconds)`` where invalid, negative, malformed, overflowing,
+    or past values return ``(False, None)`` so callers can fall back to local backoff.
     """
     if header_value is None:
         return False, None
@@ -29,22 +53,26 @@ def parse_retry_after_header(
     if _RETRY_AFTER_INT_RE.fullmatch(raw):
         try:
             seconds = int(raw)
-        except ValueError:
+            f_seconds = float(seconds)
+        except (ValueError, OverflowError, TypeError):
             return False, None
-        if seconds < 0:
+        if not math.isfinite(f_seconds) or f_seconds < 0.0:
             return False, None
-        return True, float(seconds)
+        return True, f_seconds
 
     try:
         parsed_dt = parsedate_to_datetime(raw)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return False, None
     if parsed_dt is None:
         return False, None
     if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
         parsed_dt = parsed_dt.replace(tzinfo=UTC)
     ref = now_utc or datetime.now(UTC)
-    delta = (parsed_dt - ref).total_seconds()
+    try:
+        delta = (parsed_dt - ref).total_seconds()
+    except (OverflowError, TypeError):
+        return False, None
     if not math.isfinite(delta) or delta < 0.0:
         return False, None
     return True, delta

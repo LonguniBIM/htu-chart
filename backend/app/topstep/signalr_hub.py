@@ -25,7 +25,11 @@ from websockets.protocol import State as WsProtocolState
 from app.config import Settings, validate_market_hub_url
 from app.security import SecretRedactionFilter, redact_secrets
 from app.topstep.auth import TopstepAuthService
-from app.topstep.errors import parse_retry_after_header
+from app.topstep.errors import (
+    AuthBackoffError,
+    extract_retry_after_header,
+    parse_retry_after_header,
+)
 
 logger = logging.getLogger("topstep_chart.signalr")
 
@@ -163,6 +167,9 @@ ConnectOutcomeCallback = Callable[[str, float, bool, str], Awaitable[bool] | boo
 
 def _extract_http_429_retry_after(exc: BaseException) -> tuple[bool, bool, float | None]:
     """Detect WebSocket HTTP 429 and parse RFC 9110 Retry-After if present."""
+    if isinstance(exc, AuthBackoffError):
+        return False, False, None
+
     headers: Any = None
     is_429 = False
     if isinstance(exc, websockets.exceptions.InvalidStatus):
@@ -180,16 +187,12 @@ def _extract_http_429_retry_after(exc: BaseException) -> tuple[bool, bool, float
     if not is_429:
         return False, False, None
 
-    raw_retry_after: str | None = None
-    if headers is not None and hasattr(headers, "get"):
-        val = headers.get("Retry-After")
-        if val is None:
-            val = headers.get("retry-after")
-        if val is not None:
-            raw_retry_after = str(val)
-
-    valid, delay = parse_retry_after_header(raw_retry_after)
-    return True, valid, delay
+    try:
+        raw_retry_after = extract_retry_after_header(headers)
+        valid, delay = parse_retry_after_header(raw_retry_after)
+        return True, valid, delay
+    except Exception:
+        return True, False, None
 
 
 def _is_market_data_session_replaced_result(result: Any) -> bool:
@@ -593,6 +596,7 @@ class SignalRMarketHub:
         connect_timeout_sec: float | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
         allocate_session: AllocateSessionCallback | None = None,
+        on_check_admission: BeforeConnectCallback | None = None,
         on_before_connect: BeforeConnectCallback | None = None,
         on_connect_outcome: ConnectOutcomeCallback | None = None,
     ) -> None:
@@ -609,6 +613,7 @@ class SignalRMarketHub:
         self._pending_overflow_error = False
         self._mono_clock = monotonic_clock
         self._allocate_session = allocate_session
+        self._on_check_admission = on_check_admission
         self._on_before_connect = on_before_connect
         self._on_connect_outcome = on_connect_outcome
 
@@ -661,6 +666,7 @@ class SignalRMarketHub:
         self._consecutive_429_count = 0
         self._replacement_cooldown_until_mono: float | None = None
         self._rate_limit_cooldown_until_mono: float | None = None
+        self._auth_backoff_until_mono: float | None = None
         self._hub_paused = False
         self._pause_reason: str | None = None
         self._transport_unverified = False
@@ -685,11 +691,13 @@ class SignalRMarketHub:
         self,
         *,
         allocate_session: AllocateSessionCallback | None = None,
+        on_check_admission: BeforeConnectCallback | None = None,
         on_before_connect: BeforeConnectCallback | None = None,
         on_connect_outcome: ConnectOutcomeCallback | None = None,
     ) -> None:
         """Wire BV-01/BV-02 admission and persistence callbacks without storage coupling."""
         self._allocate_session = allocate_session
+        self._on_check_admission = on_check_admission
         self._on_before_connect = on_before_connect
         self._on_connect_outcome = on_connect_outcome
 
@@ -1411,6 +1419,14 @@ class SignalRMarketHub:
         self._standalone_session_seq += 1
         return self._standalone_session_seq
 
+    async def _invoke_check_admission(self) -> bool:
+        if self._on_check_admission is None:
+            return True
+        res = self._on_check_admission()
+        if inspect.isawaitable(res):
+            return bool(await res)
+        return bool(res)
+
     async def _invoke_before_connect(self) -> bool:
         if self._on_before_connect is None:
             return True
@@ -1477,10 +1493,10 @@ class SignalRMarketHub:
                 self._hub_paused = True
                 self._pause_reason = "market_data_replaced_paused"
             else:
+                exp = min(max(self._consecutive_replaced_count - 1, 0), 10)
                 base = min(
                     self._max_delay,
-                    self._settings.signalr_replaced_reconnect_delay_sec
-                    * (2 ** (self._consecutive_replaced_count - 1)),
+                    self._settings.signalr_replaced_reconnect_delay_sec * (2**exp),
                 )
                 jitter_factor = 1.0 + (secrets.randbelow(201) / 1000.0)
                 delay = min(self._max_delay, base * jitter_factor)
@@ -1497,9 +1513,10 @@ class SignalRMarketHub:
         retry_after_sec: float | None,
     ) -> tuple[float, bool]:
         self._consecutive_429_count += 1
+        exp = min(max(self._consecutive_429_count - 1, 0), 10)
         local_base = min(
             self._settings.signalr_429_max_cooldown_sec,
-            self._settings.signalr_429_cooldown_sec * (2 ** (self._consecutive_429_count - 1)),
+            self._settings.signalr_429_cooldown_sec * (2**exp),
         )
         jitter_factor = 1.0 + (secrets.randbelow(201) / 1000.0)
         local_delay = min(
@@ -1566,12 +1583,13 @@ class SignalRMarketHub:
         disconnect_reason = "Connection closed"
         disconnect_code = "transport_error"
         handshake_confirmed = False
+        pending_committed = False
         will_reconnect_override: bool | None = None
         eff_gen = self._session_generation if session_gen is None else session_gen
 
         try:
             try:
-                admitted = await self._invoke_before_connect()
+                admitted = await self._invoke_check_admission()
             except Exception as exc:
                 admitted = False
                 disconnect_reason = self._redact(str(exc) or type(exc).__name__)
@@ -1599,6 +1617,27 @@ class SignalRMarketHub:
                 session_live = self._auth_service.live
             if eff_gen != self._session_generation or self._stopping:
                 raise asyncio.CancelledError
+
+            try:
+                before_ok = await self._await_shielded(self._invoke_before_connect())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                before_ok = False
+                disconnect_reason = self._redact(str(exc) or type(exc).__name__)
+            if not before_ok:
+                self._hub_paused = True
+                self._pause_reason = self._pause_reason or "provider_restriction_uncertain"
+                disconnect_code = self._pause_reason
+                disconnect_reason = (
+                    disconnect_reason
+                    if disconnect_reason != "Connection closed"
+                    else "Provider restriction admission refused"
+                )
+                will_reconnect_override = False
+                return
+            pending_committed = True
+
             if token:
                 self._recent_tokens.append(token)
                 token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -1624,12 +1663,41 @@ class SignalRMarketHub:
             handshake_frames = parse_market_hub_frames(handshake_raw)
             if not handshake_frames:
                 raise ConnectionError("SignalR handshake returned empty response")
-            if handshake_frames[0].get("error"):
-                raise ConnectionError(f"SignalR handshake error: {handshake_frames[0]['error']}")
+            first_frame = handshake_frames[0]
+            if first_frame.get("error"):
+                raise ConnectionError(f"SignalR handshake error: {first_frame['error']}")
+            if "type" in first_frame:
+                sig, _ = self._classify_frame(
+                    first_frame,
+                    recv_mono=self._mono_clock(),
+                    token=token,
+                    live_mode=session_live,
+                )
+                if sig is not None:
+                    self._apply_lifecycle_signal(
+                        sig,
+                        token_digest=token_digest,
+                        token_epoch=token_epoch,
+                    )
+                    hold_ok = await self._await_shielded(
+                        self._invoke_connect_outcome("HOLD", 0.0, False, sig.reason)
+                    )
+                    if not hold_ok:
+                        self._hub_paused = True
+                        self._pause_reason = "provider_restriction_uncertain"
+                        disconnect_code = "provider_restriction_uncertain"
+                        will_reconnect_override = False
+                    else:
+                        disconnect_code = sig.code
+                    disconnect_reason = sig.reason
+                    return
+                raise ConnectionError("SignalR handshake missing ACK frame")
 
             handshake_confirmed = True
             self._consecutive_429_count = 0
-            clean_ok = await self._invoke_connect_outcome("CLEAN", 0.0, False, "")
+            clean_ok = await self._await_shielded(
+                self._invoke_connect_outcome("CLEAN", 0.0, False, "")
+            )
             if not clean_ok:
                 self._hub_paused = True
                 self._pause_reason = "provider_restriction_uncertain"
@@ -1832,6 +1900,24 @@ class SignalRMarketHub:
             disconnect_code = "cancelled"
             disconnect_reason = "SignalR session cancelled"
             raise
+        except AuthBackoffError as exc:
+            disconnect_reason = self._redact(str(exc) or type(exc).__name__, token)
+            disconnect_code = "auth_backoff"
+            if exc.retry_after_sec > 0.0:
+                deadline = self._mono_clock() + exc.retry_after_sec
+                self._auth_backoff_until_mono = max(
+                    self._auth_backoff_until_mono or 0.0,
+                    deadline,
+                )
+            self._last_disconnect_code = disconnect_code
+            self._last_error = disconnect_reason
+            await self._emit(
+                SignalRErrorEvent(
+                    message=disconnect_reason,
+                    occurred_monotonic=self._mono_clock(),
+                )
+            )
+            raise
         except Exception as exc:
             disconnect_reason = self._redact(str(exc) or type(exc).__name__, token)
             is_429, retry_valid, retry_sec = _extract_http_429_retry_after(exc)
@@ -1841,11 +1927,29 @@ class SignalRMarketHub:
                     retry_after_sec=retry_sec,
                 )
                 disconnect_code = "rate_limited_paused" if paused_429 else "rate_limited"
-                hold_ok = await self._invoke_connect_outcome(
-                    "HOLD",
-                    float(math.ceil(cooldown_sec)),
-                    paused_429,
-                    disconnect_reason,
+                hold_reason = "rate_limited_paused" if paused_429 else "http_429_rate_limit"
+                hold_ok = await self._await_shielded(
+                    self._invoke_connect_outcome(
+                        "HOLD",
+                        float(math.ceil(cooldown_sec)),
+                        paused_429,
+                        hold_reason,
+                    )
+                )
+                if not hold_ok:
+                    self._hub_paused = True
+                    self._pause_reason = "provider_restriction_uncertain"
+                    disconnect_code = "provider_restriction_uncertain"
+                    will_reconnect_override = False
+            elif not handshake_confirmed and pending_committed:
+                disconnect_code = "connect_error"
+                hold_ok = await self._await_shielded(
+                    self._invoke_connect_outcome(
+                        "HOLD",
+                        0.0,
+                        False,
+                        disconnect_reason,
+                    )
                 )
                 if not hold_ok:
                     self._hub_paused = True
@@ -1854,17 +1958,6 @@ class SignalRMarketHub:
                     will_reconnect_override = False
             elif not handshake_confirmed:
                 disconnect_code = "connect_error"
-                hold_ok = await self._invoke_connect_outcome(
-                    "HOLD",
-                    0.0,
-                    False,
-                    disconnect_reason,
-                )
-                if not hold_ok:
-                    self._hub_paused = True
-                    self._pause_reason = "provider_restriction_uncertain"
-                    disconnect_code = "provider_restriction_uncertain"
-                    will_reconnect_override = False
             else:
                 disconnect_code = "transport_error"
 
@@ -1988,8 +2081,16 @@ class SignalRMarketHub:
                     break
 
                 cooldown_rem = self.cooldown_remaining_sec
-                if cooldown_rem > 0.0:
-                    wait_delay = cooldown_rem
+                auth_rem = (
+                    max(0.0, self._auth_backoff_until_mono - self._mono_clock())
+                    if self._auth_backoff_until_mono is not None
+                    else 0.0
+                )
+                if auth_rem <= 0.0:
+                    self._auth_backoff_until_mono = None
+                effective_cd = max(cooldown_rem, auth_rem)
+                if effective_cd > 0.0:
+                    wait_delay = effective_cd
                     if self._session_connected_and_subscribed:
                         delay = self._initial_delay
                 elif self._reconnect_now_event.is_set():

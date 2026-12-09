@@ -338,6 +338,7 @@ async def test_f03_reconnect_outage_overlapping_rest_reconciliation_and_watermar
         data_dir=tmp_path / "data",
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
         signalr_recovery_queue_maxsize=64,
         signalr_recovery_timeout_sec=5.0,
     )
@@ -1567,6 +1568,7 @@ async def test_f03_on_auth_connected_live_mode_switch_reconnects_and_recovers(
         data_dir=tmp_path / "data",
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -1758,6 +1760,7 @@ async def test_f03_token_provider_redaction_without_extra_secrets_provider(
     settings = Settings(
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.02,
+        signalr_replaced_reconnect_delay_sec=0.02,
     )
     hub = SignalRMarketHub(
         settings,
@@ -2222,6 +2225,7 @@ async def test_f03_subscribe_completion_error_prevents_live_and_triggers_reconne
         data_dir=tmp_path / "data",
         signalr_reconnect_initial_delay_sec=0.05,
         signalr_reconnect_max_delay_sec=0.08,
+        signalr_replaced_reconnect_delay_sec=0.08,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -2300,6 +2304,7 @@ async def test_f03_stalled_subscribe_send_hits_deadline_and_reconnects() -> None
         signalr_heartbeat_timeout_sec=0.05,
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.02,
+        signalr_replaced_reconnect_delay_sec=0.02,
     )
     hub = SignalRMarketHub(
         settings,
@@ -2621,6 +2626,7 @@ async def test_f03_missing_subscribe_completion_with_pings_times_out_without_liv
         signalr_heartbeat_timeout_sec=0.2,
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.04,
+        signalr_replaced_reconnect_delay_sec=0.04,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -4541,6 +4547,7 @@ async def test_f03_transient_jwt_refresh_failure_retries_and_recovers_to_live(
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.02,
+        signalr_replaced_reconnect_delay_sec=0.02,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -4830,6 +4837,7 @@ async def test_f03_rest_triggered_transient_jwt_refresh_failure_recovers_via_wat
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.02,
+        signalr_replaced_reconnect_delay_sec=0.02,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -10822,6 +10830,7 @@ async def test_f03_hub_emits_disconnected_before_blocking_ws_close(tmp_path: Pat
         signalr_enabled=True,
         signalr_reconnect_initial_delay_sec=0.5,
         signalr_reconnect_max_delay_sec=2.0,
+        signalr_replaced_reconnect_delay_sec=2.0,
     )
     sqlite = SqliteStore(tmp_path / "meta.db")
     sqlite.initialize()

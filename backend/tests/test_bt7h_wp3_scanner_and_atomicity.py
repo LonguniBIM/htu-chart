@@ -178,6 +178,7 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -902,6 +903,7 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.02,
         signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -1299,6 +1301,7 @@ async def test_wp3_scanner_disable_cleans_up_and_watchdog_recovers_auth_and_roll
         upstream_max_retries=0,
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.02,
+        signalr_replaced_reconnect_delay_sec=0.02,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -1643,6 +1646,7 @@ async def test_wp3_on_auth_connected_mode_switch_races_stop_on_empty_and_jwt_rot
         data_dir=tmp_path / "data",
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.03,
+        signalr_replaced_reconnect_delay_sec=0.03,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -1899,6 +1903,7 @@ async def test_wp3_bootstrap_15m_honest_readiness_under_defects_and_unaligned_pa
         data_dir=tmp_path / "data",
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.03,
+        signalr_replaced_reconnect_delay_sec=0.03,
     )
     mono_ref = [100.0]
     sqlite_store = SqliteStore(tmp_path / "meta.db")
@@ -2627,6 +2632,7 @@ async def test_wp3_watchdog_scanner_refresh_nonblocking_while_search_stalled(
         data_dir=tmp_path / "data",
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.03,
+        signalr_replaced_reconnect_delay_sec=0.03,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -2742,6 +2748,7 @@ async def test_wp3_scanner_disable_mid_recovery_does_not_strand_browser_contract
         data_dir=tmp_path / "data",
         signalr_reconnect_initial_delay_sec=0.01,
         signalr_reconnect_max_delay_sec=0.03,
+        signalr_replaced_reconnect_delay_sec=0.03,
     )
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
@@ -3005,6 +3012,7 @@ async def test_wp3_mode_switch_prunes_scanner_and_resets_mode_before_rest(
             data_dir=sub_dir / "data",
             signalr_reconnect_initial_delay_sec=0.01,
             signalr_reconnect_max_delay_sec=0.03,
+            signalr_replaced_reconnect_delay_sec=0.03,
         )
         sqlite_store = SqliteStore(sub_dir / "meta.db")
         sqlite_store.initialize()

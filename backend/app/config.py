@@ -399,16 +399,10 @@ class Settings(BaseSettings):
                 "signalr_reconnect_initial_delay_sec must be <= signalr_reconnect_max_delay_sec"
             )
 
-        if "signalr_replaced_reconnect_delay_sec" in self.model_fields_set:
-            if self.signalr_replaced_reconnect_delay_sec > self.signalr_reconnect_max_delay_sec:
-                raise ValueError(
-                    "signalr_replaced_reconnect_delay_sec must be <= "
-                    "signalr_reconnect_max_delay_sec"
-                )
-        else:
-            self.signalr_replaced_reconnect_delay_sec = min(
-                self.signalr_replaced_reconnect_delay_sec,
-                self.signalr_reconnect_max_delay_sec,
+        if self.signalr_replaced_reconnect_delay_sec > self.signalr_reconnect_max_delay_sec:
+            raise ValueError(
+                "signalr_replaced_reconnect_delay_sec must be <= "
+                "signalr_reconnect_max_delay_sec"
             )
 
         if self.signalr_429_cooldown_sec > self.signalr_429_max_cooldown_sec:
