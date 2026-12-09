@@ -687,6 +687,11 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
      */
     let resolveGet!: (res: Response) => void;
     const putPayloads: Array<Record<string, unknown>> = [];
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+    };
     const fetchMock = vi.fn<typeof fetch>((input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
@@ -746,8 +751,7 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         ),
       );
       await hydratePromise;
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
 
       const finalSettings = useChartSettingsStore.getState().settings;
       expect(useChartSettingsStore.getState().hydrated).toBe(true);
@@ -1334,6 +1338,11 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
      * or inability to override / reset back to indicator default (null).
      */
     const putPayloads: Array<Record<string, unknown>> = [];
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+    };
     let resolveInFlightGet!: (res: Response) => void;
     let getMode: "legacy" | "deferred" = "legacy";
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
@@ -1399,8 +1408,7 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         ),
       );
       await hydratePromise;
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
       expect(useChartSettingsStore.getState().trendMagicTableVisible).toBe(false);
       expect(useChartSettingsStore.getState().trendMagicTablePosition).toBe("bottom_right");
       expect(putPayloads.length).toBeGreaterThanOrEqual(1);
@@ -1461,8 +1469,7 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         fireEvent.change(selectReopened, { target: { value: "top_right" } });
         fireEvent.click(screen.getByRole("button", { name: "Ok" }));
       });
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
       expect(useChartSettingsStore.getState().trendMagicTablePosition).toBe("top_right");
       expect(putPayloads[putPayloads.length - 1]).toMatchObject({
         trend_magic_table_position: "top_right",
@@ -1488,8 +1495,7 @@ describe("chartSettingsStore, ChartContextMenu, ChartObjectTreePopover, ChartSet
         fireEvent.change(selectForReset, { target: { value: "default" } });
         fireEvent.click(screen.getByRole("button", { name: "Ok" }));
       });
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
       expect(useChartSettingsStore.getState().trendMagicTablePosition).toBeNull();
       expect(putPayloads[putPayloads.length - 1]).toMatchObject({
         trend_magic_table_position: null,
