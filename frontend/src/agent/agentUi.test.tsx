@@ -7805,15 +7805,6 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         bars: [makeBar(t0, 5000)],
       });
       fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
-      fetchAgentIndicatorsMock.mockResolvedValue({
-        workspace_id: "default",
-        pane_id: "pane-1",
-        context_revision: 1,
-        replay_cursor_time: null,
-        replay_cutoff_utc: null,
-        indicators: [],
-      });
-
       const tmInd: AgentActiveIndicator = {
         indicator_id: "tm-405",
         name: "TM 405",
@@ -7830,6 +7821,14 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         },
         outputs: { lines: [], markers: [], boxes: [] },
       };
+      fetchAgentIndicatorsMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 1,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        indicators: [tmInd],
+      });
       useAgentStore.setState({
         indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
         indicatorsByPane: { "pane-1": [tmInd] },
