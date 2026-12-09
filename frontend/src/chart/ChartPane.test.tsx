@@ -12324,4 +12324,153 @@ describe("ChartPane (F06, P1-R3-01, P1-R3-02)", () => {
 
     view.unmount();
   });
+
+  it("preserves pending tf_plan across an intermediate empty same-target resync pre-rAF", async () => {
+    /**
+     * Contract: When a TF switch applies tf_plan and a transient empty same-target resync ([])
+     * arrives before rAF settles, active tf_plan (with its candle endpoints and broadcastOnSettle)
+     * is preserved across the empty intermediate load and re-applied when bars recover pre-rAF.
+     * Defect caught: G4 P1-01/P2-01 (clearSeriesProgrammatically overwriting active tf_plan
+     * with clear_series on transient empty same-target resync).
+     */
+    let nextId = 1;
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextId++;
+        rafCallbacks.set(id, cb);
+        return id;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => {
+        rafCallbacks.delete(id);
+      }),
+    );
+    const flushRaf = () => {
+      const entries = Array.from(rafCallbacks.entries());
+      rafCallbacks.clear();
+      for (const [, cb] of entries) {
+        cb(16);
+      }
+    };
+
+    const baseTime = 1_700_000_000;
+    const bars135m = Array.from({ length: 30 }, (_, i) => makeBar(baseTime + i * 8100, 5000 + i));
+    const bars15m = Array.from({ length: 120 }, (_, i) => makeBar(baseTime + i * 900, 5000 + i));
+
+    fetchBarsMock
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars135m), timeframe: "135m" })
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" })
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", []), timeframe: "15m" })
+      .mockResolvedValueOnce({ ...makeBarsResponse("CON.F.US.MES.H26", bars15m), timeframe: "15m" });
+
+    const coordinator = new PaneFetchCoordinator();
+    const fakeWs = createFakeWsClient();
+    const syncController = new LayoutSyncController({
+      symbol: false,
+      interval: false,
+      crosshair: false,
+      time: false,
+      dateRange: true,
+    });
+    const peerPane = {
+      paneId: "pane-2",
+      applyCrosshairTime: vi.fn(),
+      applyLockedVerticalTime: vi.fn(),
+      applyVisibleTimeRange: vi.fn(),
+      centerOnTime: vi.fn(),
+    };
+    syncController.registerPane(peerPane);
+
+    const pane: PaneConfig = {
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      timeframe: "135m",
+      live_mode: false,
+      playback_mode: "live",
+    };
+
+    const view = render(
+      <ChartPane
+        pane={pane}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    flushRaf();
+    peerPane.applyVisibleTimeRange.mockClear();
+
+    getVisibleRangeMock.mockReturnValue({ from: bars135m[2]!.time, to: bars135m[6]!.time });
+    getVisibleLogicalRangeMock.mockReturnValue({ from: 2, to: 6 });
+    const settled15mRange = { from: bars15m[18]!.time, to: bars15m[54]!.time };
+    setVisibleLogicalRangeMock.mockImplementation(() => {
+      getVisibleRangeMock.mockReturnValue(settled15mRange);
+      getVisibleLogicalRangeMock.mockReturnValue({ from: 18, to: 54 });
+    });
+
+    view.rerender(
+      <ChartPane
+        pane={{ ...pane, timeframe: "15m" }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        isActive={true}
+        wsClient={fakeWs.client}
+        coordinator={coordinator}
+        syncController={syncController}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 18, to: 54 });
+
+    // Pre-rAF empty same-target resync must preserve active tf_plan instead of replacing with clear_series
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "empty-during-tf-plan",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Next populated same-target resync pre-rAF re-applies preserved tf_plan endpoints & settles once
+    fitContentMock.mockClear();
+    setVisibleLogicalRangeMock.mockClear();
+    act(() => {
+      fakeWs.emitResyncRequired({
+        type: "resync_required",
+        reason: "recovered-during-tf-plan",
+        contract_id: "CON.F.US.MES.H26",
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fitContentMock).not.toHaveBeenCalled();
+    expect(setVisibleLogicalRangeMock).toHaveBeenCalledWith({ from: 18, to: 54 });
+    expect(peerPane.applyVisibleTimeRange).not.toHaveBeenCalled();
+    flushRaf();
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledTimes(1);
+    expect(peerPane.applyVisibleTimeRange).toHaveBeenCalledWith(settled15mRange);
+
+    view.unmount();
+  });
 });

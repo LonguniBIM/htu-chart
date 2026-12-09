@@ -4408,8 +4408,11 @@ export function ChartPane({
         let computedReplayVisibleRange: { from: number; to: number } | null | undefined;
 
         if (visibleBars.length === 0) {
-          const preserveResetView = pendingActiveOp?.intent.kind === "reset_view";
-          clearSeriesProgrammatically(candles, volumes, true, preserveResetView);
+          const preserveActiveOp =
+            pendingActiveOp !== null &&
+            pendingActiveOp.intent.kind !== "initial_fit" &&
+            pendingActiveOp.intent.kind !== "clear_series";
+          clearSeriesProgrammatically(candles, volumes, true, preserveActiveOp);
           if (pendingRestoreRef.current !== null) {
             nextCoverageNote = formatTimeframeCoverageNote(
               "history_unavailable",
