@@ -15,7 +15,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from app.agent.sandbox import SandboxRunner, SandboxValidationError, validate_custom_code_static
 from app.config import Settings
@@ -23,6 +23,8 @@ from app.engine.bt7h import BT7HState, step_bt7h_state
 from app.engine.indicators import (
     Bt7hDetectionRule,
     RuleSpec,
+    TrendMagicDetectionRule,
+    TrendMagicMtfTimeframeInput,
     evaluate_rule_spec,
     validate_rule_spec,
 )
@@ -42,9 +44,12 @@ from app.engine.session_calendar import (
     assign_bucket_open_utc,
     bucket_bounds,
     bucket_open_utc,
+    first_bucket_open_at_or_after,
+    has_open_session_in_range,
     is_bar_closed,
     is_market_open,
     latest_closed_bucket_end_utc,
+    latest_tradable_closed_bucket_end_utc,
     normalize_timeframe,
     resolve_resample_source,
     timeframe_seconds,
@@ -387,16 +392,230 @@ def _coerce_box_timestamp(value: Any) -> int:
     return int(fval)
 
 
+_VALID_MTF_TABLE_STATUSES = frozenset(
+    {"ok", "warmup", "stale", "incomplete", "no_data", "corrupted"}
+)
+_VALID_MTF_TABLE_POSITIONS = frozenset({"top_right", "bottom_right"})
+
+
+def _is_strict_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _extract_pane_provenance(
+    pane: PaneState | Mapping[str, Any] | None,
+    contract_id: str | None,
+    cursor: int | None,
+    expected_cutoff_utc: int | None,
+) -> tuple[str | None, bool | None, str | None, int | None]:
+    expected_contract_id = contract_id
+    expected_live_mode: bool | None = None
+    expected_pane_tf: str | None = None
+    pane_root_symbol: str | None = None
+    if pane is not None:
+        if isinstance(pane, PaneState):
+            expected_live_mode = bool(pane.live_mode)
+            expected_pane_tf = normalize_timeframe(pane.timeframe)
+            pane_root_symbol = pane.root_symbol
+            if expected_contract_id is None:
+                expected_contract_id = pane.contract_id
+        else:
+            raw_live = pane.get("live_mode")
+            if isinstance(raw_live, bool):
+                expected_live_mode = raw_live
+            raw_tf = pane.get("timeframe")
+            if isinstance(raw_tf, str) and raw_tf.strip():
+                expected_pane_tf = normalize_timeframe(raw_tf)
+            raw_root = pane.get("root_symbol")
+            if isinstance(raw_root, str) and raw_root.strip():
+                pane_root_symbol = raw_root
+            if expected_contract_id is None:
+                raw_cid = pane.get("contract_id")
+                expected_contract_id = str(raw_cid) if raw_cid is not None else None
+
+    eff_cutoff = expected_cutoff_utc
+    if eff_cutoff is None and cursor is not None and expected_pane_tf is not None:
+        eff_cutoff = bucket_bounds(
+            cursor,
+            expected_pane_tf,
+            root_symbol=pane_root_symbol,
+        )[1]
+    return expected_contract_id, expected_live_mode, expected_pane_tf, eff_cutoff
+
+
+def _validate_and_copy_mtf_table(
+    table: Any,
+    *,
+    cursor: int | None,
+    expected_contract_id: str | None,
+    expected_live_mode: bool | None,
+    expected_pane_timeframe: str | None,
+    expected_cutoff_utc: int | None,
+) -> dict[str, Any] | None:
+    if not isinstance(table, Mapping):
+        return None
+    for key in ("id", "indicator_id", "kind", "contract_id", "pane_timeframe"):
+        if not _is_non_empty_str(table.get(key)):
+            return None
+    if table.get("position") not in _VALID_MTF_TABLE_POSITIONS:
+        return None
+    playback_mode = table.get("playback_mode")
+    if playback_mode not in {"live", "replay"}:
+        return None
+    live_mode = table.get("live_mode")
+    if not isinstance(live_mode, bool):
+        return None
+    try:
+        table_pane_tf = normalize_timeframe(str(table["pane_timeframe"]))
+    except ValueError:
+        return None
+
+    if expected_contract_id is not None and table["contract_id"] != expected_contract_id:
+        return None
+    if expected_live_mode is not None and live_mode is not expected_live_mode:
+        return None
+    if expected_pane_timeframe is not None and table_pane_tf != expected_pane_timeframe:
+        return None
+
+    replay_cursor_time = table.get("replay_cursor_time")
+    replay_cutoff_utc = table.get("replay_cutoff_utc")
+    as_of_time = table.get("as_of_time")
+    for ts_field in (replay_cursor_time, replay_cutoff_utc, as_of_time):
+        if ts_field is not None and not _is_strict_int(ts_field):
+            return None
+
+    if cursor is not None:
+        if expected_cutoff_utc is None or not _is_strict_int(expected_cutoff_utc):
+            return None
+        if playback_mode != "replay":
+            return None
+        if not _is_strict_int(replay_cursor_time) or replay_cursor_time != cursor:
+            return None
+        if not _is_strict_int(replay_cutoff_utc) or replay_cutoff_utc != expected_cutoff_utc:
+            return None
+        if not _is_strict_int(as_of_time) or as_of_time > expected_cutoff_utc:
+            return None
+    else:
+        if playback_mode != "live":
+            return None
+        if replay_cursor_time is not None or replay_cutoff_utc is not None:
+            return None
+
+    raw_rows = table.get("rows")
+    if not isinstance(raw_rows, (list, tuple)):
+        return None
+
+    copied_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if not isinstance(row, Mapping):
+            return None
+        raw_row_tf = row.get("timeframe")
+        if not _is_non_empty_str(raw_row_tf):
+            return None
+        try:
+            norm_row_tf = normalize_timeframe(str(raw_row_tf))
+        except ValueError:
+            return None
+        status = row.get("status")
+        if status not in _VALID_MTF_TABLE_STATUSES:
+            return None
+        is_forming = row.get("is_forming")
+        if not isinstance(is_forming, bool):
+            return None
+        if cursor is not None and is_forming is True:
+            return None
+
+        level = row.get("level")
+        is_bull = row.get("is_bull")
+        direction = row.get("direction")
+        bar_time = row.get("bar_time")
+        bar_close_time = row.get("bar_close_time")
+
+        if level is not None:
+            if isinstance(level, bool) or not isinstance(level, (int, float)):
+                return None
+            if not math.isfinite(float(level)):
+                return None
+            if not isinstance(is_bull, bool):
+                return None
+            expected_dir = "bull" if is_bull else "bear"
+            if direction != expected_dir:
+                return None
+            if not (_is_strict_int(bar_time) and _is_strict_int(bar_close_time)):
+                return None
+            if bar_time >= bar_close_time:
+                return None
+        else:
+            if is_bull is not None or direction is not None:
+                return None
+            if bar_time is not None or bar_close_time is not None:
+                if not (_is_strict_int(bar_time) and _is_strict_int(bar_close_time)):
+                    return None
+                if bar_time >= bar_close_time:
+                    return None
+
+        if cursor is not None and (bar_time is not None or bar_close_time is not None):
+            if expected_cutoff_utc is None or not _is_strict_int(expected_cutoff_utc):
+                return None
+            if not (_is_strict_int(bar_time) and _is_strict_int(bar_close_time)):
+                return None
+            if bar_time >= bar_close_time or bar_close_time > expected_cutoff_utc:
+                return None
+
+        row_copy = dict(row)
+        row_copy["timeframe"] = norm_row_tf
+        copied_rows.append(row_copy)
+
+    table_copy = dict(table)
+    table_copy["pane_timeframe"] = table_pane_tf
+    table_copy["rows"] = copied_rows
+    return table_copy
+
+
 def _filter_outputs_at_cursor(
     outputs: Mapping[str, Any],
     cursor: int | None,
+    *,
+    pane: PaneState | Mapping[str, Any] | None = None,
+    contract_id: str | None = None,
+    expected_cutoff_utc: int | None = None,
 ) -> dict[str, Any]:
+    exp_cid, exp_live, exp_pane_tf, eff_cutoff = _extract_pane_provenance(
+        pane,
+        contract_id,
+        cursor,
+        expected_cutoff_utc,
+    )
+
+    def _filter_tables(raw_tables: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_tables, (list, tuple)):
+            return []
+        valid: list[dict[str, Any]] = []
+        for tbl in raw_tables:
+            checked = _validate_and_copy_mtf_table(
+                tbl,
+                cursor=cursor,
+                expected_contract_id=exp_cid,
+                expected_live_mode=exp_live,
+                expected_pane_timeframe=exp_pane_tf,
+                expected_cutoff_utc=eff_cutoff,
+            )
+            if checked is not None:
+                valid.append(checked)
+        return valid
+
     if cursor is None:
         out: dict[str, Any] = {
             "lines": list(outputs.get("lines", [])),
             "markers": list(outputs.get("markers", [])),
             "boxes": list(outputs.get("boxes", [])),
         }
+        if "tables" in outputs:
+            out["tables"] = _filter_tables(outputs.get("tables"))
         if "history_truncated" in outputs:
             out["history_truncated"] = bool(outputs["history_truncated"])
         return out
@@ -444,6 +663,8 @@ def _filter_outputs_at_cursor(
         "markers": filtered_markers,
         "boxes": filtered_boxes,
     }
+    if "tables" in outputs:
+        out["tables"] = _filter_tables(outputs.get("tables"))
     if "history_truncated" in outputs:
         out["history_truncated"] = bool(outputs["history_truncated"])
     return out
@@ -1192,6 +1413,10 @@ class ChartContextService:
             return []
         result: list[dict[str, Any]] = []
         bars_cache: dict[tuple[str, Literal["on_bar_close", "intrabar"]], list[OHLCVBar]] = {}
+        mtf_load_cache: dict[
+            tuple[str, bool, str, int, int | None, bool, bool],
+            TrendMagicMtfTimeframeInput,
+        ] = {}
         bt7h_eval_cache: dict[str, tuple[list[OHLCVBar], BT7HState | None, bool]] = {}
         right_edge_cache: dict[
             tuple[str, Literal["on_bar_close", "intrabar"]],
@@ -1199,6 +1424,11 @@ class ChartContextService:
         ] = {}
         inst = get_instrument_spec(pane.root_symbol)
         pane_snapshot = pane.to_dict()
+        replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+            effective_cursor,
+            pane_timeframe=pane.timeframe,
+            root_symbol=pane.root_symbol,
+        )
 
         for rec in records:
             if not self._indicator_scope_matches(rec.scope_key, pane):
@@ -1265,6 +1495,54 @@ class ChartContextService:
                         history_truncated=history_truncated,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
+                elif isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule):
+                    cache_key = (eff_cid, rec.confirmation_timing)
+                    if cache_key not in bars_cache:
+                        bars_cache[cache_key] = await self._load_causal_bars_for_indicator(
+                            pane_snapshot=pane_snapshot,
+                            contract_id=eff_cid,
+                            effective_cursor=effective_cursor,
+                            confirmation_timing=rec.confirmation_timing,
+                            limit=None,
+                            resample_from=None,
+                        )
+                    tm_rule = rec.rule_spec.detection_rule
+                    mtf_inputs: dict[str, TrendMagicMtfTimeframeInput] | None = None
+                    horizon_utc = (
+                        replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+                    )
+                    if tm_rule.show_mtf_table:
+                        mtf_inputs = await self._load_trend_magic_mtf_inputs(
+                            rule=tm_rule,
+                            contract_id=eff_cid,
+                            root_symbol=pane.root_symbol,
+                            live_mode=pane.live_mode,
+                            replay_cutoff_utc=replay_cutoff_utc,
+                            cache=mtf_load_cache,
+                        )
+                    raw_eval = await asyncio.to_thread(
+                        evaluate_rule_spec,
+                        rec.rule_spec,
+                        bars_cache[cache_key],
+                        tick_size=inst.tick_size,
+                        live_mode=pane.live_mode,
+                        contract_id=eff_cid,
+                        root_symbol=pane.root_symbol,
+                        mtf_inputs=mtf_inputs,
+                        indicator_id=rec.indicator_id,
+                        pane_timeframe=pane.timeframe,
+                        playback_mode="replay" if effective_cursor is not None else "live",
+                        replay_cursor_time=effective_cursor,
+                        replay_cutoff_utc=replay_cutoff_utc,
+                        as_of_time=horizon_utc,
+                    )
+                    outputs = _filter_outputs_at_cursor(
+                        raw_eval,
+                        effective_cursor,
+                        pane=pane,
+                        contract_id=eff_cid,
+                        expected_cutoff_utc=replay_cutoff_utc,
+                    )
                 else:
                     cache_key = (eff_cid, rec.confirmation_timing)
                     if cache_key not in bars_cache:
@@ -1358,6 +1636,15 @@ class ChartContextService:
             }
             if rec.tier == "custom_code":
                 entry["computed_replay_cursor_time"] = eval_cursor
+            if rec.rule_spec is not None and isinstance(
+                rec.rule_spec.detection_rule, TrendMagicDetectionRule
+            ):
+                tm_rule = rec.rule_spec.detection_rule
+                entry["mtf_table_spec"] = {
+                    "eligible": bool(tm_rule.show_mtf_table),
+                    "default_position": tm_rule.mtf_table_position,
+                    "timeframes": list(tm_rule.mtf_timeframes),
+                }
             result.append(entry)
         return result
 
@@ -2875,6 +3162,243 @@ class ChartContextService:
             return max(candidates)
         return effective_cursor if effective_cursor is not None else 0
 
+    @staticmethod
+    def _resolve_replay_cutoff_utc(
+        effective_cursor: int | None,
+        *,
+        pane_timeframe: str,
+        root_symbol: str,
+    ) -> int | None:
+        if effective_cursor is None:
+            return None
+        return bucket_bounds(
+            effective_cursor,
+            pane_timeframe,
+            root_symbol=root_symbol,
+        )[1]
+
+    @staticmethod
+    def _compute_mtf_missing_bucket_count(
+        eligible_bars: Sequence[OHLCVBar],
+        *,
+        timeframe: str,
+        root_symbol: str,
+        expected_closed_end_utc: int | None,
+    ) -> int:
+        if not eligible_bars or expected_closed_end_utc is None:
+            return 0
+        norm_tf = normalize_timeframe(timeframe)
+        expected_opens: set[int] = set()
+        cur = first_bucket_open_at_or_after(eligible_bars[0].time, norm_tf)
+        while cur < expected_closed_end_utc:
+            b_open, b_end = bucket_bounds(cur, norm_tf, root_symbol=root_symbol)
+            if b_end > expected_closed_end_utc:
+                break
+            if has_open_session_in_range(b_open, b_end, root_symbol=root_symbol):
+                expected_opens.add(b_open)
+            if b_end <= cur:
+                break
+            cur = first_bucket_open_at_or_after(b_end, norm_tf)
+        return len(expected_opens - {bar.time for bar in eligible_bars})
+
+    async def _load_trend_magic_mtf_bars_for_tf(
+        self,
+        *,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        timeframe: str,
+        closed_limit: int,
+        replay_cutoff_utc: int | None,
+        require_complete_buckets: bool = True,
+        include_forming: bool = False,
+    ) -> TrendMagicMtfTimeframeInput:
+        del include_forming  # Phase 1 reads finalized closed bars; Phase 2 adds open_bar_provider.
+        norm_tf = normalize_timeframe(timeframe)
+        horizon_utc = (
+            replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+        )
+        expected_closed_end_utc = latest_tradable_closed_bucket_end_utc(
+            horizon_utc,
+            norm_tf,
+            root_symbol=root_symbol,
+        )
+        source_tf = resolve_resample_source(norm_tf)
+        target_key = StorageDatasetKey("topstepx", live_mode, contract_id, norm_tf)
+        eligible_bars: list[OHLCVBar] = []
+        has_resample_issues = False
+        used_source_key: StorageDatasetKey | None = None
+
+        if source_tf is None:
+            raw_target = await self._parquet_store.read_bars(
+                target_key,
+                start_ts=None,
+                end_ts=horizon_utc,
+                include_provisional=False,
+                limit=closed_limit + 4,
+            )
+            eligible_bars = [
+                bar
+                for bar in raw_target
+                if bar.is_closed
+                and bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)[1] <= horizon_utc
+            ][-closed_limit:]
+        else:
+            source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
+            src_sec = max(1, timeframe_seconds(source_tf))
+            dst_sec = max(1, timeframe_seconds(norm_tf))
+            source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
+            source_limit = (closed_limit + 4) * source_per_target
+            raw_source = await self._parquet_store.read_bars(
+                source_key,
+                start_ts=None,
+                end_ts=horizon_utc,
+                include_provisional=False,
+                limit=source_limit,
+            )
+            source_exists = bool(raw_source)
+            if not source_exists:
+                any_source = await self._parquet_store.read_bars(
+                    source_key,
+                    start_ts=None,
+                    end_ts=None,
+                    include_provisional=True,
+                    limit=1,
+                )
+                source_exists = bool(any_source)
+
+            if source_exists:
+                used_source_key = source_key
+                closed_source = [
+                    bar
+                    for bar in raw_source
+                    if bar.is_closed
+                    and bucket_bounds(bar.time, source_tf, root_symbol=root_symbol)[1]
+                    <= horizon_utc
+                ]
+                if closed_source:
+                    resampled, issues, _ = await asyncio.to_thread(
+                        _resample_source_bars_with_issues,
+                        closed_source,
+                        source_tf=source_tf,
+                        target_tf=norm_tf,
+                        root_symbol=root_symbol,
+                        include_provisional=False,
+                        effective_cursor=horizon_utc if replay_cutoff_utc is not None else None,
+                        now_utc=horizon_utc,
+                        require_complete_buckets=require_complete_buckets,
+                        causal_closed_bounds=True,
+                    )
+                    has_resample_issues = bool(issues)
+                    eligible_bars = [
+                        bar
+                        for bar in resampled
+                        if bar.is_closed
+                        and bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)[1]
+                        <= horizon_utc
+                    ][-closed_limit:]
+            else:
+                raw_target = await self._parquet_store.read_bars(
+                    target_key,
+                    start_ts=None,
+                    end_ts=horizon_utc,
+                    include_provisional=False,
+                    limit=closed_limit + 4,
+                )
+                eligible_bars = [
+                    bar
+                    for bar in raw_target
+                    if bar.is_closed
+                    and bucket_bounds(bar.time, norm_tf, root_symbol=root_symbol)[1]
+                    <= horizon_utc
+                ][-closed_limit:]
+
+        q_start = eligible_bars[0].time if len(eligible_bars) >= closed_limit else 0
+        q_target = await self._compute_quality_metadata(
+            key=target_key,
+            start_ts=q_start,
+            end_ts=horizon_utc,
+            half_open=True,
+        )
+        corrupted = has_resample_issues or bool(q_target["has_corrupted_coverage"])
+        if used_source_key is not None and not corrupted:
+            q_source = await self._compute_quality_metadata(
+                key=used_source_key,
+                start_ts=q_start,
+                end_ts=horizon_utc,
+                half_open=True,
+            )
+            corrupted = bool(q_source["has_corrupted_coverage"])
+
+        missing_bucket_count = (
+            0
+            if corrupted
+            else self._compute_mtf_missing_bucket_count(
+                eligible_bars,
+                timeframe=norm_tf,
+                root_symbol=root_symbol,
+                expected_closed_end_utc=expected_closed_end_utc,
+            )
+        )
+        return TrendMagicMtfTimeframeInput(
+            timeframe=norm_tf,
+            closed_bars=eligible_bars,
+            forming_bar=None,
+            expected_closed_end_utc=expected_closed_end_utc,
+            missing_bucket_count=missing_bucket_count,
+            corrupted=corrupted,
+            root_symbol=root_symbol,
+        )
+
+    async def _load_trend_magic_mtf_inputs(
+        self,
+        *,
+        rule: TrendMagicDetectionRule,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        replay_cutoff_utc: int | None,
+        cache: (
+            dict[tuple[str, bool, str, int, int | None, bool, bool], TrendMagicMtfTimeframeInput]
+            | None
+        ) = None,
+    ) -> dict[str, TrendMagicMtfTimeframeInput]:
+        closed_limit = min(
+            self._settings.agent_sandbox_max_bars,
+            max(_DEFAULT_BAR_LIMIT, max(rule.cci_period, rule.atr_period) + 200),
+        )
+        require_complete_buckets = True
+        include_forming = False
+        mtf_inputs: dict[str, TrendMagicMtfTimeframeInput] = {}
+        for raw_tf in rule.mtf_timeframes:
+            norm_tf = normalize_timeframe(raw_tf)
+            cache_key = (
+                contract_id,
+                live_mode,
+                norm_tf,
+                closed_limit,
+                replay_cutoff_utc,
+                require_complete_buckets,
+                include_forming,
+            )
+            if cache is not None and cache_key in cache:
+                mtf_inputs[norm_tf] = cache[cache_key]
+                continue
+            loaded = await self._load_trend_magic_mtf_bars_for_tf(
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+                live_mode=live_mode,
+                timeframe=norm_tf,
+                closed_limit=closed_limit,
+                replay_cutoff_utc=replay_cutoff_utc,
+                require_complete_buckets=require_complete_buckets,
+                include_forming=include_forming,
+            )
+            if cache is not None:
+                cache[cache_key] = loaded
+            mtf_inputs[norm_tf] = loaded
+        return mtf_inputs
+
     async def _evaluate_rule_spec_for_pane(
         self,
         *,
@@ -2885,6 +3409,7 @@ class ChartContextService:
         confirmation_timing: Literal["on_bar_close", "intrabar"],
         limit: int | None,
         resample_from: str | None,
+        indicator_id: str | None = None,
     ) -> tuple[dict[str, Any], int]:
         inst = get_instrument_spec(pane_snapshot["root_symbol"])
         if isinstance(parsed.detection_rule, Bt7hDetectionRule):
@@ -2938,6 +3463,48 @@ class ChartContextService:
             limit=limit,
             resample_from=resample_from,
         )
+        if isinstance(parsed.detection_rule, TrendMagicDetectionRule):
+            tm_rule = parsed.detection_rule
+            pane_tf = str(pane_snapshot["timeframe"])
+            root_symbol = str(pane_snapshot["root_symbol"])
+            live_mode = bool(pane_snapshot["live_mode"])
+            replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+                effective_cursor,
+                pane_timeframe=pane_tf,
+                root_symbol=root_symbol,
+            )
+            horizon_utc = (
+                replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+            )
+            mtf_inputs = (
+                await self._load_trend_magic_mtf_inputs(
+                    rule=tm_rule,
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    replay_cutoff_utc=replay_cutoff_utc,
+                )
+                if tm_rule.show_mtf_table
+                else None
+            )
+            raw_outputs = await asyncio.to_thread(
+                evaluate_rule_spec,
+                parsed,
+                bars,
+                tick_size=inst.tick_size,
+                live_mode=live_mode,
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+                mtf_inputs=mtf_inputs,
+                indicator_id=indicator_id,
+                pane_timeframe=pane_tf,
+                playback_mode="replay" if effective_cursor is not None else "live",
+                replay_cursor_time=effective_cursor,
+                replay_cutoff_utc=replay_cutoff_utc,
+                as_of_time=horizon_utc,
+            )
+            return raw_outputs, len(bars)
+
         raw_outputs = await asyncio.to_thread(
             evaluate_rule_spec,
             parsed,
@@ -3041,7 +3608,18 @@ class ChartContextService:
             raw_outputs["drawing_candidates"] = []
             evaluated_bar_count = len(bars)
 
-        filtered = _filter_outputs_at_cursor(raw_outputs, eff_cursor)
+        replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+            eff_cursor,
+            pane_timeframe=str(pane_snapshot["timeframe"]),
+            root_symbol=str(pane_snapshot["root_symbol"]),
+        )
+        filtered = _filter_outputs_at_cursor(
+            raw_outputs,
+            eff_cursor,
+            pane=pane_snapshot,
+            contract_id=eff_contract,
+            expected_cutoff_utc=replay_cutoff_utc,
+        )
         preview_token = f"prev-{uuid.uuid4().hex[:16]}"
         async with self._workspace_lock(norm_ws):
             ws = await self._ensure_workspace(norm_ws)
@@ -3077,11 +3655,14 @@ class ChartContextService:
             "timeframe": pane_snapshot["timeframe"],
             "bar_count": evaluated_bar_count,
             "replay_cursor_time": eff_cursor,
+            "replay_cutoff_utc": replay_cutoff_utc,
             "lines": filtered["lines"],
             "markers": filtered["markers"],
             "boxes": filtered["boxes"],
             "drawing_candidates": list(raw_outputs.get("drawing_candidates", [])),
         }
+        if "tables" in filtered:
+            preview_resp["tables"] = filtered["tables"]
         if "history_truncated" in filtered:
             preview_resp["history_truncated"] = filtered["history_truncated"]
         return preview_resp
@@ -3157,6 +3738,18 @@ class ChartContextService:
                 f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id for apply_indicator"
             )
 
+        raw_ind_id = (
+            indicator_id
+            or (parsed.indicator_id if parsed is not None else None)
+            or f"ind-{computed_digest[:12]}"
+        )
+        eff_ind_id = _validate_identifier(raw_ind_id, _INDICATOR_ID_RE, "indicator_id")
+        replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+            eff_cursor,
+            pane_timeframe=str(pane_snapshot["timeframe"]),
+            root_symbol=str(pane_snapshot["root_symbol"]),
+        )
+
         if tier == "rule_spec":
             if parsed is None:
                 raise ValueError("rule_spec is required when tier='rule_spec'")
@@ -3168,6 +3761,7 @@ class ChartContextService:
                 confirmation_timing=eff_timing,
                 limit=limit,
                 resample_from=resample_from,
+                indicator_id=eff_ind_id,
             )
             if parsed.mode == "one_off_draw":
                 if expected_revision is None:
@@ -3204,6 +3798,7 @@ class ChartContextService:
                         "tier": tier,
                         "spec_digest": computed_digest,
                         "pane_id": pane_snapshot["pane_id"],
+                        "replay_cutoff_utc": replay_cutoff_utc,
                         "affected_ids": [],
                         "scope_revision": scope["scope_revision"],
                         "drawings": drawings,
@@ -3238,6 +3833,7 @@ class ChartContextService:
                     "tier": tier,
                     "spec_digest": computed_digest,
                     "pane_id": pane_snapshot["pane_id"],
+                    "replay_cutoff_utc": replay_cutoff_utc,
                     "affected_ids": cmd_res["affected_ids"],
                     "scope_revision": cmd_res["scope_revision"],
                     "deduplicated": cmd_res["deduplicated"],
@@ -3263,13 +3859,13 @@ class ChartContextService:
                 max_allowed_time=eff_cursor,
             )
 
-        filtered = _filter_outputs_at_cursor(raw_outputs, eff_cursor)
-        raw_ind_id = (
-            indicator_id
-            or (parsed.indicator_id if parsed is not None else None)
-            or f"ind-{computed_digest[:12]}"
+        filtered = _filter_outputs_at_cursor(
+            raw_outputs,
+            eff_cursor,
+            pane=pane_snapshot,
+            contract_id=eff_contract,
+            expected_cutoff_utc=replay_cutoff_utc,
         )
-        eff_ind_id = _validate_identifier(raw_ind_id, _INDICATOR_ID_RE, "indicator_id")
         eff_name = (
             name.strip()
             if isinstance(name, str) and name.strip()
@@ -3366,6 +3962,7 @@ class ChartContextService:
             "pane_id": pane_snapshot["pane_id"],
             "context_revision": context_rev,
             "replay_cursor_time": eff_cursor,
+            "replay_cutoff_utc": replay_cutoff_utc,
             "outputs": filtered,
         }
 
@@ -3439,11 +4036,17 @@ class ChartContextService:
                 effective_cursor=eff_cursor,
                 show_closed_bt7h=show_closed_bt7h,
             )
+            replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+                eff_cursor,
+                pane_timeframe=pane.timeframe,
+                root_symbol=pane.root_symbol,
+            )
             return {
                 "workspace_id": norm_ws,
                 "pane_id": pane.pane_id,
                 "context_revision": ws.context_revision,
                 "replay_cursor_time": eff_cursor,
+                "replay_cutoff_utc": replay_cutoff_utc,
                 "indicators": indicators,
             }
 

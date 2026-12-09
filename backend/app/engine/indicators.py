@@ -28,7 +28,12 @@ from app.engine.bt7h import (
     compute_bt7h_zones,
 )
 from app.engine.ohlcv import OHLCVBar
-from app.engine.session_calendar import vwap_session_open_utc
+from app.engine.session_calendar import (
+    bucket_bounds,
+    normalize_timeframe,
+    timeframe_seconds,
+    vwap_session_open_utc,
+)
 
 
 @dataclass(frozen=True)
@@ -408,6 +413,264 @@ def trend_magic(
         if point is not None:
             points.append(point)
     return points
+
+
+TrendMagicMtfRowStatus = Literal[
+    "ok",
+    "warmup",
+    "stale",
+    "incomplete",
+    "no_data",
+    "corrupted",
+]
+
+
+@dataclass(frozen=True)
+class TrendMagicMtfTimeframeInput:
+    """Per-timeframe causal bars and calendar/quality metadata for Trend Magic MTF table."""
+
+    timeframe: str
+    closed_bars: Sequence[OHLCVBar] = ()
+    forming_bar: OHLCVBar | None = None
+    expected_closed_end_utc: int | None = None
+    missing_bucket_count: int = 0
+    corrupted: bool = False
+    root_symbol: str | None = None
+
+
+def _coerce_mtf_tf_input(
+    tf_key: str | None,
+    raw: TrendMagicMtfTimeframeInput | Mapping[str, Any],
+) -> TrendMagicMtfTimeframeInput:
+    if isinstance(raw, TrendMagicMtfTimeframeInput):
+        norm_tf = normalize_timeframe(raw.timeframe)
+        if tf_key is not None and normalize_timeframe(tf_key) != norm_tf:
+            raise ValueError(
+                f"Mismatched MTF input key {tf_key!r} for timeframe {raw.timeframe!r}"
+            )
+        return raw
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            "MTF timeframe input must be TrendMagicMtfTimeframeInput or mapping, "
+            f"got {type(raw).__name__}"
+        )
+    raw_tf = raw.get("timeframe", tf_key)
+    if raw_tf is None:
+        raise ValueError("MTF timeframe input requires 'timeframe'")
+    return TrendMagicMtfTimeframeInput(
+        timeframe=normalize_timeframe(str(raw_tf)),
+        closed_bars=raw.get("closed_bars", ()),
+        forming_bar=raw.get("forming_bar"),
+        expected_closed_end_utc=raw.get("expected_closed_end_utc"),
+        missing_bucket_count=int(raw.get("missing_bucket_count", 0)),
+        corrupted=bool(raw.get("corrupted", False)),
+        root_symbol=raw.get("root_symbol"),
+    )
+
+
+def _compute_trend_magic_mtf_row(
+    rule: TrendMagicDetectionRule,
+    item: TrendMagicMtfTimeframeInput,
+    *,
+    default_root_symbol: str | None,
+) -> dict[str, Any]:
+    tf = normalize_timeframe(item.timeframe)
+    if (
+        isinstance(item.missing_bucket_count, bool)
+        or not isinstance(item.missing_bucket_count, int)
+        or item.missing_bucket_count < 0
+    ):
+        raise ValueError(
+            f"missing_bucket_count must be an integer >= 0, got {item.missing_bucket_count!r}"
+        )
+    if item.expected_closed_end_utc is not None and (
+        isinstance(item.expected_closed_end_utc, bool)
+        or not isinstance(item.expected_closed_end_utc, int)
+    ):
+        raise ValueError(
+            "expected_closed_end_utc must be an integer or None, "
+            f"got {item.expected_closed_end_utc!r}"
+        )
+
+    if item.corrupted:
+        return {
+            "timeframe": tf,
+            "level": None,
+            "is_bull": None,
+            "direction": None,
+            "bar_time": None,
+            "bar_close_time": None,
+            "is_forming": False,
+            "status": "corrupted",
+        }
+
+    closed_bars = [bar for bar in item.closed_bars if bar.is_closed]
+    forming_bar = item.forming_bar
+    if forming_bar is not None:
+        _validate_eval_bar(forming_bar, label="forming_bar")
+
+    eligible_bar_count = len(closed_bars) + (1 if forming_bar is not None else 0)
+    if eligible_bar_count == 0:
+        return {
+            "timeframe": tf,
+            "level": None,
+            "is_bull": None,
+            "direction": None,
+            "bar_time": None,
+            "bar_close_time": None,
+            "is_forming": False,
+            "status": "no_data",
+        }
+
+    row_root = item.root_symbol if item.root_symbol is not None else default_root_symbol
+    committed_state: TrendMagicState | None = None
+    last_closed_point: TrendMagicPoint | None = None
+    for bar in closed_bars:
+        committed_state, pt = step_trend_magic(
+            committed_state,
+            bar,
+            cci_period=rule.cci_period,
+            atr_period=rule.atr_period,
+            atr_multiplier=rule.atr_multiplier,
+            use_typical_price=rule.use_typical_price,
+            atr_smoothing=rule.atr_smoothing,
+            reset_on_flip=rule.reset_on_flip,
+        )
+        if pt is not None:
+            last_closed_point = pt
+
+    is_forming = forming_bar is not None
+    if forming_bar is not None:
+        _, display_point = step_trend_magic(
+            committed_state,
+            forming_bar,
+            cci_period=rule.cci_period,
+            atr_period=rule.atr_period,
+            atr_multiplier=rule.atr_multiplier,
+            use_typical_price=rule.use_typical_price,
+            atr_smoothing=rule.atr_smoothing,
+            reset_on_flip=rule.reset_on_flip,
+        )
+        display_bar = forming_bar
+    else:
+        display_point = last_closed_point
+        display_bar = closed_bars[-1]
+
+    _, bar_close_time = bucket_bounds(display_bar.time, tf, root_symbol=row_root)
+    last_closed_close_utc = (
+        bucket_bounds(closed_bars[-1].time, tf, root_symbol=row_root)[1]
+        if closed_bars
+        else None
+    )
+
+    warmup_needed = max(rule.cci_period, rule.atr_period)
+    if eligible_bar_count < warmup_needed or display_point is None:
+        return {
+            "timeframe": tf,
+            "level": None,
+            "is_bull": None,
+            "direction": None,
+            "bar_time": display_bar.time,
+            "bar_close_time": bar_close_time,
+            "is_forming": is_forming,
+            "status": "warmup",
+        }
+
+    status: TrendMagicMtfRowStatus
+    if item.expected_closed_end_utc is not None and (
+        last_closed_close_utc is None or last_closed_close_utc < item.expected_closed_end_utc
+    ):
+        status = "stale"
+    elif item.missing_bucket_count > 0:
+        status = "incomplete"
+    else:
+        status = "ok"
+
+    return {
+        "timeframe": tf,
+        "level": display_point.value,
+        "is_bull": display_point.is_bull,
+        "direction": "bull" if display_point.is_bull else "bear",
+        "bar_time": display_bar.time,
+        "bar_close_time": bar_close_time,
+        "is_forming": is_forming,
+        "status": status,
+    }
+
+
+def compute_trend_magic_mtf_table(
+    rule: TrendMagicDetectionRule,
+    tf_inputs: (
+        Mapping[str, TrendMagicMtfTimeframeInput | Mapping[str, Any]]
+        | Sequence[TrendMagicMtfTimeframeInput | Mapping[str, Any]]
+    ),
+    *,
+    indicator_id: str | None = None,
+    playback_mode: Literal["live", "replay"] | None = None,
+    contract_id: str = "",
+    live_mode: bool = False,
+    pane_timeframe: str = "5m",
+    replay_cursor_time: int | None = None,
+    replay_cutoff_utc: int | None = None,
+    as_of_time: int | None = None,
+    root_symbol: str | None = None,
+) -> dict[str, Any]:
+    """Compute an AgentIndicatorTable ('trend_magic_mtf') from per-TF causal bars."""
+    if not isinstance(rule, TrendMagicDetectionRule):
+        raise ValueError("rule must be a TrendMagicDetectionRule")
+
+    by_tf: dict[str, TrendMagicMtfTimeframeInput] = {}
+    if isinstance(tf_inputs, Mapping):
+        for raw_key, raw_item in tf_inputs.items():
+            coerced = _coerce_mtf_tf_input(str(raw_key), raw_item)
+            by_tf[normalize_timeframe(coerced.timeframe)] = coerced
+    else:
+        for raw_item in tf_inputs:
+            coerced = _coerce_mtf_tf_input(None, raw_item)
+            by_tf[normalize_timeframe(coerced.timeframe)] = coerced
+
+    rows: list[dict[str, Any]] = []
+    for tf in rule.mtf_timeframes:
+        norm_tf = normalize_timeframe(tf)
+        item = by_tf.get(norm_tf) or TrendMagicMtfTimeframeInput(timeframe=norm_tf)
+        rows.append(
+            _compute_trend_magic_mtf_row(
+                rule,
+                item,
+                default_root_symbol=root_symbol,
+            )
+        )
+
+    eff_base_id = (
+        indicator_id.strip()
+        if isinstance(indicator_id, str) and indicator_id.strip()
+        else f"trend-magic-{rule.cci_period}-{rule.atr_period}"
+    )
+    eff_playback: Literal["live", "replay"] = (
+        playback_mode
+        if playback_mode is not None
+        else ("replay" if replay_cursor_time is not None else "live")
+    )
+    eff_as_of_time = as_of_time
+    if eff_as_of_time is None and eff_playback == "replay":
+        eff_as_of_time = (
+            replay_cutoff_utc if replay_cutoff_utc is not None else replay_cursor_time
+        )
+
+    return {
+        "id": f"{eff_base_id}-mtf-table",
+        "indicator_id": eff_base_id,
+        "kind": "trend_magic_mtf",
+        "position": rule.mtf_table_position,
+        "playback_mode": eff_playback,
+        "contract_id": contract_id,
+        "live_mode": bool(live_mode),
+        "pane_timeframe": normalize_timeframe(pane_timeframe),
+        "replay_cursor_time": replay_cursor_time,
+        "replay_cutoff_utc": replay_cutoff_utc,
+        "as_of_time": eff_as_of_time,
+        "rows": rows,
+    }
 
 
 def _validate_fvg_thresholds(min_gap_ticks: float, tick_size: float) -> float:
@@ -833,6 +1096,9 @@ _TREND_MAGIC_CAMEL_ALIASES: tuple[tuple[str, str], ...] = (
     ("resetOnFlip", "reset_on_flip"),
     ("bullColor", "bull_color"),
     ("bearColor", "bear_color"),
+    ("showMtfTable", "show_mtf_table"),
+    ("mtfTablePosition", "mtf_table_position"),
+    ("mtfTimeframes", "mtf_timeframes"),
 )
 
 
@@ -851,6 +1117,9 @@ class TrendMagicDetectionRule(BaseModel):
     reset_on_flip: StrictBool = False
     bull_color: str | None = "#2962ff"
     bear_color: str | None = "#ef5350"
+    show_mtf_table: StrictBool = True
+    mtf_table_position: Literal["top_right", "bottom_right"] = "top_right"
+    mtf_timeframes: list[str] = Field(default_factory=lambda: ["405m", "135m", "45m", "15m"])
 
     @model_validator(mode="before")
     @classmethod
@@ -887,6 +1156,27 @@ class TrendMagicDetectionRule(BaseModel):
     @classmethod
     def _check_bear_color(cls, value: Any) -> str | None:
         return _validate_optional_color(value, "bear_color")
+
+    @field_validator("mtf_timeframes", mode="before")
+    @classmethod
+    def _check_mtf_timeframes(cls, value: Any) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("mtf_timeframes must be a list of timeframe strings")
+        if not (1 <= len(value) <= 8):
+            raise ValueError("mtf_timeframes must contain between 1 and 8 timeframes")
+        normalized: list[str] = []
+        seen_seconds: dict[int, str] = {}
+        for item in value:
+            tf = normalize_timeframe(item)
+            sec = timeframe_seconds(tf)
+            if sec in seen_seconds:
+                raise ValueError(
+                    f"Duplicate mtf_timeframes duration: {item!r} ({tf}) has the same "
+                    f"duration ({sec}s) as {seen_seconds[sec]!r}"
+                )
+            seen_seconds[sec] = tf
+            normalized.append(tf)
+        return normalized
 
 
 class Bt7hDetectionRule(BaseModel):
@@ -1137,6 +1427,18 @@ def evaluate_rule_spec(
     root_symbol: str | None = None,
     initial_state: BT7HState | None = None,
     history_truncated: bool = False,
+    mtf_table: Mapping[str, Any] | None = None,
+    mtf_inputs: (
+        Mapping[str, TrendMagicMtfTimeframeInput | Mapping[str, Any]]
+        | Sequence[TrendMagicMtfTimeframeInput | Mapping[str, Any]]
+        | None
+    ) = None,
+    indicator_id: str | None = None,
+    pane_timeframe: str | None = None,
+    playback_mode: Literal["live", "replay"] | None = None,
+    replay_cursor_time: int | None = None,
+    replay_cutoff_utc: int | None = None,
+    as_of_time: int | None = None,
 ) -> dict[str, Any]:
     """Deterministically evaluate a Tier 1 RuleSpec over causal OHLCV bars (F08, R05)."""
     resolved = spec if isinstance(spec, RuleSpec) else validate_rule_spec(spec)
@@ -1150,9 +1452,17 @@ def evaluate_rule_spec(
         if resolved.confirmation_timing == "on_bar_close"
         else list(bars)
     )
+    has_tm_mtf_payload = (
+        isinstance(resolved.detection_rule, TrendMagicDetectionRule)
+        and resolved.detection_rule.show_mtf_table
+        and (mtf_table is not None or mtf_inputs is not None)
+    )
     if not eval_bars and not (
-        isinstance(resolved.detection_rule, Bt7hDetectionRule)
-        and (htf_bars is not None or initial_state is not None)
+        (
+            isinstance(resolved.detection_rule, Bt7hDetectionRule)
+            and (htf_bars is not None or initial_state is not None)
+        )
+        or has_tm_mtf_payload
     ):
         return {"lines": [], "markers": [], "boxes": [], "drawing_candidates": []}
 
@@ -1555,72 +1865,105 @@ def evaluate_rule_spec(
         )
 
     elif isinstance(rule, TrendMagicDetectionRule):
-        tm_points = trend_magic(
-            eval_bars,
-            cci_period=rule.cci_period,
-            atr_period=rule.atr_period,
-            atr_multiplier=rule.atr_multiplier,
-            use_typical_price=rule.use_typical_price,
-            atr_smoothing=rule.atr_smoothing,
-            reset_on_flip=rule.reset_on_flip,
+        tm_points = (
+            trend_magic(
+                eval_bars,
+                cci_period=rule.cci_period,
+                atr_period=rule.atr_period,
+                atr_multiplier=rule.atr_multiplier,
+                use_typical_price=rule.use_typical_price,
+                atr_smoothing=rule.atr_smoothing,
+                reset_on_flip=rule.reset_on_flip,
+            )
+            if eval_bars
+            else []
         )
         bull_color = rule.bull_color or str(resolved.style.get("bull_color") or "#2962ff")
         bear_color = rule.bear_color or str(resolved.style.get("bear_color") or "#ef5350")
         base_id = resolved.indicator_id or f"trend-magic-{rule.cci_period}-{rule.atr_period}"
-        if not rule.disconnect_on_flip:
-            tail_color = (
-                (bull_color if tm_points[-1].is_bull else bear_color)
-                if tm_points
-                else bull_color
-            )
-            lines.append(
-                {
-                    "id": base_id,
-                    "name": resolved.name,
-                    "kind": "trend_magic",
-                    "pane": "main",
-                    "color": tail_color,
-                    "points": [
-                        {
-                            "time": pt.time,
-                            "value": pt.value,
-                            "color": bull_color if pt.is_bull else bear_color,
-                        }
-                        for pt in tm_points
-                    ],
-                }
-            )
-        else:
-            lines.append(
-                {
-                    "id": f"{base_id}-bull",
-                    "name": f"{resolved.name} (Bull)",
-                    "kind": "trend_magic",
-                    "pane": "main",
-                    "color": bull_color,
-                    "points": [
-                        {"time": pt.time, "value": pt.value}
-                        if pt.is_bull
-                        else {"time": pt.time, "value": None}
-                        for pt in tm_points
-                    ],
-                }
-            )
-            lines.append(
-                {
-                    "id": f"{base_id}-bear",
-                    "name": f"{resolved.name} (Bear)",
-                    "kind": "trend_magic",
-                    "pane": "main",
-                    "color": bear_color,
-                    "points": [
-                        {"time": pt.time, "value": pt.value}
-                        if not pt.is_bull
-                        else {"time": pt.time, "value": None}
-                        for pt in tm_points
-                    ],
-                }
-            )
+        if eval_bars:
+            if not rule.disconnect_on_flip:
+                tail_color = (
+                    (bull_color if tm_points[-1].is_bull else bear_color)
+                    if tm_points
+                    else bull_color
+                )
+                lines.append(
+                    {
+                        "id": base_id,
+                        "name": resolved.name,
+                        "kind": "trend_magic",
+                        "pane": "main",
+                        "color": tail_color,
+                        "points": [
+                            {
+                                "time": pt.time,
+                                "value": pt.value,
+                                "color": bull_color if pt.is_bull else bear_color,
+                            }
+                            for pt in tm_points
+                        ],
+                    }
+                )
+            else:
+                lines.append(
+                    {
+                        "id": f"{base_id}-bull",
+                        "name": f"{resolved.name} (Bull)",
+                        "kind": "trend_magic",
+                        "pane": "main",
+                        "color": bull_color,
+                        "points": [
+                            {"time": pt.time, "value": pt.value}
+                            if pt.is_bull
+                            else {"time": pt.time, "value": None}
+                            for pt in tm_points
+                        ],
+                    }
+                )
+                lines.append(
+                    {
+                        "id": f"{base_id}-bear",
+                        "name": f"{resolved.name} (Bear)",
+                        "kind": "trend_magic",
+                        "pane": "main",
+                        "color": bear_color,
+                        "points": [
+                            {"time": pt.time, "value": pt.value}
+                            if not pt.is_bull
+                            else {"time": pt.time, "value": None}
+                            for pt in tm_points
+                        ],
+                    }
+                )
+
+        resolved_table: dict[str, Any] | None = None
+        if rule.show_mtf_table:
+            if mtf_table is not None:
+                resolved_table = dict(mtf_table)
+            elif mtf_inputs is not None:
+                resolved_table = compute_trend_magic_mtf_table(
+                    rule,
+                    mtf_inputs,
+                    indicator_id=indicator_id or base_id,
+                    playback_mode=playback_mode,
+                    contract_id=contract_id,
+                    live_mode=live_mode,
+                    pane_timeframe=pane_timeframe or "5m",
+                    replay_cursor_time=replay_cursor_time,
+                    replay_cutoff_utc=replay_cutoff_utc,
+                    as_of_time=as_of_time,
+                    root_symbol=root_symbol,
+                )
+        out_tm: dict[str, Any] = {
+            "lines": lines,
+            "markers": markers,
+            "boxes": boxes,
+            "drawing_candidates": drawing_candidates,
+        }
+        if resolved_table is not None:
+            out_tm["tables"] = [resolved_table]
+        return out_tm
 
     elif isinstance(rule, Bt7hDetectionRule):
         eff_truncated = bool(

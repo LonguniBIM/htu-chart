@@ -535,3 +535,47 @@ def latest_closed_bucket_end_utc(
     ):
         return schedule.close_utc
     return start
+
+
+def latest_tradable_closed_bucket_end_utc(
+    horizon_utc: int,
+    timeframe: str,
+    *,
+    root_symbol: str | None = None,
+    holiday_overrides: Mapping[date, HolidaySpec] | None = None,
+    max_lookback_days: int = 14,
+) -> int | None:
+    """Return the latest closed bucket end <= horizon_utc covering >=1s of open session."""
+    if isinstance(horizon_utc, bool) or not isinstance(horizon_utc, int):
+        raise ValueError(f"horizon_utc must be an integer, got {horizon_utc!r}")
+    if (
+        isinstance(max_lookback_days, bool)
+        or not isinstance(max_lookback_days, int)
+        or max_lookback_days < 1
+    ):
+        raise ValueError(
+            f"max_lookback_days must be an integer >= 1, got {max_lookback_days!r}"
+        )
+
+    tf = normalize_timeframe(timeframe)
+    min_probe = horizon_utc - max_lookback_days * 86400
+    probe = horizon_utc
+    while probe > min_probe:
+        b_open = bucket_open_utc(probe, tf)
+        b_open, b_end = bucket_bounds(
+            b_open,
+            tf,
+            root_symbol=root_symbol,
+            holiday_overrides=holiday_overrides,
+        )
+        if b_end <= horizon_utc and has_open_session_in_range(
+            b_open,
+            b_end,
+            root_symbol=root_symbol,
+            holiday_overrides=holiday_overrides,
+        ):
+            return b_end
+        if b_open <= 0:
+            break
+        probe = b_open - 1
+    return None
