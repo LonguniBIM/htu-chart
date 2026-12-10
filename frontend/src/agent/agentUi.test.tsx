@@ -10194,4 +10194,181 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().reset();
     }
   });
+
+  it("suppresses forming_tick on a late-mounted ChartPane when shared MarketWsClient already received RECOVERING", async () => {
+    /**
+     * Contract:
+     * 1. When a real MarketWsClient receives feed_status="RECOVERING" BEFORE a new ChartPane mounts,
+     *    the late-mounted ChartPane initializes feedStateRef from wsClient.getLastFeedState() and
+     *    immediately suppresses forming_tick refreshes on both on-pane and off-pane bar_update.
+     * 2. Once feed_status="LIVE" arrives, forming_tick refreshes resume; disconnect() resets state.
+     * Defect caught: Late-mounted ChartPane initializing feedStateRef=null and firing forming_tick
+     * refreshes during an already-active RECOVERING/DISCONNECTED feed state.
+     */
+    class FakeTransportWs {
+      static instances: FakeTransportWs[] = [];
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = 0;
+      private readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+      constructor() {
+        FakeTransportWs.instances.push(this);
+      }
+
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        let set = this.listeners.get(type);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(type, set);
+        }
+        set.add(cb);
+      }
+
+      send() {
+        // no-op
+      }
+
+      close() {
+        this.readyState = 3;
+      }
+
+      emitOpen() {
+        this.readyState = 1;
+        for (const cb of this.listeners.get("open") ?? []) {
+          cb({});
+        }
+      }
+
+      emitMessage(payload: unknown) {
+        const data = JSON.stringify(payload);
+        for (const cb of this.listeners.get("message") ?? []) {
+          cb({ data });
+        }
+      }
+    }
+
+    FakeTransportWs.instances = [];
+    vi.stubGlobal("WebSocket", FakeTransportWs);
+    const refreshSpy = vi
+      .spyOn(useAgentStore.getState(), "requestPaneIndicatorsRefresh")
+      .mockResolvedValue(null);
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+      const realWs = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+      realWs.connect();
+      const sock = FakeTransportWs.instances[0]!;
+      sock.emitOpen();
+
+      // Feed enters RECOVERING BEFORE the late ChartPane mounts
+      sock.emitMessage({ type: "feed_status", feed_state: "RECOVERING" });
+
+      const tmInd: AgentActiveIndicator = {
+        indicator_id: "tm-late-pane",
+        name: "TM Late Pane",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-tm-late-pane",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m", "15m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        indicatorScopeByPane: { "pane-late": "MES|CON.F.US.MES.H26|405m|0" },
+        indicatorsByPane: { "pane-late": [tmInd] },
+      });
+
+      const view = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-late",
+            root_symbol: "MES",
+            timeframe: "405m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      refreshSpy.mockClear();
+
+      // Both on-pane (405m) and off-pane (15m) forming ticks must be suppressed immediately
+      await act(async () => {
+        sock.emitMessage({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          live_mode: false,
+          timeframe: "405m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 24300, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: false },
+        });
+        sock.emitMessage({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          live_mode: false,
+          timeframe: "15m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 24300, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: false },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).not.toHaveBeenCalledWith("pane-late", { reason: "forming_tick" });
+
+      // Once LIVE arrives, forming_tick resumes
+      await act(async () => {
+        sock.emitMessage({ type: "feed_status", feed_state: "LIVE" });
+        sock.emitMessage({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          live_mode: false,
+          timeframe: "405m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 24300, open: 5000, high: 5003, low: 4999, close: 5002, volume: 15, is_closed: false },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).toHaveBeenCalledWith("pane-late", { reason: "forming_tick" });
+
+      view.unmount();
+      realWs.disconnect();
+      expect(realWs.getLastFeedState()).toBeNull();
+    } finally {
+      refreshSpy.mockRestore();
+      vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
 });

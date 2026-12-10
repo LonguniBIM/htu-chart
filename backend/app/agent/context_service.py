@@ -1010,6 +1010,7 @@ class ChartContextService:
                 int,
                 bool,
                 tuple[OHLCVBar, ...],
+                int | None,
             ],
         ] = OrderedDict()
 
@@ -1505,6 +1506,7 @@ class ChartContextService:
                 "provider_gap": False,
                 "quarantined_count": 0,
                 "has_corrupted_coverage": False,
+                "next_corrupted_start_ts": None,
             }
         intervals: list[CoverageInterval] = await self._sqlite_store.get_coverage_intervals(key)
         if start_ts is not None and end_ts is not None:
@@ -1518,6 +1520,17 @@ class ChartContextService:
                 ]
         else:
             overlapping = intervals
+        next_corrupted_start_ts: int | None = None
+        if end_ts is not None:
+            future_starts = [
+                iv.start_ts
+                for iv in intervals
+                if (iv.status == "CORRUPTED" or iv.quarantined_count > 0)
+                and (iv.start_ts >= end_ts if half_open else iv.start_ts > end_ts)
+                and (start_ts is None or iv.end_ts > start_ts)
+            ]
+            if future_starts:
+                next_corrupted_start_ts = min(future_starts)
         truncated = any(iv.truncated for iv in overlapping)
         provider_gap = any(iv.provider_gap for iv in overlapping)
         quarantined_count = sum(iv.quarantined_count for iv in overlapping)
@@ -1550,6 +1563,7 @@ class ChartContextService:
             "provider_gap": provider_gap,
             "quarantined_count": quarantined_count,
             "has_corrupted_coverage": has_corrupted,
+            "next_corrupted_start_ts": next_corrupted_start_ts,
         }
 
     async def _evaluate_indicator_records(
@@ -3646,16 +3660,21 @@ class ChartContextService:
         live_closed_source_tuple: tuple[OHLCVBar, ...] = ()
         has_live_source_corrupted = False
         if cached_entry is not None and mtf_cache_key is not None:
-            self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
             (
                 eligible_bars_tuple,
                 closed_corrupted,
                 missing_bucket_count,
                 has_live_source_corrupted,
                 live_closed_source_tuple,
+                next_corrupted_start_ts,
             ) = cached_entry
-            corrupted = closed_corrupted or (allow_forming and has_live_source_corrupted)
-        else:
+            if next_corrupted_start_ts is not None and horizon_utc > next_corrupted_start_ts:
+                cached_entry = None
+            else:
+                self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
+                corrupted = closed_corrupted or (allow_forming and has_live_source_corrupted)
+
+        if cached_entry is None:
             eligible_bars: list[OHLCVBar] = []
             closed_source: list[OHLCVBar] = []
             has_resample_issues = False
@@ -3712,12 +3731,15 @@ class ChartContextService:
                     eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]
 
             q_start = eligible_bars[0].time if len(eligible_bars) >= closed_limit else 0
+            next_corrupted_candidates: list[int] = []
             q_target = await self._compute_quality_metadata(
                 key=target_key,
                 start_ts=q_start,
                 end_ts=horizon_utc,
                 half_open=True,
             )
+            if q_target.get("next_corrupted_start_ts") is not None:
+                next_corrupted_candidates.append(int(q_target["next_corrupted_start_ts"]))
             corrupted = has_resample_issues or bool(q_target["has_corrupted_coverage"])
             if used_source_key is not None and not corrupted:
                 q_source = await self._compute_quality_metadata(
@@ -3726,6 +3748,8 @@ class ChartContextService:
                     end_ts=horizon_utc,
                     half_open=True,
                 )
+                if q_source.get("next_corrupted_start_ts") is not None:
+                    next_corrupted_candidates.append(int(q_source["next_corrupted_start_ts"]))
                 corrupted = bool(q_source["has_corrupted_coverage"])
 
             missing_bucket_count = (
@@ -3760,6 +3784,8 @@ class ChartContextService:
                         end_ts=horizon_utc,
                         half_open=True,
                     )
+                    if q_live.get("next_corrupted_start_ts") is not None:
+                        next_corrupted_candidates.append(int(q_live["next_corrupted_start_ts"]))
                     if bool(q_live["has_corrupted_coverage"]):
                         has_live_source_corrupted = True
                         corrupted = True
@@ -3805,6 +3831,9 @@ class ChartContextService:
                             )
 
             eligible_bars_tuple = tuple(eligible_bars)
+            next_corrupted_start_ts = (
+                min(next_corrupted_candidates) if next_corrupted_candidates else None
+            )
             if mtf_cache_key is not None:
                 self._mtf_closed_bar_cache[mtf_cache_key] = (
                     eligible_bars_tuple,
@@ -3812,6 +3841,7 @@ class ChartContextService:
                     missing_bucket_count,
                     has_live_source_corrupted,
                     live_closed_source_tuple,
+                    next_corrupted_start_ts,
                 )
                 self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
                 while len(self._mtf_closed_bar_cache) > _MTF_CLOSED_BAR_CACHE_MAX_ENTRIES:

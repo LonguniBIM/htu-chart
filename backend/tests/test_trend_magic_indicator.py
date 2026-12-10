@@ -3980,6 +3980,21 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
             assert row_4["status"] == "corrupted"
             assert row_4["is_forming"] is False
 
+            # Replay mode (replay_cutoff_utc is not None) bypasses live closed-bar cache
+            cache_size_before_replay = len(ctx._mtf_closed_bar_cache)
+            resample_before_replay = resample_calls
+            await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="45m",
+                closed_limit=500,
+                replay_cutoff_utc=reopen_1800 + 1860,
+                include_forming=False,
+            )
+            assert resample_calls == resample_before_replay + 1
+            assert len(ctx._mtf_closed_bar_cache) == cache_size_before_replay
+
             # (c) LRU cache stays bounded <= 128 entries across distinct contracts
             for idx in range(140):
                 await ctx._load_trend_magic_mtf_bars_for_tf(
@@ -4020,6 +4035,129 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
     finally:
         await tg_client.aclose()
         await upstream.aclose()
+
+
+async def test_trend_magic_mtf_cache_invalidates_when_clock_crosses_future_corrupted_start(
+    tmp_path: Path,
+) -> None:
+    """Contract: Pre-existing CORRUPTED interval starting at fill horizon invalidates at +1s.
+
+    1. Seed clean 15m bars and a pre-existing CORRUPTED 15m interval [18:16:00, 18:20:00).
+    2. Call 1 at 18:16:00 -> half_open check ignores start_ts == 18:16:00 -> corrupted=False.
+    3. Call 2 at 18:16:01 (same bucket, zero writes) -> horizon_utc > next_corrupted_start_ts
+       forces cache MISS -> recomputes -> corrupted=True, forming_bar=None (parity with cold).
+    4. Also verifies custom-assembled 135m forming bar from 15m updates on cache HIT.
+
+    Defect caught: Cache fill at 18:16:00 caching corrupted=False and returning stale non-corrupted
+    bars at 18:16:01 when a pre-existing CORRUPTED coverage interval becomes active.
+    """
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    at_1816_00 = _ny_ts(2026, 12, 8, 18, 16)
+    at_1816_01 = at_1816_00 + 1
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    start_hist = _ny_ts(2026, 12, 1, 18, 0)
+    now_box = [at_1816_00]
+    app, upstream, tg_client = _new_test_app(
+        tmp_path,
+        clock=lambda: now_box[0],
+        agent_sandbox_runtime="disabled",
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            bars_5m = _build_session_bars_until(
+                start_hist, close_1700, "5m", tf_sec=300, root_symbol="MES"
+            )
+            key_5m = StorageDatasetKey("topstepx", False, cid, "5m")
+            await app.state.parquet_store.upsert_bars(key_5m, bars_5m, root_symbol="MES")
+            await app.state.sqlite_store.record_coverage(
+                key_5m, bars_5m[0].time, reopen_1800, status="COMPLETE"
+            )
+
+            bars_15m = _build_session_bars_until(
+                start_hist, close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            closed_1800_15m = _make_bar(reopen_1800, 5000.0, 5004.0, 4998.0, 5002.0, 25.0)
+            key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+            await app.state.parquet_store.upsert_bars(
+                key_15m, [*bars_15m, closed_1800_15m], root_symbol="MES"
+            )
+            await app.state.sqlite_store.record_coverage(
+                key_15m, bars_15m[0].time, reopen_1800 + 900, status="COMPLETE"
+            )
+            # Pre-existing CORRUPTED interval starting exactly at fill horizon 18:16:00 ET
+            await app.state.sqlite_store.record_coverage(
+                key_15m, at_1816_00, at_1816_00 + 240, status="CORRUPTED", quarantined_count=1
+            )
+
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1816_00,
+                    price=5010.0,
+                    volume=5.0,
+                ),
+                now_utc=at_1816_00,
+                root_symbol="MES",
+            )
+            ctx = app.state.chart_context_service
+
+            # Custom-assembled 135m (from 15m) updates forming bar across cache hit at 18:16:00
+            res_135_1 = await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="135m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert res_135_1.corrupted is False
+            assert res_135_1.forming_bar is not None
+            assert res_135_1.forming_bar.close == pytest.approx(5010.0)
+
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1816_00,
+                    price=5015.0,
+                    volume=3.0,
+                ),
+                now_utc=at_1816_00,
+                root_symbol="MES",
+            )
+            res_135_2 = await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="135m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert res_135_2.corrupted is False
+            assert res_135_2.forming_bar is not None
+            assert res_135_2.forming_bar.close == pytest.approx(5015.0)
+
+            # Advance clock 1 second past pre-existing CORRUPTED start_ts with ZERO disk/WAL writes
+            now_box[0] = at_1816_01
+            res_135_after = await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="135m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert res_135_after.corrupted is True
+            assert res_135_after.forming_bar is None
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
 
 
 

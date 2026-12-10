@@ -575,6 +575,7 @@ interface ClientOrdinarySubTracker {
 }
 
 const ordinaryChartSubsByClient = new WeakMap<MarketWsClient, ClientOrdinarySubTracker>();
+const lastKnownFeedStateByClient = new WeakMap<MarketWsClient, string | null>();
 
 function getOrCreateOrdinaryTracker(wsClient: MarketWsClient): ClientOrdinarySubTracker {
   let tracker = ordinaryChartSubsByClient.get(wsClient);
@@ -1462,7 +1463,11 @@ export function ChartPane({
   const [wsClockEpoch, setWsClockEpoch] = useState(0);
   const wasWsConnectedRef = useRef(false);
   const canSubscribeWsRef = useRef(false);
-  const feedStateRef = useRef<string | null>(null);
+  const feedStateRef = useRef<string | null>(
+    typeof wsClient.getLastFeedState === "function"
+      ? wsClient.getLastFeedState()
+      : (lastKnownFeedStateByClient.get(wsClient) ?? null),
+  );
   const countdownPrimitiveRef = useRef<BarCountdownPrimitive | null>(null);
   const countdownAttachedRef = useRef(false);
   const countdownControllerRef = useRef<PaneCountdownController>(new PaneCountdownController());
@@ -4291,13 +4296,17 @@ export function ChartPane({
   }, [pane.pane_id, pane.root_symbol, resyncNonce, resolvedContractIdForScope]);
 
   useEffect(() => {
-    feedStateRef.current = null;
+    feedStateRef.current =
+      typeof wsClient.getLastFeedState === "function"
+        ? wsClient.getLastFeedState()
+        : (lastKnownFeedStateByClient.get(wsClient) ?? null);
     if (typeof wsClient.onFeedStatus !== "function") {
       return;
     }
     const removeFeedStatusListener = wsClient.onFeedStatus((msg) => {
       if (typeof msg.feed_state === "string") {
         feedStateRef.current = msg.feed_state;
+        lastKnownFeedStateByClient.set(wsClient, msg.feed_state);
       }
     });
     return () => {

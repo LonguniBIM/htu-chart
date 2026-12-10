@@ -56,6 +56,7 @@ export class MarketWsClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private connectionState: WsConnectionState = "disconnected";
+  private lastFeedState: string | null = null;
 
   private readonly subscriptions = new Map<string, SubscriptionEntry>();
   private readonly barListeners = new Set<BarUpdateListener>();
@@ -91,6 +92,10 @@ export class MarketWsClient {
     return this.connectionState;
   }
 
+  getLastFeedState(): string | null {
+    return this.lastFeedState;
+  }
+
   connect(): void {
     this.shouldRun = true;
     if (
@@ -110,6 +115,7 @@ export class MarketWsClient {
     this.shouldRun = false;
     this.hasConnectedOnce = false;
     this.reconnectAttempt = 0;
+    this.lastFeedState = null;
     this.connectionEpoch += 1;
     this.abortSessionCheck();
     this.clearTimers();
@@ -330,6 +336,9 @@ export class MarketWsClient {
           listener(normalizedBarMessage);
         }
       } else if (parsed.type === "feed_status") {
+        if (typeof parsed.feed_state === "string") {
+          this.lastFeedState = parsed.feed_state;
+        }
         for (const listener of this.feedStatusListeners) {
           listener(parsed);
         }
