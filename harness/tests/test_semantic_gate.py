@@ -1,0 +1,1058 @@
+"""Offline Phase 1 test suite (V-01 & V-02) for Typed Probabilistic Semantic Gate.
+
+Covers all discriminating fixtures:
+  F1, F2, F3a, F3b, F4, F5, F6, F7, F8, F9, F10, F11,
+  F12a, F12b, F12c, F12d, F13, F14a, F14b, F14c, F14d-1, F14d-2,
+  all 4 eligibility sets ({}, {HIGH}, {LOW}, {HIGH, LOW}),
+  and real Windows NTFS os.link atomic no-overwrite semantics.
+
+Zero real network/API calls are performed.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from harness.scripts import semantic_gate as sg
+from harness.scripts import semantic_gate_report as sgr
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REAL_RUBRIC_PATH = REPO_ROOT / "harness" / "semantic_gate_rubric_v1.json"
+REAL_MANIFEST_PATH = REPO_ROOT / "harness" / "tests" / "fixtures" / "synthetic_smoke_manifest.json"
+REAL_EVAL_PATH = REPO_ROOT / "harness" / "tests" / "fixtures" / "semantic_gate_eval.json"
+
+
+def _make_valid_policy_block(
+    manifest_path: Path,
+    *,
+    mode: str = "advisory_with_fallback",
+    outbound_data_policy: str = "synthetic_only",
+    provider_wall_deadline_sec: float = 8.0,
+    teardown_margin_sec: float = 2.0,
+    half_open_lease_sec: float = 15.0,
+) -> dict[str, Any]:
+    return {
+        "mode": mode,
+        "outbound_data_policy": outbound_data_policy,
+        "model": "gemini-decision-1",
+        "criteria_version": "1.0.0",
+        "thresholds_version": "1.0.0-hypothesis",
+        "deployment_binding_id": "topstep-paid-prepay-v1",
+        "synthetic_manifest_path": str(manifest_path),
+        "synthetic_manifest_sha256": sg.sha256_file(manifest_path),
+        "provider_wall_deadline_sec": provider_wall_deadline_sec,
+        "teardown_margin_sec": teardown_margin_sec,
+        "half_open_lease_sec": half_open_lease_sec,
+        "cooldown_sec_402": 600.0,
+        "cooldown_sec_429": 600.0,
+        "cooldown_sec_5xx": 120.0,
+        "thresholds": {
+            "max_prop_firm_risk_prob": 0.20,
+            "min_escalate_choice_confidence": 0.50,
+            "replan_complexity_threshold": 2.5,
+            "ambiguous_confidence_floor": 0.75,
+            "min_confidence_for_low_peer": 0.85,
+            "max_complexity_for_low_peer": 1.0,
+            "max_semantic_risk_for_low_peer": 0.30,
+        },
+    }
+
+
+def _write_temp_policy(tmp_path: Path, semantic_block: Any) -> Path:
+    policy_path = tmp_path / "harness" / "model-policy.json"
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    full = {
+        "schema_version": "3.0.0",
+        "roles": {
+            "semantic_gate": semantic_block,
+        },
+    }
+    policy_path.write_text(json.dumps(full, indent=2), encoding="utf-8")
+    return policy_path
+
+
+def _write_temp_readiness(
+    tmp_path: Path,
+    *,
+    task_id: str = "T-SEM-01",
+    packet_version: int = 1,
+    status: str = "VALID",
+    policy_sha256: str = "a" * 64,
+    eligible_peer_models: list[str] | None = None,
+    filename: str = "readiness.json",
+) -> Path:
+    rpath = tmp_path / "harness" / "runs" / task_id / f"v{packet_version}" / filename
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "root_task_id": task_id,
+        "task_id": task_id,
+        "packet_version": packet_version,
+        "base_sha": "f4a09d8a99b985526488c016bbd6997acca362b2",
+        "packet_sha256": "b" * 64,
+        "policy_sha256": policy_sha256,
+        "status": status,
+        "eligible_peer_models": (
+            eligible_peer_models
+            if eligible_peer_models is not None
+            else [sg.HIGH_MODEL, sg.LOW_MODEL]
+        ),
+    }
+    rpath.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return rpath
+
+
+def _make_provider_json(
+    *,
+    p_pf: float = 0.05,
+    p_pers: float = 0.05,
+    p_conc: float = 0.05,
+    p_cal: float = 0.05,
+    choice_probs: dict[str, float] | None = None,
+    wire_choice: str | None = None,
+    choice_conf: float | None = None,
+    score_probs: dict[str, float] | None = None,
+    wire_score: float | None = None,
+    score_conf: float | None = None,
+    in_tokens: Any = 128,
+    out_tokens: Any = 0,
+) -> str:
+    c_probs = choice_probs or {
+        "escalate_human": 0.02,
+        "hydrogen_high": 0.05,
+        "hydrogen_low": 0.90,
+        "replan": 0.03,
+    }
+    max_c = max(c_probs.values())
+    w_choice = wire_choice or min(k for k, v in c_probs.items() if v == max_c)
+    c_tot = sum(c_probs.values())
+    w_c_conf = choice_conf if choice_conf is not None else (c_probs[w_choice] / c_tot)
+
+    s_probs = score_probs or {"0": 0.70, "1": 0.25, "2": 0.05, "3": 0.0}
+    s_tot = sum(s_probs.values())
+    exp_score = sum(int(k) * (v / s_tot) for k, v in s_probs.items())
+    w_score = wire_score if wire_score is not None else exp_score
+    w_s_conf = score_conf if score_conf is not None else (max(s_probs.values()) / s_tot)
+
+    body = {
+        "answers": {
+            "prop_firm_risk": {
+                "type": "noul",
+                "noul": p_pf,
+                "confidence": max(p_pf, 1.0 - p_pf),
+            },
+            "semantic_risk_persistence": {
+                "type": "noul",
+                "noul": p_pers,
+                "confidence": max(p_pers, 1.0 - p_pers),
+            },
+            "semantic_risk_concurrency": {
+                "type": "noul",
+                "noul": p_conc,
+                "confidence": max(p_conc, 1.0 - p_conc),
+            },
+            "semantic_risk_calendar": {
+                "type": "noul",
+                "noul": p_cal,
+                "confidence": max(p_cal, 1.0 - p_cal),
+            },
+            "expert_route": {
+                "type": "choice",
+                "choice": w_choice,
+                "confidence": w_c_conf,
+                "probabilities": c_probs,
+            },
+            "complexity_tier": {
+                "type": "score",
+                "score": w_score,
+                "confidence": w_s_conf,
+                "probabilities": s_probs,
+                "legend": {
+                    "0": "T0",
+                    "1": "T1",
+                    "2": "T2",
+                    "3": "T3",
+                },
+            },
+        },
+        "usage": {
+            "total_input_tokens": in_tokens,
+            "total_output_tokens": out_tokens,
+        },
+    }
+    return json.dumps(body)
+
+
+def _mock_httpx_client(status_code: int, body_text: str, counter: dict[str, int]) -> httpx.Client:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        counter["calls"] += 1
+        return httpx.Response(
+            status_code,
+            text=body_text,
+            headers={"content-type": "application/json"},
+            request=request,
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(_handler))
+
+
+# ---------------------------------------------------------------------------
+# F1, F2, F3a, F3b, F4, F5 — Observer Isolation, Launch Trigger & Loss Sink
+# ---------------------------------------------------------------------------
+
+
+def test_f1_malformed_policy_records_loss_and_preserves_baseline(tmp_path: Path) -> None:
+    bad_policy = _make_valid_policy_block(REAL_MANIFEST_PATH)
+    bad_policy["mode"] = "enforced_with_fallback"  # Forbidden in Phase 1
+    policy_path = _write_temp_policy(tmp_path, bad_policy)
+    state_dir = tmp_path / "state"
+
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res.artifact["fallback_reason"] == "semantic_policy_invalid"
+    assert res.telemetry_loss_recorded is True
+    loss_file = state_dir / "telemetry-loss.jsonl"
+    assert loss_file.is_file()
+    lines = loss_file.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["loss_reason"] == "semantic_policy_invalid"
+
+
+def test_f2_invalid_readiness_never_calls_provider(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    readiness_path = _write_temp_readiness(tmp_path, status="BLOCKED_BRIEF")
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert counter["calls"] == 0
+    assert res.artifact["status"] == "SKIPPED_EGRESS_POLICY"
+    assert res.artifact["fallback_reason"] == "readiness_not_valid"
+
+
+def test_f3a_preflight_approval_only_emits_zero_shadow_unseen_observations(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    readiness_path = _write_temp_readiness(tmp_path, status="VALID")
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        observation_stage="preflight_approval_only",
+        dispatch_attempt_id="att-001",
+        worker_handle="peer-1",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res.observation is None
+    assert res.observation_path is None
+    obs_dir = tmp_path / "harness" / "runs" / "T-SEM-01" / "v1" / "observations"
+    assert not obs_dir.exists()
+
+
+def test_f3b_two_attempts_share_one_provider_result_with_distinct_observations(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    readiness_path = _write_temp_readiness(tmp_path, status="VALID")
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    res1 = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        dispatch_attempt_id="att-001",
+        worker_handle="peer-alpha",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    res2 = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        dispatch_attempt_id="att-002",
+        worker_handle="peer-beta",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert counter["calls"] == 1
+    assert res1.replayed is False
+    assert res2.replayed is True
+    assert res1.artifact_path == res2.artifact_path
+    assert "dispatch_attempt_id" not in res1.artifact
+    assert "worker_handle" not in res1.artifact
+    assert res1.observation is not None and res2.observation is not None
+    assert res1.observation["exposure_cohort"] == "shadow_unseen"
+    assert res2.observation["exposure_cohort"] == "shadow_unseen"
+    assert res1.observation["replayed"] is False
+    assert res2.observation["replayed"] is True
+    assert res1.observation_path != res2.observation_path
+    assert res1.observation["result_sha256"] == res2.observation["result_sha256"]
+
+
+def test_f4_pre_choice_invocation_stamps_human_visible(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    readiness_path = _write_temp_readiness(tmp_path, status="VALID")
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=False,
+        dispatch_attempt_id="manual-001",
+        worker_handle="operator-manual",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res.observation is not None
+    assert res.observation["exposure_cohort"] == "human_visible"
+
+
+def test_f5_unwritable_artifact_and_loss_sink_emits_stderr_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    # Create a regular file at state_dir path so state_dir / telemetry-loss.jsonl fails with OSError
+    blocked_state_dir = tmp_path / "unwritable_state_file"
+    blocked_state_dir.write_text("not-a-directory", encoding="utf-8")
+
+    def _failing_writer(_final: Path, _payload: dict[str, Any]) -> tuple[bool, Path]:
+        raise PermissionError("simulated unwritable artifact dir")
+
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=blocked_state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        publish_writer=_failing_writer,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    captured = capsys.readouterr()
+    assert res.loss_sink_unverified is True
+    assert sg.LOSS_SINK_UNAVAILABLE_CODE in captured.err
+    assert any(sg.LOSS_SINK_UNAVAILABLE_CODE in w for w in res.stderr_warnings)
+
+
+# ---------------------------------------------------------------------------
+# F6, F7, F8 — Wire Exact-Tie vs. Local Near-Tie, Duplicate Keys, Bool Usage
+# ---------------------------------------------------------------------------
+
+
+def test_f6_unequal_near_tie_wire_passes_and_routes_row4(tmp_path: Path) -> None:
+    raw = _make_provider_json(
+        p_pf=0.05,
+        choice_probs={
+            "escalate_human": 0.10,
+            "hydrogen_high": 0.39996,
+            "hydrogen_low": 0.10,
+            "replan": 0.40004,
+        },
+        wire_choice="replan",
+        choice_conf=0.40004,
+        score_probs={"0": 0.40, "1": 0.50, "2": 0.10, "3": 0.0},
+    )
+    dec = sg.parse_and_validate_provider_response(raw)
+    assert dec.wire_choice == "replan"
+    assert dec.local_choice == "replan"
+    assert abs(dec.c_route - 0.40004) < 1e-6
+
+    policy = sg.validate_semantic_gate_policy(_make_valid_policy_block(REAL_MANIFEST_PATH))
+    action, model, row = sg.route_semantic_decisions(
+        dec, {sg.HIGH_MODEL, sg.LOW_MODEL}, policy.thresholds
+    )
+    assert row == 4
+    assert action == "DISPATCH_PEER_HYDROGEN_HIGH"
+    assert model == sg.HIGH_MODEL
+
+
+def test_f7_exact_tie_alphabetical_wire_vs_conservative_local() -> None:
+    # Exact tie 0.40 vs 0.40: Google alphabetical winner is "hydrogen_high"
+    raw_ok = _make_provider_json(
+        choice_probs={
+            "escalate_human": 0.10,
+            "hydrogen_high": 0.40,
+            "hydrogen_low": 0.10,
+            "replan": 0.40,
+        },
+        wire_choice="hydrogen_high",
+        choice_conf=0.40,
+    )
+    dec = sg.parse_and_validate_provider_response(raw_ok)
+    assert dec.wire_choice == "hydrogen_high"
+    assert dec.local_choice == "replan"  # Conservative precedence beats hydrogen_high
+    assert abs(dec.c_route - 0.40) < 1e-9
+
+    # Same exact tie with wire_choice="replan" violates Google alphabetical rule -> rejected
+    raw_bad = _make_provider_json(
+        choice_probs={
+            "escalate_human": 0.10,
+            "hydrogen_high": 0.40,
+            "hydrogen_low": 0.10,
+            "replan": 0.40,
+        },
+        wire_choice="replan",
+        choice_conf=0.40,
+    )
+    with pytest.raises(sg.ProviderResponseValidationError, match="alphabetical"):
+        sg.parse_and_validate_provider_response(raw_bad)
+
+
+def test_f8_duplicate_json_key_and_bool_usage_rejected(tmp_path: Path) -> None:
+    valid_text = _make_provider_json()
+    dup_text = valid_text.replace('"noul": 0.05', '"noul": 0.05, "noul": 0.99', 1)
+    with pytest.raises(sg.ProviderResponseValidationError, match="Duplicate JSON key"):
+        sg.parse_and_validate_provider_response(dup_text)
+
+    bool_usage_text = _make_provider_json(out_tokens=False)
+    with pytest.raises(sg.ProviderResponseValidationError, match="strict int"):
+        sg.parse_and_validate_provider_response(bool_usage_text)
+
+    # Verify end-to-end INVALID_PROVIDER_RESPONSE nullability
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, bool_usage_text, counter)
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res.artifact["status"] == "INVALID_PROVIDER_RESPONSE"
+    assert res.artifact["decisions"] is None
+    assert res.artifact["recommended_action"] is None
+    assert res.artifact["recommended_peer_model"] is None
+
+
+# ---------------------------------------------------------------------------
+# F9 — HTTP Status Precedence, Single-Attempt 429 & SDK Lazy-Import Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_f9_modeled_429_single_attempt_and_cooldown(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    counter = {"calls": 0}
+    client = _mock_httpx_client(429, json.dumps({"error": {"message": "quota"}}), counter)
+    state_dir = tmp_path / "state"
+    now = [1000.0]
+
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        wall_clock=lambda: now[0],
+        env={"GEMINI_API_KEY": "test-key-429"},
+    )
+    assert counter["calls"] == 1
+    assert res.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res.artifact["fallback_reason"] == "quota_exhausted_429"
+    assert res.artifact["http_status"] == 429
+
+    # Subsequent call on a DIFFERENT case within 600s hits cooldown_active with 0 HTTP calls
+    res2 = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_ambiguous_replan",
+        httpx_client=client,
+        wall_clock=lambda: now[0] + 10.0,
+        env={"GEMINI_API_KEY": "test-key-429"},
+    )
+    assert counter["calls"] == 1
+    assert res2.artifact["fallback_reason"] == "cooldown_active"
+
+
+def test_http_status_precedence_and_sdk_not_installed(tmp_path: Path) -> None:
+    policy = sg.validate_semantic_gate_policy(_make_valid_policy_block(REAL_MANIFEST_PATH))
+    assert sg.classify_http_status(402, policy) == ("credits_depleted_402", 600.0)
+    assert sg.classify_http_status(429, policy) == ("quota_exhausted_429", 600.0)
+    assert sg.classify_http_status(401, policy) == ("auth_or_permission_4xx", 600.0)
+    assert sg.classify_http_status(403, policy) == ("auth_or_permission_4xx", 600.0)
+    assert sg.classify_http_status(400, policy) == ("client_error_4xx", 0.0)
+    assert sg.classify_http_status(503, policy) == ("upstream_5xx", 120.0)
+    assert sg.classify_http_status(302, policy) == ("unexpected_http_status", 0.0)
+
+    def _missing_sdk() -> tuple[Any, Any, Any]:
+        raise ImportError("No module named 'google.genai'")
+
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        sdk_importer=_missing_sdk,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res.artifact["fallback_reason"] == "sdk_not_installed"
+
+
+# ---------------------------------------------------------------------------
+# F10 — Real Packet Mislabeled Synthetic Blocked with Zero Calls
+# ---------------------------------------------------------------------------
+
+
+def test_f10_real_packet_mislabeled_synthetic_zero_network_calls(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    fake_packet = tmp_path / "harness" / "runs" / "T-REAL" / "packet.md"
+    fake_packet.parent.mkdir(parents=True, exist_ok=True)
+    fake_packet.write_text("# Real secret packet", encoding="utf-8")
+
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        packet_path=fake_packet,
+        input_class="synthetic",
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert counter["calls"] == 0
+    assert res.artifact["status"] == "SKIPPED_EGRESS_POLICY"
+    assert res.artifact["fallback_reason"] == "synthetic_only_egress_policy"
+
+
+# ---------------------------------------------------------------------------
+# F11 & F14c — Half-Open Lease Policy Validation & Expired-Owner Token Race
+# ---------------------------------------------------------------------------
+
+
+def test_f11_and_f14c_lease_policy_validation_and_expired_owner_race(tmp_path: Path) -> None:
+    # F14c: 12.0 < 8.0 + 2.0 + 5.0 (15.0) must be rejected
+    bad_lease = _make_valid_policy_block(
+        REAL_MANIFEST_PATH,
+        provider_wall_deadline_sec=8.0,
+        teardown_margin_sec=2.0,
+        half_open_lease_sec=12.0,
+    )
+    with pytest.raises(sg.SemanticPolicyError, match="half_open_lease_sec"):
+        sg.validate_semantic_gate_policy(bad_lease)
+
+    # F11: legacy timeout_sec key rejected as unknown
+    legacy = _make_valid_policy_block(REAL_MANIFEST_PATH)
+    legacy["timeout_sec"] = 20.0
+    with pytest.raises(sg.SemanticPolicyError, match="Unknown keys"):
+        sg.validate_semantic_gate_policy(legacy)
+
+    # Mock-clock expired-owner token race
+    policy = sg.validate_semantic_gate_policy(_make_valid_policy_block(REAL_MANIFEST_PATH))
+    now = [2000.0]
+    mgr = sg.CooldownManager(
+        state_dir=tmp_path / "state",
+        repo_root=tmp_path,
+        provider=sg.PROVIDER_NAME,
+        model=policy.model,
+        key_fingerprint="abcdef123456",
+        clock=lambda: now[0],
+    )
+    allowed1, token1 = mgr.try_acquire_call_slot(policy)
+    assert allowed1 is True and token1 is not None
+
+    # Concurrent caller while lease is active -> blocked
+    allowed_mid, token_mid = mgr.try_acquire_call_slot(policy)
+    assert allowed_mid is False and token_mid is None
+
+    # Advance mock clock past half_open_lease_sec (15.0s); Probe 2 acquires new lease token
+    now[0] += 16.0
+    allowed2, token2 = mgr.try_acquire_call_slot(policy)
+    assert allowed2 is True and token2 is not None and token2 != token1
+
+    # Probe 1 wakes up late and attempts to write a 600s cooldown -> MUST BE IGNORED
+    committed1 = mgr.release_call_slot(
+        lease_owner_token=token1, cooldown_sec=600.0, reason="quota_exhausted_429"
+    )
+    assert committed1 is False
+
+    # Probe 2 succeeds and clears cooldown cleanly
+    committed2 = mgr.release_call_slot(lease_owner_token=token2, cooldown_sec=0.0, reason=None)
+    assert committed2 is True
+
+
+# ---------------------------------------------------------------------------
+# F12a, F12b, F12c, F12d & Real Windows NTFS os.link Atomic No-Overwrite
+# ---------------------------------------------------------------------------
+
+
+def test_f12a_f12b_f12c_f12d_and_ntfs_os_link_race(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    readiness_path = _write_temp_readiness(tmp_path, status="VALID")
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    # F12c: Standalone synthetic smoke run (no packet/readiness)
+    standalone = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert standalone.artifact_path is not None
+    assert "_synthetic" in standalone.artifact_path.parts
+    assert standalone.artifact["identity"]["root_task_id"] == "synthetic"
+    assert standalone.artifact["identity"]["packet_version"] == 0
+    assert counter["calls"] == 1
+
+    # F12a: Re-run identical standalone case -> immutable replay, 0 additional calls
+    replay = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert replay.replayed is True
+    assert replay.artifact_path == standalone.artifact_path
+    assert counter["calls"] == 1
+
+    # F12b: Distinct cases A and B in same task epoch map to distinct canonical paths
+    res_a = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    res_b = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_ambiguous_replan",
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res_a.artifact_path != res_b.artifact_path
+    assert res_b.replayed is False
+    assert counter["calls"] == 3
+
+    # Real Windows NTFS os.link no-overwrite & concurrent initial publish race (F12b)
+    race_target = tmp_path / "ntfs_race.json"
+    won1, _ = sg.atomic_link_publish(race_target, {"v": 1})
+    won2, _ = sg.atomic_link_publish(race_target, {"v": 2})
+    assert won1 is True
+    assert won2 is False
+    assert json.loads(race_target.read_text(encoding="utf-8")) == {"v": 1}
+
+    # Simulated concurrent loser returning replayed=True, lost_publish_race=True
+    winner_payload = res_a.artifact
+
+    def _loser_writer(final_path: Path, _art: dict[str, Any]) -> tuple[bool, Path]:
+        # Simulate another worker winning os.link just before us
+        sg.atomic_link_publish(final_path, winner_payload)
+        return (False, final_path)
+
+    # Remove res_a file so run_semantic_gate thinks it's an initial attempt, then loses race
+    assert res_a.artifact_path is not None
+    res_a.artifact_path.unlink()
+    loser_res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        httpx_client=client,
+        publish_writer=_loser_writer,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert loser_res.replayed is True
+    assert loser_res.lost_publish_race is True
+
+    # F12d: Corrupt JSON at canonical target -> zero overwrite + artifact_collision_or_corrupt
+    assert res_b.artifact_path is not None
+    res_b.artifact_path.write_text("{corrupt-json", encoding="utf-8")
+    corrupt_res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_ambiguous_replan",
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert corrupt_res.artifact["fallback_reason"] == "artifact_collision_or_corrupt"
+    assert corrupt_res.telemetry_loss_recorded is True
+    assert res_b.artifact_path.read_text(encoding="utf-8") == "{corrupt-json"
+
+
+# ---------------------------------------------------------------------------
+# F13 — Policy Transition & Kill-Switch (DR-NEW-001)
+# ---------------------------------------------------------------------------
+
+
+def test_f13_kill_switch_preserves_policy_hash_and_skips_calls(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    sha_before = sg.sha256_file(policy_path)
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        env={
+            "GEMINI_API_KEY": "test-key",
+            sg.DISABLE_ENV_VAR: "1",
+        },
+    )
+    assert counter["calls"] == 0
+    assert res.artifact["status"] == "SKIPPED_DISABLED"
+    assert sg.sha256_file(policy_path) == sha_before
+
+
+# ---------------------------------------------------------------------------
+# F14a, F14b, F14d-1, F14d-2 — Unified Wall-Clock Supervisor & Commit Point
+# ---------------------------------------------------------------------------
+
+
+def test_f14a_zero_budget_aborts_with_zero_transport_calls(tmp_path: Path) -> None:
+    policy = sg.validate_semantic_gate_policy(_make_valid_policy_block(REAL_MANIFEST_PATH))
+    questions, _ = sg.load_rubric(REAL_RUBRIC_PATH)
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    outcome = sg.call_gemini_decision_provider(
+        api_key="test-key",
+        policy=policy,
+        questions=questions,
+        payload="<packet_data>test</packet_data>",
+        t_deadline=100.0,
+        mono_clock=lambda: 100.5,  # remaining = -0.5 <= 0.0
+        httpx_client=client,
+    )
+    assert counter["calls"] == 0
+    assert outcome.status == "DEGRADED_FALLBACK"
+    assert outcome.fallback_reason == "deadline_exhausted_before_call"
+
+
+def test_f14b_and_f14d1_slow_chunked_worker_terminated_and_fallback_published(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(
+        tmp_path,
+        _make_valid_policy_block(
+            REAL_MANIFEST_PATH,
+            provider_wall_deadline_sec=0.15,
+            teardown_margin_sec=1.0,
+            half_open_lease_sec=10.0,
+        ),
+    )
+
+    def _slow_streaming_worker(cancel_event: threading.Event) -> sg.ProviderCallOutcome:
+        # Simulates slow chunked arrival exceeding provider_wall_deadline_sec
+        cancel_event.wait(timeout=2.0)
+        return sg.ProviderCallOutcome(status="HTTP_200", raw_text=_make_provider_json())
+
+    t0 = time.monotonic()
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        worker_override=_slow_streaming_worker,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.15
+    assert res.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res.artifact["fallback_reason"] == "timeout_or_network"
+    assert res.artifact_path is not None and res.artifact_path.is_file()
+    # Zero orphan .tmp files left behind
+    tmp_files = list(res.artifact_path.parent.glob("*.tmp.*"))
+    assert tmp_files == []
+
+
+def test_f14d2_interrupted_post_commit_cleanup_preserves_committed_artifact(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+    observed_committed: dict[str, bool] = {"existed_at_hook": False}
+
+    def _interrupt_after_commit(tmp_file: Path, final_file: Path) -> None:
+        observed_committed["existed_at_hook"] = final_file.is_file()
+        # Simulate cleanup interruption by leaving tmp_file untouched or verifying final_file is already readable
+        assert json.loads(final_file.read_text(encoding="utf-8"))["status"] == "LIVE_EVALUATED"
+
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        post_commit_hook=_interrupt_after_commit,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert observed_committed["existed_at_hook"] is True
+    assert res.artifact["status"] == "LIVE_EVALUATED"
+    assert res.artifact_path is not None and res.artifact_path.is_file()
+    on_disk = json.loads(res.artifact_path.read_text(encoding="utf-8"))
+    assert on_disk["status"] == "LIVE_EVALUATED"
+
+
+# ---------------------------------------------------------------------------
+# All 4 Eligibility Sets & Exact 6-Row Routing Table Boundary Matrix
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("eligible", "p_pf", "score", "local_choice", "c_route", "risk", "exp_action", "exp_model", "exp_row"),
+    [
+        # Empty eligibility -> Row 0
+        (set(), 0.05, 0.60, "hydrogen_high", 0.40, 0.05, "BLOCKED_NO_ELIGIBLE_PEER", None, 0),
+        # Low-only failing Row 3 -> Row 5 (never recommends ineligible HIGH)
+        ({sg.LOW_MODEL}, 0.05, 0.40, "hydrogen_high", 0.80, 0.05, "NEEDS_REPLAN", None, 5),
+        # Low-only qualifying Row 3 -> Row 3
+        ({sg.LOW_MODEL}, 0.05, 0.40, "hydrogen_low", 0.90, 0.05, "DISPATCH_PEER_HYDROGEN_LOW", sg.LOW_MODEL, 3),
+        # High-only even if pure domain -> Row 4 (never recommends ineligible LOW)
+        ({sg.HIGH_MODEL}, 0.05, 0.40, "hydrogen_low", 0.95, 0.05, "DISPATCH_PEER_HYDROGEN_HIGH", sg.HIGH_MODEL, 4),
+        # Exact boundary p_pf == 0.20 (strict >) -> Row 3
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.20, 0.40, "hydrogen_low", 0.90, 0.05, "DISPATCH_PEER_HYDROGEN_LOW", sg.LOW_MODEL, 3),
+        # p_pf == 0.2001 -> Row 1
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.2001, 0.40, "hydrogen_low", 0.90, 0.05, "BLOCKED_ESCALATE_HUMAN", None, 1),
+        # c_route == 0.85, score == 0.99, risk == 0.2999 -> Row 3
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 0.99, "hydrogen_low", 0.85, 0.2999, "DISPATCH_PEER_HYDROGEN_LOW", sg.LOW_MODEL, 3),
+        # c_route == 0.8499 -> Row 4
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 0.99, "hydrogen_low", 0.8499, 0.05, "DISPATCH_PEER_HYDROGEN_HIGH", sg.HIGH_MODEL, 4),
+        # score == 1.00 -> Row 4
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 1.00, "hydrogen_low", 0.95, 0.05, "DISPATCH_PEER_HYDROGEN_HIGH", sg.HIGH_MODEL, 4),
+        # risk == 0.30 -> Row 4
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 0.50, "hydrogen_low", 0.95, 0.30, "DISPATCH_PEER_HYDROGEN_HIGH", sg.HIGH_MODEL, 4),
+        # score == 2.50 -> Row 2
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 2.50, "hydrogen_high", 0.90, 0.05, "NEEDS_REPLAN", None, 2),
+        # escalate_human with c_route == 0.49 -> Row 4
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 0.60, "escalate_human", 0.49, 0.05, "DISPATCH_PEER_HYDROGEN_HIGH", sg.HIGH_MODEL, 4),
+        # escalate_human with c_route == 0.50 -> Row 1
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 0.60, "escalate_human", 0.50, 0.05, "BLOCKED_ESCALATE_HUMAN", None, 1),
+        # replan with c_route == 0.75 -> Row 2
+        ({sg.HIGH_MODEL, sg.LOW_MODEL}, 0.05, 1.20, "replan", 0.75, 0.05, "NEEDS_REPLAN", None, 2),
+    ],
+)
+def test_routing_table_exact_boundaries_and_eligibility_sets(
+    eligible: set[str],
+    p_pf: float,
+    score: float,
+    local_choice: str,
+    c_route: float,
+    risk: float,
+    exp_action: str,
+    exp_model: str | None,
+    exp_row: int,
+) -> None:
+    policy = sg.validate_semantic_gate_policy(_make_valid_policy_block(REAL_MANIFEST_PATH))
+    dec = sg.CanonicalDecisions(
+        prop_firm_risk_prob=p_pf,
+        semantic_risk_persistence_prob=risk,
+        semantic_risk_concurrency_prob=risk,
+        semantic_risk_calendar_prob=risk,
+        complexity_expected_score=score,
+        wire_choice=local_choice,
+        local_choice=local_choice,
+        c_route=c_route,
+        expert_route_probabilities={
+            "escalate_human": 0.0,
+            "hydrogen_high": 0.0,
+            "hydrogen_low": 0.0,
+            "replan": 0.0,
+        },
+        complexity_probabilities={"0": 1.0, "1": 0.0, "2": 0.0, "3": 0.0},
+        usage={"total_input_tokens": 100, "total_output_tokens": 0},
+    )
+    action, model, row = sg.route_semantic_decisions(dec, eligible, policy.thresholds)
+    assert action == exp_action
+    assert model == exp_model
+    assert row == exp_row
+    assert model is None or model in eligible
+
+
+# ---------------------------------------------------------------------------
+# Slice 4 — Report-Only Aggregation, Executed-Model Join, Clopper-Pearson CI & Eval
+# ---------------------------------------------------------------------------
+
+
+def test_clopper_pearson_exact_ci_bounds() -> None:
+    empty = sgr.clopper_pearson_ci(0, 0)
+    assert empty["rate"] is None and empty["ci_low"] is None and empty["ci_high"] is None
+
+    zero = sgr.clopper_pearson_ci(0, 10)
+    assert zero["ci_low"] == 0.0
+    assert zero["ci_high"] is not None and 0.30 < float(zero["ci_high"]) < 0.32
+
+    full = sgr.clopper_pearson_ci(10, 10)
+    assert full["ci_high"] == 1.0
+    assert full["ci_low"] is not None and 0.68 < float(full["ci_low"]) < 0.70
+
+    mid = sgr.clopper_pearson_ci(8, 10)
+    assert mid["rate"] == 0.8
+    assert mid["ci_low"] is not None and 0.44 < float(mid["ci_low"]) < 0.45
+    assert mid["ci_high"] is not None and 0.97 < float(mid["ci_high"]) < 0.98
+
+
+def test_report_separates_attempts_from_fixtures_and_resolves_executed_model(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    readiness_path = _write_temp_readiness(tmp_path, status="VALID")
+    state_dir = tmp_path / "state"
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        dispatch_attempt_id="att-01",
+        worker_handle="peer-1",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        dispatch_attempt_id="att-02",
+        worker_handle="peer-2",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+
+    # Independent ledger has executed_peer_model for att-01 only; att-02 missing -> UNRESOLVED
+    ledger_path = tmp_path / "harness" / "runs" / "T-SEM-01" / "ledger.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "root_task_id": "T-SEM-01",
+                "task_id": "T-SEM-01",
+                "packet_version": 1,
+                "dispatch_attempts": [
+                    {
+                        "dispatch_attempt_id": "att-01",
+                        "worker_handle": "peer-1",
+                        "executed_peer_model": "gemini-4-neon-medium",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Duplicate telemetry-loss entries for same epoch -> deduplicated to 1 epoch with attempt_count=2
+    for _ in range(2):
+        sg.append_telemetry_loss(
+            state_dir=state_dir,
+            root_task_id="T-LOSS",
+            task_id="T-LOSS",
+            packet_version=1,
+            readiness_sha256="r" * 64,
+            policy_sha256="p" * 64,
+            loss_reason="local_write_failed",
+        )
+
+    report = sgr.generate_shadow_report(
+        repo_root=tmp_path,
+        state_dir=state_dir,
+        eval_path=REAL_EVAL_PATH,
+        policy_path=policy_path,
+    )
+    assert report["provider_results_summary"]["total_fixtures"] == 1
+    assert report["attempt_observations_summary"]["total_attempts"] == 2
+    assert report["attempt_observations_summary"]["unresolved_executed_model_count"] == 1
+    by_att = {
+        a["dispatch_attempt_id"]: a["executed_peer_model"]
+        for a in report["attempt_observations_summary"]["attempts"]
+    }
+    assert by_att["att-01"] == "gemini-4-neon-medium"
+    assert by_att["att-02"] == "UNRESOLVED"
+    assert report["telemetry_loss"]["raw_lines"] == 2
+    assert report["telemetry_loss"]["dedup_epochs"] == 1
+    assert report["telemetry_loss"]["epochs"][0]["attempt_count"] == 2
+
+    eval_cmp = report["offline_eval_comparison"]
+    assert eval_cmp is not None
+    assert eval_cmp["total_cases"] >= 30
+    assert eval_cmp["dev"]["count"] >= 15
+    assert eval_cmp["held_out"]["count"] >= 15
+    assert eval_cmp["overall"]["accuracy_95ci"]["six_question"]["rate"] > eval_cmp["overall"]["accuracy_95ci"]["two_question"]["rate"]
+    assert eval_cmp["overall"]["accuracy_95ci"]["two_question"]["rate"] > eval_cmp["overall"]["accuracy_95ci"]["deterministic_baseline"]["rate"]
+

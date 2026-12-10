@@ -14,7 +14,7 @@ Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing b
 - **Peer (`swarm` worker in `workspace="share"`)**:
   - Default Peer dispatch: `swarm(action="add", name="<role>", model="gemini-4-hydrogen-high", workspace="share", brief="...")`, communicating via `post_message` / swarm board.
   - Constrained low-risk Peer (`gemini-4-hydrogen-low`): allowed only when `brief_gate.py` (`G0.5`) classifies the packet as `zero-risk pure domain` (`Is Bugfix: No`, `Risk Tags: None`, pure domain paths only).
-  - Hard-disabled Peer escalation (`enable_escalated_peer: false`): `gemini-4-neon-medium` Peer `swarm` dispatch is unconditionally blocked (`safety_hook.py` & `task_runner.py`, preserving CLI Coordinator and G4 reviewer roles per `R2 §4B`).
+  - Bounded Peer escalation (`enable_escalated_peer: true`): `gemini-4-neon-medium` Peer `swarm` dispatch is active strictly via Option 1 single-use HMAC grant (`task_runner.py mint-escalation-grant --readiness <readiness.json>` after `failed_candidates >= 2`), keeping unbound `swarm(action="add")` and `swarm(action="model")` denied (`safety_hook.py` & `task_runner.py`, preserving CLI Coordinator and G4 reviewer roles per `R2 §4B`).
   - Legacy `peer-coder` subagent and `invoke_subagent(..., Model="flash")` / `flash_lite` tiers are discontinued and forbidden (`MOD-001`).
 - **Independent Reviewer (`codex-room`)**: 2 independent read-only passes (`topstep-review-pass1`, `topstep-review-pass2`) via `codex_room_review.py` parallel on `gpt-6.2-sol` `medium` primary, or sequential `gemini-4-neon-medium` `agy` fallback only (`qualified_routes: ["gemini-4-neon-medium"]`; `gemini-4-carbon-high` removed, `claude-opus-5-5-medium` not promoted) against the materialized `frozen-src` snapshot of the exact candidate SHA.
 
@@ -25,10 +25,11 @@ Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing b
    - Author a self-contained Task Packet using [task-packet-template.md](./references/task-packet-template.md) and write it to `topstep-chart-app/harness/runs/<task-id>/packet.md`.
 2. **G0.5 — Brief Readiness Gate (`brief_gate.py`)**:
    - Run `python topstep-chart-app/harness/scripts/brief_gate.py --packet <packet> --repo-root topstep-chart-app --out <readiness.json>`.
-   - Validates the 5-column `### Boundary & Failure Matrix` whenever `persistence`, `concurrency`/`websocket`, or `session_calendar` is touched, and enforces `enable_escalated_peer: false` (`gemini-4-neon-medium` forbidden for Peer `swarm` dispatch).
+   - Validates the 5-column `### Boundary & Failure Matrix` whenever `persistence`, `concurrency`/`websocket`, or `session_calendar` is touched, and enforces `enable_escalated_peer: true` Option 1 single-use HMAC grant policy for `gemini-4-neon-medium` Peer escalation.
    - Halt (`BLOCKED_BRIEF`) if exit code != `0` or if Peer model fails policy eligibility.
-3. **G1 — Dispatch Peer (`swarm`, `workspace="share"`)**:
+3. **G1 — Dispatch Peer (`swarm`, `workspace="share"`) & Post-Launch Shadow Observer (`G0.5b`)**:
    - Spawn Peer via `swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")` with [peer-system-prompt.md](./references/peer-system-prompt.md) contract and Task Packet path.
+   - **Post-Launch Shadow Observer (Phase 1 `synthetic_only`, non-gating):** Only **after** `swarm(action="add", ...)` returns an accepted worker/roster handle (never before Peer choice; `task_runner.py check-dispatch` is preflight approval only), optionally invoke `python topstep-chart-app/harness/scripts/semantic_gate.py --repo-root topstep-chart-app --synthetic-case-id <case_id> --readiness <readiness.json> --post-launch --dispatch-attempt-id <attempt_id> --worker-handle <handle> --selected-peer-model <model>` as a detached non-gating shadow observer. Observer errors, timeouts, or fallbacks never alter G1 dispatch; set `TOPSTEP_SEMANTIC_GATE_DISABLE=1` for an instant hash-neutral operational stop.
    - Wait via `swarm_wait` for board messages (never poll).
 4. **Debate & Adjudicate**:
    - If Peer posts `REOPEN_REQUEST` or `DEPENDENCY_REQUEST`, inspect the cited `file:line` and plan section directly, then reply with `ACCEPT_AMENDMENT` (incrementing `Packet Version` and re-running `G0.5`), `REJECT_WITH_RATIONALE`, or `ESCALATE_TO_HUMAN`.

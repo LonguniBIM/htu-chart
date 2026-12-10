@@ -98,6 +98,31 @@
         "gemini-4-neon-medium": "gemini_agy",
         "gemini-4-neon-high": "gemini_agy"
       }
+    },
+    "semantic_gate": {
+      "mode": "advisory_with_fallback",
+      "outbound_data_policy": "synthetic_only",
+      "model": "gemini-decision-1",
+      "criteria_version": "1.0.0",
+      "thresholds_version": "1.0.0-hypothesis",
+      "deployment_binding_id": "topstep-paid-prepay-v1",
+      "synthetic_manifest_path": "harness/tests/fixtures/synthetic_smoke_manifest.json",
+      "synthetic_manifest_sha256": "bee69c8e82fc88f33bef35bfb5ac4501c5a372599b48988b778e1f248db76812",
+      "provider_wall_deadline_sec": 8.0,
+      "teardown_margin_sec": 2.0,
+      "half_open_lease_sec": 15.0,
+      "cooldown_sec_402": 600.0,
+      "cooldown_sec_429": 600.0,
+      "cooldown_sec_5xx": 120.0,
+      "thresholds": {
+        "max_prop_firm_risk_prob": 0.2,
+        "min_escalate_choice_confidence": 0.5,
+        "replan_complexity_threshold": 2.5,
+        "ambiguous_confidence_floor": 0.75,
+        "min_confidence_for_low_peer": 0.85,
+        "max_complexity_for_low_peer": 1.0,
+        "max_semantic_risk_for_low_peer": 0.3
+      }
     }
   },
   "circuit_breakers": {

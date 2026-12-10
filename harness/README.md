@@ -53,6 +53,28 @@ python topstep-chart-app/harness/scripts/receipt.py `
 ```
 *(For bug fixes, add `--bugfix --red-proof-json <RED_PROOF_JSON>`.)*
 
+### 6. Phase 1 Semantic Gate Post-Launch Shadow Observer (`synthetic_only`, Non-Gating)
+```powershell
+# Standalone synthetic smoke run (Phase 1 default outbound_data_policy = "synthetic_only"):
+python topstep-chart-app/harness/scripts/semantic_gate.py `
+  --repo-root topstep-chart-app `
+  --synthetic-case-id smoke_pure_domain_low_risk
+
+# Post-launch shadow observer (run ONLY after swarm(action="add") is accepted):
+python topstep-chart-app/harness/scripts/semantic_gate.py `
+  --repo-root topstep-chart-app `
+  --synthetic-case-id smoke_pure_domain_low_risk `
+  --readiness <READINESS_JSON> `
+  --post-launch `
+  --dispatch-attempt-id <ATTEMPT_ID> `
+  --worker-handle <WORKER_HANDLE> `
+  --selected-peer-model gemini-4-hydrogen-high
+
+# Report-only shadow aggregation & offline eval comparison (target checkpoint 2026-12-24):
+python topstep-chart-app/harness/scripts/semantic_gate_report.py --repo-root topstep-chart-app
+```
+*(Set `TOPSTEP_SEMANTIC_GATE_DISABLE=1` for an instant hash-neutral operational stop without modifying `harness/model-policy.json`. Real-packet egress remains disabled in Phase 1.)*
+
 ---
 
 ## Starting Phase 1 with Coordinator (S-L-P)

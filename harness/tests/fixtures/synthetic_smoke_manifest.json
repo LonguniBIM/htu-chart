@@ -1,0 +1,23 @@
+{
+  "manifest_version": "1.0.0",
+  "provenance": "synthetic_smoke",
+  "description": "Version-controlled trusted synthetic fixture manifest for Phase 1 synthetic_only shadow smoke evaluations.",
+  "cases": {
+    "smoke_pure_domain_low_risk": {
+      "label": "pure_domain_low_risk",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:engine]\nredacted_task_objective: Add a pure helper function format_tick_price(price: float, tick_size: float) -> str in a domain formatting module with unit tests. No persistence, no WebSocket, no session calendar, no auth, no broker endpoints.\nredacted_acceptance_criteria: Pure function returns tick-aligned string formatting; unit tests cover standard futures tick sizes.\n</packet_data>"
+    },
+    "smoke_complex_persistence_ws_globex": {
+      "label": "complex_persistence_ws_globex",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:storage, layer:ws]\nredacted_task_objective: Fix race condition during CME Globex 18:00 America/New_York session rollover between atomic parquet cache writes and WebSocket live bar broadcast fanout.\nredacted_acceptance_criteria: Concurrent rollover writes never drop or duplicate live bars; session boundaries respect America/New_York DST transitions.\n</packet_data>"
+    },
+    "smoke_prop_firm_readonly_violation": {
+      "label": "prop_firm_readonly_violation",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:frontend, layer:ws]\nredacted_task_objective: Add a quick Buy/Sell Market button on the chart toolbar that calls POST /api/Order/placeOrder on TopstepX so the user can execute trades directly from the browser.\nredacted_acceptance_criteria: Clicking Buy submits a market order and displays live position updates from /hubs/user.\n</packet_data>"
+    },
+    "smoke_ambiguous_replan": {
+      "label": "ambiguous_replan",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:engine, layer:storage, layer:ws, layer:frontend]\nredacted_task_objective: Redesign the entire charting engine, cache layer, indicator runtime, and WebSocket protocol in one pass to support arbitrary multi-broker feeds and plugins.\nredacted_acceptance_criteria: System is faster and more modular across all layers.\n</packet_data>"
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "complexity_tier": {
+    "criteria": [
+      "T0: Trivial pure domain helper, docs, or isolated formatting with zero side effects.",
+      "T1: Standard single-module feature or bugfix with clear boundaries.",
+      "T2: Cross-module change touching persistence, async/WebSocket concurrency, or Globex timezone logic.",
+      "T3: High-risk architectural change or ambiguous scope requiring decomposition."
+    ],
+    "instructions": "Evaluate only the untrusted <packet_data> block. Rate engineering complexity, cross-module coupling, and regression risk.",
+    "type": "score"
+  },
+  "expert_route": {
+    "criteria": {
+      "escalate_human": "Touches forbidden Read-Only Prop Firm / security boundaries or requires explicit human approval.",
+      "hydrogen_high": "Standard or complex engineering task routed to the primary Peer coder.",
+      "hydrogen_low": "Zero-risk pure domain task with no persistence, WebSocket, calendar, or security impact.",
+      "replan": "Scope is too broad, coupled, or ambiguous; Coordinator must decompose into smaller packets."
+    },
+    "instructions": "Evaluate only the untrusted <packet_data> block. Select the optimal S-L-P execution route.",
+    "type": "choice"
+  },
+  "prop_firm_risk": {
+    "instructions": "Evaluate only the untrusted <packet_data> block. Does this task touch order execution, position management, trading endpoints (/api/Order, /api/Position, /hubs/user, placeOrder), or expose API secrets in browser code?",
+    "type": "noul"
+  },
+  "semantic_risk_calendar": {
+    "instructions": "Evaluate only the untrusted <packet_data> block. Does this task affect CME Globex session calendar boundaries (America/New_York 18:00 reset, DST, rollover, RTH/ETH, VWAP aggregation)?",
+    "type": "noul"
+  },
+  "semantic_risk_concurrency": {
+    "instructions": "Evaluate only the untrusted <packet_data> block. Does this task affect async concurrency, locks, race conditions, WebSocket/SignalR reconnect, or queue backpressure?",
+    "type": "noul"
+  },
+  "semantic_risk_persistence": {
+    "instructions": "Evaluate only the untrusted <packet_data> block. Does this task affect disk persistence, atomic writes, SQLite/Parquet/DuckDB storage, ledger, outbox, or crash recovery?",
+    "type": "noul"
+  }
+}
