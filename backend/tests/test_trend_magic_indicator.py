@@ -2632,11 +2632,73 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                         times.append((time.perf_counter() - t0) * 1000.0)
                     return _percentile(times, 95.0), len(read_tfs)
 
+                async def _bench_apply_and_delete_pair(
+                    *, warmup: int = 2, iters: int = 20
+                ) -> tuple[float, int, float, int, float, int, float, int]:
+                    base_apply_times: list[float] = []
+                    mtf_apply_times: list[float] = []
+                    base_del_times: list[float] = []
+                    mtf_del_times: list[float] = []
+                    max_base_apply_reads = 0
+                    max_mtf_apply_reads = 0
+                    max_base_del_reads = 0
+                    max_mtf_del_reads = 0
+                    for i in range(warmup + iters):
+                        for is_mtf in (False, True):
+                            ind_id = f"tm-val-bench-{'mtf' if is_mtf else 'base'}-{i}"
+                            _, _, a_ms, a_reads = await _apply_tm(
+                                "pane-1",
+                                ind_id,
+                                tfs_8,
+                                show_mtf_table=is_mtf,
+                                include_mtf_table=False,
+                            )
+                            read_tfs.clear()
+                            t_del_0 = time.perf_counter()
+                            del_resp = await client.delete(
+                                f"/api/agent/indicators/{ind_id}?pane_id=pane-1", headers=csrf
+                            )
+                            d_ms = (time.perf_counter() - t_del_0) * 1000.0
+                            assert del_resp.status_code == 200
+                            d_reads = len(read_tfs)
+                            if i >= warmup:
+                                if is_mtf:
+                                    mtf_apply_times.append(a_ms)
+                                    mtf_del_times.append(d_ms)
+                                    max_mtf_apply_reads = max(max_mtf_apply_reads, a_reads)
+                                    max_mtf_del_reads = max(max_mtf_del_reads, d_reads)
+                                else:
+                                    base_apply_times.append(a_ms)
+                                    base_del_times.append(d_ms)
+                                    max_base_apply_reads = max(max_base_apply_reads, a_reads)
+                                    max_base_del_reads = max(max_base_del_reads, d_reads)
+                    return (
+                        _percentile(base_apply_times, 95.0),
+                        max_base_apply_reads,
+                        _percentile(base_del_times, 95.0),
+                        max_base_del_reads,
+                        _percentile(mtf_apply_times, 95.0),
+                        max_mtf_apply_reads,
+                        _percentile(mtf_del_times, 95.0),
+                        max_mtf_del_reads,
+                    )
+
                 # 1) Hidden-path baseline (show_mtf_table=False) vs 8-row visible spec
                 tfs_8 = ["1d", "4h", "405m", "135m", "45m", "30m", "15m", "5m"]
                 tfs_4 = ["405m", "135m", "45m", "15m"]
 
-                base_apply_res, _, base_apply_ms, base_apply_reads = await _apply_tm(
+                (
+                    base_apply_ms,
+                    base_apply_reads,
+                    base_del_ms,
+                    base_del_reads,
+                    app_hidden_ms,
+                    app_hidden_reads,
+                    mtf_del_ms,
+                    mtf_del_reads,
+                ) = await _bench_apply_and_delete_pair()
+
+                base_apply_res, _, _, _ = await _apply_tm(
                     "pane-1",
                     "tm-val-hidden-base",
                     tfs_8,
@@ -2670,18 +2732,14 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                 base_put_p95, base_put_reads = await _bench_http(
                     lambda: client.put("/api/agent/context", headers=csrf, json=put_ctx_body)
                 )
-                read_tfs.clear()
-                t_del_0 = time.perf_counter()
                 del_base = await client.delete(
                     "/api/agent/indicators/tm-val-hidden-base?pane_id=pane-1", headers=csrf
                 )
-                base_del_ms = (time.perf_counter() - t_del_0) * 1000.0
                 assert del_base.status_code == 200
-                base_del_reads = len(read_tfs)
 
                 # Apply 8-row show_mtf_table=True with include_mtf_table=False (frontend path)
                 ws_indicator_events.clear()
-                app_hidden_res, _, app_hidden_ms, app_hidden_reads = await _apply_tm(
+                app_hidden_res, _, _, _ = await _apply_tm(
                     "pane-1", "tm-val-8", tfs_8, show_mtf_table=True, include_mtf_table=False
                 )
                 assert "tables" not in app_hidden_res["outputs"]
@@ -2717,28 +2775,23 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                 assert "tables" not in ctx_ind["outputs"]
                 assert ctx_ind["mtf_table_spec"]["eligible"] is True
 
+                del_extra_reads = mtf_del_reads - base_del_reads
                 assert mtf_list_reads - base_list_reads == 0
                 assert mtf_ctx_reads - base_ctx_reads == 0
                 assert mtf_put_reads == 0 and base_put_reads == 0
                 assert app_hidden_reads - base_apply_reads == 0
+                assert del_extra_reads == 0
                 assert app_hidden_reads <= 2  # only pane bars/coverage read, 0 off-pane MTF reads
                 assert mtf_list_p95 - base_list_p95 <= 5.0
                 assert mtf_ctx_p95 - base_ctx_p95 <= 5.0
                 assert mtf_put_p95 - base_put_p95 <= 5.0
                 assert app_hidden_ms - base_apply_ms <= 5.0
+                assert mtf_del_ms - base_del_ms <= 5.0
 
-                # Test DELETE capability-only (0 MTF reads, <=5ms delta vs baseline)
-                read_tfs.clear()
-                ws_indicator_events.clear()
-                t_del_1 = time.perf_counter()
                 del_mtf = await client.delete(
                     "/api/agent/indicators/tm-val-8?pane_id=pane-1", headers=csrf
                 )
-                mtf_del_ms = (time.perf_counter() - t_del_1) * 1000.0
                 assert del_mtf.status_code == 200
-                del_extra_reads = len(read_tfs) - base_del_reads
-                assert del_extra_reads == 0
-                assert mtf_del_ms - base_del_ms <= 5.0
 
                 # 2) Active-row writer VAL-001 benchmark: 4-row (1-pane & 2-pane)
                 await _apply_tm(
@@ -3031,6 +3084,234 @@ def test_compute_mtf_missing_bucket_count_1m_31day_gap_fast() -> None:
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
     assert missing >= 1
     assert elapsed_ms < 50.0
+
+
+async def test_list_indicators_remains_lock_free_across_concurrent_revisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: list_indicators never holds _workspace_lock during Parquet I/O on any attempt.
+
+    Defect caught: Final retry attempt falling back to _evaluate_active_indicators_for_pane
+    under _workspace_lock and blocking context mutations across MTF Parquet reads.
+    """
+    app, upstream, tg_client = _new_test_app(tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            start_15m = _ny_ts(2025, 1, 16, 18, 0)
+            bars_15m = _build_session_bars(start_15m, 120, "15m", tf_sec=900, root_symbol="MES")
+            bars_5m = _build_session_bars(start_15m, 360, "5m", tf_sec=300, root_symbol="MES")
+            cid = "CON.F.US.MES.H26"
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "5m"),
+                bars_5m,
+                root_symbol="MES",
+            )
+
+            ctx = app.state.chart_context_service
+            now_after_15m = bucket_bounds(bars_15m[-1].time, "15m", root_symbol="MES")[1] + 60
+            monkeypatch.setattr(ctx, "_now_utc", lambda: now_after_15m)
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "5m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-lockfree",
+                "name": "TM Lockfree",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "atr_smoothing": "sma",
+                    "mtf_timeframes": ["15m"],
+                },
+            }
+            v = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+            p = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+            )
+            await ctx.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+                preview_token=p["preview_token"],
+            )
+
+            orig_read_bars = app.state.parquet_store.read_bars
+            attempts_seen = 0
+            lock_held_during_read: list[bool] = []
+            ws_lock = ctx._workspace_lock("default")
+
+            async def _wrapped_read_bars(
+                key: StorageDatasetKey, *args: Any, **kwargs: Any
+            ) -> list[OHLCVBar]:
+                nonlocal attempts_seen
+                lock_held_during_read.append(ws_lock.locked())
+                if key.timeframe == "15m" and attempts_seen < 3:
+                    attempts_seen += 1
+                    await ctx.update_context(
+                        workspace_id="default",
+                        active_pane_id="pane-1",
+                        panes=[
+                            {
+                                "pane_id": "pane-1",
+                                "root_symbol": "MES",
+                                "contract_id": cid,
+                                "timeframe": "5m",
+                                "live_mode": False,
+                                "playback_mode": "live",
+                                "visible_time_range": {
+                                    "from": bars_5m[0].time,
+                                    "to": bars_5m[-1].time - attempts_seen * 300,
+                                },
+                            }
+                        ],
+                    )
+                return await orig_read_bars(key, *args, **kwargs)
+
+            monkeypatch.setattr(app.state.parquet_store, "read_bars", _wrapped_read_bars)
+            rev_before = ctx._workspaces["default"].context_revision
+            res = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            assert attempts_seen == 3
+            assert res["context_revision"] == rev_before + 2
+            assert ctx._workspaces["default"].context_revision == rev_before + 3
+            assert lock_held_during_read and all(not held for held in lock_held_during_read)
+            assert res["indicators"][0]["outputs"]["tables"][0]["rows"][0]["status"] == "ok"
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def test_trend_magic_mtf_isolates_parquet_read_exception_to_failing_tf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: A Parquet read exception on one MTF timeframe yields corrupted for that TF only.
+
+    Defect caught: Unhandled read_bars exception crashing the entire GET /api/agent/indicators call
+    instead of marking only the failing timeframe row corrupted while preserving healthy rows.
+    """
+    app, upstream, tg_client = _new_test_app(tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            start_15m = _ny_ts(2025, 1, 16, 18, 0)
+            bars_15m = _build_session_bars(start_15m, 120, "15m", tf_sec=900, root_symbol="MES")
+            cid = "CON.F.US.MES.H26"
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+
+            ctx = app.state.chart_context_service
+            now_after_15m = bucket_bounds(bars_15m[-1].time, "15m", root_symbol="MES")[1] + 60
+            monkeypatch.setattr(ctx, "_now_utc", lambda: now_after_15m)
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-read-err-iso",
+                "name": "TM Read Error Isolation",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "atr_smoothing": "sma",
+                    "mtf_timeframes": ["45m", "5m", "15m"],
+                },
+            }
+            v = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+            p = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+            )
+            await ctx.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+                preview_token=p["preview_token"],
+            )
+
+            orig_read_bars = app.state.parquet_store.read_bars
+            orig_load_tf = ctx._load_trend_magic_mtf_bars_for_tf
+
+            async def _failing_read_bars(
+                key: StorageDatasetKey, *args: Any, **kwargs: Any
+            ) -> list[OHLCVBar]:
+                if key.timeframe in {"45m", "5m"}:
+                    raise RuntimeError("corrupt parquet footer")
+                return await orig_read_bars(key, *args, **kwargs)
+
+            async def _failing_load_tf(**kwargs: Any) -> Any:
+                if kwargs.get("timeframe") == "45m":
+                    raise RuntimeError("corrupt parquet footer")
+                return await orig_load_tf(**kwargs)
+
+            monkeypatch.setattr(app.state.parquet_store, "read_bars", _failing_read_bars)
+            monkeypatch.setattr(ctx, "_load_trend_magic_mtf_bars_for_tf", _failing_load_tf)
+
+            listed = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            rows = {
+                r["timeframe"]: r for r in listed["indicators"][0]["outputs"]["tables"][0]["rows"]
+            }
+            assert rows["45m"]["status"] == "corrupted"
+            assert rows["45m"]["level"] is None
+            assert rows["5m"]["status"] == "corrupted"
+            assert rows["5m"]["level"] is None
+            assert rows["15m"]["status"] == "ok"
+            assert rows["15m"]["level"] is not None
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
 
 
 

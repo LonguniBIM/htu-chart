@@ -7737,12 +7737,37 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     );
     expect(okOut.tables).toEqual([validTable]);
 
-    const invalidCases: Array<{ label: string; tbl: AgentIndicatorTable; m?: typeof meta }> = [
+    const invalidCases: Array<{
+      label: string;
+      tbl: AgentIndicatorTable;
+      m?: {
+        contractId: string;
+        liveMode: boolean;
+        paneTimeframe: string;
+        playbackMode: "replay";
+        expectedReplayCutoffUtc?: number | null | undefined;
+      };
+    }> = [
       { label: "wrong contract", tbl: { ...validTable, contract_id: "CON.F.US.MNQ.H26" } },
       { label: "wrong live_mode", tbl: { ...validTable, live_mode: true } },
       { label: "wrong pane_timeframe", tbl: { ...validTable, pane_timeframe: "15m" } },
       { label: "wrong playback_mode", tbl: { ...validTable, playback_mode: "live" } },
       { label: "wrong replay_cursor_time", tbl: { ...validTable, replay_cursor_time: cursor + 300 } },
+      {
+        label: "missing expectedReplayCutoffUtc (undefined)",
+        tbl: validTable,
+        m: {
+          contractId: meta.contractId,
+          liveMode: meta.liveMode,
+          paneTimeframe: meta.paneTimeframe,
+          playbackMode: meta.playbackMode,
+        },
+      },
+      {
+        label: "missing expectedReplayCutoffUtc (null)",
+        tbl: validTable,
+        m: { ...meta, expectedReplayCutoffUtc: null },
+      },
       {
         label: "cutoff exceeds cursor + paneTf",
         tbl: { ...validTable, replay_cutoff_utc: cursor + 900, as_of_time: cursor + 900 },
@@ -8637,8 +8662,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     ]);
 
     // Emit ONE subscription-limit error while both off-pane streams await ACK.
-    // Because pane-1 re-evaluated ordinarySubVersion after pane-2 mounted, MES|15m is the
-    // last-queued pending entry and is the ONLY stream degraded; MNQ|5m stays subscribed.
+    // Because pane-1 re-evaluated ordinarySubVersion after pane-2 mounted, the shared FIFO
+    // pending queue holds [MNQ|5m, MES|15m]. FIFO shift() degrades MNQ|5m (first in queue)
+    // while MES|15m (second in queue) remains subscribed and still refreshes pane-1.
     await act(async () => {
       sharedWs.emitError({
         type: "error",
@@ -8648,36 +8674,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     });
 
     expect(sharedWs.getActiveKeys().sort()).toEqual([
+      "CON.F.US.MES.H26|15m",
       "CON.F.US.MES.H26|405m",
       "CON.F.US.MNQ.H26|405m",
-      "CON.F.US.MNQ.H26|5m",
     ]);
 
-    // Refused MES|15m no longer triggers off-pane refresh; surviving MNQ|5m triggers pane-2 refresh
+    // Refused MNQ|5m no longer triggers off-pane refresh; surviving MES|15m triggers pane-1 refresh
     fetchAgentIndicatorsMock.mockClear();
-    await act(async () => {
-      sharedWs.emitBarUpdate({
-        type: "bar_update",
-        contract_id: "CON.F.US.MES.H26",
-        timeframe: "15m",
-        live_mode: false,
-        is_recovered_historical: false,
-        recovery_tag: null,
-        bar: {
-          time: t0 + 900,
-          open: 5000,
-          high: 5005,
-          low: 4998,
-          close: 5004,
-          volume: 100,
-          is_closed: true,
-        },
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
-
     await act(async () => {
       sharedWs.emitBarUpdate({
         type: "bar_update",
@@ -8699,8 +8702,31 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      sharedWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "15m",
+        live_mode: false,
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: {
+          time: t0 + 900,
+          open: 5000,
+          high: 5005,
+          low: 4998,
+          close: 5004,
+          volume: 100,
+          is_closed: true,
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
-    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-2");
+    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-1");
 
     view.unmount();
     expect(sharedWs.getActiveKeys()).toEqual([]);

@@ -3730,9 +3730,9 @@ class ChartContextService:
                 shared_raw_reads: dict[
                     tuple[str, bool, str, int], tuple[int, asyncio.Task[list[OHLCVBar]]]
                 ] = {}
-                results = await asyncio.gather(
-                    *(
-                        self._load_trend_magic_mtf_bars_for_tf(
+                async def _load_one_tf(norm_tf: str) -> TrendMagicMtfTimeframeInput:
+                    try:
+                        return await self._load_trend_magic_mtf_bars_for_tf(
                             contract_id=contract_id,
                             root_symbol=root_symbol,
                             live_mode=live_mode,
@@ -3744,8 +3744,21 @@ class ChartContextService:
                             shared_raw_reads=shared_raw_reads,
                             dataset_max_limits=dataset_max_limits,
                         )
-                        for norm_tf, _ in pending_loads
-                    )
+                    except Exception as exc:
+                        logger.warning(
+                            "Trend Magic MTF load failed for contract=%s tf=%s: %s",
+                            contract_id,
+                            norm_tf,
+                            exc,
+                        )
+                        return TrendMagicMtfTimeframeInput(
+                            timeframe=norm_tf,
+                            closed_bars=(),
+                            corrupted=True,
+                        )
+
+                results = await asyncio.gather(
+                    *(_load_one_tf(norm_tf) for norm_tf, _ in pending_loads)
                 )
                 for (norm_tf, cache_key), loaded in zip(pending_loads, results, strict=True):
                     if cache is not None:
@@ -4393,7 +4406,8 @@ class ChartContextService:
         self._require_enabled()
         norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
         max_attempts = 3
-        for attempt in range(max_attempts):
+        last_evaluated: dict[str, Any] | None = None
+        for _attempt in range(max_attempts):
             async with self._workspace_lock(norm_ws):
                 ws = await self._ensure_workspace(norm_ws)
                 pane, _, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
@@ -4403,22 +4417,6 @@ class ChartContextService:
                     root_symbol=pane.root_symbol,
                 )
                 pane_records = ws.active_indicators.get(pane.pane_id, {})
-                if attempt == max_attempts - 1:
-                    indicators = await self._evaluate_active_indicators_for_pane(
-                        ws,
-                        pane,
-                        effective_cursor=eff_cursor,
-                        show_closed_bt7h=show_closed_bt7h,
-                        include_mtf_table=include_mtf_table,
-                    )
-                    return {
-                        "workspace_id": norm_ws,
-                        "pane_id": pane.pane_id,
-                        "context_revision": ws.context_revision,
-                        "replay_cursor_time": eff_cursor,
-                        "replay_cutoff_utc": replay_cutoff_utc,
-                        "indicators": indicators,
-                    }
                 pane_snapshot = pane.to_dict()
                 initial_scope = (
                     pane.scope_key(),
@@ -4446,6 +4444,15 @@ class ChartContextService:
                     show_closed_bt7h=show_closed_bt7h,
                     include_mtf_table=include_mtf_table,
                 )
+
+            last_evaluated = {
+                "workspace_id": norm_ws,
+                "pane_id": str(pane_snapshot["pane_id"]),
+                "context_revision": initial_context_revision,
+                "replay_cursor_time": eff_cursor,
+                "replay_cutoff_utc": replay_cutoff_utc,
+                "indicators": indicators,
+            }
 
             async with self._workspace_lock(norm_ws):
                 ws = await self._ensure_workspace(norm_ws)
@@ -4477,16 +4484,11 @@ class ChartContextService:
                             rec.cached_outputs = cached_out
                             rec.evaluated_timeframe = eval_tf
                             rec.evaluated_replay_cursor_time = eval_cur
-                    return {
-                        "workspace_id": norm_ws,
-                        "pane_id": cur_pane.pane_id,
-                        "context_revision": ws.context_revision,
-                        "replay_cursor_time": eff_cursor,
-                        "replay_cutoff_utc": replay_cutoff_utc,
-                        "indicators": indicators,
-                    }
+                    return last_evaluated
 
-        raise RuntimeError("list_indicators failed to converge")
+        if last_evaluated is None:
+            raise RuntimeError("list_indicators failed to converge")
+        return last_evaluated
 
     def get_status_snapshot(self) -> dict[str, Any]:
         """Return strictly redacted agent and sandbox readiness status for /api/status."""

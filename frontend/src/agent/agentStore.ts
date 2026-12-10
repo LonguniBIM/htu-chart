@@ -390,6 +390,7 @@ export interface AgentStoreState {
   previewDraftFingerprint: string | null;
   indicatorsByPane: Record<string, AgentActiveIndicator[]>;
   indicatorScopeByPane: Record<string, string>;
+  replayCutoffUtcByPane: Record<string, number | null>;
   hydrationByPane: Record<string, PaneHydrationEntry>;
   hydrationGenByPane: Record<string, number>;
 
@@ -590,22 +591,14 @@ function isValidMtfTableAtCursor(
       return false;
     }
     const paneTfSec = timeframeToSeconds(meta?.paneTimeframe ?? table.pane_timeframe);
-    if (meta?.expectedReplayCutoffUtc !== undefined) {
-      if (
-        meta.expectedReplayCutoffUtc === null ||
-        !Number.isInteger(meta.expectedReplayCutoffUtc)
-      ) {
-        return false;
-      }
-      expectedCutoff = meta.expectedReplayCutoffUtc;
-    } else if (
-      typeof table.replay_cutoff_utc === "number" &&
-      Number.isInteger(table.replay_cutoff_utc)
+    if (
+      meta?.expectedReplayCutoffUtc === undefined ||
+      meta.expectedReplayCutoffUtc === null ||
+      !Number.isInteger(meta.expectedReplayCutoffUtc)
     ) {
-      expectedCutoff = table.replay_cutoff_utc;
-    } else {
       return false;
     }
+    expectedCutoff = meta.expectedReplayCutoffUtc;
     if (
       expectedCutoff < cursorTime ||
       expectedCutoff > cursorTime + paneTfSec ||
@@ -2635,6 +2628,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     previewDraftFingerprint: null,
     indicatorsByPane: {},
     indicatorScopeByPane: {},
+    replayCutoffUtcByPane: {},
     hydrationByPane: {},
     hydrationGenByPane: {},
 
@@ -3618,6 +3612,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 indicatorsByPane: {
                   ...state.indicatorsByPane,
                   [res.pane_id]: normalizedIndicators,
+                },
+                replayCutoffUtcByPane: {
+                  ...state.replayCutoffUtcByPane,
+                  [res.pane_id]: res.replay_cutoff_utc ?? null,
                 },
                 ...(bindingScopeToStore !== undefined
                   ? {
@@ -5019,6 +5017,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         previewDraftFingerprint: null,
         indicatorsByPane: {},
         indicatorScopeByPane: {},
+        replayCutoffUtcByPane: {},
         hydrationByPane: {},
         hydrationGenByPane: {},
         mcpTools: [],

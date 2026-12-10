@@ -713,7 +713,7 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
             if (!/subscription|limit|supported|enabled/i.test(msg.detail)) {
               return;
             }
-            const refused = pending.pop();
+            const refused = pending.shift();
             refused?.onRefused();
           })
         : () => {};
@@ -1784,6 +1784,7 @@ export function ChartPane({
   const paneBindingScopeKey = `${pane.root_symbol}|${resolvedContractIdForScope}|${pane.live_mode ? 1 : 0}`;
   const agentIndicatorsForPane = useAgentStore((s) => s.indicatorsByPane[pane.pane_id]);
   const indicatorScopeForPane = useAgentStore((s) => s.indicatorScopeByPane[pane.pane_id]);
+  const replayCutoffUtcForPane = useAgentStore((s) => s.replayCutoffUtcByPane[pane.pane_id]);
   const activeAgentIndicators = useMemo(
     () =>
       indicatorScopeForPane !== undefined &&
@@ -1806,9 +1807,17 @@ export function ChartPane({
               liveMode: pane.live_mode,
               paneTimeframe: pane.timeframe,
               playbackMode: "replay",
+              expectedReplayCutoffUtc: replayCutoffUtcForPane ?? null,
             }),
           })),
-    [activeAgentIndicators, pane.live_mode, pane.timeframe, replayCursorTime, resolvedContractIdForScope],
+    [
+      activeAgentIndicators,
+      pane.live_mode,
+      pane.timeframe,
+      replayCursorTime,
+      replayCutoffUtcForPane,
+      resolvedContractIdForScope,
+    ],
   );
   const activeAgentIndicatorsRef = useRef<readonly AgentActiveIndicator[]>(
     replayFilteredAgentIndicators,
