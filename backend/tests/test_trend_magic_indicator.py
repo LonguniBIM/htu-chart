@@ -4295,6 +4295,30 @@ async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
                 include_forming=True,
             )
             assert resample_calls == 4
+
+            # Replay mode calls latest_tradable_closed_bucket_end_utc only once (for norm_tf)
+            boundary_calls: list[str] = []
+            orig_latest = context_service_mod.latest_tradable_closed_bucket_end_utc
+
+            def _counting_latest(ts: int, tf_name: str, **kwargs: Any) -> int | None:
+                boundary_calls.append(tf_name)
+                return orig_latest(ts, tf_name, **kwargs)
+
+            monkeypatch.setattr(
+                context_service_mod,
+                "latest_tradable_closed_bucket_end_utc",
+                _counting_latest,
+            )
+            await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="90m",
+                closed_limit=500,
+                replay_cutoff_utc=at_1815_00,
+                include_forming=False,
+            )
+            assert boundary_calls == ["90m"]
     finally:
         await tg_client.aclose()
         await upstream.aclose()

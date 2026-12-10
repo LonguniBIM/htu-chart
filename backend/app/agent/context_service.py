@@ -3460,8 +3460,10 @@ class ChartContextService:
         require_complete_buckets: bool,
         allow_forming: bool,
         expected_closed_end_utc: int | None,
-        source_closed_end_utc: int | None,
-        live_source_closed_end_utc: int | None,
+        horizon_utc: int,
+        source_tf: str | None,
+        live_source_tf: str,
+        is_native_live_tf: bool,
         target_key: StorageDatasetKey,
         source_key: StorageDatasetKey | None,
         live_source_key: StorageDatasetKey | None,
@@ -3519,6 +3521,15 @@ class ChartContextService:
         ):
             return None
 
+        source_bucket_open_utc = (
+            bucket_open_utc(horizon_utc, source_tf) if source_tf is not None else None
+        )
+        live_source_bucket_open_utc = (
+            bucket_open_utc(horizon_utc, live_source_tf)
+            if (allow_forming and not is_native_live_tf and live_source_tf != source_tf)
+            else None
+        )
+
         return (
             contract_id,
             root_symbol,
@@ -3528,8 +3539,8 @@ class ChartContextService:
             require_complete_buckets,
             allow_forming,
             expected_closed_end_utc,
-            source_closed_end_utc,
-            live_source_closed_end_utc,
+            source_bucket_open_utc,
+            live_source_bucket_open_utc,
             target_fp,
             source_fp,
             live_source_fp,
@@ -3641,25 +3652,6 @@ class ChartContextService:
             if horizon_utc < t_end:
                 active_bucket_open_utc = t_open
 
-        source_closed_end_utc = (
-            latest_tradable_closed_bucket_end_utc(
-                horizon_utc,
-                source_tf,
-                root_symbol=root_symbol,
-            )
-            if source_tf is not None
-            else None
-        )
-        live_source_closed_end_utc = (
-            latest_tradable_closed_bucket_end_utc(
-                horizon_utc,
-                live_source_tf,
-                root_symbol=root_symbol,
-            )
-            if (allow_forming and not is_native_live_tf and live_source_tf != source_tf)
-            else None
-        )
-
         mtf_cache_key = (
             self._build_mtf_closed_bar_cache_key(
                 contract_id=contract_id,
@@ -3670,8 +3662,10 @@ class ChartContextService:
                 require_complete_buckets=require_complete_buckets,
                 allow_forming=allow_forming,
                 expected_closed_end_utc=expected_closed_end_utc,
-                source_closed_end_utc=source_closed_end_utc,
-                live_source_closed_end_utc=live_source_closed_end_utc,
+                horizon_utc=horizon_utc,
+                source_tf=source_tf,
+                live_source_tf=live_source_tf,
+                is_native_live_tf=is_native_live_tf,
                 target_key=target_key,
                 source_key=source_key,
                 live_source_key=live_source_key,
