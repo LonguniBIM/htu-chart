@@ -1706,20 +1706,29 @@ def test_g4_codex_findings_regressions(tmp_path: Path, monkeypatch: pytest.Monke
 # ---------------------------------------------------------------------------
 
 
-def test_step3_provision_paid_binding_is_non_secret_and_verifies(tmp_path: Path) -> None:
+def test_step3_provision_paid_binding_is_non_secret_and_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     state_dir = tmp_path / "state"
     raw_key = "AIzaSySyntheticPaidKeyForOfflineTest123456"
-    binding_path = ppb.provision_binding(
-        api_key=raw_key,
-        gcp_project_number="123456789012",
-        owner_authorized_by="Long Dang",
-        state_dir=state_dir,
+    monkeypatch.setenv("GEMINI_API_KEY", raw_key)
+    rc_prov = ppb.main(
+        [
+            "--gcp-project-number",
+            "123456789012",
+            "--owner",
+            "Long Dang",
+            "--state-dir",
+            str(state_dir),
+        ]
     )
+    assert rc_prov == 0
+    binding_path = state_dir / "paid-deployment-binding.json"
     assert binding_path.is_file()
     raw_text = binding_path.read_text(encoding="utf-8")
     # Raw API key MUST NEVER appear in paid-deployment-binding.json
     assert raw_key not in raw_text
-    assert ppb.verify_binding(api_key=raw_key, state_dir=state_dir) is True
+    assert ppb.main(["--verify-only", "--state-dir", str(state_dir)]) == 0
     assert ppb.verify_binding(api_key="AIzaSyWrongKey00000000000000000000000", state_dir=state_dir) is False
 
 

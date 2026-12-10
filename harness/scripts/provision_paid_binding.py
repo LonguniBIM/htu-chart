@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--state-dir",
         default=None,
-        help="Optional override for %LOCALAPPDATA%/topstep-harness.",
+        help="Optional override for %%LOCALAPPDATA%%/topstep-harness.",
     )
     parser.add_argument(
         "--verify-only",
