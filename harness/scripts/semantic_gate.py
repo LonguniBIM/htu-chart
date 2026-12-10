@@ -1092,9 +1092,13 @@ def validate_stored_semantic_artifact(
         cx_val = decisions.get("complexity_expected_score")
         if not _is_finite_number(cx_val) or not (0.0 <= float(cx_val) <= 3.0):
             return (False, "Invalid LIVE_EVALUATED complexity_expected_score.")
+        w_choice_val = decisions.get("wire_choice")
+        l_choice_val = decisions.get("local_choice")
         if (
-            decisions.get("wire_choice") not in EXPECTED_CHOICE_KEYS
-            or decisions.get("local_choice") not in EXPECTED_CHOICE_KEYS
+            not isinstance(w_choice_val, str)
+            or w_choice_val not in EXPECTED_CHOICE_KEYS
+            or not isinstance(l_choice_val, str)
+            or l_choice_val not in EXPECTED_CHOICE_KEYS
         ):
             return (False, "Invalid LIVE_EVALUATED choice field.")
         usage_val = decisions.get("usage")
@@ -1321,11 +1325,13 @@ def _run_subprocess_worker(
             "--worker-stage-out",
             str(stage_file),
         ]
-        if t_deadline - mclock() <= 0.0:
+        remaining_for_child = t_deadline - mclock()
+        if remaining_for_child <= 0.0:
             return ProviderCallOutcome(
                 status="DEGRADED_FALLBACK",
                 fallback_reason="deadline_exhausted_before_call",
             )
+        cmd.extend(["--remaining-budget-sec", f"{remaining_for_child:.6f}"])
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -2220,7 +2226,7 @@ def run_semantic_gate(
 
         # Transient non-authoritative local states must NEVER permanently occupy the immutable canonical path,
         # but MUST record telemetry loss so the attempt is counted in the denominator.
-        if outcome.fallback_reason in ("cooldown_active", "missing_api_key"):
+        if outcome.fallback_reason in ("cooldown_active", "missing_api_key", "sdk_not_installed"):
             _record_loss(
                 loss_reason=str(outcome.fallback_reason),
                 r_root=root_task_id,
@@ -2375,7 +2381,10 @@ def _execute_internal_worker(args: argparse.Namespace) -> int:
         )
         return 0
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    t_deadline = time.monotonic() + policy.provider_wall_deadline_sec
+    child_budget = policy.provider_wall_deadline_sec
+    if args.remaining_budget_sec is not None:
+        child_budget = min(child_budget, float(args.remaining_budget_sec))
+    t_deadline = time.monotonic() + child_budget
     outcome = call_gemini_decision_provider(
         api_key=api_key,
         policy=policy,
@@ -2448,6 +2457,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-policy-sha256", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--expected-criteria-sha256", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--expected-payload-sha256", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--remaining-budget-sec", type=float, default=None, help=argparse.SUPPRESS)
     return parser
 
 

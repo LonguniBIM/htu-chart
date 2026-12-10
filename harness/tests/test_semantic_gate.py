@@ -1671,3 +1671,31 @@ def test_g4_codex_findings_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     }
     assert sgr.resolve_executed_peer_model(obs_mismatch_worker, mismatch_idx) == "UNRESOLVED"
 
+    # P1-001 / SG-R02 (r6): unhashable wire_choice=[] in stored LIVE artifact returns (False, ...) without TypeError
+    bad_choice_ok, _ = sg.validate_stored_semantic_artifact(
+        {
+            "schema_version": sg.SCHEMA_VERSION,
+            "status": "LIVE_EVALUATED",
+            "evaluated_at_utc": "2026-12-10T00:00:00+00:00",
+            "model": "gemini-decision-1",
+            "criteria_version": "1.0.0",
+            "thresholds_version": "1.0.0-hypothesis",
+            "identity": {k: None for k in sg.IDENTITY_FIELD_NAMES},
+            "decisions": {
+                "prop_firm_risk_prob": 0.05,
+                "semantic_risk_persistence_prob": 0.05,
+                "semantic_risk_concurrency_prob": 0.05,
+                "semantic_risk_calendar_prob": 0.05,
+                "c_route": 0.9,
+                "complexity_expected_score": 0.4,
+                "wire_choice": [],
+                "local_choice": "hydrogen_low",
+                "usage": {"total_input_tokens": 10, "total_output_tokens": 0},
+            },
+            "recommended_action": "DISPATCH_PEER_HYDROGEN_LOW",
+            "recommended_peer_model": sg.LOW_MODEL,
+        },
+        {k: None for k in sg.IDENTITY_FIELD_NAMES},
+    )
+    assert bad_choice_ok is False
+
