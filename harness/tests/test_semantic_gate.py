@@ -46,7 +46,9 @@ def _make_valid_policy_block(
         "thresholds_version": "1.0.0-hypothesis",
         "deployment_binding_id": "topstep-paid-prepay-v1",
         "synthetic_manifest_path": str(manifest_path),
-        "synthetic_manifest_sha256": sg.sha256_file(manifest_path),
+        "synthetic_manifest_sha256": sg.sha256_bytes(
+            manifest_path.read_bytes().replace(b"\r\n", b"\n")
+        ),
         "provider_wall_deadline_sec": provider_wall_deadline_sec,
         "teardown_margin_sec": teardown_margin_sec,
         "half_open_lease_sec": half_open_lease_sec,
@@ -1071,7 +1073,7 @@ def test_checked_in_model_policy_matches_manifest_sha256() -> None:
     payload, manifest_sha, payload_sha = sg.load_verified_synthetic_case(
         REPO_ROOT, policy, "smoke_pure_domain_low_risk"
     )
-    assert manifest_sha == sg.sha256_file(REAL_MANIFEST_PATH)
+    assert manifest_sha == sg.sha256_bytes(REAL_MANIFEST_PATH.read_bytes().replace(b"\r\n", b"\n"))
     assert manifest_sha == policy.synthetic_manifest_sha256
     assert len(payload_sha) == 64
     assert "<packet_data>" in payload
@@ -1561,7 +1563,7 @@ def test_g4_codex_findings_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     assert sg._execute_internal_worker(w_drift) == 0
     assert json.loads(stage_drift.read_text(encoding="utf-8"))["fallback_reason"] == "worker_identity_drift"
 
-    # P1-004 / P2-005: real task_runner.py DISPATCH_APPROVED event resolves executed_peer_model
+    # P1-002 / P2-002: preflight DISPATCH_APPROVED alone NEVER proves executed_peer_model -> UNRESOLVED
     runs_ev = tmp_path / "ev_runs"
     (runs_ev / "T-EV").mkdir(parents=True, exist_ok=True)
     (runs_ev / "T-EV" / "ledger.json").write_text(
@@ -1589,5 +1591,39 @@ def test_g4_codex_findings_regressions(tmp_path: Path, monkeypatch: pytest.Monke
         "dispatch_attempt_id": "att-ev-1",
         "worker_handle": "peer-ev",
     }
-    assert sgr.resolve_executed_peer_model(obs_ev, ev_idx) == sg.HIGH_MODEL
+    assert sgr.resolve_executed_peer_model(obs_ev, ev_idx) == "UNRESOLVED"
+
+    # P1-004: LIVE_EVALUATED with empty decisions or bad recommended_peer_model rejected
+    bad_live_ok, _ = sg.validate_stored_semantic_artifact(
+        {
+            "schema_version": sg.SCHEMA_VERSION,
+            "status": "LIVE_EVALUATED",
+            "evaluated_at_utc": "2026-12-10T00:00:00+00:00",
+            "model": "gemini-decision-1",
+            "criteria_version": "1.0.0",
+            "thresholds_version": "1.0.0-hypothesis",
+            "identity": {k: None for k in sg.IDENTITY_FIELD_NAMES},
+            "decisions": {},
+            "recommended_action": "",
+            "recommended_peer_model": 123,
+        },
+        {k: None for k in sg.IDENTITY_FIELD_NAMES},
+    )
+    assert bad_live_ok is False
+
+    # P1-005 & P2-003: report sets loss_sink_unverified=True on invalid state_dir and skips identity:null artifacts
+    bad_art_dir = tmp_path / "rep_root" / "harness" / "runs" / "T-BAD" / "v1"
+    bad_art_dir.mkdir(parents=True, exist_ok=True)
+    (bad_art_dir / "semantic_gate.000000000000.000000000000.000000000000.json").write_text(
+        json.dumps({"schema_version": "1.0.0", "status": "LIVE_EVALUATED", "identity": None}),
+        encoding="utf-8",
+    )
+    rep = sgr.generate_shadow_report(
+        repo_root=tmp_path / "rep_root",
+        state_dir=blocked_state,
+        eval_path=REAL_EVAL_PATH,
+        policy_path=policy_path,
+    )
+    assert rep["loss_sink_unverified"] is True
+    assert rep["provider_results_summary"]["total_fixtures"] == 0
 

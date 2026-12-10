@@ -142,7 +142,6 @@ def resolve_executed_peer_model(
     obs_attempt = obs.get("dispatch_attempt_id")
     obs_worker = obs.get("worker_handle")
     matched_models: set[str] = set()
-    epoch_event_models: set[str] = set()
     for rec in attempts:
         rec_attempt = rec.get("dispatch_attempt_id")
         rec_worker = rec.get("worker_handle")
@@ -155,24 +154,17 @@ def resolve_executed_peer_model(
             model_val = rec.get("executed_peer_model") or rec.get("peer_model")
             if isinstance(model_val, str) and model_val.strip():
                 matched_models.add(model_val.strip())
-        elif not rec_attempt and not rec_worker:
-            # task_runner.py DISPATCH_APPROVED event (epoch-scoped fallback when unambiguous)
-            model_val = rec.get("executed_peer_model") or rec.get("peer_model")
-            if isinstance(model_val, str) and model_val.strip():
-                epoch_event_models.add(model_val.strip())
 
     if len(matched_models) == 1:
         return next(iter(matched_models))
-    if not matched_models and len(epoch_event_models) == 1:
-        return next(iter(epoch_event_models))
     return "UNRESOLVED"
 
 
 def load_ledger_index(runs_dir: Path) -> dict[tuple[str, str, int], list[dict[str, Any]]]:
     """Scan ledger.json files under runs_dir for independent executed-model evidence.
 
-    Supports both explicit `dispatch_attempts` entries and real `task_runner.py`
-    `events` (`kind == "DISPATCH_APPROVED"`, `detail.peer_model`).
+    Only explicit attempt/worker execution records (`dispatch_attempts`) qualify;
+    preflight `DISPATCH_APPROVED` events never prove executed Peer model.
     """
     index: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     if not runs_dir.is_dir():
@@ -194,16 +186,6 @@ def load_ledger_index(runs_dir: Path) -> dict[tuple[str, str, int], list[dict[st
             index.setdefault((root_id, task_id, pver), []).extend(
                 e for e in entries if isinstance(e, dict)
             )
-        events = data.get("events")
-        if isinstance(events, list):
-            for ev in events:
-                if not isinstance(ev, dict) or ev.get("kind") != "DISPATCH_APPROVED":
-                    continue
-                detail = ev.get("detail")
-                if isinstance(detail, dict) and isinstance(detail.get("peer_model"), str):
-                    index.setdefault((root_id, task_id, pver), []).append(
-                        {"peer_model": detail["peer_model"]}
-                    )
     return index
 
 
@@ -392,7 +374,10 @@ def generate_shadow_report(
                 rec = json.loads(p.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if not isinstance(rec, dict) or "identity" not in rec:
+            if not isinstance(rec, dict):
+                continue
+            identity = rec.get("identity")
+            if not isinstance(identity, dict):
                 continue
             st = str(rec.get("status") or "UNKNOWN")
             provider_status_counts[st] = provider_status_counts.get(st, 0) + 1
@@ -400,8 +385,8 @@ def generate_shadow_report(
                 {
                     "path": p.relative_to(repo_root).as_posix(),
                     "status": st,
-                    "input_source_kind": rec.get("identity", {}).get("input_source_kind"),
-                    "synthetic_case_id": rec.get("identity", {}).get("synthetic_case_id"),
+                    "input_source_kind": identity.get("input_source_kind"),
+                    "synthetic_case_id": identity.get("synthetic_case_id"),
                     "recommended_action": rec.get("recommended_action"),
                 }
             )
@@ -442,7 +427,19 @@ def generate_shadow_report(
                 }
             )
 
-    loss_summary = aggregate_telemetry_loss(resolved_state_dir / "telemetry-loss.jsonl")
+    loss_path = resolved_state_dir / "telemetry-loss.jsonl"
+    sink_unverified = loss_sink_unverified
+    if (resolved_state_dir.exists() and not resolved_state_dir.is_dir()) or (
+        loss_path.exists() and not loss_path.is_file()
+    ):
+        sink_unverified = True
+        loss_summary = {"raw_lines": 0, "dedup_epochs": 0, "by_reason": {}, "epochs": []}
+    else:
+        try:
+            loss_summary = aggregate_telemetry_loss(loss_path)
+        except OSError:
+            sink_unverified = True
+            loss_summary = {"raw_lines": 0, "dedup_epochs": 0, "by_reason": {}, "epochs": []}
     offline_eval = (
         evaluate_offline_fixtures(resolved_eval_path, policy.thresholds)
         if resolved_eval_path.is_file()
@@ -453,7 +450,7 @@ def generate_shadow_report(
         "report_version": "1.0.0",
         "policy_sha256": policy_sha256,
         "outbound_data_policy": policy.outbound_data_policy,
-        "loss_sink_unverified": loss_sink_unverified,
+        "loss_sink_unverified": sink_unverified,
         "provider_results_summary": {
             "total_fixtures": len(provider_results),
             "by_status": provider_status_counts,

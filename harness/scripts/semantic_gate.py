@@ -349,6 +349,10 @@ def validate_semantic_gate_policy(raw_policy: Any) -> SemanticGatePolicy:
 
     model = _require_non_empty_str(raw_policy, "model")
     criteria_version = _require_non_empty_str(raw_policy, "criteria_version")
+    if criteria_version != CRITERIA_VERSION:
+        raise SemanticPolicyError(
+            f"Unsupported Phase 1 criteria_version '{criteria_version}'; expected '{CRITERIA_VERSION}'."
+        )
     thresholds_version = _require_non_empty_str(raw_policy, "thresholds_version")
     deployment_binding_id = _require_non_empty_str(raw_policy, "deployment_binding_id")
     manifest_path = _require_non_empty_str(raw_policy, "synthetic_manifest_path")
@@ -1061,8 +1065,25 @@ def validate_stored_semantic_artifact(
     rec_action = record.get("recommended_action")
     rec_model = record.get("recommended_peer_model")
     if status == "LIVE_EVALUATED":
-        if not isinstance(decisions, dict) or not isinstance(rec_action, str):
-            return (False, "LIVE_EVALUATED requires non-null decisions and recommended_action.")
+        required_dec_keys = (
+            "prop_firm_risk_prob",
+            "semantic_risk_persistence_prob",
+            "semantic_risk_concurrency_prob",
+            "semantic_risk_calendar_prob",
+            "complexity_expected_score",
+            "wire_choice",
+            "local_choice",
+            "c_route",
+            "usage",
+        )
+        if (
+            not isinstance(decisions, dict)
+            or not all(k in decisions for k in required_dec_keys)
+            or not isinstance(rec_action, str)
+            or not rec_action.strip()
+            or not (rec_model is None or (isinstance(rec_model, str) and bool(rec_model.strip())))
+        ):
+            return (False, "LIVE_EVALUATED requires valid decisions, non-empty recommended_action, and valid recommended_peer_model.")
     else:
         if decisions is not None or rec_action is not None or rec_model is not None:
             return (
@@ -1539,7 +1560,7 @@ def run_semantic_gate(
     try:
         questions, criteria_sha256 = load_rubric(resolved_rubric_path)
         policy, policy_sha256 = load_model_policy(resolved_policy_path)
-        if policy.criteria_version == CRITERIA_VERSION and criteria_sha256 != FROZEN_RUBRIC_V1_SHA256:
+        if criteria_sha256 != FROZEN_RUBRIC_V1_SHA256:
             raise SemanticPolicyError("Frozen rubric SHA-256 mismatch against approved QUESTIONS_V1.")
     except SemanticPolicyError as exc:
         _record_loss(loss_reason="semantic_policy_invalid")
@@ -2130,8 +2151,17 @@ def run_semantic_gate(
             evaluated_at_utc=utc_now_iso(clock()),
         )
 
-    # Transient non-authoritative local states must NEVER permanently occupy the immutable canonical path
+    # Transient non-authoritative local states must NEVER permanently occupy the immutable canonical path,
+    # but MUST record telemetry loss so the attempt is counted in the denominator.
     if outcome.fallback_reason in ("cooldown_active", "missing_api_key"):
+        _record_loss(
+            loss_reason=str(outcome.fallback_reason),
+            r_root=root_task_id,
+            r_task=task_id,
+            r_ver=packet_version,
+            r_ready_sha=readiness_sha256,
+            r_pol_sha=policy_sha256,
+        )
         return GateExecutionResult(
             artifact=artifact,
             artifact_path=None,
@@ -2251,7 +2281,7 @@ def _execute_internal_worker(args: argparse.Namespace) -> int:
         )
         return 0
     questions, crit_sha = load_rubric(Path(args.rubric_path))
-    if policy.criteria_version == CRITERIA_VERSION and crit_sha != FROZEN_RUBRIC_V1_SHA256:
+    if crit_sha != FROZEN_RUBRIC_V1_SHA256:
         stage_out.write_text(
             json.dumps({"status": "DEGRADED_FALLBACK", "fallback_reason": "semantic_policy_invalid"}),
             encoding="utf-8",
