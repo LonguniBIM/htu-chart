@@ -3292,7 +3292,7 @@ class ChartContextService:
         eff_limit = self._validate_indicator_limit(limit, default_limit=max_bars)
 
         max_attempts = 3
-        for attempt in range(max_attempts):
+        for _attempt in range(max_attempts):
             now_utc = self._now_utc()
             attempt_key = self._build_bt7h_eval_inputs_cache_key(
                 contract_id=contract_id,
@@ -3426,40 +3426,26 @@ class ChartContextService:
                 effective_cursor=effective_cursor,
                 now_utc=self._now_utc(),
             )
-            if after_key != attempt_key:
-                if attempt < max_attempts - 1:
-                    continue
-                q_start, q_end = self._closed_405m_quality_bounds(
-                    root_symbol=root_symbol,
-                    effective_cursor=effective_cursor,
-                    now_utc=self._now_utc(),
+            if after_key == attempt_key:
+                return (
+                    list(tail_tuple),
+                    copy.deepcopy(state_snap) if state_snap is not None else None,
+                    history_truncated,
                 )
-                for tf_name in ("405m", "1m", "5m", "15m"):
-                    q_meta = await self._compute_quality_metadata(
-                        key=StorageDatasetKey("topstepx", live_mode, contract_id, tf_name),
-                        start_ts=q_start,
-                        end_ts=q_end,
-                        half_open=True,
-                    )
-                    if q_meta["has_corrupted_coverage"]:
-                        raise DataQualityError(
-                            f"Indicator evaluation refused: overlapping {tf_name} coverage is "
-                            "CORRUPTED or has quarantined bars"
-                        )
-                if after_key is not None and after_key[:-1] == attempt_key[:-1]:
-                    return (
-                        list(tail_tuple),
-                        copy.deepcopy(state_snap) if state_snap is not None else None,
-                        history_truncated,
-                    )
-                raise RevisionConflictError(attempt + 1, attempt)
-            return (
-                list(tail_tuple),
-                copy.deepcopy(state_snap) if state_snap is not None else None,
-                history_truncated,
-            )
 
-        raise AssertionError("unreachable")
+        tail_tuple, state_snap, history_truncated, _ = await self._compute_bt7h_eval_inputs(
+            contract_id=contract_id,
+            root_symbol=root_symbol,
+            live_mode=live_mode,
+            effective_cursor=effective_cursor,
+            eff_limit=eff_limit,
+            collect_next_corrupted=False,
+        )
+        return (
+            list(tail_tuple),
+            copy.deepcopy(state_snap) if state_snap is not None else None,
+            history_truncated,
+        )
 
     async def _defective_coverage_intervals(
         self,

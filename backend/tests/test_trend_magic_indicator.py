@@ -4994,7 +4994,21 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
     assert len(ctx._bt7h_eval_inputs_cache) == 0
     assert len(ctx._bt7h_eval_inflight) == 0
 
-    # Persistent mid-flight Parquet/bucket fingerprint churn across all retry attempts -> HTTP 409
+    # Persistent mid-flight bucket churn across all retry attempts falls back to uncached compute:
+    # clean coverage returns valid bars (no RevisionConflictError); CORRUPTED raises error
+    cid_churn = "CON.F.US.MES.U26"
+    await parquet_store.upsert_bars(
+        StorageDatasetKey("topstepx", False, cid_churn, "15m"),
+        m15_bars,
+        root_symbol="MES",
+    )
+    await sqlite_store.record_coverage(
+        StorageDatasetKey("topstepx", False, cid_churn, "15m"),
+        t_open_1,
+        t_close_2,
+        status="COMPLETE",
+    )
+
     churn_calls = 0
 
     async def _churning_load(*args: Any, **kwargs: Any) -> Any:
@@ -5004,15 +5018,36 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
         return await orig_load(*args, **kwargs)
 
     monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _churning_load)
-    with pytest.raises(RevisionConflictError):
+    tail_churn, state_churn, trunc_churn = await ctx._prepare_bt7h_eval_inputs(
+        contract_id=cid_churn,
+        root_symbol="MES",
+        live_mode=False,
+        effective_cursor=None,
+        limit=None,
+    )
+    assert churn_calls == 4  # 3 churned attempts + 1 direct uncached fallback
+    assert len(tail_churn) == 2
+    assert state_churn is None
+    assert trunc_churn is False
+    assert len(ctx._bt7h_eval_inputs_cache) == 0
+    assert len(ctx._bt7h_eval_inflight) == 0
+
+    await sqlite_store.record_coverage(
+        StorageDatasetKey("topstepx", False, cid_churn, "405m"),
+        t_open_1,
+        t_close_1,
+        status="CORRUPTED",
+        quarantined_count=1,
+    )
+    with pytest.raises(DataQualityError):
         await ctx._prepare_bt7h_eval_inputs(
-            contract_id="CON.F.US.MES.U26",
+            contract_id=cid_churn,
             root_symbol="MES",
             live_mode=False,
             effective_cursor=None,
             limit=None,
         )
-    assert churn_calls == 3
+    assert churn_calls == 5
     assert len(ctx._bt7h_eval_inputs_cache) == 0
     assert len(ctx._bt7h_eval_inflight) == 0
 
@@ -5093,7 +5128,7 @@ async def test_bt7h_live_eval_inputs_unrelated_metadata_db_churn_returns_clean_b
         effective_cursor=None,
         limit=None,
     )
-    assert db_churn_calls == 3
+    assert db_churn_calls == 4  # 3 churned attempts + 1 direct uncached fallback
     assert len(tail) == 2
     assert state is None
     assert truncated is False
