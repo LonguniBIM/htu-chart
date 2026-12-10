@@ -157,6 +157,128 @@ class SyntheticManifestError(ValueError):
     """Raised when synthetic_smoke_manifest.json fails SHA-256 or case lookup."""
 
 
+class PacketProjectionError(ValueError):
+    """Raised when real-packet allowlist projection fails closed (empty or forbidden pattern)."""
+
+
+FORBIDDEN_EGRESS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("google_api_key", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
+    ("openai_or_sk_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")),
+    ("github_pat", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}")),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
+    (
+        "inline_secret_assignment",
+        re.compile(r"(?i)\b(api[_-]?key|secret|password|(?:access[_-]?)?token)\s*[:=]\s*['\"]?[^\s'\"]{6,}"),
+    ),
+    ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("windows_host_path", re.compile(r"\b[A-Za-z]:\\[^\s]+")),
+    ("unc_host_path", re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s]+")),
+    ("posix_home_path", re.compile(r"(?:/Users/|/home/)[^\s]+")),
+)
+FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+OBJECTIVE_HEADINGS = frozenset({"objective", "task objective", "goal", "summary"})
+ACCEPTANCE_HEADINGS = frozenset(
+    {"acceptance criteria", "verification / acceptance criteria", "verification criteria"}
+)
+MAX_OBJECTIVE_CHARS = 1500
+MAX_ACCEPTANCE_CHARS = 2000
+
+
+def map_paths_to_layer_tags(paths: list[str]) -> list[str]:
+    """Deterministically map repo-relative owned_paths to abstract allowlist layer tags."""
+    tags: set[str] = set()
+    for raw in paths:
+        norm = str(raw).replace("\\", "/").strip().lower()
+        if not norm:
+            continue
+        if "engine/" in norm or norm.startswith("backend/app/engine") or norm.startswith("backend/engine"):
+            tags.add("layer:engine")
+        if "storage/" in norm or "parquet" in norm or "duckdb" in norm or "sqlite" in norm:
+            tags.add("layer:storage")
+        if "/ws/" in norm or "ws_" in norm or "websocket" in norm or "signalr" in norm or "topstep/" in norm:
+            tags.add("layer:ws")
+        if norm.startswith("frontend/") or "/frontend/" in norm:
+            tags.add("layer:frontend")
+        if norm.startswith("research/") or "/research/" in norm:
+            tags.add("layer:research")
+        if norm.startswith("harness/") or norm.startswith(".agents/"):
+            tags.add("layer:harness")
+    return sorted(tags)
+
+
+def _extract_markdown_sections(markdown_text: str) -> dict[str, str]:
+    """Extract top-level/sub-level markdown sections normalized by lowercase heading title."""
+    cleaned = FENCED_CODE_BLOCK_RE.sub("", markdown_text)
+    sections: dict[str, list[str]] = {}
+    current_key: str | None = None
+    for line in cleaned.splitlines():
+        m = MARKDOWN_HEADING_RE.match(line)
+        if m:
+            title = re.sub(r"^\d+[\.)]\s*", "", m.group(2).strip().lower())
+            current_key = title
+            sections.setdefault(current_key, [])
+        elif current_key is not None:
+            sections[current_key].append(line)
+    return {k: "\n".join(v).strip() for k, v in sections.items()}
+
+
+def _check_forbidden_egress_patterns(text: str) -> str | None:
+    for label, pattern in FORBIDDEN_EGRESS_PATTERNS:
+        if pattern.search(text):
+            return label
+    return None
+
+
+def project_packet_for_gate(
+    packet_text: str,
+    readiness_data: dict[str, Any],
+) -> tuple[str, str]:
+    """Allowlist-only 3-field projection for redacted_packet_allowed mode (V3/V4 §2.3).
+
+    Drops all unknown sections, code snippets, logs, and raw file paths.
+    Fails closed (raises PacketProjectionError) on empty fields or any forbidden secret/PII/host-path match.
+    Returns (projected_payload, outbound_payload_sha256).
+    """
+    raw_owned = readiness_data.get("owned_paths")
+    if not isinstance(raw_owned, list):
+        raw_owned = []
+    layer_tags = map_paths_to_layer_tags([str(p) for p in raw_owned])
+    if not layer_tags:
+        raise PacketProjectionError("projection_empty_layer_tags")
+
+    sections = _extract_markdown_sections(packet_text)
+    objective_parts = [
+        sections[k] for k in sections if k in OBJECTIVE_HEADINGS and sections[k].strip()
+    ]
+    acceptance_parts = [
+        sections[k] for k in sections if k in ACCEPTANCE_HEADINGS and sections[k].strip()
+    ]
+
+    objective = re.sub(r"\s+", " ", " ".join(objective_parts)).strip()
+    acceptance = re.sub(r"\s+", " ", " ".join(acceptance_parts)).strip()
+    if not objective or not acceptance:
+        raise PacketProjectionError("projection_missing_required_sections")
+
+    objective = objective[:MAX_OBJECTIVE_CHARS]
+    acceptance = acceptance[:MAX_ACCEPTANCE_CHARS]
+
+    for field_name, value in (("objective", objective), ("acceptance", acceptance)):
+        matched_rule = _check_forbidden_egress_patterns(value)
+        if matched_rule is not None:
+            raise PacketProjectionError(f"forbidden_egress_pattern:{field_name}:{matched_rule}")
+
+    projected = (
+        "<packet_data>\n"
+        f"abstract_layer_tags: [{', '.join(layer_tags)}]\n"
+        f"redacted_task_objective: {objective}\n"
+        f"redacted_acceptance_criteria: {acceptance}\n"
+        "</packet_data>"
+    )
+    return (projected, sha256_bytes(projected.encode("utf-8")))
+
+
 @dataclass(frozen=True)
 class SemanticGateThresholds:
     max_prop_firm_risk_prob: float
@@ -1289,7 +1411,9 @@ def _run_subprocess_worker(
     policy_path: Path,
     rubric_path: Path,
     repo_root: Path,
-    synthetic_case_id: str,
+    synthetic_case_id: str | None = None,
+    packet_path: Path | None = None,
+    readiness_path: Path | None = None,
     t_deadline: float,
     teardown_margin_sec: float,
     expected_policy_sha256: str,
@@ -1314,8 +1438,6 @@ def _run_subprocess_worker(
             str(rubric_path),
             "--repo-root",
             str(repo_root),
-            "--synthetic-case-id",
-            synthetic_case_id,
             "--expected-policy-sha256",
             expected_policy_sha256,
             "--expected-criteria-sha256",
@@ -1325,6 +1447,12 @@ def _run_subprocess_worker(
             "--worker-stage-out",
             str(stage_file),
         ]
+        if synthetic_case_id:
+            cmd.extend(["--synthetic-case-id", synthetic_case_id])
+        if packet_path is not None:
+            cmd.extend(["--packet", str(packet_path)])
+        if readiness_path is not None:
+            cmd.extend(["--readiness", str(readiness_path)])
         remaining_for_child = t_deadline - mclock()
         if remaining_for_child <= 0.0:
             return ProviderCallOutcome(
@@ -1456,7 +1584,7 @@ def _check_paid_binding(
     api_key: str,
     expected_binding_id: str,
 ) -> bool:
-    """Fail-closed check for redacted_packet_allowed (Phase 1 never enables this)."""
+    """Fail-closed check for redacted_packet_allowed (V3/V4 §2.3)."""
     binding_path = state_dir / "paid-deployment-binding.json"
     if not binding_path.is_file():
         return False
@@ -1470,6 +1598,12 @@ def _check_paid_binding(
         data.get("binding_id") == expected_binding_id
         and data.get("key_fingerprint_sha256") == salted_key_fingerprint(api_key)
         and data.get("billing_tier") == "paid_prepay_no_training"
+        and isinstance(data.get("gcp_project_number"), str)
+        and bool(data["gcp_project_number"].strip())
+        and isinstance(data.get("owner_authorized_by"), str)
+        and bool(data["owner_authorized_by"].strip())
+        and isinstance(data.get("paid_verified_at_utc"), str)
+        and bool(data["paid_verified_at_utc"].strip())
     )
 
 
@@ -1884,70 +2018,194 @@ def run_semantic_gate(
         input_source_kind = "synthetic_manifest"
         provenance = "synthetic_smoke"
     else:
-        # redacted_packet_allowed: fail-closed without verified paid-deployment-binding.json
-        api_key_check = active_env.get("GEMINI_API_KEY", "").strip()
-        if not api_key_check or not _check_paid_binding(
-            state_dir=resolved_state_dir,
-            api_key=api_key_check,
-            expected_binding_id=policy.deployment_binding_id,
-        ):
-            identity = build_identity(
-                root_task_id=root_task_id,
-                task_id=task_id,
-                packet_version=packet_version,
-                base_sha=base_sha,
-                packet_sha256=packet_sha256,
-                readiness_sha256=readiness_sha256,
-                policy_sha256=policy_sha256,
-                criteria_sha256=criteria_sha256,
-                input_source_kind="real_packet",
-                synthetic_manifest_sha256=None,
-                synthetic_case_id=None,
-                outbound_payload_sha256=None,
-            )
-            art = _build_artifact_record(
-                identity=identity,
-                policy=policy,
-                status="SKIPPED_EGRESS_POLICY",
-                decisions=None,
-                recommended_action=None,
-                recommended_peer_model=None,
-                matched_row=None,
-                fallback_reason="missing_or_mismatched_paid_binding",
-                http_status=None,
-                error_detail=None,
-                evaluated_at_utc=utc_now_iso(clock()),
-            )
-            return GateExecutionResult(artifact=art, artifact_path=None)
-        # Even if binding existed, Phase 1 does not implement real-packet projection
-        identity = build_identity(
-            root_task_id=root_task_id,
-            task_id=task_id,
-            packet_version=packet_version,
-            base_sha=base_sha,
-            packet_sha256=packet_sha256,
-            readiness_sha256=readiness_sha256,
-            policy_sha256=policy_sha256,
-            criteria_sha256=criteria_sha256,
-            input_source_kind="real_packet",
-            synthetic_manifest_sha256=None,
-            synthetic_case_id=None,
-            outbound_payload_sha256=None,
-        )
-        art = _build_artifact_record(
-            identity=identity,
-            policy=policy,
-            status="SKIPPED_EGRESS_POLICY",
-            decisions=None,
-            recommended_action=None,
-            recommended_peer_model=None,
-            matched_row=None,
-            fallback_reason="real_packet_projection_not_enabled_phase1",
-            http_status=None,
-            error_detail=None,
-            evaluated_at_utc=utc_now_iso(clock()),
-        )
-        return GateExecutionResult(artifact=art, artifact_path=None)
+        # redacted_packet_allowed: fail-closed unless paid-deployment-binding.json + packet/readiness + 3-field projection ALL pass
+        if synthetic_case_id and packet_path is None:
+            try:
+                outbound_payload, manifest_sha256, payload_sha256 = load_verified_synthetic_case(
+                    repo_root, policy, synthetic_case_id
+                )
+            except SyntheticManifestError as exc:
+                _record_loss(
+                    loss_reason="semantic_policy_invalid",
+                    r_root=root_task_id,
+                    r_task=task_id,
+                    r_ver=packet_version,
+                    r_ready_sha=readiness_sha256,
+                    r_pol_sha=policy_sha256,
+                )
+                identity = build_identity(
+                    root_task_id=root_task_id,
+                    task_id=task_id,
+                    packet_version=packet_version,
+                    base_sha=base_sha,
+                    packet_sha256=packet_sha256,
+                    readiness_sha256=readiness_sha256,
+                    policy_sha256=policy_sha256,
+                    criteria_sha256=criteria_sha256,
+                    input_source_kind="synthetic_manifest",
+                    synthetic_manifest_sha256=policy.synthetic_manifest_sha256,
+                    synthetic_case_id=synthetic_case_id,
+                    outbound_payload_sha256=None,
+                )
+                art = _build_artifact_record(
+                    identity=identity,
+                    policy=policy,
+                    status="SKIPPED_EGRESS_POLICY",
+                    decisions=None,
+                    recommended_action=None,
+                    recommended_peer_model=None,
+                    matched_row=None,
+                    fallback_reason="synthetic_manifest_verification_failed",
+                    http_status=None,
+                    error_detail=str(exc),
+                    evaluated_at_utc=utc_now_iso(clock()),
+                )
+                return GateExecutionResult(
+                    artifact=art,
+                    artifact_path=None,
+                    loss_sink_unverified=loss_sink_unverified,
+                    telemetry_loss_recorded=telemetry_loss_recorded,
+                    stderr_warnings=tuple(warnings),
+                )
+            input_source_kind = "synthetic_manifest"
+            provenance = "synthetic_smoke"
+        else:
+            api_key_check = active_env.get("GEMINI_API_KEY", "").strip()
+            if not api_key_check or not _check_paid_binding(
+                state_dir=resolved_state_dir,
+                api_key=api_key_check,
+                expected_binding_id=policy.deployment_binding_id,
+            ):
+                identity = build_identity(
+                    root_task_id=root_task_id,
+                    task_id=task_id,
+                    packet_version=packet_version,
+                    base_sha=base_sha,
+                    packet_sha256=packet_sha256,
+                    readiness_sha256=readiness_sha256,
+                    policy_sha256=policy_sha256,
+                    criteria_sha256=criteria_sha256,
+                    input_source_kind="redacted_packet",
+                    synthetic_manifest_sha256=None,
+                    synthetic_case_id=None,
+                    outbound_payload_sha256=None,
+                )
+                art = _build_artifact_record(
+                    identity=identity,
+                    policy=policy,
+                    status="SKIPPED_EGRESS_POLICY",
+                    decisions=None,
+                    recommended_action=None,
+                    recommended_peer_model=None,
+                    matched_row=None,
+                    fallback_reason="missing_or_mismatched_paid_binding",
+                    http_status=None,
+                    error_detail=None,
+                    evaluated_at_utc=utc_now_iso(clock()),
+                )
+                return GateExecutionResult(artifact=art, artifact_path=None)
+
+            if packet_path is None or not packet_path.is_file() or readiness_path is None:
+                identity = build_identity(
+                    root_task_id=root_task_id,
+                    task_id=task_id,
+                    packet_version=packet_version,
+                    base_sha=base_sha,
+                    packet_sha256=packet_sha256,
+                    readiness_sha256=readiness_sha256,
+                    policy_sha256=policy_sha256,
+                    criteria_sha256=criteria_sha256,
+                    input_source_kind="redacted_packet",
+                    synthetic_manifest_sha256=None,
+                    synthetic_case_id=None,
+                    outbound_payload_sha256=None,
+                )
+                art = _build_artifact_record(
+                    identity=identity,
+                    policy=policy,
+                    status="SKIPPED_EGRESS_POLICY",
+                    decisions=None,
+                    recommended_action=None,
+                    recommended_peer_model=None,
+                    matched_row=None,
+                    fallback_reason="missing_packet_or_readiness",
+                    http_status=None,
+                    error_detail=None,
+                    evaluated_at_utc=utc_now_iso(clock()),
+                )
+                return GateExecutionResult(artifact=art, artifact_path=None)
+
+            disk_packet_bytes = packet_path.read_bytes()
+            disk_packet_sha = sha256_bytes(disk_packet_bytes)
+            if packet_sha256 and disk_packet_sha != packet_sha256:
+                identity = build_identity(
+                    root_task_id=root_task_id,
+                    task_id=task_id,
+                    packet_version=packet_version,
+                    base_sha=base_sha,
+                    packet_sha256=packet_sha256,
+                    readiness_sha256=readiness_sha256,
+                    policy_sha256=policy_sha256,
+                    criteria_sha256=criteria_sha256,
+                    input_source_kind="redacted_packet",
+                    synthetic_manifest_sha256=None,
+                    synthetic_case_id=None,
+                    outbound_payload_sha256=None,
+                )
+                art = _build_artifact_record(
+                    identity=identity,
+                    policy=policy,
+                    status="SKIPPED_EGRESS_POLICY",
+                    decisions=None,
+                    recommended_action=None,
+                    recommended_peer_model=None,
+                    matched_row=None,
+                    fallback_reason="packet_sha256_mismatch",
+                    http_status=None,
+                    error_detail=None,
+                    evaluated_at_utc=utc_now_iso(clock()),
+                )
+                return GateExecutionResult(artifact=art, artifact_path=None)
+
+            try:
+                outbound_payload, payload_sha256 = project_packet_for_gate(
+                    disk_packet_bytes.decode("utf-8"), readiness_data
+                )
+            except (UnicodeDecodeError, PacketProjectionError):
+                identity = build_identity(
+                    root_task_id=root_task_id,
+                    task_id=task_id,
+                    packet_version=packet_version,
+                    base_sha=base_sha,
+                    packet_sha256=disk_packet_sha,
+                    readiness_sha256=readiness_sha256,
+                    policy_sha256=policy_sha256,
+                    criteria_sha256=criteria_sha256,
+                    input_source_kind="redacted_packet",
+                    synthetic_manifest_sha256=None,
+                    synthetic_case_id=None,
+                    outbound_payload_sha256=None,
+                )
+                art = _build_artifact_record(
+                    identity=identity,
+                    policy=policy,
+                    status="SKIPPED_EGRESS_POLICY",
+                    decisions=None,
+                    recommended_action=None,
+                    recommended_peer_model=None,
+                    matched_row=None,
+                    fallback_reason="packet_projection_rejected",
+                    http_status=None,
+                    error_detail=None,
+                    evaluated_at_utc=utc_now_iso(clock()),
+                )
+                return GateExecutionResult(artifact=art, artifact_path=None)
+
+            manifest_sha256 = None
+            synthetic_case_id = None
+            packet_sha256 = disk_packet_sha
+            input_source_kind = "redacted_packet"
+            provenance = "real_packet_redacted"
 
     identity = build_identity(
         root_task_id=root_task_id,
@@ -2144,6 +2402,8 @@ def run_semantic_gate(
                                 rubric_path=resolved_rubric_path,
                                 repo_root=repo_root,
                                 synthetic_case_id=synthetic_case_id,
+                                packet_path=packet_path,
+                                readiness_path=readiness_path,
                                 t_deadline=t_deadline,
                                 teardown_margin_sec=policy.teardown_margin_sec,
                                 expected_policy_sha256=policy_sha256,
@@ -2367,9 +2627,31 @@ def _execute_internal_worker(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
         return 0
-    payload, _msha, payload_sha = load_verified_synthetic_case(
-        repo_root, policy, str(args.synthetic_case_id)
-    )
+    if args.synthetic_case_id:
+        payload, _msha, payload_sha = load_verified_synthetic_case(
+            repo_root, policy, str(args.synthetic_case_id)
+        )
+    elif policy.outbound_data_policy == "redacted_packet_allowed" and args.packet and args.readiness:
+        api_key_worker = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key_worker or not _check_paid_binding(
+            state_dir=resolve_state_dir(),
+            api_key=api_key_worker,
+            expected_binding_id=policy.deployment_binding_id,
+        ):
+            stage_out.write_text(
+                json.dumps({"status": "SKIPPED_EGRESS_POLICY", "fallback_reason": "missing_or_mismatched_paid_binding"}),
+                encoding="utf-8",
+            )
+            return 0
+        readiness_obj = json.loads(Path(args.readiness).read_text(encoding="utf-8"))
+        packet_str = Path(args.packet).read_text(encoding="utf-8")
+        payload, payload_sha = project_packet_for_gate(packet_str, readiness_obj)
+    else:
+        stage_out.write_text(
+            json.dumps({"status": "SKIPPED_EGRESS_POLICY", "fallback_reason": "synthetic_only_egress_policy"}),
+            encoding="utf-8",
+        )
+        return 0
     if (
         (args.expected_policy_sha256 and pol_sha != args.expected_policy_sha256)
         or (args.expected_criteria_sha256 and crit_sha != args.expected_criteria_sha256)

@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
+from harness.scripts import provision_paid_binding as ppb
 from harness.scripts import semantic_gate as sg
 from harness.scripts import semantic_gate_report as sgr
 
@@ -1698,4 +1699,144 @@ def test_g4_codex_findings_regressions(tmp_path: Path, monkeypatch: pytest.Monke
         {k: None for k in sg.IDENTITY_FIELD_NAMES},
     )
     assert bad_choice_ok is False
+
+
+# ---------------------------------------------------------------------------
+# Step 3 — Real-Packet Activation Gate (Allowlist 3-Field Projection & Paid Binding)
+# ---------------------------------------------------------------------------
+
+
+def test_step3_provision_paid_binding_is_non_secret_and_verifies(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    raw_key = "AIzaSySyntheticPaidKeyForOfflineTest123456"
+    binding_path = ppb.provision_binding(
+        api_key=raw_key,
+        gcp_project_number="123456789012",
+        owner_authorized_by="Long Dang",
+        state_dir=state_dir,
+    )
+    assert binding_path.is_file()
+    raw_text = binding_path.read_text(encoding="utf-8")
+    # Raw API key MUST NEVER appear in paid-deployment-binding.json
+    assert raw_key not in raw_text
+    assert ppb.verify_binding(api_key=raw_key, state_dir=state_dir) is True
+    assert ppb.verify_binding(api_key="AIzaSyWrongKey00000000000000000000000", state_dir=state_dir) is False
+
+
+def test_step3_project_packet_for_gate_allowlist_and_fail_closed_redaction() -> None:
+    clean_packet = (
+        "# Task Packet: Tick Formatter\n\n"
+        "## Objective\n"
+        "Add a pure tick price formatting helper in the engine layer.\n"
+        "```python\n"
+        "SECRET_CODE_SNIPPET = 'must_be_dropped'\n"
+        "```\n\n"
+        "## Acceptance Criteria\n"
+        "All futures tick sizes format deterministically with unit test coverage.\n\n"
+        "## Internal Logs (Unknown Section)\n"
+        "C:\\Users\\Admin\\secret\\dump.log and user@example.com should be dropped completely.\n"
+    )
+    readiness = {"owned_paths": ["backend/app/engine/formatting.py", "backend/tests/test_fmt.py"]}
+    projected, digest = sg.project_packet_for_gate(clean_packet, readiness)
+    assert len(digest) == 64
+    assert projected.startswith("<packet_data>\n")
+    assert "abstract_layer_tags: [layer:engine]" in projected
+    assert "SECRET_CODE_SNIPPET" not in projected
+    assert "dump.log" not in projected
+    assert "backend/app/engine/formatting.py" not in projected
+
+    # Forbidden patterns inside allowlisted sections MUST fail closed
+    for bad_snippet in (
+        "Use key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456",
+        "Contact owner@example.com for approval",
+        r"Read file from D:\01_DCMvn\secret\creds.txt",
+        "Set token = supersecrettoken123",
+    ):
+        bad_pkt = f"## Objective\n{bad_snippet}\n\n## Acceptance Criteria\nPasses unit tests.\n"
+        with pytest.raises(sg.PacketProjectionError):
+            sg.project_packet_for_gate(bad_pkt, readiness)
+
+
+def test_step3_redacted_packet_allowed_gate_end_to_end_offline(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(
+        tmp_path,
+        _make_valid_policy_block(
+            REAL_MANIFEST_PATH,
+            outbound_data_policy="redacted_packet_allowed",
+        ),
+    )
+    state_dir = tmp_path / "state"
+    pkt_path = tmp_path / "harness" / "runs" / "T-REAL-01" / "v1" / "packet.md"
+    pkt_path.parent.mkdir(parents=True, exist_ok=True)
+    pkt_text = (
+        "## Objective\n"
+        "Add pure price tick formatting helper for futures symbols.\n\n"
+        "## Acceptance Criteria\n"
+        "Unit tests cover MES, MNQ, MYM, and MGC tick sizes.\n"
+    )
+    pkt_path.write_text(pkt_text, encoding="utf-8")
+    pkt_sha = sg.sha256_file(pkt_path)
+
+    readiness_path = tmp_path / "harness" / "runs" / "T-REAL-01" / "v1" / "readiness.json"
+    readiness_path.write_text(
+        json.dumps(
+            {
+                "root_task_id": "T-REAL-01",
+                "task_id": "T-REAL-01",
+                "packet_version": 1,
+                "base_sha": "f4a09d8a99b985526488c016bbd6997acca362b2",
+                "packet_sha256": pkt_sha,
+                "policy_sha256": sg.sha256_file(policy_path),
+                "status": "VALID",
+                "eligible_peer_models": [sg.HIGH_MODEL, sg.LOW_MODEL],
+                "owned_paths": ["backend/app/engine/formatting.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+    paid_key = "AIzaSyVerifiedPaidPrepayOfflineKey987654"
+
+    # 1. Missing paid-deployment-binding.json -> SKIPPED_EGRESS_POLICY with 0 calls
+    res_no_bind = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        packet_path=pkt_path,
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": paid_key},
+    )
+    assert counter["calls"] == 0
+    assert res_no_bind.artifact["status"] == "SKIPPED_EGRESS_POLICY"
+    assert res_no_bind.artifact["fallback_reason"] == "missing_or_mismatched_paid_binding"
+
+    # 2. Provision matching non-secret binding -> LIVE_EVALUATED with 0 prose in artifact
+    ppb.provision_binding(
+        api_key=paid_key,
+        gcp_project_number="123456789012",
+        owner_authorized_by="Long Dang",
+        state_dir=state_dir,
+    )
+    res_live = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        packet_path=pkt_path,
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": paid_key},
+    )
+    assert counter["calls"] == 1
+    assert res_live.artifact["status"] == "LIVE_EVALUATED"
+    assert res_live.artifact["identity"]["input_source_kind"] == "redacted_packet"
+    assert res_live.artifact_path is not None and res_live.artifact_path.is_file()
+    stored_raw = res_live.artifact_path.read_text(encoding="utf-8")
+    # Zero packet prose retained in semantic_gate.json
+    assert "Add pure price tick formatting helper" not in stored_raw
+    assert "Unit tests cover MES" not in stored_raw
 
