@@ -4837,6 +4837,137 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     assert peer_res["indicators"][0]["outputs"]["boxes"] == boxes_1
 
 
+async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Mid-flight SQLite CORRUPTED write invalidates inflight BT7H result & never caches.
+
+    1. Two concurrent live callers miss cold cache and share one _load_canonical_405m_closed_bars
+       load that finishes reading pre-quarantine bars and pauses before caching/returning.
+    2. While paused, 405m coverage is marked CORRUPTED in SQLite.
+    3. On release, the pre-quarantine result is NOT stored in _bt7h_eval_inputs_cache, and both
+       callers retry against the fresh fingerprint and raise DataQualityError.
+
+    Defect caught: BT7H-R04-01 TOCTOU race caching and serving stale pre-quarantine 405m bars
+    when a CORRUPTED coverage write lands while an inflight single-flight load is in progress.
+    """
+    from app.agent.context_service import DataQualityError
+    from app.services.command_service import CommandService
+    from app.storage.parquet_store import ParquetStore
+    from app.storage.sqlite_store import SqliteStore
+
+    t_open_1 = _ny_ts(2026, 12, 7, 18, 0)
+    _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+    t_open_2 = t_close_1
+    _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+    at_0800 = t_close_2 + 1800
+    now_box = [at_0800 + 65]
+
+    sqlite_store = SqliteStore(tmp_path / "metadata.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    command_service = CommandService(sqlite_store)
+    settings = Settings(
+        data_dir=tmp_path,
+        agent_enabled=True,
+        agent_custom_code_enabled=False,
+        agent_sandbox_runtime="disabled",
+    )
+    ctx = ChartContextService(
+        settings,
+        parquet_store=parquet_store,
+        sqlite_store=sqlite_store,
+        command_service=command_service,
+        clock=lambda: now_box[0],
+    )
+
+    cid = "CON.F.US.MES.H26"
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+    key_405m = StorageDatasetKey("topstepx", False, cid, "405m")
+    m15_bars: list[OHLCVBar] = []
+    for idx in range(27):
+        ts = t_open_1 + idx * 900
+        o = 5920.0 if idx == 0 else 5910.0
+        c = 5900.0 if idx == 26 else 5912.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 50.0))
+    for idx in range(27):
+        ts = t_open_2 + idx * 900
+        o = 5902.0 if idx == 0 else 5915.0
+        c = 5930.0 if idx == 26 else 5917.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 60.0))
+    await parquet_store.upsert_bars(key_15m, m15_bars, root_symbol="MES")
+    await sqlite_store.record_coverage(key_15m, t_open_1, t_close_2, status="COMPLETE")
+
+    load_calls = 0
+    paused = asyncio.Event()
+    release = asyncio.Event()
+    orig_load = ctx._load_canonical_405m_closed_bars
+
+    async def _pause_after_first_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        res = await orig_load(*args, **kwargs)
+        if load_calls == 1:
+            paused.set()
+            await release.wait()
+        return res
+
+    monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _pause_after_first_load)
+
+    pre_key = ctx._build_bt7h_eval_inputs_cache_key(
+        contract_id=cid,
+        root_symbol="MES",
+        live_mode=False,
+        max_bars=settings.agent_sandbox_max_bars,
+        eff_limit=settings.agent_sandbox_max_bars,
+        effective_cursor=None,
+        now_utc=now_box[0],
+    )
+    assert pre_key is not None
+
+    t1 = asyncio.create_task(
+        ctx._prepare_bt7h_eval_inputs(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=None,
+        )
+    )
+    t2 = asyncio.create_task(
+        ctx._prepare_bt7h_eval_inputs(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=None,
+        )
+    )
+    await paused.wait()
+    assert load_calls == 1
+
+    # Quarantine 405m coverage while the shared inflight load holds pre-quarantine bars
+    await sqlite_store.record_coverage(
+        key_405m,
+        t_open_1,
+        t_close_1,
+        status="CORRUPTED",
+        quarantined_count=1,
+    )
+    release.set()
+
+    with pytest.raises(DataQualityError):
+        await t1
+    with pytest.raises(DataQualityError):
+        await t2
+
+    assert load_calls == 2
+    assert pre_key not in ctx._bt7h_eval_inputs_cache
+    assert len(ctx._bt7h_eval_inputs_cache) == 0
+    assert len(ctx._bt7h_eval_inflight) == 0
+
+
 
 
 

@@ -3270,86 +3270,115 @@ class ChartContextService:
     ) -> tuple[list[OHLCVBar], BT7HState | None, bool]:
         max_bars = self._settings.agent_sandbox_max_bars
         eff_limit = self._validate_indicator_limit(limit, default_limit=max_bars)
-        now_utc = self._now_utc()
-        cache_key = self._build_bt7h_eval_inputs_cache_key(
-            contract_id=contract_id,
-            root_symbol=root_symbol,
-            live_mode=live_mode,
-            max_bars=max_bars,
-            eff_limit=eff_limit,
-            effective_cursor=effective_cursor,
-            now_utc=now_utc,
-        )
-        if cache_key is None:
-            tail_tuple, state_snap, history_truncated, _ = await self._compute_bt7h_eval_inputs(
+
+        for attempt in range(2):
+            now_utc = self._now_utc()
+            attempt_key = self._build_bt7h_eval_inputs_cache_key(
                 contract_id=contract_id,
                 root_symbol=root_symbol,
                 live_mode=live_mode,
-                effective_cursor=effective_cursor,
+                max_bars=max_bars,
                 eff_limit=eff_limit,
-                collect_next_corrupted=False,
+                effective_cursor=effective_cursor,
+                now_utc=now_utc,
             )
+            if attempt_key is None:
+                tail_tuple, state_snap, history_truncated, _ = await self._compute_bt7h_eval_inputs(
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    effective_cursor=effective_cursor,
+                    eff_limit=eff_limit,
+                    collect_next_corrupted=False,
+                )
+                return (
+                    list(tail_tuple),
+                    copy.deepcopy(state_snap) if state_snap is not None else None,
+                    history_truncated,
+                )
+
+            cached_entry = self._bt7h_eval_inputs_cache.get(attempt_key)
+            if cached_entry is not None:
+                cached_tail, cached_state, cached_truncated, next_corrupted_start_ts = cached_entry
+                if next_corrupted_start_ts is not None:
+                    _, q_end = self._closed_405m_quality_bounds(
+                        root_symbol=root_symbol,
+                        effective_cursor=effective_cursor,
+                        now_utc=now_utc,
+                    )
+                    if q_end > next_corrupted_start_ts:
+                        self._bt7h_eval_inputs_cache.pop(attempt_key, None)
+                        cached_entry = None
+                if cached_entry is not None:
+                    self._bt7h_eval_inputs_cache.move_to_end(attempt_key)
+                    return (
+                        list(cached_tail),
+                        copy.deepcopy(cached_state) if cached_state is not None else None,
+                        cached_truncated,
+                    )
+
+            inflight = self._bt7h_eval_inflight.get(attempt_key)
+            if inflight is None:
+
+                async def _load_and_cache(
+                    bound_key: tuple[Any, ...] = attempt_key,
+                ) -> tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None]:
+                    try:
+                        entry = await self._compute_bt7h_eval_inputs(
+                            contract_id=contract_id,
+                            root_symbol=root_symbol,
+                            live_mode=live_mode,
+                            effective_cursor=effective_cursor,
+                            eff_limit=eff_limit,
+                            collect_next_corrupted=True,
+                        )
+                        post_now_utc = self._now_utc()
+                        post_key = self._build_bt7h_eval_inputs_cache_key(
+                            contract_id=contract_id,
+                            root_symbol=root_symbol,
+                            live_mode=live_mode,
+                            max_bars=max_bars,
+                            eff_limit=eff_limit,
+                            effective_cursor=effective_cursor,
+                            now_utc=post_now_utc,
+                        )
+                        if post_key == bound_key:
+                            self._bt7h_eval_inputs_cache[bound_key] = entry
+                            self._bt7h_eval_inputs_cache.move_to_end(bound_key)
+                            while (
+                                len(self._bt7h_eval_inputs_cache)
+                                > _BT7H_EVAL_INPUTS_CACHE_MAX_ENTRIES
+                            ):
+                                self._bt7h_eval_inputs_cache.popitem(last=False)
+                        return entry
+                    finally:
+                        if self._bt7h_eval_inflight.get(bound_key) is asyncio.current_task():
+                            self._bt7h_eval_inflight.pop(bound_key, None)
+
+                task = asyncio.create_task(_load_and_cache())
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                self._bt7h_eval_inflight[attempt_key] = task
+                inflight = task
+
+            tail_tuple, state_snap, history_truncated, _ = await asyncio.shield(inflight)
+            after_key = self._build_bt7h_eval_inputs_cache_key(
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+                live_mode=live_mode,
+                max_bars=max_bars,
+                eff_limit=eff_limit,
+                effective_cursor=effective_cursor,
+                now_utc=self._now_utc(),
+            )
+            if after_key != attempt_key and attempt == 0:
+                continue
             return (
                 list(tail_tuple),
                 copy.deepcopy(state_snap) if state_snap is not None else None,
                 history_truncated,
             )
 
-        cached_entry = self._bt7h_eval_inputs_cache.get(cache_key)
-        if cached_entry is not None:
-            cached_tail, cached_state, cached_truncated, next_corrupted_start_ts = cached_entry
-            if next_corrupted_start_ts is not None:
-                _, q_end = self._closed_405m_quality_bounds(
-                    root_symbol=root_symbol,
-                    effective_cursor=effective_cursor,
-                    now_utc=now_utc,
-                )
-                if q_end > next_corrupted_start_ts:
-                    self._bt7h_eval_inputs_cache.pop(cache_key, None)
-                    cached_entry = None
-            if cached_entry is not None:
-                self._bt7h_eval_inputs_cache.move_to_end(cache_key)
-                return (
-                    list(cached_tail),
-                    copy.deepcopy(cached_state) if cached_state is not None else None,
-                    cached_truncated,
-                )
-
-        inflight = self._bt7h_eval_inflight.get(cache_key)
-        if inflight is None:
-
-            async def _load_and_cache() -> tuple[
-                tuple[OHLCVBar, ...], BT7HState | None, bool, int | None
-            ]:
-                try:
-                    entry = await self._compute_bt7h_eval_inputs(
-                        contract_id=contract_id,
-                        root_symbol=root_symbol,
-                        live_mode=live_mode,
-                        effective_cursor=effective_cursor,
-                        eff_limit=eff_limit,
-                        collect_next_corrupted=True,
-                    )
-                    self._bt7h_eval_inputs_cache[cache_key] = entry
-                    self._bt7h_eval_inputs_cache.move_to_end(cache_key)
-                    while len(self._bt7h_eval_inputs_cache) > _BT7H_EVAL_INPUTS_CACHE_MAX_ENTRIES:
-                        self._bt7h_eval_inputs_cache.popitem(last=False)
-                    return entry
-                finally:
-                    if self._bt7h_eval_inflight.get(cache_key) is task:
-                        self._bt7h_eval_inflight.pop(cache_key, None)
-
-            task = asyncio.create_task(_load_and_cache())
-            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-            self._bt7h_eval_inflight[cache_key] = task
-            inflight = task
-
-        tail_tuple, state_snap, history_truncated, _ = await asyncio.shield(inflight)
-        return (
-            list(tail_tuple),
-            copy.deepcopy(state_snap) if state_snap is not None else None,
-            history_truncated,
-        )
+        raise AssertionError("unreachable")
 
     async def _defective_coverage_intervals(
         self,
