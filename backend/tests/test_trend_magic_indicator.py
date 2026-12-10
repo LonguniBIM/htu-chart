@@ -4752,15 +4752,20 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     )
 
     load_calls = 0
+    load_cancelled = False
     entered = asyncio.Event()
     release = asyncio.Event()
     orig_load = ctx._load_canonical_405m_closed_bars
 
     async def _gated_load(*args: Any, **kwargs: Any) -> Any:
-        nonlocal load_calls
+        nonlocal load_calls, load_cancelled
         load_calls += 1
         entered.set()
-        await release.wait()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            load_cancelled = True
+            raise
         return await orig_load(*args, **kwargs)
 
     monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _gated_load)
@@ -4835,6 +4840,28 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     assert load_calls == 3
     assert len(ctx._bt7h_eval_inflight) == 0
     assert peer_res["indicators"][0]["outputs"]["boxes"] == boxes_1
+
+    # 4. Cancelling ALL waiters immediately cancels the orphaned underlying load task
+    entered.clear()
+    release.clear()
+    load_cancelled = False
+    now_box[0] = at_0800 + 245
+    all_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
+    all_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
+    await entered.wait()
+    await asyncio.sleep(0)
+    assert len(ctx._bt7h_eval_inflight) == 1
+    shared_entry = next(iter(ctx._bt7h_eval_inflight.values()))
+    all_1.cancel()
+    all_2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await all_1
+    with pytest.raises(asyncio.CancelledError):
+        await all_2
+    await asyncio.sleep(0)
+    assert shared_entry.task.cancelled() is True
+    assert load_cancelled is True
+    assert len(ctx._bt7h_eval_inflight) == 0
 
 
 async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
@@ -4964,6 +4991,28 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
 
     assert load_calls == 2
     assert pre_key not in ctx._bt7h_eval_inputs_cache
+    assert len(ctx._bt7h_eval_inputs_cache) == 0
+    assert len(ctx._bt7h_eval_inflight) == 0
+
+    # Persistent mid-flight fingerprint churn across all retry attempts must fail closed
+    churn_calls = 0
+
+    async def _churning_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal churn_calls
+        churn_calls += 1
+        now_box[0] += 60
+        return await orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _churning_load)
+    with pytest.raises(DataQualityError):
+        await ctx._prepare_bt7h_eval_inputs(
+            contract_id="CON.F.US.MES.U26",
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=None,
+        )
+    assert churn_calls == 3
     assert len(ctx._bt7h_eval_inputs_cache) == 0
     assert len(ctx._bt7h_eval_inflight) == 0
 

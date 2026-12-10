@@ -977,6 +977,14 @@ _BT7H_EVAL_INPUTS_CACHE_MAX_ENTRIES = 64
 _UNSTATABLE_CACHE_PATH = object()
 
 
+@dataclass
+class _InflightBt7hEntry:
+    """Ref-counted single-flight holder for an in-progress live BT_7H eval-inputs load."""
+
+    task: asyncio.Task[tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None]]
+    waiters: int = 0
+
+
 def _fold_bt7h_prefix_state(
     prefix_bars: Sequence[OHLCVBar],
     *,
@@ -1040,10 +1048,7 @@ class ChartContextService:
             tuple[Any, ...],
             tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None],
         ] = OrderedDict()
-        self._bt7h_eval_inflight: dict[
-            tuple[Any, ...],
-            asyncio.Task[tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None]],
-        ] = {}
+        self._bt7h_eval_inflight: dict[tuple[Any, ...], _InflightBt7hEntry] = {}
 
     def _now_utc(self) -> int:
         return int(self._clock())
@@ -3271,7 +3276,8 @@ class ChartContextService:
         max_bars = self._settings.agent_sandbox_max_bars
         eff_limit = self._validate_indicator_limit(limit, default_limit=max_bars)
 
-        for attempt in range(2):
+        max_attempts = 3
+        for attempt in range(max_attempts):
             now_utc = self._now_utc()
             attempt_key = self._build_bt7h_eval_inputs_cache_key(
                 contract_id=contract_id,
@@ -3317,8 +3323,8 @@ class ChartContextService:
                         cached_truncated,
                     )
 
-            inflight = self._bt7h_eval_inflight.get(attempt_key)
-            if inflight is None:
+            inflight_entry = self._bt7h_eval_inflight.get(attempt_key)
+            if inflight_entry is None:
 
                 async def _load_and_cache(
                     bound_key: tuple[Any, ...] = attempt_key,
@@ -3352,15 +3358,30 @@ class ChartContextService:
                                 self._bt7h_eval_inputs_cache.popitem(last=False)
                         return entry
                     finally:
-                        if self._bt7h_eval_inflight.get(bound_key) is asyncio.current_task():
+                        current_entry = self._bt7h_eval_inflight.get(bound_key)
+                        if (
+                            current_entry is not None
+                            and current_entry.task is asyncio.current_task()
+                        ):
                             self._bt7h_eval_inflight.pop(bound_key, None)
 
                 task = asyncio.create_task(_load_and_cache())
                 task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-                self._bt7h_eval_inflight[attempt_key] = task
-                inflight = task
+                inflight_entry = _InflightBt7hEntry(task=task)
+                self._bt7h_eval_inflight[attempt_key] = inflight_entry
 
-            tail_tuple, state_snap, history_truncated, _ = await asyncio.shield(inflight)
+            inflight_entry.waiters += 1
+            try:
+                tail_tuple, state_snap, history_truncated, _ = await asyncio.shield(
+                    inflight_entry.task
+                )
+            finally:
+                inflight_entry.waiters -= 1
+                if inflight_entry.waiters == 0 and not inflight_entry.task.done():
+                    inflight_entry.task.cancel()
+                    if self._bt7h_eval_inflight.get(attempt_key) is inflight_entry:
+                        self._bt7h_eval_inflight.pop(attempt_key, None)
+
             after_key = self._build_bt7h_eval_inputs_cache_key(
                 contract_id=contract_id,
                 root_symbol=root_symbol,
@@ -3370,8 +3391,29 @@ class ChartContextService:
                 effective_cursor=effective_cursor,
                 now_utc=self._now_utc(),
             )
-            if after_key != attempt_key and attempt == 0:
-                continue
+            if after_key != attempt_key:
+                if attempt < max_attempts - 1:
+                    continue
+                q_start, q_end = self._closed_405m_quality_bounds(
+                    root_symbol=root_symbol,
+                    effective_cursor=effective_cursor,
+                    now_utc=self._now_utc(),
+                )
+                for tf_name in ("405m", "1m", "5m", "15m"):
+                    q_meta = await self._compute_quality_metadata(
+                        key=StorageDatasetKey("topstepx", live_mode, contract_id, tf_name),
+                        start_ts=q_start,
+                        end_ts=q_end,
+                        half_open=True,
+                    )
+                    if q_meta["has_corrupted_coverage"]:
+                        raise DataQualityError(
+                            f"Indicator evaluation refused: overlapping {tf_name} coverage is "
+                            "CORRUPTED or has quarantined bars"
+                        )
+                raise DataQualityError(
+                    "BT_7H 405m evaluation inputs changed concurrently across retry attempts"
+                )
             return (
                 list(tail_tuple),
                 copy.deepcopy(state_snap) if state_snap is not None else None,
