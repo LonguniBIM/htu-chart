@@ -43,11 +43,13 @@ from app.engine.session_calendar import (
     HolidaySpec,
     bucket_bounds,
     bucket_open_utc,
+    first_bucket_open_at_or_after,
     has_open_session_in_range,
     latest_tradable_closed_bucket_end_utc,
     resolve_live_stream_timeframe,
 )
 from app.main import create_app
+from app.storage.sqlite_store import RevisionConflictError
 
 BASE_TS = 1735776000  # 2025-01-02T00:00:00Z
 
@@ -3172,36 +3174,53 @@ async def test_list_indicators_remains_lock_free_across_concurrent_revisions(
             ) -> list[OHLCVBar]:
                 nonlocal attempts_seen
                 lock_held_during_read.append(ws_lock.locked())
-                if key.timeframe == "15m" and attempts_seen < 3:
+                if key.timeframe == "15m" and attempts_seen < bump_limit:
                     attempts_seen += 1
-                    await ctx.update_context(
-                        workspace_id="default",
-                        active_pane_id="pane-1",
-                        panes=[
-                            {
-                                "pane_id": "pane-1",
-                                "root_symbol": "MES",
-                                "contract_id": cid,
-                                "timeframe": "5m",
-                                "live_mode": False,
-                                "playback_mode": "live",
-                                "visible_time_range": {
-                                    "from": bars_5m[0].time,
-                                    "to": bars_5m[-1].time - attempts_seen * 300,
-                                },
-                            }
-                        ],
+                    await asyncio.wait_for(
+                        ctx.update_context(
+                            workspace_id="default",
+                            active_pane_id="pane-1",
+                            panes=[
+                                {
+                                    "pane_id": "pane-1",
+                                    "root_symbol": "MES",
+                                    "contract_id": cid,
+                                    "timeframe": "5m",
+                                    "live_mode": False,
+                                    "playback_mode": "live",
+                                    "visible_time_range": {
+                                        "from": bars_5m[0].time,
+                                        "to": bars_5m[-1].time - attempts_seen * 300,
+                                    },
+                                }
+                            ],
+                        ),
+                        timeout=5.0,
                     )
                 return await orig_read_bars(key, *args, **kwargs)
 
             monkeypatch.setattr(app.state.parquet_store, "read_bars", _wrapped_read_bars)
+
+            # (a) When all 3 attempts see concurrent revision bumps, raise RevisionConflictError
+            bump_limit = 3
+            with pytest.raises(RevisionConflictError):
+                await ctx.list_indicators(
+                    workspace_id="default", pane_id="pane-1", include_mtf_table=True
+                )
+            assert attempts_seen == 3
+            assert lock_held_during_read and all(not held for held in lock_held_during_read)
+
+            # (b) When attempts 1-2 bump revision and attempt 3 converges, return fresh revision
+            attempts_seen = 0
+            lock_held_during_read.clear()
+            bump_limit = 2
             rev_before = ctx._workspaces["default"].context_revision
             res = await ctx.list_indicators(
                 workspace_id="default", pane_id="pane-1", include_mtf_table=True
             )
-            assert attempts_seen == 3
+            assert attempts_seen == 2
             assert res["context_revision"] == rev_before + 2
-            assert ctx._workspaces["default"].context_revision == rev_before + 3
+            assert ctx._workspaces["default"].context_revision == rev_before + 2
             assert lock_held_during_read and all(not held for held in lock_held_during_read)
             assert res["indicators"][0]["outputs"]["tables"][0]["rows"][0]["status"] == "ok"
     finally:
@@ -3309,6 +3328,244 @@ async def test_trend_magic_mtf_isolates_parquet_read_exception_to_failing_tf(
             assert rows["5m"]["level"] is None
             assert rows["15m"]["status"] == "ok"
             assert rows["15m"]["level"] is not None
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def test_trend_magic_mtf_single_pending_tf_exception_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: len(pending_loads)==1 isolates Parquet OSError to corrupted row without crashing.
+
+    Defect caught: Single-TF MTF rule or multi-TF rule with 1 uncached pending TF failing the
+    entire GET /api/agent/indicators request when read_bars raises OSError.
+    """
+    app, upstream, tg_client = _new_test_app(tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            start_15m = _ny_ts(2025, 1, 16, 18, 0)
+            bars_15m = _build_session_bars(start_15m, 120, "15m", tf_sec=900, root_symbol="MES")
+            bars_5m = _build_session_bars(start_15m, 360, "5m", tf_sec=300, root_symbol="MES")
+            cid = "CON.F.US.MES.H26"
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "5m"),
+                bars_5m,
+                root_symbol="MES",
+            )
+
+            ctx = app.state.chart_context_service
+            now_after_15m = bucket_bounds(bars_15m[-1].time, "15m", root_symbol="MES")[1] + 60
+            monkeypatch.setattr(ctx, "_now_utc", lambda: now_after_15m)
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+
+            async def _add_tm(ind_id: str, tfs: list[str]) -> None:
+                spec = {
+                    "spec_version": "1.0",
+                    "indicator_id": ind_id,
+                    "name": ind_id,
+                    "mode": "live_indicator",
+                    "confirmation_timing": "on_bar_close",
+                    "repaint_allowed": False,
+                    "detection_rule": {
+                        "kind": "trend_magic",
+                        "cci_period": 20,
+                        "atr_period": 5,
+                        "atr_smoothing": "sma",
+                        "mtf_timeframes": tfs,
+                    },
+                }
+                v = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+                p = await ctx.run_indicator_preview(
+                    workspace_id="default",
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=spec,
+                    spec_digest=v["spec_digest"],
+                )
+                await ctx.apply_indicator(
+                    workspace_id="default",
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=spec,
+                    spec_digest=v["spec_digest"],
+                    preview_token=p["preview_token"],
+                )
+
+            # (a) Single-TF MTF config (len(pending_loads) == 1) where 5m throws OSError
+            await _add_tm("tm-single-err", ["5m"])
+            orig_read_bars = app.state.parquet_store.read_bars
+
+            async def _oserror_5m(
+                key: StorageDatasetKey, *args: Any, **kwargs: Any
+            ) -> list[OHLCVBar]:
+                if key.timeframe == "5m":
+                    raise OSError("simulated parquet I/O failure")
+                return await orig_read_bars(key, *args, **kwargs)
+
+            monkeypatch.setattr(app.state.parquet_store, "read_bars", _oserror_5m)
+            single_res = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            single_row = single_res["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert single_row["timeframe"] == "5m"
+            assert single_row["status"] == "corrupted"
+            assert single_row["level"] is None
+
+            # (b) Multi-TF with cached 15m + 1 uncached pending TF (5m) throwing OSError
+            await ctx.remove_indicator(
+                workspace_id="default", pane_id="pane-1", indicator_id="tm-single-err"
+            )
+            await _add_tm("tm-cache-seed", ["15m"])
+            await _add_tm("tm-multi-1pending", ["15m", "5m"])
+
+            multi_res = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            by_id = {ind["indicator_id"]: ind for ind in multi_res["indicators"]}
+            rows = {
+                r["timeframe"]: r
+                for r in by_id["tm-multi-1pending"]["outputs"]["tables"][0]["rows"]
+            }
+            assert rows["15m"]["status"] == "ok"
+            assert rows["15m"]["level"] is not None
+            assert rows["5m"]["status"] == "corrupted"
+            assert rows["5m"]["level"] is None
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def test_trend_magic_mtf_quarantines_corrupted_live_source_for_native_custom_forming(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Separate live_source_key checks CORRUPTED coverage before forming-bar assembly.
+
+    Defect caught: Clean native 30m history folding 15m forming bars across CORRUPTED 15m coverage.
+    """
+    app, upstream, tg_client = _new_test_app(tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            start_15m = _ny_ts(2025, 1, 16, 18, 0)
+            bars_15m = _build_session_bars(start_15m, 160, "15m", tf_sec=900, root_symbol="MES")
+            bars_30m = _build_session_bars(start_15m, 80, "30m", tf_sec=1800, root_symbol="MES")
+            cid = "CON.F.US.MES.H26"
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "30m"),
+                bars_30m,
+                root_symbol="MES",
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+
+            # Last closed 30m bar ends at t_open; simulate live tick at t_open + 16m
+            last_30m_end = bucket_bounds(bars_30m[-1].time, "30m", root_symbol="MES")[1]
+            t_open = first_bucket_open_at_or_after(last_30m_end, "30m")
+            now_live = t_open + 960
+
+            # Seed one closed 15m bar inside [t_open, t_open+1800) and mark 15m CORRUPTED there
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                [
+                    OHLCVBar(
+                        time=t_open,
+                        open=5020.0,
+                        high=5025.0,
+                        low=5015.0,
+                        close=5022.0,
+                        volume=40.0,
+                        is_closed=True,
+                    )
+                ],
+                root_symbol="MES",
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                t_open,
+                now_live,
+                status="CORRUPTED",
+                quarantined_count=1,
+            )
+
+            ctx = app.state.chart_context_service
+            monkeypatch.setattr(ctx, "_now_utc", lambda: now_live)
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "30m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-30m-corrupt-15m",
+                "name": "TM 30m Corrupt 15m",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "atr_smoothing": "sma",
+                    "mtf_timeframes": ["30m"],
+                },
+            }
+            v = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+            p = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+            )
+            await ctx.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+                preview_token=p["preview_token"],
+            )
+
+            listed = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            row_30m = listed["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert row_30m["timeframe"] == "30m"
+            assert row_30m["status"] == "corrupted"
+            assert row_30m["is_forming"] is False
+            assert row_30m["level"] is None
     finally:
         await tg_client.aclose()
         await upstream.aclose()

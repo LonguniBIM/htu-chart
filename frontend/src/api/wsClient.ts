@@ -119,6 +119,12 @@ export class MarketWsClient {
     this.setConnectionState("disconnected");
   }
 
+  hasSubscription(contractId: string, timeframe: Timeframe): boolean {
+    const normalizedId = contractId.trim().toUpperCase();
+    const key = subscriptionKey(normalizedId, timeframe);
+    return (this.subscriptions.get(key)?.count ?? 0) > 0;
+  }
+
   subscribe(contractId: string, timeframe: Timeframe): () => void {
     const normalizedId = contractId.trim().toUpperCase();
     const key = subscriptionKey(normalizedId, timeframe);

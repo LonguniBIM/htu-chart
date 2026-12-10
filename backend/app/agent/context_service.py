@@ -63,6 +63,7 @@ from app.storage.sqlite_store import (
     DEFAULT_LAYOUT_PANES,
     CoverageInterval,
     QualityIssueInput,
+    RevisionConflictError,
     SqliteStore,
 )
 
@@ -3573,24 +3574,42 @@ class ChartContextService:
                         live_source_key = StorageDatasetKey(
                             "topstepx", live_mode, contract_id, live_source_tf
                         )
-                        cached_entry = (
-                            shared_raw_reads.get(
-                                (contract_id, live_mode, live_source_tf, horizon_utc)
-                            )
-                            if shared_raw_reads is not None
-                            else None
+                        q_live = await self._compute_quality_metadata(
+                            key=live_source_key,
+                            start_ts=t_open,
+                            end_ts=horizon_utc,
+                            half_open=True,
                         )
-                        if cached_entry is not None:
-                            cached_limit, cached_task = cached_entry
-                            cached_bars = await cached_task
-                            if len(cached_bars) < cached_limit or (
-                                cached_bars and cached_bars[0].time <= t_open
-                            ):
-                                live_closed_source = [
-                                    bar
-                                    for bar in cached_bars
-                                    if t_open <= bar.time <= horizon_utc
-                                ]
+                        if bool(q_live["has_corrupted_coverage"]):
+                            corrupted = True
+                            live_closed_source = []
+                        else:
+                            cached_entry = (
+                                shared_raw_reads.get(
+                                    (contract_id, live_mode, live_source_tf, horizon_utc)
+                                )
+                                if shared_raw_reads is not None
+                                else None
+                            )
+                            if cached_entry is not None:
+                                cached_limit, cached_task = cached_entry
+                                cached_bars = await cached_task
+                                if len(cached_bars) < cached_limit or (
+                                    cached_bars and cached_bars[0].time <= t_open
+                                ):
+                                    live_closed_source = [
+                                        bar
+                                        for bar in cached_bars
+                                        if t_open <= bar.time <= horizon_utc
+                                    ]
+                                else:
+                                    live_closed_source = await self._parquet_store.read_bars(
+                                        live_source_key,
+                                        start_ts=t_open,
+                                        end_ts=horizon_utc,
+                                        include_provisional=False,
+                                        limit=None,
+                                    )
                             else:
                                 live_closed_source = await self._parquet_store.read_bars(
                                     live_source_key,
@@ -3599,22 +3618,15 @@ class ChartContextService:
                                     include_provisional=False,
                                     limit=None,
                                 )
-                        else:
-                            live_closed_source = await self._parquet_store.read_bars(
-                                live_source_key,
-                                start_ts=t_open,
-                                end_ts=horizon_utc,
-                                include_provisional=False,
-                                limit=None,
-                            )
-                    target_open_bar = assemble_custom_forming_bar(
-                        tf=norm_tf,
-                        live_source_tf=live_source_tf,
-                        row_capture_utc=horizon_utc,
-                        root_symbol=root_symbol,
-                        closed_source_bars=live_closed_source,
-                        source_open=snap_source_open,
-                    )
+                    if not corrupted:
+                        target_open_bar = assemble_custom_forming_bar(
+                            tf=norm_tf,
+                            live_source_tf=live_source_tf,
+                            row_capture_utc=horizon_utc,
+                            root_symbol=root_symbol,
+                            closed_source_bars=live_closed_source,
+                            source_open=snap_source_open,
+                        )
 
             # 4-case supersession & rollover guard.
             if (
@@ -3697,73 +3709,58 @@ class ChartContextService:
                 pending_loads.append((norm_tf, cache_key))
 
         if pending_loads:
-            if len(pending_loads) == 1:
-                norm_tf, cache_key = pending_loads[0]
-                loaded = await self._load_trend_magic_mtf_bars_for_tf(
-                    contract_id=contract_id,
-                    root_symbol=root_symbol,
-                    live_mode=live_mode,
-                    timeframe=norm_tf,
-                    closed_limit=closed_limit,
-                    replay_cutoff_utc=replay_cutoff_utc,
-                    require_complete_buckets=require_complete_buckets,
-                    include_forming=include_forming,
+            dataset_max_limits: dict[str, int] = {}
+            for norm_tf, _ in pending_loads:
+                dataset_max_limits[norm_tf] = max(
+                    dataset_max_limits.get(norm_tf, 0), closed_limit + 4
                 )
+                src_tf = resolve_resample_source(norm_tf)
+                if src_tf is not None:
+                    src_sec = max(1, timeframe_seconds(src_tf))
+                    dst_sec = max(1, timeframe_seconds(norm_tf))
+                    per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
+                    src_lim = (closed_limit + 4) * per_target
+                    dataset_max_limits[src_tf] = max(
+                        dataset_max_limits.get(src_tf, 0), src_lim
+                    )
+            shared_raw_reads: dict[
+                tuple[str, bool, str, int], tuple[int, asyncio.Task[list[OHLCVBar]]]
+            ] = {}
+
+            async def _load_one_tf(norm_tf: str) -> TrendMagicMtfTimeframeInput:
+                try:
+                    return await self._load_trend_magic_mtf_bars_for_tf(
+                        contract_id=contract_id,
+                        root_symbol=root_symbol,
+                        live_mode=live_mode,
+                        timeframe=norm_tf,
+                        closed_limit=closed_limit,
+                        replay_cutoff_utc=replay_cutoff_utc,
+                        require_complete_buckets=require_complete_buckets,
+                        include_forming=include_forming,
+                        shared_raw_reads=shared_raw_reads,
+                        dataset_max_limits=dataset_max_limits,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Trend Magic MTF load failed for contract=%s tf=%s: %s",
+                        contract_id,
+                        norm_tf,
+                        exc,
+                    )
+                    return TrendMagicMtfTimeframeInput(
+                        timeframe=norm_tf,
+                        closed_bars=(),
+                        corrupted=True,
+                    )
+
+            results = await asyncio.gather(
+                *(_load_one_tf(norm_tf) for norm_tf, _ in pending_loads)
+            )
+            for (norm_tf, cache_key), loaded in zip(pending_loads, results, strict=True):
                 if cache is not None:
                     cache[cache_key] = loaded
                 mtf_inputs[norm_tf] = loaded
-            else:
-                dataset_max_limits: dict[str, int] = {}
-                for norm_tf, _ in pending_loads:
-                    dataset_max_limits[norm_tf] = max(
-                        dataset_max_limits.get(norm_tf, 0), closed_limit + 4
-                    )
-                    src_tf = resolve_resample_source(norm_tf)
-                    if src_tf is not None:
-                        src_sec = max(1, timeframe_seconds(src_tf))
-                        dst_sec = max(1, timeframe_seconds(norm_tf))
-                        per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
-                        src_lim = (closed_limit + 4) * per_target
-                        dataset_max_limits[src_tf] = max(
-                            dataset_max_limits.get(src_tf, 0), src_lim
-                        )
-                shared_raw_reads: dict[
-                    tuple[str, bool, str, int], tuple[int, asyncio.Task[list[OHLCVBar]]]
-                ] = {}
-                async def _load_one_tf(norm_tf: str) -> TrendMagicMtfTimeframeInput:
-                    try:
-                        return await self._load_trend_magic_mtf_bars_for_tf(
-                            contract_id=contract_id,
-                            root_symbol=root_symbol,
-                            live_mode=live_mode,
-                            timeframe=norm_tf,
-                            closed_limit=closed_limit,
-                            replay_cutoff_utc=replay_cutoff_utc,
-                            require_complete_buckets=require_complete_buckets,
-                            include_forming=include_forming,
-                            shared_raw_reads=shared_raw_reads,
-                            dataset_max_limits=dataset_max_limits,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Trend Magic MTF load failed for contract=%s tf=%s: %s",
-                            contract_id,
-                            norm_tf,
-                            exc,
-                        )
-                        return TrendMagicMtfTimeframeInput(
-                            timeframe=norm_tf,
-                            closed_bars=(),
-                            corrupted=True,
-                        )
-
-                results = await asyncio.gather(
-                    *(_load_one_tf(norm_tf) for norm_tf, _ in pending_loads)
-                )
-                for (norm_tf, cache_key), loaded in zip(pending_loads, results, strict=True):
-                    if cache is not None:
-                        cache[cache_key] = loaded
-                    mtf_inputs[norm_tf] = loaded
         return mtf_inputs
 
     async def _evaluate_rule_spec_for_pane(
@@ -4406,7 +4403,8 @@ class ChartContextService:
         self._require_enabled()
         norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
         max_attempts = 3
-        last_evaluated: dict[str, Any] | None = None
+        last_initial_rev = 0
+        last_current_rev = 0
         for _attempt in range(max_attempts):
             async with self._workspace_lock(norm_ws):
                 ws = await self._ensure_workspace(norm_ws)
@@ -4445,15 +4443,6 @@ class ChartContextService:
                     include_mtf_table=include_mtf_table,
                 )
 
-            last_evaluated = {
-                "workspace_id": norm_ws,
-                "pane_id": str(pane_snapshot["pane_id"]),
-                "context_revision": initial_context_revision,
-                "replay_cursor_time": eff_cursor,
-                "replay_cutoff_utc": replay_cutoff_utc,
-                "indicators": indicators,
-            }
-
             async with self._workspace_lock(norm_ws):
                 ws = await self._ensure_workspace(norm_ws)
                 cur_pane = ws.panes.get(str(pane_snapshot["pane_id"]))
@@ -4473,6 +4462,8 @@ class ChartContextService:
                     for rec in cur_records.values()
                     if self._indicator_scope_matches(rec.scope_key, cur_pane)
                 ]
+                last_initial_rev = initial_context_revision
+                last_current_rev = ws.context_revision
                 if (
                     cur_scope == initial_scope
                     and ws.context_revision == initial_context_revision
@@ -4484,11 +4475,16 @@ class ChartContextService:
                             rec.cached_outputs = cached_out
                             rec.evaluated_timeframe = eval_tf
                             rec.evaluated_replay_cursor_time = eval_cur
-                    return last_evaluated
+                    return {
+                        "workspace_id": norm_ws,
+                        "pane_id": cur_pane.pane_id,
+                        "context_revision": initial_context_revision,
+                        "replay_cursor_time": eff_cursor,
+                        "replay_cutoff_utc": replay_cutoff_utc,
+                        "indicators": indicators,
+                    }
 
-        if last_evaluated is None:
-            raise RuntimeError("list_indicators failed to converge")
-        return last_evaluated
+        raise RevisionConflictError(last_current_rev, last_initial_rev)
 
     def get_status_snapshot(self) -> dict[str, Any]:
         """Return strictly redacted agent and sandbox readiness status for /api/status."""

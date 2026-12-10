@@ -35,7 +35,7 @@ import type {
   WsErrorMessage,
   WsSubscribedMessage,
 } from "../api/types";
-import type { MarketWsClient } from "../api/wsClient";
+import { MarketWsClient } from "../api/wsClient";
 import { App } from "../App";
 import { BacktestOverlayPrimitive } from "../backtest/BacktestOverlayPrimitive";
 import { useBacktestStore } from "../backtest/backtestStore";
@@ -8852,5 +8852,303 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(paneInds[0]!.outputs.lines).toHaveLength(1);
     expect(paneInds[0]!.outputs.tables).toBeUndefined();
     useChartSettingsStore.getState().reset();
+  });
+
+  it("suppresses mismatched or leftover replay MTF tables when replayCursorTime is null (P1-04)", async () => {
+    /**
+     * Contract:
+     * When replayCursorTime === null (live mode / after exiting replay), ChartPane filters out
+     * any trend_magic_mtf table whose pane_timeframe, contract_id, live_mode, playback_mode, or
+     * replay_cutoff_utc/replay_cursor_time does not match the active live pane, while retaining
+     * the Trend Magic chart line.
+     * Defect caught: Stale timeframe or leftover replay MTF tables rendering on the first frame
+     * after switching timeframe or exiting replay.
+     */
+    const t0 = 1700000000;
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "405m",
+      start_time: t0,
+      end_time: t0,
+      count: 1,
+      include_partial: true,
+      quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+      bars: [makeBar(t0, 5000)],
+    });
+    fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+    const staleTfTable: AgentIndicatorTable = {
+      id: "tm-stale-tf",
+      indicator_id: "agent-trend-magic-20-5",
+      kind: "trend_magic_mtf",
+      position: "top_right",
+      playback_mode: "live",
+      contract_id: "CON.F.US.MES.H26",
+      live_mode: false,
+      pane_timeframe: "15m",
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      as_of_time: t0,
+      rows: [
+        {
+          timeframe: "405m",
+          level: 5001,
+          is_bull: true,
+          direction: "bull",
+          bar_time: t0,
+          bar_close_time: t0 + 24300,
+          is_forming: true,
+          status: "ok",
+        },
+      ],
+    };
+    const leftoverReplayTable: AgentIndicatorTable = {
+      ...staleTfTable,
+      id: "tm-leftover-replay",
+      pane_timeframe: "405m",
+      playback_mode: "replay",
+      replay_cursor_time: t0,
+      replay_cutoff_utc: t0 + 24300,
+    };
+    const tmInd: AgentActiveIndicator = {
+      indicator_id: "agent-trend-magic-20-5",
+      name: "Trend Magic (20, 5, 1.0)",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-stale-live",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: t0,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m", "15m"],
+      },
+      outputs: {
+        lines: [
+          {
+            id: "tm-line",
+            name: "Trend Magic",
+            kind: "trend_magic",
+            pane: "main",
+            color: "#2962ff",
+            points: [{ time: t0, value: 5001 }],
+          },
+        ],
+        markers: [],
+        boxes: [],
+        tables: [staleTfTable, leftoverReplayTable],
+      },
+    };
+
+    useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+    useAgentStore.setState({
+      indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+      indicatorsByPane: { "pane-1": [tmInd] },
+    });
+
+    const wsFake = createInteractiveMtfWsClient();
+    const view = render(
+      <ChartPane
+        pane={{
+          pane_id: "pane-1",
+          root_symbol: "MES",
+          timeframe: "405m",
+          live_mode: false,
+          playback_mode: "live",
+        }}
+        contractId="CON.F.US.MES.H26"
+        activeFeedLive={false}
+        wsClient={wsFake.client}
+        coordinator={new PaneFetchCoordinator()}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      screen.queryByRole("table", { name: "Trend Magic Multi-Timeframe Table" }),
+    ).toBeNull();
+    expect(lineSetData).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ time: t0, value: 5001 })]),
+    );
+
+    view.unmount();
+    useChartSettingsStore.getState().reset();
+  });
+
+  it("skips pending ACK queuing on ref-counted MarketWsClient reuse so server refusal targets the newly sent frame (P1-03, P2-003)", async () => {
+    /**
+     * Contract:
+     * When 15m is already subscribed and ACKed on a real MarketWsClient, mounting a ChartPane
+     * that re-uses 15m (no subscribe frame sent) and sends a new subscribe frame for 45m
+     * only enqueues 45m in the pending ACK queue; a server subscription-limit error refuses 45m
+     * while leaving 15m active.
+     * Defect caught: Ref-counted duplicate subscribe() pushing phantom entries into pending ACK
+     * queue and causing server errors to drop the wrong stream.
+     */
+    class FakeTransportWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      static instances: FakeTransportWs[] = [];
+      readyState = FakeTransportWs.CONNECTING;
+      readonly url: string;
+      readonly sentFrames: Array<Record<string, unknown>> = [];
+      private readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        FakeTransportWs.instances.push(this);
+      }
+
+      addEventListener(type: string, listener: (ev: unknown) => void): void {
+        let bucket = this.listeners.get(type);
+        if (bucket === undefined) {
+          bucket = new Set();
+          this.listeners.set(type, bucket);
+        }
+        bucket.add(listener);
+      }
+
+      send(data: string): void {
+        this.sentFrames.push(JSON.parse(data) as Record<string, unknown>);
+      }
+
+      close(): void {
+        this.readyState = FakeTransportWs.CLOSED;
+      }
+
+      emitOpen(): void {
+        this.readyState = FakeTransportWs.OPEN;
+        for (const fn of this.listeners.get("open") ?? []) {
+          fn({});
+        }
+      }
+
+      emitMessage(payload: unknown): void {
+        for (const fn of this.listeners.get("message") ?? []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      }
+    }
+
+    FakeTransportWs.instances = [];
+    vi.stubGlobal("WebSocket", FakeTransportWs);
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+      const realWs = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+      realWs.connect();
+      const sock = FakeTransportWs.instances[0]!;
+      sock.emitOpen();
+
+      // Pre-subscribe & ACK 15m (simulating another pane holding 15m)
+      const releasePre15m = realWs.subscribe("CON.F.US.MES.H26", "15m");
+      sock.emitMessage({
+        type: "subscribed",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "15m",
+      });
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "15m")).toBe(true);
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "45m")).toBe(false);
+
+      const tmInd: AgentActiveIndicator = {
+        indicator_id: "tm-refcount",
+        name: "TM Refcount",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-refcount",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m", "15m", "45m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+        indicatorsByPane: { "pane-1": [tmInd] },
+      });
+
+      const sentCountBeforePane = sock.sentFrames.length;
+      const view = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            timeframe: "405m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Only 405m and 45m sent new subscribe frames; 15m was ref-counted without sending a frame
+      const newSubscribeTfs = sock.sentFrames
+        .slice(sentCountBeforePane)
+        .filter((f) => f.type === "subscribe")
+        .map((f) => f.timeframe);
+      expect(newSubscribeTfs).toEqual(["405m", "45m"]);
+
+      // ACK 405m, then reject the pending 45m frame with subscription-limit error
+      await act(async () => {
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+        });
+        sock.emitMessage({
+          type: "error",
+          detail: "Subscription limit exceeded (maximum 16 per client)",
+        });
+        await Promise.resolve();
+      });
+
+      // 45m must be refused & unsubscribed, while 15m remains active
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "45m")).toBe(false);
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "15m")).toBe(true);
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "405m")).toBe(true);
+
+      view.unmount();
+      releasePre15m();
+      realWs.disconnect();
+    } finally {
+      vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
   });
 });

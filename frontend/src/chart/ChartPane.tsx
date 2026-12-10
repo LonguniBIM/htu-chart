@@ -1793,32 +1793,60 @@ export function ChartPane({
         : (agentIndicatorsForPane ?? []),
     [agentIndicatorsForPane, indicatorScopeForPane, paneBindingScopeKey],
   );
-  const replayFilteredAgentIndicators = useMemo(
-    () =>
-      replayCursorTime === null
-        ? activeAgentIndicators
-        : activeAgentIndicators.map((ind) => ({
-            ...ind,
-            outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime, {
-              tier: ind.tier,
-              computedReplayCursorTime: ind.computed_replay_cursor_time,
-              evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
-              contractId: resolvedContractIdForScope || null,
-              liveMode: pane.live_mode,
-              paneTimeframe: pane.timeframe,
-              playbackMode: "replay",
-              expectedReplayCutoffUtc: replayCutoffUtcForPane ?? null,
-            }),
-          })),
-    [
-      activeAgentIndicators,
-      pane.live_mode,
-      pane.timeframe,
-      replayCursorTime,
-      replayCutoffUtcForPane,
-      resolvedContractIdForScope,
-    ],
-  );
+  const replayFilteredAgentIndicators = useMemo(() => {
+    if (replayCursorTime !== null) {
+      return activeAgentIndicators.map((ind) => ({
+        ...ind,
+        outputs: filterAgentOutputsByReplayCursor(ind.outputs, replayCursorTime, {
+          tier: ind.tier,
+          computedReplayCursorTime: ind.computed_replay_cursor_time,
+          evaluatedMaxTime: getAgentOutputsMaxTime(ind.outputs),
+          contractId: resolvedContractIdForScope || null,
+          liveMode: pane.live_mode,
+          paneTimeframe: pane.timeframe,
+          playbackMode: "replay",
+          expectedReplayCutoffUtc: replayCutoffUtcForPane ?? null,
+        }),
+      }));
+    }
+    const paneTfNorm = pane.timeframe.trim().toLowerCase();
+    return activeAgentIndicators.map((ind) => {
+      const tables = ind.outputs.tables;
+      if (tables === undefined) {
+        return ind;
+      }
+      const filteredTables = tables.filter((table) => {
+        if (table.kind !== "trend_magic_mtf") {
+          return true;
+        }
+        return (
+          table.contract_id.trim().toUpperCase() === resolvedContractIdForScope &&
+          table.live_mode === pane.live_mode &&
+          table.pane_timeframe.trim().toLowerCase() === paneTfNorm &&
+          table.playback_mode === "live" &&
+          table.replay_cutoff_utc == null &&
+          table.replay_cursor_time == null
+        );
+      });
+      if (filteredTables.length === tables.length) {
+        return ind;
+      }
+      return {
+        ...ind,
+        outputs: {
+          ...ind.outputs,
+          tables: filteredTables,
+        },
+      };
+    });
+  }, [
+    activeAgentIndicators,
+    pane.live_mode,
+    pane.timeframe,
+    replayCursorTime,
+    replayCutoffUtcForPane,
+    resolvedContractIdForScope,
+  ]);
   const activeAgentIndicatorsRef = useRef<readonly AgentActiveIndicator[]>(
     replayFilteredAgentIndicators,
   );
@@ -5715,12 +5743,20 @@ export function ChartPane({
           refusedOffPaneStreamsRef.current.add(`${scopePrefix}${streamTf}`);
         },
       };
-      ackTracker.enqueue(entry);
+      const willSendFrame =
+        typeof wsClient.hasSubscription === "function"
+          ? !wsClient.hasSubscription(resolvedContractId, streamTf)
+          : true;
+      if (willSendFrame) {
+        ackTracker.enqueue(entry);
+      }
       try {
         const unsub = wsClient.subscribe(resolvedContractId, streamTf);
         activeSubs.set(streamTf, unsub);
       } catch {
-        ackTracker.removeEntry(entry);
+        if (willSendFrame) {
+          ackTracker.removeEntry(entry);
+        }
         refusedOffPaneStreamsRef.current.add(`${scopePrefix}${streamTf}`);
       }
     }
