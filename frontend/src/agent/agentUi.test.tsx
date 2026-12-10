@@ -8662,9 +8662,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     ]);
 
     // Emit ONE subscription-limit error while both off-pane streams await ACK.
-    // Because pane-1 re-evaluated ordinarySubVersion after pane-2 mounted, the shared FIFO
-    // pending queue holds [MNQ|5m, MES|15m]. FIFO shift() degrades MNQ|5m (first in queue)
-    // while MES|15m (second in queue) remains subscribed and still refreshes pane-1.
+    // ClientMtfAckTracker preserves wire-exact FIFO without splicing MES|15m when pane-1
+    // re-evaluates its effect, so the queue remains [MES|15m, MNQ|5m]. FIFO shift() degrades
+    // MES|15m (first in queue) while MNQ|5m (second in queue) survives and refreshes pane-2.
     await act(async () => {
       sharedWs.emitError({
         type: "error",
@@ -8674,36 +8674,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     });
 
     expect(sharedWs.getActiveKeys().sort()).toEqual([
-      "CON.F.US.MES.H26|15m",
       "CON.F.US.MES.H26|405m",
       "CON.F.US.MNQ.H26|405m",
+      "CON.F.US.MNQ.H26|5m",
     ]);
 
-    // Refused MNQ|5m no longer triggers off-pane refresh; surviving MES|15m triggers pane-1 refresh
+    // Refused MES|15m no longer triggers off-pane refresh; surviving MNQ|5m triggers pane-2 refresh
     fetchAgentIndicatorsMock.mockClear();
-    await act(async () => {
-      sharedWs.emitBarUpdate({
-        type: "bar_update",
-        contract_id: "CON.F.US.MNQ.H26",
-        timeframe: "5m",
-        live_mode: false,
-        is_recovered_historical: false,
-        recovery_tag: null,
-        bar: {
-          time: t0 + 300,
-          open: 21000,
-          high: 21010,
-          low: 20995,
-          close: 21008,
-          volume: 100,
-          is_closed: true,
-        },
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
-
     await act(async () => {
       sharedWs.emitBarUpdate({
         type: "bar_update",
@@ -8725,8 +8702,31 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      sharedWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MNQ.H26",
+        timeframe: "5m",
+        live_mode: false,
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: {
+          time: t0 + 300,
+          open: 21000,
+          high: 21010,
+          low: 20995,
+          close: 21008,
+          volume: 100,
+          is_closed: true,
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
-    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-1");
+    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-2");
 
     view.unmount();
     expect(sharedWs.getActiveKeys()).toEqual([]);
@@ -9211,7 +9211,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     vi.stubGlobal("WebSocket", FakeTransportWs);
     const refreshSpy = vi
       .spyOn(useAgentStore.getState(), "requestPaneIndicatorsRefresh")
-      .mockResolvedValue(undefined);
+      .mockResolvedValue(null);
     try {
       const t0 = 1700000000;
       fetchBarsMock.mockResolvedValue({
