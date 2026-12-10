@@ -1493,6 +1493,12 @@ class LiveFeedService:
                                     paused=False,
                                     reason="manual_uncertain_reset_rollback",
                                 )
+                            raise FeedResumeDeniedError(
+                                429,
+                                "provider_restriction_uncertain",
+                                "Manual uncertain reset was cancelled; "
+                                "provider restriction state remains uncertain",
+                            ) from None
                         elif self._persisted_hub_paused:
                             with contextlib.suppress(BaseException):
                                 await self._write_restriction_shielded(
@@ -1518,12 +1524,31 @@ class LiveFeedService:
                     if wrote_resume_hold:
                         if pause_reason == "provider_restriction_uncertain":
                             self._provider_restriction_uncertain = True
-                            with contextlib.suppress(Exception):
-                                await self._write_restriction_shielded(
+                            rollback_ok = False
+                            try:
+                                rollback_ok = await self._write_restriction_shielded(
                                     kind="PENDING",
                                     duration_sec=0.0,
                                     paused=False,
                                     reason="manual_uncertain_reset_rollback",
+                                )
+                            except asyncio.CancelledError:
+                                self._provider_restriction_uncertain = True
+                                return FeedResumeDeniedError(
+                                    429,
+                                    "provider_restriction_uncertain",
+                                    "Failed to roll back uncertain restriction state cleanly",
+                                )
+                            except Exception as rb_exc:
+                                logger.warning(
+                                    "Failed to roll back uncertain restriction state: %s",
+                                    self._redact(str(rb_exc) or type(rb_exc).__name__),
+                                )
+                            if not rollback_ok:
+                                return FeedResumeDeniedError(
+                                    429,
+                                    "provider_restriction_uncertain",
+                                    "Failed to roll back uncertain restriction state cleanly",
                                 )
                         else:
                             with contextlib.suppress(Exception):

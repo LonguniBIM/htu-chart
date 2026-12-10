@@ -2022,14 +2022,25 @@ class SignalRMarketHub:
             elif not handshake_confirmed and pending_committed:
                 if isinstance(exc, TimeoutError) and not self._stopping:
                     disconnect_code = "connect_timeout"
-                    hold_ok = await self._await_shielded(
-                        self._invoke_connect_outcome(
-                            "HOLD",
-                            0.0,
-                            False,
-                            "connect_timeout",
+                    try:
+                        hold_ok = await self._await_shielded(
+                            self._invoke_connect_outcome(
+                                "HOLD",
+                                0.0,
+                                False,
+                                "connect_timeout",
+                            )
                         )
-                    )
+                    except asyncio.CancelledError:
+                        if not self._stopping:
+                            self._hub_paused = True
+                            self._pause_reason = "provider_restriction_uncertain"
+                            disconnect_code = "provider_restriction_uncertain"
+                            disconnect_reason = (
+                                "SignalR session cancelled during connect_timeout HOLD commit"
+                            )
+                            will_reconnect_override = False
+                        raise
                     if not hold_ok:
                         self._hub_paused = True
                         self._pause_reason = "provider_restriction_uncertain"

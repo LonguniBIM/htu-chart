@@ -5143,4 +5143,157 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     expect(screen.getByTestId("feed-status-label").textContent).toBe("Feed: LIVE");
     expect(screen.queryByTestId("feed-resume-btn")).toBeNull();
   });
+
+  it("preserves newer WS feed_status fields when in-flight fetchStatus resolves with stale state (P1-04)", async () => {
+    /**
+     * Contract: When a WS feed_status arrives while handleResumeFeed's fetchStatus() request is
+     * in flight, resolving fetchStatus() with stale values must NOT overwrite the newer WS
+     * feed_state, hub_paused, pause_reason, or scanner fields.
+     * Defect caught: Unconditional setStatusData(freshStatus) clobbering newer WS state.
+     */
+    let resolveDelayedStatus!: (value: StatusResponse) => void;
+    const delayedStatusPromise = new Promise<StatusResponse>((resolve) => {
+      resolveDelayedStatus = resolve;
+    });
+
+    fetchSessionMock.mockResolvedValue({
+      authenticated: true,
+      csrf_token: "csrf-token-1234567890",
+    });
+    fetchStatusMock
+      .mockResolvedValueOnce({
+        connected: true,
+        live: false,
+        feed_state: "DISCONNECTED",
+        hub_paused: true,
+        pause_reason: "provider_restriction_uncertain",
+        provider_restriction_uncertain: true,
+        transport_unverified: false,
+        cooldown_remaining_sec: 0,
+        scanner: { enabled: false, symbols: ["MES"], contracts: {} },
+        alerts: {
+          telegram_configured: true,
+          scanner_enabled: false,
+          alert_ttl_seconds: 180,
+          outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+          suppressed_signals: 0,
+          recovered_historical_skipped: 0,
+          last_error: null,
+        },
+      })
+      .mockReturnValueOnce(delayedStatusPromise);
+    resumeFeedMock.mockResolvedValue({
+      resumed: true,
+      reason: "resumed",
+      previous_pause_reason: "provider_restriction_uncertain",
+      feed_state: "LIVE",
+      hub_paused: false,
+      pause_reason: null,
+    });
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: {
+          selected: { id: "CON.F.US.MES.H26" },
+          error_type: null,
+          error: null,
+        },
+      },
+    });
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1000,
+      end_time: 1000,
+      count: 1,
+      include_partial: true,
+      quality: {
+        is_complete: true,
+        truncated: false,
+        provider_gap: false,
+        quarantined_count: 0,
+      },
+      bars: [
+        { time: 1000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true },
+      ],
+    });
+
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(screen.getByTestId("feed-status-label").textContent).toBe("Feed: PAUSED");
+
+    // Click Reconnect Feed: resumeFeed resolves and fetchStatus stays in flight
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("feed-resume-btn"));
+      await flushMicrotasks();
+    });
+
+    // Newer WS feed_status arrives while fetchStatus() is still pending
+    await act(async () => {
+      for (const listener of feedStatusListeners) {
+        listener({
+          type: "feed_status",
+          feed_state: "DEGRADED",
+          hub_paused: true,
+          pause_reason: "rate_limited_paused",
+          provider_restriction_uncertain: false,
+          transport_unverified: false,
+          cooldown_remaining_sec: 30,
+          scanner: {
+            enabled: true,
+            symbols: ["MES"],
+            contracts: {
+              "CON.F.US.MES.H26": {
+                contract_id: "CON.F.US.MES.H26",
+                root_symbol: "MES",
+                state: "LIVE",
+                ready: true,
+                last_135m_close_utc: 1700000000,
+              },
+            },
+          },
+        });
+      }
+      await flushMicrotasks();
+    });
+
+    // Stale fetchStatus resolves claiming unpaused + scanner off
+    await act(async () => {
+      resolveDelayedStatus({
+        connected: true,
+        live: false,
+        feed_state: "LIVE",
+        hub_paused: false,
+        pause_reason: null,
+        provider_restriction_uncertain: false,
+        transport_unverified: false,
+        cooldown_remaining_sec: 0,
+        scanner: { enabled: false, symbols: ["MES"], contracts: {} },
+        alerts: {
+          telegram_configured: true,
+          scanner_enabled: false,
+          alert_ttl_seconds: 180,
+          outbox: { pending: 0, delivered: 0, expired: 0, failed: 0, total: 0 },
+          suppressed_signals: 0,
+          recovered_historical_skipped: 0,
+          last_error: null,
+        },
+      });
+      await flushMicrotasks();
+    });
+
+    expect(screen.getByTestId("feed-status-label").textContent).toBe("Feed: PAUSED");
+    expect(screen.getByTestId("feed-status-label").getAttribute("title")).toBe(
+      "rate_limited_paused",
+    );
+    expect(screen.getByTestId("feed-resume-btn")).toBeTruthy();
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: LIVE (1/1)");
+  });
 });

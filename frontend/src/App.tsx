@@ -130,6 +130,7 @@ export function App() {
     Map<AbortController, readonly boolean[]>
   >(new Map());
   const prevFeedStateRef = useRef<string>("DISCONNECTED");
+  const feedStatusWsSeqRef = useRef<number>(0);
   const activeAuthControllerRef = useRef<AbortController | null>(null);
   const pendingLogoutPromiseRef = useRef<Promise<void> | null>(null);
   const retryAbortControllerRef = useRef<AbortController | null>(null);
@@ -540,6 +541,7 @@ export function App() {
   useEffect(() => {
     const removeStateListener = wsClient.onConnectionState(setWsState);
     const removeStatusListener = wsClient.onFeedStatus((msg) => {
+      feedStatusWsSeqRef.current += 1;
       const nextFeedState = typeof msg.feed_state === "string" ? msg.feed_state : undefined;
       const nextHubPaused =
         typeof msg.hub_paused === "boolean" ? msg.hub_paused : undefined;
@@ -905,13 +907,50 @@ export function App() {
       if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
         return;
       }
+      const wsSeqBefore = feedStatusWsSeqRef.current;
       const freshStatus = await fetchStatus(controller.signal);
       if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
         return;
       }
-      setStatusData(freshStatus);
-      if (freshStatus.feed_state !== undefined) {
-        prevFeedStateRef.current = String(freshStatus.feed_state);
+      if (feedStatusWsSeqRef.current !== wsSeqBefore) {
+        setStatusData((prev) => {
+          if (prev === null) {
+            return freshStatus;
+          }
+          const preservedScanner =
+            prev.scanner !== undefined ? { scanner: prev.scanner } : {};
+          const preservedAlerts =
+            freshStatus.alerts !== undefined && prev.scanner !== undefined
+              ? {
+                  alerts: {
+                    ...freshStatus.alerts,
+                    scanner_enabled: Boolean(prev.scanner.enabled),
+                  },
+                }
+              : {};
+          return {
+            ...freshStatus,
+            ...(prev.feed_state !== undefined ? { feed_state: prev.feed_state } : {}),
+            ...(prev.hub_paused !== undefined ? { hub_paused: prev.hub_paused } : {}),
+            ...(prev.pause_reason !== undefined ? { pause_reason: prev.pause_reason } : {}),
+            ...(prev.provider_restriction_uncertain !== undefined
+              ? { provider_restriction_uncertain: prev.provider_restriction_uncertain }
+              : {}),
+            ...(prev.transport_unverified !== undefined
+              ? { transport_unverified: prev.transport_unverified }
+              : {}),
+            ...(prev.cooldown_remaining_sec !== undefined
+              ? { cooldown_remaining_sec: prev.cooldown_remaining_sec }
+              : {}),
+            ...preservedScanner,
+            ...preservedAlerts,
+          };
+        });
+      } else {
+        setStatusData(freshStatus);
+        if (freshStatus.feed_state !== undefined) {
+          prevFeedStateRef.current = String(freshStatus.feed_state);
+        }
       }
     } catch (err: unknown) {
       if (
