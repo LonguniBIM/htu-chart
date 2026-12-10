@@ -145,8 +145,10 @@ def resolve_executed_peer_model(
     for rec in attempts:
         rec_attempt = rec.get("dispatch_attempt_id")
         rec_worker = rec.get("worker_handle")
-        # Never match across explicitly disagreeing dispatch_attempt_id values even if worker_handle was reused
+        # Never match across explicitly disagreeing dispatch_attempt_id or worker_handle values
         if obs_attempt and rec_attempt and rec_attempt != obs_attempt:
+            continue
+        if obs_worker and rec_worker and rec_worker != obs_worker:
             continue
         att_match = bool(obs_attempt and rec_attempt == obs_attempt)
         wrk_match = bool(obs_worker and not rec_attempt and rec_worker == obs_worker)

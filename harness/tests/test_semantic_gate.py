@@ -86,19 +86,25 @@ def _write_temp_readiness(
     task_id: str = "T-SEM-01",
     packet_version: int = 1,
     status: str = "VALID",
-    policy_sha256: str = "a" * 64,
+    policy_sha256: str | None = None,
     eligible_peer_models: list[str] | None = None,
     filename: str = "readiness.json",
 ) -> Path:
     rpath = tmp_path / "harness" / "runs" / task_id / f"v{packet_version}" / filename
     rpath.parent.mkdir(parents=True, exist_ok=True)
+    default_pol = tmp_path / "harness" / "model-policy.json"
+    resolved_pol_sha = (
+        policy_sha256
+        if policy_sha256 is not None
+        else (sg.sha256_file(default_pol) if default_pol.is_file() else "a" * 64)
+    )
     payload = {
         "root_task_id": task_id,
         "task_id": task_id,
         "packet_version": packet_version,
         "base_sha": "f4a09d8a99b985526488c016bbd6997acca362b2",
         "packet_sha256": "b" * 64,
-        "policy_sha256": policy_sha256,
+        "policy_sha256": resolved_pol_sha,
         "status": status,
         "eligible_peer_models": (
             eligible_peer_models
@@ -1626,4 +1632,42 @@ def test_g4_codex_findings_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert rep["loss_sink_unverified"] is True
     assert rep["provider_results_summary"]["total_fixtures"] == 0
+
+    # P1-003 (r5): stale readiness with mismatched policy_sha256 skipped with 0 provider calls
+    stale_ready = _write_temp_readiness(
+        tmp_path, task_id="T-STALE", status="VALID", policy_sha256="0" * 64
+    )
+    stale_calls = {"calls": 0}
+    stale_client = _mock_httpx_client(200, _make_provider_json(), stale_calls)
+    res_stale = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state_stale",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=stale_ready,
+        httpx_client=stale_client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert stale_calls["calls"] == 0
+    assert res_stale.artifact["fallback_reason"] == "readiness_policy_sha_mismatch"
+
+    # P1-005 (r5): same dispatch_attempt_id but disagreeing worker_handle -> UNRESOLVED
+    mismatch_idx = {
+        ("T-W", "T-W", 1): [
+            {
+                "dispatch_attempt_id": "att-1",
+                "worker_handle": "worker-A",
+                "executed_peer_model": sg.HIGH_MODEL,
+            }
+        ]
+    }
+    obs_mismatch_worker = {
+        "root_task_id": "T-W",
+        "task_id": "T-W",
+        "packet_version": 1,
+        "dispatch_attempt_id": "att-1",
+        "worker_handle": "worker-B",
+    }
+    assert sgr.resolve_executed_peer_model(obs_mismatch_worker, mismatch_idx) == "UNRESOLVED"
 
