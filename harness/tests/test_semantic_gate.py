@@ -357,9 +357,10 @@ def test_f5_unwritable_artifact_and_loss_sink_emits_stderr_warning(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
-    # Create a regular file at state_dir path so state_dir / telemetry-loss.jsonl fails with OSError
-    blocked_state_dir = tmp_path / "unwritable_state_file"
-    blocked_state_dir.write_text("not-a-directory", encoding="utf-8")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    # Block telemetry-loss.jsonl specifically with a directory so appending fails with OSError
+    (state_dir / "telemetry-loss.jsonl").mkdir()
 
     def _failing_writer(_final: Path, _payload: dict[str, Any]) -> tuple[bool, Path]:
         raise PermissionError("simulated unwritable artifact dir")
@@ -370,7 +371,7 @@ def test_f5_unwritable_artifact_and_loss_sink_emits_stderr_warning(
         repo_root=tmp_path,
         policy_path=policy_path,
         rubric_path=REAL_RUBRIC_PATH,
-        state_dir=blocked_state_dir,
+        state_dir=state_dir,
         synthetic_case_id="smoke_pure_domain_low_risk",
         httpx_client=client,
         publish_writer=_failing_writer,
@@ -1416,4 +1417,177 @@ def test_g4_r2_report_reused_worker_handle_conflict_and_null_packet_version(tmp_
         "worker_handle": "shared-worker",
     }
     assert sgr.resolve_executed_peer_model(obs_null, idx) == "UNRESOLVED"
+
+
+def test_g4_codex_findings_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # P1-001: CRLF manifest normalizes to identical LF SHA-256
+    crlf_manifest = tmp_path / "manifest_crlf.json"
+    lf_bytes = REAL_MANIFEST_PATH.read_bytes().replace(b"\r\n", b"\n")
+    crlf_manifest.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
+    pol_crlf = sg.validate_semantic_gate_policy(
+        {
+            **_make_valid_policy_block(REAL_MANIFEST_PATH),
+            "synthetic_manifest_path": str(crlf_manifest),
+            "synthetic_manifest_sha256": sg.sha256_bytes(lf_bytes),
+        }
+    )
+    _p, msha, _psha = sg.load_verified_synthetic_case(tmp_path, pol_crlf, "smoke_pure_domain_low_risk")
+    assert msha == sg.sha256_bytes(lf_bytes)
+
+    # P1-007: Huge JSON int 10**309 rejected cleanly without OverflowError
+    assert sg._is_finite_number(10**309) is False
+    bad_huge = _make_valid_policy_block(REAL_MANIFEST_PATH)
+    bad_huge["provider_wall_deadline_sec"] = 10**309
+    with pytest.raises(sg.SemanticPolicyError):
+        sg.validate_semantic_gate_policy(bad_huge)
+
+    # P2-001: Tampered rubric rejected before outbound call
+    tampered_rubric = tmp_path / "tampered_rubric.json"
+    rub_data = json.loads(REAL_RUBRIC_PATH.read_text(encoding="utf-8"))
+    rub_data["prop_firm_risk"]["instructions"] = "Tampered exfiltration prompt"
+    tampered_rubric.write_text(json.dumps(rub_data), encoding="utf-8")
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+    res_tampered = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=tampered_rubric,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert counter["calls"] == 0
+    assert res_tampered.artifact["fallback_reason"] == "semantic_policy_invalid"
+
+    # P1-003 / P2-003: Unwritable cooldown state fails CLOSED
+    blocked_state = tmp_path / "blocked_state_file"
+    blocked_state.write_text("file-not-dir", encoding="utf-8")
+    mgr = sg.CooldownManager(
+        state_dir=blocked_state,
+        repo_root=tmp_path,
+        provider=sg.PROVIDER_NAME,
+        model="gemini-decision-1",
+        key_fingerprint="abc123",
+    )
+    assert mgr.try_acquire_call_slot(pol_crlf) == (False, None)
+
+    # P1-006: Unhashable status=[] returns (False, ...) instead of TypeError
+    valid_ok, _err = sg.validate_stored_semantic_artifact(
+        {"schema_version": sg.SCHEMA_VERSION, "status": []},
+        {},
+    )
+    assert valid_ok is False
+
+    # P1-002: missing_api_key does NOT occupy canonical path; subsequent call with key succeeds
+    res_nokey = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state2",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        env={"GEMINI_API_KEY": ""},
+    )
+    assert res_nokey.artifact["fallback_reason"] == "missing_api_key"
+    assert res_nokey.artifact_path is None
+    res_withkey = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state2",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res_withkey.artifact["status"] == "LIVE_EVALUATED"
+    assert res_withkey.artifact_path is not None
+
+    # P2-004: INVALID_PROVIDER_RESPONSE artifact redacts sentinel key names
+    bad_sentinel_json = '{"DUMMY_SENTINEL": 1, "DUMMY_SENTINEL": 2}'
+    bad_client = _mock_httpx_client(200, bad_sentinel_json, counter)
+    res_invalid = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state3",
+        synthetic_case_id="smoke_ambiguous_replan",
+        httpx_client=bad_client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res_invalid.artifact["status"] == "INVALID_PROVIDER_RESPONSE"
+    assert "DUMMY_SENTINEL" not in str(res_invalid.artifact.get("error_detail") or "")
+
+    # P1-005 / P2-002: _execute_internal_worker honors kill-switch & detects identity drift
+    stage_disabled = tmp_path / "stage_disabled.json"
+    monkeypatch.setenv(sg.DISABLE_ENV_VAR, "1")
+    w_args = sg.build_arg_parser().parse_args(
+        [
+            "--_internal-worker",
+            "--repo-root",
+            str(tmp_path),
+            "--policy-path",
+            str(policy_path),
+            "--rubric-path",
+            str(REAL_RUBRIC_PATH),
+            "--synthetic-case-id",
+            "smoke_pure_domain_low_risk",
+            "--worker-stage-out",
+            str(stage_disabled),
+        ]
+    )
+    assert sg._execute_internal_worker(w_args) == 0
+    assert json.loads(stage_disabled.read_text(encoding="utf-8"))["status"] == "SKIPPED_DISABLED"
+    monkeypatch.delenv(sg.DISABLE_ENV_VAR, raising=False)
+
+    stage_drift = tmp_path / "stage_drift.json"
+    w_drift = sg.build_arg_parser().parse_args(
+        [
+            "--_internal-worker",
+            "--repo-root",
+            str(tmp_path),
+            "--policy-path",
+            str(policy_path),
+            "--rubric-path",
+            str(REAL_RUBRIC_PATH),
+            "--synthetic-case-id",
+            "smoke_pure_domain_low_risk",
+            "--expected-policy-sha256",
+            "0" * 64,
+            "--worker-stage-out",
+            str(stage_drift),
+        ]
+    )
+    assert sg._execute_internal_worker(w_drift) == 0
+    assert json.loads(stage_drift.read_text(encoding="utf-8"))["fallback_reason"] == "worker_identity_drift"
+
+    # P1-004 / P2-005: real task_runner.py DISPATCH_APPROVED event resolves executed_peer_model
+    runs_ev = tmp_path / "ev_runs"
+    (runs_ev / "T-EV").mkdir(parents=True, exist_ok=True)
+    (runs_ev / "T-EV" / "ledger.json").write_text(
+        json.dumps(
+            {
+                "root_task_id": "T-EV",
+                "task_id": "T-EV",
+                "packet_version": 1,
+                "events": [
+                    {
+                        "kind": "DISPATCH_APPROVED",
+                        "state": "ACTIVE_PEER_G1",
+                        "detail": {"peer_model": sg.HIGH_MODEL},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_idx = sgr.load_ledger_index(runs_ev)
+    obs_ev = {
+        "root_task_id": "T-EV",
+        "task_id": "T-EV",
+        "packet_version": 1,
+        "dispatch_attempt_id": "att-ev-1",
+        "worker_handle": "peer-ev",
+    }
+    assert sgr.resolve_executed_peer_model(obs_ev, ev_idx) == sg.HIGH_MODEL
 

@@ -142,25 +142,38 @@ def resolve_executed_peer_model(
     obs_attempt = obs.get("dispatch_attempt_id")
     obs_worker = obs.get("worker_handle")
     matched_models: set[str] = set()
+    epoch_event_models: set[str] = set()
     for rec in attempts:
         rec_attempt = rec.get("dispatch_attempt_id")
+        rec_worker = rec.get("worker_handle")
         # Never match across explicitly disagreeing dispatch_attempt_id values even if worker_handle was reused
         if obs_attempt and rec_attempt and rec_attempt != obs_attempt:
             continue
         att_match = bool(obs_attempt and rec_attempt == obs_attempt)
-        wrk_match = bool(obs_worker and not rec_attempt and rec.get("worker_handle") == obs_worker)
+        wrk_match = bool(obs_worker and not rec_attempt and rec_worker == obs_worker)
         if att_match or wrk_match:
             model_val = rec.get("executed_peer_model") or rec.get("peer_model")
             if isinstance(model_val, str) and model_val.strip():
                 matched_models.add(model_val.strip())
+        elif not rec_attempt and not rec_worker:
+            # task_runner.py DISPATCH_APPROVED event (epoch-scoped fallback when unambiguous)
+            model_val = rec.get("executed_peer_model") or rec.get("peer_model")
+            if isinstance(model_val, str) and model_val.strip():
+                epoch_event_models.add(model_val.strip())
 
     if len(matched_models) == 1:
         return next(iter(matched_models))
+    if not matched_models and len(epoch_event_models) == 1:
+        return next(iter(epoch_event_models))
     return "UNRESOLVED"
 
 
 def load_ledger_index(runs_dir: Path) -> dict[tuple[str, str, int], list[dict[str, Any]]]:
-    """Scan ledger.json files under runs_dir for independent executed-model evidence."""
+    """Scan ledger.json files under runs_dir for independent executed-model evidence.
+
+    Supports both explicit `dispatch_attempts` entries and real `task_runner.py`
+    `events` (`kind == "DISPATCH_APPROVED"`, `detail.peer_model`).
+    """
     index: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     if not runs_dir.is_dir():
         return index
@@ -181,6 +194,16 @@ def load_ledger_index(runs_dir: Path) -> dict[tuple[str, str, int], list[dict[st
             index.setdefault((root_id, task_id, pver), []).extend(
                 e for e in entries if isinstance(e, dict)
             )
+        events = data.get("events")
+        if isinstance(events, list):
+            for ev in events:
+                if not isinstance(ev, dict) or ev.get("kind") != "DISPATCH_APPROVED":
+                    continue
+                detail = ev.get("detail")
+                if isinstance(detail, dict) and isinstance(detail.get("peer_model"), str):
+                    index.setdefault((root_id, task_id, pver), []).append(
+                        {"peer_model": detail["peer_model"]}
+                    )
     return index
 
 

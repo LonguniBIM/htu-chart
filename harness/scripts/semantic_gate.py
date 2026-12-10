@@ -39,6 +39,7 @@ from typing import Any
 SCHEMA_VERSION = "1.0.0"
 OBSERVATION_SCHEMA_VERSION = "1.0.0"
 CRITERIA_VERSION = "1.0.0"
+FROZEN_RUBRIC_V1_SHA256 = "ce788a8636497a80f540b11af6308f097c53b3074deb6a6c757c3687fc89ea60"
 DEFAULT_MODEL = "gemini-decision-1"
 PROVIDER_NAME = "google_genai"
 
@@ -286,7 +287,12 @@ def resolve_state_dir(override: Path | None = None) -> Path:
 
 
 def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 def _require_non_empty_str(mapping: dict[str, Any], key: str) -> str:
@@ -481,7 +487,7 @@ def load_verified_synthetic_case(
     if not manifest_path.is_file():
         raise SyntheticManifestError(f"Synthetic manifest not found: {manifest_path}")
 
-    raw_bytes = manifest_path.read_bytes()
+    raw_bytes = manifest_path.read_bytes().replace(b"\r\n", b"\n")
     actual_sha = sha256_bytes(raw_bytes)
     if actual_sha != policy.synthetic_manifest_sha256:
         raise SyntheticManifestError(
@@ -858,7 +864,8 @@ class CooldownManager:
                 self._write_state_unlocked(new_state)
                 return (True, token)
         except OSError:
-            return (True, str(uuid.uuid4()))
+            # Fail closed when cooldown/lease state cannot be locked or persisted
+            return (False, None)
 
     def release_call_slot(
         self,
@@ -1023,7 +1030,7 @@ def validate_stored_semantic_artifact(
         return (False, f"Unexpected schema_version: {record.get('schema_version')!r}")
 
     status = record.get("status")
-    if status not in VALID_STATUSES:
+    if not isinstance(status, str) or status not in VALID_STATUSES:
         return (False, f"Invalid status: {status!r}")
 
     stored_identity = record.get("identity")
@@ -1232,6 +1239,9 @@ def _run_subprocess_worker(
     synthetic_case_id: str,
     wall_deadline_sec: float,
     teardown_margin_sec: float,
+    expected_policy_sha256: str,
+    expected_criteria_sha256: str,
+    expected_payload_sha256: str,
     env: dict[str, str] | None = None,
 ) -> ProviderCallOutcome:
     """Execute the provider call in a killable child process bounded by wall_deadline_sec + teardown_margin_sec."""
@@ -1251,6 +1261,12 @@ def _run_subprocess_worker(
             str(repo_root),
             "--synthetic-case-id",
             synthetic_case_id,
+            "--expected-policy-sha256",
+            expected_policy_sha256,
+            "--expected-criteria-sha256",
+            expected_criteria_sha256,
+            "--expected-payload-sha256",
+            expected_payload_sha256,
             "--worker-stage-out",
             str(stage_file),
         ]
@@ -1523,6 +1539,8 @@ def run_semantic_gate(
     try:
         questions, criteria_sha256 = load_rubric(resolved_rubric_path)
         policy, policy_sha256 = load_model_policy(resolved_policy_path)
+        if policy.criteria_version == CRITERIA_VERSION and criteria_sha256 != FROZEN_RUBRIC_V1_SHA256:
+            raise SemanticPolicyError("Frozen rubric SHA-256 mismatch against approved QUESTIONS_V1.")
     except SemanticPolicyError as exc:
         _record_loss(loss_reason="semantic_policy_invalid")
         fallback_art = {
@@ -2029,6 +2047,9 @@ def run_semantic_gate(
                             synthetic_case_id=synthetic_case_id,
                             wall_deadline_sec=remaining_pre,
                             teardown_margin_sec=policy.teardown_margin_sec,
+                            expected_policy_sha256=policy_sha256,
+                            expected_criteria_sha256=criteria_sha256,
+                            expected_payload_sha256=payload_sha256,
                             env=active_env,
                         )
                 else:
@@ -2075,7 +2096,7 @@ def run_semantic_gate(
                 error_detail=None,
                 evaluated_at_utc=utc_now_iso(clock()),
             )
-        except ProviderResponseValidationError as exc:
+        except ProviderResponseValidationError:
             artifact = _build_artifact_record(
                 identity=identity,
                 policy=policy,
@@ -2086,7 +2107,7 @@ def run_semantic_gate(
                 matched_row=None,
                 fallback_reason="invalid_provider_response",
                 http_status=200,
-                error_detail=str(exc),
+                error_detail="provider_response_validation_failed",
                 evaluated_at_utc=utc_now_iso(clock()),
             )
     else:
@@ -2105,8 +2126,18 @@ def run_semantic_gate(
             matched_row=None,
             fallback_reason=outcome.fallback_reason,
             http_status=outcome.http_status,
-            error_detail=outcome.error_detail,
+            error_detail="provider_call_degraded" if outcome.error_detail else None,
             evaluated_at_utc=utc_now_iso(clock()),
+        )
+
+    # Transient non-authoritative local states must NEVER permanently occupy the immutable canonical path
+    if outcome.fallback_reason in ("cooldown_active", "missing_api_key"):
+        return GateExecutionResult(
+            artifact=artifact,
+            artifact_path=None,
+            loss_sink_unverified=loss_sink_unverified,
+            telemetry_loss_recorded=telemetry_loss_recorded,
+            stderr_warnings=tuple(warnings),
         )
 
     # Sole supervisor atomic os.link publication
@@ -2204,12 +2235,41 @@ def run_semantic_gate(
 
 def _execute_internal_worker(args: argparse.Namespace) -> int:
     """Internal subprocess worker entry point (never performs canonical publication)."""
+    stage_out = Path(args.worker_stage_out)
+    if os.environ.get(DISABLE_ENV_VAR, "").strip() == "1":
+        stage_out.write_text(
+            json.dumps({"status": "SKIPPED_DISABLED", "fallback_reason": "disabled"}),
+            encoding="utf-8",
+        )
+        return 0
     repo_root = Path(args.repo_root).resolve()
-    policy, _pol_sha = load_model_policy(Path(args.policy_path))
-    questions, _crit_sha = load_rubric(Path(args.rubric_path))
-    payload, _msha, _psha = load_verified_synthetic_case(
+    policy, pol_sha = load_model_policy(Path(args.policy_path))
+    if policy.mode == "disabled":
+        stage_out.write_text(
+            json.dumps({"status": "SKIPPED_DISABLED", "fallback_reason": "disabled"}),
+            encoding="utf-8",
+        )
+        return 0
+    questions, crit_sha = load_rubric(Path(args.rubric_path))
+    if policy.criteria_version == CRITERIA_VERSION and crit_sha != FROZEN_RUBRIC_V1_SHA256:
+        stage_out.write_text(
+            json.dumps({"status": "DEGRADED_FALLBACK", "fallback_reason": "semantic_policy_invalid"}),
+            encoding="utf-8",
+        )
+        return 0
+    payload, _msha, payload_sha = load_verified_synthetic_case(
         repo_root, policy, str(args.synthetic_case_id)
     )
+    if (
+        (args.expected_policy_sha256 and pol_sha != args.expected_policy_sha256)
+        or (args.expected_criteria_sha256 and crit_sha != args.expected_criteria_sha256)
+        or (args.expected_payload_sha256 and payload_sha != args.expected_payload_sha256)
+    ):
+        stage_out.write_text(
+            json.dumps({"status": "DEGRADED_FALLBACK", "fallback_reason": "worker_identity_drift"}),
+            encoding="utf-8",
+        )
+        return 0
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     t_deadline = time.monotonic() + policy.provider_wall_deadline_sec
     outcome = call_gemini_decision_provider(
@@ -2219,7 +2279,6 @@ def _execute_internal_worker(args: argparse.Namespace) -> int:
         payload=payload,
         t_deadline=t_deadline,
     )
-    stage_out = Path(args.worker_stage_out)
     stage_out.write_text(
         json.dumps(
             {
@@ -2282,6 +2341,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--selected-peer-model", default=None, help="Coordinator selected model.")
     parser.add_argument("--_internal-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--worker-stage-out", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--expected-policy-sha256", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--expected-criteria-sha256", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--expected-payload-sha256", default=None, help=argparse.SUPPRESS)
     return parser
 
 
