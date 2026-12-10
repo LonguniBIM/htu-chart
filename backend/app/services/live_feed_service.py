@@ -276,6 +276,7 @@ class LiveFeedService:
         scanner_retry_interval_sec: float = 30.0,
         scanner_rollover_interval_sec: float = 3600.0,
         rate_limit_cooldown_sec: float = 60.0,
+        bar_close_flush_grace_sec: int = 2,
     ) -> None:
         self._settings = settings
         self._auth = auth_service
@@ -333,6 +334,7 @@ class LiveFeedService:
         self._scanner_retry_interval_sec = max(0.05, float(scanner_retry_interval_sec))
         self._scanner_rollover_interval_sec = max(0.1, float(scanner_rollover_interval_sec))
         self._rate_limit_cooldown_sec = max(0.05, float(rate_limit_cooldown_sec))
+        self._bar_close_flush_grace_sec = max(0, int(bar_close_flush_grace_sec))
         self._rate_limit_cooldown_until_mono: float | None = None
         self._scanner_lock = asyncio.Lock()
         self._scanner_generation = 0
@@ -5035,7 +5037,7 @@ class LiveFeedService:
                 continue
             live_gen = self._generation
             flushed = self._aggregator.flush_closed_bars(
-                now_utc=now_ts,
+                now_utc=max(0, now_ts - self._bar_close_flush_grace_sec),
                 contract_id=cid,
                 live_mode=c_state.live_mode,
             )

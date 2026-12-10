@@ -7504,12 +7504,12 @@ async def test_f03_late_tick_after_local_watchdog_flush_triggers_gap_and_rest_re
             )
             await svc.flush_pending_tasks()
 
-            # Watchdog flushes locally-closed t0 (vol=1.0), NOT yet REST-confirmed.
-            now_t[0] = t0 + 61
+            # Watchdog flushes locally-closed t0 (vol=1.0) after the 2s flush grace.
+            now_t[0] = t0 + 62
             await svc.run_watchdog_tick()
             assert svc.feed_state == "LIVE"
 
-            # Late trade for t0 + 59.9 arrives at t0 + 61 -> MUST flag gap & DEGRADED!
+            # Late trade for t0 + 59.9 arrives at t0 + 62 (post-flush) -> MUST flag gap & DEGRADED!
             svc.handle_hub_event(
                 SignalRTickEvent(
                     CID_MES, False, t0 + 59.9, 105.0, 3.0, "GatewayTrade", now_mono + 1.0
@@ -7525,7 +7525,7 @@ async def test_f03_late_tick_after_local_watchdog_flush_triggers_gap_and_rest_re
 
             # First REST recovery omits t0: cached stale bar MUST NOT self-heal the gap!
             omit_t0[0] = True
-            now_t[0] = t0 + 62
+            now_t[0] = t0 + 63
             await svc.trigger_recovery(now_utc=now_t[0])
             assert c_state.state == "DEGRADED"
             assert svc.live_alerts_enabled is False
@@ -7788,7 +7788,7 @@ async def test_f03_buffered_late_tick_in_recovering_after_local_watermark_stays_
             auth = TopstepAuthService(settings, client)
             await auth.login("alice", "api-key")
 
-            # Phase 1: Confirm < t0 via REST, ingest tick in t0, flush locally at t0+61 (vol=1).
+            # Phase 1: Confirm < t0 via REST, ingest tick in t0, flush locally at t0+62 (vol=1).
             svc1 = LiveFeedService(
                 settings,
                 auth,
@@ -7812,7 +7812,7 @@ async def test_f03_buffered_late_tick_in_recovering_after_local_watermark_stays_
                     )
                 )
                 await svc1.flush_pending_tasks()
-                now_t[0] = t0 + 61
+                now_t[0] = t0 + 62
                 await svc1.run_watchdog_tick()
                 wm = await sqlite.get_watermark(key_1m)
                 assert wm is not None and wm.last_closed_bar_time == t0
@@ -8329,7 +8329,7 @@ async def test_f03_late_tick_auto_recovery_fences_generation_and_other_contracts
                 await svc.trigger_recovery(now_utc=clock_ref[0])
                 assert svc.feed_state == "LIVE"
 
-                # Feed live ticks on CID_MES and MNQ, then watchdog-flush locally at t0 + 61.
+                # Feed live ticks on CID_MES and MNQ, then watchdog-flush locally at t0 + 62.
                 now_mono = time.monotonic()
                 svc.handle_hub_event(
                     SignalRTickEvent(
@@ -8342,7 +8342,7 @@ async def test_f03_late_tick_auto_recovery_fences_generation_and_other_contracts
                     )
                 )
                 await svc.flush_pending_tasks()
-                clock_ref[0] = t0 + 61
+                clock_ref[0] = t0 + 62
                 await svc.run_watchdog_tick()
                 assert svc.feed_state == "LIVE"
 
@@ -9397,7 +9397,7 @@ async def test_f03_pre_first_step_task_cancellation_does_not_deadlock_subsequent
                     SignalRTickEvent(CID_MES, False, t0 + 10, 5950.0, 1.0, "GatewayTrade", now_mono)
                 )
                 await svc.flush_pending_tasks()
-                clock_ref[0] = t0 + 61
+                clock_ref[0] = t0 + 62
                 await svc.run_watchdog_tick()
                 svc.handle_hub_event(
                     SignalRTickEvent(
@@ -11649,6 +11649,164 @@ async def test_f03_custom_45m_135m_405m_suppresses_degraded_and_recovery_alerts(
             await svc.stop()
     finally:
         sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_live_maintenance_flush_grace_prevents_false_stale_local_bucket_at_boundary(
+    tmp_path: Path,
+) -> None:
+    """Contract: Watchdog flush grace prevents false stale_local_bucket at minute boundaries.
+
+    Defect caught: run_watchdog_tick() flushing open bars at exact b_end (:00) causes an
+    in-transit :59 trade arriving while local clock is slightly ahead to trigger
+    stale_local_bucket and transition the feed out of LIVE.
+    """
+    b_open = first_bucket_open_at_or_after(BASE_T, "1m")
+    b_end = b_open + 60
+    clock_ref = [b_open - 30]
+    mono_ref = [100.0]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-flush-grace"})
+        if request.url.path == "/api/History/retrieveBars":
+            payload = json.loads(request.content.decode("utf-8"))
+            req_start = int(
+                datetime.fromisoformat(str(payload["startTime"]).replace("Z", "+00:00")).timestamp()
+            )
+            req_end = int(
+                datetime.fromisoformat(str(payload["endTime"]).replace("Z", "+00:00")).timestamp()
+            )
+            cutoff = clock_ref[0] - (clock_ref[0] % 60)
+            bars: list[dict[str, Any]] = []
+            ts = req_start - (req_start % 60)
+            while ts < min(req_end, cutoff):
+                bars.append(_wire_bar(ts, 5950.0, 5952.0, 5949.0, 5951.0, 2.0))
+                ts += 60
+            return httpx.Response(200, json={"success": True, "bars": bars})
+        return httpx.Response(404)
+
+    class _MockHub:
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.last_event_monotonic: float | None = mono_ref[0]
+            self.queue_overflow_count = 0
+            self.connected_token_digest: str | None = None
+            self._on_event: Any = None
+
+        def has_pending_subscription(self, _cid: str) -> bool:
+            return False
+
+        async def update_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+            return None
+
+        async def sync_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+            return None
+
+        async def stop(self) -> None:
+            self.is_connected = False
+
+    settings = Settings(data_dir=tmp_path / "data")
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-flush-grace")
+            rest = TopstepRestClient(settings, auth, client)
+            agg = BarAggregator(timeframes=("1m",))
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                aggregator=agg,
+                recovery_timeframes=("1m",),
+                initial_backfill_bars=1,
+                signalr_hub=cast(Any, _MockHub()),
+                scanner_enabled=False,
+                clock=lambda: clock_ref[0],
+                monotonic_clock=lambda: mono_ref[0],
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.trigger_recovery(now_utc=clock_ref[0])
+            c_state = svc._contracts[CID_MES]
+            assert c_state.state == "LIVE"
+
+            # Open the clean [b_open, b_end) 1m bar with an initial live trade.
+            clock_ref[0] = b_open + 10
+            svc.handle_hub_event(
+                SignalRTickEvent(
+                    CID_MES, False, b_open + 10, 5950.0, 1.0, "GatewayTrade", mono_ref[0]
+                )
+            )
+            await svc.flush_pending_tasks()
+            assert agg.get_open_bar(CID_MES, False, "1m") == OHLCVBar(
+                b_open, 5950.0, 5950.0, 5950.0, 5950.0, 1.0, is_closed=False
+            )
+
+            # Run watchdog tick at :00 (b_end) and :01 (b_end + 1): bar must NOT flush prematurely.
+            clock_ref[0] = b_end
+            await svc.run_watchdog_tick()
+            await svc.flush_pending_tasks()
+            clock_ref[0] = b_end + 1
+            await svc.run_watchdog_tick()
+            await svc.flush_pending_tasks()
+
+            # In-transit :59 trade arrives while local clock is within the 2s grace window.
+            svc.handle_hub_event(
+                SignalRTickEvent(
+                    CID_MES, False, b_end - 1, 5952.5, 2.0, "GatewayTrade", mono_ref[0]
+                )
+            )
+            await svc.flush_pending_tasks()
+
+            assert c_state.state == "LIVE"
+            assert c_state.unresolved_gaps == 0
+            key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+            issues = await sqlite_store.list_quality_issues(key_1m)
+            assert [iss for iss in issues if iss["issue_code"] == "stale_local_bucket"] == []
+            assert agg.get_last_closed_time(CID_MES, False, "1m") != b_open
+            assert agg.get_open_bar(CID_MES, False, "1m") == OHLCVBar(
+                b_open, 5950.0, 5952.5, 5950.0, 5952.5, 3.0, is_closed=False
+            )
+
+            # Advance clock to :02 (b_end + 2): quiet bar must now flush and close cleanly.
+            clock_ref[0] = b_end + 2
+            await svc.run_watchdog_tick()
+            await svc.flush_pending_tasks()
+
+            assert agg.get_open_bar(CID_MES, False, "1m") is None
+            assert agg.get_last_closed_time(CID_MES, False, "1m") == b_open
+            persisted = await parquet_store.read_bars(key_1m, start_ts=b_open, end_ts=b_end)
+            assert persisted == [
+                OHLCVBar(b_open, 5950.0, 5952.5, 5950.0, 5952.5, 3.0, is_closed=True)
+            ]
+            assert c_state.state == "LIVE"
+            assert c_state.unresolved_gaps == 0
+
+            # A genuinely late trade arriving AFTER :02 still triggers stale_local_bucket.
+            clock_ref[0] = b_end + 3
+            svc.handle_hub_event(
+                SignalRTickEvent(
+                    CID_MES, False, b_end - 1, 5955.0, 1.0, "GatewayTrade", mono_ref[0]
+                )
+            )
+            await svc.flush_pending_tasks()
+
+            assert c_state.state == "DEGRADED"
+            assert c_state.unresolved_gaps >= 1
+            issues_after = await sqlite_store.list_quality_issues(key_1m)
+            assert any(
+                iss["issue_code"] == "stale_local_bucket" and iss["bar_time"] == b_open
+                for iss in issues_after
+            )
+            await svc.stop()
+    finally:
+        sqlite_store.close()
+
 
 
 
