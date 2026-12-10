@@ -4159,6 +4159,97 @@ async def test_trend_magic_mtf_cache_invalidates_when_clock_crosses_future_corru
         await upstream.aclose()
 
 
+async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
+    tmp_path: Path,
+) -> None:
+    """Contract: Custom MTF cache invalidates when live_source_tf closes a leg inside the bucket.
+
+    1. Seed clean 15m history through 17:00 ET plus an already-written closed 15m bar at 18:00 ET.
+    2. Call 1 at 18:14:59 ET for custom 90m (live_source_tf=15m): 18:00 15m bar is not yet closed
+       at horizon 18:14:59 -> filtered out of live_closed_source.
+    3. Call 2 at 18:15:00 ET (same 90m bucket, same Parquet/SQLite fingerprints, zero writes) with
+       a new 15m open bar at 18:15 -> live_source_closed_end_utc advances from 17:00 to 18:15 ->
+       cache MISS -> 18:00 15m leg is included in the assembled 90m forming bar (matching cold).
+
+    Defect caught: P2-001 cache key omitting live_source_tf closed bucket boundary, causing stale
+    empty live_closed_source across 18:14:59 -> 18:15:00 and dropping the 18:00 leg.
+    """
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    at_1814_59 = reopen_1800 + 899
+    at_1815_00 = reopen_1800 + 900
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    start_hist = _ny_ts(2026, 12, 5, 18, 0)
+    now_box = [at_1814_59]
+    app, upstream, tg_client = _new_test_app(
+        tmp_path,
+        clock=lambda: now_box[0],
+        agent_sandbox_runtime="disabled",
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            bars_15m = _build_session_bars_until(
+                start_hist, close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            prewritten_1800_15m = _make_bar(reopen_1800, 5000.0, 5040.0, 4990.0, 5020.0, 45.0)
+            key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+            await app.state.parquet_store.upsert_bars(
+                key_15m, [*bars_15m, prewritten_1800_15m], root_symbol="MES"
+            )
+            await app.state.sqlite_store.record_coverage(
+                key_15m, bars_15m[0].time, reopen_1800 + 900, status="COMPLETE"
+            )
+
+            ctx = app.state.chart_context_service
+
+            # Warm cache at 18:14:59 ET before the 18:00 15m bar is causally closed
+            res_before = await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="90m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert res_before.corrupted is False
+            assert res_before.forming_bar is None
+
+            # At 18:15:00 ET, feed open 15m leg at 18:15 and query 90m with zero Parquet writes
+            now_box[0] = at_1815_00
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1815_00 + 5,
+                    price=5025.0,
+                    volume=5.0,
+                ),
+                now_utc=at_1815_00 + 5,
+                root_symbol="MES",
+            )
+            res_after = await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="90m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert res_after.corrupted is False
+            assert res_after.forming_bar is not None
+            assert res_after.forming_bar.time == reopen_1800
+            assert res_after.forming_bar.open == pytest.approx(5000.0)
+            assert res_after.forming_bar.high == pytest.approx(5040.0)
+            assert res_after.forming_bar.close == pytest.approx(5025.0)
+            assert res_after.forming_bar.volume == pytest.approx(50.0)
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+
 
 
 
