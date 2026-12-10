@@ -672,6 +672,7 @@ type MtfRefusalHandler = () => void;
 interface PendingMtfWireSlot {
   contractId: string;
   timeframe: string;
+  cancelled: boolean;
 }
 
 interface ClientMtfAckTracker {
@@ -679,10 +680,7 @@ interface ClientMtfAckTracker {
   handlersByKey: Map<string, Set<MtfRefusalHandler>>;
   hasWireSentHook: boolean;
   activeRefs: number;
-  removeSubscribeFrameSent: () => void;
-  removeConnectionState: () => void;
-  removeSubscribed: () => void;
-  removeError: () => void;
+  maybeDispose: () => void;
 }
 
 const mtfAckTrackersByClient = new WeakMap<MarketWsClient, ClientMtfAckTracker>();
@@ -703,23 +701,44 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
     const pending: PendingMtfWireSlot[] = [];
     const handlersByKey = new Map<string, Set<MtfRefusalHandler>>();
     const hasWireSentHook = typeof wsClient.onSubscribeFrameSent === "function";
-    const removeSubscribeFrameSent = hasWireSentHook
+    let removeSubscribeFrameSent = () => {};
+    let removeConnectionState = () => {};
+    let removeSubscribed = () => {};
+    let removeError = () => {};
+    const newTracker: ClientMtfAckTracker = {
+      pending,
+      handlersByKey,
+      hasWireSentHook,
+      activeRefs: 0,
+      maybeDispose: () => {
+        if (newTracker.activeRefs === 0 && newTracker.pending.length === 0) {
+          removeSubscribeFrameSent();
+          removeConnectionState();
+          removeSubscribed();
+          removeError();
+          mtfAckTrackersByClient.delete(wsClient);
+        }
+      },
+    };
+    removeSubscribeFrameSent = hasWireSentHook
       ? wsClient.onSubscribeFrameSent((contractId, timeframe) => {
           pending.push({
             contractId: contractId.trim().toUpperCase(),
             timeframe: timeframe.trim().toLowerCase(),
+            cancelled: false,
           });
         })
       : () => {};
-    const removeConnectionState =
+    removeConnectionState =
       typeof wsClient.onConnectionState === "function"
         ? wsClient.onConnectionState((state) => {
             if (state === "disconnected" || state === "connecting") {
               pending.length = 0;
+              newTracker.maybeDispose();
             }
           })
         : () => {};
-    const removeSubscribed =
+    removeSubscribed =
       typeof wsClient.onSubscribed === "function"
         ? wsClient.onSubscribed((msg) => {
             const cid = msg.contract_id.trim().toUpperCase();
@@ -730,9 +749,10 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
             if (idx >= 0) {
               pending.splice(idx, 1);
             }
+            newTracker.maybeDispose();
           })
         : () => {};
-    const removeError =
+    removeError =
       typeof wsClient.onError === "function"
         ? wsClient.onError((msg) => {
             if (pending.length === 0) {
@@ -745,25 +765,19 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
             if (refused === undefined) {
               return;
             }
-            const key = `${refused.contractId}|${refused.timeframe}`;
-            const handlers = handlersByKey.get(key);
-            if (handlers !== undefined && handlers.size > 0) {
-              for (const handler of [...handlers]) {
-                handler();
+            if (!refused.cancelled) {
+              const key = `${refused.contractId}|${refused.timeframe}`;
+              const handlers = handlersByKey.get(key);
+              if (handlers !== undefined && handlers.size > 0) {
+                for (const handler of [...handlers]) {
+                  handler();
+                }
               }
             }
+            newTracker.maybeDispose();
           })
         : () => {};
-    tracker = {
-      pending,
-      handlersByKey,
-      hasWireSentHook,
-      activeRefs: 0,
-      removeSubscribeFrameSent,
-      removeConnectionState,
-      removeSubscribed,
-      removeError,
-    };
+    tracker = newTracker;
     mtfAckTrackersByClient.set(wsClient, tracker);
   }
   tracker.activeRefs += 1;
@@ -776,6 +790,7 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
       activeTracker.pending.push({
         contractId: contractId.trim().toUpperCase(),
         timeframe: timeframe.trim().toLowerCase(),
+        cancelled: false,
       });
     },
     removeFallbackSlot: (contractId, timeframe) => {
@@ -790,7 +805,9 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
       }
     },
     registerHandler: (contractId, timeframe, handler) => {
-      const key = `${contractId.trim().toUpperCase()}|${timeframe.trim().toLowerCase()}`;
+      const cid = contractId.trim().toUpperCase();
+      const tf = timeframe.trim().toLowerCase();
+      const key = `${cid}|${tf}`;
       let set = activeTracker.handlersByKey.get(key);
       if (set === undefined) {
         set = new Set();
@@ -803,6 +820,11 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
           current.delete(handler);
           if (current.size === 0) {
             activeTracker.handlersByKey.delete(key);
+            for (const slot of activeTracker.pending) {
+              if (slot.contractId === cid && slot.timeframe === tf) {
+                slot.cancelled = true;
+              }
+            }
           }
         }
       };
@@ -813,13 +835,7 @@ function acquireClientMtfAckTracker(wsClient: MarketWsClient): {
       }
       released = true;
       activeTracker.activeRefs = Math.max(0, activeTracker.activeRefs - 1);
-      if (activeTracker.activeRefs === 0) {
-        activeTracker.removeSubscribeFrameSent();
-        activeTracker.removeConnectionState();
-        activeTracker.removeSubscribed();
-        activeTracker.removeError();
-        mtfAckTrackersByClient.delete(wsClient);
-      }
+      activeTracker.maybeDispose();
     },
   };
 }

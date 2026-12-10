@@ -9560,4 +9560,420 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().reset();
     }
   });
+
+  it("does not cancel a newly re-subscribed MTF stream when an unsubscribed same-key frame receives a delayed refusal (P1-R06-002)", async () => {
+    /**
+     * Contract:
+     * When a pane unsubscribes an MTF stream (e.g. hides the TM table) while its subscribe
+     * frame is still awaiting ACK, immediately re-subscribing the same key marks the prior
+     * wire slot cancelled without splicing it; a delayed refusal error consumes the cancelled
+     * slot cleanly while keeping the new subscription active.
+     * Defect caught: Cancelled same-key wire frame's delayed error invoking the replacement
+     * handler and killing the active MTF stream.
+     */
+    class FakeTransportWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      static instances: FakeTransportWs[] = [];
+      readyState = FakeTransportWs.CONNECTING;
+      readonly url: string;
+      readonly sentFrames: Array<Record<string, unknown>> = [];
+      private readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        FakeTransportWs.instances.push(this);
+      }
+
+      addEventListener(type: string, listener: (ev: unknown) => void): void {
+        let bucket = this.listeners.get(type);
+        if (bucket === undefined) {
+          bucket = new Set();
+          this.listeners.set(type, bucket);
+        }
+        bucket.add(listener);
+      }
+
+      send(data: string): void {
+        this.sentFrames.push(JSON.parse(data) as Record<string, unknown>);
+      }
+
+      close(): void {
+        this.readyState = FakeTransportWs.CLOSED;
+      }
+
+      emitOpen(): void {
+        this.readyState = FakeTransportWs.OPEN;
+        for (const fn of this.listeners.get("open") ?? []) {
+          fn({});
+        }
+      }
+
+      emitMessage(payload: unknown): void {
+        for (const fn of this.listeners.get("message") ?? []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      }
+    }
+
+    FakeTransportWs.instances = [];
+    vi.stubGlobal("WebSocket", FakeTransportWs);
+    const refreshSpy = vi
+      .spyOn(useAgentStore.getState(), "requestPaneIndicatorsRefresh")
+      .mockResolvedValue(null);
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+      const realWs = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+      realWs.connect();
+      const sock = FakeTransportWs.instances[0]!;
+      sock.emitOpen();
+
+      const tmInd: AgentActiveIndicator = {
+        indicator_id: "tm-resub",
+        name: "TM Resub",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-resub",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m", "15m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+        indicatorsByPane: { "pane-1": [tmInd] },
+      });
+
+      const view = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            timeframe: "405m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // ACK ordinary 405m, leaving 15m frame 1 pending
+      await act(async () => {
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+        });
+        await Promise.resolve();
+      });
+
+      // Hide then immediately re-show TM table while frame 1 is still un-ACKed
+      await act(async () => {
+        useChartSettingsStore.getState().setTrendMagicTableVisible(false);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+        await Promise.resolve();
+      });
+
+      expect(
+        sock.sentFrames.filter((f) => f.type === "subscribe" && f.timeframe === "15m"),
+      ).toHaveLength(2);
+
+      // Delayed error arrives for frame 1, followed by ACK for frame 2
+      await act(async () => {
+        sock.emitMessage({
+          type: "error",
+          detail: "Subscription limit exceeded (maximum 16 per client)",
+        });
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+        });
+        await Promise.resolve();
+      });
+
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "15m")).toBe(true);
+      await act(async () => {
+        sock.emitMessage({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          live_mode: false,
+          timeframe: "15m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: {
+            time: t0 + 900,
+            open: 5000,
+            high: 5005,
+            low: 4999,
+            close: 5004,
+            volume: 100,
+            is_closed: true,
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).toHaveBeenCalledWith("pane-1", { reason: "mtf_boundary" });
+
+      view.unmount();
+      realWs.disconnect();
+    } finally {
+      refreshSpy.mockRestore();
+      vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
+
+  it("retains pending wire slots across last-pane unmount until pending frames drain so delayed refusal does not hit replacement pane (P2-R06-001)", async () => {
+    /**
+     * Contract:
+     * When the last mounted ChartPane unmounts while a subscribe frame is still pending
+     * (activeRefs drops to 0), the tracker stays attached until pending drains. A replacement
+     * pane mounting on the same MarketWsClient shares that tracker so the old pane's delayed
+     * refusal error consumes the cancelled slot instead of refusing the replacement pane.
+     * Defect caught: Disposing the tracker when activeRefs==0 while pending>0 and losing track
+     * of the in-flight frame when a new pane mounts.
+     */
+    class FakeTransportWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      static instances: FakeTransportWs[] = [];
+      readyState = FakeTransportWs.CONNECTING;
+      readonly url: string;
+      readonly sentFrames: Array<Record<string, unknown>> = [];
+      private readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        FakeTransportWs.instances.push(this);
+      }
+
+      addEventListener(type: string, listener: (ev: unknown) => void): void {
+        let bucket = this.listeners.get(type);
+        if (bucket === undefined) {
+          bucket = new Set();
+          this.listeners.set(type, bucket);
+        }
+        bucket.add(listener);
+      }
+
+      send(data: string): void {
+        this.sentFrames.push(JSON.parse(data) as Record<string, unknown>);
+      }
+
+      close(): void {
+        this.readyState = FakeTransportWs.CLOSED;
+      }
+
+      emitOpen(): void {
+        this.readyState = FakeTransportWs.OPEN;
+        for (const fn of this.listeners.get("open") ?? []) {
+          fn({});
+        }
+      }
+
+      emitMessage(payload: unknown): void {
+        for (const fn of this.listeners.get("message") ?? []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      }
+    }
+
+    FakeTransportWs.instances = [];
+    vi.stubGlobal("WebSocket", FakeTransportWs);
+    const refreshSpy = vi
+      .spyOn(useAgentStore.getState(), "requestPaneIndicatorsRefresh")
+      .mockResolvedValue(null);
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+      const realWs = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+      realWs.connect();
+      const sock = FakeTransportWs.instances[0]!;
+      sock.emitOpen();
+
+      const mkTm = (id: string, mtfTfs: string[]): AgentActiveIndicator => ({
+        indicator_id: id,
+        name: id,
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: `dig-${id}`,
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: mtfTfs,
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      });
+
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        indicatorScopeByPane: {
+          "pane-1": "MES|CON.F.US.MES.H26|405m|0",
+          "pane-2": "MES|CON.F.US.MES.H26|135m|0",
+        },
+        indicatorsByPane: {
+          "pane-1": [mkTm("tm-p1", ["405m", "15m"])],
+          "pane-2": [mkTm("tm-p2", ["135m", "15m"])],
+        },
+      });
+
+      const view1 = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            timeframe: "405m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+        });
+        await Promise.resolve();
+      });
+
+      // Unmount last pane while 15m frame is still pending on the wire
+      view1.unmount();
+
+      // Mount replacement pane on the same MarketWsClient and ACK its 135m ordinary sub
+      const view2 = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-2",
+            root_symbol: "MES",
+            timeframe: "135m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "135m",
+        });
+        await Promise.resolve();
+      });
+
+      // Delayed error for view1's 15m frame, then ACK for view2's 15m frame
+      await act(async () => {
+        sock.emitMessage({
+          type: "error",
+          detail: "Subscription limit exceeded (maximum 16 per client)",
+        });
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+        });
+        await Promise.resolve();
+      });
+
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "15m")).toBe(true);
+      await act(async () => {
+        sock.emitMessage({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          live_mode: false,
+          timeframe: "15m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: {
+            time: t0 + 900,
+            open: 5000,
+            high: 5005,
+            low: 4999,
+            close: 5004,
+            volume: 100,
+            is_closed: true,
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).toHaveBeenCalledWith("pane-2", { reason: "mtf_boundary" });
+
+      view2.unmount();
+      realWs.disconnect();
+    } finally {
+      refreshSpy.mockRestore();
+      vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
 });
