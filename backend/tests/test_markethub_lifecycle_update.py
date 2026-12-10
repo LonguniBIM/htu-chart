@@ -2757,10 +2757,10 @@ async def test_r3_p2_04_is_closing_only_mock_transport_returns_unverified() -> N
 
 
 @pytest.mark.asyncio
-async def test_r3_mh05_p2_03_ws_timeout_after_pending_keeps_pending_and_fails_closed(
+async def test_r3_mh05_p2_03_ws_unknown_error_after_pending_keeps_pending_and_fails_closed(
     tmp_path: Path,
 ) -> None:
-    """ws_factory TimeoutError after PENDING commit keeps PENDING in SQLite and fails closed."""
+    """Unknown non-conclusive ws_factory error after PENDING keeps PENDING and fails closed."""
     store = SqliteStore(tmp_path / "r3_mh05.db")
     store.initialize()
     settings = Settings(
@@ -2772,10 +2772,10 @@ async def test_r3_mh05_p2_03_ws_timeout_after_pending_keeps_pending_and_fails_cl
     )
     dial_count = 0
 
-    async def ws_timeout(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+    async def ws_unknown_err(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
         nonlocal dial_count
         dial_count += 1
-        raise TimeoutError("dial timed out")
+        raise RuntimeError("unknown non-conclusive dial outcome")
 
     try:
         async with httpx.AsyncClient(
@@ -2788,7 +2788,7 @@ async def test_r3_mh05_p2_03_ws_timeout_after_pending_keeps_pending_and_fails_cl
             hub = SignalRMarketHub(
                 settings,
                 auth_service=auth,
-                ws_factory=ws_timeout,
+                ws_factory=ws_unknown_err,
                 contracts=[CID_MES],
             )
             svc = LiveFeedService(
@@ -3225,3 +3225,350 @@ async def test_final_pass2_04_batched_handshake_ack_with_trailing_terminal_commi
             )
         finally:
             await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_ws_timeout_after_pending_writes_hold_and_retries_with_backoff(
+    tmp_path: Path,
+) -> None:
+    """Pre-handshake TimeoutError after PENDING writes HOLD(0, F, connect_timeout) and retries.
+
+    Contract: When pre-handshake ws_factory/dial raises TimeoutError after PENDING is committed,
+    SignalRMarketHub commits HOLD(0.0, False, "connect_timeout"), emits
+    SignalRDisconnectedEvent(code="connect_timeout", will_reconnect=True), keeps hub_paused=False,
+    and retries with exponential backoff rather than locking indefinitely.
+    Defect caught: _is_conclusive_connect_failure(TimeoutError) returning False and leaving
+    PENDING in SQLite while permanently setting provider_restriction_uncertain=True.
+    """
+
+    class _RecordingStore(SqliteStore):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.writes: list[tuple[str, float, bool, str]] = []
+
+        async def write_hub_restriction_state(self, **kwargs: Any) -> Any:
+            self.writes.append(
+                (
+                    str(kwargs.get("kind")),
+                    float(kwargs.get("duration_sec", 0.0)),
+                    bool(kwargs.get("paused", False)),
+                    str(kwargs.get("reason", "")),
+                )
+            )
+            return await super().write_hub_restriction_state(**kwargs)
+
+    store = _RecordingStore(tmp_path / "timeout_retry.db")
+    store.initialize()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    dial_count = 0
+    third_connected = asyncio.Event()
+    events: list[SignalREvent] = []
+
+    async def ws_flaky(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+        nonlocal dial_count
+        dial_count += 1
+        if dial_count <= 2:
+            raise TimeoutError("dial timed out")
+        return _MockSignalRTransport()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-timeout-ok"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_flaky,
+                contracts=[CID_MES],
+            )
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+                signalr_hub=hub,
+            )
+            orig_on_event = hub._on_event
+
+            async def _capture_event(evt: SignalREvent) -> None:
+                events.append(evt)
+                if isinstance(evt, SignalRConnectedEvent):
+                    third_connected.set()
+                if orig_on_event is not None:
+                    res = orig_on_event(evt)
+                    if asyncio.iscoroutine(res):
+                        await res
+
+            hub._on_event = _capture_event
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.start()
+            try:
+                for _ in range(100):
+                    if third_connected.is_set() or (
+                        hub.hub_paused and dial_count >= 1
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+                assert dial_count >= 3
+                assert third_connected.is_set()
+                assert hub.hub_paused is False
+                assert svc._provider_restriction_uncertain is False
+                assert ("HOLD", 0.0, False, "connect_timeout") in store.writes
+                timeout_disconnects = [
+                    e
+                    for e in events
+                    if isinstance(e, SignalRDisconnectedEvent) and e.code == "connect_timeout"
+                ]
+                assert len(timeout_disconnects) >= 2
+                assert all(e.will_reconnect is True for e in timeout_disconnects)
+                persisted = await store.load_hub_restriction_state()
+                assert persisted.uncertain is False
+                assert persisted.state is not None
+                assert persisted.state.kind == "CLEAN"
+            finally:
+                await svc.stop()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_ws_timeout_with_failed_hold_write_still_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Pre-handshake TimeoutError still fails closed when HOLD(0, F) SQLite write fails.
+
+    Contract: If committing HOLD(0.0, False, "connect_timeout") fails or returns False,
+    SignalRMarketHub must still fail closed with hub_paused=True,
+    pause_reason="provider_restriction_uncertain", will_reconnect=False, and stop retrying.
+    Defect caught: Failing to fail closed when SQLite persistence of connect_timeout fails.
+    """
+
+    class _FailHoldStore(SqliteStore):
+        async def write_hub_restriction_state(self, **kwargs: Any) -> Any:
+            if kwargs.get("kind") == "HOLD":
+                raise sqlite3.OperationalError("simulated HOLD write failure")
+            return await super().write_hub_restriction_state(**kwargs)
+
+    store = _FailHoldStore(tmp_path / "timeout_fail_hold.db")
+    store.initialize()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_reconnect_initial_delay_sec=0.01,
+        signalr_reconnect_max_delay_sec=0.05,
+        signalr_replaced_reconnect_delay_sec=0.05,
+    )
+    dial_count = 0
+
+    async def ws_timeout(_u: str, _h: dict[str, str]) -> _MockSignalRTransport:
+        nonlocal dial_count
+        dial_count += 1
+        raise TimeoutError("dial timed out")
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-timeout-fail"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "api-key")
+            hub = SignalRMarketHub(
+                settings,
+                auth_service=auth,
+                ws_factory=ws_timeout,
+                contracts=[CID_MES],
+            )
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                ParquetStore(settings.data_dir, sqlite_store=store),
+                store,
+                signalr_hub=hub,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.start()
+            try:
+                for _ in range(50):
+                    if svc.get_status_snapshot()["provider_restriction_uncertain"]:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.03)
+                assert dial_count == 1
+                assert hub.hub_paused is True
+                assert hub.pause_reason == "provider_restriction_uncertain"
+                assert svc._provider_restriction_uncertain is True
+                persisted = await store.load_hub_restriction_state()
+                assert persisted.uncertain is True
+                assert persisted.state is not None
+                assert persisted.state.kind == "PENDING"
+            finally:
+                await svc.stop()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_feed_force_clear_uncertain_recovers_and_respects_barriers(
+    tmp_path: Path,
+) -> None:
+    """POST /api/feed/resume keeps default 429 barrier and recovers when force_clear_uncertain=True.
+
+    Contract:
+    - Default POST /api/feed/resume (no body or force_clear_uncertain=false) must STILL return 429
+      provider_restriction_uncertain and leave SQLite PENDING unchanged.
+    - POST /api/feed/resume with force_clear_uncertain=true must STILL enforce 409
+      disconnect_in_progress, 409 transport_teardown_unresolved, and 409 auth_unavailable
+      (rolling back SQLite to PENDING on post-write barrier failure).
+    - When barriers pass, force_clear_uncertain=true commits
+      HOLD(0, False, "manual_uncertain_reset"), clears _provider_restriction_uncertain
+      and hub_paused, and returns resumed=True.
+    Defect caught: Unconditional 429 lockout with no manual recovery path, or bypassing
+    safety barriers.
+    """
+    settings = Settings(
+        app_env="production",
+        app_password_hash=TEST_PW_HASH,
+        app_session_secret="session-secret-uncertain-resume",
+        data_dir=tmp_path / "data",
+        signalr_enabled=False,
+        topstepx_api_key="super-secret-uncertain-key",
+    )
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-uncertain-resume"})
+        )
+    )
+    app = create_app(settings=settings, http_client=upstream)
+    try:
+        async with app.router.lifespan_context(app):
+            asgi = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+            async with httpx.AsyncClient(
+                transport=asgi,
+                base_url="http://127.0.0.1:8000",
+            ) as client:
+                login_resp = await client.post("/api/auth/login", json={"password": TEST_PW})
+                assert login_resp.status_code == 200
+                csrf = login_resp.json()["csrf_token"]
+
+                svc: LiveFeedService = app.state.live_feed_service
+                auth: TopstepAuthService = app.state.topstep_auth
+                store: SqliteStore = app.state.sqlite_store
+                await auth.login("alice", "super-secret-uncertain-key")
+
+                await store.write_hub_restriction_state(
+                    kind="PENDING",
+                    duration_sec=0.0,
+                    paused=False,
+                    reason="connect_attempt",
+                )
+                svc._provider_restriction_uncertain = True
+                svc._persisted_hub_paused = True
+                svc._persisted_pause_reason = "provider_restriction_uncertain"
+                svc._hub._hub_paused = True
+                svc._hub._pause_reason = "provider_restriction_uncertain"
+
+                # 1. Default (empty body) and explicit force_clear_uncertain=false stay 429
+                r_default = await client.post("/api/feed/resume", headers={"X-CSRF-Token": csrf})
+                assert r_default.status_code == 429
+                assert "provider_restriction_uncertain" in r_default.json()["detail"]
+
+                r_false = await client.post(
+                    "/api/feed/resume",
+                    headers={"X-CSRF-Token": csrf},
+                    json={"force_clear_uncertain": False},
+                )
+                assert r_false.status_code == 429
+                assert "provider_restriction_uncertain" in r_false.json()["detail"]
+
+                # 2. force_clear_uncertain=true still respects 409 barriers
+                svc._stopping = True
+                r_stop = await client.post(
+                    "/api/feed/resume",
+                    headers={"X-CSRF-Token": csrf},
+                    json={"force_clear_uncertain": True},
+                )
+                assert r_stop.status_code == 409
+                assert "disconnect_in_progress" in r_stop.json()["detail"]
+                svc._stopping = False
+
+                svc._transport_unverified = True
+                r_unver = await client.post(
+                    "/api/feed/resume",
+                    headers={"X-CSRF-Token": csrf},
+                    json={"force_clear_uncertain": True},
+                )
+                assert r_unver.status_code == 409
+                assert "transport_teardown_unresolved" in r_unver.json()["detail"]
+                svc._transport_unverified = False
+
+                # Post-write auth_unavailable rolls back to PENDING and keeps uncertain=True
+                orig_write = store.write_hub_restriction_state
+                drop_auth_next = True
+
+                async def _write_and_drop_auth(**kwargs: Any) -> Any:
+                    nonlocal drop_auth_next
+                    res = await orig_write(**kwargs)
+                    if drop_auth_next and kwargs.get("reason") == "manual_uncertain_reset":
+                        drop_auth_next = False
+                        await auth.disconnect()
+                    return res
+
+                store.write_hub_restriction_state = _write_and_drop_auth
+                try:
+                    r_noauth = await client.post(
+                        "/api/feed/resume",
+                        headers={"X-CSRF-Token": csrf},
+                        json={"force_clear_uncertain": True},
+                    )
+                    assert r_noauth.status_code == 409
+                    assert "auth_unavailable" in r_noauth.json()["detail"]
+                    assert svc._provider_restriction_uncertain is True
+                    persisted_rb = await store.load_hub_restriction_state()
+                    assert persisted_rb.uncertain is True
+                    assert persisted_rb.state is not None
+                    assert persisted_rb.state.kind == "PENDING"
+                finally:
+                    store.write_hub_restriction_state = orig_write
+
+                # 3. Re-login and force_clear_uncertain=true succeeds cleanly
+                await auth.login("alice", "super-secret-uncertain-key")
+                r_ok = await client.post(
+                    "/api/feed/resume",
+                    headers={"X-CSRF-Token": csrf},
+                    json={"force_clear_uncertain": True},
+                )
+                assert r_ok.status_code == 200
+                payload = r_ok.json()
+                assert payload["resumed"] is True
+                assert payload["reason"] == "resumed"
+                assert payload["previous_pause_reason"] == "provider_restriction_uncertain"
+                assert payload["hub_paused"] is False
+                assert payload["pause_reason"] is None
+
+                assert svc._provider_restriction_uncertain is False
+                assert svc._persisted_hub_paused is False
+                assert svc._persisted_pause_reason is None
+                assert svc._hub.hub_paused is False
+                assert svc._hub.pause_reason is None
+                persisted_ok = await store.load_hub_restriction_state()
+                assert persisted_ok.uncertain is False
+                assert persisted_ok.state is not None
+                assert persisted_ok.state.kind == "HOLD"
+                assert persisted_ok.state.duration_sec == 0
+                assert persisted_ok.state.paused is False
+                assert persisted_ok.state.reason == "manual_uncertain_reset"
+    finally:
+        await upstream.aclose()

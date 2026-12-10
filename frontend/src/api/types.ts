@@ -380,10 +380,24 @@ export interface TestTelegramAlertResponse {
   alert: AlertOutboxRecord;
 }
 
+export interface ResumeFeedResponse {
+  resumed: boolean;
+  reason: string;
+  previous_pause_reason?: string | null | undefined;
+  feed_state: string;
+  hub_paused: boolean;
+  pause_reason: string | null;
+}
+
 export interface StatusResponse {
   connected?: boolean;
   live?: boolean;
   feed_state?: string;
+  hub_paused?: boolean | undefined;
+  pause_reason?: string | null | undefined;
+  provider_restriction_uncertain?: boolean | undefined;
+  transport_unverified?: boolean | undefined;
+  cooldown_remaining_sec?: number | undefined;
   key_age_days?: number | null;
   key_rotation_days?: number;
   key_rotation_due?: boolean;
@@ -407,6 +421,11 @@ export interface WsBarUpdateMessage {
 export interface WsFeedStatusMessage {
   type: "feed_status";
   feed_state?: string;
+  hub_paused?: boolean | undefined;
+  pause_reason?: string | null | undefined;
+  provider_restriction_uncertain?: boolean | undefined;
+  transport_unverified?: boolean | undefined;
+  cooldown_remaining_sec?: number | undefined;
   scanner?: ScannerStatusSnapshot;
   [key: string]: unknown;
 }

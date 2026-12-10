@@ -264,6 +264,19 @@ const setScannerEnabledMock = vi.fn<
 const sendTestTelegramAlertMock = vi.fn<
   (signal?: AbortSignal) => Promise<TestTelegramAlertResponse>
 >();
+const resumeFeedMock = vi.fn<
+  (
+    options?: { force_clear_uncertain?: boolean },
+    signal?: AbortSignal,
+  ) => Promise<{
+    resumed: boolean;
+    reason: string;
+    previous_pause_reason?: string | null;
+    feed_state: string;
+    hub_paused: boolean;
+    pause_reason: string | null;
+  }>
+>();
 const updateAgentContextMock = vi.fn<
   (payload: AgentContextUpdateRequest, signal?: AbortSignal) => Promise<AgentWorkspaceSnapshot>
 >();
@@ -321,6 +334,8 @@ vi.mock("./api/client", async (importOriginal) => {
     setScannerEnabled: (enabled: boolean, signal?: AbortSignal) =>
       setScannerEnabledMock(enabled, signal),
     sendTestTelegramAlert: (signal?: AbortSignal) => sendTestTelegramAlertMock(signal),
+    resumeFeed: (options?: { force_clear_uncertain?: boolean }, signal?: AbortSignal) =>
+      resumeFeedMock(options, signal),
     updateAgentContext: (payload: AgentContextUpdateRequest, signal?: AbortSignal) =>
       updateAgentContextMock(payload, signal),
     fetchAgentIndicators: (
@@ -405,6 +420,7 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     clearDrawingsMock.mockReset();
     setScannerEnabledMock.mockReset();
     sendTestTelegramAlertMock.mockReset();
+    resumeFeedMock.mockReset();
     updateAgentContextMock.mockReset();
     fetchAgentIndicatorsMock.mockReset();
     fetchDrawingsMock.mockResolvedValue({
@@ -4979,5 +4995,152 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renders Reconnect Feed button when paused and calls resumeFeed with force_clear_uncertain", async () => {
+    /**
+     * Contract: WS feed_status updates hub_paused, pause_reason, provider_restriction_uncertain,
+     * transport_unverified, and cooldown_remaining_sec in statusData. TopToolbar displays
+     * "Feed: PAUSED" and a "Reconnect Feed" button, calls resumeFeed({ force_clear_uncertain: true }),
+     * clears pause state on refresh, disables button on transport_unverified, and surfaces API errors.
+     * Defect caught: App ignoring WS pause fields or TopToolbar omitting manual Reconnect Feed recovery.
+     */
+    fetchSessionMock.mockResolvedValue({
+      authenticated: true,
+      csrf_token: "csrf-token-1234567890",
+    });
+    fetchStatusMock
+      .mockResolvedValueOnce({
+        connected: true,
+        live: false,
+        feed_state: "DISCONNECTED",
+        hub_paused: false,
+        pause_reason: null,
+        provider_restriction_uncertain: false,
+        transport_unverified: false,
+        cooldown_remaining_sec: 0,
+      })
+      .mockResolvedValueOnce({
+        connected: true,
+        live: false,
+        feed_state: "LIVE",
+        hub_paused: false,
+        pause_reason: null,
+        provider_restriction_uncertain: false,
+        transport_unverified: false,
+        cooldown_remaining_sec: 0,
+      });
+    resumeFeedMock
+      .mockRejectedValueOnce(new ApiError(409, "auth_unavailable"))
+      .mockResolvedValueOnce({
+        resumed: true,
+        reason: "resumed",
+        previous_pause_reason: "provider_restriction_uncertain",
+        feed_state: "LIVE",
+        hub_paused: false,
+        pause_reason: null,
+      });
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: {
+          selected: { id: "CON.F.US.MES.H26" },
+          error_type: null,
+          error: null,
+        },
+      },
+    });
+    fetchBarsMock.mockResolvedValue({
+      provider: "topstepx",
+      live: false,
+      contract_id: "CON.F.US.MES.H26",
+      root_symbol: "MES",
+      timeframe: "5m",
+      start_time: 1000,
+      end_time: 1000,
+      count: 1,
+      include_partial: true,
+      quality: {
+        is_complete: true,
+        truncated: false,
+        provider_gap: false,
+        quarantined_count: 0,
+      },
+      bars: [
+        { time: 1000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true },
+      ],
+    });
+
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(screen.queryByTestId("feed-resume-btn")).toBeNull();
+
+    // 1. WS feed_status marks transport_unverified -> button shown but disabled
+    await act(async () => {
+      for (const listener of feedStatusListeners) {
+        listener({
+          type: "feed_status",
+          feed_state: "DISCONNECTED",
+          hub_paused: true,
+          pause_reason: "transport_teardown_unresolved",
+          provider_restriction_uncertain: false,
+          transport_unverified: true,
+          cooldown_remaining_sec: 0,
+        });
+      }
+      await flushMicrotasks();
+    });
+
+    expect(screen.getByTestId("feed-status-label").textContent).toBe("Feed: PAUSED");
+    expect(screen.getByTestId("feed-status-label").getAttribute("title")).toBe(
+      "transport_teardown_unresolved",
+    );
+    expect((screen.getByTestId("feed-resume-btn") as HTMLButtonElement).disabled).toBe(true);
+
+    // 2. WS feed_status switches to provider_restriction_uncertain -> button enabled
+    await act(async () => {
+      for (const listener of feedStatusListeners) {
+        listener({
+          type: "feed_status",
+          feed_state: "DISCONNECTED",
+          hub_paused: true,
+          pause_reason: "provider_restriction_uncertain",
+          provider_restriction_uncertain: true,
+          transport_unverified: false,
+          cooldown_remaining_sec: 0,
+        });
+      }
+      await flushMicrotasks();
+    });
+
+    const resumeBtn = screen.getByTestId("feed-resume-btn") as HTMLButtonElement;
+    expect(resumeBtn.textContent).toBe("Reconnect Feed");
+    expect(resumeBtn.disabled).toBe(false);
+
+    // 3. First click fails -> displays loadError and re-enables button
+    await act(async () => {
+      fireEvent.click(resumeBtn);
+      await flushMicrotasks();
+    });
+
+    expect(resumeFeedMock).toHaveBeenCalledTimes(1);
+    expect(resumeFeedMock.mock.calls[0]?.[0]).toEqual({ force_clear_uncertain: true });
+    expect(screen.getByText("API error 409: auth_unavailable")).toBeTruthy();
+    expect((screen.getByTestId("feed-resume-btn") as HTMLButtonElement).disabled).toBe(false);
+
+    // 4. Second click succeeds -> refreshes status and clears PAUSED state
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("feed-resume-btn"));
+      await flushMicrotasks();
+    });
+
+    expect(resumeFeedMock).toHaveBeenCalledTimes(2);
+    expect(resumeFeedMock.mock.calls[1]?.[0]).toEqual({ force_clear_uncertain: true });
+    expect(screen.getByTestId("feed-status-label").textContent).toBe("Feed: LIVE");
+    expect(screen.queryByTestId("feed-resume-btn")).toBeNull();
   });
 });

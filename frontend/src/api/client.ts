@@ -39,6 +39,7 @@ import type {
   LayoutRecord,
   PersistedDrawingType,
   ResearchStatusResponse,
+  ResumeFeedResponse,
   RootSymbol,
   StatusResponse,
   TestTelegramAlertResponse,
@@ -210,6 +211,22 @@ export async function fetchStatus(signal?: AbortSignal): Promise<StatusResponse>
     opts.signal = signal;
   }
   return apiRequest<StatusResponse>("/api/status", opts);
+}
+
+export async function resumeFeed(
+  options?: { force_clear_uncertain?: boolean },
+  signal?: AbortSignal,
+): Promise<ResumeFeedResponse> {
+  const opts: RequestOptions = {
+    method: "POST",
+    body: {
+      force_clear_uncertain: Boolean(options?.force_clear_uncertain),
+    },
+  };
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<ResumeFeedResponse>("/api/feed/resume", opts);
 }
 
 export async function setScannerEnabled(

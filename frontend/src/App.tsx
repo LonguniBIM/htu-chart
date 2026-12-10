@@ -10,6 +10,7 @@ import {
   listLayouts,
   login,
   logout,
+  resumeFeed,
   sendTestTelegramAlert,
   setScannerEnabled,
 } from "./api/client";
@@ -82,6 +83,7 @@ export function App() {
   const [wsState, setWsState] = useState<WsConnectionState>("disconnected");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [scannerToggleInFlight, setScannerToggleInFlight] = useState<boolean>(false);
+  const [feedResumeInFlight, setFeedResumeInFlight] = useState<boolean>(false);
   const [testTelegramInFlight, setTestTelegramInFlight] = useState<boolean>(false);
   const [testTelegramFeedback, setTestTelegramFeedback] = useState<TestTelegramFeedback | null>(
     null,
@@ -132,6 +134,7 @@ export function App() {
   const pendingLogoutPromiseRef = useRef<Promise<void> | null>(null);
   const retryAbortControllerRef = useRef<AbortController | null>(null);
   const scannerAbortControllerRef = useRef<AbortController | null>(null);
+  const feedResumeAbortControllerRef = useRef<AbortController | null>(null);
   const testTelegramAbortControllerRef = useRef<AbortController | null>(null);
   const inFlightLayoutControllersRef = useRef<Set<AbortController>>(new Set());
   const sessionEpochRef = useRef<number>(0);
@@ -173,8 +176,10 @@ export function App() {
 
   const abortScannerAndTelegramRequests = useCallback(() => {
     abortAndClearController(scannerAbortControllerRef);
+    abortAndClearController(feedResumeAbortControllerRef);
     abortAndClearController(testTelegramAbortControllerRef);
     setScannerToggleInFlight(false);
+    setFeedResumeInFlight(false);
     setTestTelegramInFlight(false);
   }, [abortAndClearController]);
 
@@ -194,6 +199,7 @@ export function App() {
       activeAuthControllerRef.current = null;
       abortAndClearController(retryAbortControllerRef);
       abortAndClearController(scannerAbortControllerRef);
+      abortAndClearController(feedResumeAbortControllerRef);
       abortAndClearController(testTelegramAbortControllerRef);
       abortAllLayoutControllers();
       inFlightControllers.clear();
@@ -535,6 +541,25 @@ export function App() {
     const removeStateListener = wsClient.onConnectionState(setWsState);
     const removeStatusListener = wsClient.onFeedStatus((msg) => {
       const nextFeedState = typeof msg.feed_state === "string" ? msg.feed_state : undefined;
+      const nextHubPaused =
+        typeof msg.hub_paused === "boolean" ? msg.hub_paused : undefined;
+      const nextPauseReason =
+        msg.pause_reason === null || typeof msg.pause_reason === "string"
+          ? msg.pause_reason
+          : undefined;
+      const nextProviderUncertain =
+        typeof msg.provider_restriction_uncertain === "boolean"
+          ? msg.provider_restriction_uncertain
+          : undefined;
+      const nextTransportUnverified =
+        typeof msg.transport_unverified === "boolean"
+          ? msg.transport_unverified
+          : undefined;
+      const nextCooldownRemainingSec =
+        typeof msg.cooldown_remaining_sec === "number" &&
+        Number.isFinite(msg.cooldown_remaining_sec)
+          ? msg.cooldown_remaining_sec
+          : undefined;
       const nextScanner =
         msg.scanner !== undefined && msg.scanner !== null && typeof msg.scanner === "object"
           ? msg.scanner
@@ -546,6 +571,17 @@ export function App() {
       setStatusData((prev) => ({
         ...(prev ?? {}),
         ...(nextFeedState !== undefined ? { feed_state: nextFeedState } : {}),
+        ...(nextHubPaused !== undefined ? { hub_paused: nextHubPaused } : {}),
+        ...(nextPauseReason !== undefined ? { pause_reason: nextPauseReason } : {}),
+        ...(nextProviderUncertain !== undefined
+          ? { provider_restriction_uncertain: nextProviderUncertain }
+          : {}),
+        ...(nextTransportUnverified !== undefined
+          ? { transport_unverified: nextTransportUnverified }
+          : {}),
+        ...(nextCooldownRemainingSec !== undefined
+          ? { cooldown_remaining_sec: nextCooldownRemainingSec }
+          : {}),
         ...(nextScanner !== undefined ? { scanner: nextScanner } : {}),
         ...(nextScanner !== undefined && prev?.alerts !== undefined
           ? {
@@ -851,6 +887,56 @@ export function App() {
     },
     [invalidateSessionLocally],
   );
+
+  const handleResumeFeed = useCallback(async () => {
+    abortAndClearController(feedResumeAbortControllerRef);
+    const controller = new AbortController();
+    feedResumeAbortControllerRef.current = controller;
+    const requestEpoch = sessionEpochRef.current;
+    setFeedResumeInFlight(true);
+    setLoadError(null);
+    try {
+      await resumeFeed(
+        {
+          force_clear_uncertain: Boolean(statusData?.provider_restriction_uncertain),
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
+        return;
+      }
+      const freshStatus = await fetchStatus(controller.signal);
+      if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
+        return;
+      }
+      setStatusData(freshStatus);
+      if (freshStatus.feed_state !== undefined) {
+        prevFeedStateRef.current = String(freshStatus.feed_state);
+      }
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        requestEpoch !== sessionEpochRef.current ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        invalidateSessionLocally(err.status === 403 ? err.message : null);
+        return;
+      }
+      setLoadError(err instanceof Error ? err.message : "Failed to resume feed");
+    } finally {
+      if (feedResumeAbortControllerRef.current === controller) {
+        feedResumeAbortControllerRef.current = null;
+        setFeedResumeInFlight(false);
+      }
+    }
+  }, [
+    abortAndClearController,
+    invalidateSessionLocally,
+    statusData?.provider_restriction_uncertain,
+  ]);
 
   const handleToggleScanner = useCallback(
     async (nextEnabled: boolean) => {
@@ -1362,6 +1448,8 @@ export function App() {
         onToggleResearch={() => setIsResearchOpen((prev) => !prev)}
         onToggleScanner={(nextEnabled) => void handleToggleScanner(nextEnabled)}
         scannerToggleInFlight={scannerToggleInFlight}
+        onResumeFeed={() => void handleResumeFeed()}
+        feedResumeInFlight={feedResumeInFlight}
         onTestTelegram={() => void handleTestTelegram()}
         testTelegramInFlight={testTelegramInFlight}
         testTelegramFeedback={testTelegramFeedback}

@@ -794,7 +794,7 @@ class SignalRMarketHub:
 
     def resume(self) -> bool:
         """Explicit operator resume from an eligible pause (never clears unverified teardown)."""
-        if self._transport_unverified or not self._hub_paused:
+        if self._stopping or self._transport_unverified or not self._hub_paused:
             return False
         self._hub_paused = False
         self._pause_reason = None
@@ -2020,7 +2020,22 @@ class SignalRMarketHub:
                     disconnect_code = "provider_restriction_uncertain"
                     will_reconnect_override = False
             elif not handshake_confirmed and pending_committed:
-                if _is_conclusive_connect_failure(exc):
+                if isinstance(exc, TimeoutError) and not self._stopping:
+                    disconnect_code = "connect_timeout"
+                    hold_ok = await self._await_shielded(
+                        self._invoke_connect_outcome(
+                            "HOLD",
+                            0.0,
+                            False,
+                            "connect_timeout",
+                        )
+                    )
+                    if not hold_ok:
+                        self._hub_paused = True
+                        self._pause_reason = "provider_restriction_uncertain"
+                        disconnect_code = "provider_restriction_uncertain"
+                        will_reconnect_override = False
+                elif _is_conclusive_connect_failure(exc):
                     disconnect_code = "connect_error"
                     hold_ok = await self._await_shielded(
                         self._invoke_connect_outcome(
@@ -2036,8 +2051,8 @@ class SignalRMarketHub:
                         disconnect_code = "provider_restriction_uncertain"
                         will_reconnect_override = False
                 else:
-                    # Unknown provider outcome (e.g., dial/handshake TimeoutError): keep
-                    # PENDING in SQLite and fail closed rather than overwriting with HOLD(0, F).
+                    # Unknown provider outcome: keep PENDING in SQLite and fail closed
+                    # rather than overwriting with HOLD(0, F).
                     self._hub_paused = True
                     self._pause_reason = "provider_restriction_uncertain"
                     disconnect_code = "provider_restriction_uncertain"

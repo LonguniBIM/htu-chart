@@ -255,12 +255,19 @@ async def disconnect_topstep(
     return topstep_auth.get_status()
 
 
+class ResumeFeedRequest(BaseModel):
+    """Optional request payload for POST /api/feed/resume."""
+
+    force_clear_uncertain: bool = False
+
+
 @router.post("/feed/resume")
 async def resume_feed(
     _session: Annotated[SessionData, Depends(require_csrf)],
     settings: Annotated[Settings, Depends(get_settings)],
     topstep_auth: Annotated[TopstepAuthService, Depends(_get_topstep_auth)],
     live_feed_service: Annotated[LiveFeedService, Depends(_get_live_feed_service)],
+    body: ResumeFeedRequest | None = None,
 ) -> dict[str, Any]:
     """Manually resume a paused MarketHub session (available in dev and production)."""
     secrets = (
@@ -269,8 +276,9 @@ async def resume_feed(
         settings.app_password_hash,
         settings.app_session_secret,
     )
+    force_clear = bool(body.force_clear_uncertain) if body is not None else False
     try:
-        return await live_feed_service.resume_feed()
+        return await live_feed_service.resume_feed(force_clear_uncertain=force_clear)
     except FeedResumeDeniedError as exc:
         safe_msg = redact_secrets(exc.detail, secrets)
         raise HTTPException(

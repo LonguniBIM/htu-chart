@@ -1363,7 +1363,7 @@ class LiveFeedService:
             await self._auth.disconnect()
             await self.on_auth_disconnected()
 
-    async def resume_feed(self) -> dict[str, Any]:
+    async def resume_feed(self, *, force_clear_uncertain: bool = False) -> dict[str, Any]:
         """Serialize manual MarketHub resume under _lifecycle_tx_lock -> _hub_lifecycle_lock."""
         async with self._lifecycle_tx_lock:
             async with self._hub_lifecycle_lock:
@@ -1381,7 +1381,7 @@ class LiveFeedService:
                         "transport_teardown_unresolved",
                         "Previous WebSocket teardown was unresolved; clean restart required",
                     )
-                if self._provider_restriction_uncertain:
+                if self._provider_restriction_uncertain and not force_clear_uncertain:
                     raise FeedResumeDeniedError(
                         429,
                         "provider_restriction_uncertain",
@@ -1389,10 +1389,17 @@ class LiveFeedService:
                     )
 
                 hub_paused = bool(
-                    self._persisted_hub_paused or getattr(self._hub, "hub_paused", False)
+                    self._provider_restriction_uncertain
+                    or self._persisted_hub_paused
+                    or getattr(self._hub, "hub_paused", False)
                 )
                 pause_reason = (
-                    getattr(self._hub, "pause_reason", None) or self._persisted_pause_reason
+                    "provider_restriction_uncertain"
+                    if self._provider_restriction_uncertain
+                    else (
+                        getattr(self._hub, "pause_reason", None)
+                        or self._persisted_pause_reason
+                    )
                 )
                 if not hub_paused:
                     return {
@@ -1402,6 +1409,11 @@ class LiveFeedService:
                         "hub_paused": False,
                         "pause_reason": None,
                     }
+
+                clearing_uncertain = bool(
+                    force_clear_uncertain
+                    and pause_reason == "provider_restriction_uncertain"
+                )
 
                 if self._hub_session_retiring is not None or (
                     hub_paused and self._hub_session_owner is not None
@@ -1447,7 +1459,10 @@ class LiveFeedService:
                             "TopstepX API key rotation is required before resuming feed",
                         )
 
-                if pause_reason not in {"market_data_replaced_paused", "rate_limited_paused"}:
+                allowed_reasons = {"market_data_replaced_paused", "rate_limited_paused"}
+                if force_clear_uncertain:
+                    allowed_reasons.add("provider_restriction_uncertain")
+                if pause_reason not in allowed_reasons:
                     raise FeedResumeDeniedError(
                         409,
                         pause_reason or "pause_ineligible",
@@ -1455,16 +1470,30 @@ class LiveFeedService:
                     )
 
                 wrote_resume_hold = False
-                if pause_reason == "rate_limited_paused":
+                if pause_reason in {"rate_limited_paused", "provider_restriction_uncertain"}:
+                    hold_reason = (
+                        "manual_uncertain_reset"
+                        if pause_reason == "provider_restriction_uncertain"
+                        else "manual_resume"
+                    )
                     try:
                         ok = await self._write_restriction_shielded(
                             kind="HOLD",
                             duration_sec=0.0,
                             paused=False,
-                            reason="manual_resume",
+                            reason=hold_reason,
                         )
                     except asyncio.CancelledError:
-                        if self._persisted_hub_paused:
+                        if pause_reason == "provider_restriction_uncertain":
+                            self._provider_restriction_uncertain = True
+                            with contextlib.suppress(BaseException):
+                                await self._write_restriction_shielded(
+                                    kind="PENDING",
+                                    duration_sec=0.0,
+                                    paused=False,
+                                    reason="manual_uncertain_reset_rollback",
+                                )
+                        elif self._persisted_hub_paused:
                             with contextlib.suppress(BaseException):
                                 await self._write_restriction_shielded(
                                     kind="HOLD",
@@ -1474,6 +1503,8 @@ class LiveFeedService:
                                 )
                         raise
                     if not ok:
+                        if pause_reason == "provider_restriction_uncertain":
+                            self._provider_restriction_uncertain = True
                         raise FeedResumeDeniedError(
                             429,
                             "provider_restriction_uncertain",
@@ -1485,13 +1516,23 @@ class LiveFeedService:
                     status_code: int, code: str, detail: str
                 ) -> FeedResumeDeniedError:
                     if wrote_resume_hold:
-                        with contextlib.suppress(Exception):
-                            await self._write_restriction_shielded(
-                                kind="HOLD",
-                                duration_sec=0.0,
-                                paused=True,
-                                reason="rate_limited_paused",
-                            )
+                        if pause_reason == "provider_restriction_uncertain":
+                            self._provider_restriction_uncertain = True
+                            with contextlib.suppress(Exception):
+                                await self._write_restriction_shielded(
+                                    kind="PENDING",
+                                    duration_sec=0.0,
+                                    paused=False,
+                                    reason="manual_uncertain_reset_rollback",
+                                )
+                        else:
+                            with contextlib.suppress(Exception):
+                                await self._write_restriction_shielded(
+                                    kind="HOLD",
+                                    duration_sec=0.0,
+                                    paused=True,
+                                    reason="rate_limited_paused",
+                                )
                     return FeedResumeDeniedError(status_code, code, detail)
 
                 if self._stopping:
@@ -1514,7 +1555,7 @@ class LiveFeedService:
                         "transport_teardown_in_progress",
                         "WebSocket teardown is still in progress; retry after teardown completes",
                     )
-                if self._provider_restriction_uncertain:
+                if self._provider_restriction_uncertain and not clearing_uncertain:
                     raise await _deny_after_resume_write(
                         429,
                         "provider_restriction_uncertain",
@@ -1561,6 +1602,8 @@ class LiveFeedService:
                             f"MarketHub resume denied ({barrier_reason})",
                         )
 
+                if clearing_uncertain:
+                    self._provider_restriction_uncertain = False
                 self._persisted_hub_paused = False
                 self._persisted_pause_reason = None
                 self._rate_limit_cooldown_until_mono = None

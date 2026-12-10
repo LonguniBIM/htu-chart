@@ -28,6 +28,8 @@ export interface TopToolbarProps {
   onToggleResearch?: (() => void) | undefined;
   onToggleScanner?: ((nextEnabled: boolean) => void) | undefined;
   scannerToggleInFlight?: boolean | undefined;
+  onResumeFeed?: (() => void) | undefined;
+  feedResumeInFlight?: boolean | undefined;
   onTestTelegram?: (() => void) | undefined;
   testTelegramInFlight?: boolean | undefined;
   testTelegramFeedback?: TestTelegramFeedback | null | undefined;
@@ -118,6 +120,8 @@ export function TopToolbar({
   onToggleResearch,
   onToggleScanner,
   scannerToggleInFlight = false,
+  onResumeFeed,
+  feedResumeInFlight = false,
   onTestTelegram,
   testTelegramInFlight = false,
   testTelegramFeedback = null,
@@ -126,6 +130,12 @@ export function TopToolbar({
   const activeLayout = useLayoutStore((state) => state.activeLayout);
   const scannerSummary = formatScannerStatusSummary(statusData);
   const telegramConfigured = statusData?.alerts?.telegram_configured === true;
+  const isFeedPaused = Boolean(
+    statusData?.hub_paused || statusData?.provider_restriction_uncertain,
+  );
+  const pauseReason =
+    statusData?.pause_reason ??
+    (statusData?.provider_restriction_uncertain ? "provider_restriction_uncertain" : null);
 
   return (
     <header className="terminal-topbar">
@@ -200,7 +210,30 @@ export function TopToolbar({
           </button>
         )}
         <span>WS: {wsState}</span>
-        <span>Feed: {String(statusData?.feed_state ?? "DISCONNECTED")}</span>
+        <span
+          data-testid="feed-status-label"
+          title={isFeedPaused ? (pauseReason ?? "Feed paused") : undefined}
+        >
+          {isFeedPaused
+            ? "Feed: PAUSED"
+            : `Feed: ${String(statusData?.feed_state ?? "DISCONNECTED")}`}
+        </span>
+        {isFeedPaused && onResumeFeed !== undefined && (
+          <button
+            type="button"
+            data-testid="feed-resume-btn"
+            className="terminal-button"
+            disabled={feedResumeInFlight || Boolean(statusData?.transport_unverified)}
+            title={
+              statusData?.transport_unverified
+                ? "Previous WebSocket teardown was unresolved; backend restart required"
+                : (pauseReason ?? "Reconnect paused MarketHub feed")
+            }
+            onClick={onResumeFeed}
+          >
+            Reconnect Feed
+          </button>
+        )}
         <span
           data-testid="scanner-status-badge"
           className={scannerSummary.className}
