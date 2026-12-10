@@ -178,9 +178,21 @@ FORBIDDEN_EGRESS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-OBJECTIVE_HEADINGS = frozenset({"objective", "task objective", "goal", "summary"})
-ACCEPTANCE_HEADINGS = frozenset(
-    {"acceptance criteria", "verification / acceptance criteria", "verification criteria"}
+OBJECTIVE_HEADING_PREFIXES: tuple[str, ...] = (
+    "objective",
+    "task objective",
+    "goal",
+    "summary",
+    "outcome & behavioral contract",
+    "outcome and behavioral contract",
+)
+ACCEPTANCE_HEADING_PREFIXES: tuple[str, ...] = (
+    "acceptance criteria",
+    "verification / acceptance criteria",
+    "verification criteria",
+    "acceptance & test contract",
+    "acceptance and test contract",
+    "test sensitivity statement",
 )
 MAX_OBJECTIVE_CHARS = 1500
 MAX_ACCEPTANCE_CHARS = 2000
@@ -244,16 +256,26 @@ def project_packet_for_gate(
     raw_owned = readiness_data.get("owned_paths")
     if not isinstance(raw_owned, list):
         raw_owned = []
-    layer_tags = map_paths_to_layer_tags([str(p) for p in raw_owned])
+    extracted_paths: list[str] = []
+    for item in raw_owned:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            extracted_paths.append(item["path"])
+        elif isinstance(item, str):
+            extracted_paths.append(item)
+    layer_tags = map_paths_to_layer_tags(extracted_paths)
     if not layer_tags:
         raise PacketProjectionError("projection_empty_layer_tags")
 
     sections = _extract_markdown_sections(packet_text)
     objective_parts = [
-        sections[k] for k in sections if k in OBJECTIVE_HEADINGS and sections[k].strip()
+        sections[k]
+        for k in sections
+        if any(k.startswith(pref) for pref in OBJECTIVE_HEADING_PREFIXES) and sections[k].strip()
     ]
     acceptance_parts = [
-        sections[k] for k in sections if k in ACCEPTANCE_HEADINGS and sections[k].strip()
+        sections[k]
+        for k in sections
+        if any(k.startswith(pref) for pref in ACCEPTANCE_HEADING_PREFIXES) and sections[k].strip()
     ]
 
     objective = re.sub(r"\s+", " ", " ".join(objective_parts)).strip()

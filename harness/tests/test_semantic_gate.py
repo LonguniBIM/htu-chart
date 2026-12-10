@@ -1849,3 +1849,22 @@ def test_step3_redacted_packet_allowed_gate_end_to_end_offline(tmp_path: Path) -
     assert "Add pure price tick formatting helper" not in stored_raw
     assert "Unit tests cover MES" not in stored_raw
 
+    # Verify compatibility with real brief_gate.py dict owned_paths + task-packet-template.md headings
+    template_pkt = (
+        "# Task Packet: `T-TEMPLATE`\n\n"
+        "## 1. Outcome & Behavioral Contract\n"
+        "Ensure reconnect backoff retries transient timeout errors.\n\n"
+        "## 3. Acceptance & Test Contract (`.references/test-required.md`)\n"
+        "When dial times out, retry with backoff.\n"
+    )
+    template_ready = {
+        "owned_paths": [
+            {"path": "backend/app/topstep/signalr_hub.py", "mode": "modify"},
+            {"path": "frontend/src/App.tsx", "mode": "modify"},
+        ]
+    }
+    proj_tpl, _sha_tpl = sg.project_packet_for_gate(template_pkt, template_ready)
+    assert "abstract_layer_tags: [layer:frontend, layer:ws]" in proj_tpl
+    assert "Ensure reconnect backoff retries transient timeout errors." in proj_tpl
+    assert "When dial times out, retry with backoff." in proj_tpl
+
