@@ -101,7 +101,7 @@
     },
     "semantic_gate": {
       "mode": "advisory_with_fallback",
-      "outbound_data_policy": "synthetic_only",
+      "outbound_data_policy": "redacted_packet_allowed",
       "model": "gemini-decision-1",
       "criteria_version": "1.0.0",
       "thresholds_version": "1.0.0-hypothesis",

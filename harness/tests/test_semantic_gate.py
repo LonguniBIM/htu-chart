@@ -1076,7 +1076,7 @@ def test_checked_in_model_policy_matches_manifest_sha256() -> None:
     real_policy_path = REPO_ROOT / "harness" / "model-policy.json"
     policy, _pol_sha = sg.load_model_policy(real_policy_path)
     assert policy.mode == "advisory_with_fallback"
-    assert policy.outbound_data_policy == "synthetic_only"
+    assert policy.outbound_data_policy == "redacted_packet_allowed"
     payload, manifest_sha, payload_sha = sg.load_verified_synthetic_case(
         REPO_ROOT, policy, "smoke_pure_domain_low_risk"
     )
