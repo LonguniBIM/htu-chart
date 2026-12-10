@@ -38,6 +38,7 @@
 3. **Evidence Over Claims**: `"VERIFIED"` requires `build_verifier.py` exit `0`, 2-pass `codex_room_review.py` on the exact same `candidate_sha`, zero unresolved blocking findings, and `receipt.py` exit `0`.
 4. **Update Feature Map & Statecharts**: Any PR adding/changing UI, routes, or state machines must update [docs/features/README.md](./docs/features/README.md) and [docs/statecharts.md](./docs/statecharts.md).
 5. **Every Correction Feeds `/correct`**: After fixing a recurring agent mistake, turn it into a deterministic check in `arch_check.py` / lint / test and prune redundant prose (use `correct-loop` skill).
+6. **Auto-Build & Restart After Landing**: After landing any code change or feature touching `backend/` or `frontend/`, automatically rebuild the frontend (`cd frontend && npm run build`) and restart the local backend server (`http://127.0.0.1:8001`) cleanly before finishing so the live app reflects the change immediately.
 
 ## 4. Key Workspace References
 
