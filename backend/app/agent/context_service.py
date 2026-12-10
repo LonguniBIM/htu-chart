@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import copy
 import hashlib
 import json
 import logging
@@ -972,7 +973,29 @@ def _serialize_bar(bar: OHLCVBar) -> dict[str, Any]:
 
 
 _MTF_CLOSED_BAR_CACHE_MAX_ENTRIES = 128
+_BT7H_EVAL_INPUTS_CACHE_MAX_ENTRIES = 64
 _UNSTATABLE_CACHE_PATH = object()
+
+
+def _fold_bt7h_prefix_state(
+    prefix_bars: Sequence[OHLCVBar],
+    *,
+    live_mode: bool,
+    contract_id: str,
+    root_symbol: str,
+) -> BT7HState:
+    """Fold causal BT_7H prefix bars beyond the tail window into an initial BT7HState."""
+    state = BT7HState(history_truncated=True)
+    for p_bar in prefix_bars:
+        state, _ = step_bt7h_state(
+            state,
+            p_bar,
+            provider="topstepx",
+            live_mode=live_mode,
+            contract_id=contract_id,
+            root_symbol=root_symbol,
+        )
+    return state
 
 
 class ChartContextService:
@@ -1012,6 +1035,10 @@ class ChartContextService:
                 tuple[OHLCVBar, ...],
                 int | None,
             ],
+        ] = OrderedDict()
+        self._bt7h_eval_inputs_cache: OrderedDict[
+            tuple[Any, ...],
+            tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None],
         ] = OrderedDict()
 
     def _now_utc(self) -> int:
@@ -2971,9 +2998,11 @@ class ChartContextService:
         *,
         root_symbol: str,
         effective_cursor: int | None,
+        now_utc: int | None = None,
     ) -> tuple[int, int]:
+        eff_now = self._now_utc() if now_utc is None else now_utc
         closed_405m_end = latest_closed_bucket_end_utc(
-            self._now_utc(),
+            eff_now,
             "405m",
             root_symbol=root_symbol,
         )
@@ -2992,6 +3021,7 @@ class ChartContextService:
         root_symbol: str,
         live_mode: bool,
         effective_cursor: int | None,
+        next_corrupted_out: list[int] | None = None,
     ) -> tuple[list[OHLCVBar], bool, set[int]]:
         source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
         target_key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
@@ -3004,7 +3034,12 @@ class ChartContextService:
             start_ts=q_start,
             end_ts=q_end,
             half_open=True,
+            include_next_corrupted_start=(
+                effective_cursor is None and next_corrupted_out is not None
+            ),
         )
+        if next_corrupted_out is not None and q_src.get("next_corrupted_start_ts") is not None:
+            next_corrupted_out.append(int(q_src["next_corrupted_start_ts"]))
         if q_src["has_corrupted_coverage"]:
             raise DataQualityError(
                 f"Indicator evaluation refused: overlapping {source_tf} coverage is "
@@ -3055,6 +3090,7 @@ class ChartContextService:
         root_symbol: str,
         live_mode: bool,
         effective_cursor: int | None,
+        next_corrupted_out: list[int] | None = None,
     ) -> tuple[list[OHLCVBar], bool]:
         key_405m = StorageDatasetKey("topstepx", live_mode, contract_id, "405m")
         q_start, q_end = self._closed_405m_quality_bounds(
@@ -3066,7 +3102,12 @@ class ChartContextService:
             start_ts=q_start,
             end_ts=q_end,
             half_open=True,
+            include_next_corrupted_start=(
+                effective_cursor is None and next_corrupted_out is not None
+            ),
         )
+        if next_corrupted_out is not None and q_405m.get("next_corrupted_start_ts") is not None:
+            next_corrupted_out.append(int(q_405m["next_corrupted_start_ts"]))
         if q_405m["has_corrupted_coverage"]:
             raise DataQualityError(
                 "Indicator evaluation refused: overlapping 405m coverage is CORRUPTED "
@@ -3088,6 +3129,7 @@ class ChartContextService:
                     root_symbol=root_symbol,
                     live_mode=live_mode,
                     effective_cursor=effective_cursor,
+                    next_corrupted_out=next_corrupted_out,
                 )
             )
             history_truncated = history_truncated or src_truncated
@@ -3121,6 +3163,56 @@ class ChartContextService:
             causal_405m.append(bar)
         return causal_405m, history_truncated
 
+    def _build_bt7h_eval_inputs_cache_key(
+        self,
+        *,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        max_bars: int,
+        eff_limit: int,
+        effective_cursor: int | None,
+        now_utc: int,
+    ) -> tuple[Any, ...] | None:
+        if effective_cursor is not None:
+            return None
+        if not isinstance(self._parquet_store, ParquetStore):
+            return None
+        if not isinstance(self._sqlite_store, SqliteStore):
+            return None
+        metadata_db_fp = self._resolve_sqlite_metadata_fp()
+        if metadata_db_fp is None:
+            return None
+        resolve_path = self._resolve_parquet_path_fn()
+        if resolve_path is None:
+            return None
+
+        fps: list[tuple[int, int] | None] = []
+        for tf_name in ("1m", "5m", "15m", "405m"):
+            ds_key = StorageDatasetKey("topstepx", live_mode, contract_id, tf_name)
+            fp = self._stat_parquet_dataset(resolve_path, ds_key)
+            if fp is _UNSTATABLE_CACHE_PATH:
+                return None
+            if fp is not None and not isinstance(fp, tuple):
+                return None
+            fps.append(fp)
+
+        fp_1m, fp_5m, fp_15m, fp_405m = fps
+        return (
+            contract_id,
+            root_symbol,
+            live_mode,
+            max_bars,
+            eff_limit,
+            bucket_open_utc(now_utc, "405m"),
+            bucket_open_utc(now_utc, "1m"),
+            fp_1m,
+            fp_5m,
+            fp_15m,
+            fp_405m,
+            metadata_db_fp,
+        )
+
     async def _prepare_bt7h_eval_inputs(
         self,
         *,
@@ -3132,29 +3224,81 @@ class ChartContextService:
     ) -> tuple[list[OHLCVBar], BT7HState | None, bool]:
         max_bars = self._settings.agent_sandbox_max_bars
         eff_limit = self._validate_indicator_limit(limit, default_limit=max_bars)
+        now_utc = self._now_utc()
+        cache_key = self._build_bt7h_eval_inputs_cache_key(
+            contract_id=contract_id,
+            root_symbol=root_symbol,
+            live_mode=live_mode,
+            max_bars=max_bars,
+            eff_limit=eff_limit,
+            effective_cursor=effective_cursor,
+            now_utc=now_utc,
+        )
+        cached_entry = (
+            self._bt7h_eval_inputs_cache.get(cache_key)
+            if cache_key is not None
+            else None
+        )
+        if cached_entry is not None and cache_key is not None:
+            cached_tail, cached_state, cached_truncated, next_corrupted_start_ts = cached_entry
+            if next_corrupted_start_ts is not None:
+                _, q_end = self._closed_405m_quality_bounds(
+                    root_symbol=root_symbol,
+                    effective_cursor=effective_cursor,
+                    now_utc=now_utc,
+                )
+                if q_end > next_corrupted_start_ts:
+                    cached_entry = None
+            if cached_entry is not None:
+                self._bt7h_eval_inputs_cache.move_to_end(cache_key)
+                return (
+                    list(cached_tail),
+                    copy.deepcopy(cached_state) if cached_state is not None else None,
+                    cached_truncated,
+                )
+
+        next_corrupted_candidates: list[int] = []
         causal_405m, history_truncated = await self._load_canonical_405m_closed_bars(
             contract_id=contract_id,
             root_symbol=root_symbol,
             live_mode=live_mode,
             effective_cursor=effective_cursor,
+            next_corrupted_out=next_corrupted_candidates if cache_key is not None else None,
         )
         if len(causal_405m) <= eff_limit:
-            return causal_405m, None, history_truncated
-
-        history_truncated = True
-        prefix_bars = causal_405m[:-eff_limit]
-        tail_405m = causal_405m[-eff_limit:]
-        state = BT7HState(history_truncated=True)
-        for p_bar in prefix_bars:
-            state, _ = step_bt7h_state(
-                state,
-                p_bar,
-                provider="topstepx",
+            tail_405m = list(causal_405m)
+            state: BT7HState | None = None
+        else:
+            history_truncated = True
+            prefix_bars = causal_405m[:-eff_limit]
+            tail_405m = causal_405m[-eff_limit:]
+            state = await asyncio.to_thread(
+                _fold_bt7h_prefix_state,
+                prefix_bars,
                 live_mode=live_mode,
                 contract_id=contract_id,
                 root_symbol=root_symbol,
             )
-        return tail_405m, state, history_truncated
+
+        if cache_key is not None:
+            next_corrupted_start_ts = (
+                min(next_corrupted_candidates) if next_corrupted_candidates else None
+            )
+            self._bt7h_eval_inputs_cache[cache_key] = (
+                tuple(tail_405m),
+                copy.deepcopy(state) if state is not None else None,
+                history_truncated,
+                next_corrupted_start_ts,
+            )
+            self._bt7h_eval_inputs_cache.move_to_end(cache_key)
+            while len(self._bt7h_eval_inputs_cache) > _BT7H_EVAL_INPUTS_CACHE_MAX_ENTRIES:
+                self._bt7h_eval_inputs_cache.popitem(last=False)
+
+        return (
+            list(tail_405m),
+            copy.deepcopy(state) if state is not None else None,
+            history_truncated,
+        )
 
     async def _defective_coverage_intervals(
         self,
@@ -3449,6 +3593,57 @@ class ChartContextService:
             cur = first_bucket_open_at_or_after(b_end, norm_tf)
         return 0
 
+    def _resolve_sqlite_metadata_fp(
+        self,
+    ) -> tuple[tuple[int, int], tuple[int, int] | None] | None:
+        if self._sqlite_store is None:
+            return None
+        raw_db_path = getattr(self._sqlite_store, "_db_path", None)
+        if raw_db_path is None:
+            raw_db_path = getattr(self._sqlite_store, "db_path", None)
+        if raw_db_path is None or str(raw_db_path) == ":memory:":
+            return None
+        try:
+            db_path = Path(raw_db_path)
+            db_st = os.stat(db_path)
+        except (OSError, TypeError, ValueError):
+            return None
+        db_main_fp = (db_st.st_mtime_ns, db_st.st_size)
+
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            wal_st = os.stat(wal_path)
+            db_wal_fp: tuple[int, int] | None = (wal_st.st_mtime_ns, wal_st.st_size)
+        except FileNotFoundError:
+            db_wal_fp = None
+        except OSError:
+            return None
+        return (db_main_fp, db_wal_fp)
+
+    def _resolve_parquet_path_fn(self) -> Callable[[StorageDatasetKey], Path] | None:
+        resolve_path = getattr(self._parquet_store, "resolve_path", None)
+        if not callable(resolve_path):
+            resolve_path = getattr(self._parquet_store, "dataset_path", None)
+        if not callable(resolve_path):
+            return None
+        return resolve_path
+
+    @staticmethod
+    def _stat_parquet_dataset(
+        resolve_path: Callable[[StorageDatasetKey], Path],
+        key: StorageDatasetKey | None,
+    ) -> tuple[int, int] | None | object:
+        if key is None:
+            return None
+        try:
+            ds_path = Path(resolve_path(key))
+            st = os.stat(ds_path)
+            return (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return None
+        except (OSError, TypeError, ValueError):
+            return _UNSTATABLE_CACHE_PATH
+
     def _build_mtf_closed_bar_cache_key(
         self,
         *,
@@ -3469,51 +3664,16 @@ class ChartContextService:
         live_source_key: StorageDatasetKey | None,
         active_bucket_open_utc: int | None,
     ) -> tuple[Any, ...] | None:
-        if self._sqlite_store is None:
+        metadata_db_fp = self._resolve_sqlite_metadata_fp()
+        if metadata_db_fp is None:
             return None
-        raw_db_path = getattr(self._sqlite_store, "_db_path", None)
-        if raw_db_path is None:
-            raw_db_path = getattr(self._sqlite_store, "db_path", None)
-        if raw_db_path is None or str(raw_db_path) == ":memory:":
-            return None
-        resolve_path = getattr(self._parquet_store, "resolve_path", None)
-        if not callable(resolve_path):
-            resolve_path = getattr(self._parquet_store, "dataset_path", None)
-        if not callable(resolve_path):
+        resolve_path = self._resolve_parquet_path_fn()
+        if resolve_path is None:
             return None
 
-        try:
-            db_path = Path(raw_db_path)
-            db_st = os.stat(db_path)
-        except (OSError, TypeError, ValueError):
-            return None
-        db_main_fp = (db_st.st_mtime_ns, db_st.st_size)
-
-        wal_path = Path(f"{db_path}-wal")
-        try:
-            wal_st = os.stat(wal_path)
-            db_wal_fp: tuple[int, int] | None = (wal_st.st_mtime_ns, wal_st.st_size)
-        except FileNotFoundError:
-            db_wal_fp = None
-        except OSError:
-            return None
-        metadata_db_fp = (db_main_fp, db_wal_fp)
-
-        def _stat_dataset(key: StorageDatasetKey | None) -> tuple[int, int] | None | object:
-            if key is None:
-                return None
-            try:
-                ds_path = Path(resolve_path(key))
-                st = os.stat(ds_path)
-                return (st.st_mtime_ns, st.st_size)
-            except FileNotFoundError:
-                return None
-            except (OSError, TypeError, ValueError):
-                return _UNSTATABLE_CACHE_PATH
-
-        target_fp = _stat_dataset(target_key)
-        source_fp = _stat_dataset(source_key)
-        live_source_fp = _stat_dataset(live_source_key)
+        target_fp = self._stat_parquet_dataset(resolve_path, target_key)
+        source_fp = self._stat_parquet_dataset(resolve_path, source_key)
+        live_source_fp = self._stat_parquet_dataset(resolve_path, live_source_key)
         if (
             target_fp is _UNSTATABLE_CACHE_PATH
             or source_fp is _UNSTATABLE_CACHE_PATH

@@ -4358,6 +4358,296 @@ async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
         await upstream.aclose()
 
 
+async def test_bt7h_live_eval_inputs_cache_avoids_redundant_405m_resampling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Live BT7H eval-inputs cache avoids redundant 405m resampling within same 1m bucket.
+
+    1. Two consecutive live list_indicators calls within the same 1m bucket with unchanged
+       Parquet/SQLite files call _load_canonical_405m_closed_bars ONCE and return identical boxes.
+    2. Direct on-disk 15m Parquet rewrite (clock & SQLite unchanged) invalidates cache and reflects
+       the updated bar data.
+    3. Replay mode (replay_cursor_time set) bypasses _bt7h_eval_inputs_cache.
+    4. Returned tail_405m / BT7HState are isolated copies; LRU stays <= 64; fake stores bypass.
+    5. Marking 405m coverage CORRUPTED in SQLite invalidates cache and raises DataQualityError
+       (errors are never cached).
+
+    Defect caught: Re-reading 1m/5m/15m/405m Parquet files and resampling to 405m on every
+    forming_tick / list_indicators call while disk & WAL files and 1m/405m buckets are unchanged.
+    """
+    import os
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from app.agent.context_service import ChartContextService as _CtxCls
+    from app.agent.context_service import DataQualityError
+    from app.services.command_service import CommandService
+    from app.storage.parquet_store import ParquetStore
+    from app.storage.sqlite_store import SqliteStore
+
+    t_open_1 = _ny_ts(2026, 12, 7, 18, 0)
+    _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+    t_open_2 = t_close_1
+    _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+    at_0800 = t_close_2 + 1800  # 08:00:00 ET (Dec 8, 2026)
+    now_box = [at_0800 + 5]
+
+    sqlite_store = SqliteStore(tmp_path / "metadata.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    command_service = CommandService(sqlite_store)
+    settings = Settings(
+        data_dir=tmp_path,
+        agent_enabled=True,
+        agent_custom_code_enabled=False,
+        agent_sandbox_runtime="disabled",
+    )
+    ctx = ChartContextService(
+        settings,
+        parquet_store=parquet_store,
+        sqlite_store=sqlite_store,
+        command_service=command_service,
+        clock=lambda: now_box[0],
+    )
+
+    cid = "CON.F.US.MES.H26"
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+    key_405m = StorageDatasetKey("topstepx", False, cid, "405m")
+    m15_bars: list[OHLCVBar] = []
+    # Bucket 1: 27 x 15m bars (net Red: 5920 -> 5900)
+    for idx in range(27):
+        ts = t_open_1 + idx * 900
+        o = 5920.0 if idx == 0 else 5910.0
+        c = 5900.0 if idx == 26 else 5912.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 50.0))
+    # Bucket 2: 27 x 15m bars (net Green: 5902 -> 5930, gap from 5900 -> BT7H_LOW)
+    for idx in range(27):
+        ts = t_open_2 + idx * 900
+        o = 5902.0 if idx == 0 else 5915.0
+        c = 5930.0 if idx == 26 else 5917.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 60.0))
+    # Bucket 3 partial 15m bars
+    m15_bars.append(_make_bar(t_close_2, 5930.0, 5932.0, 5928.0, 5931.0, 40.0))
+    m15_bars.append(_make_bar(t_close_2 + 900, 5931.0, 5935.0, 5929.0, 5934.0, 40.0))
+
+    await parquet_store.upsert_bars(key_15m, m15_bars, root_symbol="MES")
+    await sqlite_store.record_coverage(
+        key_15m,
+        t_open_1,
+        t_close_2 + 1800,
+        status="COMPLETE",
+    )
+
+    bt7h_spec = {
+        "spec_version": "1.0",
+        "indicator_id": "agent-bt7h",
+        "name": "BT_7H (405m POI)",
+        "mode": "live_indicator",
+        "confirmation_timing": "on_bar_close",
+        "repaint_allowed": False,
+        "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+    }
+    await ctx.update_context(
+        workspace_id="default",
+        active_pane_id="pane-1",
+        panes=[
+            {
+                "pane_id": "pane-1",
+                "root_symbol": "MES",
+                "contract_id": cid,
+                "timeframe": "15m",
+                "live_mode": False,
+                "playback_mode": "live",
+                "replay_cursor_time": None,
+            }
+        ],
+    )
+    val = await ctx.validate_indicator(tier="rule_spec", rule_spec=bt7h_spec)
+    prev = await ctx.run_indicator_preview(
+        workspace_id="default",
+        pane_id="pane-1",
+        tier="rule_spec",
+        rule_spec=bt7h_spec,
+        spec_digest=val["spec_digest"],
+    )
+    await ctx.apply_indicator(
+        workspace_id="default",
+        pane_id="pane-1",
+        tier="rule_spec",
+        rule_spec=bt7h_spec,
+        spec_digest=val["spec_digest"],
+        preview_token=prev["preview_token"],
+    )
+
+    load_calls = 0
+    orig_load = ctx._load_canonical_405m_closed_bars
+
+    async def _counting_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        return await orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _counting_load)
+
+    # Move into a fresh 1m bucket after preview so listed_1 populates cache for this 1m bucket
+    now_box[0] = at_0800 + 65
+    listed_1 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+    boxes_1 = listed_1["indicators"][0]["outputs"]["boxes"]
+    assert len(boxes_1) == 1
+    assert boxes_1[0]["kind"] == "bt7h_low"
+    assert boxes_1[0]["top"] == pytest.approx(5930.0)
+    assert load_calls == 1
+
+    # Second call in same 1m bucket with unchanged Parquet/SQLite files must hit cache
+    now_box[0] = at_0800 + 90
+    listed_2 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+    boxes_2 = listed_2["indicators"][0]["outputs"]["boxes"]
+    assert load_calls == 1
+    assert boxes_2 == boxes_1
+
+    # Direct on-disk 15m Parquet rewrite (keeping clock & SQLite unchanged!) invalidates cache
+    pq_path = parquet_store.resolve_path(key_15m)
+    existing_tbl = pq.read_table(pq_path)
+    updated_rows = existing_tbl.to_pylist()
+    # Last 15m bar of Bucket 2 is index 53 (followed by 2 partial Bucket 3 bars -> -3)
+    updated_rows[-3]["high"] = 5947.0
+    updated_rows[-3]["close"] = 5945.0
+    rewritten_tbl = pa.Table.from_pylist(updated_rows, schema=existing_tbl.schema)
+    pq.write_table(rewritten_tbl, pq_path)
+    st_pq = os.stat(pq_path)
+    os.utime(pq_path, ns=(st_pq.st_atime_ns, st_pq.st_mtime_ns + 1_000_000_000))
+
+    listed_3 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+    boxes_3 = listed_3["indicators"][0]["outputs"]["boxes"]
+    assert load_calls == 2
+    assert len(boxes_3) == 1
+    assert boxes_3[0]["top"] == pytest.approx(5945.0)
+
+    # Returned tail_405m and BT7HState are isolated copies (also exercises to_thread prefix fold)
+    tail_a, state_a, trunc_a = await ctx._prepare_bt7h_eval_inputs(
+        contract_id=cid,
+        root_symbol="MES",
+        live_mode=False,
+        effective_cursor=None,
+        limit=1,
+    )
+    assert load_calls == 3
+    assert trunc_a is True
+    assert len(tail_a) == 1
+    assert state_a is not None
+    expected_tail_len = len(tail_a)
+    expected_state = copy.deepcopy(state_a)
+    tail_a.clear()
+
+    tail_b, state_b, trunc_b = await ctx._prepare_bt7h_eval_inputs(
+        contract_id=cid,
+        root_symbol="MES",
+        live_mode=False,
+        effective_cursor=None,
+        limit=1,
+    )
+    assert load_calls == 3
+    assert trunc_b is True
+    assert len(tail_b) == expected_tail_len
+    assert state_b == expected_state
+    assert state_b is not state_a
+
+    # Replay mode (replay_cursor_time set) bypasses _bt7h_eval_inputs_cache completely
+    cache_len_before_replay = len(ctx._bt7h_eval_inputs_cache)
+    await ctx.update_context(
+        workspace_id="default",
+        active_pane_id="pane-1",
+        panes=[
+            {
+                "pane_id": "pane-1",
+                "root_symbol": "MES",
+                "contract_id": cid,
+                "timeframe": "15m",
+                "live_mode": False,
+                "playback_mode": "replay",
+                "replay_cursor_time": t_close_2 + 60,
+            }
+        ],
+    )
+    replay_1 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+    replay_2 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+    assert load_calls == 5
+    assert (
+        replay_1["indicators"][0]["outputs"]["boxes"]
+        == replay_2["indicators"][0]["outputs"]["boxes"]
+    )
+    assert len(ctx._bt7h_eval_inputs_cache) == cache_len_before_replay
+
+    # Switch back to live and mark 405m coverage CORRUPTED -> invalidates & never caches error
+    await ctx.update_context(
+        workspace_id="default",
+        active_pane_id="pane-1",
+        panes=[
+            {
+                "pane_id": "pane-1",
+                "root_symbol": "MES",
+                "contract_id": cid,
+                "timeframe": "15m",
+                "live_mode": False,
+                "playback_mode": "live",
+                "replay_cursor_time": None,
+            }
+        ],
+    )
+    await sqlite_store.record_coverage(
+        key_405m,
+        t_open_1,
+        t_close_1,
+        status="CORRUPTED",
+        quarantined_count=1,
+    )
+    with pytest.raises(DataQualityError):
+        await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+    assert load_calls == 6
+    with pytest.raises(DataQualityError):
+        await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+    assert load_calls == 7
+
+    # LRU cache stays bounded <= 64 entries across distinct contracts
+    for idx in range(70):
+        await ctx._prepare_bt7h_eval_inputs(
+            contract_id=f"CON.F.US.MES.Z{idx:03d}",
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=None,
+        )
+    assert len(ctx._bt7h_eval_inputs_cache) <= 64
+
+    # Fake/in-memory stores without real on-disk ParquetStore/SqliteStore bypass cache completely
+    class _FakeParquetStore:
+        def resolve_path(self, key: StorageDatasetKey) -> Path:
+            return parquet_store.resolve_path(key)
+
+        async def read_bars(self, *args: Any, **kwargs: Any) -> list[OHLCVBar]:
+            return []
+
+    fake_parquet: Any = _FakeParquetStore()
+    fake_ctx = _CtxCls(
+        Settings(data_dir=tmp_path / "fake", agent_enabled=True),
+        parquet_store=fake_parquet,
+        sqlite_store=sqlite_store,
+        command_service=command_service,
+        clock=lambda: now_box[0],
+    )
+    await fake_ctx._prepare_bt7h_eval_inputs(
+        contract_id="CON.F.US.MES.Z999",
+        root_symbol="MES",
+        live_mode=False,
+        effective_cursor=None,
+        limit=None,
+    )
+    assert len(fake_ctx._bt7h_eval_inputs_cache) == 0
+
+
+
 
 
 
