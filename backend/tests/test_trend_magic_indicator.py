@@ -4994,7 +4994,7 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
     assert len(ctx._bt7h_eval_inputs_cache) == 0
     assert len(ctx._bt7h_eval_inflight) == 0
 
-    # Persistent mid-flight fingerprint churn across all retry attempts must fail closed
+    # Persistent mid-flight Parquet/bucket fingerprint churn across all retry attempts -> HTTP 409
     churn_calls = 0
 
     async def _churning_load(*args: Any, **kwargs: Any) -> Any:
@@ -5004,7 +5004,7 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
         return await orig_load(*args, **kwargs)
 
     monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _churning_load)
-    with pytest.raises(DataQualityError):
+    with pytest.raises(RevisionConflictError):
         await ctx._prepare_bt7h_eval_inputs(
             contract_id="CON.F.US.MES.U26",
             root_symbol="MES",
@@ -5014,6 +5014,206 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
         )
     assert churn_calls == 3
     assert len(ctx._bt7h_eval_inputs_cache) == 0
+    assert len(ctx._bt7h_eval_inflight) == 0
+
+
+async def test_bt7h_live_eval_inputs_unrelated_metadata_db_churn_returns_clean_bars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Clean metadata_db_fp churn across retries returns clean bars (uncached).
+
+    Defect caught: BT7H-LIVE-01 raising DataQualityError (HTTP 422) when unrelated SQLite
+    writes change metadata_db_fp mid-flight while Parquet/clock & all 4 coverage checks stay clean.
+    """
+    import os
+
+    from app.services.command_service import CommandService
+    from app.storage.parquet_store import ParquetStore
+    from app.storage.sqlite_store import SqliteStore
+
+    t_open_1 = _ny_ts(2026, 12, 7, 18, 0)
+    _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+    t_open_2 = t_close_1
+    _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+    now_ts = t_close_2 + 1865
+
+    db_path = tmp_path / "metadata.db"
+    sqlite_store = SqliteStore(db_path)
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    command_service = CommandService(sqlite_store)
+    settings = Settings(
+        data_dir=tmp_path,
+        agent_enabled=True,
+        agent_custom_code_enabled=False,
+        agent_sandbox_runtime="disabled",
+    )
+    ctx = ChartContextService(
+        settings,
+        parquet_store=parquet_store,
+        sqlite_store=sqlite_store,
+        command_service=command_service,
+        clock=lambda: now_ts,
+    )
+
+    cid = "CON.F.US.MES.H26"
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+    m15_bars: list[OHLCVBar] = []
+    for idx in range(27):
+        ts = t_open_1 + idx * 900
+        o = 5920.0 if idx == 0 else 5910.0
+        c = 5900.0 if idx == 26 else 5912.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 50.0))
+    for idx in range(27):
+        ts = t_open_2 + idx * 900
+        o = 5902.0 if idx == 0 else 5915.0
+        c = 5930.0 if idx == 26 else 5917.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 60.0))
+    await parquet_store.upsert_bars(key_15m, m15_bars, root_symbol="MES")
+    await sqlite_store.record_coverage(key_15m, t_open_1, t_close_2, status="COMPLETE")
+
+    db_churn_calls = 0
+    orig_load = ctx._load_canonical_405m_closed_bars
+
+    async def _touch_db_each_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal db_churn_calls
+        db_churn_calls += 1
+        res = await orig_load(*args, **kwargs)
+        st_db = os.stat(db_path)
+        os.utime(db_path, ns=(st_db.st_atime_ns, st_db.st_mtime_ns + 1_000_000_000))
+        return res
+
+    monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _touch_db_each_load)
+
+    tail, state, truncated = await ctx._prepare_bt7h_eval_inputs(
+        contract_id=cid,
+        root_symbol="MES",
+        live_mode=False,
+        effective_cursor=None,
+        limit=None,
+    )
+    assert db_churn_calls == 3
+    assert len(tail) == 2
+    assert state is None
+    assert truncated is False
+    assert len(ctx._bt7h_eval_inputs_cache) == 0
+    assert len(ctx._bt7h_eval_inflight) == 0
+
+
+async def test_bt7h_live_eval_inputs_cancelled_to_thread_worker_drains_before_next_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Cancelled inflight to_thread worker drains before a new same-key worker starts.
+
+    Defect caught: BT7H-LIVE-02 + R06-BT7H-001 spawning a second concurrent to_thread prefix-fold
+    worker for the same cache key before the cancelled worker thread has exited.
+    """
+    import threading
+
+    import app.agent.context_service as context_service_mod
+    from app.services.command_service import CommandService
+    from app.storage.parquet_store import ParquetStore
+    from app.storage.sqlite_store import SqliteStore
+
+    t_open_1 = _ny_ts(2026, 12, 7, 18, 0)
+    _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+    t_open_2 = t_close_1
+    _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+    now_ts = t_close_2 + 1865
+
+    sqlite_store = SqliteStore(tmp_path / "metadata.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    command_service = CommandService(sqlite_store)
+    settings = Settings(
+        data_dir=tmp_path,
+        agent_enabled=True,
+        agent_custom_code_enabled=False,
+        agent_sandbox_runtime="disabled",
+    )
+    ctx = ChartContextService(
+        settings,
+        parquet_store=parquet_store,
+        sqlite_store=sqlite_store,
+        command_service=command_service,
+        clock=lambda: now_ts,
+    )
+
+    cid = "CON.F.US.MES.H26"
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+    m15_bars: list[OHLCVBar] = []
+    for idx in range(27):
+        ts = t_open_1 + idx * 900
+        o = 5920.0 if idx == 0 else 5910.0
+        c = 5900.0 if idx == 26 else 5912.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 50.0))
+    for idx in range(27):
+        ts = t_open_2 + idx * 900
+        o = 5902.0 if idx == 0 else 5915.0
+        c = 5930.0 if idx == 26 else 5917.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 60.0))
+    await parquet_store.upsert_bars(key_15m, m15_bars, root_symbol="MES")
+    await sqlite_store.record_coverage(key_15m, t_open_1, t_close_2, status="COMPLETE")
+
+    fold_calls = 0
+    fold_lock = threading.Lock()
+    worker1_started = threading.Event()
+    worker1_release = threading.Event()
+    orig_fold = context_service_mod._fold_bt7h_prefix_state
+
+    def _gated_fold(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fold_calls
+        with fold_lock:
+            fold_calls += 1
+            call_idx = fold_calls
+        if call_idx == 1:
+            worker1_started.set()
+            assert worker1_release.wait(timeout=5.0)
+        return orig_fold(*args, **kwargs)
+
+    monkeypatch.setattr(context_service_mod, "_fold_bt7h_prefix_state", _gated_fold)
+
+    c1 = asyncio.create_task(
+        ctx._prepare_bt7h_eval_inputs(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=1,
+        )
+    )
+    for _ in range(200):
+        if worker1_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert worker1_started.is_set()
+
+    c1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await c1
+
+    c2 = asyncio.create_task(
+        ctx._prepare_bt7h_eval_inputs(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=1,
+        )
+    )
+    for _ in range(5):
+        await asyncio.sleep(0.01)
+    assert fold_calls == 1
+    assert not c2.done()
+
+    worker1_release.set()
+    tail_2, state_2, trunc_2 = await c2
+    assert fold_calls == 2
+    assert len(tail_2) == 1
+    assert state_2 is not None
+    assert trunc_2 is True
     assert len(ctx._bt7h_eval_inflight) == 0
 
 

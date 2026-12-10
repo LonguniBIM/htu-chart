@@ -977,12 +977,27 @@ _BT7H_EVAL_INPUTS_CACHE_MAX_ENTRIES = 64
 _UNSTATABLE_CACHE_PATH = object()
 
 
+async def _run_to_thread_draining[ThreadResultT](
+    func: Callable[..., ThreadResultT],
+    *args: Any,
+    **kwargs: Any,
+) -> ThreadResultT:
+    """Run sync work in a worker thread, draining the thread on cancellation before unwinding."""
+    thread_fut = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(thread_fut)
+    except asyncio.CancelledError:
+        await asyncio.gather(thread_fut, return_exceptions=True)
+        raise
+
+
 @dataclass
 class _InflightBt7hEntry:
     """Ref-counted single-flight holder for an in-progress live BT_7H eval-inputs load."""
 
     task: asyncio.Task[tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None]]
     waiters: int = 0
+    cancel_requested: bool = False
 
 
 def _fold_bt7h_prefix_state(
@@ -3072,7 +3087,7 @@ class ChartContextService:
         if not raw_src:
             return [], truncated, set()
 
-        bars, issues, dropped_leading = await asyncio.to_thread(
+        bars, issues, dropped_leading = await _run_to_thread_draining(
             _resample_source_bars_with_issues,
             raw_src,
             source_tf=source_tf,
@@ -3247,7 +3262,7 @@ class ChartContextService:
             history_truncated = True
             prefix_bars = causal_405m[:-eff_limit]
             tail_405m = causal_405m[-eff_limit:]
-            state = await asyncio.to_thread(
+            state = await _run_to_thread_draining(
                 _fold_bt7h_prefix_state,
                 prefix_bars,
                 live_mode=live_mode,
@@ -3323,7 +3338,16 @@ class ChartContextService:
                         cached_truncated,
                     )
 
-            inflight_entry = self._bt7h_eval_inflight.get(attempt_key)
+            while True:
+                inflight_entry = self._bt7h_eval_inflight.get(attempt_key)
+                if inflight_entry is not None and inflight_entry.cancel_requested:
+                    await asyncio.gather(
+                        asyncio.shield(inflight_entry.task),
+                        return_exceptions=True,
+                    )
+                    continue
+                break
+
             if inflight_entry is None:
 
                 async def _load_and_cache(
@@ -3366,7 +3390,19 @@ class ChartContextService:
                             self._bt7h_eval_inflight.pop(bound_key, None)
 
                 task = asyncio.create_task(_load_and_cache())
-                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+                def _cleanup_inflight(
+                    done_task: asyncio.Task[Any],
+                    *,
+                    bound_key: tuple[Any, ...] = attempt_key,
+                ) -> None:
+                    if not done_task.cancelled():
+                        done_task.exception()
+                    current_entry = self._bt7h_eval_inflight.get(bound_key)
+                    if current_entry is not None and current_entry.task is done_task:
+                        self._bt7h_eval_inflight.pop(bound_key, None)
+
+                task.add_done_callback(_cleanup_inflight)
                 inflight_entry = _InflightBt7hEntry(task=task)
                 self._bt7h_eval_inflight[attempt_key] = inflight_entry
 
@@ -3378,9 +3414,8 @@ class ChartContextService:
             finally:
                 inflight_entry.waiters -= 1
                 if inflight_entry.waiters == 0 and not inflight_entry.task.done():
+                    inflight_entry.cancel_requested = True
                     inflight_entry.task.cancel()
-                    if self._bt7h_eval_inflight.get(attempt_key) is inflight_entry:
-                        self._bt7h_eval_inflight.pop(attempt_key, None)
 
             after_key = self._build_bt7h_eval_inputs_cache_key(
                 contract_id=contract_id,
@@ -3411,9 +3446,13 @@ class ChartContextService:
                             f"Indicator evaluation refused: overlapping {tf_name} coverage is "
                             "CORRUPTED or has quarantined bars"
                         )
-                raise DataQualityError(
-                    "BT_7H 405m evaluation inputs changed concurrently across retry attempts"
-                )
+                if after_key is not None and after_key[:-1] == attempt_key[:-1]:
+                    return (
+                        list(tail_tuple),
+                        copy.deepcopy(state_snap) if state_snap is not None else None,
+                        history_truncated,
+                    )
+                raise RevisionConflictError(attempt + 1, attempt)
             return (
                 list(tail_tuple),
                 copy.deepcopy(state_snap) if state_snap is not None else None,
