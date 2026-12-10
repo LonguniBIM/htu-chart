@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -805,8 +806,16 @@ class CooldownManager:
         if not isinstance(data, dict):
             return {}
         cd_until = data.get("cooldown_until_ts", 0.0)
-        if not _is_finite_number(cd_until) or float(cd_until) > now + 3600.0:
+        lease_until = data.get("half_open_lease_until_ts", 0.0)
+        if not _is_finite_number(cd_until) or float(cd_until) < 0.0 or float(cd_until) > now + 3600.0:
             # Clock-skew or corrupt future timestamp -> reset cleanly
+            return {}
+        if (
+            not _is_finite_number(lease_until)
+            or float(lease_until) < 0.0
+            or float(lease_until) > now + 120.0
+        ):
+            # Clock-skew or corrupt half-open lease timestamp -> reset cleanly
             return {}
         return data
 
@@ -982,11 +991,12 @@ def canonical_artifact_path(
 
     readiness_sha12 = str(identity.get("readiness_sha256") or "000000000000")[:12]
     task_id = str(identity["task_id"])
+    if not SAFE_ID_RE.match(task_id):
+        raise ValueError(f"Invalid task_id for artifact path: {task_id!r}")
     packet_version = int(identity["packet_version"])
-    return (
-        repo_root
-        / "harness"
-        / "runs"
+    runs_root = (repo_root / "harness" / "runs").resolve()
+    target = (
+        runs_root
         / task_id
         / f"v{packet_version}"
         / (
@@ -994,6 +1004,9 @@ def canonical_artifact_path(
             f".{case_id}.{payload_sha12}.json"
         )
     )
+    if not target.resolve().is_relative_to(runs_root):
+        raise ValueError(f"Artifact path escapes harness/runs: {target}")
+    return target
 
 
 def validate_stored_semantic_artifact(
@@ -1087,7 +1100,8 @@ def atomic_link_publish(
 
     # Atomic commit point has succeeded; post-commit cleanup failure must never undo or replace final_path.
     if post_commit_hook is not None:
-        post_commit_hook(tmp_path, final_path)
+        with contextlib.suppress(OSError):
+            post_commit_hook(tmp_path, final_path)
     with contextlib.suppress(OSError):
         tmp_path.unlink()
     return (True, tmp_path)
@@ -1215,32 +1229,34 @@ def _run_subprocess_worker(
     synthetic_case_id: str,
     wall_deadline_sec: float,
     teardown_margin_sec: float,
-    staging_dir: Path,
+    env: dict[str, str] | None = None,
 ) -> ProviderCallOutcome:
     """Execute the provider call in a killable child process bounded by wall_deadline_sec + teardown_margin_sec."""
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    stage_file = staging_dir / f".worker-stage-{uuid.uuid4().hex}.json"
-    cmd = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "--_internal-worker",
-        "--policy-path",
-        str(policy_path),
-        "--rubric-path",
-        str(rubric_path),
-        "--repo-root",
-        str(repo_root),
-        "--synthetic-case-id",
-        synthetic_case_id,
-        "--worker-stage-out",
-        str(stage_file),
-    ]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    stage_dir_path: Path | None = None
     try:
+        stage_dir_path = Path(tempfile.mkdtemp(prefix="sg-worker-stage-"))
+        stage_file = stage_dir_path / f"stage-{uuid.uuid4().hex}.json"
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--_internal-worker",
+            "--policy-path",
+            str(policy_path),
+            "--rubric-path",
+            str(rubric_path),
+            "--repo-root",
+            str(repo_root),
+            "--synthetic-case-id",
+            synthetic_case_id,
+            "--worker-stage-out",
+            str(stage_file),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
         try:
             rc = proc.wait(timeout=wall_deadline_sec)
         except subprocess.TimeoutExpired:
@@ -1261,6 +1277,11 @@ def _run_subprocess_worker(
                 fallback_reason="timeout_or_network",
             )
         staged = json.loads(stage_file.read_text(encoding="utf-8"))
+        if not isinstance(staged, dict):
+            return ProviderCallOutcome(
+                status="DEGRADED_FALLBACK",
+                fallback_reason="timeout_or_network",
+            )
         return ProviderCallOutcome(
             status=str(staged.get("status", "DEGRADED_FALLBACK")),
             raw_text=staged.get("raw_text"),
@@ -1269,9 +1290,18 @@ def _run_subprocess_worker(
             cooldown_sec=float(staged.get("cooldown_sec", 0.0) or 0.0),
             error_detail=staged.get("error_detail"),
         )
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return ProviderCallOutcome(
+            status="DEGRADED_FALLBACK",
+            fallback_reason="timeout_or_network",
+        )
     finally:
-        with contextlib.suppress(OSError):
-            stage_file.unlink()
+        if stage_dir_path is not None:
+            for item in stage_dir_path.glob("*"):
+                with contextlib.suppress(OSError):
+                    item.unlink()
+            with contextlib.suppress(OSError):
+                stage_dir_path.rmdir()
 
 
 def _run_callable_with_wall_deadline(
@@ -1375,15 +1405,18 @@ def publish_launch_observation(
     """Write immutable per-attempt launch observation under observations/ via atomic os.link."""
     if not SAFE_ID_RE.match(dispatch_attempt_id):
         raise ValueError(f"Invalid dispatch_attempt_id: {dispatch_attempt_id!r}")
+    if not SAFE_ID_RE.match(task_id):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
+    runs_root = (repo_root / "harness" / "runs").resolve()
     obs_path = (
-        repo_root
-        / "harness"
-        / "runs"
+        runs_root
         / task_id
         / f"v{packet_version}"
         / "observations"
         / f"semantic_gate_obs.{dispatch_attempt_id}.json"
     )
+    if not obs_path.resolve().is_relative_to(runs_root):
+        raise ValueError(f"Observation path escapes harness/runs: {obs_path}")
     rel_result = (
         result_path.resolve().relative_to(repo_root.resolve()).as_posix()
         if result_path.resolve().is_relative_to(repo_root.resolve())
@@ -1405,8 +1438,17 @@ def publish_launch_observation(
         "result_path": rel_result,
         "result_sha256": result_sha256,
     }
-    atomic_link_publish(obs_path, observation)
-    return (observation, obs_path)
+    won_publish, _tmp = atomic_link_publish(obs_path, observation)
+    if won_publish:
+        return (observation, obs_path)
+    # Existing immutable observation won the atomic os.link: return on-disk truth, never unpersisted dict
+    try:
+        existing_obs = json.loads(obs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise OSError("observation_collision_or_corrupt") from exc
+    if not isinstance(existing_obs, dict) or existing_obs.get("dispatch_attempt_id") != dispatch_attempt_id:
+        raise OSError("observation_collision_or_corrupt")
+    return (existing_obs, obs_path)
 
 
 def run_semantic_gate(
@@ -1577,14 +1619,58 @@ def run_semantic_gate(
                 telemetry_loss_recorded=telemetry_loss_recorded,
                 stderr_warnings=tuple(warnings),
             )
-        readiness_bytes = readiness_path.read_bytes()
-        readiness_sha256 = sha256_bytes(readiness_bytes)
-        readiness_data = json.loads(readiness_bytes.decode("utf-8"))
-        root_task_id = str(readiness_data.get("root_task_id") or readiness_data.get("task_id") or "synthetic")
-        task_id = str(readiness_data.get("task_id") or "synthetic")
-        packet_version = int(readiness_data.get("packet_version", 1))
-        base_sha = readiness_data.get("base_sha")
-        packet_sha256 = readiness_data.get("packet_sha256")
+        try:
+            readiness_bytes = readiness_path.read_bytes()
+            readiness_sha256 = sha256_bytes(readiness_bytes)
+            readiness_data = json.loads(readiness_bytes.decode("utf-8"))
+            if not isinstance(readiness_data, dict):
+                raise ValueError("readiness.json root must be a JSON object.")
+            root_task_id = str(
+                readiness_data.get("root_task_id") or readiness_data.get("task_id") or "synthetic"
+            )
+            task_id = str(readiness_data.get("task_id") or "synthetic")
+            if not SAFE_ID_RE.match(task_id):
+                raise ValueError(f"Invalid task_id in readiness.json: {task_id!r}")
+            raw_pver = readiness_data.get("packet_version", 1)
+            if isinstance(raw_pver, bool) or not isinstance(raw_pver, int) or raw_pver < 0:
+                raise ValueError(f"Invalid packet_version in readiness.json: {raw_pver!r}")
+            packet_version = raw_pver
+            base_sha = readiness_data.get("base_sha")
+            packet_sha256 = readiness_data.get("packet_sha256")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            _record_loss(loss_reason="cli_error", r_pol_sha=policy_sha256)
+            return GateExecutionResult(
+                artifact=_build_artifact_record(
+                    identity=build_identity(
+                        root_task_id="synthetic",
+                        task_id="synthetic",
+                        packet_version=0,
+                        base_sha=None,
+                        packet_sha256=None,
+                        readiness_sha256=readiness_sha256,
+                        policy_sha256=policy_sha256,
+                        criteria_sha256=criteria_sha256,
+                        input_source_kind="synthetic_manifest" if synthetic_case_id else "real_packet",
+                        synthetic_manifest_sha256=None,
+                        synthetic_case_id=synthetic_case_id,
+                        outbound_payload_sha256=None,
+                    ),
+                    policy=policy,
+                    status="DEGRADED_FALLBACK",
+                    decisions=None,
+                    recommended_action=None,
+                    recommended_peer_model=None,
+                    matched_row=None,
+                    fallback_reason="readiness_invalid",
+                    http_status=None,
+                    error_detail=str(exc),
+                    evaluated_at_utc=utc_now_iso(clock()),
+                ),
+                artifact_path=None,
+                loss_sink_unverified=loss_sink_unverified,
+                telemetry_loss_recorded=telemetry_loss_recorded,
+                stderr_warnings=tuple(warnings),
+            )
         # Baseline invariant (F2): non-VALID readiness must NEVER invoke provider
         if readiness_data.get("status") != "VALID":
             art = _build_artifact_record(
@@ -1816,9 +1902,10 @@ def run_semantic_gate(
                 result_sha256=res_sha,
                 clock=clock,
             )
-        except OSError:
+        except (OSError, ValueError) as exc:
+            reason_code = "cli_error" if isinstance(exc, ValueError) else "local_write_failed"
             _record_loss(
-                loss_reason="local_write_failed",
+                loss_reason=reason_code,
                 r_root=root_task_id,
                 r_task=task_id,
                 r_ver=packet_version,
@@ -1905,54 +1992,65 @@ def run_semantic_gate(
                 fallback_reason="cooldown_active",
             )
         else:
-            t_deadline = mclock() + policy.provider_wall_deadline_sec
-            if worker_override is not None:
-                remaining_pre = t_deadline - mclock()
-                if remaining_pre <= 0.0:
-                    outcome = ProviderCallOutcome(
-                        status="DEGRADED_FALLBACK",
-                        fallback_reason="deadline_exhausted_before_call",
-                    )
-                else:
-                    outcome = _run_callable_with_wall_deadline(
-                        worker_override,
-                        wall_deadline_sec=remaining_pre,
-                        teardown_margin_sec=policy.teardown_margin_sec,
-                    )
-            elif use_subprocess_worker:
-                remaining_pre = t_deadline - mclock()
-                if remaining_pre <= 0.0:
-                    outcome = ProviderCallOutcome(
-                        status="DEGRADED_FALLBACK",
-                        fallback_reason="deadline_exhausted_before_call",
-                    )
-                else:
-                    outcome = _run_subprocess_worker(
-                        policy_path=resolved_policy_path,
-                        rubric_path=resolved_rubric_path,
-                        repo_root=repo_root,
-                        synthetic_case_id=synthetic_case_id,
-                        wall_deadline_sec=remaining_pre,
-                        teardown_margin_sec=policy.teardown_margin_sec,
-                        staging_dir=final_path.parent,
-                    )
-            else:
-                outcome = call_gemini_decision_provider(
-                    api_key=api_key or "offline-test-key",
-                    policy=policy,
-                    questions=questions,
-                    payload=outbound_payload,
-                    t_deadline=t_deadline,
-                    mono_clock=mclock,
-                    httpx_client=httpx_client,
-                    sdk_importer=sdk_importer,
-                )
-
-            cooldown_mgr.release_call_slot(
-                lease_owner_token=lease_token,
-                cooldown_sec=outcome.cooldown_sec,
-                reason=outcome.fallback_reason,
+            outcome = ProviderCallOutcome(
+                status="DEGRADED_FALLBACK",
+                fallback_reason="timeout_or_network",
             )
+            try:
+                t_deadline = mclock() + policy.provider_wall_deadline_sec
+                if worker_override is not None:
+                    remaining_pre = t_deadline - mclock()
+                    if remaining_pre <= 0.0:
+                        outcome = ProviderCallOutcome(
+                            status="DEGRADED_FALLBACK",
+                            fallback_reason="deadline_exhausted_before_call",
+                        )
+                    else:
+                        outcome = _run_callable_with_wall_deadline(
+                            worker_override,
+                            wall_deadline_sec=remaining_pre,
+                            teardown_margin_sec=policy.teardown_margin_sec,
+                        )
+                elif use_subprocess_worker:
+                    remaining_pre = t_deadline - mclock()
+                    if remaining_pre <= 0.0:
+                        outcome = ProviderCallOutcome(
+                            status="DEGRADED_FALLBACK",
+                            fallback_reason="deadline_exhausted_before_call",
+                        )
+                    else:
+                        outcome = _run_subprocess_worker(
+                            policy_path=resolved_policy_path,
+                            rubric_path=resolved_rubric_path,
+                            repo_root=repo_root,
+                            synthetic_case_id=synthetic_case_id,
+                            wall_deadline_sec=remaining_pre,
+                            teardown_margin_sec=policy.teardown_margin_sec,
+                            env=active_env,
+                        )
+                else:
+                    outcome = call_gemini_decision_provider(
+                        api_key=api_key or "offline-test-key",
+                        policy=policy,
+                        questions=questions,
+                        payload=outbound_payload,
+                        t_deadline=t_deadline,
+                        mono_clock=mclock,
+                        httpx_client=httpx_client,
+                        sdk_importer=sdk_importer,
+                    )
+            except Exception as exc:
+                outcome = ProviderCallOutcome(
+                    status="DEGRADED_FALLBACK",
+                    fallback_reason="timeout_or_network",
+                    error_detail=type(exc).__name__,
+                )
+            finally:
+                cooldown_mgr.release_call_slot(
+                    lease_owner_token=lease_token,
+                    cooldown_sec=outcome.cooldown_sec,
+                    reason=outcome.fallback_reason,
+                )
 
     # Convert ProviderCallOutcome into canonical artifact record
     if outcome.status == "HTTP_200" and outcome.raw_text is not None:

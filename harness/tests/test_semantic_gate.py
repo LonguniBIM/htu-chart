@@ -12,6 +12,7 @@ Zero real network/API calls are performed.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -842,8 +843,8 @@ def test_f14d2_interrupted_post_commit_cleanup_preserves_committed_artifact(tmp_
 
     def _interrupt_after_commit(tmp_file: Path, final_file: Path) -> None:
         observed_committed["existed_at_hook"] = final_file.is_file()
-        # Simulate cleanup interruption by leaving tmp_file untouched or verifying final_file is already readable
         assert json.loads(final_file.read_text(encoding="utf-8"))["status"] == "LIVE_EVALUATED"
+        raise OSError("simulated post-commit cleanup interruption")
 
     res = sg.run_semantic_gate(
         repo_root=tmp_path,
@@ -1055,4 +1056,233 @@ def test_report_separates_attempts_from_fixtures_and_resolves_executed_model(tmp
     assert eval_cmp["held_out"]["count"] >= 15
     assert eval_cmp["overall"]["accuracy_95ci"]["six_question"]["rate"] > eval_cmp["overall"]["accuracy_95ci"]["two_question"]["rate"]
     assert eval_cmp["overall"]["accuracy_95ci"]["two_question"]["rate"] > eval_cmp["overall"]["accuracy_95ci"]["deterministic_baseline"]["rate"]
+
+
+# ---------------------------------------------------------------------------
+# G4 Review Regression & Checked-In Policy Integrity Tests
+# ---------------------------------------------------------------------------
+
+
+def test_checked_in_model_policy_matches_manifest_sha256() -> None:
+    real_policy_path = REPO_ROOT / "harness" / "model-policy.json"
+    policy, _pol_sha = sg.load_model_policy(real_policy_path)
+    assert policy.mode == "advisory_with_fallback"
+    assert policy.outbound_data_policy == "synthetic_only"
+    payload, manifest_sha, payload_sha = sg.load_verified_synthetic_case(
+        REPO_ROOT, policy, "smoke_pure_domain_low_risk"
+    )
+    assert manifest_sha == sg.sha256_file(REAL_MANIFEST_PATH)
+    assert manifest_sha == policy.synthetic_manifest_sha256
+    assert len(payload_sha) == 64
+    assert "<packet_data>" in payload
+
+
+def test_g4_p1_001_corrupt_or_skewed_half_open_lease_resets_cleanly(tmp_path: Path) -> None:
+    policy = sg.validate_semantic_gate_policy(_make_valid_policy_block(REAL_MANIFEST_PATH))
+    now = [5000.0]
+    mgr = sg.CooldownManager(
+        state_dir=tmp_path / "state",
+        repo_root=tmp_path,
+        provider=sg.PROVIDER_NAME,
+        model=policy.model,
+        key_fingerprint="deadbeef1234",
+        clock=lambda: now[0],
+    )
+    mgr.state_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: non-numeric corrupt half_open_lease_until_ts
+    mgr.state_path.write_text(
+        json.dumps({"cooldown_until_ts": 0.0, "half_open_lease_until_ts": "corrupt"}),
+        encoding="utf-8",
+    )
+    allowed1, token1 = mgr.try_acquire_call_slot(policy)
+    assert allowed1 is True and token1 is not None
+    assert mgr.release_call_slot(lease_owner_token=token1, cooldown_sec=0.0, reason=None) is True
+
+    # Case 2: far-future clock-skewed half_open_lease_until_ts (> now + 120s)
+    mgr.state_path.write_text(
+        json.dumps({"cooldown_until_ts": 0.0, "half_open_lease_until_ts": now[0] + 86400.0}),
+        encoding="utf-8",
+    )
+    allowed2, token2 = mgr.try_acquire_call_slot(policy)
+    assert allowed2 is True and token2 is not None
+
+
+def test_g4_p1_002_duplicate_observation_returns_on_disk_truth_and_invalid_id_degrades(
+    tmp_path: Path,
+) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    readiness_path = _write_temp_readiness(tmp_path, status="VALID")
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+
+    res1 = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        dispatch_attempt_id="dup-att-01",
+        worker_handle="peer-first",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    res2 = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        dispatch_attempt_id="dup-att-01",
+        worker_handle="peer-second-different",
+        selected_peer_model=sg.LOW_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res1.observation is not None and res2.observation is not None
+    assert res2.observation["worker_handle"] == "peer-first"
+    assert res2.observation["selected_peer_model"] == sg.HIGH_MODEL
+
+    # Invalid dispatch_attempt_id degrades gracefully instead of raising ValueError
+    res_bad_id = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=readiness_path,
+        post_launch=True,
+        dispatch_attempt_id="../bad/id",
+        worker_handle="peer-x",
+        selected_peer_model=sg.HIGH_MODEL,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res_bad_id.observation is None
+    assert res_bad_id.telemetry_loss_recorded is True
+
+
+def test_g4_p1_003_and_sec002_corrupt_readiness_and_traversal_task_id_degrade(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    state_dir = tmp_path / "state"
+
+    corrupt_ready = tmp_path / "corrupt_readiness.json"
+    corrupt_ready.write_text("{truncated", encoding="utf-8")
+    res_corrupt = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=corrupt_ready,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res_corrupt.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res_corrupt.artifact["fallback_reason"] == "readiness_invalid"
+    assert res_corrupt.telemetry_loss_recorded is True
+
+    traversal_ready = tmp_path / "traversal_readiness.json"
+    traversal_ready.write_text(
+        json.dumps({"task_id": "../../escape", "packet_version": 1, "status": "VALID"}),
+        encoding="utf-8",
+    )
+    res_trav = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        readiness_path=traversal_ready,
+        env={"GEMINI_API_KEY": "test-key"},
+    )
+    assert res_trav.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res_trav.artifact["fallback_reason"] == "readiness_invalid"
+
+
+def test_g4_p1_004_worker_exception_releases_half_open_lease_in_finally(tmp_path: Path) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    state_dir = tmp_path / "state"
+
+    def _crashing_worker(_cancel: threading.Event) -> sg.ProviderCallOutcome:
+        raise RuntimeError("simulated unexpected worker crash")
+
+    res_crash = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        worker_override=_crashing_worker,
+        env={"GEMINI_API_KEY": "test-key-crash"},
+    )
+    assert res_crash.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res_crash.artifact["fallback_reason"] == "timeout_or_network"
+
+    # Lease MUST have been released in finally -> next call succeeds, NOT cooldown_active
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+    res_next = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_ambiguous_replan",
+        httpx_client=client,
+        env={"GEMINI_API_KEY": "test-key-crash"},
+    )
+    assert counter["calls"] == 1
+    assert res_next.artifact["status"] == "LIVE_EVALUATED"
+
+
+def test_g4_sec001_cli_main_and_subprocess_unwritable_artifact_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    # Exercise CLI main() with TOPSTEP_SEMANTIC_GATE_DISABLE=1 (zero network calls)
+    old_val = os.environ.get(sg.DISABLE_ENV_VAR)
+    try:
+        os.environ[sg.DISABLE_ENV_VAR] = "1"
+        rc = sg.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--policy-path",
+                str(policy_path),
+                "--rubric-path",
+                str(REAL_RUBRIC_PATH),
+                "--synthetic-case-id",
+                "smoke_pure_domain_low_risk",
+            ]
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out.strip())
+        assert out["status"] == "SKIPPED_DISABLED"
+    finally:
+        if old_val is None:
+            os.environ.pop(sg.DISABLE_ENV_VAR, None)
+        else:
+            os.environ[sg.DISABLE_ENV_VAR] = old_val
+
+    # Exercise use_subprocess_worker=True with unwritable harness/runs/_synthetic path
+    runs_dir = tmp_path / "harness" / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    # Block _synthetic directory with a regular file so artifact publication raises OSError
+    (runs_dir / "_synthetic").write_text("blocker-file", encoding="utf-8")
+    state_dir = tmp_path / "state"
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+        use_subprocess_worker=True,
+        env={"GEMINI_API_KEY": ""},
+    )
+    assert res.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res.telemetry_loss_recorded is True
 
