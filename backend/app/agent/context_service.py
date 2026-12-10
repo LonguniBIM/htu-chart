@@ -1498,16 +1498,19 @@ class ChartContextService:
         start_ts: int | None,
         end_ts: int | None,
         half_open: bool = False,
+        include_next_corrupted_start: bool = False,
     ) -> dict[str, Any]:
         if self._sqlite_store is None:
-            return {
+            result: dict[str, Any] = {
                 "is_complete": False,
                 "truncated": False,
                 "provider_gap": False,
                 "quarantined_count": 0,
                 "has_corrupted_coverage": False,
-                "next_corrupted_start_ts": None,
             }
+            if include_next_corrupted_start:
+                result["next_corrupted_start_ts"] = None
+            return result
         intervals: list[CoverageInterval] = await self._sqlite_store.get_coverage_intervals(key)
         if start_ts is not None and end_ts is not None:
             if half_open:
@@ -1521,7 +1524,7 @@ class ChartContextService:
         else:
             overlapping = intervals
         next_corrupted_start_ts: int | None = None
-        if end_ts is not None:
+        if include_next_corrupted_start and end_ts is not None:
             future_starts = [
                 iv.start_ts
                 for iv in intervals
@@ -1557,14 +1560,16 @@ class ChartContextService:
             )
         else:
             is_complete = await self._sqlite_store.is_interval_complete(key, start_ts, end_ts)
-        return {
+        result = {
             "is_complete": is_complete,
             "truncated": truncated,
             "provider_gap": provider_gap,
             "quarantined_count": quarantined_count,
             "has_corrupted_coverage": has_corrupted,
-            "next_corrupted_start_ts": next_corrupted_start_ts,
         }
+        if include_next_corrupted_start:
+            result["next_corrupted_start_ts"] = next_corrupted_start_ts
+        return result
 
     async def _evaluate_indicator_records(
         self,
@@ -3455,6 +3460,7 @@ class ChartContextService:
         require_complete_buckets: bool,
         allow_forming: bool,
         expected_closed_end_utc: int | None,
+        source_closed_end_utc: int | None,
         live_source_closed_end_utc: int | None,
         target_key: StorageDatasetKey,
         source_key: StorageDatasetKey | None,
@@ -3522,6 +3528,7 @@ class ChartContextService:
             require_complete_buckets,
             allow_forming,
             expected_closed_end_utc,
+            source_closed_end_utc,
             live_source_closed_end_utc,
             target_fp,
             source_fp,
@@ -3634,13 +3641,22 @@ class ChartContextService:
             if horizon_utc < t_end:
                 active_bucket_open_utc = t_open
 
+        source_closed_end_utc = (
+            latest_tradable_closed_bucket_end_utc(
+                horizon_utc,
+                source_tf,
+                root_symbol=root_symbol,
+            )
+            if source_tf is not None
+            else None
+        )
         live_source_closed_end_utc = (
             latest_tradable_closed_bucket_end_utc(
                 horizon_utc,
                 live_source_tf,
                 root_symbol=root_symbol,
             )
-            if (allow_forming and not is_native_live_tf)
+            if (allow_forming and not is_native_live_tf and live_source_tf != source_tf)
             else None
         )
 
@@ -3654,6 +3670,7 @@ class ChartContextService:
                 require_complete_buckets=require_complete_buckets,
                 allow_forming=allow_forming,
                 expected_closed_end_utc=expected_closed_end_utc,
+                source_closed_end_utc=source_closed_end_utc,
                 live_source_closed_end_utc=live_source_closed_end_utc,
                 target_key=target_key,
                 source_key=source_key,
@@ -3750,6 +3767,7 @@ class ChartContextService:
                 start_ts=q_start,
                 end_ts=horizon_utc,
                 half_open=True,
+                include_next_corrupted_start=replay_cutoff_utc is None,
             )
             if q_target.get("next_corrupted_start_ts") is not None:
                 next_corrupted_candidates.append(int(q_target["next_corrupted_start_ts"]))
@@ -3760,6 +3778,7 @@ class ChartContextService:
                     start_ts=q_start,
                     end_ts=horizon_utc,
                     half_open=True,
+                    include_next_corrupted_start=replay_cutoff_utc is None,
                 )
                 if q_source.get("next_corrupted_start_ts") is not None:
                     next_corrupted_candidates.append(int(q_source["next_corrupted_start_ts"]))
@@ -3796,6 +3815,7 @@ class ChartContextService:
                         start_ts=t_open,
                         end_ts=horizon_utc,
                         half_open=True,
+                        include_next_corrupted_start=replay_cutoff_utc is None,
                     )
                     if q_live.get("next_corrupted_start_ts") is not None:
                         next_corrupted_candidates.append(int(q_live["next_corrupted_start_ts"]))

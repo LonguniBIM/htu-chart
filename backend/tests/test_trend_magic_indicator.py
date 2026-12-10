@@ -4154,6 +4154,15 @@ async def test_trend_magic_mtf_cache_invalidates_when_clock_crosses_future_corru
             )
             assert res_135_after.corrupted is True
             assert res_135_after.forming_bar is None
+
+            # Public _compute_quality_metadata omits next_corrupted_start_ts unless requested
+            pub_quality = await ctx._compute_quality_metadata(
+                key=key_15m,
+                start_ts=bars_15m[0].time,
+                end_ts=at_1816_00,
+                half_open=True,
+            )
+            assert "next_corrupted_start_ts" not in pub_quality
     finally:
         await tg_client.aclose()
         await upstream.aclose()
@@ -4161,19 +4170,24 @@ async def test_trend_magic_mtf_cache_invalidates_when_clock_crosses_future_corru
 
 async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Custom MTF cache invalidates when live_source_tf closes a leg inside the bucket.
+    """Contract: MTF cache invalidates when source_tf or live_source_tf closes a leg.
 
     1. Seed clean 15m history through 17:00 ET plus an already-written closed 15m bar at 18:00 ET.
-    2. Call 1 at 18:14:59 ET for custom 90m (live_source_tf=15m): 18:00 15m bar is not yet closed
-       at horizon 18:14:59 -> filtered out of live_closed_source.
-    3. Call 2 at 18:15:00 ET (same 90m bucket, same Parquet/SQLite fingerprints, zero writes) with
-       a new 15m open bar at 18:15 -> live_source_closed_end_utc advances from 17:00 to 18:15 ->
-       cache MISS -> 18:00 15m leg is included in the assembled 90m forming bar (matching cold).
+    2. Call 1 at 18:14:59 ET for custom 90m (live_source_tf=15m) and native 45m (source_tf=15m):
+       18:00 15m bar is not yet closed at horizon 18:14:59.
+    3. Call 2 at 18:15:00 ET (same bucket, same Parquet/SQLite fingerprints, zero writes):
+       - Custom 90m: live_source_closed_end_utc advances 17:00 -> 18:15 -> cache MISS -> 18:00
+         15m leg is included in the assembled 90m forming bar (matching cold).
+       - Native 45m (source_tf=15m): source_closed_end_utc advances 17:00 -> 18:15 -> cache MISS
+         -> _resample_source_bars_with_issues recomputes.
 
-    Defect caught: P2-001 cache key omitting live_source_tf closed bucket boundary, causing stale
-    empty live_closed_source across 18:14:59 -> 18:15:00 and dropping the 18:00 leg.
+    Defect caught: P2-001 cache key omitting source_tf / live_source_tf closed bucket boundaries,
+    causing stale cache hits across 18:14:59 -> 18:15:00.
     """
+    import app.agent.context_service as context_service_mod
+
     reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
     at_1814_59 = reopen_1800 + 899
     at_1815_00 = reopen_1800 + 900
@@ -4202,6 +4216,20 @@ async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
 
             ctx = app.state.chart_context_service
 
+            resample_calls = 0
+            orig_resample = context_service_mod._resample_source_bars_with_issues
+
+            def _counting_resample(*args: Any, **kwargs: Any) -> Any:
+                nonlocal resample_calls
+                resample_calls += 1
+                return orig_resample(*args, **kwargs)
+
+            monkeypatch.setattr(
+                context_service_mod,
+                "_resample_source_bars_with_issues",
+                _counting_resample,
+            )
+
             # Warm cache at 18:14:59 ET before the 18:00 15m bar is causally closed
             res_before = await ctx._load_trend_magic_mtf_bars_for_tf(
                 contract_id=cid,
@@ -4214,8 +4242,18 @@ async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
             )
             assert res_before.corrupted is False
             assert res_before.forming_bar is None
+            await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="45m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert resample_calls == 2
 
-            # At 18:15:00 ET, feed open 15m leg at 18:15 and query 90m with zero Parquet writes
+            # At 18:15:00 ET, feed open 15m leg at 18:15 and query 90m + 45m with zero writes
             now_box[0] = at_1815_00
             app.state.bar_aggregator.process_tick(
                 NormalizedTick(
@@ -4244,6 +4282,19 @@ async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
             assert res_after.forming_bar.high == pytest.approx(5040.0)
             assert res_after.forming_bar.close == pytest.approx(5025.0)
             assert res_after.forming_bar.volume == pytest.approx(50.0)
+            assert resample_calls == 3
+
+            # Native 45m (source_tf="15m") also invalidates across 15m close boundary
+            await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="45m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert resample_calls == 4
     finally:
         await tg_client.aclose()
         await upstream.aclose()
