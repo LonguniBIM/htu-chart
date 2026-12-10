@@ -853,7 +853,29 @@ def _resample_source_bars_with_issues(
         if effective_cursor is not None and b_open > effective_cursor:
             continue
         _, b_end = bucket_bounds(b_open, target_tf, root_symbol=root_symbol)
-        all_closed = all(item.is_closed for item in items)
+        expected_opens: tuple[int, ...] = ()
+        eligible_items = items
+        if require_complete_buckets:
+            expected_opens = tuple(
+                _expected_open_sub_buckets(
+                    b_open,
+                    b_end,
+                    source_tf,
+                    root_symbol=root_symbol,
+                )
+            )
+            if not expected_opens:
+                if b_idx == 0 and len(bucket_keys) > 1:
+                    dropped_leading_buckets.add(b_open)
+                continue
+            expected_opens_set = set(expected_opens)
+            eligible_items = [item for item in items if item.time in expected_opens_set]
+            if not eligible_items:
+                if b_idx == 0 and len(bucket_keys) > 1:
+                    dropped_leading_buckets.add(b_open)
+                continue
+
+        all_closed = all(item.is_closed for item in eligible_items)
         if strict_cursor_close:
             bucket_closed = all_closed and (b_end <= effective_cursor)
         else:
@@ -868,11 +890,11 @@ def _resample_source_bars_with_issues(
 
         candidate = {
             "time": b_open,
-            "open": float(items[0].open),
-            "high": max(float(item.high) for item in items),
-            "low": min(float(item.low) for item in items),
-            "close": float(items[-1].close),
-            "volume": sum(float(item.volume) for item in items),
+            "open": float(eligible_items[0].open),
+            "high": max(float(item.high) for item in eligible_items),
+            "low": min(float(item.low) for item in eligible_items),
+            "close": float(eligible_items[-1].close),
+            "volume": sum(float(item.volume) for item in eligible_items),
             "is_closed": bucket_closed,
         }
         val = validate_ohlcv_bar(
@@ -901,17 +923,9 @@ def _resample_source_bars_with_issues(
             continue
 
         if require_complete_buckets:
-            expected_opens = _expected_open_sub_buckets(
-                b_open,
-                b_end,
-                source_tf,
-                root_symbol=root_symbol,
-            )
-            present_opens = {item.time for item in items if item.is_closed}
-            if not expected_opens or not set(expected_opens).issubset(present_opens):
-                is_leading_mid_bucket = b_idx == 0 and (
-                    items[0].time > expected_opens[0] if expected_opens else True
-                )
+            present_opens = {item.time for item in eligible_items if item.is_closed}
+            if not set(expected_opens).issubset(present_opens):
+                is_leading_mid_bucket = b_idx == 0 and eligible_items[0].time > expected_opens[0]
                 if is_leading_mid_bucket or (b_idx == 0 and len(bucket_keys) > 1):
                     dropped_leading_buckets.add(b_open)
                 continue
@@ -3466,7 +3480,18 @@ class ChartContextService:
                 )
                 entry = (fetch_limit, task)
                 shared_raw_reads[cache_k] = entry
-            rows = await entry[1]
+            try:
+                rows = await entry[1]
+            except Exception:
+                if needed_limit >= entry[0]:
+                    raise
+                rows = await self._parquet_store.read_bars(
+                    key,
+                    start_ts=None,
+                    end_ts=horizon_utc,
+                    include_provisional=False,
+                    limit=needed_limit,
+                )
             return rows[-needed_limit:] if len(rows) > needed_limit else list(rows)
 
         expected_closed_end_utc = latest_tradable_closed_bucket_end_utc(

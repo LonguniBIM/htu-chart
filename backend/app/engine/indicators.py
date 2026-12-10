@@ -633,13 +633,24 @@ def compute_trend_magic_mtf_table(
     for tf in rule.mtf_timeframes:
         norm_tf = normalize_timeframe(tf)
         item = by_tf.get(norm_tf) or TrendMagicMtfTimeframeInput(timeframe=norm_tf)
-        rows.append(
-            _compute_trend_magic_mtf_row(
+        try:
+            row = _compute_trend_magic_mtf_row(
                 rule,
                 item,
                 default_root_symbol=root_symbol,
             )
-        )
+        except ValueError:
+            row = {
+                "timeframe": norm_tf,
+                "level": None,
+                "is_bull": None,
+                "direction": None,
+                "bar_time": None,
+                "bar_close_time": None,
+                "is_forming": False,
+                "status": "corrupted",
+            }
+        rows.append(row)
 
     eff_base_id = (
         indicator_id.strip()

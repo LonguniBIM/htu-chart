@@ -24,6 +24,7 @@ type AgentIndicatorsUpdateListener = (message: WsAgentIndicatorsUpdateMessage) =
 type ErrorListener = (message: WsErrorMessage) => void;
 type ConnectionStateListener = (state: WsConnectionState) => void;
 type SessionExpiredListener = (reason: string) => void;
+type SubscribeFrameSentListener = (contractId: string, timeframe: Timeframe) => void;
 
 interface SubscriptionEntry {
   contractId: string;
@@ -67,6 +68,7 @@ export class MarketWsClient {
   private readonly errorListeners = new Set<ErrorListener>();
   private readonly connectionListeners = new Set<ConnectionStateListener>();
   private readonly sessionExpiredListeners = new Set<SessionExpiredListener>();
+  private readonly subscribeFrameSentListeners = new Set<SubscribeFrameSentListener>();
   private readonly urlFactory: () => string;
   private readonly verifySession: ((signal: AbortSignal) => Promise<boolean>) | undefined;
   private sessionCheckController: AbortController | null = null;
@@ -125,6 +127,19 @@ export class MarketWsClient {
     return (this.subscriptions.get(key)?.count ?? 0) > 0;
   }
 
+  onSubscribeFrameSent(listener: SubscribeFrameSentListener): () => void {
+    this.subscribeFrameSentListeners.add(listener);
+    return () => {
+      this.subscribeFrameSentListeners.delete(listener);
+    };
+  }
+
+  private emitSubscribeFrameSent(contractId: string, timeframe: Timeframe): void {
+    for (const listener of this.subscribeFrameSentListeners) {
+      listener(contractId, timeframe);
+    }
+  }
+
   subscribe(contractId: string, timeframe: Timeframe): () => void {
     const normalizedId = contractId.trim().toUpperCase();
     const key = subscriptionKey(normalizedId, timeframe);
@@ -137,11 +152,15 @@ export class MarketWsClient {
         timeframe,
         count: 1,
       });
-      this.sendFrame({
-        type: "subscribe",
-        contract_id: normalizedId,
-        timeframe,
-      });
+      if (
+        this.sendFrame({
+          type: "subscribe",
+          contract_id: normalizedId,
+          timeframe,
+        })
+      ) {
+        this.emitSubscribeFrameSent(normalizedId, timeframe);
+      }
     }
 
     let disposed = false;
@@ -263,11 +282,15 @@ export class MarketWsClient {
       this.setConnectionState("connected");
       for (const entry of this.subscriptions.values()) {
         if (entry.count > 0) {
-          this.sendFrame({
-            type: "subscribe",
-            contract_id: entry.contractId,
-            timeframe: entry.timeframe,
-          });
+          if (
+            this.sendFrame({
+              type: "subscribe",
+              contract_id: entry.contractId,
+              timeframe: entry.timeframe,
+            })
+          ) {
+            this.emitSubscribeFrameSent(entry.contractId, entry.timeframe);
+          }
         }
       }
       if (wasReconnect) {
@@ -440,10 +463,12 @@ export class MarketWsClient {
     });
   }
 
-  private sendFrame(payload: Record<string, unknown>): void {
+  private sendFrame(payload: Record<string, unknown>): boolean {
     if (this.socket !== null && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(payload));
+      return true;
     }
+    return false;
   }
 
   private scheduleReconnect(): void {

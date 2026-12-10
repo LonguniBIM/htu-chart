@@ -20,6 +20,7 @@ from argon2 import PasswordHasher
 from app.agent.context_service import (
     ChartContextService,
     _filter_outputs_at_cursor,
+    _resample_source_bars_with_issues,
     assemble_custom_forming_bar,
 )
 from app.agent.sandbox import SandboxValidationError, validate_and_normalize_sandbox_output
@@ -3242,10 +3243,16 @@ async def test_trend_magic_mtf_isolates_parquet_read_exception_to_failing_tf(
         async with app.router.lifespan_context(app):
             start_15m = _ny_ts(2025, 1, 16, 18, 0)
             bars_15m = _build_session_bars(start_15m, 120, "15m", tf_sec=900, root_symbol="MES")
+            bars_30m = _build_session_bars(start_15m, 60, "30m", tf_sec=1800, root_symbol="MES")
             cid = "CON.F.US.MES.H26"
             await app.state.parquet_store.upsert_bars(
                 StorageDatasetKey("topstepx", False, cid, "15m"),
                 bars_15m,
+                root_symbol="MES",
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "30m"),
+                bars_30m,
                 root_symbol="MES",
             )
 
@@ -3260,7 +3267,7 @@ async def test_trend_magic_mtf_isolates_parquet_read_exception_to_failing_tf(
                         "pane_id": "pane-1",
                         "root_symbol": "MES",
                         "contract_id": cid,
-                        "timeframe": "15m",
+                        "timeframe": "30m",
                         "live_mode": False,
                         "playback_mode": "live",
                     }
@@ -3569,6 +3576,192 @@ async def test_trend_magic_mtf_quarantines_corrupted_live_source_for_native_cust
     finally:
         await tg_client.aclose()
         await upstream.aclose()
+
+
+def test_resample_filters_out_of_session_bars_before_ohlcv_and_closed_check() -> None:
+    """Contract: Out-of-session 15m bars (e.g. 17:00 ET) are ignored before resampling 45m OHLCV.
+
+    Defect caught: Maintenance-window bar at 17:00 ET polluting 16:30 ET 45m bucket high/closed.
+    """
+    bar_1630 = _make_bar(_ny_ts(2025, 1, 16, 16, 30), 100.0, 110.0, 99.0, 108.0, is_closed=True)
+    bar_1645 = _make_bar(_ny_ts(2025, 1, 16, 16, 45), 108.0, 120.0, 107.0, 115.0, is_closed=True)
+    bar_1700_oos = _make_bar(
+        _ny_ts(2025, 1, 16, 17, 0),
+        115.0,
+        999.0,
+        50.0,
+        900.0,
+        is_closed=False,
+    )
+
+    out, issues, dropped = _resample_source_bars_with_issues(
+        [bar_1630, bar_1645, bar_1700_oos],
+        source_tf="15m",
+        target_tf="45m",
+        root_symbol="MES",
+        include_provisional=False,
+        effective_cursor=_ny_ts(2025, 1, 16, 18, 0),
+        require_complete_buckets=True,
+    )
+
+    assert issues == []
+    assert dropped == set()
+    assert len(out) == 1
+    assert out[0].time == bar_1630.time
+    assert out[0].open == 100.0
+    assert out[0].high == 120.0
+    assert out[0].low == 99.0
+    assert out[0].close == 115.0
+    assert out[0].is_closed is True
+
+
+async def test_trend_magic_mtf_shared_raw_read_falls_back_to_smaller_row_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: If shared_raw_reads raises for a larger limit, smaller-limit TF retries directly.
+
+    Defect caught: 45m-sized raw read failing and cascading OSError into healthy smaller 15m row.
+    """
+    app, upstream, tg_client = _new_test_app(tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            start_15m = _ny_ts(2025, 1, 16, 18, 0)
+            bars_15m = _build_session_bars(start_15m, 120, "15m", tf_sec=900, root_symbol="MES")
+            bars_30m = _build_session_bars(start_15m, 60, "30m", tf_sec=1800, root_symbol="MES")
+            cid = "CON.F.US.MES.H26"
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "30m"),
+                bars_30m,
+                root_symbol="MES",
+            )
+
+            ctx = app.state.chart_context_service
+            now_after_15m = bucket_bounds(bars_15m[-1].time, "15m", root_symbol="MES")[1] + 60
+            monkeypatch.setattr(ctx, "_now_utc", lambda: now_after_15m)
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "30m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-shared-read-fallback",
+                "name": "TM Shared Read Fallback",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "atr_smoothing": "sma",
+                    "mtf_timeframes": ["15m", "45m"],
+                },
+            }
+            v = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+            p = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+            )
+            await ctx.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=v["spec_digest"],
+                preview_token=p["preview_token"],
+            )
+
+            orig_read_bars = app.state.parquet_store.read_bars
+            seen_limits: list[int] = []
+
+            async def _read_bars_fail_large_15m(
+                key: StorageDatasetKey, *args: Any, **kwargs: Any
+            ) -> list[OHLCVBar]:
+                if key.timeframe == "15m":
+                    limit = int(kwargs.get("limit") or 0)
+                    seen_limits.append(limit)
+                    if limit >= seen_limits[0]:
+                        raise OSError("simulated corrupt block at larger 45m slice")
+                return await orig_read_bars(key, *args, **kwargs)
+
+            monkeypatch.setattr(app.state.parquet_store, "read_bars", _read_bars_fail_large_15m)
+
+            listed = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            rows = {
+                r["timeframe"]: r for r in listed["indicators"][0]["outputs"]["tables"][0]["rows"]
+            }
+            assert len(seen_limits) == 2
+            assert seen_limits[1] < seen_limits[0]
+            assert rows["15m"]["status"] == "ok"
+            assert rows["15m"]["level"] is not None
+            assert rows["45m"]["status"] == "corrupted"
+            assert rows["45m"]["level"] is None
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+def test_compute_trend_magic_mtf_table_isolates_value_error_to_corrupted_row() -> None:
+    """Contract: ValueError (e.g. NaN OHLCV) in one TF returns a corrupted row without failing.
+
+    Defect caught: Corrupted bar in one MTF timeframe raising uncaught ValueError and crashing
+    compute_trend_magic_mtf_table for healthy timeframes.
+    """
+    rule = TrendMagicDetectionRule(
+        kind="trend_magic",
+        cci_period=3,
+        atr_period=3,
+        atr_multiplier=1.0,
+        use_typical_price=False,
+        atr_smoothing="sma",
+        mtf_timeframes=("15m", "5m"),
+    )
+    bars_15m = [
+        _make_bar(BASE_TS + idx * 900, 100.0 + idx, 105.0 + idx, 99.0 + idx, 102.0 + idx)
+        for idx in range(6)
+    ]
+    bars_5m_corrupt = [
+        _make_bar(BASE_TS, 100.0, 102.0, 99.0, float("nan")),
+    ]
+    table = compute_trend_magic_mtf_table(
+        rule,
+        [
+            TrendMagicMtfTimeframeInput(timeframe="15m", closed_bars=bars_15m, root_symbol="MES"),
+            TrendMagicMtfTimeframeInput(
+                timeframe="5m",
+                closed_bars=bars_5m_corrupt,
+                root_symbol="MES",
+            ),
+        ],
+        root_symbol="MES",
+    )
+    rows = {r["timeframe"]: r for r in table["rows"]}
+    assert rows["15m"]["status"] == "ok"
+    assert rows["15m"]["level"] is not None
+    assert rows["5m"]["status"] == "corrupted"
+    assert rows["5m"]["level"] is None
+    assert rows["5m"]["is_forming"] is False
 
 
 

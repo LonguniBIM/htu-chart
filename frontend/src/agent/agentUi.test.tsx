@@ -9151,4 +9151,413 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().reset();
     }
   });
+
+  it("preserves another pane's MTF subscription when an unmounted pane's delayed refusal arrives (P1-001, P2-R06-001)", async () => {
+    /**
+     * Contract:
+     * When Pane A unmounts while its MTF subscribe frame is still in flight and a delayed
+     * server error later arrives for Pane A's wire slot, the error consumes Pane A's slot
+     * safely without touching Pane B's active pending slot or MTF stream.
+     * Defect caught: Unmount splicing pending FIFO entries or clobbering Pane B's handler.
+     */
+    class FakeTransportWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      static instances: FakeTransportWs[] = [];
+      readyState = FakeTransportWs.CONNECTING;
+      readonly url: string;
+      readonly sentFrames: Array<Record<string, unknown>> = [];
+      private readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        FakeTransportWs.instances.push(this);
+      }
+
+      addEventListener(type: string, listener: (ev: unknown) => void): void {
+        let bucket = this.listeners.get(type);
+        if (bucket === undefined) {
+          bucket = new Set();
+          this.listeners.set(type, bucket);
+        }
+        bucket.add(listener);
+      }
+
+      send(data: string): void {
+        this.sentFrames.push(JSON.parse(data) as Record<string, unknown>);
+      }
+
+      close(): void {
+        this.readyState = FakeTransportWs.CLOSED;
+      }
+
+      emitOpen(): void {
+        this.readyState = FakeTransportWs.OPEN;
+        for (const fn of this.listeners.get("open") ?? []) {
+          fn({});
+        }
+      }
+
+      emitMessage(payload: unknown): void {
+        for (const fn of this.listeners.get("message") ?? []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      }
+    }
+
+    FakeTransportWs.instances = [];
+    vi.stubGlobal("WebSocket", FakeTransportWs);
+    const refreshSpy = vi
+      .spyOn(useAgentStore.getState(), "requestPaneIndicatorsRefresh")
+      .mockResolvedValue(undefined);
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+      const realWs = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+      realWs.connect();
+      const sock = FakeTransportWs.instances[0]!;
+      sock.emitOpen();
+
+      const paneAInd: AgentActiveIndicator = {
+        indicator_id: "tm-a",
+        name: "TM A",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-a",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m", "15m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+      const paneBInd: AgentActiveIndicator = {
+        ...paneAInd,
+        indicator_id: "tm-b",
+        name: "TM B",
+        spec_digest: "dig-b",
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["135m", "45m"],
+        },
+      };
+
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        indicatorScopeByPane: {
+          "pane-a": "MES|CON.F.US.MES.H26|405m|0",
+          "pane-b": "MES|CON.F.US.MES.H26|135m|0",
+        },
+        indicatorsByPane: {
+          "pane-a": [paneAInd],
+          "pane-b": [paneBInd],
+        },
+      });
+
+      const viewA = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-a",
+            root_symbol: "MES",
+            timeframe: "405m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+        });
+        await Promise.resolve();
+      });
+
+      const viewB = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-b",
+            root_symbol: "MES",
+            timeframe: "135m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "135m",
+        });
+        await Promise.resolve();
+      });
+
+      // Unmount Pane A while 15m (Pane A) and 45m (Pane B) are both awaiting server reply
+      viewA.unmount();
+
+      // Delayed error arrives for Pane A's 15m frame, then ACK arrives for Pane B's 45m frame
+      await act(async () => {
+        sock.emitMessage({
+          type: "error",
+          detail: "Subscription limit exceeded (maximum 16 per client)",
+        });
+        sock.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "45m",
+        });
+        await Promise.resolve();
+      });
+
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "45m")).toBe(true);
+      await act(async () => {
+        sock.emitMessage({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          live_mode: false,
+          timeframe: "45m",
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: {
+            time: t0 + 2700,
+            open: 5000,
+            high: 5005,
+            low: 4999,
+            close: 5004,
+            volume: 100,
+            is_closed: true,
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).toHaveBeenCalledWith("pane-b", { reason: "mtf_boundary" });
+
+      viewB.unmount();
+      realWs.disconnect();
+    } finally {
+      refreshSpy.mockRestore();
+      vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
+
+  it("clears pending ACK slots on disconnect and refuses re-subscribed MTF stream on reconnect socket (P1-002)", async () => {
+    /**
+     * Contract:
+     * When the WebSocket disconnects and reconnects across two sockets, stale un-ACKed slots
+     * from socket 1 are cleared and socket 2's re-sent subscribe frames are tracked in FIFO order
+     * so a subscription-limit error on socket 2 refuses the MTF stream.
+     * Defect caught: Reconnect re-subscribes missing from pending ACK queue or stale slots
+     * misaligning socket 2 errors.
+     */
+    class FakeTransportWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      static instances: FakeTransportWs[] = [];
+      readyState = FakeTransportWs.CONNECTING;
+      readonly url: string;
+      readonly sentFrames: Array<Record<string, unknown>> = [];
+      private readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        FakeTransportWs.instances.push(this);
+      }
+
+      addEventListener(type: string, listener: (ev: unknown) => void): void {
+        let bucket = this.listeners.get(type);
+        if (bucket === undefined) {
+          bucket = new Set();
+          this.listeners.set(type, bucket);
+        }
+        bucket.add(listener);
+      }
+
+      send(data: string): void {
+        this.sentFrames.push(JSON.parse(data) as Record<string, unknown>);
+      }
+
+      close(): void {
+        this.readyState = FakeTransportWs.CLOSED;
+      }
+
+      emitOpen(): void {
+        this.readyState = FakeTransportWs.OPEN;
+        for (const fn of this.listeners.get("open") ?? []) {
+          fn({});
+        }
+      }
+
+      emitMessage(payload: unknown): void {
+        for (const fn of this.listeners.get("message") ?? []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      }
+
+      emitClose(code = 1006, reason = "network_drop"): void {
+        this.readyState = FakeTransportWs.CLOSED;
+        for (const fn of this.listeners.get("close") ?? []) {
+          fn({ code, reason });
+        }
+      }
+    }
+
+    FakeTransportWs.instances = [];
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", FakeTransportWs);
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+
+      const realWs = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+      realWs.connect();
+      const sock1 = FakeTransportWs.instances[0]!;
+      sock1.emitOpen();
+
+      const tmInd: AgentActiveIndicator = {
+        indicator_id: "tm-reconn",
+        name: "TM Reconnect",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-reconn",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m", "45m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+        indicatorsByPane: { "pane-1": [tmInd] },
+      });
+
+      const view = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            timeframe: "405m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={realWs}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // ACK only 405m on socket 1; leave 45m pending when socket 1 drops
+      await act(async () => {
+        sock1.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+        });
+        sock1.emitClose(1006, "network_drop");
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(1_000);
+      });
+      const sock2 = FakeTransportWs.instances[1]!;
+      expect(sock2).toBeDefined();
+
+      await act(async () => {
+        sock2.emitOpen();
+      });
+      expect(
+        sock2.sentFrames
+          .filter((f) => f.type === "subscribe")
+          .map((f) => f.timeframe),
+      ).toEqual(["405m", "45m"]);
+
+      // ACK 405m on socket 2, then refuse 45m on socket 2
+      await act(async () => {
+        sock2.emitMessage({
+          type: "subscribed",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+        });
+        sock2.emitMessage({
+          type: "error",
+          detail: "Subscription limit exceeded (maximum 16 per client)",
+        });
+        await Promise.resolve();
+      });
+
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "45m")).toBe(false);
+      expect(realWs.hasSubscription("CON.F.US.MES.H26", "405m")).toBe(true);
+
+      view.unmount();
+      realWs.disconnect();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
 });
