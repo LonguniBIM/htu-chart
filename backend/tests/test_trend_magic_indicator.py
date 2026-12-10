@@ -3892,6 +3892,16 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
 
             monkeypatch.setattr(app.state.sqlite_store, "get_coverage_intervals", _counting_get_cov)
 
+            missing_calls = 0
+            orig_missing = ctx._compute_mtf_missing_bucket_count
+
+            def _counting_missing(*args: Any, **kwargs: Any) -> int:
+                nonlocal missing_calls
+                missing_calls += 1
+                return orig_missing(*args, **kwargs)
+
+            monkeypatch.setattr(ctx, "_compute_mtf_missing_bucket_count", _counting_missing)
+
             # (a) First live call populates cache; second call with new open_bar price hits cache
             listed_1 = await ctx.list_indicators(
                 workspace_id="default", pane_id="pane-1", include_mtf_table=True
@@ -3902,6 +3912,7 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
             assert row_1["is_forming"] is True
             assert row_1["is_bull"] is True
             assert resample_calls == 1
+            assert missing_calls == 1
 
             read_calls_after_first = read_calls
             cov_calls_after_first = cov_calls
@@ -3923,6 +3934,7 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
             )
             row_2 = listed_2["indicators"][0]["outputs"]["tables"][0]["rows"][0]
             assert resample_calls == 1
+            assert missing_calls == 1
             # Only the pane's own 5m bar/coverage lookup runs on list_indicators (0 MTF reads)
             assert read_calls == read_calls_after_first + 1
             assert cov_calls == cov_calls_after_first + 1
@@ -3948,20 +3960,42 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
             assert read_calls == read_before_direct
             assert cov_calls == cov_before_direct
             assert resample_calls == 1
+            assert missing_calls == 1
 
-            # (b1) Parquet write immediately invalidates cache
-            closed_1815_15m = _make_bar(
-                reopen_1800 + 900, 5002.0, 5125.0, 5001.0, 5110.0, 30.0
-            )
-            await app.state.parquet_store.upsert_bars(
-                key_15m,
-                [closed_1815_15m],
-                root_symbol="MES",
-            )
-            now_box[0] = reopen_1800 + 1860
-            await ctx.list_indicators(
+            # (b1) Direct on-disk Parquet rewrite at SAME now_box/bucket with ZERO SQLite writes
+            import os
+
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            pq_path = app.state.parquet_store.resolve_path(key_15m)
+            existing_tbl = pq.read_table(pq_path)
+            updated_rows = existing_tbl.to_pylist()
+            # Update the last closed 15m bar of the 16:15-17:00 closed 45m bucket (rows[-2])
+            updated_rows[-2]["high"] = 5450.0
+            updated_rows[-2]["low"] = 5380.0
+            updated_rows[-2]["close"] = 5400.0
+            rewritten_tbl = pa.Table.from_pylist(updated_rows, schema=existing_tbl.schema)
+            pq.write_table(rewritten_tbl, pq_path)
+            st_pq = os.stat(pq_path)
+            os.utime(pq_path, ns=(st_pq.st_atime_ns, st_pq.st_mtime_ns + 1_000_000_000))
+
+            listed_3 = await ctx.list_indicators(
                 workspace_id="default", pane_id="pane-1", include_mtf_table=True
             )
+            row_3 = listed_3["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert resample_calls == 2
+            assert row_3["level"] != row_2["level"]
+            mtf_after_pq = await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="45m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert mtf_after_pq.closed_bars[-1].close == pytest.approx(5400.0)
             assert resample_calls == 2
 
             # (b2) SQLite WAL coverage update immediately invalidates cache
