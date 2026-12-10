@@ -4647,6 +4647,196 @@ async def test_bt7h_live_eval_inputs_cache_avoids_redundant_405m_resampling(
     assert len(fake_ctx._bt7h_eval_inputs_cache) == 0
 
 
+async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Concurrent live cold misses with identical cache_key share one 405m load.
+
+    1. Two concurrent live list_indicators calls on a cold 1m bucket invoke
+       _load_canonical_405m_closed_bars exactly once (load_calls == 1) and get identical boxes.
+    2. Two concurrent _prepare_bt7h_eval_inputs(..., limit=1) calls share one load and return
+       isolated copies (tail_a is not tail_b, state_a is not state_b).
+    3. Cancelling one shielded waiter does not abort the shared load for peer waiters, and
+       _bt7h_eval_inflight is always cleared on completion.
+
+    Defect caught: Concurrent forming_tick/indicator polls Stampede running duplicate 405m
+    Parquet loads/resamples on cold cache miss, or one caller cancellation failing peer callers.
+    """
+    from app.services.command_service import CommandService
+    from app.storage.parquet_store import ParquetStore
+    from app.storage.sqlite_store import SqliteStore
+
+    t_open_1 = _ny_ts(2026, 12, 7, 18, 0)
+    _, t_close_1 = bucket_bounds(t_open_1, "405m", root_symbol="MES")
+    t_open_2 = t_close_1
+    _, t_close_2 = bucket_bounds(t_open_2, "405m", root_symbol="MES")
+    at_0800 = t_close_2 + 1800
+    now_box = [at_0800 + 5]
+
+    sqlite_store = SqliteStore(tmp_path / "metadata.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(tmp_path, sqlite_store=sqlite_store)
+    command_service = CommandService(sqlite_store)
+    settings = Settings(
+        data_dir=tmp_path,
+        agent_enabled=True,
+        agent_custom_code_enabled=False,
+        agent_sandbox_runtime="disabled",
+    )
+    ctx = ChartContextService(
+        settings,
+        parquet_store=parquet_store,
+        sqlite_store=sqlite_store,
+        command_service=command_service,
+        clock=lambda: now_box[0],
+    )
+
+    cid = "CON.F.US.MES.H26"
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+    m15_bars: list[OHLCVBar] = []
+    for idx in range(27):
+        ts = t_open_1 + idx * 900
+        o = 5920.0 if idx == 0 else 5910.0
+        c = 5900.0 if idx == 26 else 5912.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 50.0))
+    for idx in range(27):
+        ts = t_open_2 + idx * 900
+        o = 5902.0 if idx == 0 else 5915.0
+        c = 5930.0 if idx == 26 else 5917.0
+        m15_bars.append(_make_bar(ts, o, max(o, c) + 2.0, min(o, c) - 2.0, c, 60.0))
+    m15_bars.append(_make_bar(t_close_2, 5930.0, 5932.0, 5928.0, 5931.0, 40.0))
+
+    await parquet_store.upsert_bars(key_15m, m15_bars, root_symbol="MES")
+    await sqlite_store.record_coverage(key_15m, t_open_1, t_close_2 + 900, status="COMPLETE")
+
+    bt7h_spec = {
+        "spec_version": "1.0",
+        "indicator_id": "agent-bt7h",
+        "name": "BT_7H (405m POI)",
+        "mode": "live_indicator",
+        "confirmation_timing": "on_bar_close",
+        "repaint_allowed": False,
+        "detection_rule": {"kind": "bt7h", "color": "#a855f7", "show_closed": True},
+    }
+    await ctx.update_context(
+        workspace_id="default",
+        active_pane_id="pane-1",
+        panes=[
+            {
+                "pane_id": "pane-1",
+                "root_symbol": "MES",
+                "contract_id": cid,
+                "timeframe": "15m",
+                "live_mode": False,
+                "playback_mode": "live",
+                "replay_cursor_time": None,
+            }
+        ],
+    )
+    val = await ctx.validate_indicator(tier="rule_spec", rule_spec=bt7h_spec)
+    prev = await ctx.run_indicator_preview(
+        workspace_id="default",
+        pane_id="pane-1",
+        tier="rule_spec",
+        rule_spec=bt7h_spec,
+        spec_digest=val["spec_digest"],
+    )
+    await ctx.apply_indicator(
+        workspace_id="default",
+        pane_id="pane-1",
+        tier="rule_spec",
+        rule_spec=bt7h_spec,
+        spec_digest=val["spec_digest"],
+        preview_token=prev["preview_token"],
+    )
+
+    load_calls = 0
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    orig_load = ctx._load_canonical_405m_closed_bars
+
+    async def _gated_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        entered.set()
+        await release.wait()
+        return await orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _gated_load)
+
+    # 1. Two concurrent live list_indicators calls on a cold 1m bucket share one 405m load
+    now_box[0] = at_0800 + 65
+    task_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
+    task_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
+    await entered.wait()
+    await asyncio.sleep(0)
+    assert load_calls == 1
+    release.set()
+    res_1, res_2 = await asyncio.gather(task_1, task_2)
+    assert load_calls == 1
+    assert len(ctx._bt7h_eval_inflight) == 0
+    boxes_1 = res_1["indicators"][0]["outputs"]["boxes"]
+    boxes_2 = res_2["indicators"][0]["outputs"]["boxes"]
+    assert len(boxes_1) == 1
+    assert boxes_1 == boxes_2
+
+    # 2. Concurrent _prepare_bt7h_eval_inputs(..., limit=1) calls share one load & isolate copies
+    entered.clear()
+    release.clear()
+    now_box[0] = at_0800 + 125
+    prep_1 = asyncio.create_task(
+        ctx._prepare_bt7h_eval_inputs(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=1,
+        )
+    )
+    prep_2 = asyncio.create_task(
+        ctx._prepare_bt7h_eval_inputs(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            effective_cursor=None,
+            limit=1,
+        )
+    )
+    await entered.wait()
+    await asyncio.sleep(0)
+    assert load_calls == 2
+    release.set()
+    (tail_1, state_1, trunc_1), (tail_2, state_2, trunc_2) = await asyncio.gather(prep_1, prep_2)
+    assert load_calls == 2
+    assert len(ctx._bt7h_eval_inflight) == 0
+    assert trunc_1 is True and trunc_2 is True
+    assert tail_1 is not tail_2
+    assert state_1 is not None and state_2 is not None
+    assert state_1 is not state_2
+    assert state_1 == state_2
+    expected_len = len(tail_2)
+    tail_1.clear()
+    assert len(tail_2) == expected_len
+
+    # 3. Cancelling one waiter does not cancel the shared load for peer waiters
+    entered.clear()
+    release.clear()
+    now_box[0] = at_0800 + 185
+    c_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
+    c_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
+    await entered.wait()
+    await asyncio.sleep(0)
+    c_1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await c_1
+    release.set()
+    peer_res = await c_2
+    assert load_calls == 3
+    assert len(ctx._bt7h_eval_inflight) == 0
+    assert peer_res["indicators"][0]["outputs"]["boxes"] == boxes_1
+
+
 
 
 
