@@ -8661,10 +8661,25 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       "CON.F.US.MNQ.H26|5m",
     ]);
 
-    // Emit ONE subscription-limit error while both off-pane streams await ACK.
-    // ClientMtfAckTracker preserves wire-exact FIFO without splicing MES|15m when pane-1
-    // re-evaluates its effect, so the queue remains [MES|15m, MNQ|5m]. FIFO shift() degrades
-    // MES|15m (first in queue) while MNQ|5m (second in queue) survives and refreshes pane-2.
+    // When pane-2 mounts and bumps ordinarySubVersion, pane-1 cleans up (marking MES|15m #1
+    // cancelled=true without splicing) and re-subscribes MES|15m #3, so the wire FIFO queue
+    // holds [MES|15m #1 (cancelled), MNQ|5m #2, MES|15m #3].
+    // First error is absorbed by cancelled MES|15m #1 leaving all 4 streams active;
+    // second error refuses MNQ|5m #2 while surviving MES|15m #3 still refreshes pane-1.
+    await act(async () => {
+      sharedWs.emitError({
+        type: "error",
+        detail: "Subscription limit exceeded (maximum 16 per client)",
+      });
+      await Promise.resolve();
+    });
+    expect(sharedWs.getActiveKeys().sort()).toEqual([
+      "CON.F.US.MES.H26|15m",
+      "CON.F.US.MES.H26|405m",
+      "CON.F.US.MNQ.H26|405m",
+      "CON.F.US.MNQ.H26|5m",
+    ]);
+
     await act(async () => {
       sharedWs.emitError({
         type: "error",
@@ -8674,36 +8689,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     });
 
     expect(sharedWs.getActiveKeys().sort()).toEqual([
+      "CON.F.US.MES.H26|15m",
       "CON.F.US.MES.H26|405m",
       "CON.F.US.MNQ.H26|405m",
-      "CON.F.US.MNQ.H26|5m",
     ]);
 
-    // Refused MES|15m no longer triggers off-pane refresh; surviving MNQ|5m triggers pane-2 refresh
+    // Refused MNQ|5m no longer triggers off-pane refresh; surviving MES|15m triggers pane-1 refresh
     fetchAgentIndicatorsMock.mockClear();
-    await act(async () => {
-      sharedWs.emitBarUpdate({
-        type: "bar_update",
-        contract_id: "CON.F.US.MES.H26",
-        timeframe: "15m",
-        live_mode: false,
-        is_recovered_historical: false,
-        recovery_tag: null,
-        bar: {
-          time: t0 + 900,
-          open: 5000,
-          high: 5005,
-          low: 4998,
-          close: 5004,
-          volume: 100,
-          is_closed: true,
-        },
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
-
     await act(async () => {
       sharedWs.emitBarUpdate({
         type: "bar_update",
@@ -8725,8 +8717,31 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      sharedWs.emitBarUpdate({
+        type: "bar_update",
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "15m",
+        live_mode: false,
+        is_recovered_historical: false,
+        recovery_tag: null,
+        bar: {
+          time: t0 + 900,
+          open: 5000,
+          high: 5005,
+          low: 4998,
+          close: 5004,
+          volume: 100,
+          is_closed: true,
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
-    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-2");
+    expect(fetchAgentIndicatorsMock.mock.calls[0]?.[0]?.pane_id).toBe("pane-1");
 
     view.unmount();
     expect(sharedWs.getActiveKeys()).toEqual([]);
