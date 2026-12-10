@@ -11747,15 +11747,12 @@ async def test_live_maintenance_flush_grace_prevents_false_stale_local_bucket_at
                 b_open, 5950.0, 5950.0, 5950.0, 5950.0, 1.0, is_closed=False
             )
 
-            # Run watchdog tick at :00 (b_end) and :01 (b_end + 1): bar must NOT flush prematurely.
+            # Run watchdog tick at :00 (b_end): bar must NOT flush prematurely.
             clock_ref[0] = b_end
             await svc.run_watchdog_tick()
             await svc.flush_pending_tasks()
-            clock_ref[0] = b_end + 1
-            await svc.run_watchdog_tick()
-            await svc.flush_pending_tasks()
 
-            # In-transit :59 trade arrives while local clock is within the 2s grace window.
+            # In-transit :59 trade arrives right after :00 while within the 2s grace window.
             svc.handle_hub_event(
                 SignalRTickEvent(
                     CID_MES, False, b_end - 1, 5952.5, 2.0, "GatewayTrade", mono_ref[0]
@@ -11773,6 +11770,28 @@ async def test_live_maintenance_flush_grace_prevents_false_stale_local_bucket_at
                 b_open, 5950.0, 5952.5, 5950.0, 5952.5, 3.0, is_closed=False
             )
 
+            # Advance clock to :01 (b_end + 1) and run watchdog tick: bar STILL stays open.
+            clock_ref[0] = b_end + 1
+            await svc.run_watchdog_tick()
+            await svc.flush_pending_tasks()
+
+            # Another in-transit :59 trade arrives right after :01 (still within 2s grace).
+            svc.handle_hub_event(
+                SignalRTickEvent(
+                    CID_MES, False, b_end - 1, 5953.0, 1.5, "GatewayTrade", mono_ref[0]
+                )
+            )
+            await svc.flush_pending_tasks()
+
+            assert c_state.state == "LIVE"
+            assert c_state.unresolved_gaps == 0
+            issues_at_01 = await sqlite_store.list_quality_issues(key_1m)
+            assert [iss for iss in issues_at_01 if iss["issue_code"] == "stale_local_bucket"] == []
+            assert agg.get_last_closed_time(CID_MES, False, "1m") != b_open
+            assert agg.get_open_bar(CID_MES, False, "1m") == OHLCVBar(
+                b_open, 5950.0, 5953.0, 5950.0, 5953.0, 4.5, is_closed=False
+            )
+
             # Advance clock to :02 (b_end + 2): quiet bar must now flush and close cleanly.
             clock_ref[0] = b_end + 2
             await svc.run_watchdog_tick()
@@ -11782,7 +11801,7 @@ async def test_live_maintenance_flush_grace_prevents_false_stale_local_bucket_at
             assert agg.get_last_closed_time(CID_MES, False, "1m") == b_open
             persisted = await parquet_store.read_bars(key_1m, start_ts=b_open, end_ts=b_end)
             assert persisted == [
-                OHLCVBar(b_open, 5950.0, 5952.5, 5950.0, 5952.5, 3.0, is_closed=True)
+                OHLCVBar(b_open, 5950.0, 5953.0, 5950.0, 5953.0, 4.5, is_closed=True)
             ]
             assert c_state.state == "LIVE"
             assert c_state.unresolved_gaps == 0
