@@ -109,6 +109,16 @@ def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> dict[str, float |
     }
 
 
+def _parse_int_version(raw_val: Any, default: int | None = None) -> int | None:
+    if isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, int):
+        return raw_val
+    if isinstance(raw_val, str) and raw_val.strip().isdigit():
+        return int(raw_val.strip())
+    return default
+
+
 def resolve_executed_peer_model(
     obs: dict[str, Any],
     ledger_index: dict[tuple[str, str, int], list[dict[str, Any]]],
@@ -117,10 +127,13 @@ def resolve_executed_peer_model(
 
     Returns 'UNRESOLVED' when evidence is missing or conflicting.
     """
+    pver = _parse_int_version(obs.get("packet_version"), default=None)
+    if pver is None:
+        return "UNRESOLVED"
     key = (
         str(obs.get("root_task_id", "")),
         str(obs.get("task_id", "")),
-        int(obs.get("packet_version", 0)),
+        pver,
     )
     attempts = ledger_index.get(key, [])
     if not attempts:
@@ -130,8 +143,12 @@ def resolve_executed_peer_model(
     obs_worker = obs.get("worker_handle")
     matched_models: set[str] = set()
     for rec in attempts:
-        att_match = obs_attempt and rec.get("dispatch_attempt_id") == obs_attempt
-        wrk_match = obs_worker and rec.get("worker_handle") == obs_worker
+        rec_attempt = rec.get("dispatch_attempt_id")
+        # Never match across explicitly disagreeing dispatch_attempt_id values even if worker_handle was reused
+        if obs_attempt and rec_attempt and rec_attempt != obs_attempt:
+            continue
+        att_match = bool(obs_attempt and rec_attempt == obs_attempt)
+        wrk_match = bool(obs_worker and not rec_attempt and rec.get("worker_handle") == obs_worker)
         if att_match or wrk_match:
             model_val = rec.get("executed_peer_model") or rec.get("peer_model")
             if isinstance(model_val, str) and model_val.strip():
@@ -154,9 +171,11 @@ def load_ledger_index(runs_dir: Path) -> dict[tuple[str, str, int], list[dict[st
             continue
         if not isinstance(data, dict):
             continue
+        pver = _parse_int_version(data.get("packet_version", 1), default=None)
+        if pver is None:
+            continue
         root_id = str(data.get("root_task_id") or data.get("task_id") or "")
         task_id = str(data.get("task_id") or "")
-        pver = int(data.get("packet_version", 1))
         entries = data.get("dispatch_attempts")
         if isinstance(entries, list):
             index.setdefault((root_id, task_id, pver), []).extend(

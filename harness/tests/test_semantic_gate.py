@@ -12,7 +12,6 @@ Zero real network/API calls are performed.
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from pathlib import Path
@@ -1239,41 +1238,78 @@ def test_g4_p1_004_worker_exception_releases_half_open_lease_in_finally(tmp_path
     assert res_next.artifact["status"] == "LIVE_EVALUATED"
 
 
-def test_g4_sec001_cli_main_and_subprocess_unwritable_artifact_dir(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_g4_sec001_cli_main_and_subprocess_worker_handoff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
-    # Exercise CLI main() with TOPSTEP_SEMANTIC_GATE_DISABLE=1 (zero network calls)
-    old_val = os.environ.get(sg.DISABLE_ENV_VAR)
-    try:
-        os.environ[sg.DISABLE_ENV_VAR] = "1"
-        rc = sg.main(
-            [
-                "--repo-root",
-                str(tmp_path),
-                "--policy-path",
-                str(policy_path),
-                "--rubric-path",
-                str(REAL_RUBRIC_PATH),
-                "--synthetic-case-id",
-                "smoke_pure_domain_low_risk",
-            ]
-        )
-        assert rc == 0
-        out = json.loads(capsys.readouterr().out.strip())
-        assert out["status"] == "SKIPPED_DISABLED"
-    finally:
-        if old_val is None:
-            os.environ.pop(sg.DISABLE_ENV_VAR, None)
-        else:
-            os.environ[sg.DISABLE_ENV_VAR] = old_val
+    # 1. Exercise CLI main() with TOPSTEP_SEMANTIC_GATE_DISABLE=1 (zero network calls)
+    monkeypatch.setenv(sg.DISABLE_ENV_VAR, "1")
+    rc = sg.main(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--policy-path",
+            str(policy_path),
+            "--rubric-path",
+            str(REAL_RUBRIC_PATH),
+            "--synthetic-case-id",
+            "smoke_pure_domain_low_risk",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["status"] == "SKIPPED_DISABLED"
+    monkeypatch.delenv(sg.DISABLE_ENV_VAR, raising=False)
 
-    # Exercise use_subprocess_worker=True with unwritable harness/runs/_synthetic path
+    # 2. Exercise _execute_internal_worker() stage-file handoff with mocked provider (0 network calls)
+    stage_out = tmp_path / "worker-stage.json"
+    expected_raw = _make_provider_json()
+    monkeypatch.setattr(
+        sg,
+        "call_gemini_decision_provider",
+        lambda **_kw: sg.ProviderCallOutcome(status="HTTP_200", raw_text=expected_raw, http_status=200),
+    )
+    worker_args = sg.build_arg_parser().parse_args(
+        [
+            "--_internal-worker",
+            "--repo-root",
+            str(tmp_path),
+            "--policy-path",
+            str(policy_path),
+            "--rubric-path",
+            str(REAL_RUBRIC_PATH),
+            "--synthetic-case-id",
+            "smoke_pure_domain_low_risk",
+            "--worker-stage-out",
+            str(stage_out),
+        ]
+    )
+    assert sg._execute_internal_worker(worker_args) == 0
+    staged_payload = json.loads(stage_out.read_text(encoding="utf-8"))
+    assert staged_payload["status"] == "HTTP_200"
+    assert staged_payload["raw_text"] == expected_raw
+
+    # 3. Exercise use_subprocess_worker=True with non-empty GEMINI_API_KEY and unwritable artifact dir
     runs_dir = tmp_path / "harness" / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
-    # Block _synthetic directory with a regular file so artifact publication raises OSError
     (runs_dir / "_synthetic").write_text("blocker-file", encoding="utf-8")
     state_dir = tmp_path / "state"
+
+    captured_worker_calls: list[dict[str, Any]] = []
+
+    class _FakeSubprocess:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            captured_worker_calls.append({"cmd": cmd, "env": _kwargs.get("env")})
+            out_idx = cmd.index("--worker-stage-out") + 1
+            Path(cmd[out_idx]).write_text(
+                json.dumps({"status": "HTTP_200", "raw_text": expected_raw, "http_status": 200}),
+                encoding="utf-8",
+            )
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(sg.subprocess, "Popen", _FakeSubprocess)
     res = sg.run_semantic_gate(
         repo_root=tmp_path,
         policy_path=policy_path,
@@ -1281,8 +1317,103 @@ def test_g4_sec001_cli_main_and_subprocess_unwritable_artifact_dir(
         state_dir=state_dir,
         synthetic_case_id="smoke_pure_domain_low_risk",
         use_subprocess_worker=True,
-        env={"GEMINI_API_KEY": ""},
+        env={"GEMINI_API_KEY": "fake-subprocess-key"},
     )
-    assert res.artifact["status"] == "DEGRADED_FALLBACK"
+    assert len(captured_worker_calls) == 1
+    assert captured_worker_calls[0]["env"]["GEMINI_API_KEY"] == "fake-subprocess-key"
+    assert res.artifact["status"] == "LIVE_EVALUATED"
+    assert res.artifact_path is None
     assert res.telemetry_loss_recorded is True
+
+
+def test_g4_r2_missing_policy_and_rubric_degrade_cleanly(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    res_missing_pol = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=tmp_path / "does-not-exist-policy.json",
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+    )
+    assert res_missing_pol.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res_missing_pol.artifact["fallback_reason"] == "semantic_policy_invalid"
+    assert res_missing_pol.telemetry_loss_recorded is True
+
+    policy_path = _write_temp_policy(tmp_path, _make_valid_policy_block(REAL_MANIFEST_PATH))
+    res_missing_rub = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=tmp_path / "does-not-exist-rubric.json",
+        state_dir=state_dir,
+        synthetic_case_id="smoke_pure_domain_low_risk",
+    )
+    assert res_missing_rub.artifact["status"] == "DEGRADED_FALLBACK"
+    assert res_missing_rub.artifact["fallback_reason"] == "semantic_policy_invalid"
+
+
+def test_g4_r2_report_reused_worker_handle_conflict_and_null_packet_version(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "harness" / "runs"
+    (runs_dir / "T-CONF").mkdir(parents=True, exist_ok=True)
+    (runs_dir / "T-NULL").mkdir(parents=True, exist_ok=True)
+    (runs_dir / "T-NULL" / "ledger.json").write_text(
+        json.dumps({"task_id": "T-NULL", "packet_version": None, "dispatch_attempts": []}),
+        encoding="utf-8",
+    )
+    (runs_dir / "T-CONF" / "ledger.json").write_text(
+        json.dumps(
+            {
+                "root_task_id": "T-CONF",
+                "task_id": "T-CONF",
+                "packet_version": 1,
+                "dispatch_attempts": [
+                    {
+                        "dispatch_attempt_id": "att-other",
+                        "worker_handle": "shared-worker",
+                        "executed_peer_model": "gemini-4-neon-medium",
+                    },
+                    {
+                        "dispatch_attempt_id": "att-conflict",
+                        "worker_handle": "w-2",
+                        "executed_peer_model": "gemini-4-hydrogen-high",
+                    },
+                    {
+                        "dispatch_attempt_id": "att-conflict",
+                        "worker_handle": "w-2",
+                        "executed_peer_model": "gemini-4-neon-medium",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    idx = sgr.load_ledger_index(runs_dir)
+    # Reused worker_handle with DIFFERENT dispatch_attempt_id must NOT match att-other
+    obs_reused = {
+        "root_task_id": "T-CONF",
+        "task_id": "T-CONF",
+        "packet_version": 1,
+        "dispatch_attempt_id": "att-mine",
+        "worker_handle": "shared-worker",
+    }
+    assert sgr.resolve_executed_peer_model(obs_reused, idx) == "UNRESOLVED"
+
+    # Conflicting executed_peer_model for same dispatch_attempt_id -> UNRESOLVED
+    obs_conflict = {
+        "root_task_id": "T-CONF",
+        "task_id": "T-CONF",
+        "packet_version": 1,
+        "dispatch_attempt_id": "att-conflict",
+        "worker_handle": "w-2",
+    }
+    assert sgr.resolve_executed_peer_model(obs_conflict, idx) == "UNRESOLVED"
+
+    # Null packet_version in observation -> UNRESOLVED without crashing
+    obs_null = {
+        "root_task_id": "T-CONF",
+        "task_id": "T-CONF",
+        "packet_version": None,
+        "dispatch_attempt_id": "att-other",
+        "worker_handle": "shared-worker",
+    }
+    assert sgr.resolve_executed_peer_model(obs_null, idx) == "UNRESOLVED"
 

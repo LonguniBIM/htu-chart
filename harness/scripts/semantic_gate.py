@@ -441,8 +441,11 @@ def validate_semantic_gate_policy(raw_policy: Any) -> SemanticGatePolicy:
 
 def load_rubric(rubric_path: Path) -> tuple[dict[str, Any], str]:
     """Load frozen QUESTIONS_V1 rubric and return (questions_dict, canonical_criteria_sha256)."""
-    raw_text = rubric_path.read_text(encoding="utf-8")
-    data = json.loads(raw_text, object_pairs_hook=_reject_duplicate_keys)
+    try:
+        raw_text = rubric_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text, object_pairs_hook=_reject_duplicate_keys)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ProviderResponseValidationError) as exc:
+        raise SemanticPolicyError(f"Failed to load frozen rubric: {exc}") from exc
     if not isinstance(data, dict) or set(data.keys()) != EXPECTED_QUESTION_KEYS:
         raise SemanticPolicyError("Frozen rubric must contain the exact 6 QUESTIONS_V1 keys.")
     return data, sha256_bytes(canonical_json_bytes(data))
@@ -450,9 +453,9 @@ def load_rubric(rubric_path: Path) -> tuple[dict[str, Any], str]:
 
 def load_model_policy(policy_path: Path) -> tuple[SemanticGatePolicy, str]:
     """Load and validate roles.semantic_gate from harness/model-policy.json and return policy_sha256."""
-    raw_bytes = policy_path.read_bytes()
-    policy_sha256 = sha256_bytes(raw_bytes)
     try:
+        raw_bytes = policy_path.read_bytes()
+        policy_sha256 = sha256_bytes(raw_bytes)
         full_policy = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except Exception as exc:
         raise SemanticPolicyError(f"Failed to parse model-policy.json: {exc}") from exc
