@@ -33,6 +33,7 @@ import type {
   StatusResponse,
   WsBarUpdateMessage,
   WsErrorMessage,
+  WsFeedStatusMessage,
   WsSubscribedMessage,
 } from "../api/types";
 import { MarketWsClient } from "../api/wsClient";
@@ -370,6 +371,7 @@ function createInteractiveMtfWsClient() {
   const barListeners = new Set<(msg: WsBarUpdateMessage) => void>();
   const subscribedListeners = new Set<(msg: WsSubscribedMessage) => void>();
   const errorListeners = new Set<(msg: WsErrorMessage) => void>();
+  const feedStatusListeners = new Set<(msg: WsFeedStatusMessage) => void>();
   const activeCounts = new Map<string, number>();
   const subscribeCalls: Array<{ contractId: string; timeframe: string }> = [];
   const unsubscribeCalls: Array<{ contractId: string; timeframe: string }> = [];
@@ -413,6 +415,12 @@ function createInteractiveMtfWsClient() {
         errorListeners.delete(listener);
       };
     }),
+    onFeedStatus: vi.fn((listener: (msg: WsFeedStatusMessage) => void) => {
+      feedStatusListeners.add(listener);
+      return () => {
+        feedStatusListeners.delete(listener);
+      };
+    }),
     onConnectionState: vi.fn(() => vi.fn()),
   };
   return {
@@ -432,6 +440,11 @@ function createInteractiveMtfWsClient() {
     },
     emitError: (msg: WsErrorMessage) => {
       for (const listener of errorListeners) {
+        listener(msg);
+      }
+    },
+    emitFeedStatus: (msg: WsFeedStatusMessage) => {
+      for (const listener of feedStatusListeners) {
         listener(msg);
       }
     },
@@ -9988,6 +10001,196 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     } finally {
       refreshSpy.mockRestore();
       vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
+
+  it("suppresses forming_tick MTF refreshes while feed_state is RECOVERING or DISCONNECTED and resumes on LIVE", async () => {
+    /**
+     * Contract:
+     * 1. While feed_state is RECOVERING or DISCONNECTED, neither on-pane bar_update nor off-pane
+     *    MTF bar_update with is_closed=false triggers requestPaneIndicatorsRefresh(..., { reason: "forming_tick" }).
+     * 2. Scanner-only feed_status messages without feed_state do not clear RECOVERING suppression,
+     *    and is_closed=true (bar_close / mtf_boundary) still triggers normally.
+     * 3. Once feed_state transitions to LIVE, forming_tick refreshes resume on both handlers.
+     * Defect caught: Continuous forming_tick MTF refreshes during SignalR RECOVERING/DISCONNECTED
+     * saturating the backend event loop.
+     */
+    const refreshSpy = vi
+      .spyOn(useAgentStore.getState(), "requestPaneIndicatorsRefresh")
+      .mockResolvedValue(null);
+    try {
+      const t0 = 1700000000;
+      fetchBarsMock.mockResolvedValue({
+        provider: "topstepx",
+        live: false,
+        contract_id: "CON.F.US.MES.H26",
+        root_symbol: "MES",
+        timeframe: "405m",
+        start_time: t0,
+        end_time: t0,
+        count: 1,
+        include_partial: true,
+        quality: { is_complete: true, truncated: false, provider_gap: false, quarantined_count: 0 },
+        bars: [makeBar(t0, 5000)],
+      });
+      fetchDrawingsMock.mockResolvedValue(makeScopeResponse([], 1, false, false));
+      const tmInd: AgentActiveIndicator = {
+        indicator_id: "tm-405-feed-guard",
+        name: "TM 405 Feed Guard",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-tm-405-feed-guard",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: t0,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m", "15m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
+        indicatorsByPane: { "pane-1": [tmInd] },
+      });
+
+      const fakeWs = createInteractiveMtfWsClient();
+      const { unmount } = render(
+        <ChartPane
+          pane={{
+            pane_id: "pane-1",
+            root_symbol: "MES",
+            timeframe: "405m",
+            live_mode: false,
+            playback_mode: "live",
+          }}
+          contractId="CON.F.US.MES.H26"
+          activeFeedLive={false}
+          wsClient={fakeWs.client}
+          coordinator={new PaneFetchCoordinator()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      refreshSpy.mockClear();
+
+      // Transition to RECOVERING: forming_tick must be suppressed on both on-pane and off-pane
+      await act(async () => {
+        fakeWs.emitFeedStatus({ type: "feed_status", feed_state: "RECOVERING" });
+        // Scanner-only feed_status without feed_state must not clear RECOVERING
+        fakeWs.emitFeedStatus({ type: "feed_status" });
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 24300, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: false },
+        });
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 24300, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: false },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).not.toHaveBeenCalledWith("pane-1", { reason: "forming_tick" });
+
+      // Closed bars (bar_close / mtf_boundary) still refresh while RECOVERING
+      await act(async () => {
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 24300, open: 5000, high: 5003, low: 4999, close: 5002, volume: 20, is_closed: true },
+        });
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 24300, open: 5000, high: 5003, low: 4999, close: 5002, volume: 20, is_closed: true },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).toHaveBeenCalledWith("pane-1", { reason: "bar_close" });
+      expect(refreshSpy).toHaveBeenCalledWith("pane-1", { reason: "mtf_boundary" });
+
+      // DISCONNECTED also suppresses forming_tick
+      refreshSpy.mockClear();
+      await act(async () => {
+        fakeWs.emitFeedStatus({ type: "feed_status", feed_state: "DISCONNECTED" });
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 48600, open: 5002, high: 5004, low: 5001, close: 5003, volume: 12, is_closed: false },
+        });
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 48600, open: 5002, high: 5004, low: 5001, close: 5003, volume: 12, is_closed: false },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).not.toHaveBeenCalled();
+
+      // Transition back to LIVE: forming_tick resumes on both on-pane and off-pane
+      await act(async () => {
+        fakeWs.emitFeedStatus({ type: "feed_status", feed_state: "LIVE" });
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "405m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 48600, open: 5002, high: 5005, low: 5001, close: 5004, volume: 15, is_closed: false },
+        });
+        fakeWs.emitBarUpdate({
+          type: "bar_update",
+          contract_id: "CON.F.US.MES.H26",
+          timeframe: "15m",
+          live_mode: false,
+          is_recovered_historical: false,
+          recovery_tag: null,
+          bar: { time: t0 + 48600, open: 5002, high: 5005, low: 5001, close: 5004, volume: 15, is_closed: false },
+        });
+        await Promise.resolve();
+      });
+      expect(refreshSpy).toHaveBeenCalledWith("pane-1", { reason: "forming_tick" });
+      expect(
+        refreshSpy.mock.calls.filter(
+          ([, opts]) => opts?.reason === "forming_tick",
+        ),
+      ).toHaveLength(2);
+
+      unmount();
+    } finally {
+      refreshSpy.mockRestore();
       useChartSettingsStore.getState().reset();
     }
   });

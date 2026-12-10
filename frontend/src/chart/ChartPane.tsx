@@ -1462,6 +1462,7 @@ export function ChartPane({
   const [wsClockEpoch, setWsClockEpoch] = useState(0);
   const wasWsConnectedRef = useRef(false);
   const canSubscribeWsRef = useRef(false);
+  const feedStateRef = useRef<string | null>(null);
   const countdownPrimitiveRef = useRef<BarCountdownPrimitive | null>(null);
   const countdownAttachedRef = useRef(false);
   const countdownControllerRef = useRef<PaneCountdownController>(new PaneCountdownController());
@@ -2339,7 +2340,10 @@ export function ChartPane({
         void useAgentStore
           .getState()
           .requestPaneIndicatorsRefresh(paneIdRef.current, { reason: "bar_close" });
-      } else {
+      } else if (
+        feedStateRef.current !== "RECOVERING" &&
+        feedStateRef.current !== "DISCONNECTED"
+      ) {
         const tableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
         const hasIntrabar = paneIndicators.some((ind) => ind.confirmation_timing === "intrabar");
         const hasVisibleMtf =
@@ -4287,6 +4291,22 @@ export function ChartPane({
   }, [pane.pane_id, pane.root_symbol, resyncNonce, resolvedContractIdForScope]);
 
   useEffect(() => {
+    feedStateRef.current = null;
+    if (typeof wsClient.onFeedStatus !== "function") {
+      return;
+    }
+    const removeFeedStatusListener = wsClient.onFeedStatus((msg) => {
+      if (typeof msg.feed_state === "string") {
+        feedStateRef.current = msg.feed_state;
+      }
+    });
+    return () => {
+      removeFeedStatusListener();
+      feedStateRef.current = null;
+    };
+  }, [wsClient]);
+
+  useEffect(() => {
     if (!resolvedContractIdForScope || typeof wsClient.onConnectionState !== "function") {
       return;
     }
@@ -5863,6 +5883,12 @@ export function ChartPane({
       }
       const msgTf = msg.timeframe.trim().toLowerCase();
       if (!activeSubs.has(msgTf)) {
+        return;
+      }
+      if (
+        !msg.bar.is_closed &&
+        (feedStateRef.current === "RECOVERING" || feedStateRef.current === "DISCONNECTED")
+      ) {
         return;
       }
       void useAgentStore.getState().requestPaneIndicatorsRefresh(pane.pane_id, {

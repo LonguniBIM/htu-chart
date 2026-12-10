@@ -2880,6 +2880,7 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                             panes=panes_mut,
                         )
 
+                ctx._mtf_closed_bar_cache.clear()
                 on_read_hook[0] = _mid_io_mutate
                 ctx_before = await ctx.get_chart_context(
                     workspace_id="default", pane_id="pane-1"
@@ -3201,6 +3202,9 @@ async def test_list_indicators_remains_lock_free_across_concurrent_revisions(
                 return await orig_read_bars(key, *args, **kwargs)
 
             monkeypatch.setattr(app.state.parquet_store, "read_bars", _wrapped_read_bars)
+            monkeypatch.setattr(
+                ctx, "_build_mtf_closed_bar_cache_key", lambda *_args, **_kwargs: None
+            )
 
             # (a) When all 3 attempts see concurrent revision bumps, raise RevisionConflictError
             bump_limit = 3
@@ -3762,6 +3766,261 @@ def test_compute_trend_magic_mtf_table_isolates_value_error_to_corrupted_row() -
     assert rows["5m"]["status"] == "corrupted"
     assert rows["5m"]["level"] is None
     assert rows["5m"]["is_forming"] is False
+
+
+async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Live MTF closed-bar cache avoids redundant Parquet reads/resampling across ticks.
+
+    1. Two consecutive live forming_tick list_indicators(include_mtf_table=True) calls on real
+       on-disk ParquetStore + SqliteStore with updated open_bar price call
+       _resample_source_bars_with_issues only ONCE, skip redundant Parquet/SQLite queries on hit,
+       and reflect the updated open_bar price in the MTF table.
+    2. Writing a new closed bar to Parquet or recording CORRUPTED coverage in SQLite (WAL)
+       immediately invalidates the cache so the next call recomputes and reflects the new state.
+    3. The cache is bounded to <= 128 entries (LRU eviction) and bypassed for replay or fake stores.
+
+    Defect caught: Re-reading Parquet and re-resampling all closed MTF bars on every forming_tick,
+    saturating CPU, or serving stale closed bars / unquarantined rows after disk/WAL writes.
+    """
+    import app.agent.context_service as context_service_mod
+    from app.agent.context_service import ChartContextService as _CtxCls
+    from app.services.command_service import CommandService
+    from app.storage.parquet_store import ParquetStore
+
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    at_1816 = _ny_ts(2026, 12, 8, 18, 16)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    start_hist = _ny_ts(2026, 12, 5, 18, 0)
+    now_box = [at_1816]
+    app, upstream, tg_client = _new_test_app(
+        tmp_path,
+        clock=lambda: now_box[0],
+        agent_sandbox_runtime="disabled",
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            bars_5m = _build_session_bars_until(
+                start_hist, close_1700, "5m", tf_sec=300, root_symbol="MES"
+            )
+            key_5m = StorageDatasetKey("topstepx", False, cid, "5m")
+            await app.state.parquet_store.upsert_bars(
+                key_5m,
+                bars_5m,
+                root_symbol="MES",
+            )
+            await app.state.sqlite_store.record_coverage(
+                key_5m,
+                bars_5m[0].time,
+                reopen_1800,
+                status="COMPLETE",
+            )
+
+            bars_15m = _build_session_bars_until(
+                start_hist, close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            closed_1800_15m = _make_bar(reopen_1800, 5000.0, 5004.0, 4998.0, 5002.0, 25.0)
+            key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+            await app.state.parquet_store.upsert_bars(
+                key_15m,
+                [*bars_15m, closed_1800_15m],
+                root_symbol="MES",
+            )
+            await app.state.sqlite_store.record_coverage(
+                key_15m,
+                bars_15m[0].time,
+                reopen_1800 + 900,
+                status="COMPLETE",
+            )
+
+            # Seed open 15m leg inside active 45m bucket [18:00, 18:45)
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1816,
+                    price=5010.0,
+                    volume=5.0,
+                ),
+                now_utc=at_1816,
+                root_symbol="MES",
+            )
+
+            ctx = app.state.chart_context_service
+            await _setup_live_tm_pane(
+                ctx,
+                cid=cid,
+                pane_tf="5m",
+                mtf_timeframes=["45m"],
+                indicator_id="tm-45m-cache",
+            )
+
+            resample_calls = 0
+            orig_resample = context_service_mod._resample_source_bars_with_issues
+
+            def _counting_resample(*args: Any, **kwargs: Any) -> Any:
+                nonlocal resample_calls
+                resample_calls += 1
+                return orig_resample(*args, **kwargs)
+
+            monkeypatch.setattr(
+                context_service_mod,
+                "_resample_source_bars_with_issues",
+                _counting_resample,
+            )
+
+            read_calls = 0
+            orig_read_bars = app.state.parquet_store.read_bars
+
+            async def _counting_read_bars(*args: Any, **kwargs: Any) -> Any:
+                nonlocal read_calls
+                read_calls += 1
+                return await orig_read_bars(*args, **kwargs)
+
+            monkeypatch.setattr(app.state.parquet_store, "read_bars", _counting_read_bars)
+
+            cov_calls = 0
+            orig_get_cov = app.state.sqlite_store.get_coverage_intervals
+
+            async def _counting_get_cov(*args: Any, **kwargs: Any) -> Any:
+                nonlocal cov_calls
+                cov_calls += 1
+                return await orig_get_cov(*args, **kwargs)
+
+            monkeypatch.setattr(app.state.sqlite_store, "get_coverage_intervals", _counting_get_cov)
+
+            # (a) First live call populates cache; second call with new open_bar price hits cache
+            listed_1 = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            row_1 = listed_1["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert row_1["timeframe"] == "45m"
+            assert row_1["status"] == "ok"
+            assert row_1["is_forming"] is True
+            assert row_1["is_bull"] is True
+            assert resample_calls == 1
+
+            read_calls_after_first = read_calls
+            cov_calls_after_first = cov_calls
+
+            now_box[0] = at_1816 + 10
+            app.state.bar_aggregator.process_tick(
+                NormalizedTick(
+                    contract_id=cid,
+                    live_mode=False,
+                    timestamp_utc_sec=at_1816 + 10,
+                    price=4880.0,
+                    volume=8.0,
+                ),
+                now_utc=at_1816 + 10,
+                root_symbol="MES",
+            )
+            listed_2 = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            row_2 = listed_2["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert resample_calls == 1
+            # Only the pane's own 5m bar/coverage lookup runs on list_indicators (0 MTF reads)
+            assert read_calls == read_calls_after_first + 1
+            assert cov_calls == cov_calls_after_first + 1
+            assert row_2["status"] == "ok"
+            assert row_2["is_forming"] is True
+            assert row_2["is_bull"] is False
+            assert row_2["direction"] == "bear"
+
+            # Direct _load_trend_magic_mtf_bars_for_tf hit performs 0 Parquet/SQLite/resample calls
+            read_before_direct = read_calls
+            cov_before_direct = cov_calls
+            mtf_direct = await ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="45m",
+                closed_limit=500,
+                replay_cutoff_utc=None,
+                include_forming=True,
+            )
+            assert mtf_direct.forming_bar is not None
+            assert mtf_direct.forming_bar.close == pytest.approx(4880.0)
+            assert read_calls == read_before_direct
+            assert cov_calls == cov_before_direct
+            assert resample_calls == 1
+
+            # (b1) Parquet write immediately invalidates cache
+            closed_1815_15m = _make_bar(
+                reopen_1800 + 900, 5002.0, 5125.0, 5001.0, 5110.0, 30.0
+            )
+            await app.state.parquet_store.upsert_bars(
+                key_15m,
+                [closed_1815_15m],
+                root_symbol="MES",
+            )
+            now_box[0] = reopen_1800 + 1860
+            await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            assert resample_calls == 2
+
+            # (b2) SQLite WAL coverage update immediately invalidates cache
+            await app.state.sqlite_store.record_coverage(
+                key_15m,
+                reopen_1800,
+                now_box[0],
+                status="CORRUPTED",
+                quarantined_count=1,
+            )
+            listed_4 = await ctx.list_indicators(
+                workspace_id="default", pane_id="pane-1", include_mtf_table=True
+            )
+            row_4 = listed_4["indicators"][0]["outputs"]["tables"][0]["rows"][0]
+            assert resample_calls == 3
+            assert row_4["status"] == "corrupted"
+            assert row_4["is_forming"] is False
+
+            # (c) LRU cache stays bounded <= 128 entries across distinct contracts
+            for idx in range(140):
+                await ctx._load_trend_magic_mtf_bars_for_tf(
+                    contract_id=f"CON.F.US.MES.Z{idx:03d}",
+                    root_symbol="MES",
+                    live_mode=False,
+                    timeframe="45m",
+                    closed_limit=50,
+                    replay_cutoff_utc=None,
+                    include_forming=False,
+                )
+            assert len(ctx._mtf_closed_bar_cache) <= 128
+
+            # Fake/in-memory store without on-disk paths bypasses cache completely
+            class _FakeParquetStore:
+                async def read_bars(self, *args: Any, **kwargs: Any) -> list[OHLCVBar]:
+                    return []
+
+            fake_parquet: Any = _FakeParquetStore()
+            fake_ctx = _CtxCls(
+                Settings(data_dir=tmp_path / "fake", agent_enabled=True),
+                parquet_store=fake_parquet,
+                sqlite_store=None,
+                command_service=CommandService(app.state.sqlite_store),
+                clock=lambda: now_box[0],
+            )
+            await fake_ctx._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="15m",
+                closed_limit=20,
+                replay_cutoff_utc=None,
+                include_forming=False,
+            )
+            assert len(fake_ctx._mtf_closed_bar_cache) == 0
+            assert isinstance(app.state.parquet_store, ParquetStore)
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
 
 
 

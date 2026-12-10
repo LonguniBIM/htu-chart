@@ -9,12 +9,14 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
 from app.agent.sandbox import SandboxRunner, SandboxValidationError, validate_custom_code_static
@@ -969,6 +971,10 @@ def _serialize_bar(bar: OHLCVBar) -> dict[str, Any]:
     }
 
 
+_MTF_CLOSED_BAR_CACHE_MAX_ENTRIES = 128
+_UNSTATABLE_CACHE_PATH = object()
+
+
 class ChartContextService:
     """Shared workspace/pane state, F08 replay isolation, and R01 indicator lifecycle manager."""
 
@@ -996,6 +1002,16 @@ class ChartContextService:
         self._workspace_locks: dict[str, asyncio.Lock] = {}
         self._validated_digests: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._previewed_specs: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._mtf_closed_bar_cache: OrderedDict[
+            tuple[Any, ...],
+            tuple[
+                tuple[OHLCVBar, ...],
+                bool,
+                int,
+                bool,
+                tuple[OHLCVBar, ...],
+            ],
+        ] = OrderedDict()
 
     def _now_utc(self) -> int:
         return int(self._clock())
@@ -3414,6 +3430,90 @@ class ChartContextService:
             cur = first_bucket_open_at_or_after(b_end, norm_tf)
         return 0
 
+    def _build_mtf_closed_bar_cache_key(
+        self,
+        *,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        norm_tf: str,
+        closed_limit: int,
+        require_complete_buckets: bool,
+        allow_forming: bool,
+        expected_closed_end_utc: int | None,
+        target_key: StorageDatasetKey,
+        source_key: StorageDatasetKey | None,
+        live_source_key: StorageDatasetKey | None,
+        active_bucket_open_utc: int | None,
+    ) -> tuple[Any, ...] | None:
+        if self._sqlite_store is None:
+            return None
+        raw_db_path = getattr(self._sqlite_store, "_db_path", None)
+        if raw_db_path is None:
+            raw_db_path = getattr(self._sqlite_store, "db_path", None)
+        if raw_db_path is None or str(raw_db_path) == ":memory:":
+            return None
+        resolve_path = getattr(self._parquet_store, "resolve_path", None)
+        if not callable(resolve_path):
+            resolve_path = getattr(self._parquet_store, "dataset_path", None)
+        if not callable(resolve_path):
+            return None
+
+        try:
+            db_path = Path(raw_db_path)
+            db_st = os.stat(db_path)
+        except (OSError, TypeError, ValueError):
+            return None
+        db_main_fp = (db_st.st_mtime_ns, db_st.st_size)
+
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            wal_st = os.stat(wal_path)
+            db_wal_fp: tuple[int, int] | None = (wal_st.st_mtime_ns, wal_st.st_size)
+        except FileNotFoundError:
+            db_wal_fp = None
+        except OSError:
+            return None
+        metadata_db_fp = (db_main_fp, db_wal_fp)
+
+        def _stat_dataset(key: StorageDatasetKey | None) -> tuple[int, int] | None | object:
+            if key is None:
+                return None
+            try:
+                ds_path = Path(resolve_path(key))
+                st = os.stat(ds_path)
+                return (st.st_mtime_ns, st.st_size)
+            except FileNotFoundError:
+                return None
+            except (OSError, TypeError, ValueError):
+                return _UNSTATABLE_CACHE_PATH
+
+        target_fp = _stat_dataset(target_key)
+        source_fp = _stat_dataset(source_key)
+        live_source_fp = _stat_dataset(live_source_key)
+        if (
+            target_fp is _UNSTATABLE_CACHE_PATH
+            or source_fp is _UNSTATABLE_CACHE_PATH
+            or live_source_fp is _UNSTATABLE_CACHE_PATH
+        ):
+            return None
+
+        return (
+            contract_id,
+            root_symbol,
+            live_mode,
+            norm_tf,
+            closed_limit,
+            require_complete_buckets,
+            allow_forming,
+            expected_closed_end_utc,
+            target_fp,
+            source_fp,
+            live_source_fp,
+            metadata_db_fp,
+            active_bucket_open_utc,
+        )
+
     async def _load_trend_magic_mtf_bars_for_tf(
         self,
         *,
@@ -3501,163 +3601,241 @@ class ChartContextService:
         )
         source_tf = resolve_resample_source(norm_tf)
         target_key = StorageDatasetKey("topstepx", live_mode, contract_id, norm_tf)
-        eligible_bars: list[OHLCVBar] = []
-        closed_source: list[OHLCVBar] = []
-        has_resample_issues = False
-        used_source_key: StorageDatasetKey | None = None
+        source_key = (
+            StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
+            if source_tf is not None
+            else None
+        )
+        live_source_key = (
+            StorageDatasetKey("topstepx", live_mode, contract_id, live_source_tf)
+            if (allow_forming and not is_native_live_tf)
+            else None
+        )
+        active_bucket_open_utc: int | None = None
+        if allow_forming:
+            t_open = bucket_open_utc(horizon_utc, norm_tf)
+            _, t_end = bucket_bounds(t_open, norm_tf, root_symbol=root_symbol)
+            if horizon_utc < t_end:
+                active_bucket_open_utc = t_open
 
-        def _filter_closed_causal(
-            bars: Sequence[OHLCVBar], tf_name: str
-        ) -> list[OHLCVBar]:
-            max_dur = 90000 if tf_name == "1d" else timeframe_seconds(tf_name)
-            safe_cutoff = horizon_utc - max_dur
-            return [
-                bar
-                for bar in bars
-                if bar.is_closed
-                and (
-                    bar.time <= safe_cutoff
-                    or bucket_bounds(bar.time, tf_name, root_symbol=root_symbol)[1] <= horizon_utc
-                )
-            ]
+        mtf_cache_key = (
+            self._build_mtf_closed_bar_cache_key(
+                contract_id=contract_id,
+                root_symbol=root_symbol,
+                live_mode=live_mode,
+                norm_tf=norm_tf,
+                closed_limit=closed_limit,
+                require_complete_buckets=require_complete_buckets,
+                allow_forming=allow_forming,
+                expected_closed_end_utc=expected_closed_end_utc,
+                target_key=target_key,
+                source_key=source_key,
+                live_source_key=live_source_key,
+                active_bucket_open_utc=active_bucket_open_utc,
+            )
+            if replay_cutoff_utc is None
+            else None
+        )
+        cached_entry = (
+            self._mtf_closed_bar_cache.get(mtf_cache_key)
+            if mtf_cache_key is not None
+            else None
+        )
 
-        if source_tf is None:
-            raw_target = await _read_closed_bars(target_key, closed_limit + 4)
-            eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]
+        eligible_bars_tuple: tuple[OHLCVBar, ...]
+        live_closed_source_tuple: tuple[OHLCVBar, ...] = ()
+        has_live_source_corrupted = False
+        if cached_entry is not None and mtf_cache_key is not None:
+            self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
+            (
+                eligible_bars_tuple,
+                closed_corrupted,
+                missing_bucket_count,
+                has_live_source_corrupted,
+                live_closed_source_tuple,
+            ) = cached_entry
+            corrupted = closed_corrupted or (allow_forming and has_live_source_corrupted)
         else:
-            source_key = StorageDatasetKey("topstepx", live_mode, contract_id, source_tf)
-            src_sec = max(1, timeframe_seconds(source_tf))
-            dst_sec = max(1, timeframe_seconds(norm_tf))
-            source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
-            source_limit = (closed_limit + 4) * source_per_target
-            raw_source = await _read_closed_bars(source_key, source_limit)
-            closed_source = _filter_closed_causal(raw_source, source_tf)
-            source_exists = bool(closed_source)
+            eligible_bars: list[OHLCVBar] = []
+            closed_source: list[OHLCVBar] = []
+            has_resample_issues = False
+            used_source_key: StorageDatasetKey | None = None
 
-            if source_exists:
-                used_source_key = source_key
-                resampled, issues, _ = await asyncio.to_thread(
-                    _resample_source_bars_with_issues,
-                    closed_source,
-                    source_tf=source_tf,
-                    target_tf=norm_tf,
-                    root_symbol=root_symbol,
-                    include_provisional=False,
-                    effective_cursor=horizon_utc if replay_cutoff_utc is not None else None,
-                    now_utc=horizon_utc,
-                    require_complete_buckets=require_complete_buckets,
-                    causal_closed_bounds=True,
-                )
-                has_resample_issues = bool(issues)
-                eligible_bars = _filter_closed_causal(resampled, norm_tf)[-closed_limit:]
-            else:
+            def _filter_closed_causal(
+                bars: Sequence[OHLCVBar], tf_name: str
+            ) -> list[OHLCVBar]:
+                max_dur = 90000 if tf_name == "1d" else timeframe_seconds(tf_name)
+                safe_cutoff = horizon_utc - max_dur
+                return [
+                    bar
+                    for bar in bars
+                    if bar.is_closed
+                    and (
+                        bar.time <= safe_cutoff
+                        or (
+                            bucket_bounds(bar.time, tf_name, root_symbol=root_symbol)[1]
+                            <= horizon_utc
+                        )
+                    )
+                ]
+
+            if source_key is None or source_tf is None:
                 raw_target = await _read_closed_bars(target_key, closed_limit + 4)
                 eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]
+            else:
+                src_sec = max(1, timeframe_seconds(source_tf))
+                dst_sec = max(1, timeframe_seconds(norm_tf))
+                source_per_target = max(1, (dst_sec + src_sec - 1) // src_sec)
+                source_limit = (closed_limit + 4) * source_per_target
+                raw_source = await _read_closed_bars(source_key, source_limit)
+                closed_source = _filter_closed_causal(raw_source, source_tf)
+                source_exists = bool(closed_source)
 
-        q_start = eligible_bars[0].time if len(eligible_bars) >= closed_limit else 0
-        q_target = await self._compute_quality_metadata(
-            key=target_key,
-            start_ts=q_start,
-            end_ts=horizon_utc,
-            half_open=True,
-        )
-        corrupted = has_resample_issues or bool(q_target["has_corrupted_coverage"])
-        if used_source_key is not None and not corrupted:
-            q_source = await self._compute_quality_metadata(
-                key=used_source_key,
+                if source_exists:
+                    used_source_key = source_key
+                    resampled, issues, _ = await asyncio.to_thread(
+                        _resample_source_bars_with_issues,
+                        closed_source,
+                        source_tf=source_tf,
+                        target_tf=norm_tf,
+                        root_symbol=root_symbol,
+                        include_provisional=False,
+                        effective_cursor=horizon_utc if replay_cutoff_utc is not None else None,
+                        now_utc=horizon_utc,
+                        require_complete_buckets=require_complete_buckets,
+                        causal_closed_bounds=True,
+                    )
+                    has_resample_issues = bool(issues)
+                    eligible_bars = _filter_closed_causal(resampled, norm_tf)[-closed_limit:]
+                else:
+                    raw_target = await _read_closed_bars(target_key, closed_limit + 4)
+                    eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]
+
+            q_start = eligible_bars[0].time if len(eligible_bars) >= closed_limit else 0
+            q_target = await self._compute_quality_metadata(
+                key=target_key,
                 start_ts=q_start,
                 end_ts=horizon_utc,
                 half_open=True,
             )
-            corrupted = bool(q_source["has_corrupted_coverage"])
+            corrupted = has_resample_issues or bool(q_target["has_corrupted_coverage"])
+            if used_source_key is not None and not corrupted:
+                q_source = await self._compute_quality_metadata(
+                    key=used_source_key,
+                    start_ts=q_start,
+                    end_ts=horizon_utc,
+                    half_open=True,
+                )
+                corrupted = bool(q_source["has_corrupted_coverage"])
 
-        missing_bucket_count = (
-            0
-            if corrupted
-            else await asyncio.to_thread(
-                self._compute_mtf_missing_bucket_count,
-                eligible_bars,
-                timeframe=norm_tf,
-                root_symbol=root_symbol,
-                expected_closed_end_utc=expected_closed_end_utc,
+            missing_bucket_count = (
+                0
+                if corrupted
+                else await asyncio.to_thread(
+                    self._compute_mtf_missing_bucket_count,
+                    eligible_bars,
+                    timeframe=norm_tf,
+                    root_symbol=root_symbol,
+                    expected_closed_end_utc=expected_closed_end_utc,
+                )
             )
-        )
+            closed_corrupted = corrupted
 
-        target_open_bar: OHLCVBar | None = None
-        if allow_forming and not corrupted:
-            if is_native_live_tf:
-                target_open_bar = snap_open_bar
-            else:
-                t_open = bucket_open_utc(horizon_utc, norm_tf)
-                t_open, t_end = bucket_bounds(t_open, norm_tf, root_symbol=root_symbol)
-                if horizon_utc < t_end:
-                    if used_source_key is not None and source_tf == live_source_tf:
-                        live_closed_source = [
-                            bar for bar in closed_source if t_open <= bar.time < t_end
-                        ]
+            if (
+                allow_forming
+                and not closed_corrupted
+                and not is_native_live_tf
+                and active_bucket_open_utc is not None
+            ):
+                t_open = active_bucket_open_utc
+                _, t_end = bucket_bounds(t_open, norm_tf, root_symbol=root_symbol)
+                if used_source_key is not None and source_tf == live_source_tf:
+                    live_closed_source_tuple = tuple(
+                        bar for bar in closed_source if t_open <= bar.time < t_end
+                    )
+                elif live_source_key is not None:
+                    q_live = await self._compute_quality_metadata(
+                        key=live_source_key,
+                        start_ts=t_open,
+                        end_ts=horizon_utc,
+                        half_open=True,
+                    )
+                    if bool(q_live["has_corrupted_coverage"]):
+                        has_live_source_corrupted = True
+                        corrupted = True
+                        live_closed_source_tuple = ()
                     else:
-                        live_source_key = StorageDatasetKey(
-                            "topstepx", live_mode, contract_id, live_source_tf
-                        )
-                        q_live = await self._compute_quality_metadata(
-                            key=live_source_key,
-                            start_ts=t_open,
-                            end_ts=horizon_utc,
-                            half_open=True,
-                        )
-                        if bool(q_live["has_corrupted_coverage"]):
-                            corrupted = True
-                            live_closed_source = []
-                        else:
-                            cached_entry = (
-                                shared_raw_reads.get(
-                                    (contract_id, live_mode, live_source_tf, horizon_utc)
-                                )
-                                if shared_raw_reads is not None
-                                else None
+                        cached_raw_entry = (
+                            shared_raw_reads.get(
+                                (contract_id, live_mode, live_source_tf, horizon_utc)
                             )
-                            if cached_entry is not None:
-                                cached_limit, cached_task = cached_entry
-                                cached_bars = await cached_task
-                                if len(cached_bars) < cached_limit or (
-                                    cached_bars and cached_bars[0].time <= t_open
-                                ):
-                                    live_closed_source = [
-                                        bar
-                                        for bar in cached_bars
-                                        if t_open <= bar.time <= horizon_utc
-                                    ]
-                                else:
-                                    live_closed_source = await self._parquet_store.read_bars(
+                            if shared_raw_reads is not None
+                            else None
+                        )
+                        if cached_raw_entry is not None:
+                            cached_limit, cached_task = cached_raw_entry
+                            cached_bars = await cached_task
+                            if len(cached_bars) < cached_limit or (
+                                cached_bars and cached_bars[0].time <= t_open
+                            ):
+                                live_closed_source_tuple = tuple(
+                                    bar
+                                    for bar in cached_bars
+                                    if t_open <= bar.time <= horizon_utc
+                                )
+                            else:
+                                live_closed_source_tuple = tuple(
+                                    await self._parquet_store.read_bars(
                                         live_source_key,
                                         start_ts=t_open,
                                         end_ts=horizon_utc,
                                         include_provisional=False,
                                         limit=None,
                                     )
-                            else:
-                                live_closed_source = await self._parquet_store.read_bars(
+                                )
+                        else:
+                            live_closed_source_tuple = tuple(
+                                await self._parquet_store.read_bars(
                                     live_source_key,
                                     start_ts=t_open,
                                     end_ts=horizon_utc,
                                     include_provisional=False,
                                     limit=None,
                                 )
-                    if not corrupted:
-                        target_open_bar = assemble_custom_forming_bar(
-                            tf=norm_tf,
-                            live_source_tf=live_source_tf,
-                            row_capture_utc=horizon_utc,
-                            root_symbol=root_symbol,
-                            closed_source_bars=live_closed_source,
-                            source_open=snap_source_open,
-                        )
+                            )
+
+            eligible_bars_tuple = tuple(eligible_bars)
+            if mtf_cache_key is not None:
+                self._mtf_closed_bar_cache[mtf_cache_key] = (
+                    eligible_bars_tuple,
+                    closed_corrupted,
+                    missing_bucket_count,
+                    has_live_source_corrupted,
+                    live_closed_source_tuple,
+                )
+                self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
+                while len(self._mtf_closed_bar_cache) > _MTF_CLOSED_BAR_CACHE_MAX_ENTRIES:
+                    self._mtf_closed_bar_cache.popitem(last=False)
+
+        target_open_bar: OHLCVBar | None = None
+        if allow_forming and not corrupted:
+            if is_native_live_tf:
+                target_open_bar = snap_open_bar
+            elif active_bucket_open_utc is not None:
+                target_open_bar = assemble_custom_forming_bar(
+                    tf=norm_tf,
+                    live_source_tf=live_source_tf,
+                    row_capture_utc=horizon_utc,
+                    root_symbol=root_symbol,
+                    closed_source_bars=live_closed_source_tuple,
+                    source_open=snap_source_open,
+                )
 
             # 4-case supersession & rollover guard.
             if (
                 target_open_bar is not None
-                and eligible_bars
-                and eligible_bars[-1].time >= target_open_bar.time
+                and eligible_bars_tuple
+                and eligible_bars_tuple[-1].time >= target_open_bar.time
             ):
                 target_open_bar = None
             if target_open_bar is not None and (
@@ -3673,8 +3851,8 @@ class ChartContextService:
                 target_open_bar = None
             if target_open_bar is not None and expected_closed_end_utc is not None:
                 last_closed_close_utc = (
-                    bucket_bounds(eligible_bars[-1].time, norm_tf, root_symbol=root_symbol)[1]
-                    if eligible_bars
+                    bucket_bounds(eligible_bars_tuple[-1].time, norm_tf, root_symbol=root_symbol)[1]
+                    if eligible_bars_tuple
                     else None
                 )
                 if (
@@ -3685,7 +3863,7 @@ class ChartContextService:
 
         return TrendMagicMtfTimeframeInput(
             timeframe=norm_tf,
-            closed_bars=eligible_bars,
+            closed_bars=eligible_bars_tuple,
             forming_bar=target_open_bar,
             expected_closed_end_utc=expected_closed_end_utc,
             missing_bucket_count=missing_bucket_count,
