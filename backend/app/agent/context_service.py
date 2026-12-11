@@ -1073,6 +1073,7 @@ class ChartContextService:
             Callable[[str, bool], tuple[dict[str, OHLCVBar], int]] | None
         ) = None,
         forming_rev_provider: Callable[[str, bool], int] | None = None,
+        storage_unhealthy_provider: Callable[[], bool] | None = None,
     ) -> None:
         self._settings = settings
         self._parquet_store = parquet_store
@@ -1091,6 +1092,7 @@ class ChartContextService:
         self._arbiter = arbiter
         self._forming_snapshot_provider = forming_snapshot_provider
         self._forming_rev_provider = forming_rev_provider
+        self._storage_unhealthy_provider = storage_unhealthy_provider
         self._workspaces: dict[str, WorkspaceState] = {}
         self._workspace_locks: dict[str, asyncio.Lock] = {}
         self._validated_digests: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -1121,6 +1123,16 @@ class ChartContextService:
     def _require_enabled(self) -> None:
         if not self._settings.agent_enabled:
             raise AgentDisabledError("Chart Agent is disabled (AGENT_ENABLED=false)")
+
+    def _require_healthy_storage(self) -> None:
+        if (
+            self._storage_unhealthy_provider is not None
+            and self._storage_unhealthy_provider()
+        ):
+            raise DataQualityError(
+                "Indicator evaluation refused: storage is unhealthy after failed "
+                "durable quarantine write (R04 fail-closed)"
+            )
 
     def _workspace_lock(self, workspace_id: str) -> asyncio.Lock:
         lock = self._workspace_locks.get(workspace_id)
@@ -1688,6 +1700,7 @@ class ChartContextService:
         pre_storage_stamp: ScopedStamp | None = None,
         now_utc: int | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, tuple[dict[str, Any], str, int | None]]]:
+        self._require_healthy_storage()
         if not records:
             return [], {}
         pane_id = str(pane_snapshot["pane_id"])
@@ -1961,6 +1974,7 @@ class ChartContextService:
         show_closed_bt7h: bool | None = None,
         include_mtf_table: bool = True,
     ) -> list[dict[str, Any]]:
+        self._require_healthy_storage()
         pane_records = ws.active_indicators.get(pane.pane_id, {})
         if not pane_records:
             return []
@@ -4665,6 +4679,7 @@ class ChartContextService:
     ) -> dict[str, Any]:
         """Execute validated Tier 1 or Tier 2 indicator over causal bars (mandatory gate)."""
         self._require_enabled()
+        self._require_healthy_storage()
         try:
             parsed, norm_code, clean_params, eff_timing, _, computed_digest = (
                 self._prepare_indicator_input(
@@ -4826,6 +4841,7 @@ class ChartContextService:
     ) -> dict[str, Any]:
         """Apply a previously validated and previewed indicator onto target pane."""
         self._require_enabled()
+        self._require_healthy_storage()
         try:
             parsed, norm_code, clean_params, eff_timing, eff_repaint, computed_digest = (
                 self._prepare_indicator_input(
@@ -5316,6 +5332,7 @@ class ChartContextService:
         include_mtf_table: bool = True,
         trigger: Literal["interactive", "forming"] | None = None,
     ) -> dict[str, Any]:
+        self._require_healthy_storage()
         lane_class = PriorityClass.P3 if trigger == "forming" else PriorityClass.P1
         with with_offload_class(lane_class):
             max_attempts = 3
@@ -5477,6 +5494,7 @@ class ChartContextService:
     ) -> dict[str, Any]:
         """List active indicators on target pane evaluated causally against replay cursor."""
         self._require_enabled()
+        self._require_healthy_storage()
         norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
         if trigger != "forming":
             return await self._compute_indicators_snapshot(
@@ -5543,6 +5561,7 @@ class ChartContextService:
         expected_context_revision: int | None = None,
         indicator_ids: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
+        self._require_healthy_storage()
         requested_id_set = set(indicator_ids) if indicator_ids is not None else None
         with with_offload_class(PriorityClass.P3):
             max_attempts = 3
@@ -5831,6 +5850,7 @@ class ChartContextService:
     ) -> dict[str, Any]:
         """Return linearizable Trend Magic MTF table snapshot on Lane 2 (P3) with single-flight."""
         self._require_enabled()
+        self._require_healthy_storage()
         norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
         clean_indicator_ids: tuple[str, ...] | None = None
         if indicator_ids is not None:

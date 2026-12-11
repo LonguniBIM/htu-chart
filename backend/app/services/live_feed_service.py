@@ -284,6 +284,7 @@ class LiveFeedService:
         scanner_rollover_interval_sec: float = 3600.0,
         rate_limit_cooldown_sec: float = 60.0,
         bar_close_flush_grace_sec: int = 2,
+        late_tick_grace_sec: int | None = None,
         arbiter: _SharedExecutorArbiter | None = None,
     ) -> None:
         self._settings = settings
@@ -294,7 +295,21 @@ class LiveFeedService:
         self._arbiter = arbiter
         self._forming_lock = threading.Lock()
         self._forming_revs: dict[tuple[str, bool], int] = {}
-        self._aggregator = aggregator or BarAggregator()
+        if aggregator is None:
+            eff_late_grace = (
+                int(settings.late_tick_grace_sec)
+                if late_tick_grace_sec is None
+                else max(0, int(late_tick_grace_sec))
+            )
+            self._aggregator = BarAggregator(late_tick_grace_sec=eff_late_grace)
+            self._late_tick_grace_sec = self._aggregator.late_tick_grace_sec
+        else:
+            self._aggregator = aggregator
+            self._late_tick_grace_sec = (
+                aggregator.late_tick_grace_sec
+                if late_tick_grace_sec is None
+                else max(0, int(late_tick_grace_sec))
+            )
         self._broadcaster = broadcaster
         raw_tfs = (
             self._aggregator.timeframes
@@ -374,6 +389,9 @@ class LiveFeedService:
         self._live_tick_tasks: set[asyncio.Task[None]] = set()
         self._live_persist_queue: deque[_LivePersistItem] = deque()
         self._live_pending_open: dict[tuple[str, bool, str], _LivePersistItem] = {}
+        self._pending_close_ack: dict[tuple[str, bool, str], set[int]] = {}
+        self._held_successor_open: dict[tuple[str, bool, str], AggregatedBarEvent] = {}
+        self._storage_unhealthy: bool = False
         self._live_persist_busy = False
         self._live_persist_worker_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -601,9 +619,18 @@ class LiveFeedService:
         """Ordered list of currently tracked contract IDs."""
         return tuple(self._contracts.keys())
 
+    @property
+    def is_storage_unhealthy(self) -> bool:
+        """Return True iff a durable SQLite CORRUPTED fallback write failed."""
+        return self._storage_unhealthy
+
     def is_contract_live_alerts_enabled(self, contract_id: str) -> bool:
         """Return True iff contract is LIVE and aggregate feed is not DISCONNECTED/RECOVERING."""
-        if self._recovery_overflowed or self._feed_state in ("DISCONNECTED", "RECOVERING"):
+        if (
+            self._storage_unhealthy
+            or self._recovery_overflowed
+            or self._feed_state in ("DISCONNECTED", "RECOVERING")
+        ):
             return False
         c_state = self._contracts.get(contract_id.strip().upper())
         return c_state is not None and c_state.state == "LIVE"
@@ -747,6 +774,7 @@ class LiveFeedService:
         for old_cid in removed:
             self._contracts.pop(old_cid, None)
             self._consume_pending_contract_ticks(old_cid)
+            self._clear_stream_hold_state(old_cid)
             self._aggregator.reset_contract(old_cid)
             self.bump_forming_rev(old_cid)
 
@@ -761,6 +789,7 @@ class LiveFeedService:
             existing = self._contracts.get(cid)
             if existing is None or existing.live_mode != eff_live:
                 if existing is not None:
+                    self._clear_stream_hold_state(cid)
                     self._aggregator.reset_contract(cid)
                     self.bump_forming_rev(cid)
                 self._contracts[cid] = ContractFeedRuntime(
@@ -1121,6 +1150,7 @@ class LiveFeedService:
                 if not still_retained and prev_runtime is None:
                     self._contracts.pop(cid, None)
                     self._consume_pending_contract_ticks(cid)
+                    self._clear_stream_hold_state(cid)
                     self._aggregator.reset_contract(cid)
                     self.bump_forming_rev(cid)
                 elif not had_same_runtime and prev_runtime is not None:
@@ -1171,6 +1201,7 @@ class LiveFeedService:
             for old_cid in removed:
                 self._contracts.pop(old_cid, None)
                 self._consume_pending_contract_ticks(old_cid)
+                self._clear_stream_hold_state(old_cid)
                 self._aggregator.reset_contract(old_cid)
                 self.bump_forming_rev(old_cid)
             if not self._contracts:
@@ -1205,6 +1236,7 @@ class LiveFeedService:
         existing = self._contracts.get(cid)
         if existing is None or existing.live_mode != eff_live:
             if existing is not None:
+                self._clear_stream_hold_state(cid)
                 self._aggregator.reset_contract(cid)
                 self.bump_forming_rev(cid)
             eff_root = root_symbol.strip().upper() if root_symbol else infer_root_symbol(cid)
@@ -1250,6 +1282,7 @@ class LiveFeedService:
     def _reset_contracts_live_mode_locked(self, eff_live: bool) -> None:
         for cid, c_state in list(self._contracts.items()):
             if c_state.live_mode != eff_live:
+                self._clear_stream_hold_state(cid)
                 self._aggregator.reset_contract(cid)
                 self.bump_forming_rev(cid)
                 self._contracts[cid] = ContractFeedRuntime(
@@ -1754,6 +1787,7 @@ class LiveFeedService:
         self._live_tick_tasks.clear()
         self._live_persist_worker_task = None
         self._live_persist_busy = False
+        self._clear_stream_hold_state()
 
         if self._quarantine_worker_task is not None and not self._quarantine_worker_task.done():
             with contextlib.suppress(TimeoutError):
@@ -2339,10 +2373,64 @@ class LiveFeedService:
         except Exception as exc:
             logger.warning("Failed to persist SignalR tick quarantine: %s", self._redact(str(exc)))
 
+    def _clear_stream_hold_state(
+        self,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+    ) -> None:
+        if contract_id is None:
+            self._pending_close_ack.clear()
+            self._held_successor_open.clear()
+            return
+        cid = contract_id.strip().upper()
+        for skey in list(self._pending_close_ack):
+            if skey[0] == cid and (live_mode is None or skey[1] == bool(live_mode)):
+                self._pending_close_ack.pop(skey, None)
+        for skey in list(self._held_successor_open):
+            if skey[0] == cid and (live_mode is None or skey[1] == bool(live_mode)):
+                self._held_successor_open.pop(skey, None)
+
+    def _is_stream_held(self, skey: tuple[str, bool, str]) -> bool:
+        cid, live_mode, tf = skey
+        return bool(
+            self._pending_close_ack.get(skey)
+            or self._aggregator.has_grace_open_bar(cid, live_mode, tf)
+        )
+
+    def _hold_successor_open(self, bar_evt: AggregatedBarEvent) -> None:
+        skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
+        existing = self._held_successor_open.get(skey)
+        if existing is None or bar_evt.bar.time >= existing.bar.time:
+            self._held_successor_open[skey] = bar_evt
+
+    def _release_ready_held_opens(
+        self,
+        *,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+        expected_gen: int | None = None,
+    ) -> None:
+        ready_keys = [
+            skey
+            for skey in list(self._held_successor_open)
+            if (contract_id is None or skey[0] == contract_id)
+            and (live_mode is None or skey[1] == bool(live_mode))
+            and not self._is_stream_held(skey)
+        ]
+        if not ready_keys:
+            return
+        ready_keys.sort(key=lambda k: -timeframe_seconds(k[2]))
+        for skey in ready_keys:
+            self._ensure_generation(expected_gen)
+            held_evt = self._held_successor_open.pop(skey, None)
+            if held_evt is not None and self._broadcaster is not None:
+                self._broadcaster.publish_bar(held_evt)
+
     def _bump_generation_and_cancel_live_tasks(self) -> int:
         self._generation += 1
         self._live_persist_queue.clear()
         self._live_pending_open.clear()
+        self._clear_stream_hold_state()
         if (
             self._live_persist_worker_task is not None
             and not self._live_persist_worker_task.done()
@@ -4167,6 +4255,7 @@ class LiveFeedService:
             await asyncio.gather(*prior_tasks, return_exceptions=True)
         self._live_persist_queue.clear()
         self._live_pending_open.clear()
+        self._clear_stream_hold_state()
         self._live_persist_busy = False
 
         pending_by_contract = self._pending_by_contract
@@ -4447,6 +4536,12 @@ class LiveFeedService:
             return False
         prev_feed_state = self._feed_state
         for cid, _lmode, tf, bar_time in discarded:
+            self._held_successor_open.pop((cid, _lmode, tf), None)
+            ack_set = self._pending_close_ack.get((cid, _lmode, tf))
+            if ack_set is not None:
+                ack_set.discard(bar_time)
+                if not ack_set:
+                    self._pending_close_ack.pop((cid, _lmode, tf), None)
             c_state = self._contracts.get(cid)
             if c_state is not None:
                 c_state.unresolved_gaps += 1
@@ -4672,26 +4767,50 @@ class LiveFeedService:
             )
         if not res.events:
             return []
-        has_closed = any(evt.bar.is_closed for evt in res.events)
-        queue_idle = not self._live_persist_queue and not self._live_persist_busy
-        if not has_closed and queue_idle:
-            if self._broadcaster is not None:
-                for bar_evt in res.events:
-                    self._broadcaster.publish_bar(bar_evt)
-            if self._on_bar_signal is not None:
-                self._enqueue_live_persist_events(
-                    res.events,
-                    now_utc=eff_now,
-                    broadcast=False,
-                    expected_gen=gen,
-                )
-        else:
-            self._enqueue_live_persist_events(
-                res.events,
+        closed_events = [evt for evt in res.events if evt.bar.is_closed]
+        open_events = [evt for evt in res.events if not evt.bar.is_closed]
+        if closed_events:
+            overflowed = self._enqueue_live_persist_events(
+                closed_events,
                 now_utc=eff_now,
                 broadcast=True,
                 expected_gen=gen,
             )
+            if not overflowed:
+                for open_evt in open_events:
+                    skey = (open_evt.contract_id, open_evt.live_mode, open_evt.timeframe)
+                    if self._is_stream_held(skey):
+                        self._hold_successor_open(open_evt)
+                    else:
+                        self._enqueue_live_persist_events(
+                            (open_evt,),
+                            now_utc=eff_now,
+                            broadcast=True,
+                            expected_gen=gen,
+                        )
+        else:
+            queue_idle = not self._live_persist_queue and not self._live_persist_busy
+            for open_evt in open_events:
+                skey = (open_evt.contract_id, open_evt.live_mode, open_evt.timeframe)
+                if self._is_stream_held(skey):
+                    self._hold_successor_open(open_evt)
+                elif queue_idle:
+                    if self._broadcaster is not None:
+                        self._broadcaster.publish_bar(open_evt)
+                    if self._on_bar_signal is not None:
+                        self._enqueue_live_persist_events(
+                            (open_evt,),
+                            now_utc=eff_now,
+                            broadcast=False,
+                            expected_gen=gen,
+                        )
+                else:
+                    self._enqueue_live_persist_events(
+                        (open_evt,),
+                        now_utc=eff_now,
+                        broadcast=True,
+                        expected_gen=gen,
+                    )
         return list(res.events)
 
     async def _flush_live_persist_worker(self) -> None:
@@ -4702,6 +4821,7 @@ class LiveFeedService:
                 self._live_persist_worker_task is not None
                 and not self._live_persist_worker_task.done()
             )
+            or any(not t.done() for t in self._live_tick_tasks)
         ):
             if self._live_persist_queue and (
                 self._live_persist_worker_task is None
@@ -4720,6 +4840,8 @@ class LiveFeedService:
         if self._recovery_task is not None and not self._recovery_task.done():
             await self._recovery_task
         await self._flush_live_persist_worker()
+        if self._recovery_task is not None and not self._recovery_task.done():
+            await self._recovery_task
         if not self._quarantine_queue.empty():
             self._ensure_quarantine_worker()
         if (
@@ -4787,6 +4909,115 @@ class LiveFeedService:
             reraise_abort=True,
         )
 
+    async def _handle_closed_batch_failure_or_overflow(
+        self,
+        unacked_closed: Sequence[AggregatedBarEvent],
+        *,
+        err_msg: str,
+        expected_gen: int | None,
+        reraise_abort: bool = False,
+        trigger_recovery: bool = True,
+    ) -> None:
+        if expected_gen is not None and self._generation != expected_gen:
+            return
+        if self._stopping:
+            return
+        prev_feed_state = self._feed_state
+        self._last_error = err_msg
+
+        seen: set[tuple[str, bool, str, int]] = set()
+        unique_closed: list[AggregatedBarEvent] = []
+        affected_cids: set[str] = set()
+        for bar_evt in unacked_closed:
+            if not bar_evt.bar.is_closed:
+                continue
+            dedup_key = (
+                bar_evt.contract_id,
+                bar_evt.live_mode,
+                bar_evt.timeframe,
+                bar_evt.bar.time,
+            )
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                unique_closed.append(bar_evt)
+                affected_cids.add(bar_evt.contract_id)
+            skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
+            self._held_successor_open.pop(skey, None)
+            self._pending_close_ack.pop(skey, None)
+
+        for cid in affected_cids:
+            for skey in list(self._held_successor_open):
+                if skey[0] == cid:
+                    self._held_successor_open.pop(skey, None)
+            for skey in list(self._pending_close_ack):
+                if skey[0] == cid:
+                    self._pending_close_ack.pop(skey, None)
+
+        marked_any = False
+        for bar_evt in unique_closed:
+            c_state = self._contracts.get(bar_evt.contract_id)
+            if c_state is not None:
+                marked_any = True
+                c_state.unresolved_gaps += 1
+                c_state.last_error = err_msg
+                c_state.state = "DEGRADED"
+                self._record_gap_bucket(c_state, bar_evt.timeframe, bar_evt.bar.time)
+        if not marked_any and unique_closed:
+            self._global_unresolved_gaps += 1
+
+        for bar_evt in unique_closed:
+            key = StorageDatasetKey(
+                "topstepx",
+                bar_evt.live_mode,
+                bar_evt.contract_id,
+                bar_evt.timeframe,
+            )
+            _, bar_end = bucket_bounds(
+                bar_evt.bar.time,
+                bar_evt.timeframe,
+                root_symbol=bar_evt.root_symbol,
+            )
+            try:
+                await self._record_coverage_locked(
+                    key,
+                    bar_evt.bar.time,
+                    bar_end,
+                    status="CORRUPTED",
+                    expected_gen=expected_gen,
+                    quarantined_count=1,
+                )
+            except (asyncio.CancelledError, _StaleGenerationAbort):
+                raise
+            except Exception as sql_exc:
+                self._storage_unhealthy = True
+                sql_err = self._redact(str(sql_exc) or type(sql_exc).__name__)
+                self._last_error = sql_err
+                c_state = self._contracts.get(bar_evt.contract_id)
+                if c_state is not None:
+                    c_state.last_error = sql_err
+                logger.error(
+                    "Durable SQLite CORRUPTED fallback failed; storage_unhealthy=True: %s",
+                    sql_err,
+                )
+
+        self._recompute_aggregate_state()
+        self._mark_degraded_timestamp(prev_feed_state)
+        self._broadcast_status()
+        if trigger_recovery and not reraise_abort:
+            if (
+                self._running
+                and self._settings.signalr_enabled
+                and self._auth.is_connected
+                and self._hub.is_connected
+                and not self._is_rate_limit_cooldown_active()
+                and (self._recovery_task is None or self._recovery_task.done())
+            ):
+                self._bump_generation_and_cancel_live_tasks()
+                self._transition_all_contracts("RECOVERING")
+                self._start_recovery_task()
+            else:
+                self._bump_generation_and_cancel_live_tasks()
+
     def _enqueue_live_persist_events(
         self,
         events: Sequence[AggregatedBarEvent],
@@ -4794,16 +5025,79 @@ class LiveFeedService:
         now_utc: int,
         broadcast: bool,
         expected_gen: int,
-    ) -> None:
+    ) -> bool:
         maxsize = max(1, self._settings.signalr_recovery_queue_maxsize)
         # Keep closed bars contiguous ahead of provisional open bars so shared close-time batches
         # persist together (F-02: e.g. 405m before 135m evaluation).
-        ordered_events = [evt for evt in events if evt.bar.is_closed] + [
-            evt for evt in events if not evt.bar.is_closed
-        ]
+        closed_events = [evt for evt in events if evt.bar.is_closed]
+        open_events = [evt for evt in events if not evt.bar.is_closed]
+        if closed_events and len(self._live_persist_queue) + len(closed_events) > maxsize:
+            unacked_closed = [
+                item.bar_evt
+                for item in self._live_persist_queue
+                if item.bar_evt.bar.is_closed
+            ] + closed_events
+            prev_feed_state = self._feed_state
+            self._queue_overflow_count += 1
+            self._live_persist_queue.clear()
+            self._live_pending_open.clear()
+            affected_cids: set[str] = set()
+            for bar_evt in unacked_closed:
+                affected_cids.add(bar_evt.contract_id)
+                skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
+                self._held_successor_open.pop(skey, None)
+                self._pending_close_ack.pop(skey, None)
+                c_state = self._contracts.get(bar_evt.contract_id)
+                if c_state is not None:
+                    c_state.unresolved_gaps += 1
+                    c_state.state = "DEGRADED"
+                    self._record_gap_bucket(c_state, bar_evt.timeframe, bar_evt.bar.time)
+                else:
+                    self._global_unresolved_gaps += 1
+                self._mark_overflow_bucket_gap(
+                    c_state,
+                    contract_id=bar_evt.contract_id,
+                    live_mode=bar_evt.live_mode,
+                    ts_hint=bar_evt.bar.time,
+                    eff_now=now_utc,
+                )
+            for cid in affected_cids:
+                self._clear_stream_hold_state(cid)
+            self._recompute_aggregate_state()
+            self._mark_degraded_timestamp(prev_feed_state)
+            self._broadcast_status()
+            if self._broadcaster is not None:
+                for cid in sorted(affected_cids):
+                    self._broadcaster.publish_resync_required(
+                        "live_queue_overflow",
+                        contract_id=cid,
+                    )
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return True
+            ovf_task = asyncio.create_task(
+                self._handle_closed_batch_failure_or_overflow(
+                    unacked_closed,
+                    err_msg="Live persist queue overflowed on closed bar batch",
+                    expected_gen=expected_gen,
+                    reraise_abort=False,
+                    trigger_recovery=True,
+                ),
+                name="live_persist_overflow_corrupt",
+            )
+            self._live_tick_tasks.add(ovf_task)
+            ovf_task.add_done_callback(self._on_live_task_done)
+            return True
+
+        ordered_events = closed_events + open_events
         for bar_evt in ordered_events:
             skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
             if not bar_evt.bar.is_closed:
+                if self._is_stream_held(skey):
+                    if broadcast:
+                        self._hold_successor_open(bar_evt)
+                    continue
                 existing_open = self._live_pending_open.get(skey)
                 if existing_open is not None:
                     existing_open.gen = expected_gen
@@ -4844,10 +5138,12 @@ class LiveFeedService:
             )
             self._live_persist_queue.append(item)
             if bar_evt.bar.is_closed:
+                self._pending_close_ack.setdefault(skey, set()).add(bar_evt.bar.time)
                 self._live_pending_open.pop(skey, None)
             else:
                 self._live_pending_open[skey] = item
         self._ensure_live_persist_worker()
+        return False
 
     def _ensure_live_persist_worker(self) -> None:
         if not self._live_persist_queue:
@@ -4914,12 +5210,14 @@ class LiveFeedService:
         expected_gen: int | None = None,
         reraise_abort: bool = False,
     ) -> None:
+        acked_closed: set[tuple[str, bool, str, int]] = set()
         try:
             await self._persist_and_signal_events(
                 events,
                 now_utc=now_utc,
                 broadcast=broadcast,
                 expected_gen=expected_gen,
+                acked_closed_out=acked_closed,
             )
         except (asyncio.CancelledError, _StaleGenerationAbort):
             if reraise_abort:
@@ -4928,24 +5226,48 @@ class LiveFeedService:
         except Exception as exc:
             if expected_gen is not None and self._generation != expected_gen:
                 return
-            prev_feed_state = self._feed_state
             redacted_err = self._redact(str(exc) or type(exc).__name__)
-            self._last_error = redacted_err
-            marked_any = False
-            for bar_evt in events:
-                c_state = self._contracts.get(bar_evt.contract_id)
-                if c_state is not None:
-                    marked_any = True
-                    c_state.unresolved_gaps += 1
-                    c_state.last_error = redacted_err
-                    c_state.state = "DEGRADED"
-                    if bar_evt.bar.is_closed:
-                        self._record_gap_bucket(c_state, bar_evt.timeframe, bar_evt.bar.time)
-            if not marked_any:
-                self._global_unresolved_gaps += 1
-            self._recompute_aggregate_state()
-            self._mark_degraded_timestamp(prev_feed_state)
-            self._broadcast_status()
+            unacked_closed = [
+                bar_evt
+                for bar_evt in events
+                if bar_evt.bar.is_closed
+                and (
+                    bar_evt.contract_id,
+                    bar_evt.live_mode,
+                    bar_evt.timeframe,
+                    bar_evt.bar.time,
+                )
+                not in acked_closed
+            ]
+            if unacked_closed:
+                try:
+                    await self._handle_closed_batch_failure_or_overflow(
+                        unacked_closed,
+                        err_msg=redacted_err,
+                        expected_gen=expected_gen,
+                        reraise_abort=reraise_abort,
+                        trigger_recovery=True,
+                    )
+                except (asyncio.CancelledError, _StaleGenerationAbort):
+                    if reraise_abort:
+                        raise
+                    return
+            else:
+                prev_feed_state = self._feed_state
+                self._last_error = redacted_err
+                marked_any = False
+                for bar_evt in events:
+                    c_state = self._contracts.get(bar_evt.contract_id)
+                    if c_state is not None:
+                        marked_any = True
+                        c_state.unresolved_gaps += 1
+                        c_state.last_error = redacted_err
+                        c_state.state = "DEGRADED"
+                if not marked_any:
+                    self._global_unresolved_gaps += 1
+                self._recompute_aggregate_state()
+                self._mark_degraded_timestamp(prev_feed_state)
+                self._broadcast_status()
             logger.warning("Live persistence/signal failure: %s", redacted_err)
 
     async def _resolve_rest_authoritative_event(
@@ -5133,11 +5455,14 @@ class LiveFeedService:
         now_utc: int,
         broadcast: bool = True,
         expected_gen: int | None = None,
+        acked_closed_out: set[tuple[str, bool, str, int]] | None = None,
     ) -> None:
         closed_by_close_time: dict[int, list[AggregatedBarEvent]] = {}
         open_events: list[AggregatedBarEvent] = []
         for bar_evt in events:
             if bar_evt.bar.is_closed:
+                skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
+                self._pending_close_ack.setdefault(skey, set()).add(bar_evt.bar.time)
                 _, close_end_utc = bucket_bounds(
                     bar_evt.bar.time,
                     bar_evt.timeframe,
@@ -5147,6 +5472,14 @@ class LiveFeedService:
             else:
                 open_events.append(bar_evt)
 
+        held_event_ids: set[int] = set()
+        if broadcast:
+            for open_evt in open_events:
+                skey = (open_evt.contract_id, open_evt.live_mode, open_evt.timeframe)
+                if self._is_stream_held(skey):
+                    self._hold_successor_open(open_evt)
+                    held_event_ids.add(id(open_evt))
+
         # F-02: At each shared close timestamp T, persist & watermark all timeframes first
         # (LTF->HTF) before signaling in HTF-first order (405m -> 135m -> 45m -> 15m -> ...).
         for close_end_utc in sorted(closed_by_close_time):
@@ -5155,6 +5488,7 @@ class LiveFeedService:
                 key=lambda evt: timeframe_seconds(evt.timeframe),
             )
             persisted_group: list[AggregatedBarEvent] = []
+            failed_ack_keys: list[tuple[tuple[str, bool, str], int]] = []
             for bar_evt in persist_order:
                 effective_evt = await self._persist_single_closed_bar_event(
                     bar_evt,
@@ -5164,13 +5498,37 @@ class LiveFeedService:
                 )
                 if effective_evt is not None:
                     persisted_group.append(effective_evt)
+                else:
+                    failed_ack_keys.append(
+                        (
+                            (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe),
+                            bar_evt.bar.time,
+                        )
+                    )
+
+            for skey, bar_time in failed_ack_keys:
+                self._held_successor_open.pop(skey, None)
+                ack_set = self._pending_close_ack.get(skey)
+                if ack_set is not None:
+                    ack_set.discard(bar_time)
+                    if not ack_set:
+                        self._pending_close_ack.pop(skey, None)
+                if acked_closed_out is not None:
+                    acked_closed_out.add((skey[0], skey[1], skey[2], bar_time))
 
             signal_order = sorted(
                 persisted_group,
                 key=lambda evt: -timeframe_seconds(evt.timeframe),
             )
+            group_contracts: set[tuple[str, bool]] = set()
             for effective_evt in signal_order:
                 self._ensure_generation(expected_gen)
+                skey = (
+                    effective_evt.contract_id,
+                    effective_evt.live_mode,
+                    effective_evt.timeframe,
+                )
+                group_contracts.add((effective_evt.contract_id, effective_evt.live_mode))
                 tag = (
                     None
                     if self.is_contract_live_alerts_enabled(effective_evt.contract_id)
@@ -5187,13 +5545,39 @@ class LiveFeedService:
                 if broadcast and self._broadcaster is not None:
                     self._ensure_generation(expected_gen)
                     self._broadcaster.publish_bar(effective_evt)
+                ack_set = self._pending_close_ack.get(skey)
+                if ack_set is not None:
+                    ack_set.discard(effective_evt.bar.time)
+                    if not ack_set:
+                        self._pending_close_ack.pop(skey, None)
+                if acked_closed_out is not None:
+                    acked_closed_out.add(
+                        (
+                            effective_evt.contract_id,
+                            effective_evt.live_mode,
+                            effective_evt.timeframe,
+                            effective_evt.bar.time,
+                        )
+                    )
+            for cid, lmode in sorted(group_contracts):
+                self._release_ready_held_opens(
+                    contract_id=cid,
+                    live_mode=lmode,
+                    expected_gen=expected_gen,
+                )
 
         # F03 invariant: provisional bars broadcast to WS only, never _emit_signal.
         for open_evt in open_events:
             self._ensure_generation(expected_gen)
-            if broadcast and self._broadcaster is not None:
-                self._ensure_generation(expected_gen)
-                self._broadcaster.publish_bar(open_evt)
+            if broadcast and id(open_evt) not in held_event_ids:
+                skey = (open_evt.contract_id, open_evt.live_mode, open_evt.timeframe)
+                if self._is_stream_held(skey):
+                    self._hold_successor_open(open_evt)
+                elif self._broadcaster is not None:
+                    self._ensure_generation(expected_gen)
+                    self._broadcaster.publish_bar(open_evt)
+        if broadcast:
+            self._release_ready_held_opens(expected_gen=expected_gen)
 
     async def run_watchdog_tick(self) -> None:
         """Execute one watchdog pass: bar-close flush, auth/rotation check, heartbeat, retry."""
@@ -5303,31 +5687,54 @@ class LiveFeedService:
                     if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
                     is not None
                 }
+                flush_now = (
+                    now_ts
+                    if self._late_tick_grace_sec > 0
+                    else max(0, now_ts - self._bar_close_flush_grace_sec)
+                )
                 flushed = self._aggregator.flush_closed_bars(
-                    now_utc=max(0, now_ts - self._bar_close_flush_grace_sec),
+                    now_utc=flush_now,
                     contract_id=cid,
                     live_mode=c_state.live_mode,
                 )
-                open_after = {
-                    tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+                open_after_bars = {
+                    tf_name: bar
                     for tf_name in self._aggregator.timeframes
                     if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
                     is not None
                 }
+                open_after = {
+                    tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+                    for tf_name, bar in open_after_bars.items()
+                }
                 if flushed or open_after != open_before:
                     k_rev = (cid.strip().upper(), bool(c_state.live_mode))
                     self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
-            self._handle_discarded_incomplete_bars(
+            discarded_any = self._handle_discarded_incomplete_bars(
                 contract_id=cid,
                 live_mode=c_state.live_mode,
             )
             if flushed:
-                self._enqueue_live_persist_events(
+                overflowed = self._enqueue_live_persist_events(
                     flushed,
                     now_utc=now_ts,
                     broadcast=True,
                     expected_gen=live_gen,
                 )
+                if not overflowed and not discarded_any:
+                    for tf_name, promoted_bar in open_after_bars.items():
+                        prev_meta = open_before.get(tf_name)
+                        if prev_meta is None or prev_meta[0] != promoted_bar.time:
+                            self._hold_successor_open(
+                                AggregatedBarEvent(
+                                    contract_id=cid,
+                                    live_mode=c_state.live_mode,
+                                    timeframe=tf_name,
+                                    bar=promoted_bar,
+                                    is_recovered_historical=False,
+                                    root_symbol=c_state.root_symbol,
+                                )
+                            )
                 await self._flush_live_persist_worker()
 
         hub_token_stale = (
@@ -5535,6 +5942,7 @@ class LiveFeedService:
             "pause_reason": pause_reason,
             "provider_restriction_uncertain": self._provider_restriction_uncertain,
             "transport_unverified": transport_unverified,
+            "storage_unhealthy": self._storage_unhealthy,
             "contracts": contracts_summary,
             "scanner": {
                 "enabled": self._scanner_enabled,

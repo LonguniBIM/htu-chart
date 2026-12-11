@@ -229,7 +229,9 @@ def create_app(
             window_seconds=resolved_settings.login_rate_limit_window_sec,
             max_concurrency=resolved_settings.login_max_concurrency,
         )
-        bar_aggregator = BarAggregator()
+        bar_aggregator = BarAggregator(
+            late_tick_grace_sec=resolved_settings.late_tick_grace_sec,
+        )
         ws_broadcaster = WsBroadcaster(
             client_queue_maxsize=resolved_settings.ws_client_queue_maxsize,
             send_timeout_sec=resolved_settings.ws_send_timeout_sec,
@@ -269,6 +271,7 @@ def create_app(
             on_bar_signal=alert_service.handle_bar_signal,
             clock=clock,
             history_service=history_service,
+            late_tick_grace_sec=resolved_settings.late_tick_grace_sec,
             arbiter=executor_arbiter,
         )
         alert_service.set_on_scanner_toggled(live_feed_service.set_scanner_enabled)
@@ -312,6 +315,7 @@ def create_app(
             arbiter=executor_arbiter,
             forming_snapshot_provider=live_feed_service.capture_forming_snapshot,
             forming_rev_provider=live_feed_service.get_forming_rev,
+            storage_unhealthy_provider=lambda: live_feed_service.is_storage_unhealthy,
         )
         mcp_server = McpServer(resolved_settings, chart_context_service)
         mcp_bridge = McpLocalBridge(mcp_server, resolved_settings.data_dir)

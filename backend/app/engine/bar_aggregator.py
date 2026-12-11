@@ -36,6 +36,18 @@ DEFAULT_AGGREGATION_TIMEFRAMES: tuple[str, ...] = (
     "405m",
     "1d",
 )
+DEFAULT_MAX_PENDING_FUTURE_BUCKETS = 6
+StreamKey = tuple[str, bool, str]
+
+
+@dataclass
+class _PendingBarState:
+    """Staged provisional bar state awaiting grace deadline or chronological promotion."""
+
+    bar: OHLCVBar
+    first_ts: float
+    last_ts: float
+    incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,7 +217,13 @@ class BarAggregator:
     def __init__(
         self,
         timeframes: Sequence[str] = DEFAULT_AGGREGATION_TIMEFRAMES,
+        *,
+        late_tick_grace_sec: int = 0,
     ) -> None:
+        if isinstance(late_tick_grace_sec, bool) or not isinstance(late_tick_grace_sec, int):
+            raise ValueError("late_tick_grace_sec must be an integer >= 0")
+        if late_tick_grace_sec < 0:
+            raise ValueError("late_tick_grace_sec must be >= 0")
         normalized: list[str] = []
         seen: set[str] = set()
         for tf in timeframes:
@@ -216,19 +234,38 @@ class BarAggregator:
         if not normalized:
             raise ValueError("BarAggregator requires at least one timeframe")
         self._timeframes: tuple[str, ...] = tuple(normalized)
-        self._open_bars: dict[tuple[str, bool, str], OHLCVBar] = {}
-        self._open_bar_ts_bounds: dict[tuple[str, bool, str], tuple[float, float]] = {}
-        self._incomplete_open_bars: set[tuple[str, bool, str]] = set()
-        self._incomplete_open_buckets: dict[tuple[str, bool, str], set[int]] = {}
+        self._late_tick_grace_sec: int = int(late_tick_grace_sec)
+        self._open_bars: dict[StreamKey, OHLCVBar] = {}
+        self._open_bar_ts_bounds: dict[StreamKey, tuple[float, float]] = {}
+        self._grace_open_bars: dict[StreamKey, _PendingBarState] = {}
+        self._pending_future_bars: dict[StreamKey, dict[int, _PendingBarState]] = {}
+        self._incomplete_open_bars: set[StreamKey] = set()
+        self._incomplete_open_buckets: dict[StreamKey, set[int]] = {}
         self._discarded_incomplete_bars: list[tuple[str, bool, str, int]] = []
-        self._last_closed_times: dict[tuple[str, bool, str], int] = {}
-        self._rest_authoritative_closed_times: dict[tuple[str, bool, str], int] = {}
+        self._last_closed_times: dict[StreamKey, int] = {}
+        self._rest_authoritative_closed_times: dict[StreamKey, int] = {}
         self._root_symbols: dict[tuple[str, bool], str | None] = {}
 
     @property
     def timeframes(self) -> tuple[str, ...]:
         """Configured canonical timeframes."""
         return self._timeframes
+
+    @property
+    def late_tick_grace_sec(self) -> int:
+        """Configured late-tick grace window in seconds (0 = legacy immediate rollover)."""
+        return self._late_tick_grace_sec
+
+    def has_grace_open_bar(
+        self,
+        contract_id: str,
+        live_mode: bool,
+        timeframe: str,
+    ) -> bool:
+        """Return True iff the stream currently has a grace-staged open bar awaiting deadline."""
+        cid = _normalize_contract_id(contract_id)
+        tf = normalize_timeframe(timeframe)
+        return (cid, bool(live_mode), tf) in self._grace_open_bars
 
     def set_last_closed_time(
         self,
@@ -293,6 +330,12 @@ class BarAggregator:
                 self._open_bars.pop(key, None)
                 self._open_bar_ts_bounds.pop(key, None)
                 self._incomplete_open_bars.discard(key)
+        for key in list(self._grace_open_bars):
+            if key[0] == cid and (live_mode is None or key[1] == bool(live_mode)):
+                self._grace_open_bars.pop(key, None)
+        for key in list(self._pending_future_bars):
+            if key[0] == cid and (live_mode is None or key[1] == bool(live_mode)):
+                self._pending_future_bars.pop(key, None)
         for key in list(self._incomplete_open_buckets):
             if key[0] == cid and (live_mode is None or key[1] == bool(live_mode)):
                 self._incomplete_open_buckets.pop(key, None)
@@ -332,14 +375,29 @@ class BarAggregator:
                 continue
             stream_key = (cid, eff_live, tf)
             bucket_ts = bucket_open_utc(ts_sec, tf)
+            grace_state = self._grace_open_bars.get(stream_key)
             existing = self._open_bars.get(stream_key)
-            if existing is not None and existing.time == bucket_ts:
+            future_map = self._pending_future_bars.get(stream_key)
+            if grace_state is not None and grace_state.bar.time == bucket_ts:
+                grace_state.incomplete = True
+            elif existing is not None and existing.time == bucket_ts:
                 self._incomplete_open_bars.add(stream_key)
+            elif future_map is not None and bucket_ts in future_map:
+                future_map[bucket_ts].incomplete = True
             else:
                 pending_set = self._incomplete_open_buckets.setdefault(stream_key, set())
                 pending_set.add(bucket_ts)
-                if existing is not None:
-                    obsolete = {b for b in pending_set if b < existing.time}
+                earliest_candidates = [
+                    t
+                    for t in (
+                        grace_state.bar.time if grace_state is not None else None,
+                        existing.time if existing is not None else None,
+                    )
+                    if t is not None
+                ]
+                if earliest_candidates:
+                    earliest_active = min(earliest_candidates)
+                    obsolete = {b for b in pending_set if b < earliest_active}
                     if obsolete:
                         pending_set.difference_update(obsolete)
 
@@ -355,21 +413,49 @@ class BarAggregator:
             stream_key = (cid, eff_live, tf)
             if stream_key in self._open_bars:
                 self._incomplete_open_bars.add(stream_key)
+            grace_state = self._grace_open_bars.get(stream_key)
+            if grace_state is not None:
+                grace_state.incomplete = True
+            future_map = self._pending_future_bars.get(stream_key)
+            if future_map:
+                for state in future_map.values():
+                    state.incomplete = True
+
+    def _consume_pending_incomplete(
+        self,
+        stream_key: StreamKey,
+        bucket_ts: int,
+    ) -> bool:
+        pending_set = self._incomplete_open_buckets.get(stream_key)
+        if not pending_set:
+            return False
+        marked = bucket_ts in pending_set
+        grace_state = self._grace_open_bars.get(stream_key)
+        existing = self._open_bars.get(stream_key)
+        active_times = [
+            t
+            for t in (
+                bucket_ts,
+                grace_state.bar.time if grace_state is not None else None,
+                existing.time if existing is not None else None,
+            )
+            if t is not None
+        ]
+        min_active = min(active_times)
+        obsolete = {b for b in pending_set if b == bucket_ts or b < min_active}
+        if obsolete:
+            pending_set.difference_update(obsolete)
+        if not pending_set:
+            self._incomplete_open_buckets.pop(stream_key, None)
+        return marked
 
     def _apply_pending_incomplete(
         self,
-        stream_key: tuple[str, bool, str],
+        stream_key: StreamKey,
         bucket_ts: int,
     ) -> None:
-        pending_set = self._incomplete_open_buckets.get(stream_key)
-        if pending_set:
-            if bucket_ts in pending_set:
-                self._incomplete_open_bars.add(stream_key)
-            obsolete = {b for b in pending_set if b <= bucket_ts}
-            if obsolete:
-                pending_set.difference_update(obsolete)
-            if not pending_set:
-                self._incomplete_open_buckets.pop(stream_key, None)
+        if self._consume_pending_incomplete(stream_key, bucket_ts):
+            self._incomplete_open_bars.add(stream_key)
 
     def pop_discarded_incomplete_bars(
         self,
@@ -408,6 +494,187 @@ class BarAggregator:
         self._root_symbols[rkey] = inferred
         return inferred
 
+    def _bar_deadline_utc(
+        self,
+        bar_time: int,
+        timeframe: str,
+        eff_root: str | None,
+    ) -> int:
+        _, bar_end = bucket_bounds(bar_time, timeframe, root_symbol=eff_root)
+        return bar_end + self._late_tick_grace_sec
+
+    def _update_pending_state(
+        self,
+        state: _PendingBarState,
+        *,
+        price: float,
+        volume: float,
+        raw_ts: float,
+        eff_now: int,
+        tf: str,
+    ) -> tuple[OHLCVBar | None, str | None]:
+        if raw_ts < state.first_ts:
+            new_open = price
+            new_first = raw_ts
+        else:
+            new_open = state.bar.open
+            new_first = state.first_ts
+        if raw_ts >= state.last_ts:
+            new_close = price
+            new_last = raw_ts
+        else:
+            new_close = state.bar.close
+            new_last = state.last_ts
+        updated_candidate = {
+            "time": state.bar.time,
+            "open": new_open,
+            "high": max(state.bar.high, price),
+            "low": min(state.bar.low, price),
+            "close": new_close,
+            "volume": state.bar.volume + volume,
+            "is_closed": False,
+        }
+        upd_res = validate_ohlcv_bar(
+            updated_candidate,
+            is_closed=False,
+            now_utc=max(eff_now, state.bar.time),
+        )
+        if not upd_res.is_valid or upd_res.bar is None:
+            return None, upd_res.issue_detail or f"Invalid updated {tf} bar"
+        state.bar = upd_res.bar
+        state.first_ts = new_first
+        state.last_ts = new_last
+        return upd_res.bar, None
+
+    def _collect_staged_states(self, stream_key: StreamKey) -> list[_PendingBarState]:
+        staged: dict[int, _PendingBarState] = {}
+        grace_state = self._grace_open_bars.get(stream_key)
+        if grace_state is not None:
+            staged[grace_state.bar.time] = grace_state
+        open_bar = self._open_bars.get(stream_key)
+        if open_bar is not None:
+            first_ts, last_ts = self._open_bar_ts_bounds.get(
+                stream_key, (float(open_bar.time), float(open_bar.time))
+            )
+            staged[open_bar.time] = _PendingBarState(
+                bar=open_bar,
+                first_ts=first_ts,
+                last_ts=last_ts,
+                incomplete=stream_key in self._incomplete_open_bars,
+            )
+        future_map = self._pending_future_bars.get(stream_key)
+        if future_map:
+            for b_time, f_state in future_map.items():
+                staged[b_time] = f_state
+        return [staged[t] for t in sorted(staged)]
+
+    def _drain_due_grace_bars(
+        self,
+        stream_key: StreamKey,
+        eff_now: int,
+        eff_root: str | None,
+    ) -> tuple[list[AggregatedBarEvent], AggregatedBarEvent | None]:
+        """Finalize all due staged bars for stream_key in strictly ascending bar.time order."""
+        cid, live_mode, tf = stream_key
+        grace_state = self._grace_open_bars.get(stream_key)
+        if grace_state is not None and eff_now < self._bar_deadline_utc(
+            grace_state.bar.time, tf, eff_root
+        ):
+            return [], None
+
+        staged = self._collect_staged_states(stream_key)
+        if not staged:
+            return [], None
+
+        prev_open_bar = self._open_bars.get(stream_key)
+        self._grace_open_bars.pop(stream_key, None)
+        self._open_bars.pop(stream_key, None)
+        self._open_bar_ts_bounds.pop(stream_key, None)
+        self._incomplete_open_bars.discard(stream_key)
+        self._pending_future_bars.pop(stream_key, None)
+
+        closed_events: list[AggregatedBarEvent] = []
+        remaining: list[_PendingBarState] = []
+        for state in staged:
+            if not remaining and eff_now >= self._bar_deadline_utc(
+                state.bar.time, tf, eff_root
+            ):
+                if state.incomplete:
+                    self._discarded_incomplete_bars.append(
+                        (cid, live_mode, tf, state.bar.time)
+                    )
+                else:
+                    closed_res = validate_ohlcv_bar(
+                        _bar_to_mapping(state.bar, is_closed=True),
+                        is_closed=True,
+                        now_utc=max(eff_now, state.bar.time),
+                    )
+                    if closed_res.is_valid and closed_res.bar is not None:
+                        prev_closed = self._last_closed_times.get(stream_key)
+                        if prev_closed is None or closed_res.bar.time > prev_closed:
+                            self._last_closed_times[stream_key] = closed_res.bar.time
+                        closed_events.append(
+                            AggregatedBarEvent(
+                                contract_id=cid,
+                                live_mode=live_mode,
+                                timeframe=tf,
+                                bar=closed_res.bar,
+                                is_recovered_historical=False,
+                                root_symbol=eff_root,
+                            )
+                        )
+            else:
+                remaining.append(state)
+
+        promoted_open_event: AggregatedBarEvent | None = None
+        if remaining:
+            earliest = remaining[0]
+            self._open_bars[stream_key] = earliest.bar
+            self._open_bar_ts_bounds[stream_key] = (earliest.first_ts, earliest.last_ts)
+            if earliest.incomplete:
+                self._incomplete_open_bars.add(stream_key)
+            if len(remaining) > 1:
+                self._pending_future_bars[stream_key] = {
+                    s.bar.time: s for s in remaining[1:]
+                }
+            if prev_open_bar is None or earliest.bar.time != prev_open_bar.time:
+                promoted_open_event = AggregatedBarEvent(
+                    contract_id=cid,
+                    live_mode=live_mode,
+                    timeframe=tf,
+                    bar=earliest.bar,
+                    is_recovered_historical=False,
+                    root_symbol=eff_root,
+                )
+
+        return closed_events, promoted_open_event
+
+    def _build_new_open_bar(
+        self,
+        *,
+        bucket_ts: int,
+        price: float,
+        volume: float,
+        eff_now: int,
+    ) -> OHLCVBar | None:
+        candidate = {
+            "time": bucket_ts,
+            "open": price,
+            "high": price,
+            "low": price,
+            "close": price,
+            "volume": volume,
+            "is_closed": False,
+        }
+        res = validate_ohlcv_bar(
+            candidate,
+            is_closed=False,
+            now_utc=max(eff_now, bucket_ts),
+        )
+        if res.is_valid and res.bar is not None:
+            return res.bar
+        return None
+
     def process_tick(
         self,
         tick: NormalizedTick,
@@ -444,18 +711,88 @@ class BarAggregator:
                 continue
             stream_key = (cid, live_mode, tf)
             bucket_ts = bucket_open_utc(ts_sec, tf)
+            rest_closed = self._rest_authoritative_closed_times.get(stream_key)
+            if rest_closed is not None and bucket_ts <= rest_closed:
+                continue
             last_closed = self._last_closed_times.get(stream_key)
             if last_closed is not None and bucket_ts <= last_closed:
                 continue
+            grace_state = self._grace_open_bars.get(stream_key)
             existing = self._open_bars.get(stream_key)
-            if existing is not None and bucket_ts == existing.time:
-                sum_vol = existing.volume + volume
-                if not math.isfinite(sum_vol):
-                    return TickProcessResult(
-                        accepted=False,
-                        reason=f"Tick volume addition overflowed finite bounds for {tf}",
-                        events=(),
+            future_map = self._pending_future_bars.get(stream_key)
+            if self._late_tick_grace_sec > 0:
+                staged_states = self._collect_staged_states(stream_key)
+                non_due_states: list[_PendingBarState] = []
+                for state in staged_states:
+                    if not non_due_states and eff_now >= self._bar_deadline_utc(
+                        state.bar.time, tf, eff_root
+                    ):
+                        continue
+                    non_due_states.append(state)
+                matching_state = next(
+                    (s for s in non_due_states if s.bar.time == bucket_ts), None
+                )
+                if matching_state is not None:
+                    if not math.isfinite(matching_state.bar.volume + volume):
+                        return TickProcessResult(
+                            accepted=False,
+                            reason=f"Tick volume addition overflowed finite bounds for {tf}",
+                            events=(),
+                        )
+                elif eff_now < self._bar_deadline_utc(bucket_ts, tf, eff_root):
+                    grace_non_due = (
+                        grace_state.bar.time
+                        if (
+                            grace_state is not None
+                            and eff_now
+                            < self._bar_deadline_utc(grace_state.bar.time, tf, eff_root)
+                        )
+                        else None
                     )
+                    if grace_non_due is not None and bucket_ts < grace_non_due:
+                        continue
+                    all_non_due_count = len(non_due_states) + 1
+                    open_non_due = non_due_states[0].bar.time if non_due_states else None
+                    occupies_grace_and_open = grace_non_due is not None or (
+                        open_non_due is not None and bucket_ts > open_non_due
+                    )
+                    projected_future = (
+                        max(0, all_non_due_count - 2)
+                        if occupies_grace_and_open
+                        else max(0, all_non_due_count - 1)
+                    )
+                    if projected_future > DEFAULT_MAX_PENDING_FUTURE_BUCKETS:
+                        return TickProcessResult(
+                            accepted=False,
+                            reason=(
+                                "Pending future bucket limit "
+                                f"({DEFAULT_MAX_PENDING_FUTURE_BUCKETS}) exceeded for {tf}"
+                            ),
+                            events=(),
+                        )
+            else:
+                if existing is not None and bucket_ts == existing.time:
+                    sum_vol = existing.volume + volume
+                    if not math.isfinite(sum_vol):
+                        return TickProcessResult(
+                            accepted=False,
+                            reason=f"Tick volume addition overflowed finite bounds for {tf}",
+                            events=(),
+                        )
+                elif grace_state is not None and bucket_ts == grace_state.bar.time:
+                    if not math.isfinite(grace_state.bar.volume + volume):
+                        return TickProcessResult(
+                            accepted=False,
+                            reason=f"Tick volume addition overflowed finite bounds for {tf}",
+                            events=(),
+                        )
+                elif future_map is not None and bucket_ts in future_map:
+                    if not math.isfinite(future_map[bucket_ts].bar.volume + volume):
+                        return TickProcessResult(
+                            accepted=False,
+                            reason=f"Tick volume addition overflowed finite bounds for {tf}",
+                            events=(),
+                        )
         emitted: list[AggregatedBarEvent] = []
         stale_local: list[tuple[str, int]] = []
 
@@ -467,9 +804,268 @@ class BarAggregator:
             rest_closed = self._rest_authoritative_closed_times.get(stream_key)
             if rest_closed is not None and bucket_ts <= rest_closed:
                 continue
+
+            if self._late_tick_grace_sec > 0:
+                due_closed, promoted_open = self._drain_due_grace_bars(
+                    stream_key, eff_now, eff_root
+                )
+                emitted.extend(due_closed)
+            else:
+                promoted_open = None
+
             last_closed = self._last_closed_times.get(stream_key)
             if last_closed is not None and bucket_ts <= last_closed:
+                if promoted_open is not None:
+                    emitted.append(promoted_open)
                 stale_local.append((tf, bucket_ts))
+                continue
+
+            if self._late_tick_grace_sec > 0:
+                grace_state = self._grace_open_bars.get(stream_key)
+                existing = self._open_bars.get(stream_key)
+                future_map = self._pending_future_bars.get(stream_key)
+
+                if grace_state is not None and bucket_ts == grace_state.bar.time:
+                    _, upd_err = self._update_pending_state(
+                        grace_state,
+                        price=price,
+                        volume=volume,
+                        raw_ts=raw_ts,
+                        eff_now=eff_now,
+                        tf=tf,
+                    )
+                    if upd_err is not None:
+                        return TickProcessResult(accepted=False, reason=upd_err, events=())
+                    continue
+
+                if grace_state is not None and bucket_ts < grace_state.bar.time:
+                    stale_local.append((tf, bucket_ts))
+                    continue
+
+                if existing is not None:
+                    if bucket_ts == existing.time:
+                        first_ts, last_ts = self._open_bar_ts_bounds.get(
+                            stream_key, (float(existing.time), float(existing.time))
+                        )
+                        cur_state = _PendingBarState(
+                            bar=existing,
+                            first_ts=first_ts,
+                            last_ts=last_ts,
+                            incomplete=stream_key in self._incomplete_open_bars,
+                        )
+                        upd_bar, upd_err = self._update_pending_state(
+                            cur_state,
+                            price=price,
+                            volume=volume,
+                            raw_ts=raw_ts,
+                            eff_now=eff_now,
+                            tf=tf,
+                        )
+                        if upd_bar is None:
+                            return TickProcessResult(
+                                accepted=False,
+                                reason=upd_err,
+                                events=(),
+                            )
+                        self._open_bars[stream_key] = upd_bar
+                        self._open_bar_ts_bounds[stream_key] = (
+                            cur_state.first_ts,
+                            cur_state.last_ts,
+                        )
+                        emitted.append(
+                            AggregatedBarEvent(
+                                contract_id=cid,
+                                live_mode=live_mode,
+                                timeframe=tf,
+                                bar=upd_bar,
+                                is_recovered_historical=False,
+                                root_symbol=eff_root,
+                            )
+                        )
+                        continue
+
+                    if bucket_ts < existing.time:
+                        if eff_now >= self._bar_deadline_utc(bucket_ts, tf, eff_root):
+                            if promoted_open is not None:
+                                emitted.append(promoted_open)
+                            stale_local.append((tf, bucket_ts))
+                            continue
+                        new_open = self._build_new_open_bar(
+                            bucket_ts=bucket_ts,
+                            price=price,
+                            volume=volume,
+                            eff_now=eff_now,
+                        )
+                        if new_open is not None:
+                            prev_first, prev_last = self._open_bar_ts_bounds.get(
+                                stream_key, (float(existing.time), float(existing.time))
+                            )
+                            prev_inc = stream_key in self._incomplete_open_bars
+                            self._incomplete_open_bars.discard(stream_key)
+                            self._pending_future_bars.setdefault(stream_key, {})[
+                                existing.time
+                            ] = _PendingBarState(
+                                bar=existing,
+                                first_ts=prev_first,
+                                last_ts=prev_last,
+                                incomplete=prev_inc,
+                            )
+                            self._open_bars[stream_key] = new_open
+                            self._open_bar_ts_bounds[stream_key] = (raw_ts, raw_ts)
+                            self._apply_pending_incomplete(stream_key, bucket_ts)
+                            emitted.append(
+                                AggregatedBarEvent(
+                                    contract_id=cid,
+                                    live_mode=live_mode,
+                                    timeframe=tf,
+                                    bar=new_open,
+                                    is_recovered_historical=False,
+                                    root_symbol=eff_root,
+                                )
+                            )
+                        elif promoted_open is not None:
+                            emitted.append(promoted_open)
+                        continue
+
+                    # bucket_ts > existing.time
+                    if grace_state is None:
+                        prev_first, prev_last = self._open_bar_ts_bounds.get(
+                            stream_key, (float(existing.time), float(existing.time))
+                        )
+                        prev_inc = stream_key in self._incomplete_open_bars
+                        self._incomplete_open_bars.discard(stream_key)
+                        self._open_bars.pop(stream_key, None)
+                        self._open_bar_ts_bounds.pop(stream_key, None)
+                        self._grace_open_bars[stream_key] = _PendingBarState(
+                            bar=existing,
+                            first_ts=prev_first,
+                            last_ts=prev_last,
+                            incomplete=prev_inc,
+                        )
+                        if future_map and min(future_map) < bucket_ts:
+                            earliest_future_ts = min(future_map)
+                            promoted_state = future_map.pop(earliest_future_ts)
+                            self._open_bars[stream_key] = promoted_state.bar
+                            self._open_bar_ts_bounds[stream_key] = (
+                                promoted_state.first_ts,
+                                promoted_state.last_ts,
+                            )
+                            if promoted_state.incomplete:
+                                self._incomplete_open_bars.add(stream_key)
+                            if bucket_ts in future_map:
+                                _, upd_err = self._update_pending_state(
+                                    future_map[bucket_ts],
+                                    price=price,
+                                    volume=volume,
+                                    raw_ts=raw_ts,
+                                    eff_now=eff_now,
+                                    tf=tf,
+                                )
+                                if upd_err is not None:
+                                    return TickProcessResult(
+                                        accepted=False, reason=upd_err, events=()
+                                    )
+                            else:
+                                f_bar = self._build_new_open_bar(
+                                    bucket_ts=bucket_ts,
+                                    price=price,
+                                    volume=volume,
+                                    eff_now=eff_now,
+                                )
+                                if f_bar is not None:
+                                    future_map[bucket_ts] = _PendingBarState(
+                                        bar=f_bar,
+                                        first_ts=raw_ts,
+                                        last_ts=raw_ts,
+                                        incomplete=self._consume_pending_incomplete(
+                                            stream_key, bucket_ts
+                                        ),
+                                    )
+                            emitted.append(
+                                AggregatedBarEvent(
+                                    contract_id=cid,
+                                    live_mode=live_mode,
+                                    timeframe=tf,
+                                    bar=promoted_state.bar,
+                                    is_recovered_historical=False,
+                                    root_symbol=eff_root,
+                                )
+                            )
+                        else:
+                            new_open = self._build_new_open_bar(
+                                bucket_ts=bucket_ts,
+                                price=price,
+                                volume=volume,
+                                eff_now=eff_now,
+                            )
+                            if new_open is not None:
+                                self._open_bars[stream_key] = new_open
+                                self._open_bar_ts_bounds[stream_key] = (raw_ts, raw_ts)
+                                self._apply_pending_incomplete(stream_key, bucket_ts)
+                                emitted.append(
+                                    AggregatedBarEvent(
+                                        contract_id=cid,
+                                        live_mode=live_mode,
+                                        timeframe=tf,
+                                        bar=new_open,
+                                        is_recovered_historical=False,
+                                        root_symbol=eff_root,
+                                    )
+                                )
+                    else:
+                        f_map = self._pending_future_bars.setdefault(stream_key, {})
+                        if bucket_ts in f_map:
+                            _, upd_err = self._update_pending_state(
+                                f_map[bucket_ts],
+                                price=price,
+                                volume=volume,
+                                raw_ts=raw_ts,
+                                eff_now=eff_now,
+                                tf=tf,
+                            )
+                            if upd_err is not None:
+                                return TickProcessResult(
+                                    accepted=False, reason=upd_err, events=()
+                                )
+                        else:
+                            f_bar = self._build_new_open_bar(
+                                bucket_ts=bucket_ts,
+                                price=price,
+                                volume=volume,
+                                eff_now=eff_now,
+                            )
+                            if f_bar is not None:
+                                f_map[bucket_ts] = _PendingBarState(
+                                    bar=f_bar,
+                                    first_ts=raw_ts,
+                                    last_ts=raw_ts,
+                                    incomplete=self._consume_pending_incomplete(
+                                        stream_key, bucket_ts
+                                    ),
+                                )
+                    continue
+
+                # existing is None in grace mode
+                new_open = self._build_new_open_bar(
+                    bucket_ts=bucket_ts,
+                    price=price,
+                    volume=volume,
+                    eff_now=eff_now,
+                )
+                if new_open is not None:
+                    self._open_bars[stream_key] = new_open
+                    self._open_bar_ts_bounds[stream_key] = (raw_ts, raw_ts)
+                    self._apply_pending_incomplete(stream_key, bucket_ts)
+                    emitted.append(
+                        AggregatedBarEvent(
+                            contract_id=cid,
+                            live_mode=live_mode,
+                            timeframe=tf,
+                            bar=new_open,
+                            is_recovered_historical=False,
+                            root_symbol=eff_root,
+                        )
+                    )
                 continue
 
             existing = self._open_bars.get(stream_key)
@@ -504,22 +1100,14 @@ class BarAggregator:
                                     root_symbol=eff_root,
                                 )
                             )
-                    open_candidate = {
-                        "time": bucket_ts,
-                        "open": price,
-                        "high": price,
-                        "low": price,
-                        "close": price,
-                        "volume": volume,
-                        "is_closed": False,
-                    }
-                    open_res = validate_ohlcv_bar(
-                        open_candidate,
-                        is_closed=False,
-                        now_utc=max(eff_now, bucket_ts),
+                    open_bar = self._build_new_open_bar(
+                        bucket_ts=bucket_ts,
+                        price=price,
+                        volume=volume,
+                        eff_now=eff_now,
                     )
-                    if open_res.is_valid and open_res.bar is not None:
-                        self._open_bars[stream_key] = open_res.bar
+                    if open_bar is not None:
+                        self._open_bars[stream_key] = open_bar
                         self._open_bar_ts_bounds[stream_key] = (raw_ts, raw_ts)
                         self._apply_pending_incomplete(stream_key, bucket_ts)
                         emitted.append(
@@ -527,7 +1115,7 @@ class BarAggregator:
                                 contract_id=cid,
                                 live_mode=live_mode,
                                 timeframe=tf,
-                                bar=open_res.bar,
+                                bar=open_bar,
                                 is_recovered_historical=False,
                                 root_symbol=eff_root,
                             )
@@ -536,67 +1124,50 @@ class BarAggregator:
                     first_ts, last_ts = self._open_bar_ts_bounds.get(
                         stream_key, (float(existing.time), float(existing.time))
                     )
-                    if raw_ts < first_ts:
-                        new_open = price
-                        new_first = raw_ts
-                    else:
-                        new_open = existing.open
-                        new_first = first_ts
-                    if raw_ts >= last_ts:
-                        new_close = price
-                        new_last = raw_ts
-                    else:
-                        new_close = existing.close
-                        new_last = last_ts
-                    updated_candidate = {
-                        "time": existing.time,
-                        "open": new_open,
-                        "high": max(existing.high, price),
-                        "low": min(existing.low, price),
-                        "close": new_close,
-                        "volume": existing.volume + volume,
-                        "is_closed": False,
-                    }
-                    upd_res = validate_ohlcv_bar(
-                        updated_candidate,
-                        is_closed=False,
-                        now_utc=max(eff_now, existing.time),
+                    cur_state = _PendingBarState(
+                        bar=existing,
+                        first_ts=first_ts,
+                        last_ts=last_ts,
+                        incomplete=stream_key in self._incomplete_open_bars,
                     )
-                    if not upd_res.is_valid or upd_res.bar is None:
+                    upd_bar, upd_err = self._update_pending_state(
+                        cur_state,
+                        price=price,
+                        volume=volume,
+                        raw_ts=raw_ts,
+                        eff_now=eff_now,
+                        tf=tf,
+                    )
+                    if upd_bar is None:
                         return TickProcessResult(
                             accepted=False,
-                            reason=upd_res.issue_detail or f"Invalid updated {tf} bar",
+                            reason=upd_err,
                             events=(),
                         )
-                    self._open_bars[stream_key] = upd_res.bar
-                    self._open_bar_ts_bounds[stream_key] = (new_first, new_last)
+                    self._open_bars[stream_key] = upd_bar
+                    self._open_bar_ts_bounds[stream_key] = (
+                        cur_state.first_ts,
+                        cur_state.last_ts,
+                    )
                     emitted.append(
                         AggregatedBarEvent(
                             contract_id=cid,
                             live_mode=live_mode,
                             timeframe=tf,
-                            bar=upd_res.bar,
+                            bar=upd_bar,
                             is_recovered_historical=False,
                             root_symbol=eff_root,
                         )
                     )
             else:
-                new_candidate = {
-                    "time": bucket_ts,
-                    "open": price,
-                    "high": price,
-                    "low": price,
-                    "close": price,
-                    "volume": volume,
-                    "is_closed": False,
-                }
-                new_res = validate_ohlcv_bar(
-                    new_candidate,
-                    is_closed=False,
-                    now_utc=max(eff_now, bucket_ts),
+                new_bar = self._build_new_open_bar(
+                    bucket_ts=bucket_ts,
+                    price=price,
+                    volume=volume,
+                    eff_now=eff_now,
                 )
-                if new_res.is_valid and new_res.bar is not None:
-                    self._open_bars[stream_key] = new_res.bar
+                if new_bar is not None:
+                    self._open_bars[stream_key] = new_bar
                     self._open_bar_ts_bounds[stream_key] = (raw_ts, raw_ts)
                     self._apply_pending_incomplete(stream_key, bucket_ts)
                     emitted.append(
@@ -604,7 +1175,7 @@ class BarAggregator:
                             contract_id=cid,
                             live_mode=live_mode,
                             timeframe=tf,
-                            bar=new_res.bar,
+                            bar=new_bar,
                             is_recovered_historical=False,
                             root_symbol=eff_root,
                         )
@@ -628,6 +1199,27 @@ class BarAggregator:
         eff_now = now_utc if now_utc is not None else _utc_now_sec()
         target_cid = _normalize_contract_id(contract_id) if contract_id is not None else None
         flushed: list[AggregatedBarEvent] = []
+
+        if self._late_tick_grace_sec > 0:
+            candidate_keys = list(
+                dict.fromkeys(
+                    (
+                        *self._grace_open_bars.keys(),
+                        *self._open_bars.keys(),
+                        *self._pending_future_bars.keys(),
+                    )
+                )
+            )
+            for stream_key in candidate_keys:
+                cid, lmode, _tf = stream_key
+                if target_cid is not None and cid != target_cid:
+                    continue
+                if live_mode is not None and lmode != bool(live_mode):
+                    continue
+                eff_root = self._resolve_root(cid, lmode, None)
+                due_closed, _ = self._drain_due_grace_bars(stream_key, eff_now, eff_root)
+                flushed.extend(due_closed)
+            return flushed
 
         for stream_key in list(self._open_bars):
             cid, lmode, tf = stream_key
@@ -685,6 +1277,8 @@ class BarAggregator:
         eff_now = now_utc if now_utc is not None else _utc_now_sec()
         eff_root = self._resolve_root(cid, eff_live, root_symbol)
         stream_key = (cid, eff_live, tf)
+        self._grace_open_bars.pop(stream_key, None)
+        self._pending_future_bars.pop(stream_key, None)
 
         closed_by_time: dict[int, OHLCVBar] = {}
         for bar in historical_bars:
@@ -871,6 +1465,8 @@ class BarAggregator:
         eff_now = now_utc if now_utc is not None else _utc_now_sec()
         eff_root = self._resolve_root(cid, eff_live, root_symbol)
         stream_key = (cid, eff_live, tf)
+        self._grace_open_bars.pop(stream_key, None)
+        self._pending_future_bars.pop(stream_key, None)
 
         prev_closed = self._last_closed_times.get(stream_key)
         pre_open = self._open_bars.get(stream_key)
@@ -906,6 +1502,14 @@ class BarAggregator:
             }
             if key_1m in self._incomplete_open_bars and open_1m_cur is not None:
                 htf_incomplete_buckets.add(bucket_open_utc(open_1m_cur.time, tf))
+            grace_1m_cur = self._grace_open_bars.get(key_1m)
+            if grace_1m_cur is not None and grace_1m_cur.incomplete:
+                htf_incomplete_buckets.add(bucket_open_utc(grace_1m_cur.bar.time, tf))
+            future_1m_cur = self._pending_future_bars.get(key_1m)
+            if future_1m_cur:
+                for f_state in future_1m_cur.values():
+                    if f_state.incomplete:
+                        htf_incomplete_buckets.add(bucket_open_utc(f_state.bar.time, tf))
             if mark_open_incomplete:
                 htf_incomplete_buckets.add(current_htf_open)
             for htf_bucket in htf_incomplete_buckets:
@@ -1067,11 +1671,22 @@ class BarAggregator:
                 latest_open_bar = val.bar
                 m1_key = (cid, eff_live, "1m")
                 m1_pending_incomplete = self._incomplete_open_buckets.get(m1_key) or set()
+                grace_1m_cur = self._grace_open_bars.get(m1_key)
+                future_1m_cur = self._pending_future_bars.get(m1_key) or {}
                 open_1m_incomplete = (
                     (
                         open_1m_bar is not None
                         and any(b.time == open_1m_bar.time for b in members)
                         and m1_key in self._incomplete_open_bars
+                    )
+                    or (
+                        grace_1m_cur is not None
+                        and grace_1m_cur.incomplete
+                        and htf_open <= grace_1m_cur.bar.time < htf_end
+                    )
+                    or any(
+                        f_state.incomplete and htf_open <= f_state.bar.time < htf_end
+                        for f_state in future_1m_cur.values()
                     )
                     or any(
                         htf_open <= pending_1m < htf_end
