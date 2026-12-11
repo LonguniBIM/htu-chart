@@ -1552,7 +1552,7 @@ def test_g4_regressions_corrupt_budget_cooldown_inflight_and_forged_report(tmp_p
             "state": "IN_FLIGHT",
             "owner_token": "active-owner",
             "eval_key_sha256": ek_in,
-            "lease_expires_at_mono": 999.0,
+            "lease_expires_at_mono": 130.0,
         },
     )
     sum_sib = sg4.run_g4_observer(
@@ -1782,3 +1782,144 @@ def test_g4_round2_regressions_schema_decisions_budget_monotonic_loss_and_census
     loss_summary = sgr.aggregate_g4_telemetry_loss(state_b / sg4.TELEMETRY_LOSS_G4_FILENAME)
     assert loss_summary["dedup_entries"] == 1
     assert loss_summary["by_reason"] == {"observation_write_failed": 1}
+
+
+def test_g4_round3_regressions_bucket_counters_reboot_lease_nondict_decision_and_roster_census(
+    tmp_path: Path,
+) -> None:
+    policy_path = _write_json(
+        tmp_path / "g4-real-policy.json",
+        _base_policy_dict(mode="advisory_with_fallback", outbound="redacted_g4_allowed"),
+    )
+    policy, policy_sha = sg4.load_g4_policy(policy_path)
+    state_r3 = tmp_path / "state_r3"
+    state_r3.mkdir(parents=True, exist_ok=True)
+    scope = sg4.compute_billing_account_scope("123456789012", policy.deployment_binding_id)
+    budget = sg4.G4BudgetLedger(
+        state_dir=state_r3,
+        billing_account_scope=scope,
+        utc_clock=lambda: 1797000000.0,
+    )
+
+    # G4-C02 / G4P2-01: Existing day bucket missing required counter key or negative value fails closed
+    budget.ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "days": {"2026-12-11": {}},
+                "attempts": {},
+                "roots": {},
+                "debits": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_m, _, r_m = budget.try_atomic_debit(
+        policy=policy,
+        attempt_key="a1",
+        root_key="r1",
+        eval_key_sha256="a" * 64,
+        outbound_payload_sha256="b" * 64,
+        policy_sha256=policy_sha,
+        projected_bytes=100,
+    )
+    assert not ok_m and r_m == "budget_ledger_unavailable_or_corrupt"
+
+    budget.ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "days": {"2026-12-11": {"calls": -1, "projected_bytes": 0, "estimated_spend_usd": 0.0}},
+                "attempts": {},
+                "roots": {},
+                "debits": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_neg, _, r_neg = budget.try_atomic_debit(
+        policy=policy,
+        attempt_key="a1",
+        root_key="r1",
+        eval_key_sha256="a" * 64,
+        outbound_payload_sha256="b" * 64,
+        policy_sha256=policy_sha,
+        projected_bytes=100,
+    )
+    assert not ok_neg and r_neg == "budget_ledger_unavailable_or_corrupt"
+
+    # G4P2-02: Pre-reboot monotonic lease (864030.0 vs post-reboot mono=5.0) expires cleanly
+    res_reboot = _write_json(
+        tmp_path / "res_reboot.json",
+        {
+            "state": "IN_FLIGHT",
+            "owner_token": "ot-old-boot",
+            "eval_key_sha256": "e" * 64,
+            "lease_expires_at_mono": 864030.0,
+            "lease_expires_at_ts": 1000.0,
+        },
+    )
+    rec_rb = sg4.reconcile_reservation(
+        reservation_path=res_reboot,
+        reservation_lock_path=tmp_path / "res_reboot.lock",
+        embargo_path=tmp_path / "emb_reboot.json",
+        expected_eval_key_sha256="e" * 64,
+        mono_clock=lambda: 5.0,
+        utc_clock=lambda: 2000.0,
+    )
+    assert rec_rb.reservation_state == "AMBIGUOUS_SEND_CRASHED"
+
+    # G4P2-03 / G4-C05: Non-dict g4_triage_decision.json returns SKIPPED_LATE_OR_STALE_DECISION (no AttributeError)
+    fx_nd = _build_real_attempt_fixture(tmp_path / "nondict_dec")
+    (fx_nd["out_dir"] / "g4_triage_decision.json").write_text("[]", encoding="utf-8")
+    summary_nd = sg4.run_g4_observer(
+        repo_root=REPO_ROOT,
+        policy_path=policy_path,
+        rubric_path=RUBRIC_PATH,
+        state_dir=state_r3,
+        review_path=fx_nd["review_path"],
+        ledger_path=fx_nd["ledger_path"],
+        tracker_path=fx_nd["tracker_path"],
+        readiness_path=fx_nd["readiness_path"],
+        mono_clock=lambda: 100.0,
+        utc_clock=lambda: 1797000010.0,
+        env={"GEMINI_API_KEY": "k"},
+    )
+    assert summary_nd["status_counts"] == {"SKIPPED_LATE_OR_STALE_DECISION": 1}
+
+    # G4-C04: Report reconstructs MISSING_NEVER_OBSERVED from committed decision roster
+    fake_repo = tmp_path / "repo_roster"
+    att_dir = fake_repo / "harness" / "runs" / "att1"
+    _write_json(
+        att_dir / "g4_triage_decision.json",
+        {
+            "canonical_attempt_key": "k" * 64,
+            "root_task_id": "ROOT-R3",
+            "eligible_finding_roster": [
+                {"finding_id": "F-01", "canonical_finding_key": '["F-01"]'},
+                {"finding_id": "F-02", "canonical_finding_key": '["F-02"]'},
+            ],
+        },
+    )
+    _write_json(
+        att_dir / "observations" / "semantic_gate_g4_obs.F-01.json",
+        {
+            "canonical_attempt_key": "k" * 64,
+            "root_task_id": "ROOT-R3",
+            "finding_id": "F-01",
+            "provenance": "real_g4_structured_only",
+            "exposure_cohort": "visibility_unverified",
+            "policy_sha256": policy_sha,
+            "g4_criteria_sha256": sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+            "projection_version": policy.projection_version,
+            "status": "LIVE_EVALUATED",
+        },
+    )
+    rep = sgr.generate_g4_shadow_report(
+        repo_root=fake_repo,
+        state_dir=state_r3,
+        g4_policy_path=policy_path,
+        g4_eval_path=G4_EVAL_PATH,
+    )
+    # 1 observed + 1 reconstructed MISSING_NEVER_OBSERVED = 2 visibility_unverified records
+    assert rep["reconciled_census"]["visibility_unverified_count"] == 2

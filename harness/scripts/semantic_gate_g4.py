@@ -1787,23 +1787,34 @@ class G4BudgetLedger:
                     day_bucket = data["days"][day_key]
                     if not isinstance(day_bucket, dict):
                         raise ValueError(f"Budget ledger days[{day_key!r}] must be a JSON object.")
+                    for req_k in ("calls", "projected_bytes", "estimated_spend_usd"):
+                        if req_k not in day_bucket:
+                            raise ValueError(f"Budget ledger days[{day_key!r}] missing '{req_k}'.")
+                    raw_d_calls = day_bucket["calls"]
+                    raw_d_bytes = day_bucket["projected_bytes"]
+                    raw_d_spend = day_bucket["estimated_spend_usd"]
                 else:
                     day_bucket = {"calls": 0, "projected_bytes": 0, "estimated_spend_usd": 0.0}
                     data["days"][day_key] = day_bucket
+                    raw_d_calls = 0
+                    raw_d_bytes = 0
+                    raw_d_spend = 0.0
 
                 raw_att = data["attempts"].get(attempt_key, 0)
                 raw_root = data["roots"].get(root_key, 0)
-                raw_d_calls = day_bucket.get("calls", 0)
-                raw_d_bytes = day_bucket.get("projected_bytes", 0)
-                raw_d_spend = day_bucket.get("estimated_spend_usd", 0.0)
                 if (
                     type(raw_att) is not int
+                    or raw_att < 0
                     or type(raw_root) is not int
+                    or raw_root < 0
                     or type(raw_d_calls) is not int
+                    or raw_d_calls < 0
                     or type(raw_d_bytes) is not int
+                    or raw_d_bytes < 0
                     or not sg._is_finite_number(raw_d_spend)
+                    or float(raw_d_spend) < 0.0
                 ):
-                    raise ValueError("Budget ledger counter has invalid type.")
+                    raise ValueError("Budget ledger counter has invalid type or negative value.")
                 attempt_calls = raw_att
                 root_calls = raw_root
                 day_calls = raw_d_calls
@@ -2424,8 +2435,13 @@ def reconcile_reservation(
             lease_mono = res.get("lease_expires_at_mono")
             lease_ts = res.get("lease_expires_at_ts")
             if sg._is_finite_number(lease_mono):
-                # Pure monotonic authority: never let a UTC clock jump expire an active monotonic lease
-                expired = mclock() >= float(lease_mono)
+                now_m = mclock()
+                # Detect pre-reboot monotonic timestamp (impossible > 300s future delta on same boot)
+                if (float(lease_mono) - now_m) > 300.0:
+                    expired = True
+                else:
+                    # Same boot: monotonic clock is sole authority (immune to forward UTC jumps)
+                    expired = now_m >= float(lease_mono)
             elif sg._is_finite_number(lease_ts):
                 expired = uclock() >= float(lease_ts)
             else:
@@ -2850,7 +2866,8 @@ def run_g4_observer(
     resolved_state_dir = sg.resolve_state_dir(state_dir)
 
     t_observer_start_mono = mclock()
-    observer_started_iso = sg.utc_now_iso(uclock())
+    observer_started_ts = uclock()
+    observer_started_iso = sg.utc_now_iso(observer_started_ts)
 
     policy, policy_sha256 = load_g4_policy(policy_path)
     _rubric, rubric_sha256 = load_g4_rubric(rubric_path)
@@ -2965,20 +2982,33 @@ def run_g4_observer(
         if not decision_path.is_file():
             _bump("SKIPPED_NO_COMMITTED_DECISION")
             return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}
+        decision_mtime_late = False
+        if utc_clock is None:
+            try:
+                if decision_path.stat().st_mtime > observer_started_ts:
+                    decision_mtime_late = True
+            except OSError:
+                decision_mtime_late = True
         try:
             decision_data = json.loads(decision_path.read_text(encoding="utf-8"))
         except Exception:
             _bump("SKIPPED_NO_COMMITTED_DECISION")
             return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}
+        if not isinstance(decision_data, dict):
+            _bump("SKIPPED_LATE_OR_STALE_DECISION")
+            return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}
         coord_decisions = decision_data.get("coordinator_decisions")
+        committed_iso = decision_data.get("committed_at_utc")
         if (
-            not isinstance(decision_data, dict)
+            decision_mtime_late
+            or not isinstance(committed_iso, str)
+            or not committed_iso.strip()
+            or committed_iso > observer_started_iso
             or decision_data.get("canonical_attempt_key") != canonical_attempt_key
             or decision_data.get("consolidated_review_sha256") != ctx.consolidated_review_sha256
             or decision_data.get("readiness_sha256") != ctx.readiness_sha256
             or decision_data.get("actual_packet_sha256") != ctx.actual_packet_sha256
             or decision_data.get("exact_packet_epoch") != ctx.exact_packet_epoch
-            or str(decision_data.get("committed_at_utc", "")) > observer_started_iso
             or not isinstance(coord_decisions, dict)
             or any(
                 not _is_valid_coordinator_decision_value(coord_decisions.get(item["finding_id"]))
@@ -3124,15 +3154,19 @@ def run_g4_observer(
 
         # Reconcile existing reservation / replay
         lock_to = min(2.0, max(0.0, (t_observer_mono_deadline - mclock()) - 5.0))
-        existing = reconcile_reservation(
-            reservation_path=res_path,
-            reservation_lock_path=res_lock,
-            embargo_path=embargo_path,
-            expected_eval_key_sha256=eval_key,
-            mono_clock=mclock,
-            utc_clock=uclock,
-            lock_timeout_sec=lock_to,
-        )
+        try:
+            existing = reconcile_reservation(
+                reservation_path=res_path,
+                reservation_lock_path=res_lock,
+                embargo_path=embargo_path,
+                expected_eval_key_sha256=eval_key,
+                mono_clock=mclock,
+                utc_clock=uclock,
+                lock_timeout_sec=lock_to,
+            )
+        except G4LockTimeoutError:
+            _bump("SKIPPED_OBSERVER_BUDGET")
+            continue
         if existing.reservation_state != "NONE":
             _bump(existing.status_code)
             # Active sibling owner is still running: never write a duplicate observation

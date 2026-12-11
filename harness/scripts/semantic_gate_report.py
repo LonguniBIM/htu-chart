@@ -799,6 +799,7 @@ def generate_g4_shadow_report(
     policy, policy_sha256 = sg4.load_g4_policy(resolved_policy_path)
 
     observations: list[dict[str, Any]] = []
+    observed_keys: set[tuple[str, str]] = set()
     cohort_counts: dict[str, int] = {}
     provenance_counts: dict[str, int] = {}
     if runs_dir.is_dir():
@@ -814,11 +815,51 @@ def generate_g4_shadow_report(
             cohort_counts[cohort] = cohort_counts.get(cohort, 0) + 1
             provenance_counts[prov] = provenance_counts.get(prov, 0) + 1
             observations.append(obs)
+            att_k = str(obs.get("canonical_attempt_key") or "").strip()
+            fid = str(obs.get("finding_id") or "").strip()
+            if att_k and fid:
+                observed_keys.add((att_k, fid))
+
+    # Reconstruct MISSING_NEVER_OBSERVED findings from committed g4_triage_decision.json rosters
+    reconciled_records: list[dict[str, Any]] = list(observations)
+    missing_reconstructed_count = 0
+    if runs_dir.is_dir():
+        for dec_path in sorted(runs_dir.rglob("g4_triage_decision.json")):
+            try:
+                dec = json.loads(dec_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(dec, dict):
+                continue
+            att_k = str(dec.get("canonical_attempt_key") or "").strip()
+            roster = dec.get("eligible_finding_roster")
+            if not att_k or not isinstance(roster, list):
+                continue
+            for item in roster:
+                if not isinstance(item, dict):
+                    continue
+                fid = str(item.get("finding_id") or "").strip()
+                if not fid or (att_k, fid) in observed_keys:
+                    continue
+                missing_reconstructed_count += 1
+                reconciled_records.append(
+                    {
+                        "canonical_attempt_key": att_k,
+                        "root_task_id": dec.get("root_task_id"),
+                        "finding_id": fid,
+                        "provenance": "real_g4_structured_only",
+                        "exposure_cohort": "visibility_unverified",
+                        "policy_sha256": policy_sha256,
+                        "g4_criteria_sha256": sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+                        "projection_version": policy.projection_version,
+                        "status": "MISSING_NEVER_OBSERVED",
+                    }
+                )
 
     # Phase 1 real-shadow runs have no offline-key label-freeze attestation:
     # force independence_attested=False so Phase 1 reports never emit PROMOTION_ELIGIBLE.
     census = compute_g4_reconciled_census_and_verdict(
-        records=observations,
+        records=reconciled_records,
         target_policy_sha256=policy_sha256,
         target_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
         target_projection_version=policy.projection_version,
