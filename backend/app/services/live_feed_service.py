@@ -308,7 +308,7 @@ class ContractFeedRuntime:
     pending_recovery_ticks: list[SignalRTickEvent] = field(default_factory=list)
     replayed_tick_tfs: dict[int, set[str]] = field(default_factory=dict)
     write_owner_mode: WriteOwnerMode = "LIVE"
-    active_owner_gen: int = 0
+    active_owner_gen: tuple[int, int] = (0, 0)
     active_writers: dict[tuple[int, int], set[str]] = field(default_factory=dict)
     affected_intervals: dict[str, set[tuple[int, int]]] = field(default_factory=dict)
     corrupt_commit_pending: bool = False
@@ -1001,11 +1001,13 @@ class LiveFeedService:
         key: StorageDatasetKey,
         interval_start: int,
         interval_end: int,
+        *,
+        global_gen: int = 0,
+        contract_gen: int = 0,
     ) -> str:
-        mode = "live" if key.live_mode else "sim"
         return (
-            f"{key.provider}|{mode}|{key.contract_id}|{key.timeframe}"
-            f"|{int(interval_start)}|{int(interval_end)}"
+            f"{key.provider}|{int(bool(key.live_mode))}|{key.contract_id}|{key.timeframe}"
+            f"|{int(interval_start)}|{int(interval_end)}|{int(global_gen)}:{int(contract_gen)}"
         )
 
     def _has_journal_entries_for_contract(self, contract_id: str, live_mode: bool) -> bool:
@@ -1094,16 +1096,32 @@ class LiveFeedService:
         self._journal_entries = {k: dict(v) for k, v in entries.items()}
         self._journal_unreadable = False
 
+    def _journal_delete_if_empty_or_write_locked(
+        self, remaining: Mapping[str, dict[str, Any]]
+    ) -> None:
+        if not remaining:
+            with contextlib.suppress(OSError):
+                if self._journal_path.exists():
+                    self._journal_path.unlink()
+            self._journal_entries = {}
+            self._journal_unreadable = False
+            return
+        self._journal_write_atomic_locked(remaining)
+
     async def _journal_merge_entries(
         self,
         key: StorageDatasetKey,
         intervals: Sequence[tuple[int, int]],
         *,
         root_symbol: str | None = None,
+        global_gen: int | None = None,
+        contract_gen: int | None = None,
     ) -> list[str]:
         valid = [(int(s), int(e)) for s, e in intervals if int(e) > int(s)]
         if not valid:
             return []
+        eff_global_gen = self._generation if global_gen is None else int(global_gen)
+        eff_contract_gen = 0 if contract_gen is None else int(contract_gen)
         async with self._journal_lock:
             with self._journal_io_lock:
                 if (
@@ -1122,7 +1140,13 @@ class LiveFeedService:
                 now_ts = self._clock()
                 added_ids: list[str] = []
                 for s_ts, e_ts in valid:
-                    eid = self._journal_entry_id(key, s_ts, e_ts)
+                    eid = self._journal_entry_id(
+                        key,
+                        s_ts,
+                        e_ts,
+                        global_gen=eff_global_gen,
+                        contract_gen=eff_contract_gen,
+                    )
                     merged[eid] = {
                         "provider": key.provider,
                         "contract_id": key.contract_id,
@@ -1131,6 +1155,8 @@ class LiveFeedService:
                         "interval_start": s_ts,
                         "interval_end": e_ts,
                         "root_symbol": root_symbol,
+                        "global_gen": eff_global_gen,
+                        "contract_gen": eff_contract_gen,
                         "created_at_utc": now_ts,
                     }
                     added_ids.append(eid)
@@ -1159,7 +1185,7 @@ class LiveFeedService:
                 remaining = {k: dict(v) for k, v in self._journal_entries.items() if k not in ids}
                 if len(remaining) == len(self._journal_entries):
                     return
-                self._journal_write_atomic_locked(remaining)
+                self._journal_delete_if_empty_or_write_locked(remaining)
 
     async def _journal_retire_resolved_for_stream(
         self,
@@ -1197,7 +1223,7 @@ class LiveFeedService:
                 remaining = {
                     k: dict(v) for k, v in self._journal_entries.items() if k not in set(to_retire)
                 }
-                self._journal_write_atomic_locked(remaining)
+                self._journal_delete_if_empty_or_write_locked(remaining)
                 return len(to_retire)
 
     def _ensure_contract_recovery_queue(
@@ -1239,7 +1265,7 @@ class LiveFeedService:
         target_gen_pair: tuple[int, int],
     ) -> bool:
         for gen_pair, writers in c_state.active_writers.items():
-            if writers and gen_pair != target_gen_pair:
+            if writers and gen_pair < target_gen_pair:
                 return True
         return False
 
@@ -1267,6 +1293,7 @@ class LiveFeedService:
                 bar_evt.bar.time, bar_evt.timeframe, root_symbol=c_state.root_symbol
             )
             self._record_interval_affected(c_state, bar_evt.timeframe, bar_evt.bar.time, bar_end)
+            self._record_gap_bucket(c_state, bar_evt.timeframe, bar_evt.bar.time)
 
     async def _drain_contract_writers_before_takeover(
         self,
@@ -1280,7 +1307,7 @@ class LiveFeedService:
         )
         if not self._has_prior_writers(c_state, target_gen_pair):
             c_state.write_owner_mode = "RECOVERY_OWNED"
-            c_state.active_owner_gen = target_gen_pair[1]
+            c_state.active_owner_gen = target_gen_pair
             return True
         c_state.write_owner_mode = "DRAINING_OLD"
         if c_state.writers_changed_event is None:
@@ -1304,7 +1331,7 @@ class LiveFeedService:
                     c_state.write_owner_mode = "DRAINING_OLD"
                     return False
         c_state.write_owner_mode = "RECOVERY_OWNED"
-        c_state.active_owner_gen = target_gen_pair[1]
+        c_state.active_owner_gen = target_gen_pair
         return True
 
     def _marker_is_clean(self) -> tuple[bool, bool]:
@@ -1374,6 +1401,12 @@ class LiveFeedService:
         watermarks = await self._sqlite.list_watermarks()
         existing_fences = await self._sqlite.get_startup_pending_fences()
         parquet_keys = self._discover_parquet_streams()
+
+        if journal_unreadable:
+            self._storage_unhealthy = True
+            self._parquet_mutations_blocked = True
+            self._dirty_startup_active = True
+            self._last_error = "close_intent_journal.json is unreadable or corrupt"
 
         dirty_state = (not marker_valid) or journal_unreadable or bool(entries)
         has_any_prior_data = (
@@ -1449,11 +1482,12 @@ class LiveFeedService:
                             tf,
                         )
                         streams.setdefault(rkey, c_state.root_symbol)
-        streams = {
-            k: v
-            for k, v in streams.items()
-            if k.timeframe in reconcilable_tfs or k in journal_keys
-        }
+        if not journal_unreadable:
+            streams = {
+                k: v
+                for k, v in streams.items()
+                if k.timeframe in reconcilable_tfs or k in journal_keys
+            }
 
         existing_by_key: dict[StorageDatasetKey, set[tuple[int, int, str]]] = {}
         for fence in existing_fences:
@@ -1631,8 +1665,12 @@ class LiveFeedService:
     async def _can_release_contract_to_live(
         self,
         c_state: ContractFeedRuntime,
+        *,
+        eff_now: int | None = None,
     ) -> bool:
         if self._storage_unhealthy or self._parquet_mutations_blocked:
+            return False
+        if self._has_prior_writers(c_state, c_state.active_owner_gen):
             return False
         if self._has_journal_entries_for_contract(c_state.contract_id, c_state.live_mode):
             return False
@@ -1642,14 +1680,48 @@ class LiveFeedService:
         )
         if fences:
             return False
-        for tf in self._recovery_timeframes:
+        now_ts = self._clock() if eff_now is None else int(eff_now)
+        closed_1m_end = latest_closed_bucket_end_utc(
+            now_ts, "1m", root_symbol=c_state.root_symbol
+        )
+        cov_by_tf: dict[str, list[CoverageInterval]] = {}
+        tfs_to_check = tuple(
+            dict.fromkeys([*self._recovery_timeframes, *c_state.affected_intervals.keys()])
+        )
+        for tf in tfs_to_check:
             try:
                 key = StorageDatasetKey("topstepx", c_state.live_mode, c_state.contract_id, tf)
             except ValueError:
                 continue
             cov_rows = await self._sqlite.get_coverage_intervals(key)
-            if any(row.status == "CORRUPTED" for row in cov_rows):
+            cov_by_tf[tf] = cov_rows
+            if any(
+                row.status == "CORRUPTED" or int(getattr(row, "quarantined_count", 0) or 0) > 0
+                for row in cov_rows
+            ):
                 return False
+        for tf, spans in c_state.affected_intervals.items():
+            if not spans:
+                continue
+            cov_rows = cov_by_tf.get(tf)
+            if cov_rows is None:
+                continue
+            allowed_spans: list[tuple[int, int]] = []
+            for row in cov_rows:
+                if row.start_ts >= row.end_ts:
+                    continue
+                if row.status == "COMPLETE":
+                    allowed_spans.append((row.start_ts, row.end_ts))
+                elif (
+                    row.status == "PROVIDER_GAP"
+                    and not row.truncated
+                    and row.end_ts <= closed_1m_end - 900
+                ):
+                    allowed_spans.append((row.start_ts, row.end_ts))
+            coalesced_allowed = _coalesce_spans(allowed_spans)
+            for a_start, a_end in spans:
+                if _subtract_spans([(a_start, a_end)], coalesced_allowed):
+                    return False
         return True
 
     def _apply_explicit_contracts_locked(
@@ -2916,6 +2988,7 @@ class LiveFeedService:
 
             if (
                 c_state.corrupt_commit_pending
+                or c_state.write_owner_mode != "LIVE"
                 or c_state.state == "RECOVERING"
                 or (self._hub.is_connected and c_state.state == "DISCONNECTED")
             ):
@@ -3020,6 +3093,63 @@ class LiveFeedService:
         c_state.unhealed_gap_starts.pop(tf, None)
         return False
 
+    async def _persist_contract_overflow_corrupted_and_journal(
+        self,
+        c_state: ContractFeedRuntime,
+        intervals: Sequence[tuple[str, int, int]],
+        *,
+        global_gen: int,
+        contract_gen: int,
+    ) -> None:
+        for tf, b_start, b_end in intervals:
+            key = StorageDatasetKey("topstepx", c_state.live_mode, c_state.contract_id, tf)
+            journal_ok = False
+            sqlite_ok = False
+            try:
+                await self._journal_merge_entries(
+                    key,
+                    [(b_start, b_end)],
+                    root_symbol=c_state.root_symbol,
+                    global_gen=global_gen,
+                    contract_gen=contract_gen,
+                )
+                journal_ok = True
+            except Exception as j_exc:
+                logger.warning(
+                    "Overflow journal merge failed for %s (%s): %s",
+                    c_state.contract_id,
+                    tf,
+                    self._redact(str(j_exc) or type(j_exc).__name__),
+                )
+            try:
+                await self._record_coverage_locked(
+                    key,
+                    b_start,
+                    b_end,
+                    status="CORRUPTED",
+                    expected_gen=None,
+                    quarantined_count=1,
+                )
+                sqlite_ok = True
+            except Exception as sql_exc:
+                logger.error(
+                    "Overflow SQLite CORRUPTED write failed for %s (%s): %s",
+                    c_state.contract_id,
+                    tf,
+                    self._redact(str(sql_exc) or type(sql_exc).__name__),
+                )
+            if not sqlite_ok:
+                self._storage_unhealthy = True
+                self._parquet_mutations_blocked = True
+                self._last_error = "Overflow durable SQLite CORRUPTED write failed"
+                c_state.last_error = self._last_error
+                c_state.state = "DEGRADED"
+                self._recompute_aggregate_state()
+                self._broadcast_status()
+            elif not journal_ok:
+                self._storage_unhealthy = True
+                self._parquet_mutations_blocked = True
+
     def _record_contract_recovery_overflow(
         self,
         c_state: ContractFeedRuntime,
@@ -3030,13 +3160,41 @@ class LiveFeedService:
         self._queue_overflow_count += 1
         c_state.local_overflowed = True
         c_state.unresolved_gaps += 1
+        ref_now = eff_now if eff_now is not None else self._clock()
+        eff_ts = ref_now
+        ts_hint = tick.timestamp_utc_sec if tick is not None else None
+        if ts_hint is not None:
+            raw_ts = float(ts_hint)
+            if math.isfinite(raw_ts):
+                floor_ts = math.floor(raw_ts)
+                if DEFAULT_MIN_BAR_TIMESTAMP <= floor_ts <= ref_now + DEFAULT_MAX_FUTURE_SKEW_SEC:
+                    eff_ts = floor_ts
+        overflow_intervals: list[tuple[str, int, int]] = []
+        for gap_tf in self._gap_target_timeframes():
+            b_start, b_end = bucket_bounds(eff_ts, gap_tf, root_symbol=c_state.root_symbol)
+            self._record_interval_affected(c_state, gap_tf, b_start, b_end)
+            overflow_intervals.append((gap_tf, b_start, b_end))
         self._mark_overflow_bucket_gap(
             c_state,
             contract_id=tick.contract_id if tick is not None else None,
             live_mode=tick.live_mode if tick is not None else None,
-            ts_hint=tick.timestamp_utc_sec if tick is not None else None,
+            ts_hint=ts_hint,
             eff_now=eff_now,
         )
+        if overflow_intervals:
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop()
+                task = asyncio.create_task(
+                    self._persist_contract_overflow_corrupted_and_journal(
+                        c_state,
+                        tuple(overflow_intervals),
+                        global_gen=self._generation,
+                        contract_gen=c_state.generation,
+                    ),
+                    name=f"live_recovery_overflow_corrupt_{c_state.contract_id}",
+                )
+                self._corrupt_commit_tasks.add(task)
+                task.add_done_callback(self._on_corrupt_commit_task_done)
 
     def _record_recovery_overflow(
         self,
@@ -3507,7 +3665,7 @@ class LiveFeedService:
                 self._live_pending_open.pop(skey, None)
         self._clear_stream_hold_state(c_state.contract_id, c_state.live_mode)
         c_state.generation += 1
-        c_state.active_owner_gen = c_state.generation
+        c_state.active_owner_gen = (self._generation, c_state.generation)
         if self._has_prior_writers(c_state, (self._generation, c_state.generation)):
             c_state.write_owner_mode = "DRAINING_OLD"
         if (
@@ -3827,8 +3985,20 @@ class LiveFeedService:
         expected_gen: int | None,
         c_state: ContractFeedRuntime | None = None,
         expected_contract_gen: int | None = None,
-        owner_gen: int | None = None,
+        owner_gen_pair: tuple[int, int] | None = None,
     ) -> Callable[[], bool]:
+        target_gen_pair = (
+            owner_gen_pair
+            if owner_gen_pair is not None
+            else (
+                (expected_gen, expected_contract_gen)
+                if c_state is not None
+                and expected_gen is not None
+                and expected_contract_gen is not None
+                else None
+            )
+        )
+
         def _guard() -> bool:
             if self._parquet_mutations_blocked:
                 return False
@@ -3840,7 +4010,10 @@ class LiveFeedService:
                     and c_state.generation != expected_contract_gen
                 ):
                     return False
-                if owner_gen is not None and c_state.active_owner_gen != owner_gen:
+                if target_gen_pair is not None and (
+                    (self._generation, c_state.generation) != target_gen_pair
+                    or c_state.active_owner_gen != target_gen_pair
+                ):
                     return False
             return True
 
@@ -3918,6 +4091,7 @@ class LiveFeedService:
         status: CoverageStatus,
         expected_gen: int | None = None,
         c_state: ContractFeedRuntime | None = None,
+        expected_contract_gen: int | None = None,
         increment_heal_seq: bool = False,
         quarantined_count: int = 0,
         truncated: bool = False,
@@ -3927,7 +4101,11 @@ class LiveFeedService:
         skip_if_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         async with self._coverage_write_lock:
-            self._ensure_generation(expected_gen)
+            self._ensure_generation(
+                expected_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
             await self._await_shielded(
                 self._sqlite.record_coverage(
                     key,
@@ -4593,8 +4771,17 @@ class LiveFeedService:
                     c_state=c_state,
                     expected_contract_gen=expected_contract_gen,
                 )
+                write_fenced = False
+
+                def _write_fence_guard() -> bool:
+                    nonlocal write_fenced
+                    if not fence_guard():
+                        write_fenced = True
+                        return False
+                    return True
+
                 guard_ctx = (
-                    self._coordinator.active_fence_guard(fence_guard)
+                    self._coordinator.active_fence_guard(_write_fence_guard)
                     if self._coordinator is not None
                     else contextlib.nullcontext()
                 )
@@ -4604,8 +4791,10 @@ class LiveFeedService:
                         closed_to_persist,
                         root_symbol=c_state.root_symbol,
                         now_utc=eff_now,
-                        fence_guard=fence_guard,
+                        fence_guard=_write_fence_guard,
                     )
+                if write_fenced or not fence_guard():
+                    raise _StaleGenerationAbort
                 self._ensure_generation(
                     expected_gen,
                     c_state=c_state,
@@ -4734,12 +4923,28 @@ class LiveFeedService:
                     c_state=c_state,
                     expected_contract_gen=expected_contract_gen,
                 )
+                delete_fenced = False
+
+                def _delete_fence_guard() -> bool:
+                    nonlocal delete_fenced
+                    if not fence_guard():
+                        delete_fenced = True
+                        return False
+                    return True
+
                 await self._parquet.delete_bars_in_ranges(
                     key,
                     qualified_non_blocking,
                     root_symbol=c_state.root_symbol,
-                    fence_guard=fence_guard,
+                    fence_guard=_delete_fence_guard,
                 )
+                if delete_fenced or not fence_guard():
+                    raise _StaleGenerationAbort
+            self._ensure_generation(
+                expected_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
             resolved_spans = _subtract_spans(
                 _coalesce_spans([*clean_spans, *qualified_non_blocking]),
                 defective_after,
@@ -4871,10 +5076,18 @@ class LiveFeedService:
         eff_now: int,
         had_1m_gap: bool,
         expected_gen: int,
+        expected_contract_gen: int | None = None,
         non_blocking_1m_gap_spans: Sequence[tuple[int, int]] = (),
         deferred_grace_flushes: list[AggregatedBarEvent] | None = None,
     ) -> bool:
-        self._ensure_generation(expected_gen)
+        def _ensure_htf_gen() -> None:
+            self._ensure_generation(
+                expected_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+
+        _ensure_htf_gen()
         key_1m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "1m")
         htf_candidates = [bucket_open_utc(backfill_start_1m, htf) for htf in higher_tfs]
         htf_candidates.extend(
@@ -4889,7 +5102,7 @@ class LiveFeedService:
             end_ts=eff_now,
             include_provisional=False,
         )
-        self._ensure_generation(expected_gen)
+        _ensure_htf_gen()
         merged_1m: dict[int, OHLCVBar] = {b.time: b for b in cached_1m}
         for evt in recon_1m.closed_bars:
             merged_1m[evt.bar.time] = evt.bar
@@ -4900,7 +5113,7 @@ class LiveFeedService:
             eff_now, "1m", root_symbol=c_state.root_symbol
         )
         cov_1m = await self._sqlite.get_coverage_intervals(key_1m)
-        self._ensure_generation(expected_gen)
+        _ensure_htf_gen()
         persisted_non_blocking_1m_spans = _persisted_non_blocking_1m_spans(
             cov_1m,
             closed_1m_end=closed_1m_end,
@@ -4918,7 +5131,7 @@ class LiveFeedService:
                 min_htf_start,
                 max(min_htf_start, closed_1m_end),
             )
-            self._ensure_generation(expected_gen)
+            _ensure_htf_gen()
             unexcused_missing = _subtract_spans(
                 missing_full, effective_non_blocking_1m_spans
             )
@@ -4930,7 +5143,7 @@ class LiveFeedService:
                     backfill_start_1m,
                     max(backfill_start_1m, closed_1m_end),
                 )
-                self._ensure_generation(expected_gen)
+                _ensure_htf_gen()
                 backfill_missing = _subtract_spans(
                     missing_backfill, effective_non_blocking_1m_spans
                 )
@@ -4944,10 +5157,10 @@ class LiveFeedService:
 
         recovered_any_closed = False
         for htf in higher_tfs:
-            self._ensure_generation(expected_gen)
+            _ensure_htf_gen()
             key_htf = StorageDatasetKey("topstepx", c_state.live_mode, cid, htf)
             wm_htf = await self._sqlite.get_watermark(key_htf)
-            self._ensure_generation(expected_gen)
+            _ensure_htf_gen()
             if wm_htf is not None:
                 _, wm_htf_end = bucket_bounds(
                     wm_htf.last_closed_bar_time, htf, root_symbol=c_state.root_symbol
@@ -5048,9 +5261,9 @@ class LiveFeedService:
                     c_state.unresolved_gaps += 1
                     c_state.last_error = safe_detail
                     self._last_error = safe_detail
-                self._ensure_generation(expected_gen)
+                _ensure_htf_gen()
                 await self._sqlite.record_quality_issues(key_htf, htf_issues)
-                self._ensure_generation(expected_gen)
+                _ensure_htf_gen()
 
             closed_htf = [evt.bar for evt in recon_htf.closed_bars]
 
@@ -5059,14 +5272,37 @@ class LiveFeedService:
                 _closed_htf: list[OHLCVBar] = closed_htf,
             ) -> None:
                 if _closed_htf:
-                    self._ensure_generation(expected_gen)
-                    await self._parquet.upsert_bars(
-                        _key_htf,
-                        _closed_htf,
-                        root_symbol=c_state.root_symbol,
-                        now_utc=eff_now,
+                    _ensure_htf_gen()
+                    fence_guard = self._make_write_fence_guard(
+                        expected_gen=expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
                     )
-                    self._ensure_generation(expected_gen)
+                    htf_fenced = False
+
+                    def _htf_fence_guard() -> bool:
+                        nonlocal htf_fenced
+                        if not fence_guard():
+                            htf_fenced = True
+                            return False
+                        return True
+
+                    guard_ctx = (
+                        self._coordinator.active_fence_guard(_htf_fence_guard)
+                        if self._coordinator is not None
+                        else contextlib.nullcontext()
+                    )
+                    with guard_ctx:
+                        await self._parquet.upsert_bars(
+                            _key_htf,
+                            _closed_htf,
+                            root_symbol=c_state.root_symbol,
+                            now_utc=eff_now,
+                            fence_guard=_htf_fence_guard,
+                        )
+                    if htf_fenced or not fence_guard():
+                        raise _StaleGenerationAbort
+                    _ensure_htf_gen()
 
             if closed_htf:
                 recovered_any_closed = True
@@ -5087,7 +5323,7 @@ class LiveFeedService:
                     key_15m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
                     keys_to_read = [key_htf, key_15m] if is_15m_aligned else [key_htf]
                     cov_batch = await self._sqlite.get_coverage_intervals_batch(keys_to_read)
-                    self._ensure_generation(expected_gen)
+                    _ensure_htf_gen()
                     cov_htf = cov_batch[key_htf]
                     defective_htf = [
                         (iv.start_ts, iv.end_ts)
@@ -5131,6 +5367,8 @@ class LiveFeedService:
                                 g_e,
                                 status="PROVIDER_GAP",
                                 expected_gen=expected_gen,
+                                c_state=c_state,
+                                expected_contract_gen=expected_contract_gen,
                                 provider_gap=True,
                                 skip_if_complete=True,
                                 skip_if_source_complete_key=(
@@ -5172,6 +5410,7 @@ class LiveFeedService:
                                 self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
                     else:
                         await _write_htf_closed()
+                    _ensure_htf_gen()
                     clean_closed_htf = [
                         b.time
                         for b in closed_htf
@@ -5230,16 +5469,21 @@ class LiveFeedService:
                             c_state.coverage_heal_seq += 1
                     else:
                         await _write_htf_closed()
+                    _ensure_htf_gen()
                     self._clear_healed_gap_buckets(c_state, htf, covered_start_utc, htf_closed_end)
                     if recon_htf.last_closed_bar_time is not None:
+                        _ensure_htf_gen()
                         updated_wm = await self._sqlite.upsert_watermark(
                             key_htf, recon_htf.last_closed_bar_time
                         )
+                        _ensure_htf_gen()
                         c_state.watermarks[htf] = updated_wm.last_closed_bar_time
             else:
                 await _write_htf_closed()
 
+            _ensure_htf_gen()
             post_cov_rows_htf = await self._sqlite.get_coverage_intervals(key_htf)
+            _ensure_htf_gen()
             defective_htf = [
                 (r.start_ts, r.end_ts)
                 for r in post_cov_rows_htf
@@ -5250,6 +5494,7 @@ class LiveFeedService:
                 defective_htf,
             )
             if resolved_htf_spans:
+                _ensure_htf_gen()
                 await self._sqlite.remove_startup_pending_fence_intervals(
                     key_htf,
                     resolved_htf_spans,
@@ -5260,7 +5505,7 @@ class LiveFeedService:
                 await self._journal_retire_resolved_for_stream(key_htf, resolved_htf_spans)
 
             for closed_evt in recon_htf.closed_bars:
-                self._ensure_generation(expected_gen)
+                _ensure_htf_gen()
                 self._recovered_historical_count += 1
                 await self._emit_signal(closed_evt, "RECOVERED_HISTORICAL")
 
@@ -5895,6 +6140,8 @@ class LiveFeedService:
             t.cancel()
         if prior_tasks:
             await asyncio.gather(*prior_tasks, return_exceptions=True)
+        while pending_corrupt := [t for t in self._corrupt_commit_tasks if not t.done()]:
+            await asyncio.gather(*pending_corrupt, return_exceptions=True)
 
         gen_pair = (expected_global_gen, expected_contract_gen)
         drain_ok = await self._drain_contract_writers_before_takeover(c_state, gen_pair)
@@ -5976,6 +6223,7 @@ class LiveFeedService:
                             eff_now=eff_now,
                             had_1m_gap=had_gap,
                             expected_gen=expected_global_gen,
+                            expected_contract_gen=expected_contract_gen,
                             non_blocking_1m_gap_spans=non_blocking_1m_gap_spans,
                             deferred_grace_flushes=deferred_grace_flushes,
                         ):
@@ -6151,7 +6399,7 @@ class LiveFeedService:
                 c_state=c_state,
                 expected_contract_gen=expected_contract_gen,
             )
-            can_release = await self._can_release_contract_to_live(c_state)
+            can_release = await self._can_release_contract_to_live(c_state, eff_now=eff_now)
             has_dirty_fence = (
                 False
                 if can_release
@@ -6318,6 +6566,7 @@ class LiveFeedService:
                                 eff_now=eff_now,
                                 had_1m_gap=had_gap,
                                 expected_gen=recovery_gen,
+                                expected_contract_gen=c_state.generation,
                                 non_blocking_1m_gap_spans=non_blocking_1m_gap_spans,
                                 deferred_grace_flushes=deferred_grace_flushes,
                             ):
@@ -6478,7 +6727,9 @@ class LiveFeedService:
                             c_state.state = "DISCONNECTED"
                             c_state.write_owner_mode = "LIVE"
                             continue
-                        can_release = await self._can_release_contract_to_live(c_state)
+                        can_release = await self._can_release_contract_to_live(
+                            c_state, eff_now=eff_now
+                        )
                         has_dirty_fence = (
                             False
                             if can_release
@@ -7641,7 +7892,7 @@ class LiveFeedService:
                 if (
                     item.gen != self._generation
                     or item.contract_gen != c_state.generation
-                    or c_state.active_owner_gen != item.contract_gen
+                    or c_state.active_owner_gen != (item.gen, item.contract_gen)
                 ):
                     continue
                 batch: list[AggregatedBarEvent] = [item.bar_evt]
@@ -7934,6 +8185,12 @@ class LiveFeedService:
             key,
             [(bar_evt.bar.time, bar_end)],
             root_symbol=bar_evt.root_symbol,
+            global_gen=expected_gen if expected_gen is not None else self._generation,
+            contract_gen=(
+                expected_contract_gen
+                if expected_contract_gen is not None
+                else (ev_c_state.generation if ev_c_state is not None else 0)
+            ),
         )
         self._ensure_generation(
             expected_gen,
@@ -7954,10 +8211,18 @@ class LiveFeedService:
                 expected_gen=expected_gen,
                 c_state=ev_c_state,
                 expected_contract_gen=expected_contract_gen,
-                owner_gen=expected_contract_gen,
             )
+            persist_fenced = False
+
+            def _persist_fence_guard() -> bool:
+                nonlocal persist_fenced
+                if not fence_guard():
+                    persist_fenced = True
+                    return False
+                return True
+
             guard_ctx = (
-                self._coordinator.active_fence_guard(fence_guard)
+                self._coordinator.active_fence_guard(_persist_fence_guard)
                 if self._coordinator is not None
                 else contextlib.nullcontext()
             )
@@ -7968,8 +8233,10 @@ class LiveFeedService:
                     root_symbol=bar_evt.root_symbol,
                     now_utc=now_utc,
                     preserve_existing_closed=True,
-                    fence_guard=fence_guard,
+                    fence_guard=_persist_fence_guard,
                 )
+            if persist_fenced or not fence_guard():
+                raise _StaleGenerationAbort
             self._ensure_generation(
                 expected_gen,
                 c_state=ev_c_state,
@@ -8133,7 +8400,16 @@ class LiveFeedService:
             )
             group_contracts: set[tuple[str, bool]] = set()
             for effective_evt in signal_order:
-                self._ensure_generation(expected_gen)
+                sig_c_state = (
+                    c_state
+                    if c_state is not None
+                    else self._contracts.get(effective_evt.contract_id)
+                )
+                self._ensure_generation(
+                    expected_gen,
+                    c_state=sig_c_state,
+                    expected_contract_gen=expected_contract_gen,
+                )
                 skey = (
                     effective_evt.contract_id,
                     effective_evt.live_mode,
@@ -8147,14 +8423,17 @@ class LiveFeedService:
                 )
                 await self._emit_signal(effective_evt, tag)
                 if effective_evt.timeframe == "135m" and tag is None:
-                    c_state = self._contracts.get(effective_evt.contract_id)
-                    if c_state is not None and (
-                        c_state.last_135m_close_utc is None
-                        or close_end_utc > c_state.last_135m_close_utc
+                    if sig_c_state is not None and (
+                        sig_c_state.last_135m_close_utc is None
+                        or close_end_utc > sig_c_state.last_135m_close_utc
                     ):
-                        c_state.last_135m_close_utc = close_end_utc
+                        sig_c_state.last_135m_close_utc = close_end_utc
                 if broadcast and self._broadcaster is not None:
-                    self._ensure_generation(expected_gen)
+                    self._ensure_generation(
+                        expected_gen,
+                        c_state=sig_c_state,
+                        expected_contract_gen=expected_contract_gen,
+                    )
                     self._broadcaster.publish_bar(effective_evt)
                 prev_pub = published_closed_by_stream.get(skey)
                 if prev_pub is None or effective_evt.bar.time > prev_pub:
@@ -8183,7 +8462,14 @@ class LiveFeedService:
 
         # F03 invariant: provisional bars broadcast to WS only, never _emit_signal.
         for open_evt in open_events:
-            self._ensure_generation(expected_gen)
+            open_c_state = (
+                c_state if c_state is not None else self._contracts.get(open_evt.contract_id)
+            )
+            self._ensure_generation(
+                expected_gen,
+                c_state=open_c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
             if broadcast and id(open_evt) not in held_event_ids:
                 skey = (open_evt.contract_id, open_evt.live_mode, open_evt.timeframe)
                 if self._is_stream_held(skey):
@@ -8191,7 +8477,11 @@ class LiveFeedService:
                 elif self._broadcaster is not None:
                     last_closed = self._aggregator.get_last_closed_time(*skey)
                     if last_closed is None or open_evt.bar.time > last_closed:
-                        self._ensure_generation(expected_gen)
+                        self._ensure_generation(
+                            expected_gen,
+                            c_state=open_c_state,
+                            expected_contract_gen=expected_contract_gen,
+                        )
                         self._broadcaster.publish_bar(open_evt)
         if broadcast:
             self._release_ready_held_opens(

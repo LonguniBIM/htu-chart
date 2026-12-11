@@ -318,7 +318,12 @@ async def test_active_writer_drain_timeout_global_takeover_and_age_gap_rule(
                 {"raw_bars": bars, "truncated": self.truncated, "provider_gap": False},
             )()
 
-    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=0)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        late_tick_grace_sec=0,
+        signalr_recovery_queue_maxsize=1,
+    )
     sqlite = SqliteStore(tmp_path / "meta.db")
     sqlite.initialize()
     coord = _StoragePublicationCoordinator()
@@ -347,11 +352,13 @@ async def test_active_writer_drain_timeout_global_takeover_and_age_gap_rule(
             await svc.set_active_contracts([CID_MES, CID_MNQ], live_mode=False)
             await svc.start()
 
-            # 1) Simulate stuck prior writer on MES -> drain timeout!
+            # 1) Two concurrent gen (0, 0) writers {W1a, W1b} on MES -> drain timeout.
             c_mes = svc._contracts[CID_MES]
             c_mes.state = "LIVE"
             svc._contracts[CID_MNQ].state = "LIVE"
-            svc._register_active_writer(c_mes, (svc._generation, c_mes.generation), "stuck-writer")
+            gen_pair_w1 = (svc._generation, c_mes.generation)
+            svc._register_active_writer(c_mes, gen_pair_w1, "W1a")
+            svc._register_active_writer(c_mes, gen_pair_w1, "W1b")
             calls_before = rest.calls
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
             assert rest.calls == calls_before
@@ -359,33 +366,86 @@ async def test_active_writer_drain_timeout_global_takeover_and_age_gap_rule(
             assert c_mes.state == "DEGRADED"
             assert c_mes.last_error == "persist_drain_timeout"
             assert svc._contracts[CID_MNQ].state == "LIVE"
-            svc._unregister_active_writer(c_mes, (0, 0), "stuck-writer")
-            c_mes.write_owner_mode = "LIVE"
 
-            # 2) Global recovery flag blocks scanner refresh in run_watchdog_tick.
+            # W1a exits, W1b still active -> MUST remain DRAINING_OLD (no live ingest).
+            svc._unregister_active_writer(c_mes, gen_pair_w1, "W1a")
+            assert c_mes.write_owner_mode == "DRAINING_OLD"
+
+            # 2) Real MES.recovery_queue overflow during DRAINING_OLD + DEGRADED ->
+            # durable SQLite CORRUPTED + journal + affected_intervals.
+            for idx, tick_ts in enumerate((t_1815 + 5, t_1815 + 10)):
+                svc.handle_hub_event(
+                    SignalRTickEvent(
+                        contract_id=CID_MES,
+                        live_mode=False,
+                        timestamp_utc_sec=tick_ts,
+                        price=6000.0 + idx,
+                        volume=1.0,
+                        source_target="GatewayTrade",
+                        received_monotonic=100.0 + idx,
+                    )
+                )
+            await svc.flush_pending_tasks()
+            assert c_mes.local_overflowed is True
+            assert (t_1815, t_1815 + 60) in c_mes.affected_intervals.get("1m", set())
+            assert svc._has_journal_entries_for_contract(CID_MES, False) is True
+            cov_overflow = await sqlite.get_coverage_intervals(
+                StorageDatasetKey("topstepx", False, CID_MES, "1m")
+            )
+            assert any(
+                iv.status == "CORRUPTED" and iv.start_ts == t_1815 and iv.end_ts == t_1815 + 60
+                for iv in cov_overflow
+            )
+
+            # 3) Global takeover skips empty (0, 1) -> (1, 2), still waits for W1b,
+            # and blocks watchdog scanner refresh while active.
             scanner_refreshes: list[bool] = []
             monkeypatch.setattr(
                 svc,
                 "_start_scanner_refresh_task",
                 lambda **_kw: scanner_refreshes.append(True),
             )
-            svc._global_recovery_active = True
-            await svc.run_watchdog_tick()
-            assert scanner_refreshes == []
-            svc._global_recovery_active = False
+            orig_retrieve = rest.retrieve_bars_paginated
+            seen_global_active: list[bool] = []
 
-            # 3) Pinned age-based 1m PROVIDER_GAP boundary test:
-            # First omit t_1815 (end_ts = 18:16 > 18:30 - 900s = 18:15) -> MUST stay DEGRADED.
-            rest.omit_ts = {t_1815}
+            async def _spy_retrieve(**kw: Any) -> Any:
+                if svc._global_recovery_active:
+                    seen_global_active.append(True)
+                    await svc.run_watchdog_tick()
+                return await orig_retrieve(**kw)
+
+            monkeypatch.setattr(rest, "retrieve_bars_paginated", _spy_retrieve)
+            await svc.trigger_recovery(now_utc=t_now)
+            assert seen_global_active == [True]
+            assert scanner_refreshes == []
+            assert svc._global_recovery_active is False
+            assert c_mes.write_owner_mode == "DRAINING_OLD"
+            assert c_mes.state == "DEGRADED"
+
+            # Now W1b exits -> scoped recovery repairs CORRUPTED, retires journal, -> LIVE!
+            svc._unregister_active_writer(c_mes, gen_pair_w1, "W1b")
+            c_mes.unhealed_gap_buckets.clear()
+            c_mes.unhealed_gap_starts.clear()
             await sqlite.upsert_watermark(
                 StorageDatasetKey("topstepx", False, CID_MES, "1m"),
                 t_1814 - 60,
+                force=True,
             )
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert c_mes.state == "LIVE"
+            assert c_mes.write_owner_mode == "LIVE"
+            assert svc._has_journal_entries_for_contract(CID_MES, False) is False
+
+            # 4) Pinned age-based 1m PROVIDER_GAP boundary test:
+            # Omit uncached t_now (18:30..18:31, end_ts = 18:31 > 18:31 - 900s) -> DEGRADED.
+            clock_ref[0] = t_now + 60
+            rest.omit_ts = {t_now}
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now + 60)
             assert c_mes.state == "DEGRADED"
 
-            # Now heal t_1815 and instead omit t_1814 on MNQ (uncached; end_ts == 18:15 <= 18:15,
+            # Heal t_now on MES and omit t_1814 on MNQ (uncached; end_ts == 18:15 <= 18:15,
             # not truncated) -> qualifies as PROVIDER_GAP and transitions to LIVE!
+            clock_ref[0] = t_now
             c_mnq = svc._contracts[CID_MNQ]
             c_mnq.unhealed_gap_buckets.clear()
             c_mnq.unhealed_gap_starts.clear()
@@ -404,10 +464,12 @@ async def test_active_writer_drain_timeout_global_takeover_and_age_gap_rule(
             assert any(iv.status == "PROVIDER_GAP" and iv.start_ts == t_1814 for iv in cov)
 
             # Truncated gap NEVER qualifies as non-blocking.
+            clock_ref[0] = t_now + 60
             c_mes.unhealed_gap_buckets.clear()
             c_mes.unhealed_gap_starts.clear()
+            rest.omit_ts = {t_now}
             rest.truncated = True
-            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now + 60)
             assert c_mes.state == "DEGRADED"
             await svc.stop()
     finally:
@@ -482,7 +544,11 @@ async def test_close_intent_journal_selective_retirement_and_pre_mutation_abort(
             )
             assert len(seen_journal_during_upsert) == 1
             mes_eid = svc._journal_entry_id(
-                StorageDatasetKey("topstepx", False, CID_MES, "1m"), t_1814, t_1815
+                StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+                t_1814,
+                t_1815,
+                global_gen=svc._generation,
+                contract_gen=c_mes.generation,
             )
             assert mes_eid in seen_journal_during_upsert[0]
             assert concurrent_ids[0] in seen_journal_during_upsert[0]
@@ -491,6 +557,10 @@ async def test_close_intent_journal_selective_retirement_and_pre_mutation_abort(
             after_json = json.loads(svc._journal_path.read_text(encoding="utf-8"))
             assert mes_eid not in after_json["entries"]
             assert concurrent_ids[0] in after_json["entries"]
+
+            # Retiring the final journal entry deletes close_intent_journal.json atomically.
+            await svc._journal_retire_entries(concurrent_ids)
+            assert not svc._journal_path.exists()
 
             # Now test Step 0 abort before Parquet + SQLite fallback failure -> storage_unhealthy!
             upsert_calls_on_abort: list[int] = []
@@ -677,6 +747,7 @@ async def test_dirty_startup_r8_r9_u_direct_union_u_omitted_and_coupled_retireme
                 sqlite_store=sqlite,
                 command_service=CommandService(sqlite),
                 coordinator=coord,
+                storage_unhealthy_provider=lambda: svc._storage_unhealthy,
             )
             await ctx_svc.update_context(
                 workspace_id="default",
@@ -785,6 +856,62 @@ async def test_dirty_startup_r8_r9_u_direct_union_u_omitted_and_coupled_retireme
                 )
             mtf_corrupt = await ctx_svc.get_mtf_table(pane_id="pane-1")
             assert mtf_corrupt["status_by_indicator_id"].get("tm-probe-mes") != "ok"
+
+            # Case 3A (Outcome 1: REST returns authoritative 18:15 bar over contradicted J1) ->
+            # COMPLETE [18:15, 18:16), journal retired & file deleted, fences empty, released LIVE!
+            j_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "entries": {
+                            LiveFeedService._journal_entry_id(
+                                key_mnq, t_1815, t_1816, global_gen=0, contract_gen=0
+                            ): {
+                                "provider": "topstepx",
+                                "contract_id": CID_MNQ,
+                                "live_mode": True,
+                                "timeframe": "1m",
+                                "interval_start": t_1815,
+                                "interval_end": t_1816,
+                                "root_symbol": "MNQ",
+                                "created_at_utc": t_1815,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            await sqlite.record_coverage(key_mnq, t_1815, t_1816, status="PROVIDER_GAP")
+            await sqlite.upsert_watermark(key_mnq, t_1814, force=True)
+            svc._journal_entries.clear()
+            await svc.run_startup_integrity_barrier(now_utc=startup_now)
+            assert any(
+                f.start_ts == t_1815 and f.end_ts == t_1816
+                for f in await sqlite.get_startup_pending_fences(key=key_mnq)
+            )
+            rest.mode = "outcome1_bar"
+            await svc.trigger_contract_recovery(CID_MNQ, now_utc=startup_now)
+            assert svc._contracts[CID_MNQ].state == "LIVE"
+            assert await sqlite.get_startup_pending_fences(key=key_mnq) == []
+            assert not j_path.exists()
+            assert await sqlite.is_interval_complete(key_mnq, t_1815, t_1816) is True
+
+            # Missing-inventory unknown_floor sentinel on newly added contract (MGC, live=True)
+            cid_mgc = "CON.F.US.MGC.Z26"
+            key_mgc = StorageDatasetKey("topstepx", True, cid_mgc, "1m")
+            await sqlite.record_coverage(key_mgc, t_1814, t_1815, status="COMPLETE")
+            await svc.run_startup_integrity_barrier(now_utc=startup_now)
+            mgc_fences = await sqlite.get_startup_pending_fences(key=key_mgc)
+            assert any(f.reason == "unknown_floor" for f in mgc_fences)
+
+            # Corrupt close_intent_journal.json latches storage_unhealthy fail-closed!
+            j_path.write_text("{corrupt-json", encoding="utf-8")
+            svc._journal_entries.clear()
+            await svc.run_startup_integrity_barrier(now_utc=startup_now)
+            assert svc._storage_unhealthy is True
+            assert svc.is_parquet_mutations_blocked is True
+            with pytest.raises(DataQualityError):
+                await ctx_svc.list_indicators(pane_id="pane-2")
     finally:
         sqlite.close()
 
@@ -859,5 +986,38 @@ async def test_clean_shutdown_marker_invalidation_failure_and_rollback_flag(
                     [OHLCVBar(t_1814, 100.0, 101.0, 99.0, 100.5, 1.0, is_closed=True)],
                     root_symbol="MES",
                 )
+
+            # 2) Rollback toggle per_contract_recovery_enabled=False falls back globally.
+            monkeypatch.setattr(Path, "unlink", orig_unlink)
+
+            class _RollbackRest:
+                async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                    if str(kw["contract_id"]) == CID_MES:
+                        raise RuntimeError("MES REST error")
+                    return type(
+                        "R",
+                        (),
+                        {"raw_bars": [], "truncated": False, "provider_gap": False},
+                    )()
+
+            hub_rb = _ConnectedStubHub([CID_MES, CID_MNQ])
+            svc_rb = LiveFeedService(
+                settings,
+                auth,
+                _RollbackRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub_rb),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+            )
+            await svc_rb.set_active_contracts([CID_MES, CID_MNQ], live_mode=False)
+            svc_rb._contracts[CID_MES].state = "LIVE"
+            svc_rb._contracts[CID_MNQ].state = "LIVE"
+            svc_rb._feed_state = "LIVE"
+            await svc_rb.trigger_contract_recovery(CID_MES, now_utc=t_1814 + 120)
+            assert svc_rb._contracts[CID_MES].state == "DEGRADED"
+            assert svc_rb._contracts[CID_MNQ].state == "DEGRADED"
+            assert svc_rb.feed_state == "DEGRADED"
     finally:
         sqlite.close()

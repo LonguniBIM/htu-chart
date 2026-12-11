@@ -620,6 +620,7 @@ class ParquetStore:
         *,
         replaced_flag: list[bool] | None = None,
         fence_guard: Callable[[], bool] | None = None,
+        aborted_flag: list[bool] | None = None,
     ) -> tuple[int, int, int | None, int | None, int | None, str | None]:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -670,6 +671,8 @@ class ParquetStore:
             tmp_file.close()
             try:
                 if fence_guard is not None and not fence_guard():
+                    if aborted_flag is not None:
+                        aborted_flag.append(True)
                     return 0, existing_df.height, None, None, None, eff_root
                 pq.write_table(arrow_table, tmp_path, compression="zstd")
                 _atomic_replace_with_retry(tmp_path, target)
@@ -715,6 +718,7 @@ class ParquetStore:
         async def _work() -> int:
             coord = self._coordinator
             replaced_flag: list[bool] = []
+            aborted_flag: list[bool] = []
             if coord is not None:
                 coord.begin_write(key, min_ts=min_touched_ts)
             try:
@@ -733,6 +737,7 @@ class ParquetStore:
                     root_symbol,
                     replaced_flag=replaced_flag,
                     fence_guard=eff_fence_guard,
+                    aborted_flag=aborted_flag,
                     arbiter=self._arbiter,
                     op_default_class=PriorityClass.P0,
                 )
@@ -743,6 +748,8 @@ class ParquetStore:
                         committed=bool(replaced_flag),
                         min_ts=min_touched_ts,
                     )
+            if aborted_flag:
+                return 0
             if deleted_count > 0 and self._sqlite_store is not None and target.exists():
                 await self._sqlite_store.upsert_dataset_metadata(
                     key,

@@ -11243,7 +11243,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     }
   });
 
-  it("enforces Packet 2B per-contract isolation, global fence, WS disconnect precedence, and F08 replay isolation", () => {
+  it("enforces Packet 2B per-contract isolation, global fence, WS disconnect precedence, and F08 replay isolation", async () => {
     const store = useAgentStore.getState();
     store.setWsConnectionState("connected");
     store.applyHealthSnapshot(
@@ -11312,6 +11312,101 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
       "DISCONNECTED",
     );
+
+    // F08 Replay Isolation: while live feed is DISCONNECTED/DEGRADED, replay pane
+    // (playbackMode: "replay", replayCursorTime !== null) loads & applies MTF table unaffected.
+    try {
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      fetchAgentMtfTableMock.mockReset();
+      const replayPaneCtx = {
+        pane_id: "pane-replay",
+        root_symbol: "MES" as const,
+        contract_id: "CON.F.US.MES.Z26",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "replay" as const,
+        visible_time_range: null,
+        replay_cursor_time: 1700000300,
+        selected_object_ids: [],
+      };
+      const replayInd: AgentActiveIndicator = {
+        indicator_id: "tm-replay-2b",
+        name: "Trend Magic Replay",
+        tier: "rule_spec",
+        detection_kind: "trend_magic",
+        spec_digest: "dig-replay-2b",
+        confirmation_timing: "on_bar_close",
+        repaint_allowed: false,
+        applied_at_utc: 1700000300,
+        mtf_table_spec: {
+          eligible: true,
+          default_position: "top_right",
+          timeframes: ["405m"],
+        },
+        outputs: { lines: [], markers: [], boxes: [], tables: [] },
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-replay",
+          context_revision: 3,
+          updated_at_utc: 1700000300,
+          active_pane: replayPaneCtx,
+          panes: [replayPaneCtx],
+        },
+        contextRevision: 3,
+        indicatorScopeByPane: { "pane-replay": "MES|CON.F.US.MES.Z26|135m|0" },
+        indicatorsByPane: { "pane-replay": [replayInd] },
+      });
+      fetchAgentMtfTableMock.mockResolvedValueOnce({
+        workspace_id: "default",
+        pane_id: "pane-replay",
+        context_revision: 3,
+        replay_cursor_time: 1700000300,
+        replay_cutoff_utc: 1700000300,
+        table_snapshot_token: { boot_id: "boot-1", context_revision: 3, snapshot_order_id: 1 },
+        status_by_indicator_id: { "tm-replay-2b": "ok" },
+        tables_by_indicator_id: {
+          "tm-replay-2b": [
+            {
+              id: "tm-tbl-replay-2b",
+              kind: "trend_magic_mtf",
+              indicator_id: "tm-replay-2b",
+              position: "top_right",
+              contract_id: "CON.F.US.MES.Z26",
+              live_mode: false,
+              pane_timeframe: "135m",
+              playback_mode: "replay",
+              replay_cursor_time: 1700000300,
+              replay_cutoff_utc: 1700000300,
+              as_of_time: 1700000300,
+              rows: [
+                {
+                  timeframe: "405m",
+                  level: 5988,
+                  direction: "bull",
+                  is_bull: true,
+                  status: "ok",
+                  is_forming: false,
+                  bar_time: 1700000000,
+                  bar_close_time: 1700000300,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        await useAgentStore.getState().loadPaneMtfTable("pane-replay");
+      });
+      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(1);
+      expect(
+        useAgentStore.getState().indicatorsByPane["pane-replay"]![0]!.outputs.tables![0]!.rows[0]!
+          .level,
+      ).toBe(5988);
+    } finally {
+      useChartSettingsStore.getState().reset();
+    }
 
     // Server restart boot-2 seq=1 resets boot and adopts new snapshot cleanly.
     useAgentStore.getState().setWsConnectionState("connected");
