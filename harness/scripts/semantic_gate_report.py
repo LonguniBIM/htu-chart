@@ -665,8 +665,8 @@ def compute_g4_reconciled_census_and_verdict(
     for rec in records:
         prov = str(rec.get("provenance") or "")
         pol = str(rec.get("policy_sha256") or "")
-        crit = str(rec.get("g4_criteria_sha256") or target_criteria_sha256)
-        proj = str(rec.get("projection_version") or target_projection_version)
+        crit = str(rec.get("g4_criteria_sha256") or "")
+        proj = str(rec.get("projection_version") or "")
         cohort = str(rec.get("exposure_cohort") or "visibility_unverified")
 
         if (
@@ -815,12 +815,14 @@ def generate_g4_shadow_report(
             provenance_counts[prov] = provenance_counts.get(prov, 0) + 1
             observations.append(obs)
 
+    # Phase 1 real-shadow runs have no offline-key label-freeze attestation:
+    # force independence_attested=False so Phase 1 reports never emit PROMOTION_ELIGIBLE.
     census = compute_g4_reconciled_census_and_verdict(
         records=observations,
         target_policy_sha256=policy_sha256,
         target_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
         target_projection_version=policy.projection_version,
-        independence_attested=True,
+        independence_attested=False,
     )
 
     g4_loss_path = resolved_state_dir / sg4.TELEMETRY_LOSS_G4_FILENAME

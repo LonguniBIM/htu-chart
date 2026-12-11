@@ -977,6 +977,7 @@ def project_g4_finding(
     finding: dict[str, Any],
     readiness_data: dict[str, Any],
     ledger_counters: dict[str, Any],
+    review_scope_freeze_applied: bool | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Build closed 11-field `1.0.0-structured-only` projection (<= 1,024 UTF-8 bytes)."""
     owned_paths = extract_owned_paths(readiness_data)
@@ -998,11 +999,20 @@ def project_g4_finding(
     raw_cat = str(finding.get("category", "other")).strip().lower()
     category = raw_cat if raw_cat in ALLOWED_CATEGORIES else "other"
 
-    repro = finding.get("reproduction_verified", False)
+    # Codex Room schema writes reproduction_result.verified; fallback to legacy reproduction_verified
+    repro_block = finding.get("reproduction_result")
+    if isinstance(repro_block, dict) and "verified" in repro_block:
+        repro = repro_block["verified"]
+    else:
+        repro = finding.get("reproduction_verified", False)
     if not isinstance(repro, bool):
         raise G4ScopeError("reproduction_verified must be bool.")
 
-    detected_raw = finding.get("detected_by_passes", 1)
+    # Codex Room schema writes detected_by (list of passes); fallback to detected_by_passes
+    if "detected_by" in finding:
+        detected_raw = finding["detected_by"]
+    else:
+        detected_raw = finding.get("detected_by_passes", 1)
     if isinstance(detected_raw, list):
         detected_by_passes = len(detected_raw)
     elif type(detected_raw) is int:
@@ -1012,7 +1022,10 @@ def project_g4_finding(
     if detected_by_passes not in (1, 2):
         raise G4ScopeError(f"detected_by_passes must be 1 or 2, got {detected_by_passes!r}.")
 
-    scope_freeze = finding.get("scope_freeze_applied", readiness_data.get("scope_freeze_applied", False))
+    if review_scope_freeze_applied is not None:
+        scope_freeze = review_scope_freeze_applied
+    else:
+        scope_freeze = finding.get("scope_freeze_applied", readiness_data.get("scope_freeze_applied", False))
     if not isinstance(scope_freeze, bool):
         raise G4ScopeError("scope_freeze_applied must be bool.")
 
@@ -1323,9 +1336,16 @@ def validate_real_attempt_provenance(
         consolidated_review_sha256=review_sha,
     )
 
-    raw_findings = review_data.get("findings")
+    # Codex Room consolidated-review.json emits `consolidated_findings` (fallback `findings` for legacy fixtures)
+    if "consolidated_findings" in review_data:
+        raw_findings = review_data.get("consolidated_findings")
+    else:
+        raw_findings = review_data.get("findings")
     if not isinstance(raw_findings, list):
-        raise G4ProvenanceError("SKIPPED_INVALID_REVIEW", "Review JSON missing 'findings' list.")
+        raise G4ProvenanceError(
+            "SKIPPED_INVALID_REVIEW",
+            "Review JSON missing 'consolidated_findings' list.",
+        )
     eligible_findings = [f for f in raw_findings if _is_blocking_open_finding(f)]
     if not eligible_findings:
         raise G4ProvenanceError("SKIPPED_INELIGIBLE_STATE", "No open blocking findings in review.")
@@ -1654,19 +1674,22 @@ class G4BudgetLedger:
         self.lock_path = state_dir / f"g4-budget-{billing_account_scope}.lock"
 
     def _read_unlocked(self) -> dict[str, Any]:
+        """Read existing budget ledger; fail closed on unreadable/corrupt existing file."""
+        if not self.ledger_path.exists():
+            return {"schema_version": SCHEMA_VERSION, "days": {}, "attempts": {}, "roots": {}, "debits": {}}
         if not self.ledger_path.is_file():
-            return {"schema_version": SCHEMA_VERSION, "days": {}, "attempts": {}, "roots": {}, "debits": {}}
-        try:
-            data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-        except Exception:
-            return {"schema_version": SCHEMA_VERSION, "days": {}, "attempts": {}, "roots": {}, "debits": {}}
+            raise OSError(f"Budget ledger path is not a regular file: {self.ledger_path}")
+        raw_text = self.ledger_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
         if not isinstance(data, dict):
-            return {"schema_version": SCHEMA_VERSION, "days": {}, "attempts": {}, "roots": {}, "debits": {}}
+            raise ValueError("Budget ledger root must be a JSON object.")
+        for dict_key in ("days", "attempts", "roots", "debits"):
+            val = data.get(dict_key)
+            if val is None:
+                data[dict_key] = {}
+            elif not isinstance(val, dict):
+                raise ValueError(f"Budget ledger field '{dict_key}' must be an object.")
         data.setdefault("schema_version", SCHEMA_VERSION)
-        data.setdefault("days", {})
-        data.setdefault("attempts", {})
-        data.setdefault("roots", {})
-        data.setdefault("debits", {})
         return data
 
     def try_atomic_debit(
@@ -1730,11 +1753,14 @@ class G4BudgetLedger:
                 data["debits"][debit_tx_id] = debit_record
                 _atomic_write_json(self.ledger_path, data)
                 return (True, debit_record, None)
-        except (G4LockTimeoutError, OSError):
-            return (False, None, "budget_lock_unavailable")
+        except (G4LockTimeoutError, OSError, json.JSONDecodeError, ValueError, TypeError):
+            return (False, None, "budget_ledger_unavailable_or_corrupt")
 
     def get_debit_record(self, debit_tx_id: str) -> dict[str, Any] | None:
-        data = self._read_unlocked()
+        try:
+            data = self._read_unlocked()
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            return None
         rec = data.get("debits", {}).get(debit_tx_id)
         return rec if isinstance(rec, dict) else None
 
@@ -2487,6 +2513,8 @@ def _run_g4_subprocess_worker(
                 fallback_reason="worker_corrupt_output",
             )
         if rc != 0 and staged.get("status") not in {
+            "DEGRADED_FALLBACK",
+            "INVALID_PROVIDER_RESPONSE",
             "SKIPPED_DISABLED",
             "SKIPPED_EGRESS_POLICY",
             "SKIPPED_POLICY_DRIFT",
@@ -2499,6 +2527,9 @@ def _run_g4_subprocess_worker(
             return sg.ProviderCallOutcome(
                 status="DEGRADED_FALLBACK",
                 fallback_reason=str(staged.get("fallback_reason") or "worker_nonzero_exit"),
+                http_status=staged.get("http_status"),
+                cooldown_sec=float(staged.get("cooldown_sec", 0.0) or 0.0),
+                error_detail=staged.get("error_detail"),
             )
         return sg.ProviderCallOutcome(
             status=str(staged.get("status", "DEGRADED_FALLBACK")),
@@ -2877,6 +2908,7 @@ def run_g4_observer(
                     finding=finding,
                     readiness_data=ctx.readiness_data,
                     ledger_counters=ctx.ledger_counters_snapshot,
+                    review_scope_freeze_applied=bool(ctx.review_data.get("scope_freeze_applied", False)),
                 )
             except G4ScopeError:
                 _bump("SKIPPED_INCOMPLETE_SCOPE")
@@ -2969,20 +3001,23 @@ def run_g4_observer(
         )
         if existing.reservation_state != "NONE":
             _bump(existing.status_code)
-            _write_non_advisory_observation(
-                canonical_out_dir=out_dir,
-                finding_id=fid,
-                canonical_attempt_key=canonical_attempt_key,
-                decision_event_id=item["decision_event_id"],
-                status=existing.status_code,
-                replayed=existing.replayed,
-                embargo_artifact_sha256=existing.embargo_artifact_sha256,
-                provenance=item["provenance"],
-                policy_sha256=policy_sha256,
-                g4_criteria_sha256=rubric_sha256,
-                eval_key_sha256=eval_key,
-                utc_clock=uclock,
-            )
+            # Active sibling owner is still running: never write a duplicate observation
+            # that could shadow the owner's eventual LIVE_EVALUATED write-once observation.
+            if existing.status_code != "SKIPPED_IN_FLIGHT_ACTIVE":
+                _write_non_advisory_observation(
+                    canonical_out_dir=out_dir,
+                    finding_id=fid,
+                    canonical_attempt_key=canonical_attempt_key,
+                    decision_event_id=item["decision_event_id"],
+                    status=existing.status_code,
+                    replayed=existing.replayed,
+                    embargo_artifact_sha256=existing.embargo_artifact_sha256,
+                    provenance=item["provenance"],
+                    policy_sha256=policy_sha256,
+                    g4_criteria_sha256=rubric_sha256,
+                    eval_key_sha256=eval_key,
+                    utc_clock=uclock,
+                )
             continue
 
         # Check monotonic observer budget before admission
@@ -3018,6 +3053,8 @@ def run_g4_observer(
             continue
 
         owner_token = str(uuid.uuid4())
+        release_cd_sec = 0.0
+        release_cd_reason: str | None = None
         try:
             # Step 2: Create IN_FLIGHT reservation atomically
             res_record = {
@@ -3249,6 +3286,8 @@ def run_g4_observer(
                     owner_token=owner_token,
                     mono_clock=mclock,
                 )
+                release_cd_sec = float(outcome.cooldown_sec or 0.0)
+                release_cd_reason = outcome.fallback_reason
                 _bump(outcome.status)
                 _write_non_advisory_observation(
                     canonical_out_dir=out_dir,
@@ -3265,12 +3304,10 @@ def run_g4_observer(
                     utc_clock=uclock,
                 )
         finally:
-            cd_sec = 0.0
-            cd_reason = None
             cooldown.release_call_slot(
                 lease_owner_token=lease_token,
-                cooldown_sec=cd_sec,
-                reason=cd_reason,
+                cooldown_sec=release_cd_sec,
+                reason=release_cd_reason,
             )
 
     return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}

@@ -7,10 +7,10 @@ All mutations acquire `paid-deployment-binding.lock` (cooperative file lock seri
 with `semantic_gate_g4.py --_internal-g4-worker`) and use atomic `fsync` + `os.replace`.
 
 Under the bounded `trusted_local_operator_v1` single-operator workstation threat model,
-enabling any G4.5 grant requires an interactive TTY (`sys.stdin.isatty()`) and an explicit
-typed confirmation token (`AUTHORIZE-G4-SYNTHETIC` or `AUTHORIZE-G4-REAL`) as an
-operational workflow guard against accidental non-interactive agent invocation.
-`--non-interactive-test-only` is strictly rejected against `%LOCALAPPDATA%`.
+enabling any G4.5 grant requires an interactive TTY (`sys.stdin.isatty()` + Windows
+`GetConsoleMode`) and an explicit typed confirmation token (`AUTHORIZE-G4-SYNTHETIC` or
+`AUTHORIZE-G4-REAL`) as an operational workflow guard against accidental non-interactive
+agent invocation, regardless of `--state-dir`.
 
 Usage:
   Provision base binding (reads GEMINI_API_KEY from current process environment):
@@ -127,20 +127,11 @@ def _is_real_interactive_tty() -> bool:
 
 def _enforce_owner_tty_guard(
     *,
-    target_dir: Path,
     expected_token: str,
-    non_interactive_test_only: bool,
     input_fn: Callable[[str], str] | None = None,
     isatty_fn: Callable[[], bool] | None = None,
 ) -> None:
     """Operational workflow guard preventing accidental non-interactive G4 grant enablement."""
-    if non_interactive_test_only:
-        if _is_default_localappdata_dir(target_dir):
-            raise PermissionError(
-                "--non-interactive-test-only is strictly forbidden against default %LOCALAPPDATA% state dir."
-            )
-        return
-
     check_tty = isatty_fn or _is_real_interactive_tty
     if not check_tty():
         raise PermissionError(
@@ -265,7 +256,6 @@ def enable_g4_synthetic_grant(
     manifest_path: Path | None = None,
     limits_override: dict[str, Any] | None = None,
     state_dir: Path | None = None,
-    non_interactive_test_only: bool = False,
     input_fn: Callable[[str], str] | None = None,
     isatty_fn: Callable[[], bool] | None = None,
 ) -> Path:
@@ -276,9 +266,7 @@ def enable_g4_synthetic_grant(
 
     target_dir = sg.resolve_state_dir(state_dir)
     _enforce_owner_tty_guard(
-        target_dir=target_dir,
         expected_token=CONFIRM_SYNTHETIC_TOKEN,
-        non_interactive_test_only=non_interactive_test_only,
         input_fn=input_fn,
         isatty_fn=isatty_fn,
     )
@@ -356,7 +344,6 @@ def enable_g4_triage_grant(
     limits_override: dict[str, Any] | None = None,
     embargo_public_key_sha256: str | None = None,
     state_dir: Path | None = None,
-    non_interactive_test_only: bool = False,
     input_fn: Callable[[str], str] | None = None,
     isatty_fn: Callable[[], bool] | None = None,
 ) -> Path:
@@ -374,9 +361,7 @@ def enable_g4_triage_grant(
 
     target_dir = sg.resolve_state_dir(state_dir)
     _enforce_owner_tty_guard(
-        target_dir=target_dir,
         expected_token=CONFIRM_REAL_TOKEN,
-        non_interactive_test_only=non_interactive_test_only,
         input_fn=input_fn,
         isatty_fn=isatty_fn,
     )
@@ -529,11 +514,6 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional 64-hex public key SHA-256 for --enable-g4-triage (default null).",
     )
-    parser.add_argument(
-        "--non-interactive-test-only",
-        action="store_true",
-        help="Bypass TTY prompt ONLY on non-default test state dirs (rejected on %%LOCALAPPDATA%%).",
-    )
     args = parser.parse_args(argv)
 
     state_override = Path(args.state_dir) if args.state_dir else None
@@ -573,7 +553,6 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_path=Path(args.manifest_path) if args.manifest_path else None,
                 limits_override=limits_override,
                 state_dir=state_override,
-                non_interactive_test_only=args.non_interactive_test_only,
             )
             print(json.dumps({"ok": True, "action": "enable_g4_synthetic", "binding_path": str(out_path)}, sort_keys=True))
             return 0
@@ -592,7 +571,6 @@ def main(argv: list[str] | None = None) -> int:
                 limits_override=limits_override,
                 embargo_public_key_sha256=args.embargo_public_key_sha256,
                 state_dir=state_override,
-                non_interactive_test_only=args.non_interactive_test_only,
             )
             print(json.dumps({"ok": True, "action": "enable_g4_triage", "binding_path": str(out_path)}, sort_keys=True))
             return 0

@@ -179,15 +179,16 @@ def _build_real_attempt_fixture(
         "review_gate_status": "CHANGES_REQUESTED",
         "blocking_open_count": 1,
         "revision_sha": revision_sha,
-        "findings": [
+        "scope_freeze_applied": True,
+        "consolidated_findings": [
             {
                 "id": "F-01",
                 "source_ids": ["P1-F1", "P2-F3"],
                 "file": finding_file,
                 "severity": "high",
                 "category": "correctness",
-                "reproduction_verified": True,
-                "detected_by_passes": 2,
+                "reproduction_result": {"verified": True},
+                "detected_by": ["pass1", "pass2"],
                 "blocking": True,
                 "status": "OPEN",
             }
@@ -436,13 +437,14 @@ def test_v_g4_02_structured_projection_and_layer_precedence() -> None:
         "file": "harness/scripts/ws_storage_engine.py",
         "severity": "high",
         "category": "concurrency",
-        "reproduction_verified": True,
-        "detected_by_passes": ["pass1", "pass2"],
+        "reproduction_result": {"verified": True},
+        "detected_by": ["pass1", "pass2"],
     }
     proj, sha, struct = sg4.project_g4_finding(
         finding=finding,
         readiness_data=readiness,
         ledger_counters={"g4_rounds_in_packet": 1, "failed_candidates_in_packet": 0},
+        review_scope_freeze_applied=True,
     )
     assert len(proj.encode("utf-8")) <= sg4.MAX_PROJECTION_BYTES
     assert len(sha) == 64
@@ -450,6 +452,9 @@ def test_v_g4_02_structured_projection_and_layer_precedence() -> None:
     # Multi-tag path resolves strictly to highest-precedence layer:harness
     assert struct["finding_layer_tag"] == "layer:harness"
     assert struct["packet_layer_tags"] == ["layer:engine", "layer:storage"]
+    assert struct["reproduction_verified"] is True
+    assert struct["detected_by_passes"] == 2
+    assert struct["scope_freeze_applied"] is True
     assert struct["file_in_owned_paths"] is False
     assert struct["file_in_denied_paths"] is False
 
@@ -578,13 +583,13 @@ def test_v_g4_02_provision_tty_guard_and_account_change_revocation(tmp_path: Pat
     assert proc.returncode == 2
     assert "Interactive TTY required" in proc.stderr
 
-    # --non-interactive-test-only is strictly rejected against default %LOCALAPPDATA%
-    with pytest.raises(PermissionError, match="forbidden against default"):
+    # Non-TTY is strictly rejected even on a custom --state-dir (P2-002)
+    with pytest.raises(PermissionError, match="Interactive TTY required"):
         ppb.enable_g4_synthetic_grant(
             policy_path=policy_path,
             owner_authorized_by="Long Dang",
-            state_dir=ppb.default_localappdata_state_dir(),
-            non_interactive_test_only=True,
+            state_dir=state_dir,
+            isatty_fn=lambda: False,
         )
 
     # Interactive TTY simulation with exact token succeeds and preserves base G0.5b binding
@@ -599,7 +604,8 @@ def test_v_g4_02_provision_tty_guard_and_account_change_revocation(tmp_path: Pat
         policy_path=policy_path,
         owner_authorized_by="Long Dang",
         state_dir=state_dir,
-        non_interactive_test_only=True,
+        isatty_fn=lambda: True,
+        input_fn=lambda _prompt: ppb.CONFIRM_REAL_TOKEN,
     )
     assert ppb.verify_binding(api_key=api_key, state_dir=state_dir) is True
 
@@ -640,7 +646,8 @@ def test_v_g4_02_locked_admission_revoke_races_and_key_rotation(tmp_path: Path) 
         policy_path=policy_path,
         owner_authorized_by="Long Dang",
         state_dir=state_dir,
-        non_interactive_test_only=True,
+        isatty_fn=lambda: True,
+        input_fn=lambda _prompt: ppb.CONFIRM_SYNTHETIC_TOKEN,
     )
 
     billing_scope = sg4.compute_billing_account_scope("123456789012", policy.deployment_binding_id)
@@ -966,7 +973,8 @@ def test_v_g4_02_monotonic_cutoff_delayed_startup_and_backward_utc_jump(tmp_path
         policy_path=policy_path,
         owner_authorized_by="Long Dang",
         state_dir=state_dir,
-        non_interactive_test_only=True,
+        isatty_fn=lambda: True,
+        input_fn=lambda _prompt: ppb.CONFIRM_SYNTHETIC_TOKEN,
     )
     payload_text, manifest_sha, payload_sha = sg4.load_verified_g4_synthetic_case(
         REPO_ROOT, policy, "smoke_g4_fix_in_peer"
@@ -1044,7 +1052,8 @@ def test_v_g4_02_real_observer_unconditional_visibility_unverified_and_loss_isol
         policy_path=policy_path,
         owner_authorized_by="Long Dang",
         state_dir=state_dir,
-        non_interactive_test_only=True,
+        isatty_fn=lambda: True,
+        input_fn=lambda _prompt: ppb.CONFIRM_REAL_TOKEN,
     )
 
     fx = _build_real_attempt_fixture(tmp_path / "real_attempt")
@@ -1351,6 +1360,7 @@ def test_v_g4_04_phase1_visibility_unverified_and_offline_eval_and_loss_isolatio
     assert eval_res["total_cases"] >= 24
     assert eval_res["root_leakage_count"] == 0
     assert eval_res["held_out"]["macro_f1"]["g4_advisor"] > eval_res["held_out"]["macro_f1"]["deterministic_baseline"]
+    assert eval_res["held_out"]["dangerous_false_refute_rate_95ci"]["g4_advisor"]["n"] > 0
     assert eval_res["held_out"]["dangerous_false_refute_rate_95ci"]["g4_advisor"]["k"] == 0
 
     # Isolated telemetry-loss-g4.jsonl vs G0.5b telemetry-loss.jsonl
@@ -1389,3 +1399,200 @@ def test_v_g4_04_phase1_visibility_unverified_and_offline_eval_and_loss_isolatio
     assert report["g4_outbound_data_policy"] == "redacted_g4_allowed"
     assert report["g4_verdict"] == "INSUFFICIENT_EVIDENCE"
     assert report["telemetry_loss_g4"]["dedup_entries"] == 1
+
+
+# ===========================================================================
+# G4 Codex Room Finding Regressions (P1-04, P1-05, P1-06, P2-003)
+# ===========================================================================
+
+
+def test_g4_regressions_corrupt_budget_cooldown_inflight_and_forged_report(tmp_path: Path) -> None:
+    # P1-06: Corrupt existing budget ledger fails closed and is never overwritten
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    policy_path = _write_json(
+        tmp_path / "g4-real-policy.json",
+        _base_policy_dict(mode="advisory_with_fallback", outbound="redacted_g4_allowed"),
+    )
+    policy, policy_sha = sg4.load_g4_policy(policy_path)
+    scope = sg4.compute_billing_account_scope("123456789012", policy.deployment_binding_id)
+    budget = sg4.G4BudgetLedger(state_dir=state_dir, billing_account_scope=scope)
+    budget.ledger_path.write_text("{corrupt-json", encoding="utf-8")
+    ok_deb, deb_rec, reason = budget.try_atomic_debit(
+        policy=policy,
+        attempt_key="att-corrupt",
+        root_key="ROOT-1",
+        eval_key_sha256="a" * 64,
+        outbound_payload_sha256="b" * 64,
+        policy_sha256=policy_sha,
+        projected_bytes=128,
+    )
+    assert not ok_deb and deb_rec is None and reason == "budget_ledger_unavailable_or_corrupt"
+    assert budget.ledger_path.read_text(encoding="utf-8") == "{corrupt-json"
+
+    # P1-04 & P1-05: Provider 429 cooldown blocks 2nd finding AND SKIPPED_IN_FLIGHT_ACTIVE writes no shadow obs
+    state_cd = tmp_path / "state_cd"
+    api_key = "cd-test-key"
+    ppb.provision_binding(
+        api_key=api_key,
+        gcp_project_number="123456789012",
+        owner_authorized_by="Long Dang",
+        state_dir=state_cd,
+    )
+    ppb.enable_g4_triage_grant(
+        policy_path=policy_path,
+        owner_authorized_by="Long Dang",
+        state_dir=state_cd,
+        isatty_fn=lambda: True,
+        input_fn=lambda _p: ppb.CONFIRM_REAL_TOKEN,
+    )
+    fx = _build_real_attempt_fixture(
+        tmp_path / "two_findings",
+        review_extra={
+            "blocking_open_count": 2,
+            "consolidated_findings": [
+                {
+                    "id": "F-01",
+                    "source_ids": ["P1-F1"],
+                    "file": "backend/app/engine/calc.py",
+                    "severity": "high",
+                    "category": "correctness",
+                    "reproduction_result": {"verified": True},
+                    "detected_by": ["pass1", "pass2"],
+                    "blocking": True,
+                    "status": "OPEN",
+                },
+                {
+                    "id": "F-02",
+                    "source_ids": ["P2-F2"],
+                    "file": "backend/app/engine/calc.py",
+                    "severity": "medium",
+                    "category": "correctness",
+                    "reproduction_result": {"verified": False},
+                    "detected_by": ["pass2"],
+                    "blocking": True,
+                    "status": "OPEN",
+                },
+            ],
+        },
+    )
+    sg4.record_decision(
+        review_path=fx["review_path"],
+        ledger_path=fx["ledger_path"],
+        tracker_path=fx["tracker_path"],
+        readiness_path=fx["readiness_path"],
+        coordinator_decisions={"F-01": "FIX_IN_PEER", "F-02": "FIX_IN_PEER"},
+        clock=lambda: 1797000000.0,
+    )
+    worker_calls = {"n": 0}
+
+    def rate_limited_worker(**_kw: Any) -> sg.ProviderCallOutcome:
+        worker_calls["n"] += 1
+        return sg.ProviderCallOutcome(
+            status="DEGRADED_FALLBACK",
+            fallback_reason="quota_exhausted_429",
+            http_status=429,
+            cooldown_sec=600.0,
+        )
+
+    summary_cd = sg4.run_g4_observer(
+        repo_root=REPO_ROOT,
+        policy_path=policy_path,
+        rubric_path=RUBRIC_PATH,
+        state_dir=state_cd,
+        review_path=fx["review_path"],
+        ledger_path=fx["ledger_path"],
+        tracker_path=fx["tracker_path"],
+        readiness_path=fx["readiness_path"],
+        mono_clock=lambda: 100.0,
+        utc_clock=lambda: 1797000010.0,
+        env={"GEMINI_API_KEY": api_key},
+        worker_runner=rate_limited_worker,
+    )
+    # 1st finding triggers 429 cooldown -> 2nd finding blocked by cooldown (worker invoked once, not twice!)
+    assert worker_calls["n"] == 1
+    assert summary_cd["status_counts"] == {"DEGRADED_FALLBACK": 2}
+
+    # P1-05: Active IN_FLIGHT sibling returns SKIPPED_IN_FLIGHT_ACTIVE without writing observation file
+    fx_inflight = _build_real_attempt_fixture(tmp_path / "inflight_race")
+    sg4.record_decision(
+        review_path=fx_inflight["review_path"],
+        ledger_path=fx_inflight["ledger_path"],
+        tracker_path=fx_inflight["tracker_path"],
+        readiness_path=fx_inflight["readiness_path"],
+        coordinator_decisions={"F-01": "FIX_IN_PEER"},
+        clock=lambda: 1797000000.0,
+    )
+    ctx_in = sg4.validate_real_attempt_provenance(
+        review_path=fx_inflight["review_path"],
+        ledger_path=fx_inflight["ledger_path"],
+        tracker_path=fx_inflight["tracker_path"],
+        readiness_path=fx_inflight["readiness_path"],
+    )
+    proj_t, proj_s, _ = sg4.project_g4_finding(
+        finding=ctx_in.eligible_findings[0],
+        readiness_data=ctx_in.readiness_data,
+        ledger_counters=ctx_in.ledger_counters_snapshot,
+        review_scope_freeze_applied=True,
+    )
+    ek_in = sg4.compute_eval_key_sha256(
+        canonical_attempt_key=ctx_in.canonical_attempt_key,
+        canonical_finding_key=sg4.compute_canonical_finding_key(ctx_in.eligible_findings[0]),
+        outbound_payload_sha256=proj_s,
+        policy_sha256=policy_sha,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        projection_version=policy.projection_version,
+        provider=sg4.PROVIDER_NAME,
+        model=policy.model,
+    )
+    res_p, _, _ = sg4._reservation_paths(ctx_in.canonical_out_dir, ek_in)
+    _write_json(
+        res_p,
+        {
+            "state": "IN_FLIGHT",
+            "owner_token": "active-owner",
+            "eval_key_sha256": ek_in,
+            "lease_expires_at_mono": 999.0,
+        },
+    )
+    sum_sib = sg4.run_g4_observer(
+        repo_root=REPO_ROOT,
+        policy_path=policy_path,
+        rubric_path=RUBRIC_PATH,
+        state_dir=state_cd,
+        review_path=fx_inflight["review_path"],
+        ledger_path=fx_inflight["ledger_path"],
+        tracker_path=fx_inflight["tracker_path"],
+        readiness_path=fx_inflight["readiness_path"],
+        mono_clock=lambda: 100.0,
+        utc_clock=lambda: 1797000010.0,
+        env={"GEMINI_API_KEY": api_key},
+    )
+    assert sum_sib["status_counts"] == {"SKIPPED_IN_FLIGHT_ACTIVE": 1}
+    assert not (ctx_in.canonical_out_dir / "observations" / "semantic_gate_g4_obs.F-01.json").exists()
+
+    # P2-003: Forged shadow_unseen observations in generate_g4_shadow_report still yield INSUFFICIENT_EVIDENCE
+    fake_repo = tmp_path / "fake_repo"
+    for i in range(30):
+        _write_json(
+            fake_repo / "harness" / "runs" / f"r{i}" / "observations" / f"semantic_gate_g4_obs.F-{i}.json",
+            {
+                "root_task_id": f"ROOT-{i}",
+                "provenance": "real_g4_structured_only",
+                "exposure_cohort": "shadow_unseen",
+                "policy_sha256": policy_sha,
+                "g4_criteria_sha256": sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+                "projection_version": sg4.PROJECTION_VERSION,
+                "status": "LIVE_EVALUATED",
+                "recommended_triage": "FIX_IN_PEER",
+                "independent_label": "CONFIRMED_REAL_DEFECT",
+            },
+        )
+    rep = sgr.generate_g4_shadow_report(
+        repo_root=fake_repo,
+        state_dir=state_cd,
+        g4_policy_path=policy_path,
+        g4_eval_path=G4_EVAL_PATH,
+    )
+    assert rep["g4_verdict"] == "INSUFFICIENT_EVIDENCE"
+    assert rep["reconciled_census"]["independence_attested"] is False
