@@ -3265,7 +3265,8 @@ class LiveFeedService:
             for b in valid_bars:
                 merged_hist[b.time] = b
             historical_bars_for_recon = sorted(merged_hist.values(), key=lambda b: b.time)
-            recon_now = max(eff_now, self._clock())
+            flushed_grace: Sequence[AggregatedBarEvent] = ()
+            grace_flush_now = eff_now
             with self._forming_lock:
                 recon = self._aggregator.reconcile_recovery(
                     contract_id=cid,
@@ -3273,10 +3274,21 @@ class LiveFeedService:
                     timeframe=tf,
                     historical_bars=historical_bars_for_recon,
                     buffered_ticks=normalized_ticks,
-                    now_utc=recon_now,
+                    now_utc=eff_now,
                     root_symbol=c_state.root_symbol,
                     mark_open_incomplete=mark_open_inc,
                 )
+                if (
+                    self._late_tick_grace_sec > 0
+                    and self._aggregator.has_grace_open_bar(cid, c_state.live_mode, tf)
+                ):
+                    grace_flush_now = max(eff_now, self._clock())
+                    if grace_flush_now > eff_now:
+                        flushed_grace = self._aggregator.flush_closed_bars(
+                            now_utc=grace_flush_now,
+                            contract_id=cid,
+                            live_mode=c_state.live_mode,
+                        )
                 k_rev = (cid.strip().upper(), bool(c_state.live_mode))
                 self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
             if not consume_pending:
@@ -3545,6 +3557,15 @@ class LiveFeedService:
             self._ensure_generation(expected_gen)
             self._recovered_historical_count += 1
             await self._emit_signal(closed_evt, "RECOVERED_HISTORICAL")
+
+        if flushed_grace:
+            self._ensure_generation(expected_gen)
+            self._enqueue_live_persist_events(
+                flushed_grace,
+                now_utc=grace_flush_now,
+                broadcast=True,
+                expected_gen=expected_gen,
+            )
 
         if recon.open_bar is not None:
             skey_open = (
