@@ -344,6 +344,8 @@ class AdmissionResult:
     reason: str | None = None
     binding_snapshot: dict[str, Any] | None = None
     billing_account_scope: str | None = None
+    verified_policy: G4Policy | None = None
+    verified_rubric: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1351,10 +1353,20 @@ def validate_real_attempt_provenance(
         raise G4ProvenanceError("SKIPPED_INELIGIBLE_STATE", "No open blocking findings in review.")
 
     roster: list[dict[str, str]] = []
+    seen_fids: set[str] = set()
     for f in eligible_findings:
+        fid = str(f.get("id", "")).strip()
+        if not fid:
+            raise G4ProvenanceError("SKIPPED_INVALID_REVIEW", "Finding missing non-empty 'id'.")
+        if fid in seen_fids:
+            raise G4ProvenanceError(
+                "SKIPPED_INVALID_REVIEW",
+                f"Duplicate finding_id '{fid}' in consolidated review.",
+            )
+        seen_fids.add(fid)
         roster.append(
             {
-                "finding_id": str(f["id"]).strip(),
+                "finding_id": fid,
                 "canonical_finding_key": compute_canonical_finding_key(f),
             }
         )
@@ -1385,6 +1397,64 @@ def validate_real_attempt_provenance(
     )
 
 
+def _is_valid_coordinator_decision_value(val: Any) -> bool:
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, dict):
+        primary = val.get("decision") if "decision" in val else val.get("status")
+        return isinstance(primary, str) and bool(primary.strip())
+    return False
+
+
+def validate_real_projected_payload_schema(payload_text: str) -> tuple[bool, str | None]:
+    """Verify real outbound payload strictly matches the closed 11-field 1.0.0-structured-only schema."""
+    prefix = "<g4_finding_data>\n"
+    suffix = "\n</g4_finding_data>"
+    if not (payload_text.startswith(prefix) and payload_text.endswith(suffix)):
+        return (False, "payload_envelope_invalid")
+    body = payload_text[len(prefix) : -len(suffix)]
+    try:
+        parsed = json.loads(body, object_pairs_hook=sg._reject_duplicate_keys)
+    except Exception:
+        return (False, "payload_json_invalid")
+    if not isinstance(parsed, dict):
+        return (False, "payload_not_object")
+    expected_keys = {
+        "finding_layer_tag",
+        "packet_layer_tags",
+        "file_in_owned_paths",
+        "file_in_denied_paths",
+        "severity",
+        "category",
+        "reproduction_verified",
+        "detected_by_passes",
+        "scope_freeze_applied",
+        "g4_rounds_in_packet",
+        "failed_candidates_in_packet",
+    }
+    if set(parsed.keys()) != expected_keys:
+        return (False, "payload_keys_mismatch")
+    allowed_layers = set(FINDING_LAYER_PRECEDENCE)
+    if parsed["finding_layer_tag"] not in allowed_layers:
+        return (False, "payload_invalid_finding_layer_tag")
+    pkt_tags = parsed["packet_layer_tags"]
+    if not isinstance(pkt_tags, list) or not pkt_tags or any(t not in allowed_layers for t in pkt_tags):
+        return (False, "payload_invalid_packet_layer_tags")
+    for bkey in ("file_in_owned_paths", "file_in_denied_paths", "reproduction_verified", "scope_freeze_applied"):
+        if not isinstance(parsed[bkey], bool):
+            return (False, f"payload_invalid_bool:{bkey}")
+    if parsed["severity"] not in ALLOWED_SEVERITIES:
+        return (False, "payload_invalid_severity")
+    if parsed["category"] not in ALLOWED_CATEGORIES:
+        return (False, "payload_invalid_category")
+    if type(parsed["detected_by_passes"]) is not int or parsed["detected_by_passes"] not in (1, 2):
+        return (False, "payload_invalid_detected_by_passes")
+    for ikey in ("g4_rounds_in_packet", "failed_candidates_in_packet"):
+        if type(parsed[ikey]) is not int or parsed[ikey] < 0:
+            return (False, f"payload_invalid_int:{ikey}")
+    return (True, None)
+
+
 def record_decision(
     *,
     review_path: Path,
@@ -1404,13 +1474,19 @@ def record_decision(
     if not isinstance(coordinator_decisions, dict):
         raise ValueError("coordinator_decisions must be a JSON object mapping finding_id -> decision.")
 
-    roster_ids = {item["finding_id"] for item in ctx.eligible_finding_roster}
+    roster_ids = [item["finding_id"] for item in ctx.eligible_finding_roster]
+    if len(roster_ids) != len(set(roster_ids)):
+        raise ValueError("Duplicate finding_id detected in eligible_finding_roster.")
+    roster_id_set = set(roster_ids)
     decision_ids = set(coordinator_decisions.keys())
-    if decision_ids != roster_ids:
+    if decision_ids != roster_id_set:
         raise ValueError(
             f"coordinator_decisions keys must match eligible_finding_roster 1-to-1: "
-            f"missing={sorted(roster_ids - decision_ids)}, extra={sorted(decision_ids - roster_ids)}"
+            f"missing={sorted(roster_id_set - decision_ids)}, extra={sorted(decision_ids - roster_id_set)}"
         )
+    for fid, dval in coordinator_decisions.items():
+        if not _is_valid_coordinator_decision_value(dval):
+            raise ValueError(f"coordinator_decisions[{fid!r}] must be a non-empty decision (null/empty rejected).")
 
     now_ts = (clock or time.time)()
     record: dict[str, Any] = {
@@ -1674,7 +1750,7 @@ class G4BudgetLedger:
         self.lock_path = state_dir / f"g4-budget-{billing_account_scope}.lock"
 
     def _read_unlocked(self) -> dict[str, Any]:
-        """Read existing budget ledger; fail closed on unreadable/corrupt existing file."""
+        """Read existing budget ledger; fail closed on missing/null/corrupt fields in existing file."""
         if not self.ledger_path.exists():
             return {"schema_version": SCHEMA_VERSION, "days": {}, "attempts": {}, "roots": {}, "debits": {}}
         if not self.ledger_path.is_file():
@@ -1683,13 +1759,11 @@ class G4BudgetLedger:
         data = json.loads(raw_text)
         if not isinstance(data, dict):
             raise ValueError("Budget ledger root must be a JSON object.")
+        if data.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError("Budget ledger missing or invalid schema_version.")
         for dict_key in ("days", "attempts", "roots", "debits"):
-            val = data.get(dict_key)
-            if val is None:
-                data[dict_key] = {}
-            elif not isinstance(val, dict):
-                raise ValueError(f"Budget ledger field '{dict_key}' must be an object.")
-        data.setdefault("schema_version", SCHEMA_VERSION)
+            if dict_key not in data or not isinstance(data[dict_key], dict):
+                raise ValueError(f"Budget ledger field '{dict_key}' must be a present JSON object.")
         return data
 
     def try_atomic_debit(
@@ -1709,15 +1783,32 @@ class G4BudgetLedger:
             with _bounded_file_lock(self.lock_path, timeout_sec=lock_timeout_sec, mono_clock=self._mono_clock):
                 data = self._read_unlocked()
                 day_key = _utc_day_str(self._utc_clock())
-                day_bucket = data["days"].setdefault(
-                    day_key,
-                    {"calls": 0, "projected_bytes": 0, "estimated_spend_usd": 0.0},
-                )
-                attempt_calls = int(data["attempts"].get(attempt_key, 0))
-                root_calls = int(data["roots"].get(root_key, 0))
-                day_calls = int(day_bucket.get("calls", 0))
-                day_bytes = int(day_bucket.get("projected_bytes", 0))
-                day_spend = float(day_bucket.get("estimated_spend_usd", 0.0))
+                if day_key in data["days"]:
+                    day_bucket = data["days"][day_key]
+                    if not isinstance(day_bucket, dict):
+                        raise ValueError(f"Budget ledger days[{day_key!r}] must be a JSON object.")
+                else:
+                    day_bucket = {"calls": 0, "projected_bytes": 0, "estimated_spend_usd": 0.0}
+                    data["days"][day_key] = day_bucket
+
+                raw_att = data["attempts"].get(attempt_key, 0)
+                raw_root = data["roots"].get(root_key, 0)
+                raw_d_calls = day_bucket.get("calls", 0)
+                raw_d_bytes = day_bucket.get("projected_bytes", 0)
+                raw_d_spend = day_bucket.get("estimated_spend_usd", 0.0)
+                if (
+                    type(raw_att) is not int
+                    or type(raw_root) is not int
+                    or type(raw_d_calls) is not int
+                    or type(raw_d_bytes) is not int
+                    or not sg._is_finite_number(raw_d_spend)
+                ):
+                    raise ValueError("Budget ledger counter has invalid type.")
+                attempt_calls = raw_att
+                root_calls = raw_root
+                day_calls = raw_d_calls
+                day_bytes = raw_d_bytes
+                day_spend = float(raw_d_spend)
 
                 if attempt_calls >= policy.max_calls_per_attempt:
                     return (False, None, "attempt_calls_cap")
@@ -1753,7 +1844,7 @@ class G4BudgetLedger:
                 data["debits"][debit_tx_id] = debit_record
                 _atomic_write_json(self.ledger_path, data)
                 return (True, debit_record, None)
-        except (G4LockTimeoutError, OSError, json.JSONDecodeError, ValueError, TypeError):
+        except (G4LockTimeoutError, OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
             return (False, None, "budget_ledger_unavailable_or_corrupt")
 
     def get_debit_record(self, debit_tx_id: str) -> dict[str, Any] | None:
@@ -1972,7 +2063,7 @@ def authorize_and_consume_send_permit(
 
     # Step 3: Frozen rubric verification
     try:
-        _rubric, rubric_sha = load_g4_rubric(rubric_path)
+        verified_rubric, rubric_sha = load_g4_rubric(rubric_path)
     except G4PolicyError as exc:
         return AdmissionResult(False, "SKIPPED_POLICY_DRIFT", str(exc))
     if rubric_sha != FROZEN_G4_RUBRIC_V1_SHA256:
@@ -1999,6 +2090,9 @@ def authorize_and_consume_send_permit(
             return AdmissionResult(False, "SKIPPED_EGRESS_POLICY", "real_requires_redacted_g4_allowed")
         if len(payload_bytes) > MAX_PROJECTION_BYTES:
             return AdmissionResult(False, "SKIPPED_EGRESS_POLICY", "real_payload_exceeds_1024_bytes")
+        schema_ok, schema_reason = validate_real_projected_payload_schema(payload_text)
+        if not schema_ok:
+            return AdmissionResult(False, "SKIPPED_EGRESS_POLICY", schema_reason)
         if sg._check_forbidden_egress_patterns(payload_text) is not None:
             return AdmissionResult(False, "SKIPPED_EGRESS_POLICY", "forbidden_egress_pattern")
 
@@ -2021,8 +2115,12 @@ def authorize_and_consume_send_permit(
         ):
             return AdmissionResult(False, "SKIPPED_LATE_OR_STALE_DECISION", "decision_digest_mismatch")
         roster = decision.get("eligible_finding_roster")
-        if not isinstance(roster, list) or not any(
-            isinstance(item, dict) and item.get("finding_id") == finding_id for item in roster
+        coord_decisions = decision.get("coordinator_decisions")
+        if (
+            not isinstance(roster, list)
+            or not isinstance(coord_decisions, dict)
+            or not any(isinstance(item, dict) and item.get("finding_id") == finding_id for item in roster)
+            or not _is_valid_coordinator_decision_value(coord_decisions.get(finding_id))
         ):
             return AdmissionResult(False, "SKIPPED_LATE_OR_STALE_DECISION", "finding_not_in_decision_roster")
 
@@ -2131,6 +2229,8 @@ def authorize_and_consume_send_permit(
                 None,
                 binding_snapshot=binding_snapshot,
                 billing_account_scope=billing_scope,
+                verified_policy=policy,
+                verified_rubric=verified_rubric,
             )
     except (G4LockTimeoutError, OSError):
         return AdmissionResult(False, "SKIPPED_OBSERVER_BUDGET", "binding_lock_timeout")
@@ -2323,10 +2423,12 @@ def reconcile_reservation(
         if state == "IN_FLIGHT":
             lease_mono = res.get("lease_expires_at_mono")
             lease_ts = res.get("lease_expires_at_ts")
-            expired = False
-            if sg._is_finite_number(lease_mono) and mclock() >= float(lease_mono):
-                expired = True
-            elif sg._is_finite_number(lease_ts) and uclock() >= float(lease_ts):
+            if sg._is_finite_number(lease_mono):
+                # Pure monotonic authority: never let a UTC clock jump expire an active monotonic lease
+                expired = mclock() >= float(lease_mono)
+            elif sg._is_finite_number(lease_ts):
+                expired = uclock() >= float(lease_ts)
+            else:
                 expired = True
             if not expired:
                 return CommitResult("IN_FLIGHT", False, False, "SKIPPED_IN_FLIGHT_ACTIVE")
@@ -2631,7 +2733,7 @@ def execute_g4_worker(
         mono_clock=mclock,
         env=env_map,
     )
-    if not admission.allowed:
+    if not admission.allowed or admission.verified_policy is None or admission.verified_rubric is None:
         outcome = sg.ProviderCallOutcome(
             status=admission.status_code,
             fallback_reason=admission.reason,
@@ -2639,8 +2741,11 @@ def execute_g4_worker(
         _atomic_write_json(worker_stage_out, outcome.__dict__)
         return outcome
 
+    verified_policy = admission.verified_policy
+    verified_rubric = admission.verified_rubric
+
     # Final monotonic guard right before transport
-    if (t_call_cutoff_mono - mclock()) < policy.min_provider_call_sec:
+    if (t_call_cutoff_mono - mclock()) < verified_policy.min_provider_call_sec:
         outcome = sg.ProviderCallOutcome(
             status="SKIPPED_OBSERVER_BUDGET",
             fallback_reason="budget_exhausted_before_transport",
@@ -2651,8 +2756,8 @@ def execute_g4_worker(
     caller = provider_call_fn or sg.call_gemini_decision_provider
     outcome = caller(
         api_key=api_key,
-        policy=policy,
-        questions=questions,
+        policy=verified_policy,
+        questions=verified_rubric,
         payload=payload_text,
         t_deadline=t_call_cutoff_mono,
         mono_clock=mclock,
@@ -2669,6 +2774,7 @@ def execute_g4_worker(
 def _write_non_advisory_observation(
     *,
     canonical_out_dir: Path,
+    state_dir: Path,
     finding_id: str,
     canonical_attempt_key: str,
     decision_event_id: str | None,
@@ -2679,15 +2785,18 @@ def _write_non_advisory_observation(
     policy_sha256: str,
     g4_criteria_sha256: str,
     eval_key_sha256: str | None,
+    projection_version: str = PROJECTION_VERSION,
+    root_task_id: str | None = None,
     utc_clock: Callable[[], float] | None = None,
-) -> Path:
-    """Write non-advisory repo observation (zero recommendations/probabilities; visibility_unverified)."""
+) -> Path | None:
+    """Write non-advisory repo observation; record isolated telemetry-loss-g4.jsonl on OSError."""
     safe_fid = re.sub(r"[^A-Za-z0-9._-]", "_", finding_id)[:64]
     obs_path = canonical_out_dir / "observations" / f"semantic_gate_g4_obs.{safe_fid}.json"
     obs_record: dict[str, Any] = {
         "schema_version": OBSERVATION_SCHEMA_VERSION,
         "observed_at_utc": sg.utc_now_iso((utc_clock or time.time)()),
         "canonical_attempt_key": canonical_attempt_key,
+        "root_task_id": root_task_id,
         "finding_id": finding_id,
         "decision_event_id": decision_event_id,
         "status": status,
@@ -2697,11 +2806,24 @@ def _write_non_advisory_observation(
         "provenance": provenance,
         "policy_sha256": policy_sha256,
         "g4_criteria_sha256": g4_criteria_sha256,
+        "projection_version": projection_version,
         "eval_key_sha256": eval_key_sha256,
         "advice_sealed": True,
     }
-    sg.atomic_link_publish(obs_path, obs_record)
-    return obs_path
+    try:
+        sg.atomic_link_publish(obs_path, obs_record)
+        return obs_path
+    except OSError:
+        append_g4_telemetry_loss(
+            state_dir=state_dir,
+            canonical_attempt_key=canonical_attempt_key,
+            finding_id=finding_id,
+            eval_key_sha256=eval_key_sha256,
+            policy_sha256=policy_sha256,
+            loss_reason="observation_write_failed",
+            clock=utc_clock,
+        )
+        return None
 
 
 def run_g4_observer(
@@ -2848,6 +2970,7 @@ def run_g4_observer(
         except Exception:
             _bump("SKIPPED_NO_COMMITTED_DECISION")
             return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}
+        coord_decisions = decision_data.get("coordinator_decisions")
         if (
             not isinstance(decision_data, dict)
             or decision_data.get("canonical_attempt_key") != canonical_attempt_key
@@ -2856,6 +2979,11 @@ def run_g4_observer(
             or decision_data.get("actual_packet_sha256") != ctx.actual_packet_sha256
             or decision_data.get("exact_packet_epoch") != ctx.exact_packet_epoch
             or str(decision_data.get("committed_at_utc", "")) > observer_started_iso
+            or not isinstance(coord_decisions, dict)
+            or any(
+                not _is_valid_coordinator_decision_value(coord_decisions.get(item["finding_id"]))
+                for item in ctx.eligible_finding_roster
+            )
         ):
             _bump("SKIPPED_LATE_OR_STALE_DECISION")
             return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}
@@ -2890,6 +3018,7 @@ def run_g4_observer(
                 _bump("SKIPPED_BUDGET_CAP")
                 _write_non_advisory_observation(
                     canonical_out_dir=out_dir,
+                    state_dir=resolved_state_dir,
                     finding_id=fid,
                     canonical_attempt_key=canonical_attempt_key,
                     decision_event_id=str(decision_data.get("decision_event_id")),
@@ -2899,6 +3028,8 @@ def run_g4_observer(
                     provenance="real_g4_structured_only",
                     policy_sha256=policy_sha256,
                     g4_criteria_sha256=rubric_sha256,
+                    projection_version=policy.projection_version,
+                    root_task_id=ctx.root_task_id,
                     eval_key_sha256=None,
                     utc_clock=uclock,
                 )
@@ -2914,6 +3045,7 @@ def run_g4_observer(
                 _bump("SKIPPED_INCOMPLETE_SCOPE")
                 _write_non_advisory_observation(
                     canonical_out_dir=out_dir,
+                    state_dir=resolved_state_dir,
                     finding_id=fid,
                     canonical_attempt_key=canonical_attempt_key,
                     decision_event_id=str(decision_data.get("decision_event_id")),
@@ -2923,6 +3055,8 @@ def run_g4_observer(
                     provenance="real_g4_structured_only",
                     policy_sha256=policy_sha256,
                     g4_criteria_sha256=rubric_sha256,
+                    projection_version=policy.projection_version,
+                    root_task_id=ctx.root_task_id,
                     eval_key_sha256=None,
                     utc_clock=uclock,
                 )
@@ -3006,6 +3140,7 @@ def run_g4_observer(
             if existing.status_code != "SKIPPED_IN_FLIGHT_ACTIVE":
                 _write_non_advisory_observation(
                     canonical_out_dir=out_dir,
+                    state_dir=resolved_state_dir,
                     finding_id=fid,
                     canonical_attempt_key=canonical_attempt_key,
                     decision_event_id=item["decision_event_id"],
@@ -3015,6 +3150,8 @@ def run_g4_observer(
                     provenance=item["provenance"],
                     policy_sha256=policy_sha256,
                     g4_criteria_sha256=rubric_sha256,
+                    projection_version=policy.projection_version,
+                    root_task_id=item["root_key"],
                     eval_key_sha256=eval_key,
                     utc_clock=uclock,
                 )
@@ -3030,6 +3167,7 @@ def run_g4_observer(
             _bump("SKIPPED_OBSERVER_BUDGET")
             _write_non_advisory_observation(
                 canonical_out_dir=out_dir,
+                state_dir=resolved_state_dir,
                 finding_id=fid,
                 canonical_attempt_key=canonical_attempt_key,
                 decision_event_id=item["decision_event_id"],
@@ -3039,6 +3177,8 @@ def run_g4_observer(
                 provenance=item["provenance"],
                 policy_sha256=policy_sha256,
                 g4_criteria_sha256=rubric_sha256,
+                projection_version=policy.projection_version,
+                root_task_id=item["root_key"],
                 eval_key_sha256=eval_key,
                 utc_clock=uclock,
             )
@@ -3096,6 +3236,7 @@ def run_g4_observer(
                 _bump("SKIPPED_BUDGET_CAP")
                 _write_non_advisory_observation(
                     canonical_out_dir=out_dir,
+                    state_dir=resolved_state_dir,
                     finding_id=fid,
                     canonical_attempt_key=canonical_attempt_key,
                     decision_event_id=item["decision_event_id"],
@@ -3105,6 +3246,8 @@ def run_g4_observer(
                     provenance=item["provenance"],
                     policy_sha256=policy_sha256,
                     g4_criteria_sha256=rubric_sha256,
+                    projection_version=policy.projection_version,
+                    root_task_id=item["root_key"],
                     eval_key_sha256=eval_key,
                     utc_clock=uclock,
                 )
@@ -3211,6 +3354,7 @@ def run_g4_observer(
                     _bump(commit_res.status_code)
                     _write_non_advisory_observation(
                         canonical_out_dir=out_dir,
+                        state_dir=resolved_state_dir,
                         finding_id=fid,
                         canonical_attempt_key=canonical_attempt_key,
                         decision_event_id=item["decision_event_id"],
@@ -3220,6 +3364,8 @@ def run_g4_observer(
                         provenance=item["provenance"],
                         policy_sha256=policy_sha256,
                         g4_criteria_sha256=rubric_sha256,
+                        projection_version=policy.projection_version,
+                        root_task_id=item["root_key"],
                         eval_key_sha256=eval_key,
                         utc_clock=uclock,
                     )
@@ -3234,6 +3380,7 @@ def run_g4_observer(
                     _bump("INVALID_PROVIDER_RESPONSE")
                     _write_non_advisory_observation(
                         canonical_out_dir=out_dir,
+                        state_dir=resolved_state_dir,
                         finding_id=fid,
                         canonical_attempt_key=canonical_attempt_key,
                         decision_event_id=item["decision_event_id"],
@@ -3243,6 +3390,8 @@ def run_g4_observer(
                         provenance=item["provenance"],
                         policy_sha256=policy_sha256,
                         g4_criteria_sha256=rubric_sha256,
+                        projection_version=policy.projection_version,
+                        root_task_id=item["root_key"],
                         eval_key_sha256=eval_key,
                         utc_clock=uclock,
                     )
@@ -3266,6 +3415,7 @@ def run_g4_observer(
                 _bump(outcome.status)
                 _write_non_advisory_observation(
                     canonical_out_dir=out_dir,
+                    state_dir=resolved_state_dir,
                     finding_id=fid,
                     canonical_attempt_key=canonical_attempt_key,
                     decision_event_id=item["decision_event_id"],
@@ -3275,6 +3425,8 @@ def run_g4_observer(
                     provenance=item["provenance"],
                     policy_sha256=policy_sha256,
                     g4_criteria_sha256=rubric_sha256,
+                    projection_version=policy.projection_version,
+                    root_task_id=item["root_key"],
                     eval_key_sha256=eval_key,
                     utc_clock=uclock,
                 )
@@ -3291,6 +3443,7 @@ def run_g4_observer(
                 _bump(outcome.status)
                 _write_non_advisory_observation(
                     canonical_out_dir=out_dir,
+                    state_dir=resolved_state_dir,
                     finding_id=fid,
                     canonical_attempt_key=canonical_attempt_key,
                     decision_event_id=item["decision_event_id"],
@@ -3300,6 +3453,8 @@ def run_g4_observer(
                     provenance=item["provenance"],
                     policy_sha256=policy_sha256,
                     g4_criteria_sha256=rubric_sha256,
+                    projection_version=policy.projection_version,
+                    root_task_id=item["root_key"],
                     eval_key_sha256=eval_key,
                     utc_clock=uclock,
                 )
@@ -3425,10 +3580,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "observe":
         repo_root = Path(args.repo_root).resolve()
         pol_path = Path(args.policy_path)
-        if not pol_path.is_absolute():
+        if not pol_path.is_absolute() and not pol_path.is_file():
             pol_path = repo_root / pol_path
         rub_path = Path(args.rubric_path)
-        if not rub_path.is_absolute():
+        if not rub_path.is_absolute() and not rub_path.is_file():
             rub_path = repo_root / rub_path
         summary = run_g4_observer(
             repo_root=repo_root,

@@ -1596,3 +1596,189 @@ def test_g4_regressions_corrupt_budget_cooldown_inflight_and_forged_report(tmp_p
     )
     assert rep["g4_verdict"] == "INSUFFICIENT_EVIDENCE"
     assert rep["reconciled_census"]["independence_attested"] is False
+
+
+def test_g4_round2_regressions_schema_decisions_budget_monotonic_loss_and_census(
+    tmp_path: Path,
+) -> None:
+    # P2-01: Worker admission rejects real payload outside closed 11-field schema
+    ok_bad_schema, reason_bad = sg4.validate_real_projected_payload_schema(
+        "<g4_finding_data>\n{\"free_text\":\"leaked prose\"}\n</g4_finding_data>"
+    )
+    assert not ok_bad_schema and reason_bad == "payload_keys_mismatch"
+
+    # P1-02: record_decision rejects null or empty coordinator decision values
+    fx_null = _build_real_attempt_fixture(tmp_path / "null_dec")
+    with pytest.raises(ValueError, match="non-empty decision"):
+        sg4.record_decision(
+            review_path=fx_null["review_path"],
+            ledger_path=fx_null["ledger_path"],
+            tracker_path=fx_null["tracker_path"],
+            readiness_path=fx_null["readiness_path"],
+            coordinator_decisions={"F-01": None},
+        )
+
+    # P1-03: Duplicate finding_id in consolidated review is rejected fail-closed
+    fx_dup = _build_real_attempt_fixture(
+        tmp_path / "dup_fid",
+        review_extra={
+            "blocking_open_count": 2,
+            "consolidated_findings": [
+                {
+                    "id": "F-01",
+                    "source_ids": ["P1-F1"],
+                    "file": "backend/app/engine/calc.py",
+                    "severity": "high",
+                    "category": "correctness",
+                    "reproduction_result": {"verified": True},
+                    "detected_by": ["pass1"],
+                    "blocking": True,
+                    "status": "OPEN",
+                },
+                {
+                    "id": "F-01",
+                    "source_ids": ["P2-F1"],
+                    "file": "backend/app/engine/other.py",
+                    "severity": "medium",
+                    "category": "correctness",
+                    "reproduction_result": {"verified": False},
+                    "detected_by": ["pass2"],
+                    "blocking": True,
+                    "status": "OPEN",
+                },
+            ],
+        },
+    )
+    with pytest.raises(sg4.G4ProvenanceError) as exc_dup:
+        sg4.validate_real_attempt_provenance(
+            review_path=fx_dup["review_path"],
+            ledger_path=fx_dup["ledger_path"],
+            tracker_path=fx_dup["tracker_path"],
+            readiness_path=fx_dup["readiness_path"],
+        )
+    assert exc_dup.value.code == "SKIPPED_INVALID_REVIEW"
+
+    # P2-03 & P1-06: Budget ledger missing required keys ({}) or non-dict day bucket fails closed
+    policy_path = _write_json(
+        tmp_path / "g4-real-policy.json",
+        _base_policy_dict(mode="advisory_with_fallback", outbound="redacted_g4_allowed"),
+    )
+    policy, policy_sha = sg4.load_g4_policy(policy_path)
+    state_b = tmp_path / "state_b"
+    state_b.mkdir(parents=True, exist_ok=True)
+    scope = sg4.compute_billing_account_scope("123456789012", policy.deployment_binding_id)
+    budget = sg4.G4BudgetLedger(
+        state_dir=state_b,
+        billing_account_scope=scope,
+        utc_clock=lambda: 1797000000.0,
+    )
+    # Empty object {} missing required keys -> fails closed
+    budget.ledger_path.write_text("{}", encoding="utf-8")
+    ok_empty, _, r_empty = budget.try_atomic_debit(
+        policy=policy,
+        attempt_key="a1",
+        root_key="r1",
+        eval_key_sha256="a" * 64,
+        outbound_payload_sha256="b" * 64,
+        policy_sha256=policy_sha,
+        projected_bytes=100,
+    )
+    assert not ok_empty and r_empty == "budget_ledger_unavailable_or_corrupt"
+    assert budget.ledger_path.read_text(encoding="utf-8") == "{}"
+
+    # Valid outer JSON with list day bucket -> fails closed without AttributeError
+    bad_bucket_json = json.dumps(
+        {
+            "schema_version": "1.0.0",
+            "days": {"2026-12-11": ["corrupt"]},
+            "attempts": {},
+            "roots": {},
+            "debits": {},
+        }
+    )
+    budget.ledger_path.write_text(bad_bucket_json, encoding="utf-8")
+    ok_lb, _, r_lb = budget.try_atomic_debit(
+        policy=policy,
+        attempt_key="a1",
+        root_key="r1",
+        eval_key_sha256="a" * 64,
+        outbound_payload_sha256="b" * 64,
+        policy_sha256=policy_sha,
+        projected_bytes=100,
+    )
+    assert not ok_lb and r_lb == "budget_ledger_unavailable_or_corrupt"
+
+    # P1-04: Forward UTC jump does NOT expire an active monotonic IN_FLIGHT lease
+    res_mono = _write_json(
+        tmp_path / "res_mono.json",
+        {
+            "state": "IN_FLIGHT",
+            "owner_token": "ot-1",
+            "eval_key_sha256": "e" * 64,
+            "lease_expires_at_mono": 130.0,
+            "lease_expires_at_ts": 1000.0,
+        },
+    )
+    rec_mono = sg4.reconcile_reservation(
+        reservation_path=res_mono,
+        reservation_lock_path=tmp_path / "res_mono.lock",
+        embargo_path=tmp_path / "emb_mono.json",
+        expected_eval_key_sha256="e" * 64,
+        mono_clock=lambda: 110.0,
+        utc_clock=lambda: 9999999999.0,  # huge forward UTC jump
+    )
+    assert rec_mono.reservation_state == "IN_FLIGHT"
+    assert rec_mono.status_code == "SKIPPED_IN_FLIGHT_ACTIVE"
+
+    # P1-05 & P2-04: Observation write failure records isolated telemetry-loss-g4.jsonl,
+    # and valid observer-written observation includes projection_version for census accounting
+    obs_out = tmp_path / "obs_ok"
+    written_obs = sg4._write_non_advisory_observation(
+        canonical_out_dir=obs_out,
+        state_dir=state_b,
+        finding_id="F-01",
+        canonical_attempt_key="a" * 64,
+        decision_event_id="dec-1",
+        status="LIVE_EVALUATED",
+        replayed=False,
+        embargo_artifact_sha256="b" * 64,
+        provenance="real_g4_structured_only",
+        policy_sha256=policy_sha,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        projection_version=policy.projection_version,
+        root_task_id="ROOT-1",
+        eval_key_sha256="c" * 64,
+    )
+    assert written_obs is not None and written_obs.is_file()
+    obs_data = json.loads(written_obs.read_text(encoding="utf-8"))
+    census = sgr.compute_g4_reconciled_census_and_verdict(
+        records=[obs_data],
+        target_policy_sha256=policy_sha,
+    )
+    assert census["visibility_unverified_count"] == 1
+    assert census["excluded_other_stratum_count"] == 0
+
+    # Force OSError on observation write by making observations a regular file
+    bad_out = tmp_path / "obs_fail"
+    bad_out.mkdir(parents=True, exist_ok=True)
+    (bad_out / "observations").write_text("not-a-dir", encoding="utf-8")
+    failed_obs = sg4._write_non_advisory_observation(
+        canonical_out_dir=bad_out,
+        state_dir=state_b,
+        finding_id="F-ERR",
+        canonical_attempt_key="a" * 64,
+        decision_event_id="dec-1",
+        status="LIVE_EVALUATED",
+        replayed=False,
+        embargo_artifact_sha256="b" * 64,
+        provenance="real_g4_structured_only",
+        policy_sha256=policy_sha,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        projection_version=policy.projection_version,
+        root_task_id="ROOT-1",
+        eval_key_sha256="c" * 64,
+    )
+    assert failed_obs is None
+    loss_summary = sgr.aggregate_g4_telemetry_loss(state_b / sg4.TELEMETRY_LOSS_G4_FILENAME)
+    assert loss_summary["dedup_entries"] == 1
+    assert loss_summary["by_reason"] == {"observation_write_failed": 1}

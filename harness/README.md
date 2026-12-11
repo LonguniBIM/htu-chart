@@ -91,7 +91,7 @@ python topstep-chart-app/harness/scripts/semantic_gate_g4.py record-decision `
 # Detached Phase 1 real-shadow observer (fail-closed without matching interactive-TTY g4_triage_grant):
 python topstep-chart-app/harness/scripts/semantic_gate_g4.py observe `
   --repo-root topstep-chart-app `
-  --policy-path topstep-chart-app/harness/semantic-gate-g4-policy.json `
+  --policy-path harness/semantic-gate-g4-policy.json `
   --review-json <CONSOLIDATED_REVIEW_JSON> `
   --ledger-json <LEDGER_JSON> `
   --tracker-json <G4_TRACKER_JSON> `
