@@ -678,6 +678,28 @@ class BarAggregator:
             return res.bar
         return None
 
+    def _drain_all_due_grace_events(
+        self,
+        *,
+        cid: str,
+        live_mode: bool,
+        eff_now: int,
+        eff_root: str | None,
+        skip_timeframes: Collection[str] = (),
+    ) -> list[AggregatedBarEvent]:
+        """Drain all due grace/open/future bars across non-skipped timeframes at eff_now."""
+        drained: list[AggregatedBarEvent] = []
+        for drain_tf in self._timeframes:
+            if drain_tf in skip_timeframes:
+                continue
+            due_closed, promoted_open = self._drain_due_grace_bars(
+                (cid, live_mode, drain_tf), eff_now, eff_root
+            )
+            drained.extend(due_closed)
+            if promoted_open is not None:
+                drained.append(promoted_open)
+        return drained
+
     def process_tick(
         self,
         tick: NormalizedTick,
@@ -699,8 +721,22 @@ class BarAggregator:
             m1_bucket = bucket_open_utc(ts_sec, "1m")
             m1_rest_closed = self._rest_authoritative_closed_times.get(m1_key)
             if m1_rest_closed is not None and m1_bucket <= m1_rest_closed:
-                # Never double-count ticks belonging to REST-confirmed 1m minutes into HTF bars.
-                return TickProcessResult(accepted=True, reason=None, events=())
+                # Never double-count ticks belonging to REST-confirmed 1m minutes into HTF bars,
+                # while still draining any due grace/open/future bars at eff_now (P1-03).
+                drained_events: list[AggregatedBarEvent] = []
+                if self._late_tick_grace_sec > 0:
+                    drained_events = self._drain_all_due_grace_events(
+                        cid=cid,
+                        live_mode=live_mode,
+                        eff_now=eff_now,
+                        eff_root=eff_root,
+                        skip_timeframes=skip_timeframes,
+                    )
+                return TickProcessResult(
+                    accepted=True,
+                    reason=None,
+                    events=tuple(drained_events),
+                )
             m1_last_closed = self._last_closed_times.get(m1_key)
             m1_projected_closed = m1_last_closed
             if self._late_tick_grace_sec > 0 and "1m" not in skip_timeframes:
@@ -713,17 +749,15 @@ class BarAggregator:
                         else max(m1_projected_closed, state.bar.time)
                     )
             if m1_projected_closed is not None and m1_bucket <= m1_projected_closed:
-                drained_events: list[AggregatedBarEvent] = []
+                drained_events = []
                 if self._late_tick_grace_sec > 0:
-                    for drain_tf in self._timeframes:
-                        if drain_tf in skip_timeframes:
-                            continue
-                        due_closed, promoted_open = self._drain_due_grace_bars(
-                            (cid, live_mode, drain_tf), eff_now, eff_root
-                        )
-                        drained_events.extend(due_closed)
-                        if promoted_open is not None:
-                            drained_events.append(promoted_open)
+                    drained_events = self._drain_all_due_grace_events(
+                        cid=cid,
+                        live_mode=live_mode,
+                        eff_now=eff_now,
+                        eff_root=eff_root,
+                        skip_timeframes=skip_timeframes,
+                    )
                 return TickProcessResult(
                     accepted=True,
                     reason=None,
@@ -1511,7 +1545,7 @@ class BarAggregator:
                 pending_set.discard(rebuilt_open.time)
                 if not pending_set:
                     self._incomplete_open_buckets.pop(stream_key, None)
-            if mark_open_incomplete:
+            if mark_open_incomplete or stream_key in temp_agg._incomplete_open_bars:
                 self._incomplete_open_bars.add(stream_key)
             else:
                 self._incomplete_open_bars.discard(stream_key)
@@ -1584,8 +1618,8 @@ class BarAggregator:
         eff_now = now_utc if now_utc is not None else _utc_now_sec()
         eff_root = self._resolve_root(cid, eff_live, root_symbol)
         stream_key = (cid, eff_live, tf)
-        self._grace_open_bars.pop(stream_key, None)
-        self._pending_future_bars.pop(stream_key, None)
+        pre_grace = self._grace_open_bars.pop(stream_key, None)
+        pre_future = self._pending_future_bars.pop(stream_key, None)
 
         prev_closed = self._last_closed_times.get(stream_key)
         pre_open = self._open_bars.get(stream_key)
@@ -1877,6 +1911,46 @@ class BarAggregator:
         )
         if rest_last_closed is not None:
             self._rest_authoritative_closed_times[stream_key] = rest_last_closed
+
+        closed_times_set = {e.bar.time for e in closed_events}
+        rejected_times_set = {r[0] for r in rejected_bars}
+        if (
+            pre_grace is not None
+            and self._late_tick_grace_sec > 0
+            and eff_now < self._bar_deadline_utc(pre_grace.bar.time, tf, eff_root)
+            and pre_grace.bar.time not in closed_times_set
+            and pre_grace.bar.time not in rejected_times_set
+            and (final_last_closed is None or pre_grace.bar.time > final_last_closed)
+            and (latest_open_bar is None or latest_open_bar.time > pre_grace.bar.time)
+        ):
+            self._grace_open_bars[stream_key] = pre_grace
+        if (
+            pre_future
+            and self._late_tick_grace_sec > 0
+            and not rejected_times_set
+        ):
+            min_allowed = max(
+                (
+                    t
+                    for t in (
+                        final_last_closed,
+                        latest_open_bar.time if latest_open_bar is not None else None,
+                        pre_grace.bar.time
+                        if stream_key in self._grace_open_bars and pre_grace is not None
+                        else None,
+                    )
+                    if t is not None
+                ),
+                default=None,
+            )
+            retained_futures = {
+                b_ts: f_state
+                for b_ts, f_state in pre_future.items()
+                if (min_allowed is None or b_ts > min_allowed)
+                and eff_now < self._bar_deadline_utc(b_ts, tf, eff_root)
+            }
+            if retained_futures:
+                self._pending_future_bars[stream_key] = retained_futures
 
         return ReconciliationResult(
             contract_id=cid,

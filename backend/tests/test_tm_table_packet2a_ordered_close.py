@@ -2871,3 +2871,222 @@ async def test_r4_p2_r04_02_single_tf_recovery_preserves_other_tf_discarded_mark
                 await svc.stop()
     finally:
         sqlite_store.close()
+
+
+def test_r5_p1_01_reconcile_recovery_preserves_incomplete_flag_on_promoted_future() -> None:
+    """Contract: reconcile_recovery(..., mark_open_incomplete=False) preserves
+    stream_key in temp_agg._incomplete_open_bars when an incomplete _pending_future_bars
+    entry promotes to _open_bars during recovery.
+
+    Defect caught (P1-01/P2-R04-02): Copying rebuilt_open back overwrote
+    self._incomplete_open_bars using only mark_open_incomplete, silently promoting an
+    incomplete future bar as complete.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+    t_1816 = t_1800 + (16 * 60)
+    t_1817 = t_1800 + (17 * 60)
+    m1_key = (CID_MES, False, "1m")
+
+    agg = BarAggregator(timeframes=("1m",), late_tick_grace_sec=2)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1814 + 10, 100.0, 1.0), now_utc=t_1814 + 10)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1815 + 10, 101.0, 1.0), now_utc=t_1815)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1816 + 10, 102.0, 1.0), now_utc=t_1815 + 1)
+    agg.mark_active_open_bars_incomplete(CID_MES, False)
+
+    recon = agg.reconcile_recovery(
+        contract_id=CID_MES,
+        live_mode=False,
+        timeframe="1m",
+        historical_bars=[
+            OHLCVBar(t_1814, 100.0, 100.0, 100.0, 100.0, 1.0, is_closed=True),
+            OHLCVBar(t_1815, 101.0, 101.0, 101.0, 101.0, 1.0, is_closed=True),
+        ],
+        buffered_ticks=[],
+        now_utc=t_1816 + 1,
+        root_symbol="MES",
+        mark_open_incomplete=False,
+    )
+    assert recon.open_bar is not None and recon.open_bar.bar.time == t_1816
+    assert m1_key in agg._incomplete_open_bars
+
+    # At deadline 18:17:02, incomplete 18:16 MUST be discarded rather than emitted as closed.
+    flushed = agg.flush_closed_bars(now_utc=t_1817 + 2)
+    assert flushed == []
+    assert agg.pop_discarded_incomplete_bars(contract_id=CID_MES, live_mode=False) == [
+        (CID_MES, False, "1m", t_1816)
+    ]
+
+
+def test_r5_p2_f03_01_reconcile_from_1m_bars_preserves_unexpired_htf_grace() -> None:
+    """Contract: reconcile_from_1m_bars at 18:15:01 preserves an unexpired 15m@18:00 grace
+    bar when not superseded by closed_events, rejected_bars, or final_last_closed.
+
+    Defect caught (P2-F03-01): Unconditionally popping self._grace_open_bars at entry of
+    reconcile_from_1m_bars wiped 15m@18:00 while its grace window was still active.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+
+    agg = BarAggregator(timeframes=("1m", "15m"), late_tick_grace_sec=2)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1814 + 10, 5950.0, 2.0), now_utc=t_1814 + 10)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1815 + 5, 5951.0, 1.0), now_utc=t_1815 + 1)
+    assert agg.has_grace_open_bar(CID_MES, False, "15m") is True
+
+    recon = agg.reconcile_from_1m_bars(
+        contract_id=CID_MES,
+        live_mode=False,
+        timeframe="15m",
+        closed_1m_bars=[],
+        open_1m_bar=OHLCVBar(t_1815, 5951.0, 5951.0, 5951.0, 5951.0, 1.0, is_closed=False),
+        now_utc=t_1815 + 1,
+        root_symbol="MES",
+        covered_start_utc=t_1815,
+    )
+    assert recon.open_bar is not None and recon.open_bar.bar.time == t_1815
+    assert agg.has_grace_open_bar(CID_MES, False, "15m") is True
+    assert agg._grace_open_bars[(CID_MES, False, "15m")].bar.time == t_1800
+
+
+def test_r5_p1_03_rest_confirmed_stale_tick_at_deadline_still_drains_due_grace() -> None:
+    """Contract: When a tick belongs to a REST-confirmed 1m minute (<= m1_rest_closed) at
+    deadline eff_now (18:15:02), process_tick drains due grace/open/future bars at eff_now
+    before returning early so due 1m@18:14 and 15m@18:00 closes are emitted.
+
+    Defect caught (P1-03): Early return on m1_rest_closed returned events=() before
+    draining due grace bars at eff_now.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1813 = t_1800 + (13 * 60)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+
+    agg = BarAggregator(timeframes=("1m", "15m"), late_tick_grace_sec=2)
+    agg.set_last_closed_time(CID_MES, False, "1m", t_1813, authoritative=True)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1814 + 10, 5950.0, 2.0), now_utc=t_1814 + 10)
+
+    res = agg.process_tick(
+        NormalizedTick(CID_MES, False, t_1813 + 30, 5948.0, 1.0),
+        now_utc=t_1815 + 2,
+    )
+    assert res.accepted is True
+    closed_pairs = {(e.timeframe, e.bar.time) for e in res.events if e.bar.is_closed}
+    assert closed_pairs == {("1m", t_1814), ("15m", t_1800)}
+    assert agg.has_grace_open_bar(CID_MES, False, "1m") is False
+    assert agg.get_open_bar(CID_MES, False, "1m") is None
+
+
+@pytest.mark.asyncio
+async def test_r5_p1_02_post_reconcile_flushed_discarded_open_does_not_leak_stale_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When post-reconcile flushed_grace discards an expired incomplete open bar so
+    aggregator.get_open_bar returns None, _recover_single_timeframe_rest derives
+    effective_open_bar=None — never publishing stale recon.open_bar to WS or HTF rebuild.
+
+    Defect caught (P1-02): Reusing stale recon.open_bar after flush_closed_bars discarded the
+    incomplete open bar published stale open bars to WS and passed them to HTF rebuild.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1813 = t_1800 + (13 * 60)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+    t_1816 = t_1800 + (16 * 60)
+    clock_ref = [t_1815 + 1]
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=2)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        broadcaster = WsBroadcaster()
+        ws_events: list[tuple[str, int, bool]] = []
+        orig_pub = broadcaster.publish_bar
+        monkeypatch.setattr(
+            broadcaster,
+            "publish_bar",
+            lambda evt: (
+                ws_events.append((evt.timeframe, evt.bar.time, evt.bar.is_closed)),
+                orig_pub(evt),
+            )[1],
+        )
+
+        def _rest_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/Auth/loginKey":
+                return httpx.Response(200, json={"success": True, "token": "jwt-r5-p102"})
+            if request.url.path == "/api/History/retrieveBars":
+                # Advance wall clock past BOTH 18:14 and 18:15 deadlines during 1m REST fetch.
+                clock_ref[0] = t_1816 + 2
+                bars = [
+                    OHLCVBar(t_1813, 5949.0, 5950.0, 5948.5, 5949.5, 4.0, is_closed=True)
+                ]
+                return httpx.Response(200, json={"success": True, "bars": _bar_wire_payload(bars)})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_rest_handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-r5-p102")
+            rest = TopstepRestClient(settings, auth, client)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                broadcaster=broadcaster,
+                signalr_hub=cast(Any, _StubHub(connected=True)),
+                recovery_timeframes=("1m", "15m"),
+                clock=lambda: clock_ref[0],
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                c_state = svc._contracts[CID_MES]
+                svc._record_gap_bucket(c_state, "1m", t_1813)
+                svc._aggregator.process_tick(
+                    NormalizedTick(CID_MES, False, t_1814 + 10, 5950.0, 1.0),
+                    now_utc=t_1814 + 10,
+                )
+                svc._aggregator.process_tick(
+                    NormalizedTick(CID_MES, False, t_1815 + 10, 5951.0, 1.0),
+                    now_utc=t_1815 + 1,
+                )
+                svc._aggregator.mark_active_open_bars_incomplete(CID_MES, False)
+
+                (
+                    had_gap,
+                    backfill_start_1m,
+                    eff_recon_1m,
+                    _,
+                    non_blocking_spans,
+                ) = await svc._recover_single_timeframe_rest(
+                    cid=CID_MES,
+                    c_state=c_state,
+                    tf="1m",
+                    eff_now=t_1815 + 1,
+                    expected_gen=svc._generation,
+                    pending_by_contract={},
+                )
+                assert svc._aggregator.get_open_bar(CID_MES, False, "1m") is None
+                assert eff_recon_1m.open_bar is None
+                assert ws_events == []
+
+                await svc._recover_higher_timeframes_from_1m(
+                    cid=CID_MES,
+                    c_state=c_state,
+                    higher_tfs=("15m",),
+                    backfill_start_1m=backfill_start_1m,
+                    recon_1m=eff_recon_1m,
+                    eff_now=t_1815 + 1,
+                    had_1m_gap=had_gap,
+                    expected_gen=svc._generation,
+                    non_blocking_1m_gap_spans=non_blocking_spans,
+                )
+                assert all(e[1] < t_1815 for e in ws_events)
+                assert svc._aggregator.get_open_bar(CID_MES, False, "15m") is None
+            finally:
+                await svc.stop()
+    finally:
+        sqlite_store.close()

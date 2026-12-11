@@ -13,7 +13,7 @@ import time
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
@@ -3290,6 +3290,7 @@ class LiveFeedService:
                             live_mode=c_state.live_mode,
                             timeframe=tf,
                         )
+                live_open_bar = self._aggregator.get_open_bar(cid, c_state.live_mode, tf)
                 k_rev = (cid.strip().upper(), bool(c_state.live_mode))
                 self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
             if not consume_pending:
@@ -3568,19 +3569,45 @@ class LiveFeedService:
                 expected_gen=expected_gen,
             )
 
-        if recon.open_bar is not None:
+        effective_open_bar: AggregatedBarEvent | None
+        if live_open_bar is None:
+            effective_open_bar = None
+        elif recon.open_bar is not None and recon.open_bar.bar == live_open_bar:
+            effective_open_bar = recon.open_bar
+        else:
+            effective_open_bar = AggregatedBarEvent(
+                contract_id=cid,
+                live_mode=c_state.live_mode,
+                timeframe=tf,
+                bar=live_open_bar,
+                is_recovered_historical=False,
+                root_symbol=c_state.root_symbol,
+            )
+
+        if effective_open_bar is not None:
             skey_open = (
-                recon.open_bar.contract_id,
-                recon.open_bar.live_mode,
-                recon.open_bar.timeframe,
+                effective_open_bar.contract_id,
+                effective_open_bar.live_mode,
+                effective_open_bar.timeframe,
             )
             if self._is_stream_held(skey_open):
-                self._hold_successor_open(recon.open_bar)
+                self._hold_successor_open(effective_open_bar)
             elif self._broadcaster is not None:
                 self._ensure_generation(expected_gen)
-                self._broadcaster.publish_bar(recon.open_bar)
+                self._broadcaster.publish_bar(effective_open_bar)
 
-        return had_gap, backfill_start, recon, bool(recon.closed_bars), non_blocking_gap_spans
+        effective_recon = (
+            recon
+            if effective_open_bar is recon.open_bar
+            else replace(recon, open_bar=effective_open_bar)
+        )
+        return (
+            had_gap,
+            backfill_start,
+            effective_recon,
+            bool(recon.closed_bars),
+            non_blocking_gap_spans,
+        )
 
     async def _recover_higher_timeframes_from_1m(
         self,
