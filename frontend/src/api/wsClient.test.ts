@@ -250,7 +250,15 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
         is_closed: true,
       },
     });
-    ws1?.emitMessage({ type: "feed_status", feed_state: "DISCONNECTED" });
+    ws1?.emitMessage({
+      type: "feed_status",
+      boot_id: "boot-stale",
+      status_seq: 1,
+      hub_connected: false,
+      global_recovery_active: false,
+      feed_state: "DISCONNECTED",
+      contracts: {},
+    });
 
     expect(barListener).not.toHaveBeenCalled();
     expect(feedStatusListener).not.toHaveBeenCalled();
@@ -274,7 +282,21 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
         is_closed: false,
       },
     });
-    ws2?.emitMessage({ type: "feed_status", feed_state: "LIVE" });
+    ws2?.emitMessage({
+      type: "feed_status",
+      boot_id: "boot-active",
+      status_seq: 1,
+      hub_connected: true,
+      global_recovery_active: false,
+      feed_state: "LIVE",
+      contracts: {
+        "CON.F.US.MES.H26": {
+          contract_id: "CON.F.US.MES.H26",
+          live_mode: false,
+          state: "LIVE",
+        },
+      },
+    });
 
     expect(barListener).toHaveBeenCalledTimes(1);
     expect(feedStatusListener).toHaveBeenCalledTimes(1);
@@ -1159,5 +1181,46 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("blocks partial feed_status on initial WS open until first complete authoritative snapshot (P2-06)", () => {
+    const client = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+    const delivered: WsFeedStatusMessage[] = [];
+    client.onFeedStatus((msg) => delivered.push(msg));
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.emitOpen();
+
+    expect(client.isAwaitingInitialSnapshot()).toBe(true);
+    expect(client.getEffectiveContractHealth("CON.F.US.MES.Z26", false)).toBe("DISCONNECTED");
+
+    // Partial initial feed_status (legacy shape missing boot_id/status_seq/hub_connected/contracts)
+    // must be rejected without relaxing DISCONNECTED.
+    ws1.emitMessage({ type: "feed_status", feed_state: "LIVE" });
+    expect(delivered).toHaveLength(0);
+    expect(client.isAwaitingInitialSnapshot()).toBe(true);
+    expect(client.getLastFeedState()).toBeNull();
+    expect(client.getEffectiveContractHealth("CON.F.US.MES.Z26", false)).toBe("DISCONNECTED");
+
+    // Complete initial authoritative snapshot clears barrier and restores LIVE.
+    ws1.emitMessage({
+      type: "feed_status",
+      boot_id: "boot-init",
+      status_seq: 1,
+      hub_connected: true,
+      global_recovery_active: false,
+      feed_state: "LIVE",
+      contracts: {
+        "CON.F.US.MES.Z26": {
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          state: "LIVE",
+        },
+      },
+    });
+    expect(delivered).toHaveLength(1);
+    expect(client.isAwaitingInitialSnapshot()).toBe(false);
+    expect(client.getEffectiveContractHealth("CON.F.US.MES.Z26", false)).toBe("LIVE");
   });
 });

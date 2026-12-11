@@ -10315,7 +10315,21 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       sock.emitOpen();
 
       // Feed enters RECOVERING BEFORE the late ChartPane mounts
-      sock.emitMessage({ type: "feed_status", feed_state: "RECOVERING" });
+      sock.emitMessage({
+        type: "feed_status",
+        boot_id: "boot-late",
+        status_seq: 1,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "RECOVERING",
+        contracts: {
+          "CON.F.US.MES.H26": {
+            contract_id: "CON.F.US.MES.H26",
+            live_mode: false,
+            state: "RECOVERING",
+          },
+        },
+      });
 
       const tmInd: AgentActiveIndicator = {
         indicator_id: "tm-late-pane",
@@ -10387,7 +10401,21 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
 
       // Once LIVE arrives, forming_tick resumes
       await act(async () => {
-        sock.emitMessage({ type: "feed_status", feed_state: "LIVE" });
+        sock.emitMessage({
+          type: "feed_status",
+          boot_id: "boot-late",
+          status_seq: 2,
+          hub_connected: true,
+          global_recovery_active: false,
+          feed_state: "LIVE",
+          contracts: {
+            "CON.F.US.MES.H26": {
+              contract_id: "CON.F.US.MES.H26",
+              live_mode: false,
+              state: "LIVE",
+            },
+          },
+        });
         sock.emitMessage({
           type: "bar_update",
           contract_id: "CON.F.US.MES.H26",

@@ -464,9 +464,7 @@ export class MarketWsClient {
       const wasReconnect = this.hasConnectedOnce;
       this.hasConnectedOnce = true;
       this.reconnectAttempt = 0;
-      if (wasReconnect || this.activeBootId !== null) {
-        this.awaitingCompleteSnapshotAfterConnect = true;
-      }
+      this.awaitingCompleteSnapshotAfterConnect = true;
       this.setConnectionState("connected");
       for (const entry of this.subscriptions.values()) {
         if (entry.count > 0) {

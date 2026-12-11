@@ -5905,91 +5905,221 @@ class LiveFeedService:
         eff_now: int,
         expected_gen: int,
         expected_scanner_gen: int,
+        expected_contract_gen: int | None = None,
     ) -> bool:
-        for r_start, r_end in ranges:
-            if (
-                self._scanner_generation != expected_scanner_gen
-                or not self._running
-                or not self._scanner_enabled
-                or not self._auth.is_connected
-                or self._auth.live != c_state.live_mode
-            ):
-                return False
-            fence_seq = await self._await_shielded(
-                self._sqlite.begin_paired_repair(key_15m, r_start, r_end)
-            )
-            page_res = await asyncio.wait_for(
-                self._rest.retrieve_bars_paginated(
-                    contract_id=cid,
-                    live=c_state.live_mode,
-                    timeframe="15m",
-                    start_ts=r_start,
-                    end_ts=r_end,
-                    include_partial_bar=False,
-                    root_symbol=c_state.root_symbol,
-                ),
-                timeout=self._settings.history_backfill_timeout_sec,
-            )
-            self._ensure_generation(expected_gen)
-            valid_bars, issues = self._validate_rest_bars(
-                page_res.raw_bars,
-                key=key_15m,
-                tf="15m",
-                eff_now=eff_now,
-                eff_root=c_state.root_symbol,
-                interval_start=r_start,
-                interval_end=r_end,
-            )
-            if issues:
-                async def _quarantine_bootstrap_write(
-                    vb: list[OHLCVBar] = valid_bars,
-                ) -> Any:
-                    await self._parquet.upsert_bars(
-                        key_15m,
-                        vb,
-                        root_symbol=c_state.root_symbol,
-                        now_utc=eff_now,
-                    )
-                    self._ensure_generation(expected_gen)
-
-                q_seq = await self._await_shielded(
-                    self._sqlite.commit_quarantine_rule_a(
-                        key_15m,
-                        r_start,
-                        r_end,
-                        quarantined_count=len(issues),
-                        truncated=page_res.truncated,
-                        provider_gap=page_res.provider_gap,
-                        if_not_superseded_since=fence_seq,
-                        parquet_write=_quarantine_bootstrap_write,
-                    )
+        eff_contract_gen = (
+            c_state.generation if expected_contract_gen is None else expected_contract_gen
+        )
+        gen_pair = (expected_gen, eff_contract_gen)
+        fence_guard = self._make_write_fence_guard(
+            expected_gen=expected_gen,
+            c_state=c_state,
+            expected_contract_gen=eff_contract_gen,
+        )
+        scanner_writer_id = f"scanner-15m:{uuid.uuid4().hex}"
+        self._register_active_writer(c_state, gen_pair, scanner_writer_id)
+        try:
+            for r_start, r_end in ranges:
+                if (
+                    self._scanner_generation != expected_scanner_gen
+                    or not self._running
+                    or not self._scanner_enabled
+                    or not self._auth.is_connected
+                    or self._auth.live != c_state.live_mode
+                ):
+                    return False
+                if not fence_guard():
+                    raise _StaleGenerationAbort
+                fence_seq = await self._await_shielded(
+                    self._sqlite.begin_paired_repair(key_15m, r_start, r_end)
                 )
-                if q_seq > 0:
-                    await self._sqlite.record_quality_issues(key_15m, issues)
-            else:
-                async def _bootstrap_write(
-                    vb: list[OHLCVBar] = valid_bars,
-                ) -> Any:
-                    return await self._parquet.upsert_bars(
-                        key_15m,
-                        vb,
+                page_res = await asyncio.wait_for(
+                    self._rest.retrieve_bars_paginated(
+                        contract_id=cid,
+                        live=c_state.live_mode,
+                        timeframe="15m",
+                        start_ts=r_start,
+                        end_ts=r_end,
+                        include_partial_bar=False,
                         root_symbol=c_state.root_symbol,
-                        now_utc=eff_now,
+                    ),
+                    timeout=self._settings.history_backfill_timeout_sec,
+                )
+                self._ensure_generation(
+                    expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=eff_contract_gen,
+                )
+                if not fence_guard():
+                    raise _StaleGenerationAbort
+                valid_bars, issues = self._validate_rest_bars(
+                    page_res.raw_bars,
+                    key=key_15m,
+                    tf="15m",
+                    eff_now=eff_now,
+                    eff_root=c_state.root_symbol,
+                    interval_start=r_start,
+                    interval_end=r_end,
+                )
+
+                async def _guarded_scanner_upsert(
+                    vb: list[OHLCVBar] = valid_bars,
+                ) -> None:
+                    if not fence_guard():
+                        raise _StaleGenerationAbort
+                    if vb:
+                        write_fenced = False
+
+                        def _scan_fence_guard() -> bool:
+                            nonlocal write_fenced
+                            if not fence_guard():
+                                write_fenced = True
+                                return False
+                            return True
+
+                        guard_ctx = (
+                            self._coordinator.active_fence_guard(_scan_fence_guard)
+                            if self._coordinator is not None
+                            else contextlib.nullcontext()
+                        )
+                        with guard_ctx:
+                            await self._parquet.upsert_bars(
+                                key_15m,
+                                vb,
+                                root_symbol=c_state.root_symbol,
+                                now_utc=eff_now,
+                                fence_guard=_scan_fence_guard,
+                            )
+                        if write_fenced or not fence_guard():
+                            raise _StaleGenerationAbort
+                    self._ensure_generation(
+                        expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=eff_contract_gen,
                     )
 
+                def _verify_scan_fence() -> None:
+                    if not fence_guard():
+                        raise _StaleGenerationAbort
+
+                if issues:
+                    q_seq = await self._await_shielded(
+                        self._sqlite.commit_quarantine_rule_a(
+                            key_15m,
+                            r_start,
+                            r_end,
+                            quarantined_count=len(issues),
+                            truncated=page_res.truncated,
+                            provider_gap=page_res.provider_gap,
+                            if_not_superseded_since=fence_seq,
+                            parquet_write=_guarded_scanner_upsert,
+                        )
+                    )
+                    if not fence_guard():
+                        raise _StaleGenerationAbort
+                    if q_seq > 0:
+                        await self._sqlite.record_quality_issues(key_15m, issues)
+                    continue
+
+                present_15m_times = {b.time for b in valid_bars if b.is_closed}
+                span_buckets = (r_end - r_start) // 900 if r_end > r_start else 0
+                if span_buckets > _MAX_SYNC_FIND_MISSING_BUCKETS:
+                    missing_buckets = await run_in_arbiter(
+                        self._find_missing_open_buckets,
+                        timeframe="15m",
+                        backfill_start=r_start,
+                        closed_end=r_end,
+                        present_closed_times=present_15m_times,
+                        root_symbol=c_state.root_symbol,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                else:
+                    missing_buckets = self._find_missing_open_buckets(
+                        timeframe="15m",
+                        backfill_start=r_start,
+                        closed_end=r_end,
+                        present_closed_times=present_15m_times,
+                        root_symbol=c_state.root_symbol,
+                    )
+                self._ensure_generation(
+                    expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=eff_contract_gen,
+                )
+                if not fence_guard():
+                    raise _StaleGenerationAbort
+                missing_spans = (
+                    _group_contiguous_bucket_spans(
+                        missing_buckets, "15m", root_symbol=c_state.root_symbol
+                    )
+                    if missing_buckets
+                    else []
+                )
+                bar_complete_spans = (
+                    _subtract_spans([(r_start, r_end)], missing_spans)
+                    if r_end > r_start and valid_bars
+                    else []
+                )
                 if page_res.truncated:
-                    await self._await_shielded(
+                    if bar_complete_spans and missing_spans:
+                        committed = await self._await_shielded(
+                            self._sqlite.commit_paired_repair(
+                                key_15m,
+                                r_start,
+                                r_end,
+                                fence_seq=fence_seq,
+                                parquet_write=_guarded_scanner_upsert,
+                                post_parquet_hook=_verify_scan_fence,
+                                extra_complete_spans=bar_complete_spans,
+                                extra_gap_spans=(),
+                            )
+                        )
+                        if committed:
+                            for m_s, m_e in missing_spans:
+                                await self._await_shielded(
+                                    self._sqlite.record_coverage(
+                                        key_15m,
+                                        m_s,
+                                        m_e,
+                                        status="TRUNCATED",
+                                        truncated=True,
+                                        provider_gap=page_res.provider_gap,
+                                        fence_seq=fence_seq,
+                                        repair_reason="paired_repair_truncated",
+                                        repair_fence_seq=fence_seq,
+                                    )
+                                )
+                            c_state.coverage_heal_seq += 1
+                    else:
+                        await self._await_shielded(
+                            self._sqlite.commit_paired_repair(
+                                key_15m,
+                                r_start,
+                                r_end,
+                                fence_seq=fence_seq,
+                                parquet_write=_guarded_scanner_upsert,
+                                post_parquet_hook=_verify_scan_fence,
+                                terminal_status="TRUNCATED",
+                                truncated=True,
+                                provider_gap=page_res.provider_gap,
+                            )
+                        )
+                elif missing_spans:
+                    committed = await self._await_shielded(
                         self._sqlite.commit_paired_repair(
                             key_15m,
                             r_start,
                             r_end,
                             fence_seq=fence_seq,
-                            parquet_write=_bootstrap_write,
-                            terminal_status="TRUNCATED",
-                            truncated=True,
-                            provider_gap=page_res.provider_gap,
+                            parquet_write=_guarded_scanner_upsert,
+                            post_parquet_hook=_verify_scan_fence,
+                            extra_complete_spans=bar_complete_spans,
+                            extra_gap_spans=missing_spans,
                         )
                     )
+                    if committed and bar_complete_spans:
+                        c_state.coverage_heal_seq += 1
                 elif page_res.provider_gap:
                     await self._await_shielded(
                         self._sqlite.commit_paired_repair(
@@ -5997,7 +6127,8 @@ class LiveFeedService:
                             r_start,
                             r_end,
                             fence_seq=fence_seq,
-                            parquet_write=_bootstrap_write,
+                            parquet_write=_guarded_scanner_upsert,
+                            post_parquet_hook=_verify_scan_fence,
                             terminal_status="PROVIDER_GAP",
                             provider_gap=True,
                         )
@@ -6009,13 +6140,20 @@ class LiveFeedService:
                             r_start,
                             r_end,
                             fence_seq=fence_seq,
-                            parquet_write=_bootstrap_write,
+                            parquet_write=_guarded_scanner_upsert,
+                            post_parquet_hook=_verify_scan_fence,
                         )
                     )
                     if committed:
                         c_state.coverage_heal_seq += 1
-                self._ensure_generation(expected_gen)
-        return True
+                self._ensure_generation(
+                    expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=eff_contract_gen,
+                )
+            return True
+        finally:
+            self._unregister_active_writer(c_state, gen_pair, scanner_writer_id)
 
     async def _bootstrap_scanner_15m_history(
         self,
@@ -6027,7 +6165,12 @@ class LiveFeedService:
         expected_scanner_gen: int,
     ) -> bool:
         """Backfill causal 15m history for scanner contracts before marking ready."""
-        self._ensure_generation(expected_gen)
+        expected_contract_gen = c_state.generation
+        self._ensure_generation(
+            expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
         if (
             self._scanner_generation != expected_scanner_gen
             or not self._running
@@ -6095,6 +6238,7 @@ class LiveFeedService:
                     eff_now=eff_now,
                     expected_gen=expected_gen,
                     expected_scanner_gen=expected_scanner_gen,
+                    expected_contract_gen=expected_contract_gen,
                 )
                 if not ok_contested:
                     return False
@@ -6120,6 +6264,7 @@ class LiveFeedService:
                 eff_now=eff_now,
                 expected_gen=expected_gen,
                 expected_scanner_gen=expected_scanner_gen,
+                expected_contract_gen=expected_contract_gen,
             )
             if not ok_fetch:
                 return False
@@ -6414,6 +6559,40 @@ class LiveFeedService:
                     for ds in hard_defective_15m
                 ):
                     qualified_pgap_15m.append((cov.start_ts, cov.end_ts))
+        if qualified_pgap_15m:
+            pgap_guard = self._make_write_fence_guard(
+                expected_gen=expected_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            pgap_fenced = False
+
+            def _pgap_del_fence_guard() -> bool:
+                nonlocal pgap_fenced
+                if not pgap_guard():
+                    pgap_fenced = True
+                    return False
+                return True
+
+            del_ctx_15m = (
+                self._coordinator.active_fence_guard(_pgap_del_fence_guard)
+                if self._coordinator is not None
+                else contextlib.nullcontext()
+            )
+            with del_ctx_15m:
+                await self._parquet.delete_bars_in_ranges(
+                    key_15m,
+                    qualified_pgap_15m,
+                    root_symbol=c_state.root_symbol,
+                    fence_guard=_pgap_del_fence_guard,
+                )
+            if pgap_fenced or not pgap_guard():
+                raise _StaleGenerationAbort
+            self._ensure_generation(
+                expected_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
         resolved_15m_spans = _subtract_spans(
             _coalesce_spans([*complete_15m_post, *qualified_pgap_15m]),
             hard_defective_15m,

@@ -25,7 +25,7 @@ from app.engine.session_calendar import (
 )
 from app.services.command_service import CommandService
 from app.services.history_service import HistoryBackfillService
-from app.services.live_feed_service import LiveFeedService
+from app.services.live_feed_service import LiveFeedService, _StaleGenerationAbort
 from app.services.ws_broadcaster import WsBroadcaster
 from app.storage.parquet_store import ParquetStore
 from app.storage.publication import _StoragePublicationCoordinator
@@ -1756,3 +1756,221 @@ async def test_g4_round3_journal_first_htf_pgap_delete_inventory_and_scanner_res
             assert not svc3._journal_entries_for_stream(key_15m_mes)
     finally:
         sqlite3.close()
+
+
+@pytest.mark.asyncio
+async def test_g4_closeout_round2_scanner_partial_gap_fence_abort_and_pgap_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: G4 Closeout Round 2 P1-01, P1-02, and P2-02 Scanner 15m invariants hold."""
+    t_day = _et_ts(2026, 11, 10, 18, 0)
+    t_scan_now = t_day + 7 * 86400 + 7200  # 20:00 ET (active open session)
+    closed_15m_end = latest_closed_bucket_end_utc(t_scan_now, "15m", root_symbol="MES")
+    missing_bucket = closed_15m_end - 2700  # >= 900s before closed_15m_end (Outcome 2 eligible)
+    key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+
+    # 1) P1-01 & P2-02: Partial REST response splits COMPLETE vs PROVIDER_GAP (not COMPLETE!),
+    #    deletes preexisting bogus 15m Parquet bar in qualified PROVIDER_GAP before retirement,
+    #    and truncated partial REST marks missing buckets TRUNCATED without retiring fences.
+    settings1 = Settings(data_dir=tmp_path / "d1", signalr_enabled=True)
+    sqlite1 = SqliteStore(tmp_path / "m1.db")
+    sqlite1.initialize()
+    coord1 = _StoragePublicationCoordinator()
+    parquet1 = ParquetStore(settings1.data_dir, sqlite_store=sqlite1, coordinator=coord1)
+    hub1 = _ConnectedStubHub([CID_MES])
+
+    class _Partial15mRest:
+        def __init__(self) -> None:
+            self.truncated = False
+
+        async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+            s_ts = int(kw["start_ts"])
+            e_ts = int(kw["end_ts"])
+            bars = [
+                {
+                    "t": datetime.fromtimestamp(ts, tz=_NY_TZ).isoformat(),
+                    "o": 6000.0,
+                    "h": 6005.0,
+                    "l": 5995.0,
+                    "c": 6002.0,
+                    "v": 10.0,
+                }
+                for ts in range(s_ts - (s_ts % 900), e_ts, 900)
+                if has_open_session_in_range(ts, ts + 900, root_symbol="MES")
+                and ts != missing_bucket
+            ]
+            return type(
+                "R",
+                (),
+                {"raw_bars": bars, "truncated": self.truncated, "provider_gap": False},
+            )()
+
+    rest1 = _Partial15mRest()
+    try:
+        bogus_15m = OHLCVBar(missing_bucket, 5000.0, 5010.0, 4990.0, 5005.0, 9.0, is_closed=True)
+        await parquet1.upsert_bars(key_15m, [bogus_15m], root_symbol="MES", now_utc=t_scan_now)
+        await sqlite1.add_startup_pending_fences(
+            key_15m, [(missing_bucket, missing_bucket + 900, "omitted_tail")]
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth1 = TopstepAuthService(settings1, client)
+            await auth1.login("alice", "k-r2-1")
+            svc1 = LiveFeedService(
+                settings1,
+                auth1,
+                rest1,
+                parquet1,
+                sqlite1,
+                signalr_hub=cast(Any, hub1),
+                coordinator=coord1,
+                recovery_timeframes=("1m",),
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+                scanner_bootstrap_days=3,
+                clock=lambda: t_scan_now,
+            )
+            svc1._running = True
+            await svc1.set_active_contracts([CID_MES], live_mode=False)
+            await svc1._journal_merge_entries(
+                key_15m, [(missing_bucket, missing_bucket + 900)], root_symbol="MES"
+            )
+            ready = await svc1._bootstrap_scanner_15m_history(
+                cid=CID_MES,
+                c_state=svc1._contracts[CID_MES],
+                eff_now=t_scan_now,
+                expected_gen=svc1._generation,
+                expected_scanner_gen=svc1._scanner_generation,
+            )
+            assert ready is True
+            cov_rows = await sqlite1.get_coverage_intervals(key_15m)
+            assert any(
+                r.status == "PROVIDER_GAP"
+                and r.start_ts <= missing_bucket
+                and r.end_ts >= missing_bucket + 900
+                for r in cov_rows
+            )
+            assert not any(
+                r.status == "COMPLETE"
+                and r.start_ts < missing_bucket + 900
+                and r.end_ts > missing_bucket
+                for r in cov_rows
+            )
+            # Outcome 2 deleted bogus partial local 15m bar before retiring journal/fence!
+            assert (
+                await parquet1.read_bars(
+                    key_15m, start_ts=missing_bucket, end_ts=missing_bucket + 899
+                )
+                == []
+            )
+            assert await sqlite1.get_startup_pending_fences(key=key_15m) == []
+            assert not svc1._journal_entries_for_stream(key_15m)
+
+        # Truncated partial response marks missing bucket TRUNCATED and keeps fences unresolved.
+        sqlite_tr = SqliteStore(tmp_path / "m1_trunc.db")
+        sqlite_tr.initialize()
+        try:
+            parquet_tr = ParquetStore(
+                tmp_path / "d1_trunc", sqlite_store=sqlite_tr, coordinator=coord1
+            )
+            rest1.truncated = True
+            await sqlite_tr.add_startup_pending_fences(
+                key_15m, [(missing_bucket, missing_bucket + 900, "omitted_tail")]
+            )
+            async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+                auth_tr = TopstepAuthService(settings1, client)
+                await auth_tr.login("alice", "k-r2-tr")
+                svc_tr = LiveFeedService(
+                    settings1,
+                    auth_tr,
+                    rest1,
+                    parquet_tr,
+                    sqlite_tr,
+                    signalr_hub=cast(Any, hub1),
+                    coordinator=coord1,
+                    recovery_timeframes=("1m",),
+                    scanner_enabled=True,
+                    scanner_symbols=("MES",),
+                    scanner_bootstrap_days=3,
+                    clock=lambda: t_scan_now,
+                )
+                svc_tr._running = True
+                await svc_tr.set_active_contracts([CID_MES], live_mode=False)
+                await svc_tr._bootstrap_scanner_15m_history(
+                    cid=CID_MES,
+                    c_state=svc_tr._contracts[CID_MES],
+                    eff_now=t_scan_now,
+                    expected_gen=svc_tr._generation,
+                    expected_scanner_gen=svc_tr._scanner_generation,
+                )
+                cov_tr = await sqlite_tr.get_coverage_intervals(key_15m)
+                assert any(
+                    r.status == "TRUNCATED"
+                    and r.start_ts <= missing_bucket
+                    and r.end_ts >= missing_bucket + 900
+                    for r in cov_tr
+                )
+                assert await sqlite_tr.get_startup_pending_fences(key=key_15m)
+        finally:
+            sqlite_tr.close()
+    finally:
+        sqlite1.close()
+
+    # 2) P1-02: Stale Scanner 15m write aborts cleanly on DRAINING_OLD / contract gen bump!
+    settings2 = Settings(data_dir=tmp_path / "d2", signalr_enabled=True)
+    sqlite2 = SqliteStore(tmp_path / "m2.db")
+    sqlite2.initialize()
+    coord2 = _StoragePublicationCoordinator()
+    parquet2 = ParquetStore(settings2.data_dir, sqlite_store=sqlite2, coordinator=coord2)
+    hub2 = _ConnectedStubHub([CID_MES])
+    rest1.truncated = False
+    try:
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth2 = TopstepAuthService(settings2, client)
+            await auth2.login("alice", "k-r2-2")
+            svc2 = LiveFeedService(
+                settings2,
+                auth2,
+                rest1,
+                parquet2,
+                sqlite2,
+                signalr_hub=cast(Any, hub2),
+                coordinator=coord2,
+                recovery_timeframes=("1m",),
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+                scanner_bootstrap_days=3,
+                clock=lambda: t_scan_now,
+            )
+            svc2._running = True
+            await svc2.set_active_contracts([CID_MES], live_mode=False)
+            c_mes2 = svc2._contracts[CID_MES]
+            orig_upsert = parquet2.upsert_bars
+            upsert_calls = 0
+
+            async def _bump_during_upsert(*args: Any, **kwargs: Any) -> Any:
+                nonlocal upsert_calls
+                upsert_calls += 1
+                res = await orig_upsert(*args, **kwargs)
+                c_mes2.write_owner_mode = "DRAINING_OLD"
+                return res
+
+            monkeypatch.setattr(parquet2, "upsert_bars", _bump_during_upsert)
+            with pytest.raises(_StaleGenerationAbort):
+                await svc2._fetch_and_commit_scanner_15m_ranges(
+                    cid=CID_MES,
+                    key_15m=key_15m,
+                    c_state=c_mes2,
+                    ranges=[(closed_15m_end - 900, closed_15m_end)],
+                    eff_now=t_scan_now,
+                    expected_gen=svc2._generation,
+                    expected_scanner_gen=svc2._scanner_generation,
+                    expected_contract_gen=c_mes2.generation,
+                )
+            assert upsert_calls == 1
+            # Coverage must NOT have flipped COMPLETE after post_parquet_hook aborted!
+            assert not any(
+                r.status == "COMPLETE" for r in await sqlite2.get_coverage_intervals(key_15m)
+            )
+    finally:
+        sqlite2.close()
