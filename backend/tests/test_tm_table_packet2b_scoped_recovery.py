@@ -1021,3 +1021,261 @@ async def test_clean_shutdown_marker_invalidation_failure_and_rollback_flag(
             assert svc_rb.feed_state == "DEGRADED"
     finally:
         sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_g4_round2_dirty_inventory_batch_journal_and_bounded_takeover(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression suite for G4 Round 2 findings (P1-01..P1-06, P2-01..P2-07):
+    - Dirty startup fences newly activated contract absent from disk AND non-reconcilable
+      partial Parquet ahead of watermark.
+    - Queued/in-flight closes discarded on stop() block clean_shutdown.marker.
+    - Synchronous overflow journal write under _journal_lock before returning.
+    - Cached COMPLETE bars overlapping startup_pending_fences are refused (REST forced).
+    - Ticks arriving during release check drain cleanly; blocked release stays RECOVERY_OWNED.
+    - Global takeover bounds hung scoped recovery task under persist_drain_timeout_sec.
+    - Coincident close group writes ALL entry_ids to close_intent_journal before 1st upsert.
+    """
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+    t_1815 = _et_ts(2026, 11, 10, 18, 15, 0)
+    t_1816 = _et_ts(2026, 11, 10, 18, 16, 0)
+    t_now = t_1816 + 10
+    cid_mgc = "CON.F.US.MGC.Z26"
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        late_tick_grace_sec=0,
+        signalr_recovery_queue_maxsize=1,
+    )
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    try:
+        # 1) Seed MES 1m clean + MES 5m partial Parquet ahead of 5m watermark (non-reconcilable!).
+        key_mes_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+        key_mes_5m = StorageDatasetKey("topstepx", False, CID_MES, "5m")
+        await parquet.upsert_bars(
+            key_mes_1m,
+            [
+                OHLCVBar(t_1814, 100.0, 101.0, 99.0, 100.5, 2.0, is_closed=True),
+                OHLCVBar(t_1815, 100.5, 102.0, 100.0, 101.5, 2.0, is_closed=True),
+            ],
+            root_symbol="MES",
+            now_utc=t_now,
+        )
+        await sqlite.record_coverage(key_mes_1m, t_1814, t_1816, status="COMPLETE")
+        await sqlite.upsert_watermark(key_mes_1m, t_1814)
+
+        t_1810 = _et_ts(2026, 11, 10, 18, 10, 0)
+        await parquet.upsert_bars(
+            key_mes_5m,
+            [
+                OHLCVBar(t_1810, 100.0, 101.0, 99.0, 100.5, 2.0, is_closed=True),
+                OHLCVBar(t_1815, 100.5, 102.0, 100.0, 101.5, 1.0, is_closed=False),
+            ],
+            root_symbol="MES",
+            now_utc=t_now,
+        )
+        await sqlite.upsert_watermark(key_mes_5m, t_1810)
+
+        rest_calls: list[tuple[str, int, int]] = []
+
+        class _StrictRest:
+            def __init__(self) -> None:
+                self.fail_on: set[int] = set()
+
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                rest_calls.append((str(kw["contract_id"]), s_ts, e_ts))
+                if any(s_ts <= f < e_ts for f in self.fail_on):
+                    raise RuntimeError("forced REST failure")
+                bars = [
+                    {"t": ts, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 2.0}
+                    for ts in range(s_ts - (s_ts % 60), min(e_ts, t_1816), 60)
+                ]
+                return type(
+                    "R",
+                    (),
+                    {"raw_bars": bars, "truncated": False, "provider_gap": False},
+                )()
+
+        rest = _StrictRest()
+        hub = _ConnectedStubHub([CID_MES, CID_MNQ])
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-2b-r2")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet,
+                sqlite,
+                aggregator=BarAggregator(timeframes=("1m", "5m")),
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                persist_drain_timeout_sec=0.05,
+                clock=lambda: t_now,
+            )
+            # Register MNQ with zero disk data BEFORE dirty startup -> fenced with unknown_floor!
+            await svc.set_active_contracts([CID_MES, CID_MNQ], live_mode=False)
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+
+            mnq_fences = await sqlite.get_startup_pending_fences(
+                key=StorageDatasetKey("topstepx", False, CID_MNQ, "1m")
+            )
+            assert any(f.reason == "unknown_floor" for f in mnq_fences)
+            mes_5m_fences = await sqlite.get_startup_pending_fences(key=key_mes_5m)
+            assert any(f.reason == "partial_parquet" for f in mes_5m_fences)
+
+            # Activating MGC after dirty startup immediately inserts unknown_floor fence too!
+            await svc.set_active_contracts([CID_MES, CID_MNQ, cid_mgc], live_mode=False)
+            mgc_fences = await sqlite.get_startup_pending_fences(
+                key=StorageDatasetKey("topstepx", False, cid_mgc, "1m")
+            )
+            assert any(f.reason == "unknown_floor" for f in mgc_fences)
+
+            # 2) Cached COMPLETE at t_1815 overlapping MES startup fence requires REST!
+            rest.fail_on = {t_1815}
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert svc._contracts[CID_MES].state == "DEGRADED"
+            assert svc._contracts[CID_MES].write_owner_mode == "RECOVERY_OWNED"
+            assert await sqlite.get_startup_pending_fences(key=key_mes_1m)
+
+            # 3) Ticks arriving mid-release drain cleanly before flipping LIVE!
+            rest.fail_on = set()
+            orig_can_release = svc._can_release_contract_to_live
+            injected_mid_release = False
+
+            async def _spy_can_release(cs: Any, **kw: Any) -> bool:
+                nonlocal injected_mid_release
+                ok = await orig_can_release(cs, **kw)
+                if ok and cs.contract_id == CID_MNQ and not injected_mid_release:
+                    injected_mid_release = True
+                    svc.handle_hub_event(
+                        SignalRTickEvent(
+                            contract_id=CID_MNQ,
+                            live_mode=False,
+                            timestamp_utc_sec=t_1816 + 2,
+                            price=200.0,
+                            volume=1.0,
+                            source_target="GatewayTrade",
+                            received_monotonic=105.0,
+                        )
+                    )
+                return ok
+
+            monkeypatch.setattr(svc, "_can_release_contract_to_live", _spy_can_release)
+            await svc.trigger_contract_recovery(CID_MNQ, now_utc=t_now)
+            assert injected_mid_release is True
+            assert svc._contracts[CID_MNQ].recovery_queue is not None
+            assert svc._contracts[CID_MNQ].recovery_queue.empty() is True
+            assert svc._contracts[CID_MNQ].state == "LIVE"
+            assert svc._contracts[CID_MNQ].write_owner_mode == "LIVE"
+
+            # 4) Sync write-ahead journal on recovery_queue overflow (even before yielding)!
+            c_mnq = svc._contracts[CID_MNQ]
+            c_mnq.write_owner_mode = "RECOVERY_OWNED"
+            c_mnq.state = "DEGRADED"
+            for idx, ts_val in enumerate((t_1816 + 3, t_1816 + 4)):
+                svc.handle_hub_event(
+                    SignalRTickEvent(
+                        contract_id=CID_MNQ,
+                        live_mode=False,
+                        timestamp_utc_sec=ts_val,
+                        price=201.0 + idx,
+                        volume=1.0,
+                        source_target="GatewayTrade",
+                        received_monotonic=106.0 + idx,
+                    )
+                )
+            # Synchronously persisted before any await!
+            assert svc._journal_path.exists()
+            assert svc._has_journal_entries_for_contract(CID_MNQ, False) is True
+            await svc.flush_pending_tasks()
+
+            # 5) Batch-level write-ahead journal: coincident (1m, 5m) close writes BOTH entry_ids
+            # BEFORE the first ParquetStore.upsert_bars call executes!
+            seen_batch_journal_keys: list[set[str]] = []
+            orig_upsert = parquet.upsert_bars
+
+            async def _spy_batch_upsert(key: StorageDatasetKey, bars: Any, **kw: Any) -> Any:
+                raw = json.loads(svc._journal_path.read_text(encoding="utf-8"))
+                seen_batch_journal_keys.append(set(raw["entries"].keys()))
+                return await orig_upsert(key, bars, **kw)
+
+            monkeypatch.setattr(parquet, "upsert_bars", _spy_batch_upsert)
+            svc._parquet_mutations_blocked = False
+            b_1m = OHLCVBar(t_1815 + 180, 100.0, 101.0, 99.0, 100.5, 1.0, is_closed=True)
+            b_5m = OHLCVBar(t_1815, 100.0, 102.0, 99.0, 100.5, 5.0, is_closed=True)
+            # Align closes: coincident 1m (18:19..18:20) and 5m (18:15..18:20).
+            b_1m_coinc = OHLCVBar(
+                t_1815 + 240, 100.0, 101.0, 99.0, 100.5, 1.0, is_closed=True
+            )
+            await svc._persist_and_signal_events(
+                [
+                    AggregatedBarEvent(CID_MNQ, False, "1m", b_1m_coinc, root_symbol="MNQ"),
+                    AggregatedBarEvent(CID_MNQ, False, "5m", b_5m, root_symbol="MNQ"),
+                ],
+                now_utc=t_1815 + 310,
+                broadcast=False,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_mnq.generation,
+                c_state=c_mnq,
+            )
+            assert len(seen_batch_journal_keys) == 2
+            eid_1m = svc._journal_entry_id(
+                StorageDatasetKey("topstepx", False, CID_MNQ, "1m"),
+                t_1815 + 240,
+                t_1815 + 300,
+                global_gen=svc._generation,
+                contract_gen=c_mnq.generation,
+            )
+            eid_5m = svc._journal_entry_id(
+                StorageDatasetKey("topstepx", False, CID_MNQ, "5m"),
+                t_1815,
+                t_1815 + 300,
+                global_gen=svc._generation,
+                contract_gen=c_mnq.generation,
+            )
+            assert eid_1m in seen_batch_journal_keys[0]
+            assert eid_5m in seen_batch_journal_keys[0]
+            # 1m was retired after persisting, leaving only 5m during the 2nd upsert!
+            assert eid_1m not in seen_batch_journal_keys[1]
+            assert eid_5m in seen_batch_journal_keys[1]
+            del b_1m
+
+            # 6) Global takeover bounds hung scoped recovery task under persist_drain_timeout_sec!
+            async def _hung_recovery() -> None:
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(10.0)
+
+            svc._contracts[CID_MES].recovery_task = asyncio.create_task(_hung_recovery())
+            await asyncio.wait_for(svc.trigger_recovery(now_utc=t_now), timeout=1.0)
+            assert svc._contracts[CID_MES].state == "DEGRADED"
+            assert svc._contracts[CID_MES].write_owner_mode == "DRAINING_OLD"
+            assert svc._contracts[CID_MES].last_error == "persist_drain_timeout"
+
+            # 7) Discarding queued close on stop() blocks clean_shutdown.marker!
+            svc._enqueue_contract_persist_events(
+                c_mnq,
+                [AggregatedBarEvent(CID_MNQ, False, "1m", b_1m_coinc, root_symbol="MNQ")],
+                now_utc=t_1815 + 310,
+                broadcast=False,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_mnq.generation,
+            )
+            await svc.stop(write_clean_marker=True)
+            assert not svc._clean_marker_path.exists()
+            assert await svc.finalize_clean_shutdown_marker() is False
+    finally:
+        sqlite.close()

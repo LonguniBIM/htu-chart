@@ -67,6 +67,7 @@ export class MarketWsClient {
   private globalRecoveryActive: boolean | null = null;
   private contractsHealth: Record<string, ContractHealthSnapshot> = {};
   private hasAuthoritativeContracts = false;
+  private awaitingCompleteSnapshotAfterConnect = false;
 
   private readonly subscriptions = new Map<string, SubscriptionEntry>();
   private readonly barListeners = new Set<BarUpdateListener>();
@@ -130,7 +131,7 @@ export class MarketWsClient {
     contractId: string | null | undefined,
     liveMode?: boolean | null,
   ): string | null {
-    if (this.connectionState !== "connected") {
+    if (this.connectionState !== "connected" || this.awaitingCompleteSnapshotAfterConnect) {
       return "DISCONNECTED";
     }
     if (this.hubConnected === false) {
@@ -178,70 +179,82 @@ export class MarketWsClient {
       msg.status_seq >= 0
         ? Math.floor(msg.status_seq)
         : null;
+    const hasBooleanFlags =
+      typeof msg.hub_connected === "boolean" &&
+      typeof msg.global_recovery_active === "boolean";
+    const hasContractsMap =
+      msg.contracts !== undefined &&
+      msg.contracts !== null &&
+      typeof msg.contracts === "object" &&
+      !Array.isArray(msg.contracts);
+    const isComplete =
+      rawBootId !== null && rawSeq !== null && hasBooleanFlags && hasContractsMap;
 
-    if (rawBootId !== null && rawSeq !== null) {
-      if (this.activeBootId !== null && rawBootId !== this.activeBootId) {
-        if (source === "rest") {
-          if (
-            this.retiredBootIds.has(rawBootId) ||
-            this.activeBootIdSource === "ws" ||
-            this.connectionState === "connected"
-          ) {
-            return false;
-          }
-        }
-        this.retiredBootIds.add(this.activeBootId);
-        this.activeBootId = rawBootId;
-        this.activeBootIdSource = source;
-        this.lastStatusSeq = rawSeq;
-        this.hubConnected = null;
-        this.globalRecoveryActive = null;
-        this.contractsHealth = {};
-        this.hasAuthoritativeContracts = false;
-        this.lastFeedState = null;
-      } else if (this.activeBootId === null) {
-        if (source === "rest" && this.retiredBootIds.has(rawBootId)) {
-          return false;
-        }
-        this.activeBootId = rawBootId;
-        this.activeBootIdSource = source;
-        this.lastStatusSeq = rawSeq;
-      } else {
-        if (source === "rest" && rawSeq <= this.lastStatusSeq) {
-          return false;
-        }
-        if (source === "ws" && rawSeq < this.lastStatusSeq) {
-          return false;
-        }
-        this.lastStatusSeq = rawSeq;
-        if (source === "ws") {
-          this.activeBootIdSource = "ws";
-        }
+    if (
+      rawBootId !== null ||
+      rawSeq !== null ||
+      this.activeBootId !== null ||
+      this.awaitingCompleteSnapshotAfterConnect
+    ) {
+      if (!isComplete) {
+        return false;
       }
-    } else if (source === "rest" && this.activeBootId !== null) {
-      // Legacy unversioned REST payload cannot supersede versioned WS state.
-      return false;
+    } else {
+      if (typeof msg.feed_state !== "string" || !msg.feed_state.trim()) {
+        return false;
+      }
+      this.lastFeedState = msg.feed_state;
+      return true;
     }
 
-    if (typeof msg.hub_connected === "boolean") {
-      this.hubConnected = msg.hub_connected;
-    }
-    if (typeof msg.global_recovery_active === "boolean") {
-      this.globalRecoveryActive = msg.global_recovery_active;
-    }
-    if (msg.contracts !== undefined && msg.contracts !== null && typeof msg.contracts === "object") {
-      const normalized: Record<string, ContractHealthSnapshot> = {};
-      for (const [k, v] of Object.entries(msg.contracts)) {
-        if (v && typeof v === "object") {
-          normalized[k.trim().toUpperCase()] = { ...v };
+    if (this.activeBootId !== null && rawBootId !== this.activeBootId) {
+      if (source === "rest") {
+        if (
+          this.retiredBootIds.has(rawBootId) ||
+          this.activeBootIdSource === "ws" ||
+          this.connectionState === "connected"
+        ) {
+          return false;
         }
       }
-      this.contractsHealth = normalized;
-      this.hasAuthoritativeContracts = true;
+      this.retiredBootIds.add(this.activeBootId);
+      this.activeBootId = rawBootId;
+      this.activeBootIdSource = source;
+      this.lastStatusSeq = rawSeq;
+    } else if (this.activeBootId === null) {
+      if (source === "rest" && this.retiredBootIds.has(rawBootId)) {
+        return false;
+      }
+      this.activeBootId = rawBootId;
+      this.activeBootIdSource = source;
+      this.lastStatusSeq = rawSeq;
+    } else {
+      if (source === "rest" && rawSeq <= this.lastStatusSeq) {
+        return false;
+      }
+      if (source === "ws" && rawSeq < this.lastStatusSeq) {
+        return false;
+      }
+      this.lastStatusSeq = rawSeq;
+      if (source === "ws") {
+        this.activeBootIdSource = "ws";
+      }
     }
-    if (typeof msg.feed_state === "string") {
+
+    this.hubConnected = msg.hub_connected as boolean;
+    this.globalRecoveryActive = msg.global_recovery_active as boolean;
+    const normalized: Record<string, ContractHealthSnapshot> = {};
+    for (const [k, v] of Object.entries(msg.contracts as Record<string, ContractHealthSnapshot>)) {
+      if (v && typeof v === "object") {
+        normalized[k.trim().toUpperCase()] = { ...v };
+      }
+    }
+    this.contractsHealth = normalized;
+    this.hasAuthoritativeContracts = true;
+    if (typeof msg.feed_state === "string" && msg.feed_state.trim()) {
       this.lastFeedState = msg.feed_state;
     }
+    this.awaitingCompleteSnapshotAfterConnect = false;
     return true;
   }
 
@@ -438,6 +451,9 @@ export class MarketWsClient {
       const wasReconnect = this.hasConnectedOnce;
       this.hasConnectedOnce = true;
       this.reconnectAttempt = 0;
+      if (wasReconnect || this.activeBootId !== null) {
+        this.awaitingCompleteSnapshotAfterConnect = true;
+      }
       this.setConnectionState("connected");
       for (const entry of this.subscriptions.values()) {
         if (entry.count > 0) {
@@ -529,6 +545,9 @@ export class MarketWsClient {
       }
       this.socket = null;
       this.clearPingTimer();
+      if (this.hasConnectedOnce || this.activeBootId !== null) {
+        this.awaitingCompleteSnapshotAfterConnect = true;
+      }
       this.setConnectionState("disconnected");
 
       if (event.code === WS_CLOSE_SLOW_CONSUMER) {

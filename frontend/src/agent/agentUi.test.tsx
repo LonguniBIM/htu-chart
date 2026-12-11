@@ -11276,7 +11276,8 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       "LIVE",
     );
 
-    // Stale REST with seq=10 must not overwrite seq=10 WS state.
+    // Stale REST with seq=10 must not overwrite seq=10 WS state, and partial WS missing
+    // hub_connected/global_recovery_active/contracts must be rejected.
     expect(
       useAgentStore.getState().applyHealthSnapshot(
         {
@@ -11285,8 +11286,20 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
           hub_connected: false,
           global_recovery_active: true,
           feed_state: "DISCONNECTED",
+          contracts: {},
         },
         "rest",
+      ),
+    ).toBe(false);
+    expect(
+      useAgentStore.getState().applyHealthSnapshot(
+        {
+          type: "feed_status",
+          boot_id: "boot-1",
+          status_seq: 11,
+          feed_state: "LIVE",
+        },
+        "ws",
       ),
     ).toBe(false);
     expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
@@ -11294,17 +11307,20 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     );
 
     // Global recovery fences even healthy MNQ, and WS disconnect forces DISCONNECTED.
-    useAgentStore.getState().applyHealthSnapshot(
-      {
-        type: "feed_status",
-        boot_id: "boot-1",
-        status_seq: 11,
-        hub_connected: true,
-        global_recovery_active: true,
-        feed_state: "RECOVERING",
-      },
-      "ws",
-    );
+    expect(
+      useAgentStore.getState().applyHealthSnapshot(
+        {
+          type: "feed_status",
+          boot_id: "boot-1",
+          status_seq: 11,
+          hub_connected: true,
+          global_recovery_active: true,
+          feed_state: "RECOVERING",
+          contracts: {},
+        },
+        "ws",
+      ),
+    ).toBe(true);
     expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
       "RECOVERING",
     );
@@ -11312,6 +11328,12 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
       "DISCONNECTED",
     );
+    // Reconnecting WS keeps DISCONNECTED until the first complete snapshot arrives.
+    useAgentStore.getState().setWsConnectionState("connected");
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "DISCONNECTED",
+    );
+    useAgentStore.getState().setWsConnectionState("disconnected");
 
     // F08 Replay Isolation: while live feed is DISCONNECTED/DEGRADED, replay pane
     // (playbackMode: "replay", replayCursorTime !== null) loads & applies MTF table unaffected.
@@ -11408,8 +11430,12 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().reset();
     }
 
-    // Server restart boot-2 seq=1 resets boot and adopts new snapshot cleanly.
+    // Server restart boot-2 seq=1 resets boot, resets stale boot-1 contextRevision=3 -> 0,
+    // and adopts new complete snapshot cleanly.
     useAgentStore.getState().setWsConnectionState("connected");
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "DISCONNECTED",
+    );
     expect(
       useAgentStore.getState().applyHealthSnapshot(
         {
@@ -11432,6 +11458,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     ).toBe(true);
     expect(useAgentStore.getState().activeHealthBootId).toBe("boot-2");
     expect(useAgentStore.getState().lastHealthStatusSeq).toBe(1);
+    expect(useAgentStore.getState().contextRevision).toBe(0);
     expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
       "LIVE",
     );

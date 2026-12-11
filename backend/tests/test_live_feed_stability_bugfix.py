@@ -1407,7 +1407,12 @@ async def test_bug4_per_contract_live_alerts_isolated_from_other_degraded_red_re
             assert len(tg_calls) == 1
             assert CID_MES in json.loads(tg_calls[0])["text"]
 
-            # And degraded CID_MNQ remains SUPPRESSED (no outbox row, no Telegram send)
+            # And fenced DEGRADED + RECOVERY_OWNED CID_MNQ routes incoming ticks into
+            # recovery_queue (no live bar signal, no outbox row, no Telegram send)
+            c_mnq = live_feed._contracts[CID_MNQ]
+            assert c_mnq.state == "DEGRADED"
+            assert c_mnq.write_owner_mode == "RECOVERY_OWNED"
+            assert live_feed.is_contract_live_alerts_enabled(CID_MNQ) is False
             clock_ref[0] = t0 + 195
             live_feed.handle_hub_event(
                 SignalRTickEvent(CID_MNQ, False, t0 + 195, 20000.0, 1.0, "GatewayTrade", 104.0)
@@ -1417,9 +1422,10 @@ async def test_bug4_per_contract_live_alerts_isolated_from_other_degraded_red_re
                 SignalRTickEvent(CID_MNQ, False, t0 + 245, 20002.0, 1.0, "GatewayTrade", 105.0)
             )
             await live_feed.flush_pending_tasks()
+            assert c_mnq.recovery_queue is not None
+            assert c_mnq.recovery_queue.qsize() == 2
             mnq_closed = [item for item in emitted if item[0] == CID_MNQ and item[1] == t0 + 180]
-            assert len(mnq_closed) == 1
-            assert mnq_closed[0][2] == "SUPPRESSED"
+            assert mnq_closed == []
 
             await alert_svc.process_once()
             outbox_after_mnq = await sqlite_store.list_outbox_alerts()

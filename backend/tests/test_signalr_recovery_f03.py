@@ -11392,6 +11392,9 @@ async def test_f03_mixed_contract_states_suppress_signals_when_aggregate_degrade
                 assert len(mes_closed) == 1
                 assert mes_closed[0][3] is None
 
+                c_mnq = svc._contracts[cid_mnq]
+                assert c_mnq.state == "DEGRADED"
+                assert c_mnq.write_owner_mode == "RECOVERY_OWNED"
                 clock_ref[0] = t0 + 195
                 svc.handle_hub_event(
                     SignalRTickEvent(
@@ -11406,11 +11409,12 @@ async def test_f03_mixed_contract_states_suppress_signals_when_aggregate_degrade
                 )
                 await svc.flush_pending_tasks()
 
+                assert c_mnq.recovery_queue is not None
+                assert c_mnq.recovery_queue.qsize() == 2
                 mnq_closed = [
                     s for s in emitted_signals if s[0] == cid_mnq and s[2] == t0 + 180
                 ]
-                assert len(mnq_closed) == 1
-                assert mnq_closed[0][3] == "SUPPRESSED"
+                assert mnq_closed == []
             finally:
                 await svc.stop()
     finally:
