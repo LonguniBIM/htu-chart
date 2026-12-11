@@ -418,9 +418,16 @@ def test_forming_rev_race_rejects_mixed_snapshot_and_fails_closed_after_max_atte
             preview_token=prev["preview_token"],
         )
 
-        orig_eval = svc._evaluate_indicator_records
+        orig_eval = svc._evaluate_mtf_tables_only
+        orig_pane_eval = svc._evaluate_indicator_records
+        pane_eval_calls = 0
         eval_calls = 0
         fail_always = False
+
+        async def _count_pane_eval(*args: Any, **kwargs: Any) -> Any:
+            nonlocal pane_eval_calls
+            pane_eval_calls += 1
+            return await orig_pane_eval(*args, **kwargs)
 
         async def _mutating_eval(*args: Any, **kwargs: Any) -> Any:
             nonlocal eval_calls
@@ -430,9 +437,11 @@ def test_forming_rev_race_rejects_mixed_snapshot_and_fails_closed_after_max_atte
                 live_feed.bump_forming_rev(cid, False)
             return res
 
-        svc._evaluate_indicator_records = _mutating_eval
+        svc._evaluate_indicator_records = _count_pane_eval
+        svc._evaluate_mtf_tables_only = _mutating_eval
         resp = await svc.get_mtf_table(workspace_id="default", pane_id="pane-1")
         assert eval_calls == 2
+        assert pane_eval_calls == 0
         assert resp["table_snapshot_token"]["snapshot_order_id"] >= 1
 
         fail_always = True
@@ -1276,3 +1285,685 @@ def test_4pane_minute_cohort_metrics_with_toggles_off(tmp_path: Path) -> None:
             )
             == 0
         )
+
+
+def test_route_level_mtf_table_disconnect_cancels_queued_parquet_read(tmp_path: Path) -> None:
+    """Contract: Real ASGI disconnect on /mtf-table cancels queued unshielded Parquet reads."""
+    mod = _import_arbiter_module()
+    PriorityClass = mod.PriorityClass
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    cid = "CON.F.US.MES.Z26"
+
+    async def _run() -> None:
+        async with app.router.lifespan_context(app):
+            parquet: ParquetStore = app.state.parquet_store
+            sqlite: SqliteStore = app.state.sqlite_store
+            svc: ChartContextService = app.state.chart_context_service
+            arbiter = app.state.executor_arbiter
+
+            key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+            bars_15m = _seed_closed_bars(t_now - 100 * 900, 900, 98)
+            await parquet.upsert_bars(key_15m, bars_15m, root_symbol="MES", now_utc=t_now)
+            await sqlite.record_coverage(
+                key_15m,
+                bars_15m[0].time,
+                bars_15m[-1].time + 900,
+                status="COMPLETE",
+                heal_existing=True,
+            )
+            await svc.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            rule_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-disc-1",
+                "name": "Trend Magic",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "mtf_timeframes": ["15m"],
+                    "show_mtf_table": True,
+                },
+            }
+            val = await svc.validate_indicator(tier="rule_spec", rule_spec=rule_spec)
+            prev = await svc.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=rule_spec,
+                spec_digest=val["spec_digest"],
+            )
+            await svc.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=rule_spec,
+                spec_digest=val["spec_digest"],
+                preview_token=prev["preview_token"],
+            )
+
+            # Authenticate via ASGI login to obtain a valid session cookie.
+            import json
+
+            login_body = json.dumps({"password": "packet1-pass-123"}).encode("utf-8")
+            login_sent = False
+            cookie_pair = b""
+
+            async def _login_recv() -> dict[str, Any]:
+                nonlocal login_sent
+                if not login_sent:
+                    login_sent = True
+                    return {"type": "http.request", "body": login_body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def _login_send(msg: dict[str, Any]) -> None:
+                nonlocal cookie_pair
+                if msg["type"] == "http.response.start":
+                    for hk, hv in msg.get("headers", []):
+                        if hk.lower() == b"set-cookie" and b"topstep_session=" in hv:
+                            cookie_pair = hv.split(b";", 1)[0]
+
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/auth/login",
+                    "raw_path": b"/api/auth/login",
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"127.0.0.1:8000"),
+                        (b"origin", b"http://127.0.0.1:8000"),
+                        (b"content-type", b"application/json"),
+                    ],
+                    "client": ("127.0.0.1", 12345),
+                    "server": ("127.0.0.1", 8000),
+                },
+                _login_recv,
+                _login_send,
+            )
+            assert cookie_pair
+
+            # Saturate P3 worker slots before invoking GET /api/agent/indicators/mtf-table.
+            hold_ev = threading.Event()
+            started_ev = threading.Event()
+            started_lock = threading.Lock()
+            started_count = 0
+            p3_cap = arbiter.slot_caps[PriorityClass.P3]
+
+            def _hold_worker() -> None:
+                nonlocal started_count
+                with started_lock:
+                    started_count += 1
+                    if started_count >= p3_cap:
+                        started_ev.set()
+                hold_ev.wait(timeout=3.0)
+
+            blockers = [
+                asyncio.create_task(arbiter.run(_hold_worker, priority_class=PriorityClass.P3))
+                for _ in range(p3_cap)
+            ]
+            await asyncio.to_thread(started_ev.wait, 2.0)
+
+            sync_read_calls = 0
+            orig_sync_read = parquet._read_bars_sync
+
+            def _wrapped_sync_read(*args: Any, **kwargs: Any) -> list[OHLCVBar]:
+                nonlocal sync_read_calls
+                sync_read_calls += 1
+                return orig_sync_read(*args, **kwargs)
+
+            parquet._read_bars_sync = _wrapped_sync_read
+
+            disconnect_sent = False
+            responses: list[dict[str, Any]] = []
+
+            async def _mtf_recv() -> dict[str, Any]:
+                nonlocal disconnect_sent
+                if not disconnect_sent:
+                    disconnect_sent = True
+                    await asyncio.sleep(0.05)
+                    return {"type": "http.disconnect"}
+                await asyncio.sleep(1.0)
+                return {"type": "http.disconnect"}
+
+            async def _mtf_send(msg: dict[str, Any]) -> None:
+                responses.append(msg)
+
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/api/agent/indicators/mtf-table",
+                    "raw_path": b"/api/agent/indicators/mtf-table",
+                    "query_string": b"workspace_id=default&pane_id=pane-1",
+                    "headers": [
+                        (b"host", b"127.0.0.1:8000"),
+                        (b"cookie", cookie_pair),
+                    ],
+                    "client": ("127.0.0.1", 12346),
+                    "server": ("127.0.0.1", 8000),
+                },
+                _mtf_recv,
+                _mtf_send,
+            )
+
+            hold_ev.set()
+            await asyncio.gather(*blockers)
+            await asyncio.sleep(0.02)
+            assert sync_read_calls == 0
+
+    asyncio.run(_run())
+
+
+def test_history_backfill_two_rest_barrier_b_survives_slow_a(tmp_path: Path) -> None:
+    """Contract: Backfill fence claimed before REST lets faster B survive slow A."""
+    from app.services.history_service import HistoryBackfillService
+    from app.topstep.rest_client import PaginatedBarsResult
+
+    sqlite = SqliteStore(tmp_path / "metadata.db")
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite)
+    t_now = _et_ts(2026, 11, 12, 10, 0, 0)
+    r_start = t_now - 900
+    r_end = t_now
+    cid = "CON.F.US.MES.Z26"
+    key = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    async def _run() -> None:
+        release_a = asyncio.Event()
+        a_at_rest = asyncio.Event()
+        call_num = 0
+
+        class _BarrierRest:
+            @staticmethod
+            def active_redaction_secrets() -> tuple[str, ...]:
+                return ()
+
+            @staticmethod
+            def redaction_scope() -> Any:
+                import contextlib
+
+                @contextlib.contextmanager
+                def _ctx() -> Any:
+                    class _Scope:
+                        @staticmethod
+                        def secrets() -> tuple[str, ...]:
+                            return ()
+
+                    yield _Scope()
+
+                return _ctx()
+
+            async def retrieve_bars_paginated(self, **_kwargs: Any) -> PaginatedBarsResult:
+                nonlocal call_num
+                call_num += 1
+                if call_num == 1:
+                    a_at_rest.set()
+                    await release_a.wait()
+                    raw = [
+                        {
+                            "t": "2026-11-12T14:45:00Z",
+                            "o": 4900.0,
+                            "h": 4902.0,
+                            "l": 4899.0,
+                            "c": 4901.0,
+                            "v": 10.0,
+                        }
+                    ]
+                    return PaginatedBarsResult(
+                        raw_bars=raw,
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=r_start,
+                        latest_bar_time=r_start,
+                    )
+                raw = [
+                    {
+                        "t": "2026-11-12T14:45:00Z",
+                        "o": 5120.0,
+                        "h": 5125.0,
+                        "l": 5119.0,
+                        "c": 5123.0,
+                        "v": 25.0,
+                    }
+                ]
+                return PaginatedBarsResult(
+                    raw_bars=raw,
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=r_start,
+                    latest_bar_time=r_start,
+                )
+
+        svc = HistoryBackfillService(
+            _make_settings(tmp_path), cast(Any, _BarrierRest()), parquet, sqlite
+        )
+        task_a = asyncio.create_task(
+            svc.sync_and_read_bars(
+                contract_id=cid,
+                live=False,
+                timeframe="15m",
+                start_ts=r_start,
+                end_ts=r_end,
+                root_symbol="MES",
+                now_utc=t_now,
+            )
+        )
+        await a_at_rest.wait()
+        # B starts while A is blocked at REST, commits fresher bar c=5123.0 cleanly.
+        await svc.sync_and_read_bars(
+            contract_id=cid,
+            live=False,
+            timeframe="15m",
+            start_ts=r_start,
+            end_ts=r_end,
+            root_symbol="MES",
+            now_utc=t_now,
+        )
+        release_a.set()
+        await task_a
+
+        final_bars = await parquet.read_bars(key, start_ts=r_start, end_ts=r_end)
+        assert len(final_bars) == 1
+        assert final_bars[0].close == 5123.0
+        cov = await sqlite.get_coverage_intervals(key)
+        assert len(cov) == 1 and cov[0].status == "COMPLETE"
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_disjoint_interval_repair_isolation_r11_b_does_not_block_r10_a(tmp_path: Path) -> None:
+    """Contract: Disjoint repair R11 on interval B does not supersede or block R10 on A."""
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    cid = "CON.F.US.MES.Z26"
+    key = StorageDatasetKey("topstepx", False, cid, "15m")
+    a_start, a_end = t_now - 2700, t_now - 1800
+    b_start, b_end = t_now - 900, t_now
+
+    async def _run() -> None:
+        seq_a = await sqlite.begin_paired_repair(key, a_start, a_end)
+        seq_b = await sqlite.begin_paired_repair(key, b_start, b_end)
+        assert seq_b > seq_a
+
+        bar_a = OHLCVBar(a_start, 5010.0, 5012.0, 5009.0, 5011.0, 10.0, True)
+        bar_b = OHLCVBar(b_start, 5020.0, 5022.0, 5019.0, 5021.0, 12.0, True)
+
+        ok_b = await sqlite.commit_paired_repair(
+            key,
+            b_start,
+            b_end,
+            fence_seq=seq_b,
+            parquet_write=lambda: parquet.upsert_bars(
+                key, [bar_b], root_symbol="MES", now_utc=t_now
+            ),
+        )
+        ok_a = await sqlite.commit_paired_repair(
+            key,
+            a_start,
+            a_end,
+            fence_seq=seq_a,
+            parquet_write=lambda: parquet.upsert_bars(
+                key, [bar_a], root_symbol="MES", now_utc=t_now
+            ),
+        )
+        assert ok_b is True
+        assert ok_a is True
+
+        bars = await parquet.read_bars(key, start_ts=a_start, end_ts=b_end)
+        assert [b.close for b in bars] == [5011.0, 5021.0]
+        cov = await sqlite.get_coverage_intervals(key)
+        assert all(iv.status == "COMPLETE" for iv in cov)
+
+        # Overlapping newer Rule A quarantine on A MUST block stale R10 and survive intact.
+        seq_a2 = await sqlite.begin_paired_repair(key, a_start, a_end)
+        await sqlite.commit_quarantine_rule_a(key, a_start, a_start + 300, quarantined_count=1)
+        ok_a2 = await sqlite.commit_paired_repair(
+            key,
+            a_start,
+            a_end,
+            fence_seq=seq_a2,
+            parquet_write=None,
+        )
+        assert ok_a2 is False
+        cov_after = await sqlite.get_coverage_intervals(key)
+        assert any(iv.status == "CORRUPTED" and iv.start_ts == a_start for iv in cov_after)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_mtf_table_overload_returns_503_not_200_corrupted(tmp_path: Path) -> None:
+    """Contract: ExecutorOverloadError during MTF read returns HTTP 503, not 200 corrupted."""
+    mod = _import_arbiter_module()
+    ExecutorOverloadError = mod.ExecutorOverloadError
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    cid = "CON.F.US.MES.Z26"
+
+    with TestClient(app) as client:
+        csrf = _login_client(client)
+        headers = {
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:8000",
+            "X-CSRF-Token": csrf,
+        }
+        parquet: ParquetStore = app.state.parquet_store
+        sqlite: SqliteStore = app.state.sqlite_store
+        key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+        bars_15m = _seed_closed_bars(t_now - 100 * 900, 900, 98)
+        asyncio.run(parquet.upsert_bars(key_15m, bars_15m, root_symbol="MES", now_utc=t_now))
+        asyncio.run(
+            sqlite.record_coverage(key_15m, 0, t_now, status="COMPLETE", heal_existing=True)
+        )
+
+        assert (
+            client.put(
+                "/api/agent/context",
+                json={
+                    "workspace_id": "default",
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": cid,
+                            "timeframe": "15m",
+                            "live_mode": False,
+                            "playback_mode": "live",
+                        }
+                    ],
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        rule = {
+            "spec_version": "1.0",
+            "indicator_id": "tm-503",
+            "name": "TM",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {
+                "kind": "trend_magic",
+                "mtf_timeframes": ["15m"],
+                "show_mtf_table": True,
+            },
+        }
+        val = client.post(
+            "/api/agent/indicators/validate",
+            json={"tier": "rule_spec", "rule_spec": rule},
+            headers=headers,
+        )
+        dig = val.json()["spec_digest"]
+        prev = client.post(
+            "/api/agent/indicators/preview",
+            json={
+                "workspace_id": "default",
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": rule,
+                "spec_digest": dig,
+            },
+            headers=headers,
+        )
+        assert (
+            client.post(
+                "/api/agent/indicators/apply",
+                json={
+                    "workspace_id": "default",
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": rule,
+                    "spec_digest": dig,
+                    "preview_token": prev.json()["preview_token"],
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        # Bump SQLite key version so MTF cache stamp misses and reads Parquet.
+        asyncio.run(
+            sqlite.record_coverage(
+                key_15m,
+                t_now - 900,
+                t_now,
+                status="COMPLETE",
+                heal_existing=True,
+            )
+        )
+
+        async def _raise_overload(*_args: Any, **_kwargs: Any) -> list[OHLCVBar]:
+            raise ExecutorOverloadError("simulated P3 overload")
+
+        parquet.read_bars = _raise_overload
+        resp = client.get(
+            "/api/agent/indicators/mtf-table?workspace_id=default&pane_id=pane-1",
+            headers={"Host": "127.0.0.1:8000"},
+        )
+        assert resp.status_code == 503
+
+
+def test_warm_mtf_table_hit_performs_zero_pane_reads_and_resamples(tmp_path: Path) -> None:
+    """Contract: Warm /mtf-table hit does 0 read_bars, 0 resamples, and 0 pane evaluations."""
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    cid = "CON.F.US.MES.Z26"
+
+    with TestClient(app) as client:
+        csrf = _login_client(client)
+        headers = {
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:8000",
+            "X-CSRF-Token": csrf,
+        }
+        parquet: ParquetStore = app.state.parquet_store
+        sqlite: SqliteStore = app.state.sqlite_store
+        svc: ChartContextService = app.state.chart_context_service
+        for tf, step, cnt in (("15m", 900, 100), ("45m", 2700, 50), ("135m", 8100, 35)):
+            key = StorageDatasetKey("topstepx", False, cid, tf)
+            bars = _seed_closed_bars(t_now - cnt * step, step, cnt)
+            asyncio.run(parquet.upsert_bars(key, bars, root_symbol="MES", now_utc=t_now))
+            asyncio.run(
+                sqlite.record_coverage(key, 0, t_now, status="COMPLETE", heal_existing=True)
+            )
+
+        assert (
+            client.put(
+                "/api/agent/context",
+                json={
+                    "workspace_id": "default",
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": cid,
+                            "timeframe": "15m",
+                            "live_mode": False,
+                            "playback_mode": "live",
+                        }
+                    ],
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        rule = {
+            "spec_version": "1.0",
+            "indicator_id": "tm-warm",
+            "name": "TM",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {
+                "kind": "trend_magic",
+                "mtf_timeframes": ["135m", "45m", "15m"],
+                "show_mtf_table": True,
+            },
+        }
+        val = client.post(
+            "/api/agent/indicators/validate",
+            json={"tier": "rule_spec", "rule_spec": rule},
+            headers=headers,
+        )
+        dig = val.json()["spec_digest"]
+        prev = client.post(
+            "/api/agent/indicators/preview",
+            json={
+                "workspace_id": "default",
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": rule,
+                "spec_digest": dig,
+            },
+            headers=headers,
+        )
+        assert (
+            client.post(
+                "/api/agent/indicators/apply",
+                json={
+                    "workspace_id": "default",
+                    "pane_id": "pane-1",
+                    "tier": "rule_spec",
+                    "rule_spec": rule,
+                    "spec_digest": dig,
+                    "preview_token": prev.json()["preview_token"],
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        # Warm first call
+        warm_r = client.get(
+            "/api/agent/indicators/mtf-table?workspace_id=default&pane_id=pane-1",
+            headers={"Host": "127.0.0.1:8000"},
+        )
+        assert warm_r.status_code == 200
+
+        read_calls = 0
+        resample_calls = 0
+        pane_eval_calls = 0
+        orig_read = parquet.read_bars
+        orig_resample = parquet.resample_with_issues
+        orig_eval = svc._evaluate_indicator_records
+
+        async def _count_read(*args: Any, **kwargs: Any) -> Any:
+            nonlocal read_calls
+            read_calls += 1
+            return await orig_read(*args, **kwargs)
+
+        async def _count_resample(*args: Any, **kwargs: Any) -> Any:
+            nonlocal resample_calls
+            resample_calls += 1
+            return await orig_resample(*args, **kwargs)
+
+        async def _count_eval(*args: Any, **kwargs: Any) -> Any:
+            nonlocal pane_eval_calls
+            pane_eval_calls += 1
+            return await orig_eval(*args, **kwargs)
+
+        parquet.read_bars = _count_read
+        parquet.resample_with_issues = _count_resample
+        svc._evaluate_indicator_records = _count_eval
+
+        hit_r = client.get(
+            "/api/agent/indicators/mtf-table?workspace_id=default&pane_id=pane-1",
+            headers={"Host": "127.0.0.1:8000"},
+        )
+        assert hit_r.status_code == 200
+        assert read_calls == 0
+        assert resample_calls == 0
+        assert pane_eval_calls == 0
+
+
+def test_lifespan_shutdown_lock_holder_returns_drain_timeout_nonblocking(tmp_path: Path) -> None:
+    """Contract: Lifespan shutdown returns DRAIN_TIMEOUT_ACTIVE_WORKERS without blocking."""
+    import time
+
+    mod = _import_arbiter_module()
+    PriorityClass = mod.PriorityClass
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    release_ev = threading.Event()
+    lock_acquired = threading.Event()
+    observed_status: str | None = None
+
+    async def _run() -> None:
+        nonlocal observed_status
+        ctx = app.router.lifespan_context(app)
+        await ctx.__aenter__()
+        sqlite: SqliteStore = app.state.sqlite_store
+        arbiter = app.state.executor_arbiter
+
+        orig_shutdown = arbiter.shutdown
+
+        async def _wrapped_shutdown(*args: Any, **kwargs: Any) -> Any:
+            nonlocal observed_status
+            res = await orig_shutdown(*args, **kwargs)
+            observed_status = res.status
+            return res
+
+        arbiter.shutdown = _wrapped_shutdown
+
+        def _hold_sqlite_lock() -> None:
+            with sqlite._lock:
+                lock_acquired.set()
+                release_ev.wait(timeout=10.0)
+
+        holder = asyncio.create_task(
+            arbiter.run(_hold_sqlite_lock, priority_class=PriorityClass.P3)
+        )
+        await asyncio.to_thread(lock_acquired.wait, 2.0)
+        assert lock_acquired.is_set()
+
+        t0 = time.monotonic()
+        await asyncio.wait_for(ctx.__aexit__(None, None, None), timeout=7.5)
+        elapsed = time.monotonic() - t0
+        assert observed_status == "DRAIN_TIMEOUT_ACTIVE_WORKERS"
+        assert elapsed < 7.5
+        release_ev.set()
+        await holder
+
+    try:
+        asyncio.run(_run())
+    finally:
+        release_ev.set()

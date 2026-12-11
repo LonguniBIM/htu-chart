@@ -1132,11 +1132,15 @@ const mtfTableProvenanceByPane = new Map<string, Map<string, MtfTableProvenanceE
 const paneFormingRefreshLastAtMs = new Map<string, number>();
 const paneFormingFlushTimer = new Map<string, ReturnType<typeof setTimeout>>();
 const paneMtfTableControllers = new Map<string, AbortController>();
+const paneIndicatorsTriggerByPane = new Map<string, "interactive" | "forming">();
 const paneNextTableDispatchSeq = new Map<string, number>();
 const paneLastAppliedTableDispatchSeq = new Map<string, number>();
 const lastAppliedTableTokenByPane = new Map<string, TableSnapshotToken>();
 const paneHydrationFallbackUsedKeys = new Set<string>();
+const seenRetiredBootIds = new Set<string>();
 let activeTableServerBootId: string | null = null;
+let lastBootAdoptionDispatchSeq = 0;
+let globalTableDispatchSeq = 0;
 
 function nextTableDispatchSeq(paneId: string): number {
   const next = (paneNextTableDispatchSeq.get(paneId) ?? 0) + 1;
@@ -1147,11 +1151,21 @@ function nextTableDispatchSeq(paneId: string): number {
 function isTokenStrictlyNewer(
   paneId: string,
   token: TableSnapshotToken | undefined,
+  globalDispatchSeq?: number,
 ): boolean {
   if (token === undefined) {
     return true;
   }
-  if (activeTableServerBootId === null || token.boot_id !== activeTableServerBootId) {
+  if (seenRetiredBootIds.has(token.boot_id)) {
+    return false;
+  }
+  if (activeTableServerBootId === null) {
+    return true;
+  }
+  if (token.boot_id !== activeTableServerBootId) {
+    if (globalDispatchSeq !== undefined && globalDispatchSeq < lastBootAdoptionDispatchSeq) {
+      return false;
+    }
     return true;
   }
   const prev = lastAppliedTableTokenByPane.get(paneId);
@@ -1168,14 +1182,28 @@ function commitAppliedTableToken(
   paneId: string,
   token: TableSnapshotToken | undefined,
   dispatchSeq: number,
+  globalDispatchSeq: number,
 ): void {
   const prevSeq = paneLastAppliedTableDispatchSeq.get(paneId) ?? 0;
   if (dispatchSeq > prevSeq) {
     paneLastAppliedTableDispatchSeq.set(paneId, dispatchSeq);
   }
   if (token !== undefined) {
+    if (seenRetiredBootIds.has(token.boot_id)) {
+      return;
+    }
     if (activeTableServerBootId !== token.boot_id) {
+      if (
+        activeTableServerBootId !== null &&
+        globalDispatchSeq < lastBootAdoptionDispatchSeq
+      ) {
+        return;
+      }
+      if (activeTableServerBootId !== null) {
+        seenRetiredBootIds.add(activeTableServerBootId);
+      }
       activeTableServerBootId = token.boot_id;
+      lastBootAdoptionDispatchSeq = globalDispatchSeq;
       lastAppliedTableTokenByPane.clear();
     }
     lastAppliedTableTokenByPane.set(paneId, token);
@@ -1675,6 +1703,7 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
   paneLastAppliedTableDispatchSeq.delete(paneId);
   paneIndicatorsControllers.get(paneId)?.abort();
   paneIndicatorsControllers.delete(paneId);
+  paneIndicatorsTriggerByPane.delete(paneId);
   paneIndicatorsInFlight.delete(paneId);
   paneIndicatorsPendingReload.delete(paneId);
   lastPaneLoadOutcome.delete(paneId);
@@ -1731,11 +1760,15 @@ function abortAllAgentControllers(): void {
   paneFormingRefreshLastAtMs.clear();
   paneMtfTableControllers.forEach((ctrl) => ctrl.abort());
   paneMtfTableControllers.clear();
+  paneIndicatorsTriggerByPane.clear();
   paneNextTableDispatchSeq.clear();
   paneLastAppliedTableDispatchSeq.clear();
   lastAppliedTableTokenByPane.clear();
   paneHydrationFallbackUsedKeys.clear();
+  seenRetiredBootIds.clear();
   activeTableServerBootId = null;
+  lastBootAdoptionDispatchSeq = 0;
+  globalTableDispatchSeq = 0;
   mtfTableProvenanceByPane.clear();
   globalMtfDemandGen += 1;
   paneMtfDemandGen.clear();
@@ -2782,10 +2815,33 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
     setLiveFeedState: (feedState) => {
       const normalized = typeof feedState === "string" && feedState.trim() ? feedState.trim() : null;
-      if (get().liveFeedState === normalized) {
+      const prevFeedState = get().liveFeedState;
+      if (prevFeedState === normalized) {
         return;
       }
       set({ liveFeedState: normalized });
+      if (normalized !== "LIVE" && (prevFeedState === "LIVE" || normalized !== null)) {
+        const curState = get();
+        const candidatePaneIds = new Set<string>([
+          ...paneFormingFlushTimer.keys(),
+          ...paneMtfTableControllers.keys(),
+          ...paneIndicatorsControllers.keys(),
+        ]);
+        for (const paneId of candidatePaneIds) {
+          const meta = resolvePaneMtfContext(paneId, curState);
+          if (meta.playbackMode === "replay" || meta.replayCursorTime !== null) {
+            continue;
+          }
+          if (normalized !== null && !isPaneLiveFeedBlockedForForming(paneId, curState)) {
+            continue;
+          }
+          clearPaneFormingFlushTimer(paneId);
+          paneMtfTableControllers.get(paneId)?.abort();
+          if (paneIndicatorsTriggerByPane.get(paneId) === "forming") {
+            paneIndicatorsControllers.get(paneId)?.abort();
+          }
+        }
+      }
     },
 
     setContractHealthState: (contractId, liveMode, healthState) => {
@@ -2809,6 +2865,24 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         }
         return { contractHealthByKey: next };
       });
+      if (normalized !== "LIVE" && normalized !== null) {
+        const curState = get();
+        const candidatePaneIds = new Set<string>([
+          ...paneFormingFlushTimer.keys(),
+          ...paneMtfTableControllers.keys(),
+          ...paneIndicatorsControllers.keys(),
+        ]);
+        for (const paneId of candidatePaneIds) {
+          if (!isPaneLiveFeedBlockedForForming(paneId, curState)) {
+            continue;
+          }
+          clearPaneFormingFlushTimer(paneId);
+          paneMtfTableControllers.get(paneId)?.abort();
+          if (paneIndicatorsTriggerByPane.get(paneId) === "forming") {
+            paneIndicatorsControllers.get(paneId)?.abort();
+          }
+        }
+      }
     },
 
     togglePanel: () => {
@@ -3630,7 +3704,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
           const controller = new AbortController();
           paneIndicatorsControllers.set(paneId, controller);
+          paneIndicatorsTriggerByPane.set(
+            paneId,
+            options?.trigger === "forming" ? "forming" : "interactive",
+          );
           const requestDispatchSeq = nextTableDispatchSeq(paneId);
+          const requestGlobalDispatchSeq = ++globalTableDispatchSeq;
 
           try {
             const showClosedBt7h = get().showClosedBt7h;
@@ -3702,6 +3781,16 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 : "live";
             const prevRev = indicatorRevisionByPane.get(res.pane_id) ?? 0;
             const tokenBootId = res.table_snapshot_token?.boot_id;
+            const isOldBoot =
+              tokenBootId !== undefined &&
+              (seenRetiredBootIds.has(tokenBootId) ||
+                (activeTableServerBootId !== null &&
+                  tokenBootId !== activeTableServerBootId &&
+                  requestGlobalDispatchSeq < lastBootAdoptionDispatchSeq));
+            if (isOldBoot) {
+              lastPaneLoadOutcome.set(paneId, { kind: "stale" });
+              return null;
+            }
             const sameBoot =
               tokenBootId === undefined ||
               activeTableServerBootId === null ||
@@ -3766,8 +3855,16 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 return state;
               }
               const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(res.pane_id) ?? 0;
+              const blockedForming =
+                options?.trigger === "forming" &&
+                isPaneLiveFeedBlockedForForming(res.pane_id, state);
               const canApplyTables =
-                isTokenStrictlyNewer(res.pane_id, res.table_snapshot_token) &&
+                !blockedForming &&
+                isTokenStrictlyNewer(
+                  res.pane_id,
+                  res.table_snapshot_token,
+                  requestGlobalDispatchSeq,
+                ) &&
                 (res.table_snapshot_token !== undefined ||
                   lastAppliedTableTokenByPane.get(res.pane_id) === undefined ||
                   requestDispatchSeq >= prevAppliedSeq);
@@ -3845,7 +3942,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return null;
             }
             if (appliedIncomingTables) {
-              commitAppliedTableToken(res.pane_id, res.table_snapshot_token, requestDispatchSeq);
+              commitAppliedTableToken(
+                res.pane_id,
+                res.table_snapshot_token,
+                requestDispatchSeq,
+                requestGlobalDispatchSeq,
+              );
               recordMtfTableProvenance(res.pane_id, normalizedIndicators, {
                 scopeKey: scopeToStore,
                 playbackMode: effectivePlaybackMode,
@@ -3883,10 +3985,19 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               continue;
             }
             paneIndicatorsPendingReload.delete(paneId);
+            const curStateAfterErr = get();
             const status = err instanceof ApiError ? err.status : null;
             if (status === 503) {
               const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(paneId) ?? 0;
-              if (requestDispatchSeq >= prevAppliedSeq) {
+              if (
+                requestDispatchSeq >= prevAppliedSeq &&
+                (paneScopeGen.get(paneId) ?? 0) === capturedGen &&
+                (curStateAfterErr.hydrationGenByPane[paneId] ?? 0) === capturedHydrationGen &&
+                (capturedHydrationScopeKey === undefined ||
+                  curStateAfterErr.hydrationByPane[paneId]?.scopeKey ===
+                    capturedHydrationScopeKey) &&
+                isPaneScopeReady()
+              ) {
                 set((state) => ({
                   tableCapacityStaleByPane: {
                     ...state.tableCapacityStaleByPane,
@@ -3901,6 +4012,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           } finally {
             if (paneIndicatorsControllers.get(paneId) === controller) {
               paneIndicatorsControllers.delete(paneId);
+              paneIndicatorsTriggerByPane.delete(paneId);
             }
           }
           if (!paneIndicatorsPendingReload.has(paneId)) {
@@ -3958,6 +4070,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       const controller = new AbortController();
       paneMtfTableControllers.set(paneId, controller);
       const requestDispatchSeq = nextTableDispatchSeq(paneId);
+      const requestGlobalDispatchSeq = ++globalTableDispatchSeq;
 
       const triggerBoundedHydrationFallback = (rev: number): Promise<AgentActiveIndicator[] | null> | null => {
         const fallbackScope = iterScopeKey ?? paneId;
@@ -4015,11 +4128,24 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         }
         const prevRev = indicatorRevisionByPane.get(res.pane_id) ?? 0;
         const tokenBootId = res.table_snapshot_token?.boot_id;
+        const isOldBoot =
+          tokenBootId !== undefined &&
+          (seenRetiredBootIds.has(tokenBootId) ||
+            (activeTableServerBootId !== null &&
+              tokenBootId !== activeTableServerBootId &&
+              requestGlobalDispatchSeq < lastBootAdoptionDispatchSeq));
+        if (isOldBoot) {
+          return null;
+        }
         const sameBoot =
           tokenBootId === undefined ||
           activeTableServerBootId === null ||
           tokenBootId === activeTableServerBootId;
         if (sameBoot && res.context_revision < prevRev) {
+          return null;
+        }
+        const prevAppliedBeforeFallback = paneLastAppliedTableDispatchSeq.get(res.pane_id) ?? 0;
+        if (requestDispatchSeq < prevAppliedBeforeFallback) {
           return null;
         }
         if (res.needs_full_hydration) {
@@ -4054,13 +4180,18 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             (state.hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
             (capturedHydrationScopeKey !== undefined &&
               state.hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey) ||
-            getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen
+            getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
+            isPaneLiveFeedBlockedForForming(res.pane_id, state)
           ) {
             return state;
           }
           const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(res.pane_id) ?? 0;
           if (
-            !isTokenStrictlyNewer(res.pane_id, res.table_snapshot_token) ||
+            !isTokenStrictlyNewer(
+              res.pane_id,
+              res.table_snapshot_token,
+              requestGlobalDispatchSeq,
+            ) ||
             (res.table_snapshot_token === undefined &&
               lastAppliedTableTokenByPane.get(res.pane_id) !== undefined &&
               requestDispatchSeq < prevAppliedSeq)
@@ -4133,7 +4264,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (!wroteState || updatedIndicators === null) {
           return null;
         }
-        commitAppliedTableToken(res.pane_id, res.table_snapshot_token, requestDispatchSeq);
+        commitAppliedTableToken(
+          res.pane_id,
+          res.table_snapshot_token,
+          requestDispatchSeq,
+          requestGlobalDispatchSeq,
+        );
         recordMtfTableProvenance(res.pane_id, updatedIndicators, {
           scopeKey: scopeToStore,
           playbackMode: effectivePlaybackMode,
@@ -4146,10 +4282,23 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         );
         return updatedIndicators;
       } catch (err: unknown) {
+        const curState = get();
+        const currentScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+        const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(paneId) ?? 0;
         if (
           controller.signal.aborted ||
           isAbortError(err) ||
-          requestEpoch !== get().sessionEpoch
+          requestEpoch !== curState.sessionEpoch ||
+          (paneScopeGen.get(paneId) ?? 0) !== capturedGen ||
+          (curState.hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
+          (capturedHydrationScopeKey !== undefined &&
+            curState.hydrationByPane[paneId]?.scopeKey !== capturedHydrationScopeKey) ||
+          !isPaneScopeReadyForHydration(paneId) ||
+          getPaneMtfDemandGen(paneId) !== capturedMtfDemandGen ||
+          (currentScopeKey !== undefined &&
+            capturedScopeKey !== undefined &&
+            currentScopeKey !== capturedScopeKey) ||
+          requestDispatchSeq < prevAppliedSeq
         ) {
           return null;
         }
@@ -4158,18 +4307,18 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         }
         if (err instanceof ApiError) {
           if (err.status === 409) {
+            if (isPaneLiveFeedBlockedForForming(paneId, curState)) {
+              return null;
+            }
             return triggerBoundedHydrationFallback(expectedRevision);
           }
           if (err.status === 503) {
-            const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(paneId) ?? 0;
-            if (requestDispatchSeq >= prevAppliedSeq) {
-              set((state) => ({
-                tableCapacityStaleByPane: {
-                  ...state.tableCapacityStaleByPane,
-                  [paneId]: true,
-                },
-              }));
-            }
+            set((state) => ({
+              tableCapacityStaleByPane: {
+                ...state.tableCapacityStaleByPane,
+                [paneId]: true,
+              },
+            }));
           }
         }
         return null;

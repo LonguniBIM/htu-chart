@@ -383,11 +383,17 @@ def create_app(
                 loop.set_default_executor(prev_default_executor)
             else:
                 loop._default_executor = None  # allow loop reuse in tests
-            shared_executor.shutdown(
-                wait=(drain_res.status == "QUIESCED_CLEAN"),
-                cancel_futures=False,
-            )
-            sqlite_store.close()
+            if drain_res.status == "QUIESCED_CLEAN":
+                shared_executor.shutdown(wait=True, cancel_futures=False)
+                sqlite_store.close()
+            else:
+                logger.error(
+                    "Executor drain timeout (%s); skipping blocking sqlite_store.close() "
+                    "and preserving ownership fences: remaining=%s",
+                    drain_res.status,
+                    drain_res.remaining_workers,
+                )
+                shared_executor.shutdown(wait=False, cancel_futures=False)
             if owns_telegram_client and tg_client is not None:
                 await tg_client.aclose()
             if owns_client:

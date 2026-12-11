@@ -415,6 +415,12 @@ class HistoryBackfillService:
         with self._rest.redaction_scope() as redaction_scope:
             for r_start, r_end in missing_closed:
                 _check_backfill_stop(stop_event)
+                # Step 0 (Rule B): claim durable repair fence BEFORE REST fetch.
+                fence_seq = await _await_thread_joined(
+                    lambda r_s=r_start, r_e=r_end: self._sqlite.begin_paired_repair(
+                        source_key, r_s, r_e
+                    )
+                )
                 page_res = await self._rest.retrieve_bars_paginated(
                     contract_id=contract_id,
                     live=bool(live),
@@ -446,108 +452,25 @@ class HistoryBackfillService:
                     any_provider_gap = True
 
                 if q_count > 0:
-                    await _await_thread_joined(
-                        lambda issues=issues: self._sqlite.record_quality_issues(
-                            source_key, issues
-                        )
-                    )
-                    await _await_thread_joined(
-                        lambda r_start=r_start, r_end=r_end, q_count=q_count, page_res=page_res: (
+                    q_fence_seq = await _await_thread_joined(
+                        lambda r_s=r_start, r_e=r_end, qc=q_count, pr=page_res, seq=fence_seq: (
                             self._sqlite.commit_quarantine_rule_a(
                                 source_key,
-                                r_start,
-                                r_end,
-                                quarantined_count=q_count,
-                                truncated=page_res.truncated,
-                                provider_gap=page_res.provider_gap,
+                                r_s,
+                                r_e,
+                                quarantined_count=qc,
+                                truncated=pr.truncated,
+                                provider_gap=pr.provider_gap,
+                                if_not_superseded_since=seq,
                             )
                         )
                     )
-                    await _await_thread_joined(
-                        lambda valid_bars=valid_bars: self._parquet.upsert_bars(
-                            source_key,
-                            valid_bars,
-                            root_symbol=eff_root,
-                            now_utc=eff_now,
-                        )
-                    )
-                elif page_res.truncated:
-                    await _await_thread_joined(
-                        lambda valid_bars=valid_bars: self._parquet.upsert_bars(
-                            source_key,
-                            valid_bars,
-                            root_symbol=eff_root,
-                            now_utc=eff_now,
-                        )
-                    )
-                    earliest_valid_ts = min(b.time for b in valid_bars) if valid_bars else None
-                    if (
-                        earliest_valid_ts is not None
-                        and r_start < earliest_valid_ts < r_end
-                        and not page_res.provider_gap
-                    ):
+                    if q_fence_seq > 0:
                         await _await_thread_joined(
-                            lambda r_start=r_start, earliest_valid_ts=earliest_valid_ts: (
-                                self._sqlite.record_coverage(
-                                    source_key,
-                                    r_start,
-                                    earliest_valid_ts,
-                                    status="TRUNCATED",
-                                    truncated=True,
-                                )
+                            lambda issues=issues: self._sqlite.record_quality_issues(
+                                source_key, issues
                             )
                         )
-                        await _await_thread_joined(
-                            lambda earliest_valid_ts=earliest_valid_ts, r_end=r_end: (
-                                self._sqlite.record_coverage(
-                                    source_key,
-                                    earliest_valid_ts,
-                                    r_end,
-                                    status="COMPLETE",
-                                    heal_existing=True,
-                                )
-                            )
-                        )
-                    else:
-                        await _await_thread_joined(
-                            lambda r_start=r_start, r_end=r_end, page_res=page_res: (
-                                self._sqlite.record_coverage(
-                                    source_key,
-                                    r_start,
-                                    r_end,
-                                    status="TRUNCATED",
-                                    truncated=True,
-                                    provider_gap=page_res.provider_gap,
-                                )
-                            )
-                        )
-                elif page_res.provider_gap:
-                    await _await_thread_joined(
-                        lambda valid_bars=valid_bars: self._parquet.upsert_bars(
-                            source_key,
-                            valid_bars,
-                            root_symbol=eff_root,
-                            now_utc=eff_now,
-                        )
-                    )
-                    await _await_thread_joined(
-                        lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
-                            source_key,
-                            r_start,
-                            r_end,
-                            status="PROVIDER_GAP",
-                            provider_gap=True,
-                        )
-                    )
-                else:
-                    first_open = first_bucket_open_at_or_after(r_start, source_tf)
-                    window_start = bucket_open_utc(r_start, source_tf)
-                    has_in_range_bar = any(window_start <= b.time < r_end for b in valid_bars)
-                    expects_in_range_bar = first_open < r_end and has_open_session_in_range(
-                        first_open, r_end, root_symbol=eff_root
-                    )
-                    if not has_in_range_bar and expects_in_range_bar:
-                        any_provider_gap = True
                         await _await_thread_joined(
                             lambda valid_bars=valid_bars: self._parquet.upsert_bars(
                                 source_key,
@@ -556,31 +479,64 @@ class HistoryBackfillService:
                                 now_utc=eff_now,
                             )
                         )
-                        await _await_thread_joined(
-                            lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
-                                source_key,
-                                r_start,
-                                r_end,
-                                status="PROVIDER_GAP",
-                                provider_gap=True,
-                            )
+                else:
+                    async def _repair_write(
+                        vb: list[OHLCVBar] = valid_bars,
+                    ) -> Any:
+                        return await self._parquet.upsert_bars(
+                            source_key,
+                            vb,
+                            root_symbol=eff_root,
+                            now_utc=eff_now,
                         )
-                    else:
-                        fence_seq = await _await_thread_joined(
-                            lambda r_start=r_start, r_end=r_end: self._sqlite.begin_paired_repair(
-                                source_key, r_start, r_end
-                            )
-                        )
-                        async def _repair_write(
-                            vb: list[OHLCVBar] = valid_bars,
-                        ) -> Any:
-                            return await self._parquet.upsert_bars(
-                                source_key,
-                                vb,
-                                root_symbol=eff_root,
-                                now_utc=eff_now,
-                            )
 
+                    if page_res.truncated:
+                        earliest_valid_ts = (
+                            min(b.time for b in valid_bars) if valid_bars else None
+                        )
+                        if (
+                            earliest_valid_ts is not None
+                            and r_start < earliest_valid_ts < r_end
+                            and not page_res.provider_gap
+                        ):
+                            def _commit_partial(
+                                r_s: int = r_start,
+                                r_e: int = r_end,
+                                seq: int = fence_seq,
+                                pw: Any = _repair_write,
+                                pcs: int = earliest_valid_ts,
+                            ) -> Any:
+                                return self._sqlite.commit_paired_repair(
+                                    source_key,
+                                    r_s,
+                                    r_e,
+                                    fence_seq=seq,
+                                    parquet_write=pw,
+                                    partial_complete_start=pcs,
+                                )
+
+                            await _await_thread_joined(_commit_partial)
+                        else:
+                            def _commit_truncated(
+                                r_s: int = r_start,
+                                r_e: int = r_end,
+                                seq: int = fence_seq,
+                                pw: Any = _repair_write,
+                                pr: Any = page_res,
+                            ) -> Any:
+                                return self._sqlite.commit_paired_repair(
+                                    source_key,
+                                    r_s,
+                                    r_e,
+                                    fence_seq=seq,
+                                    parquet_write=pw,
+                                    terminal_status="TRUNCATED",
+                                    truncated=True,
+                                    provider_gap=pr.provider_gap,
+                                )
+
+                            await _await_thread_joined(_commit_truncated)
+                    elif page_res.provider_gap:
                         await _await_thread_joined(
                             lambda r_s=r_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
                                 self._sqlite.commit_paired_repair(
@@ -589,9 +545,50 @@ class HistoryBackfillService:
                                     r_e,
                                     fence_seq=seq,
                                     parquet_write=pw,
+                                    terminal_status="PROVIDER_GAP",
+                                    provider_gap=True,
                                 )
                             )
                         )
+                    else:
+                        first_open = first_bucket_open_at_or_after(r_start, source_tf)
+                        window_start = bucket_open_utc(r_start, source_tf)
+                        has_in_range_bar = any(
+                            window_start <= b.time < r_end for b in valid_bars
+                        )
+                        expects_in_range_bar = (
+                            first_open < r_end
+                            and has_open_session_in_range(
+                                first_open, r_end, root_symbol=eff_root
+                            )
+                        )
+                        if not has_in_range_bar and expects_in_range_bar:
+                            any_provider_gap = True
+                            await _await_thread_joined(
+                                lambda r_s=r_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
+                                    self._sqlite.commit_paired_repair(
+                                        source_key,
+                                        r_s,
+                                        r_e,
+                                        fence_seq=seq,
+                                        parquet_write=pw,
+                                        terminal_status="PROVIDER_GAP",
+                                        provider_gap=True,
+                                    )
+                                )
+                            )
+                        else:
+                            await _await_thread_joined(
+                                lambda r_s=r_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
+                                    self._sqlite.commit_paired_repair(
+                                        source_key,
+                                        r_s,
+                                        r_e,
+                                        fence_seq=seq,
+                                        parquet_write=pw,
+                                    )
+                                )
+                            )
 
             tail_truncated = False
             tail_provider_gap = False

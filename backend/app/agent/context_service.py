@@ -28,6 +28,7 @@ from app.engine.indicators import (
     RuleSpec,
     TrendMagicDetectionRule,
     TrendMagicMtfTimeframeInput,
+    compute_trend_magic_mtf_table,
     evaluate_rule_spec,
     validate_rule_spec,
 )
@@ -62,6 +63,7 @@ from app.engine.session_calendar import (
 from app.services.command_service import BatchOperation, CommandService, DrawingCommandRequest
 from app.services.ws_broadcaster import WsBroadcaster
 from app.storage.executor_arbiter import (
+    ExecutorOverloadError,
     PriorityClass,
     _SharedExecutorArbiter,
     run_in_arbiter,
@@ -1893,6 +1895,8 @@ class ChartContextService:
                                 effective_cursor,
                             )
                             eval_cursor = effective_cursor
+                        except (asyncio.CancelledError, ExecutorOverloadError):
+                            raise
                         except Exception as exc:
                             logger.warning(
                                 "Failed to re-evaluate custom_code indicator %s on %s: %s",
@@ -4482,6 +4486,8 @@ class ChartContextService:
                         dataset_max_limits=dataset_max_limits,
                         forming_snapshot=forming_snapshot,
                     )
+                except (asyncio.CancelledError, ExecutorOverloadError):
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "Trend Magic MTF load failed for contract=%s tf=%s: %s",
@@ -5147,6 +5153,7 @@ class ChartContextService:
         replay_cutoff_utc: int | None,
         include_mtf_table: bool,
         now_utc: int,
+        tables_only: bool = False,
     ) -> list[tuple[StorageDatasetKey, int | None]]:
         eff_cid = (
             str(pane_snapshot["contract_id"])
@@ -5182,25 +5189,21 @@ class ChartContextService:
                     ):
                         _add_key(k, c)
                 elif isinstance(rule, TrendMagicDetectionRule):
-                    _add_key(
-                        StorageDatasetKey("topstepx", live_mode, cid, pane_tf),
-                        replay_cutoff_utc,
-                    )
+                    if not tables_only:
+                        _add_key(
+                            StorageDatasetKey("topstepx", live_mode, cid, pane_tf),
+                            replay_cutoff_utc,
+                        )
                     if rule.show_mtf_table and include_mtf_table:
                         horizon_utc = (
                             replay_cutoff_utc if replay_cutoff_utc is not None else now_utc
                         )
                         for raw_tf in rule.mtf_timeframes:
                             norm_tf = normalize_timeframe(raw_tf)
-                            expected_closed_end = latest_tradable_closed_bucket_end_utc(
-                                horizon_utc,
-                                norm_tf,
-                                root_symbol=root_symbol,
-                            )
                             closed_cutoff = (
                                 replay_cutoff_utc
                                 if replay_cutoff_utc is not None
-                                else expected_closed_end
+                                else horizon_utc
                             )
                             _add_key(
                                 StorageDatasetKey("topstepx", live_mode, cid, norm_tf),
@@ -5480,6 +5483,7 @@ class ChartContextService:
                     replay_cutoff_utc=replay_cutoff_utc,
                     include_mtf_table=True,
                     now_utc=now_utc,
+                    tables_only=True,
                 )
                 pre_storage = self._coordinator.capture_scoped_stamp(relevant_keys)
                 if pre_storage is None:
@@ -5495,14 +5499,11 @@ class ChartContextService:
                 if not mtf_records:
                     evaluated_indicators: list[dict[str, Any]] = []
                 else:
-                    evaluated_indicators, _ = await self._evaluate_indicator_records(
+                    evaluated_indicators = await self._evaluate_mtf_tables_only(
                         mtf_records,
                         pane_snapshot,
                         effective_cursor=eff_cursor,
-                        show_closed_bt7h=None,
-                        include_mtf_table=True,
                         forming_snapshot=forming_snapshot,
-                        pre_storage_stamp=pre_storage,
                     )
 
                 async with self._workspace_lock(norm_ws):
@@ -5581,6 +5582,103 @@ class ChartContextService:
             if saw_revision_conflict:
                 raise RevisionConflictError(last_current_rev, last_initial_rev)
             raise ServiceUnavailableError("Unable to produce coherent MTF table snapshot")
+
+    async def _evaluate_mtf_tables_only(
+        self,
+        records: Sequence[ActiveIndicatorRecord],
+        pane_snapshot: Mapping[str, Any],
+        *,
+        effective_cursor: int | None,
+        forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate ONLY Trend Magic MTF tables without loading pane bars or pane series."""
+        if not records:
+            return []
+        pane_id = str(pane_snapshot["pane_id"])
+        root_symbol = str(pane_snapshot["root_symbol"])
+        pane_timeframe = str(pane_snapshot["timeframe"])
+        pane_contract_id = (
+            str(pane_snapshot["contract_id"])
+            if pane_snapshot.get("contract_id") is not None
+            else None
+        )
+        pane_live_mode = bool(pane_snapshot["live_mode"])
+        pane_scope_probe = PaneState(
+            pane_id=pane_id,
+            root_symbol=root_symbol,
+            contract_id=pane_contract_id,
+            timeframe=pane_timeframe,
+            live_mode=pane_live_mode,
+        )
+        replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+            effective_cursor,
+            pane_timeframe=pane_timeframe,
+            root_symbol=root_symbol,
+        )
+        mtf_load_cache: dict[
+            tuple[str, bool, str, int, int | None, bool, bool],
+            TrendMagicMtfTimeframeInput,
+        ] = {}
+        result: list[dict[str, Any]] = []
+        for rec in records:
+            if not self._indicator_scope_matches(rec.scope_key, pane_scope_probe):
+                continue
+            if rec.tier != "rule_spec" or rec.rule_spec is None:
+                continue
+            rule = rec.rule_spec.detection_rule
+            if not isinstance(rule, TrendMagicDetectionRule):
+                continue
+            eff_cid = pane_contract_id or rec.resolved_contract_id
+            if eff_cid is None or not rule.show_mtf_table:
+                result.append(
+                    {
+                        "indicator_id": rec.indicator_id,
+                        "outputs": {"lines": [], "markers": [], "boxes": []},
+                    }
+                )
+                continue
+            horizon_utc = (
+                replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+            )
+            mtf_inputs = await self._load_trend_magic_mtf_inputs(
+                rule=rule,
+                contract_id=eff_cid,
+                root_symbol=root_symbol,
+                live_mode=pane_live_mode,
+                replay_cutoff_utc=replay_cutoff_utc,
+                cache=mtf_load_cache,
+                forming_snapshot=forming_snapshot,
+            )
+            resolved_table = await run_in_arbiter(
+                compute_trend_magic_mtf_table,
+                rule,
+                mtf_inputs,
+                indicator_id=rec.indicator_id,
+                playback_mode="replay" if effective_cursor is not None else "live",
+                contract_id=eff_cid,
+                live_mode=pane_live_mode,
+                pane_timeframe=pane_timeframe,
+                replay_cursor_time=effective_cursor,
+                replay_cutoff_utc=replay_cutoff_utc,
+                as_of_time=horizon_utc,
+                root_symbol=root_symbol,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P3,
+            )
+            outputs = _filter_outputs_at_cursor(
+                {"lines": [], "markers": [], "boxes": [], "tables": [resolved_table]},
+                effective_cursor,
+                pane=pane_snapshot,
+                contract_id=eff_cid,
+                expected_cutoff_utc=replay_cutoff_utc,
+            )
+            result.append(
+                {
+                    "indicator_id": rec.indicator_id,
+                    "outputs": outputs,
+                }
+            )
+        return result
 
     async def get_mtf_table(
         self,

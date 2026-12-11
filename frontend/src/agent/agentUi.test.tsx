@@ -10827,4 +10827,188 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().reset();
     }
   });
+
+  it("rejects old-boot reclaim, discards forming 200 after LIVE->DEGRADED, and fences late 409 without hydration fallback", async () => {
+    const baseTable: AgentIndicatorTable = {
+      id: "tm-tbl-fence-1",
+      kind: "trend_magic_mtf",
+      indicator_id: "tm-fence-1",
+      position: "top_right",
+      contract_id: "CON.F.US.MES.H26",
+      live_mode: false,
+      pane_timeframe: "135m",
+      playback_mode: "live",
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      as_of_time: 1700000000,
+      rows: [
+        {
+          timeframe: "405m",
+          level: 5000,
+          direction: "bull",
+          is_bull: true,
+          status: "ok",
+          is_forming: false,
+          bar_time: 1700000000,
+          bar_close_time: 1700024300,
+        },
+      ],
+    };
+    const initialInd: AgentActiveIndicator = {
+      indicator_id: "tm-fence-1",
+      name: "Trend Magic",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-fence-1",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000000,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m"],
+      },
+      outputs: { lines: [], markers: [], boxes: [], tables: [baseTable] },
+    };
+
+    try {
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      const pane1Ctx = {
+        pane_id: "pane-1",
+        root_symbol: "MES" as const,
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "live" as const,
+        visible_time_range: null,
+        replay_cursor_time: null,
+        selected_object_ids: [],
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 10,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx],
+        },
+        contextRevision: 10,
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|135m|0" },
+        indicatorsByPane: { "pane-1": [initialInd] },
+      });
+      const store = useAgentStore.getState() as unknown as {
+        setLiveFeedState: (state: string | null) => void;
+        loadPaneMtfTable: (paneId: string) => Promise<AgentActiveIndicator[] | null>;
+      };
+      store.setLiveFeedState("LIVE");
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentMtfTableMock.mockReset();
+
+      const makeResp = (bootId: string, orderId: number, level: number): AgentMtfTableResponse => ({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 10,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: bootId, context_revision: 10, snapshot_order_id: orderId },
+        status_by_indicator_id: { "tm-fence-1": "ok" },
+        tables_by_indicator_id: {
+          "tm-fence-1": [
+            {
+              ...baseTable,
+              rows: [{ ...baseTable.rows[0]!, level }],
+            },
+          ],
+        },
+      });
+
+      // 1) Old-boot reclaim rejected: boot-1 established -> slow boot-1 request vs faster boot-2 -> late boot-1 ignored + retired boot-1 rejected.
+      fetchAgentMtfTableMock.mockResolvedValueOnce(makeResp("boot-1", 1, 5010));
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5010);
+
+      let resolveSlowOldBoot!: (v: AgentMtfTableResponse) => void;
+      fetchAgentMtfTableMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveSlowOldBoot = res;
+            }),
+        )
+        .mockResolvedValueOnce(makeResp("boot-2", 1, 5025))
+        .mockResolvedValueOnce(makeResp("boot-1", 99, 4901));
+
+      let slowOldPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        slowOldPromise = store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5025);
+
+      await act(async () => {
+        resolveSlowOldBoot(makeResp("boot-1", 50, 4900));
+        await slowOldPromise;
+        // Even a fresh dispatch carrying retired boot-1 must be rejected.
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5025);
+
+      // 2) In-flight forming 200 discarded after LIVE -> DEGRADED transition (aborts signal AND rejects un-aborted 200 inside set()).
+      let resolveInFlightDegraded!: (v: AgentMtfTableResponse) => void;
+      let capturedSignal: AbortSignal | undefined;
+      fetchAgentMtfTableMock.mockImplementationOnce((_req, signal) => {
+        capturedSignal = signal;
+        return new Promise((res) => {
+          resolveInFlightDegraded = res;
+        });
+      });
+      let degradedPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        degradedPromise = store.loadPaneMtfTable("pane-1");
+      });
+      expect(capturedSignal?.aborted).toBe(false);
+      await act(async () => {
+        store.setLiveFeedState("DEGRADED");
+      });
+      expect(capturedSignal?.aborted).toBe(true);
+      await act(async () => {
+        resolveInFlightDegraded(makeResp("boot-2", 5, 4888));
+        const out = await degradedPromise;
+        expect(out).toBeNull();
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5025);
+
+      // 3) Late 409 discarded by requestDispatchSeq fence without triggering full hydration fallback.
+      store.setLiveFeedState("LIVE");
+      let rejectLate409!: (err: unknown) => void;
+      fetchAgentMtfTableMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((_res, rej) => {
+              rejectLate409 = rej;
+            }),
+        )
+        .mockResolvedValueOnce(makeResp("boot-2", 6, 5060));
+
+      let late409Promise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        late409Promise = store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5060);
+      fetchAgentIndicatorsMock.mockClear();
+
+      await act(async () => {
+        rejectLate409(new ApiError(409, "Revision mismatch"));
+        const res = await late409Promise;
+        expect(res).toBeNull();
+      });
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+    } finally {
+      useChartSettingsStore.getState().reset();
+    }
+  });
 });

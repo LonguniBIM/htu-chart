@@ -2326,11 +2326,10 @@ class LiveFeedService:
                         skip_corrupted_coverage = True
                 if not skip_corrupted_coverage:
                     await self._await_shielded(
-                        self._sqlite.record_coverage(
+                        self._sqlite.commit_quarantine_rule_a(
                             key,
                             bar_open_1m,
                             bar_end,
-                            status="CORRUPTED",
                             quarantined_count=1,
                             skip_if_complete=healed_since_queue,
                         )
@@ -2990,6 +2989,32 @@ class LiveFeedService:
         open_bucket_utc_ts = bucket_open_utc(eff_now, tf)
         # Preserve any open-bucket gap start without pre-polluting unhealed_gap_starts before REST.
         try:
+            # Snapshot pre-repair coverage and authoritative cached bars BEFORE Step 0 marks
+            # [backfill_start, closed_end) CORRUPTED(repair_in_progress).
+            pre_repair_cov = (
+                await self._sqlite.get_coverage_intervals(key)
+                if closed_end > backfill_start
+                else []
+            )
+            self._ensure_generation(expected_gen)
+            pre_repair_defective_spans = [
+                (iv.start_ts, iv.end_ts)
+                for iv in pre_repair_cov
+                if iv.status in ("CORRUPTED", "TRUNCATED")
+            ]
+            auth_cached_bars = await self._load_authoritative_cached_bars(
+                key=key,
+                c_state=c_state,
+                tf=tf,
+                backfill_start=backfill_start,
+                closed_end=closed_end,
+                expected_gen=expected_gen,
+            )
+            repair_fence_seq: int | None = None
+            if closed_end > backfill_start:
+                repair_fence_seq = await self._await_shielded(
+                    self._sqlite.begin_paired_repair(key, backfill_start, closed_end)
+                )
             page_res = await asyncio.wait_for(
                 self._rest.retrieve_bars_paginated(
                     contract_id=cid,
@@ -3015,8 +3040,8 @@ class LiveFeedService:
             )
             had_gap = False
             gap_from_rest_issues = False
+            superseded_by_newer_fence = False
             if issues:
-                await self._sqlite.record_quality_issues(key, issues)
                 corrupted_end = (
                     closed_end
                     if closed_end > backfill_start
@@ -3025,16 +3050,21 @@ class LiveFeedService:
                     )
                     else backfill_end
                 )
-                await self._record_coverage_locked(
-                    key,
-                    backfill_start,
-                    corrupted_end,
-                    status="CORRUPTED",
-                    expected_gen=expected_gen,
-                    quarantined_count=len(issues),
-                    truncated=page_res.truncated,
-                    provider_gap=page_res.provider_gap,
+                q_fence_seq = await self._await_shielded(
+                    self._sqlite.commit_quarantine_rule_a(
+                        key,
+                        backfill_start,
+                        corrupted_end,
+                        quarantined_count=len(issues),
+                        truncated=page_res.truncated,
+                        provider_gap=page_res.provider_gap,
+                        if_not_superseded_since=repair_fence_seq,
+                    )
                 )
+                if q_fence_seq > 0:
+                    await self._sqlite.record_quality_issues(key, issues)
+                else:
+                    superseded_by_newer_fence = True
                 had_gap = True
                 gap_from_rest_issues = True
                 c_state.unresolved_gaps += 1
@@ -3045,14 +3075,6 @@ class LiveFeedService:
 
             if gap_from_rest_issues:
                 self._record_gap_bucket(c_state, tf, backfill_start)
-            auth_cached_bars = await self._load_authoritative_cached_bars(
-                key=key,
-                c_state=c_state,
-                tf=tf,
-                backfill_start=backfill_start,
-                closed_end=closed_end,
-                expected_gen=expected_gen,
-            )
 
             # Consume pending ticks only after all awaits so superseding never drops buffered ticks.
             if buffered_ticks_override is not None:
@@ -3204,29 +3226,19 @@ class LiveFeedService:
         closed_to_persist = [
             evt.bar for evt in recon.closed_bars if evt.bar.time in rest_bar_times
         ]
-        if closed_to_persist:
-            await self._parquet.upsert_bars(
-                key,
-                closed_to_persist,
-                root_symbol=c_state.root_symbol,
-                now_utc=eff_now,
-            )
-            self._ensure_generation(expected_gen)
+
+        async def _write_closed_to_persist() -> None:
+            if closed_to_persist:
+                await self._parquet.upsert_bars(
+                    key,
+                    closed_to_persist,
+                    root_symbol=c_state.root_symbol,
+                    now_utc=eff_now,
+                )
+                self._ensure_generation(expected_gen)
 
         non_blocking_gap_spans: tuple[tuple[int, int], ...] = ()
-        if not gap_from_rest_issues:
-            cov_intervals = (
-                await self._sqlite.get_coverage_intervals(key)
-                if missing_buckets
-                else []
-            )
-            self._ensure_generation(expected_gen)
-            defective_blocking_spans = [
-                (iv.start_ts, iv.end_ts)
-                for iv in cov_intervals
-                if iv.status in ("CORRUPTED", "TRUNCATED")
-            ]
-
+        if not superseded_by_newer_fence and not gap_from_rest_issues:
             gap_spans = (
                 _group_contiguous_bucket_spans(
                     missing_buckets, tf, root_symbol=c_state.root_symbol
@@ -3234,16 +3246,7 @@ class LiveFeedService:
                 if missing_buckets
                 else []
             )
-            for g_s, g_e in _subtract_spans(gap_spans, defective_blocking_spans):
-                await self._record_coverage_locked(
-                    key,
-                    g_s,
-                    g_e,
-                    status="PROVIDER_GAP",
-                    expected_gen=expected_gen,
-                    provider_gap=True,
-                )
-
+            eligible_gap_spans = _subtract_spans(gap_spans, pre_repair_defective_spans)
             discarded_spans = [
                 bucket_bounds(d_t, tf, root_symbol=c_state.root_symbol)
                 for d_t in in_window_discarded
@@ -3252,20 +3255,29 @@ class LiveFeedService:
                 [(backfill_start, closed_end)] if closed_end > backfill_start else [],
                 gap_spans + discarded_spans,
             )
-            for c_s, c_e in clean_spans:
-                await self._record_coverage_locked(
-                    key,
-                    c_s,
-                    c_e,
-                    status="COMPLETE",
-                    expected_gen=expected_gen,
-                    c_state=c_state,
-                    increment_heal_seq=True,
-                    heal_existing=True,
+            if repair_fence_seq is not None:
+                committed = await self._await_shielded(
+                    self._sqlite.commit_paired_repair(
+                        key,
+                        backfill_start,
+                        closed_end,
+                        fence_seq=repair_fence_seq,
+                        parquet_write=_write_closed_to_persist,
+                        extra_complete_spans=clean_spans,
+                        extra_gap_spans=eligible_gap_spans,
+                    )
                 )
-                self._clear_healed_gap_buckets(c_state, tf, c_s, c_e)
+                if committed:
+                    if clean_spans:
+                        c_state.coverage_heal_seq += 1
+                    for c_s, c_e in clean_spans:
+                        self._clear_healed_gap_buckets(c_state, tf, c_s, c_e)
+                else:
+                    had_gap = True
+            else:
+                await _write_closed_to_persist()
 
-            if missing_buckets:
+            if missing_buckets and not had_gap:
                 if tf == "1m" and not in_window_discarded and not post_window_discarded:
                     recent_cutoff = closed_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
                     blocking_missing: list[int] = []
@@ -3273,7 +3285,7 @@ class LiveFeedService:
                     for b in missing_buckets:
                         _, b_end = bucket_bounds(b, "1m", root_symbol=c_state.root_symbol)
                         if b >= recent_cutoff or any(
-                            s < b_end and e > b for s, e in defective_blocking_spans
+                            s < b_end and e > b for s, e in pre_repair_defective_spans
                         ):
                             blocking_missing.append(b)
                         else:
@@ -3332,7 +3344,30 @@ class LiveFeedService:
                         key, recon.last_closed_bar_time
                     )
                     c_state.watermarks[tf] = updated_wm.last_closed_bar_time
+        elif superseded_by_newer_fence:
+            had_gap = True
         else:
+            if issues:
+                await _write_closed_to_persist()
+            elif repair_fence_seq is not None:
+                committed = await self._await_shielded(
+                    self._sqlite.commit_paired_repair(
+                        key,
+                        backfill_start,
+                        closed_end,
+                        fence_seq=repair_fence_seq,
+                        parquet_write=_write_closed_to_persist,
+                        terminal_status=(
+                            "TRUNCATED" if page_res.truncated else "PROVIDER_GAP"
+                        ),
+                        truncated=page_res.truncated,
+                        provider_gap=page_res.provider_gap,
+                    )
+                )
+                if not committed:
+                    had_gap = True
+            else:
+                await _write_closed_to_persist()
             if missing_buckets and not had_gap:
                 had_gap = True
                 c_state.unresolved_gaps += 1
@@ -3754,6 +3789,9 @@ class LiveFeedService:
                     or self._auth.live != c_state.live_mode
                 ):
                     return False
+                fence_seq = await self._await_shielded(
+                    self._sqlite.begin_paired_repair(key_15m, r_start, r_end)
+                )
                 page_res = await asyncio.wait_for(
                     self._rest.retrieve_bars_paginated(
                         contract_id=cid,
@@ -3776,55 +3814,76 @@ class LiveFeedService:
                     interval_start=r_start,
                     interval_end=r_end,
                 )
-                await self._parquet.upsert_bars(
-                    key_15m,
-                    valid_bars,
-                    root_symbol=c_state.root_symbol,
-                    now_utc=eff_now,
-                )
-                self._ensure_generation(expected_gen)
                 if issues:
-                    await self._sqlite.record_quality_issues(key_15m, issues)
-                    await self._record_coverage_locked(
-                        key_15m,
-                        r_start,
-                        r_end,
-                        status="CORRUPTED",
-                        expected_gen=expected_gen,
-                        quarantined_count=len(issues),
-                        truncated=page_res.truncated,
-                        provider_gap=page_res.provider_gap,
+                    q_seq = await self._await_shielded(
+                        self._sqlite.commit_quarantine_rule_a(
+                            key_15m,
+                            r_start,
+                            r_end,
+                            quarantined_count=len(issues),
+                            truncated=page_res.truncated,
+                            provider_gap=page_res.provider_gap,
+                            if_not_superseded_since=fence_seq,
+                        )
                     )
-                elif page_res.truncated:
-                    await self._record_coverage_locked(
-                        key_15m,
-                        r_start,
-                        r_end,
-                        status="TRUNCATED",
-                        expected_gen=expected_gen,
-                        truncated=True,
-                        provider_gap=page_res.provider_gap,
-                    )
-                elif page_res.provider_gap:
-                    await self._record_coverage_locked(
-                        key_15m,
-                        r_start,
-                        r_end,
-                        status="PROVIDER_GAP",
-                        expected_gen=expected_gen,
-                        provider_gap=True,
-                    )
+                    if q_seq > 0:
+                        await self._sqlite.record_quality_issues(key_15m, issues)
+                        await self._parquet.upsert_bars(
+                            key_15m,
+                            valid_bars,
+                            root_symbol=c_state.root_symbol,
+                            now_utc=eff_now,
+                        )
+                        self._ensure_generation(expected_gen)
                 else:
-                    await self._record_coverage_locked(
-                        key_15m,
-                        r_start,
-                        r_end,
-                        status="COMPLETE",
-                        expected_gen=expected_gen,
-                        c_state=c_state,
-                        increment_heal_seq=True,
-                        heal_existing=True,
-                    )
+                    async def _bootstrap_write(
+                        vb: list[OHLCVBar] = valid_bars,
+                    ) -> Any:
+                        return await self._parquet.upsert_bars(
+                            key_15m,
+                            vb,
+                            root_symbol=c_state.root_symbol,
+                            now_utc=eff_now,
+                        )
+
+                    if page_res.truncated:
+                        await self._await_shielded(
+                            self._sqlite.commit_paired_repair(
+                                key_15m,
+                                r_start,
+                                r_end,
+                                fence_seq=fence_seq,
+                                parquet_write=_bootstrap_write,
+                                terminal_status="TRUNCATED",
+                                truncated=True,
+                                provider_gap=page_res.provider_gap,
+                            )
+                        )
+                    elif page_res.provider_gap:
+                        await self._await_shielded(
+                            self._sqlite.commit_paired_repair(
+                                key_15m,
+                                r_start,
+                                r_end,
+                                fence_seq=fence_seq,
+                                parquet_write=_bootstrap_write,
+                                terminal_status="PROVIDER_GAP",
+                                provider_gap=True,
+                            )
+                        )
+                    else:
+                        committed = await self._await_shielded(
+                            self._sqlite.commit_paired_repair(
+                                key_15m,
+                                r_start,
+                                r_end,
+                                fence_seq=fence_seq,
+                                parquet_write=_bootstrap_write,
+                            )
+                        )
+                        if committed:
+                            c_state.coverage_heal_seq += 1
+                    self._ensure_generation(expected_gen)
             bars_15m = await self._parquet.read_bars(
                 key_15m,
                 start_ts=bootstrap_start,

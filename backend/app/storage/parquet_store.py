@@ -230,8 +230,12 @@ class ParquetStore:
         self,
         key: StorageDatasetKey,
         work: Callable[[], Awaitable[_T]],
+        *,
+        shield_cancellation: bool = True,
     ) -> _T:
         async with self._get_lock(key):
+            if not shield_cancellation:
+                return await work()
             task = asyncio.create_task(work())
             cancelled_exc: asyncio.CancelledError | None = None
             while not task.done():
@@ -561,7 +565,7 @@ class ParquetStore:
                 op_default_class=PriorityClass.P0,
             )
 
-        return await self._run_locked(key, _work)
+        return await self._run_locked(key, _work, shield_cancellation=False)
 
     def _resample_sync(
         self,
@@ -717,7 +721,7 @@ class ParquetStore:
                 op_default_class=PriorityClass.P0,
             )
 
-        return await self._run_locked(source_key, _work)
+        return await self._run_locked(source_key, _work, shield_cancellation=False)
 
     async def resample(
         self,
