@@ -934,7 +934,11 @@ def extract_owned_paths(readiness_data: dict[str, Any]) -> list[str]:
 
 
 def extract_denied_paths(readiness_data: dict[str, Any]) -> list[str]:
-    """Extract optional normalized denied_paths from readiness.json."""
+    """Extract optional normalized denied_paths from readiness.json.
+
+    Preserves the explicit upstream-fork guard (`../lightweight-charts/**`, ARCH-006)
+    emitted by `brief_gate.py` while rejecting arbitrary traversal patterns.
+    """
     raw_denied = readiness_data.get("denied_paths")
     if raw_denied is None:
         return []
@@ -943,24 +947,33 @@ def extract_denied_paths(readiness_data: dict[str, Any]) -> list[str]:
     out: list[str] = []
     for item in raw_denied:
         if isinstance(item, dict) and isinstance(item.get("path"), str):
-            out.append(normalize_repo_rel_path(item["path"]))
+            raw_p = item["path"]
         elif isinstance(item, str):
-            out.append(normalize_repo_rel_path(item))
+            raw_p = item
         else:
             raise G4ScopeError("denied_paths entries must be strings or dicts with 'path'.")
+        norm_check = raw_p.strip().replace("\\", "/")
+        if norm_check == "../lightweight-charts" or norm_check.startswith("../lightweight-charts/"):
+            out.append(norm_check)
+        else:
+            out.append(normalize_repo_rel_path(raw_p))
     return out
 
 
 def _path_matches_patterns(norm_file: str, patterns: list[str]) -> bool:
+    """Case-insensitive prefix/glob matcher aligned with brief_gate.py (`**/` zero-dir) & task_runner.py."""
+    nf_low = norm_file.lower()
     for pat in patterns:
-        clean_pat = pat.rstrip("/")
+        clean_pat = pat.rstrip("/").lower()
         if not clean_pat:
             continue
         if any(ch in clean_pat for ch in ("*", "?", "[")):
-            if fnmatch.fnmatch(norm_file, clean_pat):
+            if fnmatch.fnmatch(nf_low, clean_pat):
+                return True
+            if "**/" in clean_pat and fnmatch.fnmatch(nf_low, clean_pat.replace("**/", "")):
                 return True
         else:
-            if norm_file == clean_pat or norm_file.startswith(clean_pat + "/"):
+            if nf_low == clean_pat or nf_low.startswith(clean_pat + "/"):
                 return True
     return False
 
@@ -1352,24 +1365,43 @@ def validate_real_attempt_provenance(
     if not eligible_findings:
         raise G4ProvenanceError("SKIPPED_INELIGIBLE_STATE", "No open blocking findings in review.")
 
-    roster: list[dict[str, str]] = []
-    seen_fids: set[str] = set()
+    # Disambiguate duplicate local finding IDs across pass1/pass2 deterministically
+    fid_counts: dict[str, int] = {}
     for f in eligible_findings:
-        fid = str(f.get("id", "")).strip()
-        if not fid:
+        raw_fid = str(f.get("id", "")).strip()
+        if not raw_fid:
             raise G4ProvenanceError("SKIPPED_INVALID_REVIEW", "Finding missing non-empty 'id'.")
-        if fid in seen_fids:
-            raise G4ProvenanceError(
-                "SKIPPED_INVALID_REVIEW",
-                f"Duplicate finding_id '{fid}' in consolidated review.",
+        fid_counts[raw_fid] = fid_counts.get(raw_fid, 0) + 1
+
+    fid_seen_idx: dict[str, int] = {}
+    normalized_findings: list[dict[str, Any]] = []
+    roster: list[dict[str, str]] = []
+    for f in eligible_findings:
+        raw_fid = str(f.get("id", "")).strip()
+        if fid_counts[raw_fid] > 1:
+            occ = fid_seen_idx.get(raw_fid, 0) + 1
+            fid_seen_idx[raw_fid] = occ
+            unique_fid = f"{raw_fid}#{occ}"
+            f_copy = dict(f)
+            f_copy["id"] = unique_fid
+            fkey = json.dumps(
+                sorted(
+                    {
+                        unique_fid,
+                        f"file:{f.get('file', '')}",
+                        f"line:{f.get('line_start', '')}",
+                        *[str(s).strip() for s in (f.get("source_ids") or []) if str(s).strip()],
+                    }
+                ),
+                separators=(",", ":"),
+                ensure_ascii=False,
             )
-        seen_fids.add(fid)
-        roster.append(
-            {
-                "finding_id": fid,
-                "canonical_finding_key": compute_canonical_finding_key(f),
-            }
-        )
+            normalized_findings.append(f_copy)
+            roster.append({"finding_id": unique_fid, "canonical_finding_key": fkey})
+        else:
+            normalized_findings.append(f)
+            roster.append({"finding_id": raw_fid, "canonical_finding_key": compute_canonical_finding_key(f)})
+    eligible_findings = normalized_findings
     roster.sort(key=lambda item: (item["finding_id"], item["canonical_finding_key"]))
 
     return CanonicalAttemptContext(
@@ -2806,8 +2838,11 @@ def _write_non_advisory_observation(
     utc_clock: Callable[[], float] | None = None,
 ) -> Path | None:
     """Write non-advisory repo observation; record isolated telemetry-loss-g4.jsonl on OSError."""
-    safe_fid = re.sub(r"[^A-Za-z0-9._-]", "_", finding_id)[:64]
-    obs_path = canonical_out_dir / "observations" / f"semantic_gate_g4_obs.{safe_fid}.json"
+    safe_fid = re.sub(r"[^A-Za-z0-9._-]", "_", finding_id)[:48]
+    obs_suffix = sg.sha256_bytes(
+        f"{finding_id}|{policy_sha256}|{eval_key_sha256 or ''}".encode()
+    )[:12]
+    obs_path = canonical_out_dir / "observations" / f"semantic_gate_g4_obs.{safe_fid}.{obs_suffix}.json"
     obs_record: dict[str, Any] = {
         "schema_version": OBSERVATION_SCHEMA_VERSION,
         "observed_at_utc": sg.utc_now_iso((utc_clock or time.time)()),
@@ -2868,6 +2903,14 @@ def run_g4_observer(
     t_observer_start_mono = mclock()
     observer_started_ts = uclock()
     observer_started_iso = sg.utc_now_iso(observer_started_ts)
+
+    # Causal decision barrier: snapshot g4_triage_decision.json at observer entry BEFORE provenance work
+    entry_decision_bytes: bytes | None = None
+    if synthetic_case_id is None and review_path is not None:
+        entry_dec_path = review_path.parent.resolve() / "g4_triage_decision.json"
+        if entry_dec_path.is_file():
+            with contextlib.suppress(OSError):
+                entry_decision_bytes = entry_dec_path.read_bytes()
 
     policy, policy_sha256 = load_g4_policy(policy_path)
     _rubric, rubric_sha256 = load_g4_rubric(rubric_path)
@@ -2979,18 +3022,11 @@ def run_g4_observer(
         canonical_attempt_key = ctx.canonical_attempt_key
         out_dir = ctx.canonical_out_dir
         decision_path = out_dir / "g4_triage_decision.json"
-        if not decision_path.is_file():
+        if entry_decision_bytes is None or not decision_path.is_file():
             _bump("SKIPPED_NO_COMMITTED_DECISION")
             return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}
-        decision_mtime_late = False
-        if utc_clock is None:
-            try:
-                if decision_path.stat().st_mtime > observer_started_ts:
-                    decision_mtime_late = True
-            except OSError:
-                decision_mtime_late = True
         try:
-            decision_data = json.loads(decision_path.read_text(encoding="utf-8"))
+            decision_data = json.loads(entry_decision_bytes.decode("utf-8"))
         except Exception:
             _bump("SKIPPED_NO_COMMITTED_DECISION")
             return {"canonical_attempt_key": canonical_attempt_key, "status_counts": status_counts}
@@ -3000,8 +3036,7 @@ def run_g4_observer(
         coord_decisions = decision_data.get("coordinator_decisions")
         committed_iso = decision_data.get("committed_at_utc")
         if (
-            decision_mtime_late
-            or not isinstance(committed_iso, str)
+            not isinstance(committed_iso, str)
             or not committed_iso.strip()
             or committed_iso > observer_started_iso
             or decision_data.get("canonical_attempt_key") != canonical_attempt_key

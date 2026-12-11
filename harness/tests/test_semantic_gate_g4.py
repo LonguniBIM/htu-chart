@@ -1113,8 +1113,9 @@ def test_v_g4_02_real_observer_unconditional_visibility_unverified_and_loss_isol
     assert summary["status_counts"] == {"LIVE_EVALUATED": 1}
     assert "recommended_triage" not in summary
 
-    obs_file = fx["out_dir"] / "observations" / "semantic_gate_g4_obs.F-01.json"
-    obs = json.loads(obs_file.read_text(encoding="utf-8"))
+    obs_files = list((fx["out_dir"] / "observations").glob("semantic_gate_g4_obs.F-01.*.json"))
+    assert len(obs_files) == 1
+    obs = json.loads(obs_files[0].read_text(encoding="utf-8"))
     assert obs["exposure_cohort"] == "visibility_unverified"
     assert obs["status"] == "LIVE_EVALUATED"
     assert "recommended_triage" not in obs
@@ -1569,7 +1570,7 @@ def test_g4_regressions_corrupt_budget_cooldown_inflight_and_forged_report(tmp_p
         env={"GEMINI_API_KEY": api_key},
     )
     assert sum_sib["status_counts"] == {"SKIPPED_IN_FLIGHT_ACTIVE": 1}
-    assert not (ctx_in.canonical_out_dir / "observations" / "semantic_gate_g4_obs.F-01.json").exists()
+    assert list((ctx_in.canonical_out_dir / "observations").glob("semantic_gate_g4_obs.F-01*.json")) == []
 
     # P2-003: Forged shadow_unseen observations in generate_g4_shadow_report still yield INSUFFICIENT_EVIDENCE
     fake_repo = tmp_path / "fake_repo"
@@ -1618,7 +1619,7 @@ def test_g4_round2_regressions_schema_decisions_budget_monotonic_loss_and_census
             coordinator_decisions={"F-01": None},
         )
 
-    # P1-03: Duplicate finding_id in consolidated review is rejected fail-closed
+    # P1-001: Duplicate finding_id across pass1/pass2 is disambiguated deterministically (F-01#1, F-01#2)
     fx_dup = _build_real_attempt_fixture(
         tmp_path / "dup_fid",
         review_extra={
@@ -1649,14 +1650,73 @@ def test_g4_round2_regressions_schema_decisions_budget_monotonic_loss_and_census
             ],
         },
     )
-    with pytest.raises(sg4.G4ProvenanceError) as exc_dup:
-        sg4.validate_real_attempt_provenance(
-            review_path=fx_dup["review_path"],
-            ledger_path=fx_dup["ledger_path"],
-            tracker_path=fx_dup["tracker_path"],
-            readiness_path=fx_dup["readiness_path"],
-        )
-    assert exc_dup.value.code == "SKIPPED_INVALID_REVIEW"
+    ctx_dup = sg4.validate_real_attempt_provenance(
+        review_path=fx_dup["review_path"],
+        ledger_path=fx_dup["ledger_path"],
+        tracker_path=fx_dup["tracker_path"],
+        readiness_path=fx_dup["readiness_path"],
+    )
+    assert [item["finding_id"] for item in ctx_dup.eligible_finding_roster] == ["F-01#1", "F-01#2"]
+
+    # G4P2-01, P1-004, G4P2-02: ../lightweight-charts/** allowed in denied_paths, case-insensitive owned_paths, **/ zero-dir glob
+    _, _, struct_scope = sg4.project_g4_finding(
+        finding={
+            "id": "F-SCOPE",
+            "file": "BACKEND/main.py",
+            "severity": "medium",
+            "category": "correctness",
+            "reproduction_result": {"verified": True},
+            "detected_by": ["pass1"],
+        },
+        readiness_data={
+            "owned_paths": ["backend/main.py"],
+            "denied_paths": ["../lightweight-charts/**", "backend/**/main.py"],
+        },
+        ledger_counters={"g4_rounds_in_packet": 1, "failed_candidates_in_packet": 0},
+    )
+    assert struct_scope["file_in_owned_paths"] is True
+    assert struct_scope["file_in_denied_paths"] is True
+
+    # P1-005: Naive labeled_at_utc without timezone offset degrades to UNRESOLVED (no TypeError)
+    naive_res = sgr.compute_g4_reconciled_census_and_verdict(
+        records=[
+            _rec("R-NAIVE", triage="CANDIDATE_REFUTE_REVIEW", label="CONFIRMED_NON_DEFECT", labeled_at="2026-12-11T00:00:00")
+        ],
+        target_policy_sha256="p" * 64,
+    )
+    assert naive_res["clusters"]["U"] == ["R-NAIVE"]
+
+    # G4P2-03: Distinct finding IDs sanitizing to same prefix (F/01 vs F_01) write distinct observation files
+    obs_col_dir = tmp_path / "obs_col"
+    p_a = sg4._write_non_advisory_observation(
+        canonical_out_dir=obs_col_dir,
+        state_dir=tmp_path / "state_col",
+        finding_id="F/01",
+        canonical_attempt_key="a" * 64,
+        decision_event_id="d1",
+        status="LIVE_EVALUATED",
+        replayed=False,
+        embargo_artifact_sha256=None,
+        provenance="real_g4_structured_only",
+        policy_sha256="p" * 64,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        eval_key_sha256="1" * 64,
+    )
+    p_b = sg4._write_non_advisory_observation(
+        canonical_out_dir=obs_col_dir,
+        state_dir=tmp_path / "state_col",
+        finding_id="F_01",
+        canonical_attempt_key="a" * 64,
+        decision_event_id="d1",
+        status="LIVE_EVALUATED",
+        replayed=False,
+        embargo_artifact_sha256=None,
+        provenance="real_g4_structured_only",
+        policy_sha256="p" * 64,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        eval_key_sha256="2" * 64,
+    )
+    assert p_a is not None and p_b is not None and p_a != p_b and p_a.is_file() and p_b.is_file()
 
     # P2-03 & P1-06: Budget ledger missing required keys ({}) or non-dict day bucket fails closed
     policy_path = _write_json(

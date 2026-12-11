@@ -707,9 +707,12 @@ def compute_g4_reconciled_census_and_verdict(
         labeled_at_raw = rec.get("labeled_at_utc")
         if isinstance(labeled_at_raw, str) and labeled_at_raw.strip():
             try:
-                if datetime.fromisoformat(labeled_at_raw.strip()) > maturity_dt:
+                parsed_label_dt = datetime.fromisoformat(labeled_at_raw.strip())
+                if parsed_label_dt.tzinfo is None:
+                    label = "UNRESOLVED"
+                elif parsed_label_dt > maturity_dt:
                     label = "LATE_LABEL"
-            except ValueError:
+            except (ValueError, TypeError):
                 label = "UNRESOLVED"
 
         rec_triage = str(rec.get("recommended_triage") or "").strip()
@@ -817,7 +820,7 @@ def generate_g4_shadow_report(
             observations.append(obs)
             att_k = str(obs.get("canonical_attempt_key") or "").strip()
             fid = str(obs.get("finding_id") or "").strip()
-            if att_k and fid:
+            if att_k and fid and str(obs.get("policy_sha256") or "") == policy_sha256:
                 observed_keys.add((att_k, fid))
 
     # Reconstruct MISSING_NEVER_OBSERVED findings from committed g4_triage_decision.json rosters
