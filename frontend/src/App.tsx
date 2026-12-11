@@ -464,9 +464,18 @@ export function App() {
 
         if (statusResult.status === "fulfilled") {
           const freshStatus = statusResult.value;
-          setStatusData(freshStatus);
-          if (freshStatus.feed_state !== undefined) {
-            prevFeedStateRef.current = String(freshStatus.feed_state);
+          const wsAccepted =
+            typeof wsClient.applyRestStatusSnapshot === "function"
+              ? wsClient.applyRestStatusSnapshot(freshStatus)
+              : true;
+          const storeAccepted = useAgentStore
+            .getState()
+            .applyHealthSnapshot(freshStatus, "rest");
+          if (wsAccepted && storeAccepted) {
+            setStatusData(freshStatus);
+            if (freshStatus.feed_state !== undefined) {
+              prevFeedStateRef.current = String(freshStatus.feed_state);
+            }
           }
         }
 
@@ -505,6 +514,7 @@ export function App() {
       applyContractResolutionResult,
       fetchContractsForModes,
       invalidateSessionLocally,
+      wsClient,
     ],
   );
 
@@ -539,8 +549,15 @@ export function App() {
   ]);
 
   useEffect(() => {
-    const removeStateListener = wsClient.onConnectionState(setWsState);
+    const removeStateListener = wsClient.onConnectionState((nextState) => {
+      setWsState(nextState);
+      useAgentStore.getState().setWsConnectionState(nextState);
+    });
     const removeStatusListener = wsClient.onFeedStatus((msg) => {
+      const storeAccepted = useAgentStore.getState().applyHealthSnapshot(msg, "ws");
+      if (!storeAccepted) {
+        return;
+      }
       feedStatusWsSeqRef.current += 1;
       const nextFeedState = typeof msg.feed_state === "string" ? msg.feed_state : undefined;
       const nextHubPaused =
@@ -566,12 +583,35 @@ export function App() {
         msg.scanner !== undefined && msg.scanner !== null && typeof msg.scanner === "object"
           ? msg.scanner
           : undefined;
+      const nextBootId =
+        typeof msg.boot_id === "string" && msg.boot_id.trim() ? msg.boot_id.trim() : undefined;
+      const nextStatusSeq =
+        typeof msg.status_seq === "number" && Number.isFinite(msg.status_seq)
+          ? msg.status_seq
+          : undefined;
+      const nextHubConnected =
+        typeof msg.hub_connected === "boolean" ? msg.hub_connected : undefined;
+      const nextGlobalRecovery =
+        typeof msg.global_recovery_active === "boolean"
+          ? msg.global_recovery_active
+          : undefined;
+      const nextContracts =
+        msg.contracts !== undefined && msg.contracts !== null && typeof msg.contracts === "object"
+          ? msg.contracts
+          : undefined;
       const prevFeedState = prevFeedStateRef.current;
       if (nextFeedState !== undefined) {
         prevFeedStateRef.current = nextFeedState;
       }
       setStatusData((prev) => ({
         ...(prev ?? {}),
+        ...(nextBootId !== undefined ? { boot_id: nextBootId } : {}),
+        ...(nextStatusSeq !== undefined ? { status_seq: nextStatusSeq } : {}),
+        ...(nextHubConnected !== undefined ? { hub_connected: nextHubConnected } : {}),
+        ...(nextGlobalRecovery !== undefined
+          ? { global_recovery_active: nextGlobalRecovery }
+          : {}),
+        ...(nextContracts !== undefined ? { contracts: nextContracts } : {}),
         ...(nextFeedState !== undefined ? { feed_state: nextFeedState } : {}),
         ...(nextHubPaused !== undefined ? { hub_paused: nextHubPaused } : {}),
         ...(nextPauseReason !== undefined ? { pause_reason: nextPauseReason } : {}),
@@ -947,9 +987,16 @@ export function App() {
           };
         });
       } else {
-        setStatusData(freshStatus);
-        if (freshStatus.feed_state !== undefined) {
-          prevFeedStateRef.current = String(freshStatus.feed_state);
+        const wsAccepted =
+          typeof wsClient.applyRestStatusSnapshot === "function"
+            ? wsClient.applyRestStatusSnapshot(freshStatus)
+            : true;
+        const storeAccepted = useAgentStore.getState().applyHealthSnapshot(freshStatus, "rest");
+        if (wsAccepted && storeAccepted) {
+          setStatusData(freshStatus);
+          if (freshStatus.feed_state !== undefined) {
+            prevFeedStateRef.current = String(freshStatus.feed_state);
+          }
         }
       }
     } catch (err: unknown) {
@@ -975,6 +1022,7 @@ export function App() {
     abortAndClearController,
     invalidateSessionLocally,
     statusData?.provider_restriction_uncertain,
+    wsClient,
   ]);
 
   const handleToggleScanner = useCallback(
@@ -1001,9 +1049,16 @@ export function App() {
         if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
           return;
         }
-        setStatusData(freshStatus);
-        if (freshStatus.feed_state !== undefined) {
-          prevFeedStateRef.current = String(freshStatus.feed_state);
+        const wsAccepted =
+          typeof wsClient.applyRestStatusSnapshot === "function"
+            ? wsClient.applyRestStatusSnapshot(freshStatus)
+            : true;
+        const storeAccepted = useAgentStore.getState().applyHealthSnapshot(freshStatus, "rest");
+        if (wsAccepted && storeAccepted) {
+          setStatusData(freshStatus);
+          if (freshStatus.feed_state !== undefined) {
+            prevFeedStateRef.current = String(freshStatus.feed_state);
+          }
         }
       } catch (err: unknown) {
         if (
@@ -1025,7 +1080,7 @@ export function App() {
         }
       }
     },
-    [abortAndClearController, invalidateSessionLocally],
+    [abortAndClearController, invalidateSessionLocally, wsClient],
   );
 
   const handleTestTelegram = useCallback(async () => {

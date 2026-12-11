@@ -11242,4 +11242,103 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().reset();
     }
   });
+
+  it("enforces Packet 2B per-contract isolation, global fence, WS disconnect precedence, and F08 replay isolation", () => {
+    const store = useAgentStore.getState();
+    store.setWsConnectionState("connected");
+    store.applyHealthSnapshot(
+      {
+        type: "feed_status",
+        boot_id: "boot-1",
+        status_seq: 10,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "RECOVERING",
+        contracts: {
+          "CON.F.US.MES.Z26": {
+            contract_id: "CON.F.US.MES.Z26",
+            live_mode: false,
+            state: "RECOVERING",
+          },
+          "CON.F.US.MNQ.Z26": {
+            contract_id: "CON.F.US.MNQ.Z26",
+            live_mode: false,
+            state: "LIVE",
+          },
+        },
+      },
+      "ws",
+    );
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MES.Z26", false)).toBe(
+      "RECOVERING",
+    );
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "LIVE",
+    );
+
+    // Stale REST with seq=10 must not overwrite seq=10 WS state.
+    expect(
+      useAgentStore.getState().applyHealthSnapshot(
+        {
+          boot_id: "boot-1",
+          status_seq: 10,
+          hub_connected: false,
+          global_recovery_active: true,
+          feed_state: "DISCONNECTED",
+        },
+        "rest",
+      ),
+    ).toBe(false);
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "LIVE",
+    );
+
+    // Global recovery fences even healthy MNQ, and WS disconnect forces DISCONNECTED.
+    useAgentStore.getState().applyHealthSnapshot(
+      {
+        type: "feed_status",
+        boot_id: "boot-1",
+        status_seq: 11,
+        hub_connected: true,
+        global_recovery_active: true,
+        feed_state: "RECOVERING",
+      },
+      "ws",
+    );
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "RECOVERING",
+    );
+    useAgentStore.getState().setWsConnectionState("disconnected");
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "DISCONNECTED",
+    );
+
+    // Server restart boot-2 seq=1 resets boot and adopts new snapshot cleanly.
+    useAgentStore.getState().setWsConnectionState("connected");
+    expect(
+      useAgentStore.getState().applyHealthSnapshot(
+        {
+          type: "feed_status",
+          boot_id: "boot-2",
+          status_seq: 1,
+          hub_connected: true,
+          global_recovery_active: false,
+          feed_state: "LIVE",
+          contracts: {
+            "CON.F.US.MNQ.Z26": {
+              contract_id: "CON.F.US.MNQ.Z26",
+              live_mode: false,
+              state: "LIVE",
+            },
+          },
+        },
+        "ws",
+      ),
+    ).toBe(true);
+    expect(useAgentStore.getState().activeHealthBootId).toBe("boot-2");
+    expect(useAgentStore.getState().lastHealthStatusSeq).toBe(1);
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "LIVE",
+    );
+  });
 });

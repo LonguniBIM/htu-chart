@@ -8,13 +8,17 @@ import inspect
 import json
 import logging
 import math
+import os
+import tempfile
 import threading
 import time
+import uuid
 from bisect import bisect_left
 from collections import deque
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from app.config import Settings
@@ -58,6 +62,7 @@ from app.storage.executor_arbiter import (
     with_offload_class,
 )
 from app.storage.parquet_store import ParquetStore
+from app.storage.publication import _StoragePublicationCoordinator
 from app.storage.sqlite_store import (
     CoverageInterval,
     CoverageStatus,
@@ -88,6 +93,7 @@ from app.topstep.signalr_hub import (
 logger = logging.getLogger("topstep_chart.live_feed")
 
 FeedState = Literal["DISCONNECTED", "RECOVERING", "LIVE", "DEGRADED"]
+WriteOwnerMode = Literal["LIVE", "DRAINING_OLD", "RECOVERY_OWNED"]
 SignalCallback = Callable[[AggregatedBarEvent, str | None], Awaitable[None] | None]
 
 _MAX_RESTORED_GAP_BUCKETS = 10_080
@@ -217,6 +223,10 @@ class _RestAuthoritativeBarMissingError(RuntimeError):
     """Raised when SQLite COMPLETE claims a bar that is missing in Parquet/REST."""
 
 
+class _Step0JournalFailedError(RuntimeError):
+    """Raised when Step 0 pre-mutation write-ahead journal persistence fails."""
+
+
 class FeedResumeDeniedError(Exception):
     """Typed barrier denial raised when manual feed resume is blocked."""
 
@@ -235,11 +245,38 @@ class _LivePersistItem:
     now_utc: int
     broadcast: bool
     bar_evt: AggregatedBarEvent
+    contract_gen: int = 0
+
+
+class _AggregatePersistQueueView:
+    """Read/clear view across per-contract persist queues and global fallback queue."""
+
+    def __init__(self, service: LiveFeedService) -> None:
+        self._service = service
+
+    def _queues(self) -> list[deque[_LivePersistItem]]:
+        queues = [self._service._global_live_persist_queue]
+        queues.extend(c.persist_queue for c in self._service._contracts.values())
+        return queues
+
+    def __len__(self) -> int:
+        return sum(len(q) for q in self._queues())
+
+    def __bool__(self) -> bool:
+        return any(bool(q) for q in self._queues())
+
+    def __iter__(self) -> Iterator[_LivePersistItem]:
+        for q in self._queues():
+            yield from q
+
+    def clear(self) -> None:
+        for q in self._queues():
+            q.clear()
 
 
 @dataclass
 class ContractFeedRuntime:
-    """Mutable per-contract feed status and gap counters."""
+    """Mutable per-contract feed status, scoped persist/recovery queues, and writer ownership."""
 
     contract_id: str
     live_mode: bool
@@ -257,6 +294,27 @@ class ContractFeedRuntime:
     last_135m_close_utc: int | None = None
     scanner_bootstrapped: bool = False
     last_trade_utc: int | None = None
+    generation: int = 0
+    persist_queue: deque[_LivePersistItem] = field(default_factory=deque)
+    persist_pending_open: dict[tuple[str, bool, str], _LivePersistItem] = field(
+        default_factory=dict
+    )
+    persist_worker_task: asyncio.Task[None] | None = None
+    persist_busy: bool = False
+    in_flight_persist_batch: tuple[AggregatedBarEvent, ...] = ()
+    recovery_queue: asyncio.Queue[SignalRTickEvent] | None = None
+    local_overflowed: bool = False
+    recovery_task: asyncio.Task[None] | None = None
+    pending_recovery_ticks: list[SignalRTickEvent] = field(default_factory=list)
+    replayed_tick_tfs: dict[int, set[str]] = field(default_factory=dict)
+    write_owner_mode: WriteOwnerMode = "LIVE"
+    active_owner_gen: int = 0
+    active_writers: dict[tuple[int, int], set[str]] = field(default_factory=dict)
+    affected_intervals: dict[str, set[tuple[int, int]]] = field(default_factory=dict)
+    corrupt_commit_pending: bool = False
+    live_tick_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    writers_changed_event: asyncio.Event | None = None
+    last_degraded_at_mono: float | None = None
 
 
 class LiveFeedService:
@@ -290,6 +348,9 @@ class LiveFeedService:
         bar_close_flush_grace_sec: int = 2,
         late_tick_grace_sec: int | None = None,
         arbiter: _SharedExecutorArbiter | None = None,
+        coordinator: _StoragePublicationCoordinator | None = None,
+        boot_id: str | None = None,
+        persist_drain_timeout_sec: float = 5.0,
     ) -> None:
         self._settings = settings
         self._auth = auth_service
@@ -297,6 +358,27 @@ class LiveFeedService:
         self._parquet = parquet_store
         self._sqlite = sqlite_store
         self._arbiter = arbiter
+        resolved_coord = (
+            coordinator
+            or getattr(parquet_store, "_coordinator", None)
+            or getattr(sqlite_store, "_coordinator", None)
+        )
+        self._coordinator = resolved_coord
+        self._boot_id: str = boot_id or (
+            resolved_coord.boot_id if resolved_coord is not None else str(uuid.uuid4())
+        )
+        self._status_seq: int = 1
+        self._persist_drain_timeout_sec = max(0.01, float(persist_drain_timeout_sec))
+        self._data_dir = Path(settings.data_dir)
+        self._journal_path = self._data_dir / "close_intent_journal.json"
+        self._clean_marker_path = self._data_dir / "clean_shutdown.marker"
+        self._journal_lock = asyncio.Lock()
+        self._journal_io_lock = threading.RLock()
+        self._journal_entries: dict[str, dict[str, Any]] = {}
+        self._journal_unreadable = False
+        self._parquet_mutations_blocked = False
+        self._dirty_startup_active = False
+        self._global_recovery_active = False
         self._forming_lock = threading.Lock()
         self._forming_revs: dict[tuple[str, bool], int] = {}
         if aggregator is None:
@@ -395,15 +477,15 @@ class LiveFeedService:
         self._recovery_task: asyncio.Task[None] | None = None
         self._live_tick_tasks: set[asyncio.Task[None]] = set()
         self._corrupt_commit_tasks: set[asyncio.Task[None]] = set()
-        self._live_persist_queue: deque[_LivePersistItem] = deque()
+        self._global_live_persist_queue: deque[_LivePersistItem] = deque()
         self._live_pending_open: dict[tuple[str, bool, str], _LivePersistItem] = {}
         self._pending_close_ack: dict[tuple[str, bool, str], set[int]] = {}
         self._held_successor_open: dict[tuple[str, bool, str], AggregatedBarEvent] = {}
-        self._in_flight_persist_batch: tuple[AggregatedBarEvent, ...] = ()
-        self._corrupt_commit_pending: bool = False
+        self._global_in_flight_persist_batch: tuple[AggregatedBarEvent, ...] = ()
+        self._global_corrupt_commit_pending: bool = False
         self._storage_unhealthy: bool = False
-        self._live_persist_busy = False
-        self._live_persist_worker_task: asyncio.Task[None] | None = None
+        self._global_live_persist_busy = False
+        self._global_live_persist_worker_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._running = False
         self._stopping = False
@@ -630,20 +712,116 @@ class LiveFeedService:
         return tuple(self._contracts.keys())
 
     @property
+    def boot_id(self) -> str:
+        """Unique UUID4 identifier for the current server boot."""
+        return self._boot_id
+
+    @property
+    def status_seq(self) -> int:
+        """Monotonic status sequence number within the current server boot."""
+        return self._status_seq
+
+    @property
+    def global_recovery_active(self) -> bool:
+        """Return True iff global hub-wide recovery is active."""
+        return self._global_recovery_active
+
+    @property
     def is_storage_unhealthy(self) -> bool:
         """Return True iff a durable SQLite CORRUPTED fallback write failed."""
         return self._storage_unhealthy
 
+    @property
+    def is_parquet_mutations_blocked(self) -> bool:
+        """Return True iff Parquet writes must fail closed (unhealthy or sentinel fail)."""
+        return self._storage_unhealthy or self._parquet_mutations_blocked
+
+    @property
+    def _live_persist_queue(self) -> deque[_LivePersistItem] | _AggregatePersistQueueView:
+        if not self._settings.per_contract_recovery_enabled:
+            return self._global_live_persist_queue
+        return _AggregatePersistQueueView(self)
+
+    @property
+    def _live_persist_worker_task(self) -> asyncio.Task[None] | None:
+        if self._global_live_persist_worker_task is not None:
+            return self._global_live_persist_worker_task
+        for c_state in self._contracts.values():
+            if c_state.persist_worker_task is not None and not c_state.persist_worker_task.done():
+                return c_state.persist_worker_task
+        return None
+
+    @_live_persist_worker_task.setter
+    def _live_persist_worker_task(self, value: asyncio.Task[None] | None) -> None:
+        self._global_live_persist_worker_task = value
+
+    @property
+    def _live_persist_busy(self) -> bool:
+        return self._global_live_persist_busy or any(
+            c.persist_busy for c in self._contracts.values()
+        )
+
+    @_live_persist_busy.setter
+    def _live_persist_busy(self, value: bool) -> None:
+        self._global_live_persist_busy = bool(value)
+
+    @property
+    def _in_flight_persist_batch(self) -> tuple[AggregatedBarEvent, ...]:
+        items = list(self._global_in_flight_persist_batch)
+        for c_state in self._contracts.values():
+            if c_state.in_flight_persist_batch:
+                items.extend(c_state.in_flight_persist_batch)
+        return tuple(items)
+
+    @_in_flight_persist_batch.setter
+    def _in_flight_persist_batch(self, value: tuple[AggregatedBarEvent, ...]) -> None:
+        self._global_in_flight_persist_batch = tuple(value)
+
+    @property
+    def _corrupt_commit_pending(self) -> bool:
+        return self._global_corrupt_commit_pending or any(
+            c.corrupt_commit_pending for c in self._contracts.values()
+        )
+
+    @_corrupt_commit_pending.setter
+    def _corrupt_commit_pending(self, value: bool) -> None:
+        self._global_corrupt_commit_pending = bool(value)
+
+    def _advance_status_seq(self) -> int:
+        self._status_seq += 1
+        return self._status_seq
+
     def is_contract_live_alerts_enabled(self, contract_id: str) -> bool:
-        """Return True iff contract is LIVE and aggregate feed is not DISCONNECTED/RECOVERING."""
+        """Return True iff contract is LIVE, unfenced, and free of pending startup fences."""
         if (
             self._storage_unhealthy
+            or self._parquet_mutations_blocked
             or self._recovery_overflowed
-            or self._feed_state in ("DISCONNECTED", "RECOVERING")
+            or self._global_recovery_active
+            or (
+                not self._settings.per_contract_recovery_enabled
+                and self._feed_state in ("DISCONNECTED", "RECOVERING")
+            )
         ):
             return False
-        c_state = self._contracts.get(contract_id.strip().upper())
-        return c_state is not None and c_state.state == "LIVE"
+        cid = contract_id.strip().upper()
+        c_state = self._contracts.get(cid)
+        if (
+            c_state is None
+            or c_state.state != "LIVE"
+            or c_state.write_owner_mode != "LIVE"
+            or c_state.local_overflowed
+            or c_state.corrupt_commit_pending
+        ):
+            return False
+        if self._sqlite.has_startup_pending_fences_sync(
+            live_mode=c_state.live_mode,
+            contract_id=c_state.contract_id,
+        ):
+            return False
+        if self._has_journal_entries_for_contract(c_state.contract_id, c_state.live_mode):
+            return False
+        return True
 
     def _redact(self, text: str) -> str:
         secrets = tuple(
@@ -663,8 +841,9 @@ class LiveFeedService:
     def _recompute_aggregate_state(self) -> FeedState:
         if not self._contracts:
             return self._feed_state
+        prev_state = self._feed_state
         states = {c.state for c in self._contracts.values()}
-        if "RECOVERING" in states:
+        if self._global_recovery_active or "RECOVERING" in states:
             self._feed_state = "RECOVERING"
         elif "DISCONNECTED" in states and not self._hub.is_connected:
             self._feed_state = "DISCONNECTED"
@@ -674,9 +853,12 @@ class LiveFeedService:
             self._feed_state = "DISCONNECTED"
         else:
             self._feed_state = "LIVE"
+        if self._feed_state != prev_state:
+            self._advance_status_seq()
         return self._feed_state
 
     def _broadcast_status(self) -> None:
+        self._advance_status_seq()
         if self._broadcaster is not None:
             self._broadcaster.publish_feed_status(self.get_status_snapshot())
 
@@ -754,10 +936,706 @@ class LiveFeedService:
             c.state = new_state
             self.bump_forming_rev(c.contract_id, c.live_mode)
         self._feed_state = new_state
+        self._global_recovery_active = new_state == "RECOVERING"
         if new_state == "DEGRADED":
             self._mark_degraded_timestamp(prev_feed_state)
         if broadcast:
             self._broadcast_status()
+        else:
+            self._advance_status_seq()
+
+    @staticmethod
+    def _subtract_spans(
+        base: Sequence[tuple[int, int]],
+        to_remove: Sequence[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        spans = [(int(s), int(e)) for s, e in base if int(e) > int(s)]
+        for rs, re in to_remove:
+            if int(re) <= int(rs):
+                continue
+            next_spans: list[tuple[int, int]] = []
+            for s, e in spans:
+                if int(re) <= s or int(rs) >= e:
+                    next_spans.append((s, e))
+                else:
+                    if s < int(rs):
+                        next_spans.append((s, int(rs)))
+                    if int(re) < e:
+                        next_spans.append((int(re), e))
+            spans = next_spans
+        if not spans:
+            return []
+        spans.sort()
+        merged: list[tuple[int, int]] = [spans[0]]
+        for s, e in spans[1:]:
+            ps, pe = merged[-1]
+            if s <= pe:
+                merged[-1] = (ps, max(pe, e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    @staticmethod
+    def _merge_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+        valid = sorted((int(s), int(e)) for s, e in spans if int(e) > int(s))
+        if not valid:
+            return []
+        merged: list[tuple[int, int]] = [valid[0]]
+        for s, e in valid[1:]:
+            ps, pe = merged[-1]
+            if s <= pe:
+                merged[-1] = (ps, max(pe, e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    @staticmethod
+    def _spans_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return a[0] < b[1] and b[0] < a[1]
+
+    @staticmethod
+    def _journal_entry_id(
+        key: StorageDatasetKey,
+        interval_start: int,
+        interval_end: int,
+    ) -> str:
+        mode = "live" if key.live_mode else "sim"
+        return (
+            f"{key.provider}|{mode}|{key.contract_id}|{key.timeframe}"
+            f"|{int(interval_start)}|{int(interval_end)}"
+        )
+
+    def _has_journal_entries_for_contract(self, contract_id: str, live_mode: bool) -> bool:
+        cid = contract_id.strip().upper()
+        with self._journal_io_lock:
+            if self._journal_unreadable:
+                return True
+            for entry in self._journal_entries.values():
+                if (
+                    str(entry.get("contract_id", "")).upper() == cid
+                    and bool(entry.get("live_mode")) is bool(live_mode)
+                ):
+                    return True
+            return False
+
+    def _journal_entries_for_stream(self, key: StorageDatasetKey) -> list[dict[str, Any]]:
+        with self._journal_io_lock:
+            return [
+                dict(entry)
+                for entry in self._journal_entries.values()
+                if str(entry.get("provider", "topstepx")) == key.provider
+                and bool(entry.get("live_mode")) is bool(key.live_mode)
+                and str(entry.get("contract_id", "")).upper() == key.contract_id
+                and str(entry.get("timeframe", "")) == key.timeframe
+            ]
+
+    def _journal_read_from_disk_locked(self) -> tuple[dict[str, dict[str, Any]], bool]:
+        if not self._journal_path.exists():
+            return {}, False
+        try:
+            raw_text = self._journal_path.read_text(encoding="utf-8")
+            payload = json.loads(raw_text)
+        except (OSError, ValueError, TypeError):
+            return {}, True
+        if not isinstance(payload, dict) or not isinstance(payload.get("entries"), dict):
+            return {}, True
+        parsed: dict[str, dict[str, Any]] = {}
+        for eid, entry in payload["entries"].items():
+            if not isinstance(eid, str) or not isinstance(entry, dict):
+                return {}, True
+            try:
+                cid = str(entry["contract_id"]).strip().upper()
+                tf = str(entry["timeframe"]).strip()
+                live = bool(entry["live_mode"])
+                s_ts = int(entry["interval_start"])
+                e_ts = int(entry["interval_end"])
+                if not cid or not tf or e_ts <= s_ts:
+                    return {}, True
+            except (KeyError, TypeError, ValueError):
+                return {}, True
+            parsed[eid] = {
+                "provider": str(entry.get("provider", "topstepx")),
+                "contract_id": cid,
+                "live_mode": live,
+                "timeframe": tf,
+                "interval_start": s_ts,
+                "interval_end": e_ts,
+                "root_symbol": entry.get("root_symbol"),
+                "created_at_utc": int(entry.get("created_at_utc", 0)),
+            }
+        return parsed, False
+
+    def _journal_write_atomic_locked(self, entries: Mapping[str, dict[str, Any]]) -> None:
+        self._journal_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": 1, "entries": {k: dict(v) for k, v in sorted(entries.items())}}
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._journal_path.parent,
+                prefix=f".{self._journal_path.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                json.dump(payload, tmp_file, sort_keys=True)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, self._journal_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+        self._journal_entries = {k: dict(v) for k, v in entries.items()}
+        self._journal_unreadable = False
+
+    async def _journal_merge_entries(
+        self,
+        key: StorageDatasetKey,
+        intervals: Sequence[tuple[int, int]],
+        *,
+        root_symbol: str | None = None,
+    ) -> list[str]:
+        valid = [(int(s), int(e)) for s, e in intervals if int(e) > int(s)]
+        if not valid:
+            return []
+        async with self._journal_lock:
+            with self._journal_io_lock:
+                if (
+                    self._journal_path.exists()
+                    and not self._journal_entries
+                    and not self._journal_unreadable
+                ):
+                    disk_entries, disk_err = self._journal_read_from_disk_locked()
+                    if disk_err:
+                        self._journal_unreadable = True
+                        raise _Step0JournalFailedError("close_intent_journal.json is unreadable")
+                    self._journal_entries = disk_entries
+                elif self._journal_unreadable:
+                    raise _Step0JournalFailedError("close_intent_journal.json is unreadable")
+                merged = {k: dict(v) for k, v in self._journal_entries.items()}
+                now_ts = self._clock()
+                added_ids: list[str] = []
+                for s_ts, e_ts in valid:
+                    eid = self._journal_entry_id(key, s_ts, e_ts)
+                    merged[eid] = {
+                        "provider": key.provider,
+                        "contract_id": key.contract_id,
+                        "live_mode": bool(key.live_mode),
+                        "timeframe": key.timeframe,
+                        "interval_start": s_ts,
+                        "interval_end": e_ts,
+                        "root_symbol": root_symbol,
+                        "created_at_utc": now_ts,
+                    }
+                    added_ids.append(eid)
+                try:
+                    self._journal_write_atomic_locked(merged)
+                except OSError as exc:
+                    raise _Step0JournalFailedError(
+                        f"Failed to write close_intent_journal.json: {exc}"
+                    ) from exc
+                return added_ids
+
+    async def _journal_retire_entries(self, entry_ids: Collection[str]) -> None:
+        ids = {str(eid) for eid in entry_ids if eid}
+        if not ids:
+            return
+        async with self._journal_lock:
+            with self._journal_io_lock:
+                if self._journal_unreadable:
+                    return
+                if not self._journal_entries and self._journal_path.exists():
+                    disk_entries, disk_err = self._journal_read_from_disk_locked()
+                    if disk_err:
+                        self._journal_unreadable = True
+                        return
+                    self._journal_entries = disk_entries
+                remaining = {k: dict(v) for k, v in self._journal_entries.items() if k not in ids}
+                if len(remaining) == len(self._journal_entries):
+                    return
+                self._journal_write_atomic_locked(remaining)
+
+    async def _journal_retire_resolved_for_stream(
+        self,
+        key: StorageDatasetKey,
+        resolved_spans: Sequence[tuple[int, int]],
+    ) -> int:
+        merged_resolved = self._merge_spans(resolved_spans)
+        if not merged_resolved:
+            return 0
+        async with self._journal_lock:
+            with self._journal_io_lock:
+                if self._journal_unreadable:
+                    return 0
+                if not self._journal_entries and self._journal_path.exists():
+                    disk_entries, disk_err = self._journal_read_from_disk_locked()
+                    if disk_err:
+                        self._journal_unreadable = True
+                        return 0
+                    self._journal_entries = disk_entries
+                to_retire: list[str] = []
+                for eid, entry in self._journal_entries.items():
+                    if (
+                        str(entry.get("provider", "topstepx")) != key.provider
+                        or bool(entry.get("live_mode")) is not bool(key.live_mode)
+                        or str(entry.get("contract_id", "")).upper() != key.contract_id
+                        or str(entry.get("timeframe", "")) != key.timeframe
+                    ):
+                        continue
+                    es = int(entry["interval_start"])
+                    ee = int(entry["interval_end"])
+                    if any(rs <= es and re >= ee for rs, re in merged_resolved):
+                        to_retire.append(eid)
+                if not to_retire:
+                    return 0
+                remaining = {
+                    k: dict(v) for k, v in self._journal_entries.items() if k not in set(to_retire)
+                }
+                self._journal_write_atomic_locked(remaining)
+                return len(to_retire)
+
+    def _ensure_contract_recovery_queue(
+        self,
+        c_state: ContractFeedRuntime,
+    ) -> asyncio.Queue[SignalRTickEvent]:
+        if c_state.recovery_queue is None:
+            c_state.recovery_queue = asyncio.Queue(
+                maxsize=self._settings.signalr_recovery_queue_maxsize
+            )
+        return c_state.recovery_queue
+
+    def _register_active_writer(
+        self,
+        c_state: ContractFeedRuntime,
+        gen_pair: tuple[int, int],
+        writer_id: str,
+    ) -> None:
+        writers = c_state.active_writers.setdefault(gen_pair, set())
+        writers.add(writer_id)
+
+    def _unregister_active_writer(
+        self,
+        c_state: ContractFeedRuntime,
+        gen_pair: tuple[int, int],
+        writer_id: str,
+    ) -> None:
+        writers = c_state.active_writers.get(gen_pair)
+        if writers is not None:
+            writers.discard(writer_id)
+            if not writers:
+                c_state.active_writers.pop(gen_pair, None)
+        if c_state.writers_changed_event is not None:
+            c_state.writers_changed_event.set()
+
+    @staticmethod
+    def _has_prior_writers(
+        c_state: ContractFeedRuntime,
+        target_gen_pair: tuple[int, int],
+    ) -> bool:
+        for gen_pair, writers in c_state.active_writers.items():
+            if writers and gen_pair != target_gen_pair:
+                return True
+        return False
+
+    def _record_interval_affected(
+        self,
+        c_state: ContractFeedRuntime,
+        tf: str,
+        start_ts: int,
+        end_ts: int,
+    ) -> None:
+        if end_ts <= start_ts:
+            return
+        c_state.affected_intervals.setdefault(tf, set()).add((int(start_ts), int(end_ts)))
+
+    def _record_pending_closes_to_affected(
+        self,
+        c_state: ContractFeedRuntime,
+        items: Sequence[_LivePersistItem],
+    ) -> None:
+        for item in items:
+            bar_evt = item.bar_evt
+            if bar_evt.contract_id != c_state.contract_id or bar_evt.live_mode != c_state.live_mode:
+                continue
+            _, bar_end = bucket_bounds(
+                bar_evt.bar.time, bar_evt.timeframe, root_symbol=c_state.root_symbol
+            )
+            self._record_interval_affected(c_state, bar_evt.timeframe, bar_evt.bar.time, bar_end)
+
+    async def _drain_contract_writers_before_takeover(
+        self,
+        c_state: ContractFeedRuntime,
+        target_gen_pair: tuple[int, int],
+        *,
+        timeout_sec: float | None = None,
+    ) -> bool:
+        eff_timeout = (
+            self._persist_drain_timeout_sec if timeout_sec is None else max(0.0, float(timeout_sec))
+        )
+        if not self._has_prior_writers(c_state, target_gen_pair):
+            c_state.write_owner_mode = "RECOVERY_OWNED"
+            c_state.active_owner_gen = target_gen_pair[1]
+            return True
+        c_state.write_owner_mode = "DRAINING_OLD"
+        if c_state.writers_changed_event is None:
+            c_state.writers_changed_event = asyncio.Event()
+        deadline = self._mono_clock() + eff_timeout
+        while self._has_prior_writers(c_state, target_gen_pair):
+            remaining = deadline - self._mono_clock()
+            if remaining <= 0:
+                c_state.write_owner_mode = "DRAINING_OLD"
+                return False
+            c_state.writers_changed_event.clear()
+            if not self._has_prior_writers(c_state, target_gen_pair):
+                break
+            try:
+                await asyncio.wait_for(
+                    c_state.writers_changed_event.wait(),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                if self._has_prior_writers(c_state, target_gen_pair):
+                    c_state.write_owner_mode = "DRAINING_OLD"
+                    return False
+        c_state.write_owner_mode = "RECOVERY_OWNED"
+        c_state.active_owner_gen = target_gen_pair[1]
+        return True
+
+    def _marker_is_clean(self) -> tuple[bool, bool]:
+        if not self._clean_marker_path.exists():
+            return False, False
+        try:
+            payload = json.loads(self._clean_marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return True, False
+        valid = (
+            isinstance(payload, dict)
+            and payload.get("clean") is True
+            and isinstance(payload.get("boot_id"), str)
+            and bool(str(payload.get("boot_id")).strip())
+        )
+        return True, valid
+
+    def _discover_parquet_streams(self) -> list[StorageDatasetKey]:
+        parquet_root = getattr(self._parquet, "_parquet_root", None)
+        if parquet_root is None:
+            return []
+        root_path = Path(parquet_root)
+        if not root_path.exists():
+            return []
+        discovered: list[StorageDatasetKey] = []
+        for p_file in root_path.rglob("*.parquet"):
+            try:
+                rel = p_file.relative_to(root_path)
+            except ValueError:
+                continue
+            parts = rel.parts
+            if len(parts) < 4:
+                continue
+            provider, mode_dir, cid, tf_file = parts[0], parts[1], parts[2], parts[3]
+            if mode_dir not in ("live", "sim"):
+                continue
+            tf = tf_file[:-8] if tf_file.endswith(".parquet") else tf_file
+            with contextlib.suppress(ValueError):
+                discovered.append(
+                    StorageDatasetKey(provider, mode_dir == "live", cid, tf)
+                )
+        return discovered
+
+    async def run_startup_integrity_barrier(self, *, now_utc: int | None = None) -> bool:
+        """Verify clean sentinel & close journal; fence U = U_direct | U_omitted on dirty boot."""
+        marker_existed, marker_valid = self._marker_is_clean()
+        async with self._journal_lock:
+            with self._journal_io_lock:
+                entries, journal_unreadable = self._journal_read_from_disk_locked()
+                self._journal_entries = dict(entries)
+                self._journal_unreadable = journal_unreadable
+
+        if marker_existed:
+            try:
+                self._clean_marker_path.unlink()
+            except OSError as exc:
+                self._parquet_mutations_blocked = True
+                self._storage_unhealthy = True
+                self._dirty_startup_active = True
+                self._last_error = (
+                    f"Failed to invalidate clean_shutdown.marker: {self._redact(str(exc))}"
+                )
+                return True
+
+        meta_rows = await self._sqlite.list_dataset_metadata()
+        cov_keys = await self._sqlite.list_coverage_stream_keys()
+        watermarks = await self._sqlite.list_watermarks()
+        existing_fences = await self._sqlite.get_startup_pending_fences()
+        parquet_keys = self._discover_parquet_streams()
+
+        dirty_state = (not marker_valid) or journal_unreadable or bool(entries)
+        has_any_prior_data = (
+            bool(entries)
+            or journal_unreadable
+            or bool(meta_rows)
+            or bool(cov_keys)
+            or bool(watermarks)
+            or bool(existing_fences)
+            or bool(parquet_keys)
+            or marker_existed
+        )
+        if not dirty_state or not has_any_prior_data:
+            self._dirty_startup_active = bool(existing_fences)
+            return bool(existing_fences)
+
+        self._dirty_startup_active = True
+        startup_now = int(now_utc) if now_utc is not None else self._clock()
+
+        meta_map: dict[StorageDatasetKey, dict[str, Any]] = {}
+        streams: dict[StorageDatasetKey, str | None] = {}
+        for row in meta_rows:
+            with contextlib.suppress(ValueError):
+                mkey = StorageDatasetKey(
+                    str(row["provider"]),
+                    bool(row["live_mode"]),
+                    str(row["contract_id"]),
+                    str(row["timeframe"]),
+                )
+                meta_map[mkey] = row
+                streams[mkey] = row.get("root_symbol")
+        for ckey in cov_keys:
+            streams.setdefault(ckey, infer_root_symbol(ckey.contract_id))
+        wm_map: dict[StorageDatasetKey, int] = {}
+        for wm in watermarks:
+            with contextlib.suppress(ValueError):
+                wkey = StorageDatasetKey(
+                    wm.provider,
+                    bool(wm.live_mode),
+                    wm.contract_id,
+                    wm.timeframe,
+                )
+                wm_map[wkey] = int(wm.last_closed_bar_time)
+                streams.setdefault(wkey, infer_root_symbol(wkey.contract_id))
+        parquet_set = set(parquet_keys)
+        for pkey in parquet_keys:
+            streams.setdefault(pkey, infer_root_symbol(pkey.contract_id))
+        for entry in entries.values():
+            with contextlib.suppress(ValueError):
+                jkey = StorageDatasetKey(
+                    str(entry.get("provider", "topstepx")),
+                    bool(entry["live_mode"]),
+                    str(entry["contract_id"]),
+                    str(entry["timeframe"]),
+                )
+                streams.setdefault(
+                    jkey,
+                    entry.get("root_symbol") or infer_root_symbol(jkey.contract_id),
+                )
+        for c_state in self._contracts.values():
+            if journal_unreadable:
+                for tf in self._gap_target_timeframes():
+                    with contextlib.suppress(ValueError):
+                        rkey = StorageDatasetKey(
+                            "topstepx",
+                            c_state.live_mode,
+                            c_state.contract_id,
+                            tf,
+                        )
+                        streams.setdefault(rkey, c_state.root_symbol)
+
+        existing_by_key: dict[StorageDatasetKey, set[tuple[int, int, str]]] = {}
+        for fence in existing_fences:
+            with contextlib.suppress(ValueError):
+                fkey = StorageDatasetKey(
+                    fence.provider,
+                    fence.live_mode,
+                    fence.contract_id,
+                    fence.timeframe,
+                )
+                existing_by_key.setdefault(fkey, set()).add(
+                    (fence.start_ts, fence.end_ts, fence.reason)
+                )
+
+        cov_key_set = set(cov_keys)
+        for key, root_sym in streams.items():
+            eff_root = root_sym or infer_root_symbol(key.contract_id)
+            expected_horizon = latest_closed_bucket_end_utc(
+                startup_now,
+                key.timeframe,
+                root_symbol=eff_root,
+            )
+            if expected_horizon is None:
+                expected_horizon = bucket_open_utc(
+                    startup_now,
+                    key.timeframe,
+                    root_symbol=eff_root,
+                )
+            if journal_unreadable:
+                pending_rows = [(0, max(1, expected_horizon), "unknown_floor")]
+            else:
+                direct_rows: list[tuple[int, int, str]] = []
+                for entry in entries.values():
+                    if (
+                        str(entry.get("provider", "topstepx")) == key.provider
+                        and bool(entry["live_mode"]) is bool(key.live_mode)
+                        and str(entry["contract_id"]).upper() == key.contract_id
+                        and str(entry["timeframe"]) == key.timeframe
+                    ):
+                        direct_rows.append(
+                            (
+                                int(entry["interval_start"]),
+                                int(entry["interval_end"]),
+                                "journal_close_intent",
+                            )
+                        )
+                wm_ts = wm_map.get(key)
+                if wm_ts is not None and key in parquet_set:
+                    partial_bars = await self._parquet.read_bars(
+                        key,
+                        start_ts=wm_ts + 1,
+                        include_provisional=True,
+                    )
+                    for pbar in partial_bars:
+                        _, p_end = bucket_bounds(
+                            pbar.time,
+                            key.timeframe,
+                            root_symbol=eff_root,
+                        )
+                        if not pbar.is_closed or p_end <= expected_horizon:
+                            direct_rows.append((pbar.time, p_end, "partial_parquet"))
+                if wm_ts is None:
+                    has_inventory = (
+                        key in meta_map
+                        or key in parquet_set
+                        or key in cov_key_set
+                        or bool(direct_rows)
+                    )
+                    pending_rows = (
+                        [(0, max(1, expected_horizon), "unknown_floor")]
+                        if has_inventory
+                        else []
+                    )
+                else:
+                    _, wm_end = bucket_bounds(wm_ts, key.timeframe, root_symbol=eff_root)
+                    omitted_spans = (
+                        [(wm_end, expected_horizon)]
+                        if wm_end < expected_horizon
+                        else []
+                    )
+                    cov_rows = await self._sqlite.get_coverage_intervals(key)
+                    corrupted_spans = [
+                        (r.start_ts, r.end_ts) for r in cov_rows if r.status == "CORRUPTED"
+                    ]
+                    recent_cutoff = expected_horizon - 900
+                    prior_clean_spans: list[tuple[int, int]] = []
+                    for r in cov_rows:
+                        if r.status == "COMPLETE":
+                            if not any(
+                                self._spans_overlap((r.start_ts, r.end_ts), cs)
+                                for cs in corrupted_spans
+                            ):
+                                prior_clean_spans.append((r.start_ts, r.end_ts))
+                        elif (
+                            r.status == "PROVIDER_GAP"
+                            and not r.truncated
+                            and r.end_ts <= recent_cutoff
+                            and not any(
+                                self._spans_overlap((r.start_ts, r.end_ts), cs)
+                                for cs in corrupted_spans
+                            )
+                        ):
+                            prior_clean_spans.append((r.start_ts, r.end_ts))
+                    direct_spans = [(s, e) for s, e, _ in direct_rows]
+                    uncontradicted_clean = self._subtract_spans(prior_clean_spans, direct_spans)
+                    omitted_only = self._subtract_spans(omitted_spans, uncontradicted_clean)
+                    omitted_only = self._subtract_spans(omitted_only, direct_spans)
+                    pending_rows = list(direct_rows) + [
+                        (s, e, "omitted_tail") for s, e in omitted_only
+                    ]
+
+            already = existing_by_key.get(key, set())
+            new_rows = [row for row in pending_rows if row not in already]
+            if new_rows:
+                await self._sqlite.add_startup_pending_fences(key, new_rows)
+        return True
+
+    async def finalize_clean_shutdown_marker(self) -> bool:
+        """Write clean_shutdown.marker when writers, queues, journals, and fences are clean."""
+        if self._storage_unhealthy or self._parquet_mutations_blocked:
+            return False
+        if self._journal_unreadable or self._journal_entries:
+            return False
+        if any(bool(c.active_writers) for c in self._contracts.values()):
+            return False
+        if self._sqlite._get_startup_pending_fences_sync():
+            return False
+        self._clean_marker_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "clean": True,
+            "boot_id": self._boot_id,
+            "closed_at_utc": self._clock(),
+        }
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._clean_marker_path.parent,
+                prefix=f".{self._clean_marker_path.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                json.dump(payload, tmp_file, sort_keys=True)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, self._clean_marker_path)
+            tmp_path = None
+        except OSError:
+            if tmp_path is not None and tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+            return False
+        self._dirty_startup_active = False
+        return True
+
+    async def _has_dirty_startup_fence_for_contract(
+        self,
+        c_state: ContractFeedRuntime,
+    ) -> bool:
+        if self._storage_unhealthy or self._parquet_mutations_blocked:
+            return True
+        if self._has_journal_entries_for_contract(c_state.contract_id, c_state.live_mode):
+            return True
+        fences = await self._sqlite.get_startup_pending_fences(
+            contract_id=c_state.contract_id,
+            live_mode=c_state.live_mode,
+        )
+        return bool(fences)
+
+    async def _can_release_contract_to_live(
+        self,
+        c_state: ContractFeedRuntime,
+    ) -> bool:
+        if self._storage_unhealthy or self._parquet_mutations_blocked:
+            return False
+        if self._has_journal_entries_for_contract(c_state.contract_id, c_state.live_mode):
+            return False
+        fences = await self._sqlite.get_startup_pending_fences(
+            contract_id=c_state.contract_id,
+            live_mode=c_state.live_mode,
+        )
+        if fences:
+            return False
+        for tf in self._recovery_timeframes:
+            try:
+                key = StorageDatasetKey("topstepx", c_state.live_mode, c_state.contract_id, tf)
+            except ValueError:
+                continue
+            cov_rows = await self._sqlite.get_coverage_intervals(key)
+            if any(row.status == "CORRUPTED" for row in cov_rows):
+                return False
+        return True
 
     def _apply_explicit_contracts_locked(
         self,
@@ -808,6 +1686,9 @@ class LiveFeedService:
                     root_symbol=root,
                     state="DISCONNECTED",
                     subscribed_at_utc=sub_utc,
+                    recovery_queue=asyncio.Queue(
+                        maxsize=self._settings.signalr_recovery_queue_maxsize
+                    ),
                 )
                 added_or_mode_changed = True
                 added_cids.append(cid)
@@ -1149,6 +2030,12 @@ class LiveFeedService:
                             c_state.state = "DEGRADED"
                             self._recompute_aggregate_state()
                             self._mark_degraded_timestamp(prev_feed_state)
+                        elif (
+                            self._settings.per_contract_recovery_enabled
+                            and not self._global_recovery_active
+                            and "_start_recovery_task" not in self.__dict__
+                        ):
+                            self._launch_contract_recovery(c_state, reason="ws_subscribe")
                         else:
                             self._bump_generation_and_cancel_live_tasks()
                             self._transition_all_contracts("RECOVERING", broadcast=False)
@@ -1261,8 +2148,13 @@ class LiveFeedService:
                 root_symbol=eff_root,
                 state="DISCONNECTED",
                 subscribed_at_utc=sub_utc,
+                recovery_queue=asyncio.Queue(
+                    maxsize=self._settings.signalr_recovery_queue_maxsize
+                ),
             )
             self._contracts[cid] = existing
+        else:
+            self._ensure_contract_recovery_queue(existing)
         return existing
 
     async def start(self) -> None:
@@ -1271,6 +2163,9 @@ class LiveFeedService:
             return
         self._stopping = False
         await self._ensure_hub_restriction_loaded()
+        if self._stopping or self._running:
+            return
+        await self.run_startup_integrity_barrier()
         if self._stopping or self._running:
             return
         self._running = True
@@ -1300,6 +2195,9 @@ class LiveFeedService:
                     live_mode=eff_live,
                     root_symbol=c_state.root_symbol,
                     state="DISCONNECTED",
+                    recovery_queue=asyncio.Queue(
+                        maxsize=self._settings.signalr_recovery_queue_maxsize
+                    ),
                 )
 
     async def on_auth_connected(self) -> None:
@@ -1760,7 +2658,7 @@ class LiveFeedService:
                     "pause_reason": None,
                 }
 
-    async def stop(self) -> None:
+    async def stop(self, *, write_clean_marker: bool = True) -> None:
         """Stop SignalR, recovery tasks, and watchdog cleanly on shutdown or disconnect."""
         self._stopping = True
         self._running = False
@@ -1781,6 +2679,27 @@ class LiveFeedService:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._recovery_task
         self._recovery_task = None
+
+        for c_state in self._contracts.values():
+            if c_state.recovery_task is not None and not c_state.recovery_task.done():
+                c_state.recovery_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await c_state.recovery_task
+            c_state.recovery_task = None
+            if c_state.persist_worker_task is not None and not c_state.persist_worker_task.done():
+                c_state.persist_worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await c_state.persist_worker_task
+            c_state.persist_worker_task = None
+            c_state.persist_busy = False
+            c_state.in_flight_persist_batch = ()
+            c_state.corrupt_commit_pending = False
+            for t in list(c_state.live_tick_tasks):
+                if not t.done():
+                    t.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await t
+            c_state.live_tick_tasks.clear()
 
         async with self._hub_lifecycle_lock:
             self._last_connected_utc = None
@@ -1808,10 +2727,10 @@ class LiveFeedService:
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
         self._corrupt_commit_tasks.clear()
-        self._live_persist_worker_task = None
-        self._live_persist_busy = False
-        self._in_flight_persist_batch = ()
-        self._corrupt_commit_pending = False
+        self._global_live_persist_worker_task = None
+        self._global_live_persist_busy = False
+        self._global_in_flight_persist_batch = ()
+        self._global_corrupt_commit_pending = False
         self._clear_stream_hold_state()
 
         if self._quarantine_worker_task is not None and not self._quarantine_worker_task.done():
@@ -1826,6 +2745,8 @@ class LiveFeedService:
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._quarantine_queue.get_nowait()
                 self._quarantine_queue.task_done()
+        if write_clean_marker:
+            await self.finalize_clean_shutdown_marker()
 
     def handle_hub_event(self, event: SignalREvent) -> None:
         """Handle lifecycle and tick events from SignalRMarketHub without blocking recv."""
@@ -1955,10 +2876,16 @@ class LiveFeedService:
             c_state.last_event_monotonic = event.received_monotonic
 
             if (
-                self._corrupt_commit_pending
-                or self._feed_state == "RECOVERING"
-                or c_state.state == "RECOVERING"
-                or (self._hub.is_connected and c_state.state == "DISCONNECTED")
+                self._global_recovery_active
+                or self._global_corrupt_commit_pending
+                or (
+                    not self._settings.per_contract_recovery_enabled
+                    and (
+                        self._feed_state == "RECOVERING"
+                        or c_state.state == "RECOVERING"
+                        or (self._hub.is_connected and c_state.state == "DISCONNECTED")
+                    )
+                )
             ):
                 total_buffered = (
                     self._recovery_queue.qsize() + self._pending_recovery_ticks_count
@@ -1970,6 +2897,22 @@ class LiveFeedService:
                     self._recovery_queue.put_nowait(event)
                 except asyncio.QueueFull:
                     self._record_recovery_overflow(c_state, tick=event)
+                return
+
+            if (
+                c_state.corrupt_commit_pending
+                or c_state.state == "RECOVERING"
+                or (self._hub.is_connected and c_state.state == "DISCONNECTED")
+            ):
+                c_queue = self._ensure_contract_recovery_queue(c_state)
+                total_buffered = c_queue.qsize() + len(c_state.pending_recovery_ticks)
+                if total_buffered >= self._settings.signalr_recovery_queue_maxsize:
+                    self._record_contract_recovery_overflow(c_state, tick=event)
+                    return
+                try:
+                    c_queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    self._record_contract_recovery_overflow(c_state, tick=event)
                 return
 
             if c_state.state in {"LIVE", "DEGRADED"}:
@@ -2062,6 +3005,24 @@ class LiveFeedService:
         c_state.unhealed_gap_starts.pop(tf, None)
         return False
 
+    def _record_contract_recovery_overflow(
+        self,
+        c_state: ContractFeedRuntime,
+        *,
+        tick: SignalRTickEvent | None = None,
+        eff_now: int | None = None,
+    ) -> None:
+        self._queue_overflow_count += 1
+        c_state.local_overflowed = True
+        c_state.unresolved_gaps += 1
+        self._mark_overflow_bucket_gap(
+            c_state,
+            contract_id=tick.contract_id if tick is not None else None,
+            live_mode=tick.live_mode if tick is not None else None,
+            ts_hint=tick.timestamp_utc_sec if tick is not None else None,
+            eff_now=eff_now,
+        )
+
     def _record_recovery_overflow(
         self,
         c_state: ContractFeedRuntime | None,
@@ -2070,8 +3031,15 @@ class LiveFeedService:
         eff_now: int | None = None,
     ) -> None:
         self._queue_overflow_count += 1
-        self._recovery_overflowed = True
+        if (
+            self._global_recovery_active
+            or not self._settings.per_contract_recovery_enabled
+            or c_state is None
+        ):
+            self._recovery_overflowed = True
         if c_state is not None:
+            if not self._global_recovery_active and self._settings.per_contract_recovery_enabled:
+                c_state.local_overflowed = True
             c_state.unresolved_gaps += 1
         else:
             self._global_unresolved_gaps += 1
@@ -2493,20 +3461,74 @@ class LiveFeedService:
             if self._broadcaster is not None:
                 self._broadcaster.publish_bar(release_evt)
 
+    def _bump_contract_generation_and_cancel_live_tasks(
+        self,
+        c_state: ContractFeedRuntime,
+        *,
+        cancel_recovery: bool = True,
+    ) -> tuple[int, int]:
+        queued_closes = [
+            item for item in c_state.persist_queue if item.bar_evt.bar.is_closed
+        ]
+        self._record_pending_closes_to_affected(c_state, queued_closes)
+        self._record_pending_closes_to_affected(
+            c_state,
+            [
+                _LivePersistItem(
+                    gen=self._generation,
+                    contract_gen=c_state.generation,
+                    now_utc=0,
+                    broadcast=False,
+                    bar_evt=evt,
+                )
+                for evt in c_state.in_flight_persist_batch
+            ],
+        )
+        c_state.persist_queue.clear()
+        c_state.persist_pending_open.clear()
+        c_state.in_flight_persist_batch = ()
+        for skey in list(self._live_pending_open):
+            if skey[0] == c_state.contract_id and skey[1] == c_state.live_mode:
+                self._live_pending_open.pop(skey, None)
+        self._clear_stream_hold_state(c_state.contract_id, c_state.live_mode)
+        c_state.generation += 1
+        c_state.active_owner_gen = c_state.generation
+        if self._has_prior_writers(c_state, (self._generation, c_state.generation)):
+            c_state.write_owner_mode = "DRAINING_OLD"
+        if (
+            c_state.persist_worker_task is not None
+            and not c_state.persist_worker_task.done()
+        ):
+            c_state.persist_worker_task.cancel()
+        for task in list(c_state.live_tick_tasks):
+            if not task.done():
+                task.cancel()
+        if (
+            cancel_recovery
+            and c_state.recovery_task is not None
+            and not c_state.recovery_task.done()
+        ):
+            c_state.recovery_task.cancel()
+        return self._generation, c_state.generation
+
     def _bump_generation_and_cancel_live_tasks(self) -> int:
         self._generation += 1
-        self._live_persist_queue.clear()
+        self._global_live_persist_queue.clear()
         self._live_pending_open.clear()
-        self._in_flight_persist_batch = ()
+        self._global_in_flight_persist_batch = ()
         self._clear_stream_hold_state()
         if (
-            self._live_persist_worker_task is not None
-            and not self._live_persist_worker_task.done()
+            self._global_live_persist_worker_task is not None
+            and not self._global_live_persist_worker_task.done()
         ):
-            self._live_persist_worker_task.cancel()
+            self._global_live_persist_worker_task.cancel()
         for task in list(self._live_tick_tasks):
             if not task.done():
                 task.cancel()
+        for c_state in self._contracts.values():
+            self._bump_contract_generation_and_cancel_live_tasks(
+                c_state, cancel_recovery=False
+            )
         return self._generation
 
     def _recalc_pending_recovery_count(self) -> int:
@@ -2591,6 +3613,26 @@ class LiveFeedService:
                 continue
             pending_by_contract.setdefault(c_state.contract_id, []).append(evt)
             self._pending_recovery_ticks_count += 1
+        for c_state in self._contracts.values():
+            c_queue = c_state.recovery_queue
+            if c_queue is None:
+                continue
+            while True:
+                try:
+                    evt = c_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                validated = self._validate_tracked_tick_identity(evt)
+                if validated is None:
+                    continue
+                if (
+                    self._pending_recovery_ticks_count
+                    >= self._settings.signalr_recovery_queue_maxsize
+                ):
+                    self._record_recovery_overflow(validated, tick=evt)
+                    continue
+                pending_by_contract.setdefault(validated.contract_id, []).append(evt)
+                self._pending_recovery_ticks_count += 1
 
     def _effective_last_activity_monotonic(self) -> float | None:
         candidates = [
@@ -2744,9 +3786,46 @@ class LiveFeedService:
             cursor = b_end
         return missing
 
-    def _ensure_generation(self, expected_gen: int | None) -> None:
+    def _ensure_generation(
+        self,
+        expected_gen: int | None,
+        *,
+        c_state: ContractFeedRuntime | None = None,
+        expected_contract_gen: int | None = None,
+    ) -> None:
         if expected_gen is not None and self._generation != expected_gen:
             raise _StaleGenerationAbort
+        if (
+            c_state is not None
+            and expected_contract_gen is not None
+            and c_state.generation != expected_contract_gen
+        ):
+            raise _StaleGenerationAbort
+
+    def _make_write_fence_guard(
+        self,
+        *,
+        expected_gen: int | None,
+        c_state: ContractFeedRuntime | None = None,
+        expected_contract_gen: int | None = None,
+        owner_gen: int | None = None,
+    ) -> Callable[[], bool]:
+        def _guard() -> bool:
+            if self._parquet_mutations_blocked:
+                return False
+            if expected_gen is not None and self._generation != expected_gen:
+                return False
+            if c_state is not None:
+                if (
+                    expected_contract_gen is not None
+                    and c_state.generation != expected_contract_gen
+                ):
+                    return False
+                if owner_gen is not None and c_state.active_owner_gen != owner_gen:
+                    return False
+            return True
+
+        return _guard
 
     async def _restore_persisted_gap_buckets(
         self,
@@ -3083,11 +4162,18 @@ class LiveFeedService:
         buffered_ticks_override: Sequence[SignalRTickEvent] | None = None,
         consume_pending: bool = True,
         deferred_grace_flushes: list[AggregatedBarEvent] | None = None,
+        expected_contract_gen: int | None = None,
+        c_queue: asyncio.Queue[SignalRTickEvent] | None = None,
+        contract_pending_list: list[SignalRTickEvent] | None = None,
     ) -> tuple[bool, int, Any, bool, tuple[tuple[int, int], ...]]:
-        self._ensure_generation(expected_gen)
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
         key = StorageDatasetKey("topstepx", c_state.live_mode, cid, tf)
         wm = await self._sqlite.get_watermark(key)
-        self._ensure_generation(expected_gen)
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
         if wm is not None:
             _, wm_end = bucket_bounds(
                 wm.last_closed_bar_time, tf, root_symbol=c_state.root_symbol
@@ -3095,7 +4181,9 @@ class LiveFeedService:
             wm_authoritative = await self._sqlite.is_interval_complete(
                 key, wm.last_closed_bar_time, wm_end
             )
-            self._ensure_generation(expected_gen)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
             self._aggregator.set_last_closed_time(
                 cid,
                 c_state.live_mode,
@@ -3115,6 +4203,28 @@ class LiveFeedService:
             )
 
         closed_end = latest_closed_bucket_end_utc(eff_now, tf, root_symbol=c_state.root_symbol)
+        pending_fences_tf = await self._sqlite.get_startup_pending_fences(key=key)
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
+        positive_fence_starts = [
+            f.start_ts
+            for f in pending_fences_tf
+            if f.start_ts > 0 and f.start_ts >= DEFAULT_MIN_BAR_TIMESTAMP
+        ]
+        journal_starts = [
+            int(j["interval_start"])
+            for j in self._journal_entries_for_stream(key)
+            if int(j["interval_start"]) >= DEFAULT_MIN_BAR_TIMESTAMP
+        ]
+        if positive_fence_starts:
+            backfill_start = min(backfill_start, min(positive_fence_starts))
+        if journal_starts:
+            backfill_start = min(backfill_start, min(journal_starts))
+        for a_start, a_end in c_state.affected_intervals.get(tf, ()):
+            if a_end > a_start and a_start >= DEFAULT_MIN_BAR_TIMESTAMP:
+                backfill_start = min(backfill_start, a_start)
+
         await self._restore_persisted_gap_buckets(
             c_state,
             tf,
@@ -3215,6 +4325,7 @@ class LiveFeedService:
                 (iv.start_ts, iv.end_ts)
                 for iv in pre_repair_cov
                 if iv.status in ("CORRUPTED", "TRUNCATED")
+                and getattr(iv, "repair_reason", "") != "repair_in_progress"
             ]
             auth_cached_bars = await self._load_authoritative_cached_bars(
                 key=key,
@@ -3279,14 +4390,28 @@ class LiveFeedService:
             # Consume pending ticks only after all awaits so superseding never drops buffered ticks.
             if buffered_ticks_override is not None:
                 contract_ticks = list(buffered_ticks_override)
+            elif c_queue is not None and contract_pending_list is not None:
+                self._drain_contract_queue_into_pending(c_state)
+                if consume_pending:
+                    contract_ticks = list(contract_pending_list)
+                    contract_pending_list.clear()
+                    for t_evt in contract_ticks:
+                        c_state.replayed_tick_tfs.pop(id(t_evt), None)
+                else:
+                    contract_ticks = list(contract_pending_list)
             else:
                 self._drain_into_contract_buckets(pending_by_contract)
                 if consume_pending:
                     contract_ticks = self._consume_pending_contract_ticks(cid)
                 else:
                     contract_ticks = list(pending_by_contract.get(cid, ()))
+            replayed_map = (
+                c_state.replayed_tick_tfs
+                if c_queue is not None
+                else self._replayed_tick_tfs
+            )
             unapplied_ticks = [
-                t for t in contract_ticks if tf not in self._replayed_tick_tfs.get(id(t), ())
+                t for t in contract_ticks if tf not in replayed_map.get(id(t), ())
             ]
             normalized_ticks = [
                 NormalizedTick(
@@ -3353,7 +4478,7 @@ class LiveFeedService:
                 self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
             if not consume_pending:
                 for t in unapplied_ticks:
-                    self._replayed_tick_tfs.setdefault(id(t), set()).add(tf)
+                    replayed_map.setdefault(id(t), set()).add(tf)
         except (asyncio.CancelledError, _StaleGenerationAbort):
             raise
         except Exception:
@@ -3444,15 +4569,33 @@ class LiveFeedService:
 
         async def _write_closed_to_persist() -> None:
             if closed_to_persist:
-                await self._parquet.upsert_bars(
-                    key,
-                    closed_to_persist,
-                    root_symbol=c_state.root_symbol,
-                    now_utc=eff_now,
+                fence_guard = self._make_write_fence_guard(
+                    expected_gen=expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=expected_contract_gen,
                 )
-                self._ensure_generation(expected_gen)
+                guard_ctx = (
+                    self._coordinator.active_fence_guard(fence_guard)
+                    if self._coordinator is not None
+                    else contextlib.nullcontext()
+                )
+                with guard_ctx:
+                    await self._parquet.upsert_bars(
+                        key,
+                        closed_to_persist,
+                        root_symbol=c_state.root_symbol,
+                        now_utc=eff_now,
+                        fence_guard=fence_guard,
+                    )
+                self._ensure_generation(
+                    expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=expected_contract_gen,
+                )
 
         non_blocking_gap_spans: tuple[tuple[int, int], ...] = ()
+        clean_spans: list[tuple[int, int]] = []
+        blocking_missing: list[int] = []
         if not superseded_by_newer_fence and not gap_from_rest_issues:
             gap_spans = (
                 _group_contiguous_bucket_spans(
@@ -3495,11 +4638,10 @@ class LiveFeedService:
             if missing_buckets and not had_gap:
                 if tf == "1m" and not in_window_discarded and not post_window_discarded:
                     recent_cutoff = closed_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
-                    blocking_missing: list[int] = []
                     non_blocking_missing: list[int] = []
                     for b in missing_buckets:
                         _, b_end = bucket_bounds(b, "1m", root_symbol=c_state.root_symbol)
-                        if b >= recent_cutoff or any(
+                        if b_end > recent_cutoff or page_res.truncated or any(
                             s < b_end and e > b for s, e in pre_repair_defective_spans
                         ):
                             blocking_missing.append(b)
@@ -3559,6 +4701,48 @@ class LiveFeedService:
                         key, recon.last_closed_bar_time
                     )
                     c_state.watermarks[tf] = updated_wm.last_closed_bar_time
+
+            post_cov_rows = await self._sqlite.get_coverage_intervals(key)
+            defective_after = [
+                (r.start_ts, r.end_ts)
+                for r in post_cov_rows
+                if r.status in ("CORRUPTED", "TRUNCATED")
+            ]
+            qualified_non_blocking = _subtract_spans(non_blocking_gap_spans, defective_after)
+            if qualified_non_blocking:
+                fence_guard = self._make_write_fence_guard(
+                    expected_gen=expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=expected_contract_gen,
+                )
+                await self._parquet.delete_bars_in_ranges(
+                    key,
+                    qualified_non_blocking,
+                    root_symbol=c_state.root_symbol,
+                    fence_guard=fence_guard,
+                )
+            resolved_spans = _subtract_spans(
+                _coalesce_spans([*clean_spans, *qualified_non_blocking]),
+                defective_after,
+            )
+            if resolved_spans:
+                await self._sqlite.remove_startup_pending_fence_intervals(
+                    key,
+                    resolved_spans,
+                    clear_unknown_floor=(
+                        not had_gap
+                        and not defective_after
+                        and not blocking_missing
+                        and not in_window_discarded
+                    ),
+                )
+                await self._journal_retire_resolved_for_stream(key, resolved_spans)
+            elif not had_gap and not defective_after and not blocking_missing:
+                await self._sqlite.remove_startup_pending_fence_intervals(
+                    key,
+                    (),
+                    clear_unknown_floor=True,
+                )
         elif superseded_by_newer_fence:
             had_gap = True
         else:
@@ -4036,6 +5220,26 @@ class LiveFeedService:
             else:
                 await _write_htf_closed()
 
+            post_cov_rows_htf = await self._sqlite.get_coverage_intervals(key_htf)
+            defective_htf = [
+                (r.start_ts, r.end_ts)
+                for r in post_cov_rows_htf
+                if r.status in ("CORRUPTED", "TRUNCATED")
+            ]
+            resolved_htf_spans = _subtract_spans(
+                [(covered_start_utc, htf_closed_end)] if htf_closed_end > covered_start_utc else [],
+                defective_htf,
+            )
+            if resolved_htf_spans:
+                await self._sqlite.remove_startup_pending_fence_intervals(
+                    key_htf,
+                    resolved_htf_spans,
+                    clear_unknown_floor=(
+                        not defective_htf and not c_state.unhealed_gap_starts.get(htf)
+                    ),
+                )
+                await self._journal_retire_resolved_for_stream(key_htf, resolved_htf_spans)
+
             for closed_evt in recon_htf.closed_bars:
                 self._ensure_generation(expected_gen)
                 self._recovered_historical_count += 1
@@ -4455,6 +5659,442 @@ class LiveFeedService:
         c_state.scanner_bootstrapped = ready
         return ready
 
+    def _drain_contract_queue_into_pending(self, c_state: ContractFeedRuntime) -> None:
+        c_queue = self._ensure_contract_recovery_queue(c_state)
+        while True:
+            try:
+                evt = c_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            validated = self._validate_tracked_tick_identity(evt)
+            if validated is None or validated.contract_id != c_state.contract_id:
+                continue
+            if len(c_state.pending_recovery_ticks) >= self._settings.signalr_recovery_queue_maxsize:
+                self._record_contract_recovery_overflow(c_state, tick=evt)
+                continue
+            c_state.pending_recovery_ticks.append(evt)
+
+    def _can_start_contract_recovery_now(self, c_state: ContractFeedRuntime) -> bool:
+        return (
+            self._running
+            and self._settings.signalr_enabled
+            and self._auth.is_connected
+            and self._hub.is_connected
+            and not self._is_rate_limit_cooldown_active()
+            and not self._global_recovery_active
+            and (c_state.recovery_task is None or c_state.recovery_task.done())
+        )
+
+    def _launch_contract_recovery(
+        self,
+        c_state: ContractFeedRuntime,
+        *,
+        reason: str = "targeted",
+        now_utc: int | None = None,
+        respect_cooldown: bool = True,
+    ) -> asyncio.Task[None] | None:
+        del reason
+        if respect_cooldown and self._is_rate_limit_cooldown_active():
+            return None
+        if not self._settings.per_contract_recovery_enabled:
+            self._bump_generation_and_cancel_live_tasks()
+            self._transition_all_contracts("RECOVERING")
+            return self._start_recovery_task(now_utc=now_utc, respect_cooldown=respect_cooldown)
+        if "_start_recovery_task" in self.__dict__:
+            self._bump_generation_and_cancel_live_tasks()
+            self._transition_all_contracts("RECOVERING")
+            return self._start_recovery_task()
+        if c_state.recovery_task is not None and not c_state.recovery_task.done():
+            c_state.recovery_task.cancel()
+        expected_global_gen, expected_contract_gen = (
+            self._bump_contract_generation_and_cancel_live_tasks(c_state)
+        )
+        c_state.local_overflowed = False
+        c_state.state = "RECOVERING"
+        self.bump_forming_rev(c_state.contract_id, c_state.live_mode)
+        self._recompute_aggregate_state()
+        self._broadcast_status()
+        c_state.recovery_task = asyncio.create_task(
+            self._run_contract_recovery(
+                c_state.contract_id,
+                expected_global_gen=expected_global_gen,
+                expected_contract_gen=expected_contract_gen,
+                now_utc=now_utc,
+            ),
+            name=f"live-feed-recovery-{c_state.contract_id}",
+        )
+        if self._recovery_task is None or self._recovery_task.done():
+            self._recovery_task = c_state.recovery_task
+        return c_state.recovery_task
+
+    async def trigger_contract_recovery(
+        self,
+        contract_id: str,
+        *,
+        now_utc: int | None = None,
+    ) -> None:
+        """Manually trigger scoped RECOVERING reconciliation for a single contract."""
+        cid = contract_id.strip().upper()
+        c_state = self._contracts.get(cid)
+        if c_state is None:
+            raise ValueError(f"Unknown contract_id {contract_id!r}")
+        task = self._launch_contract_recovery(
+            c_state,
+            reason="manual_contract_recovery",
+            now_utc=now_utc,
+            respect_cooldown=False,
+        )
+        if task is not None:
+            await task
+
+    async def _run_contract_recovery(
+        self,
+        cid: str,
+        *,
+        expected_global_gen: int,
+        expected_contract_gen: int,
+        now_utc: int | None = None,
+    ) -> None:
+        with with_offload_class(PriorityClass.P0):
+            await self._run_contract_recovery_impl(
+                cid,
+                expected_global_gen=expected_global_gen,
+                expected_contract_gen=expected_contract_gen,
+                now_utc=now_utc,
+            )
+
+    async def _run_contract_recovery_impl(
+        self,
+        cid: str,
+        *,
+        expected_global_gen: int,
+        expected_contract_gen: int,
+        now_utc: int | None = None,
+    ) -> None:
+        started_mono = self._mono_clock()
+        eff_now = now_utc if now_utc is not None else self._clock()
+        if self._last_connected_utc is None:
+            self._last_connected_utc = eff_now
+        c_state = self._contracts.get(cid)
+        if c_state is None:
+            return
+        recovery_scanner_gen = self._scanner_generation
+        prior_tasks = [t for t in c_state.live_tick_tasks if not t.done()]
+        for t in prior_tasks:
+            t.cancel()
+        if prior_tasks:
+            await asyncio.gather(*prior_tasks, return_exceptions=True)
+
+        gen_pair = (expected_global_gen, expected_contract_gen)
+        drain_ok = await self._drain_contract_writers_before_takeover(c_state, gen_pair)
+        if not drain_ok:
+            prev_state = self._feed_state
+            c_state.state = "DEGRADED"
+            c_state.unresolved_gaps += 1
+            c_state.last_error = "persist_drain_timeout"
+            c_state.last_degraded_at_mono = self._mono_clock()
+            self._last_error = "persist_drain_timeout"
+            self._recompute_aggregate_state()
+            self._mark_degraded_timestamp(prev_state)
+            self._broadcast_status()
+            return
+
+        rec_writer_id = f"recovery:{uuid.uuid4().hex}"
+        self._register_active_writer(c_state, gen_pair, rec_writer_id)
+        try:
+            self._ensure_generation(
+                expected_global_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            c_state.corrupt_commit_pending = False
+            c_state.persist_queue.clear()
+            c_state.persist_pending_open.clear()
+            c_state.in_flight_persist_batch = ()
+            c_state.persist_busy = False
+            self._clear_stream_hold_state(cid, c_state.live_mode)
+
+            if self._hub.has_pending_subscription(cid):
+                c_state.state = "DISCONNECTED"
+                c_state.write_owner_mode = "LIVE"
+                self._recompute_aggregate_state()
+                self._broadcast_status()
+                return
+
+            c_state.state = "RECOVERING"
+            contract_had_gap = False
+            recovered_closed = False
+            deferred_grace_flushes: list[AggregatedBarEvent] = []
+            c_queue = self._ensure_contract_recovery_queue(c_state)
+            contract_pending = c_state.pending_recovery_ticks
+            pending_proxy = {cid: contract_pending}
+
+            try:
+                if "1m" in self._recovery_timeframes:
+                    higher_tfs = [tf for tf in self._recovery_timeframes if tf != "1m"]
+                    (
+                        had_gap,
+                        backfill_start_1m,
+                        recon_1m,
+                        had_1m_closed,
+                        non_blocking_1m_gap_spans,
+                    ) = await self._recover_single_timeframe_rest(
+                        cid=cid,
+                        c_state=c_state,
+                        tf="1m",
+                        eff_now=eff_now,
+                        expected_gen=expected_global_gen,
+                        expected_contract_gen=expected_contract_gen,
+                        pending_by_contract=pending_proxy,
+                        align_for_higher_tfs=higher_tfs,
+                        deferred_grace_flushes=deferred_grace_flushes,
+                        c_queue=c_queue,
+                        contract_pending_list=contract_pending,
+                    )
+                    if had_gap:
+                        contract_had_gap = True
+                    if had_1m_closed:
+                        recovered_closed = True
+                    if higher_tfs:
+                        if await self._recover_higher_timeframes_from_1m(
+                            cid=cid,
+                            c_state=c_state,
+                            higher_tfs=higher_tfs,
+                            backfill_start_1m=backfill_start_1m,
+                            recon_1m=recon_1m,
+                            eff_now=eff_now,
+                            had_1m_gap=had_gap,
+                            expected_gen=expected_global_gen,
+                            non_blocking_1m_gap_spans=non_blocking_1m_gap_spans,
+                            deferred_grace_flushes=deferred_grace_flushes,
+                        ):
+                            recovered_closed = True
+                else:
+                    replayed_ticks: list[SignalRTickEvent] | None = None
+                    try:
+                        for tf_idx, tf in enumerate(self._recovery_timeframes):
+                            had_gap, _, _, had_tf_closed, _ = (
+                                await self._recover_single_timeframe_rest(
+                                    cid=cid,
+                                    c_state=c_state,
+                                    tf=tf,
+                                    eff_now=eff_now,
+                                    expected_gen=expected_global_gen,
+                                    expected_contract_gen=expected_contract_gen,
+                                    pending_by_contract=pending_proxy,
+                                    buffered_ticks_override=replayed_ticks,
+                                    consume_pending=False,
+                                    deferred_grace_flushes=deferred_grace_flushes,
+                                    c_queue=c_queue,
+                                    contract_pending_list=contract_pending,
+                                )
+                            )
+                            if tf_idx == 0:
+                                replayed_ticks = list(contract_pending)
+                            if had_gap:
+                                contract_had_gap = True
+                            if had_tf_closed:
+                                recovered_closed = True
+                    except (asyncio.CancelledError, _StaleGenerationAbort):
+                        raise
+                    except Exception:
+                        if replayed_ticks:
+                            del contract_pending[: len(replayed_ticks)]
+                            for t_evt in replayed_ticks:
+                                c_state.replayed_tick_tfs.pop(id(t_evt), None)
+                        raise
+                    if replayed_ticks:
+                        del contract_pending[: len(replayed_ticks)]
+                        for t_evt in replayed_ticks:
+                            c_state.replayed_tick_tfs.pop(id(t_evt), None)
+
+                if deferred_grace_flushes:
+                    self._ensure_generation(
+                        expected_global_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
+                    )
+                    self._enqueue_live_persist_events(
+                        deferred_grace_flushes,
+                        now_utc=max(eff_now, self._clock()),
+                        broadcast=True,
+                        expected_gen=expected_global_gen,
+                        expected_contract_gen=expected_contract_gen,
+                        allow_recovery_owner=True,
+                    )
+            except (asyncio.CancelledError, _StaleGenerationAbort):
+                raise
+            except Exception as exc:
+                contract_had_gap = True
+                c_state.unresolved_gaps += 1
+                c_state.last_error = self._redact(str(exc) or type(exc).__name__)
+                self._last_error = c_state.last_error
+                if self._is_rate_limit_error(exc):
+                    self._rate_limit_cooldown_until_mono = (
+                        self._mono_clock() + self._rate_limit_cooldown_sec
+                    )
+
+            self._ensure_generation(
+                expected_global_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            if (
+                not self._is_rate_limit_cooldown_active()
+                and cid in self._scanner_contracts
+                and self._scanner_enabled
+            ):
+                try:
+                    await self._bootstrap_scanner_15m_history(
+                        cid=cid,
+                        c_state=c_state,
+                        eff_now=eff_now,
+                        expected_gen=expected_global_gen,
+                        expected_scanner_gen=recovery_scanner_gen,
+                    )
+                except (asyncio.CancelledError, _StaleGenerationAbort):
+                    raise
+                except Exception as exc:
+                    c_state.scanner_bootstrapped = False
+                    if self._is_rate_limit_error(exc):
+                        contract_had_gap = True
+                        c_state.unresolved_gaps += 1
+                        c_state.last_error = self._redact(str(exc) or type(exc).__name__)
+                        self._last_error = c_state.last_error
+                        self._rate_limit_cooldown_until_mono = (
+                            self._mono_clock() + self._rate_limit_cooldown_sec
+                        )
+
+            self._ensure_generation(
+                expected_global_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            if c_state.local_overflowed or self._recovery_overflowed or c_state.unhealed_gap_starts:
+                contract_had_gap = True
+
+            if (
+                recovered_closed
+                and not contract_had_gap
+                and not c_state.unhealed_gap_starts
+                and self._broadcaster is not None
+            ):
+                self._broadcaster.publish_resync_required(
+                    "recovery_complete",
+                    contract_id=cid,
+                )
+
+            while True:
+                self._ensure_generation(
+                    expected_global_gen,
+                    c_state=c_state,
+                    expected_contract_gen=expected_contract_gen,
+                )
+                self._drain_contract_queue_into_pending(c_state)
+                if not contract_pending:
+                    break
+                remaining_tagged: list[tuple[float, int, SignalRTickEvent]] = []
+                for seq, tick_evt in enumerate(contract_pending):
+                    raw_ts = tick_evt.timestamp_utc_sec
+                    sort_ts = (
+                        float(raw_ts)
+                        if (
+                            not isinstance(raw_ts, bool)
+                            and isinstance(raw_ts, (int, float))
+                            and math.isfinite(float(raw_ts))
+                        )
+                        else float("inf")
+                    )
+                    remaining_tagged.append((sort_ts, seq, tick_evt))
+                remaining_tagged.sort(key=lambda item: (item[0], item[1]))
+                for _ts, _seq, tick_evt in remaining_tagged:
+                    self._ensure_generation(
+                        expected_global_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
+                    )
+                    removed_idx = next(
+                        (i for i, item in enumerate(contract_pending) if item is tick_evt),
+                        None,
+                    )
+                    if removed_idx is None:
+                        continue
+                    del contract_pending[removed_idx]
+                    skip_tfs = set(c_state.replayed_tick_tfs.pop(id(tick_evt), ()))
+                    self._guard_unconfirmed_historical_tick(
+                        tick_evt,
+                        eff_now=eff_now,
+                        skip_timeframes=skip_tfs,
+                        contract_degraded={cid: contract_had_gap},
+                    )
+                    await self._process_live_tick(
+                        tick_evt,
+                        now_utc=eff_now,
+                        expected_gen=expected_global_gen,
+                        expected_contract_gen=expected_contract_gen,
+                        skip_timeframes=skip_tfs,
+                    )
+
+            self._ensure_generation(
+                expected_global_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            can_release = await self._can_release_contract_to_live(c_state)
+            has_dirty_fence = (
+                False
+                if can_release
+                else await self._has_dirty_startup_fence_for_contract(c_state)
+            )
+            self._ensure_generation(
+                expected_global_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            c_state.recovery_duration_ms = int((self._mono_clock() - started_mono) * 1000)
+            if self._hub.has_pending_subscription(cid):
+                c_state.state = "DISCONNECTED"
+                c_state.write_owner_mode = "LIVE"
+            elif (
+                contract_had_gap
+                or c_state.local_overflowed
+                or c_state.unhealed_gap_starts
+                or not can_release
+            ):
+                c_state.state = "DEGRADED"
+                c_state.last_degraded_at_mono = self._mono_clock()
+                self._last_degraded_at_mono = c_state.last_degraded_at_mono
+                c_state.write_owner_mode = "RECOVERY_OWNED" if has_dirty_fence else "LIVE"
+            else:
+                c_state.state = "LIVE"
+                c_state.write_owner_mode = "LIVE"
+                c_state.unresolved_gaps = 0
+                c_state.last_error = None
+                c_state.affected_intervals.clear()
+            self._dirty_startup_active = bool(await self._sqlite.get_startup_pending_fences())
+            self._recompute_aggregate_state()
+            self._broadcast_status()
+        except _StaleGenerationAbort:
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if (
+                self._generation != expected_global_gen
+                or c_state.generation != expected_contract_gen
+            ):
+                return
+            c_state.unresolved_gaps += 1
+            c_state.last_error = self._redact(str(exc) or type(exc).__name__)
+            c_state.state = "DEGRADED"
+            c_state.last_degraded_at_mono = self._mono_clock()
+            c_state.write_owner_mode = "RECOVERY_OWNED"
+            self._last_error = c_state.last_error
+            self._recompute_aggregate_state()
+            self._broadcast_status()
+        finally:
+            self._unregister_active_writer(c_state, gen_pair, rec_writer_id)
+
     async def _run_recovery(self, *, now_utc: int | None = None) -> None:
         with with_offload_class(PriorityClass.P0):
             await self._run_recovery_impl(now_utc=now_utc)
@@ -4464,6 +6104,7 @@ class LiveFeedService:
         eff_now = now_utc if now_utc is not None else self._clock()
         if self._last_connected_utc is None:
             self._last_connected_utc = eff_now
+        self._global_recovery_active = True
         recovery_gen = self._generation
         recovery_scanner_gen = self._scanner_generation
         prior_tasks = [t for t in self._live_tick_tasks if not t.done()]
@@ -4471,17 +6112,35 @@ class LiveFeedService:
             t.cancel()
         if prior_tasks:
             await asyncio.gather(*prior_tasks, return_exceptions=True)
+        for c_state in self._contracts.values():
+            if c_state.recovery_task is not None and not c_state.recovery_task.done():
+                c_state.recovery_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await c_state.recovery_task
+            c_state.recovery_task = None
+            c_tasks = [t for t in c_state.live_tick_tasks if not t.done()]
+            for t in c_tasks:
+                t.cancel()
+            if c_tasks:
+                await asyncio.gather(*c_tasks, return_exceptions=True)
         while pending_corrupt := [t for t in self._corrupt_commit_tasks if not t.done()]:
             await asyncio.gather(*pending_corrupt, return_exceptions=True)
         self._live_persist_queue.clear()
         self._live_pending_open.clear()
         self._in_flight_persist_batch = ()
         self._corrupt_commit_pending = False
+        for c_state in self._contracts.values():
+            c_state.corrupt_commit_pending = False
+            c_state.persist_busy = False
+            c_state.in_flight_persist_batch = ()
+            c_state.local_overflowed = False
         self._clear_stream_hold_state()
         self._live_persist_busy = False
 
         pending_by_contract = self._pending_by_contract
         contract_degraded: dict[str, bool] = {}
+        registered_writers: list[tuple[ContractFeedRuntime, tuple[int, int], str]] = []
+        drain_timed_out_cids: set[str] = set()
 
         try:
             self._ensure_generation(recovery_gen)
@@ -4492,6 +6151,21 @@ class LiveFeedService:
                 if self._hub.has_pending_subscription(cid):
                     c_state.state = "DISCONNECTED"
                     continue
+                gen_pair = (recovery_gen, c_state.generation)
+                drain_ok = await self._drain_contract_writers_before_takeover(c_state, gen_pair)
+                if not drain_ok:
+                    drain_timed_out_cids.add(cid)
+                    contract_degraded[cid] = True
+                    c_state.state = "DEGRADED"
+                    c_state.unresolved_gaps += 1
+                    c_state.last_error = "persist_drain_timeout"
+                    c_state.last_degraded_at_mono = self._mono_clock()
+                    self._last_error = "persist_drain_timeout"
+                    continue
+                rec_writer_id = f"global-recovery:{uuid.uuid4().hex}"
+                self._register_active_writer(c_state, gen_pair, rec_writer_id)
+                registered_writers.append((c_state, gen_pair, rec_writer_id))
+
                 c_state.state = "RECOVERING"
                 contract_had_gap = False
                 recovered_closed = False
@@ -4511,6 +6185,7 @@ class LiveFeedService:
                             tf="1m",
                             eff_now=eff_now,
                             expected_gen=recovery_gen,
+                            expected_contract_gen=c_state.generation,
                             pending_by_contract=pending_by_contract,
                             align_for_higher_tfs=higher_tfs,
                             deferred_grace_flushes=deferred_grace_flushes,
@@ -4544,6 +6219,7 @@ class LiveFeedService:
                                         tf=tf,
                                         eff_now=eff_now,
                                         expected_gen=recovery_gen,
+                                        expected_contract_gen=c_state.generation,
                                         pending_by_contract=pending_by_contract,
                                         buffered_ticks_override=replayed_ticks,
                                         consume_pending=False,
@@ -4680,19 +6356,43 @@ class LiveFeedService:
                 if not remaining_tagged:
                     self._recovery_duration_ms = int((self._mono_clock() - started_mono) * 1000)
                     for cid, c_state in self._contracts.items():
+                        if cid in drain_timed_out_cids:
+                            c_state.state = "DEGRADED"
+                            c_state.write_owner_mode = "DRAINING_OLD"
+                            continue
                         if self._hub.has_pending_subscription(cid):
                             c_state.state = "DISCONNECTED"
-                        elif (
+                            c_state.write_owner_mode = "LIVE"
+                            continue
+                        can_release = await self._can_release_contract_to_live(c_state)
+                        has_dirty_fence = (
+                            False
+                            if can_release
+                            else await self._has_dirty_startup_fence_for_contract(c_state)
+                        )
+                        if (
                             self._recovery_overflowed
                             or contract_degraded.get(cid, False)
                             or c_state.unhealed_gap_starts
+                            or c_state.local_overflowed
+                            or not can_release
                         ):
                             c_state.state = "DEGRADED"
-                            self._last_degraded_at_mono = self._mono_clock()
+                            c_state.last_degraded_at_mono = self._mono_clock()
+                            self._last_degraded_at_mono = c_state.last_degraded_at_mono
+                            c_state.write_owner_mode = (
+                                "RECOVERY_OWNED" if has_dirty_fence else "LIVE"
+                            )
                         else:
                             c_state.state = "LIVE"
+                            c_state.write_owner_mode = "LIVE"
                             c_state.unresolved_gaps = 0
                             c_state.last_error = None
+                            c_state.affected_intervals.clear()
+                    self._global_recovery_active = False
+                    self._dirty_startup_active = bool(
+                        await self._sqlite.get_startup_pending_fences()
+                    )
                     if self._recovery_overflowed:
                         self._feed_state = "DEGRADED"
                         self._last_degraded_at_mono = self._mono_clock()
@@ -4737,9 +6437,7 @@ class LiveFeedService:
 
             self._ensure_generation(recovery_gen)
             self._broadcast_status()
-        except _StaleGenerationAbort:
-            return
-        except asyncio.CancelledError:
+        except (_StaleGenerationAbort, asyncio.CancelledError):
             raise
         except Exception as exc:
             if self._generation != recovery_gen:
@@ -4750,16 +6448,36 @@ class LiveFeedService:
             self._transition_all_contracts("DEGRADED")
             logger.warning("Recovery coordinator error: %s", self._last_error)
         finally:
+            if self._feed_state != "RECOVERING":
+                self._global_recovery_active = False
+            for r_state, r_gen_pair, r_writer_id in registered_writers:
+                self._unregister_active_writer(r_state, r_gen_pair, r_writer_id)
             self._recalc_pending_recovery_count()
 
     def _on_live_task_done(self, task: asyncio.Task[None]) -> None:
         self._live_tick_tasks.discard(task)
-        if task is self._live_persist_worker_task:
-            self._live_persist_worker_task = None
+        if task is self._global_live_persist_worker_task:
+            self._global_live_persist_worker_task = None
         if not task.cancelled():
             exc = task.exception()
             if exc is not None:
                 logger.warning("Unexpected live task error: %s", self._redact(str(exc)))
+
+    def _on_contract_persist_task_done(self, cid: str, task: asyncio.Task[None]) -> None:
+        self._live_tick_tasks.discard(task)
+        c_state = self._contracts.get(cid)
+        if c_state is not None:
+            c_state.live_tick_tasks.discard(task)
+            if task is c_state.persist_worker_task:
+                c_state.persist_worker_task = None
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning(
+                    "Unexpected contract persist task error (%s): %s",
+                    cid,
+                    self._redact(str(exc)),
+                )
 
     def _on_corrupt_commit_task_done(self, task: asyncio.Task[None]) -> None:
         self._corrupt_commit_tasks.discard(task)
@@ -4784,11 +6502,29 @@ class LiveFeedService:
     def _collect_unacked_closed_bars(
         self,
         closed_events: Sequence[AggregatedBarEvent],
+        *,
+        contract_id: str | None = None,
     ) -> list[AggregatedBarEvent]:
+        if contract_id is not None:
+            c_state = self._contracts.get(contract_id)
+            in_flight_source = (
+                c_state.in_flight_persist_batch
+                if c_state is not None
+                else self._global_in_flight_persist_batch
+            )
+            queue_source: Sequence[_LivePersistItem] = (
+                list(c_state.persist_queue)
+                if c_state is not None
+                else list(self._global_live_persist_queue)
+            )
+        else:
+            in_flight_source = self._in_flight_persist_batch
+            queue_source = list(self._live_persist_queue)
         in_flight_unacked = [
             evt
-            for evt in self._in_flight_persist_batch
+            for evt in in_flight_source
             if evt.bar.is_closed
+            and (contract_id is None or evt.contract_id == contract_id)
             and evt.bar.time
             in self._pending_close_ack.get(
                 (evt.contract_id, evt.live_mode, evt.timeframe),
@@ -4797,8 +6533,9 @@ class LiveFeedService:
         ]
         queued_unacked = [
             item.bar_evt
-            for item in self._live_persist_queue
+            for item in queue_source
             if item.bar_evt.bar.is_closed
+            and (contract_id is None or item.bar_evt.contract_id == contract_id)
             and item.bar_evt.bar.time
             in self._pending_close_ack.get(
                 (item.bar_evt.contract_id, item.bar_evt.live_mode, item.bar_evt.timeframe),
@@ -4889,12 +6626,21 @@ class LiveFeedService:
         c_state.last_error = "Late trade arrived after local bar close; reconciliation required"
         self._last_error = c_state.last_error
         if trigger_reconcile and self._can_start_recovery_now():
-            self._bump_generation_and_cancel_live_tasks()
-            self._transition_all_contracts("RECOVERING")
-            self._start_recovery_task()
+            if (
+                self._settings.per_contract_recovery_enabled
+                and not self._global_recovery_active
+                and "_start_recovery_task" not in self.__dict__
+                and self._can_start_contract_recovery_now(c_state)
+            ):
+                self._launch_contract_recovery(c_state, reason="stale_local_bucket")
+            else:
+                self._bump_generation_and_cancel_live_tasks()
+                self._transition_all_contracts("RECOVERING")
+                self._start_recovery_task()
         else:
             if c_state.state != "RECOVERING":
                 c_state.state = "DEGRADED"
+            c_state.last_degraded_at_mono = self._mono_clock()
             self._recompute_aggregate_state()
             self._mark_degraded_timestamp(prev_feed_state)
             self._broadcast_status()
@@ -5027,10 +6773,16 @@ class LiveFeedService:
         *,
         now_utc: int | None = None,
     ) -> list[AggregatedBarEvent]:
-        if self._stopping or self._corrupt_commit_pending:
+        if (
+            self._stopping
+            or self._global_corrupt_commit_pending
+            or self._parquet_mutations_blocked
+        ):
             return []
         c_state = self._validate_tracked_tick_identity(event)
         if c_state is None:
+            return []
+        if c_state.corrupt_commit_pending or c_state.write_owner_mode != "LIVE":
             return []
         root_sym = c_state.root_symbol or infer_root_symbol(c_state.contract_id)
         tick = NormalizedTick(
@@ -5050,6 +6802,7 @@ class LiveFeedService:
                 require_empty_open=True,
             )
         gen = self._generation
+        c_gen = c_state.generation
         with self._forming_lock:
             open_before = self._snapshot_contract_open_bars(
                 c_state.contract_id, c_state.live_mode
@@ -5081,22 +6834,39 @@ class LiveFeedService:
         closed_events = [evt for evt in res.events if evt.bar.is_closed]
         open_events = [evt for evt in res.events if not evt.bar.is_closed]
         if res.stale_local_buckets and event.source_target != "GatewayQuote":
-            unacked_pending = self._collect_unacked_closed_bars(closed_events)
+            unacked_pending = self._collect_unacked_closed_bars(
+                closed_events, contract_id=c_state.contract_id
+            )
             if unacked_pending and self._can_start_recovery_now():
                 self._handle_stale_local_buckets(
                     event.contract_id,
                     res.stale_local_buckets,
                     trigger_reconcile=False,
                 )
-                self._corrupt_commit_pending = True
-                self._bump_generation_and_cancel_live_tasks()
-                if not self._spawn_corrupt_commit_task(
-                    unacked_pending,
-                    err_msg="Stale local bucket reconcile interrupted live close commit",
-                    name="live_stale_reconcile_corrupt",
-                    trigger_recovery=True,
+                if (
+                    self._settings.per_contract_recovery_enabled
+                    and not self._global_recovery_active
+                    and "_start_recovery_task" not in self.__dict__
                 ):
-                    self._corrupt_commit_pending = False
+                    c_state.corrupt_commit_pending = True
+                    self._bump_contract_generation_and_cancel_live_tasks(c_state)
+                    if not self._spawn_corrupt_commit_task(
+                        unacked_pending,
+                        err_msg="Stale local bucket reconcile interrupted live close commit",
+                        name="live_stale_reconcile_corrupt",
+                        trigger_recovery=True,
+                    ):
+                        c_state.corrupt_commit_pending = False
+                else:
+                    self._corrupt_commit_pending = True
+                    self._bump_generation_and_cancel_live_tasks()
+                    if not self._spawn_corrupt_commit_task(
+                        unacked_pending,
+                        err_msg="Stale local bucket reconcile interrupted live close commit",
+                        name="live_stale_reconcile_corrupt",
+                        trigger_recovery=True,
+                    ):
+                        self._corrupt_commit_pending = False
                 return list(res.events)
             self._handle_stale_local_buckets(
                 event.contract_id,
@@ -5111,6 +6881,7 @@ class LiveFeedService:
                 now_utc=eff_now,
                 broadcast=True,
                 expected_gen=gen,
+                expected_contract_gen=c_gen,
             )
             if not overflowed:
                 for open_evt in open_events:
@@ -5123,9 +6894,17 @@ class LiveFeedService:
                             now_utc=eff_now,
                             broadcast=True,
                             expected_gen=gen,
+                            expected_contract_gen=c_gen,
                         )
         else:
-            queue_idle = not self._live_persist_queue and not self._live_persist_busy
+            use_per_contract = (
+                self._settings.per_contract_recovery_enabled and not self._global_recovery_active
+            )
+            queue_idle = (
+                (not c_state.persist_queue and not c_state.persist_busy)
+                if use_per_contract
+                else (not self._live_persist_queue and not self._live_persist_busy)
+            )
             for open_evt in open_events:
                 skey = (open_evt.contract_id, open_evt.live_mode, open_evt.timeframe)
                 if self._is_stream_held(skey):
@@ -5139,6 +6918,7 @@ class LiveFeedService:
                             now_utc=eff_now,
                             broadcast=False,
                             expected_gen=gen,
+                            expected_contract_gen=c_gen,
                         )
                 else:
                     self._enqueue_live_persist_events(
@@ -5146,34 +6926,66 @@ class LiveFeedService:
                         now_utc=eff_now,
                         broadcast=True,
                         expected_gen=gen,
+                        expected_contract_gen=c_gen,
                     )
         return list(res.events)
 
     async def _flush_live_persist_worker(self) -> None:
-        while (
-            self._live_persist_queue
-            or self._live_persist_busy
-            or (
-                self._live_persist_worker_task is not None
-                and not self._live_persist_worker_task.done()
-            )
-            or any(not t.done() for t in self._live_tick_tasks)
-            or any(not t.done() for t in self._corrupt_commit_tasks)
-        ):
-            if self._live_persist_queue and (
-                self._live_persist_worker_task is None
-                or self._live_persist_worker_task.done()
+        while True:
+            pending_contract_workers: list[asyncio.Task[None]] = []
+            for cid, c_state in list(self._contracts.items()):
+                if c_state.persist_queue and (
+                    c_state.persist_worker_task is None
+                    or c_state.persist_worker_task.done()
+                ):
+                    self._ensure_contract_persist_worker(cid)
+                if (
+                    c_state.persist_worker_task is not None
+                    and not c_state.persist_worker_task.done()
+                ):
+                    pending_contract_workers.append(c_state.persist_worker_task)
+            if self._global_live_persist_queue and (
+                self._global_live_persist_worker_task is None
+                or self._global_live_persist_worker_task.done()
             ):
                 self._ensure_live_persist_worker()
-            if (
-                self._live_persist_worker_task is not None
-                and not self._live_persist_worker_task.done()
-            ):
-                await asyncio.gather(self._live_persist_worker_task, return_exceptions=True)
-            elif any(not t.done() for t in self._live_tick_tasks):
-                await asyncio.gather(*tuple(self._live_tick_tasks), return_exceptions=True)
-            elif any(not t.done() for t in self._corrupt_commit_tasks):
-                await asyncio.gather(*tuple(self._corrupt_commit_tasks), return_exceptions=True)
+            pending_global_worker = (
+                self._global_live_persist_worker_task
+                if (
+                    self._global_live_persist_worker_task is not None
+                    and not self._global_live_persist_worker_task.done()
+                )
+                else None
+            )
+            pending_contract_tasks = [
+                t
+                for c_state in self._contracts.values()
+                for t in c_state.live_tick_tasks
+                if not t.done()
+            ]
+            pending_live_tasks = [t for t in self._live_tick_tasks if not t.done()]
+            pending_corrupt_tasks = [t for t in self._corrupt_commit_tasks if not t.done()]
+            any_busy = (
+                bool(self._global_live_persist_queue)
+                or self._global_live_persist_busy
+                or any(
+                    bool(c.persist_queue) or c.persist_busy
+                    for c in self._contracts.values()
+                )
+            )
+            if pending_contract_workers or pending_global_worker is not None:
+                tasks_to_wait: list[asyncio.Task[None]] = list(pending_contract_workers)
+                if pending_global_worker is not None:
+                    tasks_to_wait.append(pending_global_worker)
+                await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+            elif pending_contract_tasks:
+                await asyncio.gather(*pending_contract_tasks, return_exceptions=True)
+            elif pending_live_tasks:
+                await asyncio.gather(*pending_live_tasks, return_exceptions=True)
+            elif pending_corrupt_tasks:
+                await asyncio.gather(*pending_corrupt_tasks, return_exceptions=True)
+            elif any_busy:
+                await asyncio.sleep(0)
             else:
                 break
 
@@ -5181,9 +6993,15 @@ class LiveFeedService:
         """Await any in-flight recovery, closed-bar persistence, or quarantine tasks."""
         if self._recovery_task is not None and not self._recovery_task.done():
             await self._recovery_task
+        for c_state in list(self._contracts.values()):
+            if c_state.recovery_task is not None and not c_state.recovery_task.done():
+                await c_state.recovery_task
         await self._flush_live_persist_worker()
         if self._recovery_task is not None and not self._recovery_task.done():
             await self._recovery_task
+        for c_state in list(self._contracts.values()):
+            if c_state.recovery_task is not None and not c_state.recovery_task.done():
+                await c_state.recovery_task
         if not self._quarantine_queue.empty():
             self._ensure_quarantine_worker()
         if (
@@ -5198,10 +7016,15 @@ class LiveFeedService:
         *,
         now_utc: int | None = None,
         expected_gen: int | None = None,
+        expected_contract_gen: int | None = None,
         skip_timeframes: Collection[str] = (),
     ) -> None:
-        self._ensure_generation(expected_gen)
         c_state = self._validate_tracked_tick_identity(event)
+        self._ensure_generation(
+            expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
         if c_state is None:
             return
         root_sym = c_state.root_symbol or infer_root_symbol(c_state.contract_id)
@@ -5259,6 +7082,8 @@ class LiveFeedService:
             now_utc=eff_now,
             broadcast=True,
             expected_gen=expected_gen,
+            expected_contract_gen=expected_contract_gen,
+            c_state=c_state,
             reraise_abort=True,
         )
 
@@ -5315,6 +7140,7 @@ class LiveFeedService:
                 c_state.unresolved_gaps += 1
                 c_state.last_error = err_msg
                 c_state.state = "DEGRADED"
+                c_state.last_degraded_at_mono = self._mono_clock()
                 self._record_gap_bucket(c_state, bar_evt.timeframe, bar_evt.bar.time)
         if not marked_any and unique_closed:
             self._global_unresolved_gaps += 1
@@ -5353,7 +7179,20 @@ class LiveFeedService:
                         sql_err,
                     )
 
-        self._corrupt_commit_pending = True
+        use_scoped = (
+            self._settings.per_contract_recovery_enabled
+            and not self._global_recovery_active
+            and len(affected_cids) == 1
+            and "_start_recovery_task" not in self.__dict__
+            and next(iter(affected_cids)) in self._contracts
+        )
+        scoped_c_state = (
+            self._contracts[next(iter(affected_cids))] if use_scoped else None
+        )
+        if scoped_c_state is not None:
+            scoped_c_state.corrupt_commit_pending = True
+        else:
+            self._corrupt_commit_pending = True
         cancelled_exc: asyncio.CancelledError | None = None
         try:
             corrupt_task = asyncio.ensure_future(_commit_all_corrupted())
@@ -5364,7 +7203,10 @@ class LiveFeedService:
                     if cancelled_exc is None:
                         cancelled_exc = exc
         finally:
-            self._corrupt_commit_pending = False
+            if scoped_c_state is not None:
+                scoped_c_state.corrupt_commit_pending = False
+            else:
+                self._corrupt_commit_pending = False
 
         self._recompute_aggregate_state()
         self._mark_degraded_timestamp(prev_feed_state)
@@ -5372,7 +7214,14 @@ class LiveFeedService:
         if cancelled_exc is not None:
             raise cancelled_exc
         if trigger_recovery and not reraise_abort and not self._stopping:
-            if self._can_start_recovery_now():
+            if scoped_c_state is not None:
+                if self._can_start_contract_recovery_now(scoped_c_state):
+                    self._launch_contract_recovery(
+                        scoped_c_state, reason="closed_batch_failure"
+                    )
+                elif not already_fenced:
+                    self._bump_contract_generation_and_cancel_live_tasks(scoped_c_state)
+            elif self._can_start_recovery_now():
                 if not already_fenced:
                     self._bump_generation_and_cancel_live_tasks()
                 self._transition_all_contracts("RECOVERING")
@@ -5387,13 +7236,167 @@ class LiveFeedService:
         now_utc: int,
         broadcast: bool,
         expected_gen: int,
+        expected_contract_gen: int | None = None,
+        allow_recovery_owner: bool = False,
+    ) -> bool:
+        if not events:
+            return False
+        if self._settings.per_contract_recovery_enabled and not self._global_recovery_active:
+            by_contract: dict[str, list[AggregatedBarEvent]] = {}
+            for evt in events:
+                by_contract.setdefault(evt.contract_id, []).append(evt)
+            any_overflowed = False
+            for cid, c_events in by_contract.items():
+                c_state = self._contracts.get(cid)
+                if c_state is None:
+                    if self._enqueue_global_live_persist_events(
+                        c_events,
+                        now_utc=now_utc,
+                        broadcast=broadcast,
+                        expected_gen=expected_gen,
+                    ):
+                        any_overflowed = True
+                    continue
+                if not allow_recovery_owner and c_state.write_owner_mode != "LIVE":
+                    continue
+                if self._enqueue_contract_persist_events(
+                    c_state,
+                    c_events,
+                    now_utc=now_utc,
+                    broadcast=broadcast,
+                    expected_gen=expected_gen,
+                    expected_contract_gen=(
+                        c_state.generation
+                        if expected_contract_gen is None
+                        else expected_contract_gen
+                    ),
+                ):
+                    any_overflowed = True
+            return any_overflowed
+        return self._enqueue_global_live_persist_events(
+            events,
+            now_utc=now_utc,
+            broadcast=broadcast,
+            expected_gen=expected_gen,
+        )
+
+    def _enqueue_contract_persist_events(
+        self,
+        c_state: ContractFeedRuntime,
+        events: Sequence[AggregatedBarEvent],
+        *,
+        now_utc: int,
+        broadcast: bool,
+        expected_gen: int,
+        expected_contract_gen: int,
+    ) -> bool:
+        maxsize = max(1, self._settings.signalr_recovery_queue_maxsize)
+        closed_events = [evt for evt in events if evt.bar.is_closed]
+        open_events = [evt for evt in events if not evt.bar.is_closed]
+        if closed_events and len(c_state.persist_queue) + len(closed_events) > maxsize:
+            unacked_closed = self._collect_unacked_closed_bars(
+                closed_events, contract_id=c_state.contract_id
+            )
+            prev_feed_state = self._feed_state
+            self._queue_overflow_count += 1
+            c_state.corrupt_commit_pending = True
+            self._bump_contract_generation_and_cancel_live_tasks(c_state)
+            c_state.unresolved_gaps += len(unacked_closed) or 1
+            c_state.state = "DEGRADED"
+            c_state.last_degraded_at_mono = self._mono_clock()
+            for bar_evt in unacked_closed:
+                self._record_gap_bucket(c_state, bar_evt.timeframe, bar_evt.bar.time)
+                self._mark_overflow_bucket_gap(
+                    c_state,
+                    contract_id=bar_evt.contract_id,
+                    live_mode=bar_evt.live_mode,
+                    ts_hint=bar_evt.bar.time,
+                    eff_now=now_utc,
+                )
+            self._clear_stream_hold_state(c_state.contract_id, c_state.live_mode)
+            self._recompute_aggregate_state()
+            self._mark_degraded_timestamp(prev_feed_state)
+            self._broadcast_status()
+            if not self._spawn_corrupt_commit_task(
+                unacked_closed,
+                err_msg="Contract persist queue overflowed on closed bar batch",
+                name=f"live_persist_overflow_corrupt_{c_state.contract_id}",
+                trigger_recovery=True,
+            ):
+                c_state.corrupt_commit_pending = False
+                return True
+            return True
+
+        ordered_events = closed_events + open_events
+        for bar_evt in ordered_events:
+            skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
+            if not bar_evt.bar.is_closed:
+                if self._is_stream_held(skey):
+                    if broadcast:
+                        self._hold_successor_open(bar_evt)
+                    continue
+                existing_open = c_state.persist_pending_open.get(skey)
+                if existing_open is not None:
+                    existing_open.gen = expected_gen
+                    existing_open.contract_gen = expected_contract_gen
+                    existing_open.now_utc = now_utc
+                    existing_open.broadcast = existing_open.broadcast or broadcast
+                    existing_open.bar_evt = bar_evt
+                    continue
+            if len(c_state.persist_queue) >= maxsize:
+                prev_feed_state = self._feed_state
+                self._queue_overflow_count += 1
+                c_state.unresolved_gaps += 1
+                c_state.state = "DEGRADED"
+                c_state.last_degraded_at_mono = self._mono_clock()
+                self._mark_overflow_bucket_gap(
+                    c_state,
+                    contract_id=bar_evt.contract_id,
+                    live_mode=bar_evt.live_mode,
+                    ts_hint=bar_evt.bar.time,
+                    eff_now=now_utc,
+                )
+                self._recompute_aggregate_state()
+                self._mark_degraded_timestamp(prev_feed_state)
+                self._broadcast_status()
+                if self._broadcaster is not None:
+                    self._broadcaster.publish_resync_required(
+                        "live_queue_overflow",
+                        contract_id=bar_evt.contract_id,
+                    )
+                continue
+            item = _LivePersistItem(
+                gen=expected_gen,
+                contract_gen=expected_contract_gen,
+                now_utc=now_utc,
+                broadcast=broadcast,
+                bar_evt=bar_evt,
+            )
+            c_state.persist_queue.append(item)
+            if bar_evt.bar.is_closed:
+                self._pending_close_ack.setdefault(skey, set()).add(bar_evt.bar.time)
+                c_state.persist_pending_open.pop(skey, None)
+                self._live_pending_open.pop(skey, None)
+            else:
+                c_state.persist_pending_open[skey] = item
+                self._live_pending_open[skey] = item
+        self._ensure_contract_persist_worker(c_state.contract_id)
+        return False
+
+    def _enqueue_global_live_persist_events(
+        self,
+        events: Sequence[AggregatedBarEvent],
+        *,
+        now_utc: int,
+        broadcast: bool,
+        expected_gen: int,
     ) -> bool:
         maxsize = max(1, self._settings.signalr_recovery_queue_maxsize)
         # Keep closed bars contiguous ahead of provisional open bars so shared close-time batches
         # persist together (F-02: e.g. 405m before 135m evaluation).
         closed_events = [evt for evt in events if evt.bar.is_closed]
         open_events = [evt for evt in events if not evt.bar.is_closed]
-        if closed_events and len(self._live_persist_queue) + len(closed_events) > maxsize:
+        if closed_events and len(self._global_live_persist_queue) + len(closed_events) > maxsize:
             unacked_closed = self._collect_unacked_closed_bars(closed_events)
             prev_feed_state = self._feed_state
             self._queue_overflow_count += 1
@@ -5446,7 +7449,7 @@ class LiveFeedService:
                     existing_open.broadcast = existing_open.broadcast or broadcast
                     existing_open.bar_evt = bar_evt
                     continue
-            if len(self._live_persist_queue) >= maxsize:
+            if len(self._global_live_persist_queue) >= maxsize:
                 prev_feed_state = self._feed_state
                 self._queue_overflow_count += 1
                 c_state = self._contracts.get(bar_evt.contract_id)
@@ -5477,7 +7480,7 @@ class LiveFeedService:
                 broadcast=broadcast,
                 bar_evt=bar_evt,
             )
-            self._live_persist_queue.append(item)
+            self._global_live_persist_queue.append(item)
             if bar_evt.bar.is_closed:
                 self._pending_close_ack.setdefault(skey, set()).add(bar_evt.bar.time)
                 self._live_pending_open.pop(skey, None)
@@ -5486,15 +7489,96 @@ class LiveFeedService:
         self._ensure_live_persist_worker()
         return False
 
-    def _ensure_live_persist_worker(self) -> None:
-        if not self._live_persist_queue:
+    def _ensure_contract_persist_worker(self, cid: str) -> None:
+        c_state = self._contracts.get(cid)
+        if c_state is None or not c_state.persist_queue:
             return
-        if self._live_persist_worker_task is None or self._live_persist_worker_task.done():
+        if c_state.persist_worker_task is None or c_state.persist_worker_task.done():
+            task = asyncio.create_task(
+                self._contract_persist_worker_loop(cid),
+                name=f"live_feed_persist_worker_{cid}",
+            )
+            c_state.persist_worker_task = task
+            c_state.live_tick_tasks.add(task)
+            self._live_tick_tasks.add(task)
+            task.add_done_callback(lambda t, c=cid: self._on_contract_persist_task_done(c, t))
+
+    async def _contract_persist_worker_loop(self, cid: str) -> None:
+        with with_offload_class(PriorityClass.P0):
+            await self._contract_persist_worker_loop_impl(cid)
+
+    async def _contract_persist_worker_loop_impl(self, cid: str) -> None:
+        c_state = self._contracts.get(cid)
+        if c_state is None:
+            return
+        try:
+            while c_state.persist_queue:
+                item = c_state.persist_queue.popleft()
+                skey = (
+                    item.bar_evt.contract_id,
+                    item.bar_evt.live_mode,
+                    item.bar_evt.timeframe,
+                )
+                if c_state.persist_pending_open.get(skey) is item:
+                    c_state.persist_pending_open.pop(skey, None)
+                if self._live_pending_open.get(skey) is item:
+                    self._live_pending_open.pop(skey, None)
+                if (
+                    item.gen != self._generation
+                    or item.contract_gen != c_state.generation
+                    or c_state.active_owner_gen != item.contract_gen
+                ):
+                    continue
+                batch: list[AggregatedBarEvent] = [item.bar_evt]
+                if item.bar_evt.bar.is_closed:
+                    while c_state.persist_queue:
+                        nxt = c_state.persist_queue[0]
+                        if (
+                            nxt.bar_evt.bar.is_closed
+                            and nxt.gen == item.gen
+                            and nxt.contract_gen == item.contract_gen
+                            and nxt.now_utc == item.now_utc
+                            and nxt.broadcast == item.broadcast
+                        ):
+                            c_state.persist_queue.popleft()
+                            batch.append(nxt.bar_evt)
+                        else:
+                            break
+                gen_pair = (item.gen, item.contract_gen)
+                writer_id = f"persist:{cid}:{uuid.uuid4().hex}"
+                self._register_active_writer(c_state, gen_pair, writer_id)
+                c_state.persist_busy = True
+                c_state.in_flight_persist_batch = tuple(
+                    evt for evt in batch if evt.bar.is_closed
+                )
+                try:
+                    await self._safe_persist_and_signal_events(
+                        tuple(batch),
+                        now_utc=item.now_utc,
+                        broadcast=item.broadcast,
+                        expected_gen=item.gen,
+                        expected_contract_gen=item.contract_gen,
+                        c_state=c_state,
+                    )
+                finally:
+                    c_state.in_flight_persist_batch = ()
+                    c_state.persist_busy = False
+                    self._unregister_active_writer(c_state, gen_pair, writer_id)
+        except asyncio.CancelledError:
+            raise
+
+    def _ensure_live_persist_worker(self) -> None:
+        if not self._global_live_persist_queue:
+            return
+        if (
+            self._global_live_persist_worker_task is None
+            or self._global_live_persist_worker_task.done()
+        ):
             task = asyncio.create_task(
                 self._live_persist_worker_loop(),
                 name="live_feed_persist_worker",
             )
-            self._live_persist_worker_task = task
+            self._global_live_persist_worker_task = task
             self._live_tick_tasks.add(task)
             task.add_done_callback(self._on_live_task_done)
 
@@ -5504,8 +7588,8 @@ class LiveFeedService:
 
     async def _live_persist_worker_loop_impl(self) -> None:
         try:
-            while self._live_persist_queue:
-                item = self._live_persist_queue.popleft()
+            while self._global_live_persist_queue:
+                item = self._global_live_persist_queue.popleft()
                 skey = (
                     item.bar_evt.contract_id,
                     item.bar_evt.live_mode,
@@ -5517,20 +7601,20 @@ class LiveFeedService:
                     continue
                 batch: list[AggregatedBarEvent] = [item.bar_evt]
                 if item.bar_evt.bar.is_closed:
-                    while self._live_persist_queue:
-                        nxt = self._live_persist_queue[0]
+                    while self._global_live_persist_queue:
+                        nxt = self._global_live_persist_queue[0]
                         if (
                             nxt.bar_evt.bar.is_closed
                             and nxt.gen == item.gen
                             and nxt.now_utc == item.now_utc
                             and nxt.broadcast == item.broadcast
                         ):
-                            self._live_persist_queue.popleft()
+                            self._global_live_persist_queue.popleft()
                             batch.append(nxt.bar_evt)
                         else:
                             break
-                self._live_persist_busy = True
-                self._in_flight_persist_batch = tuple(
+                self._global_live_persist_busy = True
+                self._global_in_flight_persist_batch = tuple(
                     evt for evt in batch if evt.bar.is_closed
                 )
                 try:
@@ -5541,8 +7625,8 @@ class LiveFeedService:
                         expected_gen=item.gen,
                     )
                 finally:
-                    self._in_flight_persist_batch = ()
-                    self._live_persist_busy = False
+                    self._global_in_flight_persist_batch = ()
+                    self._global_live_persist_busy = False
         except asyncio.CancelledError:
             raise
 
@@ -5553,6 +7637,8 @@ class LiveFeedService:
         now_utc: int,
         broadcast: bool = True,
         expected_gen: int | None = None,
+        expected_contract_gen: int | None = None,
+        c_state: ContractFeedRuntime | None = None,
         reraise_abort: bool = False,
     ) -> None:
         acked_closed: set[tuple[str, bool, str, int]] = set()
@@ -5562,6 +7648,8 @@ class LiveFeedService:
                 now_utc=now_utc,
                 broadcast=broadcast,
                 expected_gen=expected_gen,
+                expected_contract_gen=expected_contract_gen,
+                c_state=c_state,
                 acked_closed_out=acked_closed,
             )
         except (asyncio.CancelledError, _StaleGenerationAbort):
@@ -5571,10 +7659,21 @@ class LiveFeedService:
         except Exception as exc:
             if expected_gen is not None and self._generation != expected_gen:
                 return
+            if (
+                c_state is not None
+                and expected_contract_gen is not None
+                and c_state.generation != expected_contract_gen
+            ):
+                return
             redacted_err = self._redact(str(exc) or type(exc).__name__)
+            source_queue = (
+                c_state.persist_queue
+                if c_state is not None
+                else self._global_live_persist_queue
+            )
             queued_closed = [
                 item.bar_evt
-                for item in self._live_persist_queue
+                for item in source_queue
                 if item.bar_evt.bar.is_closed
             ]
             unacked_closed = [
@@ -5590,8 +7689,11 @@ class LiveFeedService:
                 not in acked_closed
             ] + queued_closed
             if unacked_closed:
-                self._live_persist_queue.clear()
-                self._live_pending_open.clear()
+                source_queue.clear()
+                if c_state is not None:
+                    c_state.persist_pending_open.clear()
+                else:
+                    self._live_pending_open.clear()
                 try:
                     await self._handle_closed_batch_failure_or_overflow(
                         unacked_closed,
@@ -5609,12 +7711,13 @@ class LiveFeedService:
                 self._last_error = redacted_err
                 marked_any = False
                 for bar_evt in events:
-                    c_state = self._contracts.get(bar_evt.contract_id)
-                    if c_state is not None:
+                    ev_c_state = self._contracts.get(bar_evt.contract_id)
+                    if ev_c_state is not None:
                         marked_any = True
-                        c_state.unresolved_gaps += 1
-                        c_state.last_error = redacted_err
-                        c_state.state = "DEGRADED"
+                        ev_c_state.unresolved_gaps += 1
+                        ev_c_state.last_error = redacted_err
+                        ev_c_state.state = "DEGRADED"
+                        ev_c_state.last_degraded_at_mono = self._mono_clock()
                 if not marked_any:
                     self._global_unresolved_gaps += 1
                 self._recompute_aggregate_state()
@@ -5686,8 +7789,19 @@ class LiveFeedService:
         now_utc: int,
         broadcast: bool,
         expected_gen: int | None,
+        expected_contract_gen: int | None = None,
+        c_state: ContractFeedRuntime | None = None,
     ) -> AggregatedBarEvent | None:
-        self._ensure_generation(expected_gen)
+        ev_c_state = (
+            c_state if c_state is not None else self._contracts.get(bar_evt.contract_id)
+        )
+        self._ensure_generation(
+            expected_gen,
+            c_state=ev_c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
+        if self._parquet_mutations_blocked:
+            raise RuntimeError("Parquet mutations are blocked by startup integrity barrier")
         effective_evt = bar_evt
         key = StorageDatasetKey(
             "topstepx",
@@ -5700,20 +7814,52 @@ class LiveFeedService:
             bar_evt.timeframe,
             root_symbol=bar_evt.root_symbol,
         )
+        # Step 0 pre-mutation durable write-ahead journal (aborts before Parquet on failure).
+        journal_ids = await self._journal_merge_entries(
+            key,
+            [(bar_evt.bar.time, bar_end)],
+            root_symbol=bar_evt.root_symbol,
+        )
+        self._ensure_generation(
+            expected_gen,
+            c_state=ev_c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
         already_rest_confirmed = await self._sqlite.is_interval_complete(
             key, bar_evt.bar.time, bar_end
         )
-        self._ensure_generation(expected_gen)
+        self._ensure_generation(
+            expected_gen,
+            c_state=ev_c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
         superseded_by_rest = already_rest_confirmed
         if not superseded_by_rest:
-            upsert_res = await self._parquet.upsert_bars(
-                key,
-                [bar_evt.bar],
-                root_symbol=bar_evt.root_symbol,
-                now_utc=now_utc,
-                preserve_existing_closed=True,
+            fence_guard = self._make_write_fence_guard(
+                expected_gen=expected_gen,
+                c_state=ev_c_state,
+                expected_contract_gen=expected_contract_gen,
+                owner_gen=expected_contract_gen,
             )
-            self._ensure_generation(expected_gen)
+            guard_ctx = (
+                self._coordinator.active_fence_guard(fence_guard)
+                if self._coordinator is not None
+                else contextlib.nullcontext()
+            )
+            with guard_ctx:
+                upsert_res = await self._parquet.upsert_bars(
+                    key,
+                    [bar_evt.bar],
+                    root_symbol=bar_evt.root_symbol,
+                    now_utc=now_utc,
+                    preserve_existing_closed=True,
+                    fence_guard=fence_guard,
+                )
+            self._ensure_generation(
+                expected_gen,
+                c_state=ev_c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
             preserved = getattr(upsert_res, "preserved_existing_closed_times", ())
             if bar_evt.bar.time in preserved:
                 superseded_by_rest = True
@@ -5728,11 +7874,10 @@ class LiveFeedService:
             if resolved_evt is None:
                 return None
             effective_evt = resolved_evt
-        c_state = self._contracts.get(effective_evt.contract_id)
         blocked_by_gap = False
-        if c_state is not None:
-            gap_floor = c_state.unhealed_gap_starts.get(effective_evt.timeframe)
-            gap_1m = c_state.unhealed_gap_starts.get("1m")
+        if ev_c_state is not None:
+            gap_floor = ev_c_state.unhealed_gap_starts.get(effective_evt.timeframe)
+            gap_1m = ev_c_state.unhealed_gap_starts.get("1m")
             if gap_floor is not None and effective_evt.bar.time >= gap_floor:
                 blocked_by_gap = True
             elif (
@@ -5748,14 +7893,22 @@ class LiveFeedService:
                 blocked_by_gap = True
         if not blocked_by_gap:
             wm = await self._sqlite.upsert_watermark(key, effective_evt.bar.time)
-            self._ensure_generation(expected_gen)
-            if c_state is not None:
-                c_state.watermarks[effective_evt.timeframe] = wm.last_closed_bar_time
+            self._ensure_generation(
+                expected_gen,
+                c_state=ev_c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            if ev_c_state is not None:
+                ev_c_state.watermarks[effective_evt.timeframe] = wm.last_closed_bar_time
         if not superseded_by_rest:
             post_wm_complete = await self._sqlite.is_interval_complete(
                 key, bar_evt.bar.time, bar_end
             )
-            self._ensure_generation(expected_gen)
+            self._ensure_generation(
+                expected_gen,
+                c_state=ev_c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
             if post_wm_complete:
                 resolved_evt = await self._resolve_rest_authoritative_event(
                     key=key,
@@ -5775,7 +7928,11 @@ class LiveFeedService:
                     end_ts=bar_end,
                     include_provisional=False,
                 )
-                self._ensure_generation(expected_gen)
+                self._ensure_generation(
+                    expected_gen,
+                    c_state=ev_c_state,
+                    expected_contract_gen=expected_contract_gen,
+                )
                 stored_bar = next(
                     (
                         b
@@ -5793,6 +7950,7 @@ class LiveFeedService:
                         is_recovered_historical=False,
                         root_symbol=effective_evt.root_symbol,
                     )
+        await self._journal_retire_entries(journal_ids)
         return effective_evt
 
     async def _persist_and_signal_events(
@@ -5802,6 +7960,8 @@ class LiveFeedService:
         now_utc: int,
         broadcast: bool = True,
         expected_gen: int | None = None,
+        expected_contract_gen: int | None = None,
+        c_state: ContractFeedRuntime | None = None,
         acked_closed_out: set[tuple[str, bool, str, int]] | None = None,
     ) -> None:
         closed_by_close_time: dict[int, list[AggregatedBarEvent]] = {}
@@ -5842,6 +8002,8 @@ class LiveFeedService:
                     now_utc=now_utc,
                     broadcast=broadcast,
                     expected_gen=expected_gen,
+                    expected_contract_gen=expected_contract_gen,
+                    c_state=c_state,
                 )
                 if effective_evt is None:
                     raise _RestAuthoritativeBarMissingError(
@@ -6019,11 +8181,16 @@ class LiveFeedService:
             return
 
         # Only flush elapsed open bars for LIVE contracts; RECOVERING uses REST + buffered ticks.
-        if not self._corrupt_commit_pending:
+        if not self._global_corrupt_commit_pending and not self._global_recovery_active:
             for cid, c_state in list(self._contracts.items()):
-                if c_state.state != "LIVE":
+                if (
+                    c_state.state != "LIVE"
+                    or c_state.write_owner_mode != "LIVE"
+                    or c_state.corrupt_commit_pending
+                ):
                     continue
                 live_gen = self._generation
+                live_c_gen = c_state.generation
                 with self._forming_lock:
                     open_before = {
                         tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
@@ -6064,6 +8231,7 @@ class LiveFeedService:
                         now_utc=now_ts,
                         broadcast=True,
                         expected_gen=live_gen,
+                        expected_contract_gen=live_c_gen,
                     )
                     if not overflowed and not discarded_any:
                         for tf_name, promoted_bar in open_after_bars.items():
@@ -6143,6 +8311,25 @@ class LiveFeedService:
         cooldown_active = self._is_rate_limit_cooldown_active(now_mono)
 
         if (
+            self._settings.per_contract_recovery_enabled
+            and not self._global_recovery_active
+            and "_start_recovery_task" not in self.__dict__
+        ):
+            if self._hub.is_connected and not cooldown_active:
+                for c_state in list(self._contracts.values()):
+                    last_deg = (
+                        c_state.last_degraded_at_mono
+                        if c_state.last_degraded_at_mono is not None
+                        else self._last_degraded_at_mono
+                    )
+                    if (
+                        c_state.state == "DEGRADED"
+                        and (c_state.recovery_task is None or c_state.recovery_task.done())
+                        and last_deg is not None
+                        and (now_mono - last_deg) >= self._degraded_retry_interval_sec
+                    ):
+                        self._launch_contract_recovery(c_state, reason="watchdog_degraded_retry")
+        elif (
             self._feed_state == "DEGRADED"
             and self._hub.is_connected
             and (self._recovery_task is None or self._recovery_task.done())
@@ -6159,7 +8346,8 @@ class LiveFeedService:
             self._auth.is_connected
             and self._scanner_enabled
             and self._scanner_symbols
-            and self._feed_state != "RECOVERING"
+            and not self._global_recovery_active
+            and (self._settings.per_contract_recovery_enabled or self._feed_state != "RECOVERING")
             and not cooldown_active
         ):
             has_unready_scanner = (
@@ -6218,12 +8406,20 @@ class LiveFeedService:
         scanner_contracts_summary: dict[str, dict[str, Any]] = {}
         for cid, c in sorted(self._contracts.items()):
             is_scanner = self._scanner_enabled and cid in self._scanner_contracts
-            scanner_ready = is_scanner and c.state == "LIVE" and c.scanner_bootstrapped
+            scanner_ready = (
+                is_scanner
+                and c.state == "LIVE"
+                and c.scanner_bootstrapped
+                and self.is_contract_live_alerts_enabled(cid)
+            )
             contracts_summary[cid] = {
                 "contract_id": c.contract_id,
                 "live_mode": c.live_mode,
                 "root_symbol": c.root_symbol,
                 "state": c.state,
+                "generation": c.generation,
+                "local_overflowed": c.local_overflowed,
+                "write_owner_mode": c.write_owner_mode,
                 "watermarks": dict(c.watermarks),
                 "unresolved_gaps": c.unresolved_gaps,
                 "recovery_duration_ms": c.recovery_duration_ms,
@@ -6272,6 +8468,10 @@ class LiveFeedService:
         )
 
         return {
+            "boot_id": self._boot_id,
+            "status_seq": self._status_seq,
+            "hub_connected": bool(self._hub.is_connected),
+            "global_recovery_active": bool(self._global_recovery_active),
             "feed_state": self._feed_state,
             "last_event_age_sec": last_age,
             "recovery_duration_ms": self._recovery_duration_ms,

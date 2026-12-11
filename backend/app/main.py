@@ -273,6 +273,10 @@ def create_app(
             history_service=history_service,
             late_tick_grace_sec=resolved_settings.late_tick_grace_sec,
             arbiter=executor_arbiter,
+            coordinator=storage_coordinator,
+        )
+        parquet_store.set_mutation_blocked_provider(
+            lambda: live_feed_service.is_parquet_mutations_blocked
         )
         alert_service.set_on_scanner_toggled(live_feed_service.set_scanner_enabled)
         alert_service.set_live_alerts_check(
@@ -381,7 +385,9 @@ def create_app(
             await backtest_service.stop()
             executor_arbiter.begin_drain()
             drain_deadline = time.monotonic() + 5.0
-            live_stop_task = asyncio.create_task(live_feed_service.stop())
+            live_stop_task = asyncio.create_task(
+                live_feed_service.stop(write_clean_marker=False)
+            )
 
             def _swallow_late_live_stop_exc(done_task: asyncio.Task[Any]) -> None:
                 if not done_task.cancelled():
@@ -413,6 +419,7 @@ def create_app(
                 loop._default_executor = None  # allow loop reuse in tests
             if drain_res.status == "QUIESCED_CLEAN":
                 shared_executor.shutdown(wait=False, cancel_futures=False)
+                await live_feed_service.finalize_clean_shutdown_marker()
                 sqlite_store.close()
             else:
                 logger.error(

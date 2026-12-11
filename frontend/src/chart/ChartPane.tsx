@@ -1468,6 +1468,8 @@ export function ChartPane({
       ? wsClient.getLastFeedState()
       : (lastKnownFeedStateByClient.get(wsClient) ?? null),
   );
+  const wsClientRef = useRef(wsClient);
+  wsClientRef.current = wsClient;
   const countdownPrimitiveRef = useRef<BarCountdownPrimitive | null>(null);
   const countdownAttachedRef = useRef(false);
   const countdownControllerRef = useRef<PaneCountdownController>(new PaneCountdownController());
@@ -2345,19 +2347,35 @@ export function ChartPane({
         void useAgentStore
           .getState()
           .requestPaneIndicatorsRefresh(paneIdRef.current, { reason: "bar_close" });
-      } else if (
-        feedStateRef.current !== "DEGRADED" &&
-        feedStateRef.current !== "RECOVERING" &&
-        feedStateRef.current !== "DISCONNECTED"
-      ) {
-        const tableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
-        const hasIntrabar = paneIndicators.some((ind) => ind.confirmation_timing === "intrabar");
-        const hasVisibleMtf =
-          tableVisible && selectActiveTrendMagicTableIndicator(paneIndicators) !== null;
-        if (hasIntrabar || hasVisibleMtf) {
-          void useAgentStore
+      } else {
+        const effHealth =
+          useAgentStore
             .getState()
-            .requestPaneIndicatorsRefresh(paneIdRef.current, { reason: "forming_tick" });
+            .getEffectiveContractHealth(
+              resolvedContractIdRef.current || null,
+              paneLiveModeRef.current,
+            ) ??
+          (typeof wsClientRef.current.getEffectiveContractHealth === "function"
+            ? wsClientRef.current.getEffectiveContractHealth(
+                resolvedContractIdRef.current || null,
+                paneLiveModeRef.current,
+              )
+            : null) ??
+          feedStateRef.current;
+        if (
+          effHealth !== "DEGRADED" &&
+          effHealth !== "RECOVERING" &&
+          effHealth !== "DISCONNECTED"
+        ) {
+          const tableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
+          const hasIntrabar = paneIndicators.some((ind) => ind.confirmation_timing === "intrabar");
+          const hasVisibleMtf =
+            tableVisible && selectActiveTrendMagicTableIndicator(paneIndicators) !== null;
+          if (hasIntrabar || hasVisibleMtf) {
+            void useAgentStore
+              .getState()
+              .requestPaneIndicatorsRefresh(paneIdRef.current, { reason: "forming_tick" });
+          }
         }
       }
     }
@@ -4301,15 +4319,41 @@ export function ChartPane({
       typeof wsClient.getLastFeedState === "function"
         ? wsClient.getLastFeedState()
         : (lastKnownFeedStateByClient.get(wsClient) ?? null);
-    useAgentStore.getState().setLiveFeedState(feedStateRef.current);
+    const agentStore = useAgentStore.getState();
+    if (typeof wsClient.getConnectionState === "function") {
+      agentStore.setWsConnectionState(wsClient.getConnectionState());
+    }
+    const existingBootId =
+      typeof wsClient.getActiveBootId === "function" ? wsClient.getActiveBootId() : null;
+    if (existingBootId !== null && typeof wsClient.getContractsHealth === "function") {
+      const hubConn = wsClient.getHubConnected();
+      const globalRec = wsClient.getGlobalRecoveryActive();
+      agentStore.applyHealthSnapshot(
+        {
+          type: "feed_status",
+          boot_id: existingBootId,
+          status_seq: wsClient.getLastStatusSeq(),
+          ...(hubConn !== null ? { hub_connected: hubConn } : {}),
+          ...(globalRec !== null ? { global_recovery_active: globalRec } : {}),
+          ...(feedStateRef.current !== null ? { feed_state: feedStateRef.current } : {}),
+          contracts: wsClient.getContractsHealth(),
+        },
+        "ws",
+      );
+    } else {
+      agentStore.setLiveFeedState(feedStateRef.current);
+    }
     if (typeof wsClient.onFeedStatus !== "function") {
       return;
     }
     const removeFeedStatusListener = wsClient.onFeedStatus((msg) => {
+      const accepted = useAgentStore.getState().applyHealthSnapshot(msg, "ws");
+      if (!accepted) {
+        return;
+      }
       if (typeof msg.feed_state === "string") {
         feedStateRef.current = msg.feed_state;
         lastKnownFeedStateByClient.set(wsClient, msg.feed_state);
-        useAgentStore.getState().setLiveFeedState(msg.feed_state);
       }
     });
     return () => {
@@ -4324,6 +4368,7 @@ export function ChartPane({
       return;
     }
     return wsClient.onConnectionState((state) => {
+      useAgentStore.getState().setWsConnectionState(state);
       if (state === "connected") {
         const isReconnect = wasWsConnectedRef.current;
         wasWsConnectedRef.current = true;
@@ -5898,13 +5943,22 @@ export function ChartPane({
       if (!activeSubs.has(msgTf)) {
         return;
       }
-      if (
-        !msg.bar.is_closed &&
-        (feedStateRef.current === "DEGRADED" ||
-          feedStateRef.current === "RECOVERING" ||
-          feedStateRef.current === "DISCONNECTED")
-      ) {
-        return;
+      if (!msg.bar.is_closed) {
+        const effHealth =
+          useAgentStore
+            .getState()
+            .getEffectiveContractHealth(resolvedContractId, pane.live_mode) ??
+          (typeof wsClient.getEffectiveContractHealth === "function"
+            ? wsClient.getEffectiveContractHealth(resolvedContractId, pane.live_mode)
+            : null) ??
+          feedStateRef.current;
+        if (
+          effHealth === "DEGRADED" ||
+          effHealth === "RECOVERING" ||
+          effHealth === "DISCONNECTED"
+        ) {
+          return;
+        }
       }
       void useAgentStore.getState().requestPaneIndicatorsRefresh(pane.pane_id, {
         reason: msg.bar.is_closed ? "mtf_boundary" : "forming_tick",

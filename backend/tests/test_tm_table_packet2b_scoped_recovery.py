@@ -1,0 +1,863 @@
+"""Checkpoint 2B tests: cross-channel status, scoped recovery, writers, journal & dirty boot."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any, cast
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+
+from app.agent.context_service import ChartContextService, DataQualityError
+from app.config import Settings
+from app.engine.bar_aggregator import AggregatedBarEvent, BarAggregator
+from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
+from app.services.command_service import CommandService
+from app.services.live_feed_service import LiveFeedService
+from app.services.ws_broadcaster import WsBroadcaster
+from app.storage.parquet_store import ParquetStore
+from app.storage.publication import _StoragePublicationCoordinator
+from app.storage.sqlite_store import SqliteStore
+from app.topstep.auth import TopstepAuthService
+from app.topstep.signalr_hub import SignalRConnectedEvent, SignalRTickEvent
+
+_NY_TZ = ZoneInfo("America/New_York")
+CID_MES = "CON.F.US.MES.Z26"
+CID_MNQ = "CON.F.US.MNQ.Z26"
+
+
+def _et_ts(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=_NY_TZ).timestamp())
+
+
+class _ConnectedStubHub:
+    def __init__(self, contracts: list[str] | None = None) -> None:
+        self._connected = True
+        self.live_mode = False
+        self.contracts = list(contracts or [CID_MES, CID_MNQ])
+        self.hub_paused = False
+        self.pause_reason: str | None = None
+        self.transport_unverified = False
+        self.last_disconnect_code: str | None = None
+        self.cooldown_remaining_sec = 0.0
+        self.last_event_monotonic: float | None = None
+        self.connected_token_digest: str | None = None
+        self.has_pending_subscriptions = False
+        self.pending: set[str] = set()
+        self._on_event: Any = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def start(self) -> None:
+        self._connected = True
+
+    async def stop(self) -> None:
+        self._connected = False
+
+    async def update_contracts(self, contracts: list[str], *, live_mode: bool) -> None:
+        self.contracts = list(contracts)
+        self.live_mode = live_mode
+
+    def has_pending_subscription(self, cid: str) -> bool:
+        return cid in self.pending
+
+    async def trigger_reconnect(self) -> None:
+        return None
+
+
+def _make_auth_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"success": True, "token": "jwt-packet2b"})
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_snapshot_and_ws_emit_boot_id_monotonic_seq_and_contracts(
+    tmp_path: Path,
+) -> None:
+    """Contract: get_status_snapshot and WsBroadcaster emit boot_id, monotonic status_seq,
+    hub_connected, global_recovery_active, and per-contract metadata.
+
+    Defect caught: Missing boot_id/status_seq/hub_connected/global_recovery_active or
+    non-monotonic status_seq across status broadcasts.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    broadcaster = WsBroadcaster()
+    published_statuses: list[dict[str, Any]] = []
+    orig_pub = broadcaster.publish_feed_status
+
+    def _spy_status(payload: dict[str, Any]) -> None:
+        published_statuses.append(dict(payload))
+        orig_pub(payload)
+
+    cast(Any, broadcaster).publish_feed_status = _spy_status
+    hub = _ConnectedStubHub([CID_MES])
+
+    try:
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-2b-status")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                parquet,
+                sqlite,
+                broadcaster=broadcaster,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            snap1 = svc.get_status_snapshot()
+            assert snap1["boot_id"] == coord.boot_id
+            assert isinstance(snap1["status_seq"], int) and snap1["status_seq"] >= 1
+            assert snap1["hub_connected"] is True
+            assert snap1["global_recovery_active"] is False
+            mes_meta = snap1["contracts"][CID_MES]
+            assert mes_meta["write_owner_mode"] == "LIVE"
+            assert mes_meta["local_overflowed"] is False
+            assert mes_meta["generation"] == 0
+
+            svc.emit_status_snapshot()
+            svc.emit_status_snapshot()
+            seqs = [int(p["status_seq"]) for p in published_statuses[-2:]]
+            assert seqs[1] > seqs[0]
+            assert all(p["boot_id"] == coord.boot_id for p in published_statuses[-2:])
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_per_contract_recovery_isolates_mes_while_mnq_remains_live(
+    tmp_path: Path,
+) -> None:
+    """Contract: Scoped recovery for MES leaves healthy MNQ in LIVE with live alerts enabled
+    and closed-bar persistence intact while MES is fenced in RECOVERING -> DEGRADED.
+
+    Defect caught: Global generation bump or global feed_state='RECOVERING' suppressing
+    healthy MNQ live ticks/alerts during MES-only recovery.
+    """
+    t_1813 = _et_ts(2026, 11, 10, 18, 13, 0)
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+    t_1815 = _et_ts(2026, 11, 10, 18, 15, 0)
+    t_1816 = _et_ts(2026, 11, 10, 18, 16, 0)
+    clock_ref = [t_1814 + 50]
+
+    mes_entered = asyncio.Event()
+    release_mes = asyncio.Event()
+    fail_mes = [False]
+
+    class _ScopedRest:
+        async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+            cid = str(kw["contract_id"])
+            if cid == CID_MES:
+                mes_entered.set()
+                await asyncio.wait_for(release_mes.wait(), timeout=2.0)
+                if fail_mes[0]:
+                    raise RuntimeError("MES REST unavailable")
+            s_ts = int(kw["start_ts"])
+            e_ts = int(kw["end_ts"])
+            cutoff = clock_ref[0] - (clock_ref[0] % 60)
+            bars = [
+                {"t": ts, "o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0, "v": 2.0}
+                for ts in range(s_ts - (s_ts % 60), min(e_ts, cutoff), 60)
+            ]
+            return type("R", (), {"raw_bars": bars, "truncated": False, "provider_gap": False})()
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=0)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    hub = _ConnectedStubHub([CID_MNQ])
+    emitted: list[tuple[str, int, str | None]] = []
+
+    async def _on_sig(evt: AggregatedBarEvent, tag: str | None) -> None:
+        if evt.bar.is_closed:
+            emitted.append((evt.contract_id, evt.bar.time, tag))
+
+    try:
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-2b-iso")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _ScopedRest(),
+                parquet,
+                sqlite,
+                aggregator=BarAggregator(timeframes=("1m",), late_tick_grace_sec=0),
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                scanner_enabled=False,
+                on_bar_signal=_on_sig,
+                clock=lambda: clock_ref[0],
+                monotonic_clock=lambda: 100.0,
+            )
+            await svc.set_active_contracts([CID_MNQ], live_mode=False)
+            await svc.start()
+            svc.handle_hub_event(
+                SignalRConnectedEvent(
+                    live_mode=False,
+                    contracts=(CID_MNQ,),
+                    connected_monotonic=1.0,
+                )
+            )
+            await svc.flush_pending_tasks()
+            assert svc._contracts[CID_MNQ].state == "LIVE"
+            mnq_gen_before = svc._contracts[CID_MNQ].generation
+
+            # Dynamically subscribe MES -> scoped per-contract recovery ONLY.
+            sub_task = asyncio.create_task(svc.subscribe_ws_contract(CID_MES))
+            await asyncio.wait_for(mes_entered.wait(), timeout=2.0)
+
+            snap_mid = svc.get_status_snapshot()
+            assert snap_mid["global_recovery_active"] is False
+            assert snap_mid["contracts"][CID_MES]["state"] == "RECOVERING"
+            assert snap_mid["contracts"][CID_MNQ]["state"] == "LIVE"
+            assert snap_mid["contracts"][CID_MNQ]["generation"] == mnq_gen_before
+            assert svc.is_contract_live_alerts_enabled(CID_MNQ) is True
+            assert svc.is_contract_live_alerts_enabled(CID_MES) is False
+
+            # Live ticks on MNQ MUST close and emit untagged LIVE alert while MES recovers.
+            assert t_1813 < t_1814
+            clock_ref[0] = t_1815 + 20
+            svc.handle_hub_event(
+                SignalRTickEvent(CID_MNQ, False, t_1815 + 20, 20000.0, 1.0, "GatewayTrade", 2.0)
+            )
+            clock_ref[0] = t_1816 + 5
+            svc.handle_hub_event(
+                SignalRTickEvent(CID_MNQ, False, t_1816 + 5, 20010.0, 1.0, "GatewayTrade", 3.0)
+            )
+            await svc._flush_live_persist_worker()
+            assert (CID_MNQ, t_1815, None) in emitted
+
+            # Also verify MES failure degrades MES alone while MNQ remains LIVE.
+            fail_mes[0] = True
+            release_mes.set()
+            await asyncio.wait_for(sub_task, timeout=2.0)
+            await svc.flush_pending_tasks()
+            assert svc._contracts[CID_MES].state == "DEGRADED"
+            assert svc._contracts[CID_MNQ].state == "LIVE"
+            assert svc.is_contract_live_alerts_enabled(CID_MNQ) is True
+            assert svc.is_contract_live_alerts_enabled(CID_MES) is False
+
+            # Test queue overflow isolation on MES recovery_queue.
+            cast(Any, svc._settings).signalr_recovery_queue_maxsize = 1
+            c_mes = svc._contracts[CID_MES]
+            c_mes.recovery_queue = asyncio.Queue(maxsize=1)
+            c_mes.state = "RECOVERING"
+            svc.handle_hub_event(
+                SignalRTickEvent(CID_MES, False, t_1816, 5950.0, 1.0, "GatewayTrade", 4.0)
+            )
+            svc.handle_hub_event(
+                SignalRTickEvent(CID_MES, False, t_1816 + 1, 5951.0, 1.0, "GatewayTrade", 5.0)
+            )
+            assert c_mes.local_overflowed is True
+            assert svc._recovery_overflowed is False
+            assert svc.is_contract_live_alerts_enabled(CID_MNQ) is True
+            assert svc.is_contract_live_alerts_enabled(CID_MES) is False
+            await svc.stop()
+    finally:
+        release_mes.set()
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_active_writer_drain_timeout_global_takeover_and_age_gap_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract:
+    1) Drain-before-takeover timeout keeps write_owner_mode='DRAINING_OLD', state='DEGRADED',
+       last_error='persist_drain_timeout' without running recovery mutations.
+    2) Global recovery sets global_recovery_active=True, skips watchdog scanner refresh,
+       and clears global_recovery_active=False on finish.
+    3) Pinned age-based 1m PROVIDER_GAP rule releases end_ts <= closed_1m_end - 900s (non-truncated,
+       0 CORRUPTED) while keeping recent (< 900s) or truncated gaps DEGRADED.
+    """
+    t_now = _et_ts(2026, 11, 10, 18, 30, 0)
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)  # end=18:15 == 18:30 - 900s (qualifies!)
+    t_1815 = _et_ts(2026, 11, 10, 18, 15, 0)  # end=18:16 > 18:30 - 900s (too recent!)
+    clock_ref = [t_now]
+
+    class _GapRest:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.omit_ts: set[int] = set()
+            self.truncated = False
+
+        async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+            self.calls += 1
+            s_ts = int(kw["start_ts"])
+            e_ts = int(kw["end_ts"])
+            cutoff = clock_ref[0] - (clock_ref[0] % 60)
+            bars = [
+                {"t": ts, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 2.0}
+                for ts in range(s_ts - (s_ts % 60), min(e_ts, cutoff), 60)
+                if ts not in self.omit_ts
+            ]
+            return type(
+                "R",
+                (),
+                {"raw_bars": bars, "truncated": self.truncated, "provider_gap": False},
+            )()
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=0)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    hub = _ConnectedStubHub([CID_MES, CID_MNQ])
+    rest = _GapRest()
+
+    try:
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-2b-drain")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                persist_drain_timeout_sec=0.05,
+                scanner_enabled=True,
+                scanner_symbols=("MES",),
+                clock=lambda: clock_ref[0],
+            )
+            await svc.set_active_contracts([CID_MES, CID_MNQ], live_mode=False)
+            await svc.start()
+
+            # 1) Simulate stuck prior writer on MES -> drain timeout!
+            c_mes = svc._contracts[CID_MES]
+            c_mes.state = "LIVE"
+            svc._contracts[CID_MNQ].state = "LIVE"
+            svc._register_active_writer(c_mes, (svc._generation, c_mes.generation), "stuck-writer")
+            calls_before = rest.calls
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert rest.calls == calls_before
+            assert c_mes.write_owner_mode == "DRAINING_OLD"
+            assert c_mes.state == "DEGRADED"
+            assert c_mes.last_error == "persist_drain_timeout"
+            assert svc._contracts[CID_MNQ].state == "LIVE"
+            svc._unregister_active_writer(c_mes, (0, 0), "stuck-writer")
+            c_mes.write_owner_mode = "LIVE"
+
+            # 2) Global recovery flag blocks scanner refresh in run_watchdog_tick.
+            scanner_refreshes: list[bool] = []
+            monkeypatch.setattr(
+                svc,
+                "_start_scanner_refresh_task",
+                lambda **_kw: scanner_refreshes.append(True),
+            )
+            svc._global_recovery_active = True
+            await svc.run_watchdog_tick()
+            assert scanner_refreshes == []
+            svc._global_recovery_active = False
+
+            # 3) Pinned age-based 1m PROVIDER_GAP boundary test:
+            # First omit t_1815 (end_ts = 18:16 > 18:30 - 900s = 18:15) -> MUST stay DEGRADED.
+            rest.omit_ts = {t_1815}
+            await sqlite.upsert_watermark(
+                StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+                t_1814 - 60,
+            )
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert c_mes.state == "DEGRADED"
+
+            # Now heal t_1815 and instead omit t_1814 on MNQ (uncached; end_ts == 18:15 <= 18:15,
+            # not truncated) -> qualifies as PROVIDER_GAP and transitions to LIVE!
+            c_mnq = svc._contracts[CID_MNQ]
+            c_mnq.unhealed_gap_buckets.clear()
+            c_mnq.unhealed_gap_starts.clear()
+            rest.omit_ts = {t_1814}
+            rest.truncated = False
+            await sqlite.upsert_watermark(
+                StorageDatasetKey("topstepx", False, CID_MNQ, "1m"),
+                t_1814 - 60,
+                force=True,
+            )
+            await svc.trigger_contract_recovery(CID_MNQ, now_utc=t_now)
+            assert c_mnq.state == "LIVE"
+            cov = await sqlite.get_coverage_intervals(
+                StorageDatasetKey("topstepx", False, CID_MNQ, "1m")
+            )
+            assert any(iv.status == "PROVIDER_GAP" and iv.start_ts == t_1814 for iv in cov)
+
+            # Truncated gap NEVER qualifies as non-blocking.
+            c_mes.unhealed_gap_buckets.clear()
+            c_mes.unhealed_gap_starts.clear()
+            rest.truncated = True
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert c_mes.state == "DEGRADED"
+            await svc.stop()
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_close_intent_journal_selective_retirement_and_pre_mutation_abort(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Step 0 writes close_intent_journal.json BEFORE Parquet upsert, retires only
+    the acked entry_id (preserving concurrent entries), and aborts before Parquet when journal
+    write + SQLite CORRUPTED fallback fail -> storage_unhealthy=True.
+    """
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+    t_1815 = _et_ts(2026, 11, 10, 18, 15, 0)
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=0)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    hub = _ConnectedStubHub([CID_MES])
+
+    try:
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-2b-journal")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                clock=lambda: t_1815 + 10,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            c_mes = svc._contracts[CID_MES]
+            c_mes.state = "LIVE"
+            svc._feed_state = "LIVE"
+
+            # Pre-seed an unrelated concurrent journal entry (e.g. 5m bar or MNQ).
+            concurrent_key = StorageDatasetKey("topstepx", False, CID_MNQ, "1m")
+            concurrent_ids = await svc._journal_merge_entries(
+                concurrent_key, [(t_1814, t_1815)], root_symbol="MNQ"
+            )
+            assert len(concurrent_ids) == 1
+
+            # Intercept upsert_bars to confirm MES entry is ALREADY durable on disk during upsert!
+            orig_upsert = parquet.upsert_bars
+            seen_journal_during_upsert: list[dict[str, Any]] = []
+
+            async def _spy_upsert(key: StorageDatasetKey, bars: Any, **kw: Any) -> Any:
+                raw = json.loads(svc._journal_path.read_text(encoding="utf-8"))
+                seen_journal_during_upsert.append(raw["entries"])
+                return await orig_upsert(key, bars, **kw)
+
+            monkeypatch.setattr(parquet, "upsert_bars", _spy_upsert)
+
+            bar_1814 = OHLCVBar(t_1814, 100.0, 101.0, 99.0, 100.5, 5.0, is_closed=True)
+            await svc._persist_and_signal_events(
+                [AggregatedBarEvent(CID_MES, False, "1m", bar_1814, root_symbol="MES")],
+                now_utc=t_1815 + 10,
+                broadcast=False,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_mes.generation,
+                c_state=c_mes,
+            )
+            assert len(seen_journal_during_upsert) == 1
+            mes_eid = svc._journal_entry_id(
+                StorageDatasetKey("topstepx", False, CID_MES, "1m"), t_1814, t_1815
+            )
+            assert mes_eid in seen_journal_during_upsert[0]
+            assert concurrent_ids[0] in seen_journal_during_upsert[0]
+
+            # After commit, ONLY mes_eid was retired; concurrent MNQ entry remains!
+            after_json = json.loads(svc._journal_path.read_text(encoding="utf-8"))
+            assert mes_eid not in after_json["entries"]
+            assert concurrent_ids[0] in after_json["entries"]
+
+            # Now test Step 0 abort before Parquet + SQLite fallback failure -> storage_unhealthy!
+            upsert_calls_on_abort: list[int] = []
+
+            async def _forbidden_upsert(*_a: Any, **_kw: Any) -> Any:
+                upsert_calls_on_abort.append(1)
+                return None
+
+            monkeypatch.setattr(parquet, "upsert_bars", _forbidden_upsert)
+            monkeypatch.setattr(
+                svc,
+                "_journal_write_atomic_locked",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+            )
+
+            async def _fail_cov(*_a: Any, **_kw: Any) -> Any:
+                raise RuntimeError("sqlite I/O error")
+
+            monkeypatch.setattr(sqlite, "record_coverage", _fail_cov)
+
+            bar_1815 = OHLCVBar(t_1815, 100.5, 102.0, 100.0, 101.5, 5.0, is_closed=True)
+            await svc._safe_persist_and_signal_events(
+                [AggregatedBarEvent(CID_MES, False, "1m", bar_1815, root_symbol="MES")],
+                now_utc=t_1815 + 70,
+                broadcast=False,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_mes.generation,
+                c_state=c_mes,
+            )
+            assert upsert_calls_on_abort == []
+            assert svc._storage_unhealthy is True
+            assert svc.is_contract_live_alerts_enabled(CID_MES) is False
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict_stat_bypass", [False, True])
+async def test_dirty_startup_r8_r9_u_direct_union_u_omitted_and_coupled_retirement(
+    tmp_path: Path,
+    strict_stat_bypass: bool,
+) -> None:
+    """Contract (Traces R8-4A & R9-4):
+    - On dirty startup, only genuinely uncertain U = U_direct U U_omitted enters
+      startup_pending_fences (coverage_intervals retains qualified PROVIDER_GAP & COMPLETE).
+    - While fenced, ChartContextService fails closed with DataQualityError (both cached and
+      strict_stat_bypass=True) and live alerts are False ONLY for the fenced stream.
+    - Contradicted gap (prior PROVIDER_GAP overlapped by journal J1) enters U_direct and
+      resolves via Outcome 1 (authoritative bar), Outcome 2 (qualified absence + partial
+      Parquet delete), or remains strictly blocked on Outcome 3 (REST error / CORRUPTED).
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1801 = _et_ts(2026, 11, 10, 18, 1, 0)
+    t_1805 = _et_ts(2026, 11, 10, 18, 5, 0)
+    t_1806 = _et_ts(2026, 11, 10, 18, 6, 0)
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+    t_1815 = _et_ts(2026, 11, 10, 18, 15, 0)
+    t_1816 = _et_ts(2026, 11, 10, 18, 16, 0)
+    t_1832 = _et_ts(2026, 11, 10, 18, 32, 0)
+    startup_now = t_1832 + 10
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        agent_enabled=True,
+        agent_custom_code_enabled=True,
+        agent_cache_strict_stat_bypass=strict_stat_bypass,
+    )
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    key_mes = StorageDatasetKey("topstepx", True, CID_MES, "1m")
+    key_mnq = StorageDatasetKey("topstepx", True, CID_MNQ, "1m")
+
+    try:
+        # Seed MES (live=True):
+        # - Qualified PROVIDER_GAP [18:00, 18:01) (preserved intact!)
+        # - COMPLETE [18:01, 18:15)
+        # - Preexisting qualified PROVIDER_GAP [18:15, 18:16) CONTRADICTED by journal entry J1!
+        # - Partial unconfirmed Parquet bar at 18:15 + bars up to 18:14
+        # - Watermark at 18:14 (omitted tail [18:16, 18:32))
+        bars_mes = [
+            OHLCVBar(ts, 100.0, 101.0, 99.0, 100.5, 2.0, is_closed=True)
+            for ts in range(t_1801, t_1815, 60)
+        ] + [OHLCVBar(t_1815, 999.0, 999.0, 999.0, 999.0, 1.0, is_closed=True)]
+        await parquet.upsert_bars(key_mes, bars_mes, root_symbol="MES", now_utc=t_1815)
+        await sqlite.record_coverage(key_mes, t_1800, t_1801, status="PROVIDER_GAP")
+        await sqlite.record_coverage(key_mes, t_1801, t_1815, status="COMPLETE")
+        await sqlite.record_coverage(key_mes, t_1815, t_1816, status="PROVIDER_GAP")
+        await sqlite.upsert_watermark(key_mes, t_1814)
+
+        # Clean unrelated MNQ up to 18:32 so MNQ has empty U and remains clean/unblocked.
+        bars_mnq = [
+            OHLCVBar(ts, 200.0, 201.0, 199.0, 200.5, 2.0, is_closed=True)
+            for ts in range(t_1815, t_1832, 60)
+        ]
+        await parquet.upsert_bars(key_mnq, bars_mnq, root_symbol="MNQ", now_utc=t_1832)
+        await sqlite.record_coverage(key_mnq, t_1815, t_1832, status="COMPLETE")
+        await sqlite.upsert_watermark(key_mnq, t_1832 - 60)
+
+        # Write close_intent_journal entry J1 for [18:15, 18:16) on MES; marker absent!
+        j_path = Path(settings.data_dir) / "close_intent_journal.json"
+        j_path.parent.mkdir(parents=True, exist_ok=True)
+        j1_id = LiveFeedService._journal_entry_id(key_mes, t_1815, t_1816)
+        j_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": {
+                        j1_id: {
+                            "provider": "topstepx",
+                            "contract_id": CID_MES,
+                            "live_mode": True,
+                            "timeframe": "1m",
+                            "interval_start": t_1815,
+                            "interval_end": t_1816,
+                            "root_symbol": "MES",
+                            "created_at_utc": t_1815,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        class _R9Rest:
+            def __init__(self) -> None:
+                self.mode = "outcome3_error"
+
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                if self.mode == "outcome3_error":
+                    raise RuntimeError("REST timeout on 18:15")
+                omit = {t_1800, t_1815} if self.mode == "outcome2_absence" else {t_1800}
+                bars = [
+                    {"t": ts, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 2.0}
+                    for ts in range(s_ts - (s_ts % 60), min(e_ts, t_1832), 60)
+                    if ts not in omit
+                ]
+                return type(
+                    "R",
+                    (),
+                    {"raw_bars": bars, "truncated": False, "provider_gap": False},
+                )()
+
+        rest = _R9Rest()
+        hub = _ConnectedStubHub([CID_MES, CID_MNQ])
+        hub.live_mode = True
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-2b-dirty", live=True)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                clock=lambda: startup_now,
+            )
+            await svc.set_active_contracts([CID_MES, CID_MNQ], live_mode=True)
+            await svc.run_startup_integrity_barrier(now_utc=startup_now)
+
+            # Verify U = U_direct ([18:15, 18:16)) U U_omitted ([18:16, 18:32)),
+            # while [18:00, 18:01) PROVIDER_GAP & [18:01, 18:15) COMPLETE stay untouched!
+            fences_mes = await sqlite.get_startup_pending_fences(key=key_mes)
+            assert {(f.start_ts, f.end_ts) for f in fences_mes} == {
+                (t_1815, t_1816),
+                (t_1816, t_1832),
+            }
+            assert await sqlite.get_startup_pending_fences(key=key_mnq) == []
+            cov_before = await sqlite.get_coverage_intervals(key_mes)
+            assert any(iv.status == "PROVIDER_GAP" and iv.start_ts == t_1800 for iv in cov_before)
+            assert not any(iv.status == "CORRUPTED" for iv in cov_before)
+
+            # Fail-closed admission check in ChartContextService (both cached & strict_stat_bypass)!
+            ctx_svc = ChartContextService(
+                settings,
+                parquet_store=parquet,
+                sqlite_store=sqlite,
+                command_service=CommandService(sqlite),
+                coordinator=coord,
+            )
+            await ctx_svc.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "1m",
+                        "live_mode": True,
+                        "playback_mode": "live",
+                    },
+                    {
+                        "pane_id": "pane-2",
+                        "root_symbol": "MNQ",
+                        "contract_id": CID_MNQ,
+                        "timeframe": "1m",
+                        "live_mode": True,
+                        "playback_mode": "live",
+                    },
+                ],
+            )
+            rule_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-probe-mes",
+                "name": "Trend Magic Probe",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "mtf_timeframes": ["1m"],
+                    "show_mtf_table": True,
+                },
+            }
+            val_res = await ctx_svc.validate_indicator(
+                tier="rule_spec",
+                rule_spec=rule_spec,
+            )
+            with pytest.raises(DataQualityError):
+                await ctx_svc.run_indicator_preview(
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=rule_spec,
+                    spec_digest=val_res["spec_digest"],
+                )
+            with pytest.raises(DataQualityError):
+                await ctx_svc.list_indicators(pane_id="pane-1")
+            with pytest.raises(DataQualityError):
+                await ctx_svc.get_mtf_table(pane_id="pane-1")
+            # Unrelated clean MNQ remains readable!
+            mnq_ind = await ctx_svc.list_indicators(pane_id="pane-2")
+            assert mnq_ind["pane_id"] == "pane-2"
+
+            # Live alerts blocked for MES while MNQ is unfenced if LIVE!
+            svc._contracts[CID_MNQ].state = "LIVE"
+            assert svc.is_contract_live_alerts_enabled(CID_MES) is False
+            assert svc.is_contract_live_alerts_enabled(CID_MNQ) is True
+
+            # Outcome 3: REST fails -> fence & journal stay, MES remains DEGRADED & blocked.
+            rest.mode = "outcome3_error"
+            await svc.trigger_contract_recovery(CID_MES, now_utc=startup_now)
+            assert svc._contracts[CID_MES].state == "DEGRADED"
+            assert await sqlite.get_startup_pending_fences(key=key_mes)
+            assert svc._has_journal_entries_for_contract(CID_MES, True) is True
+
+            # Outcome 2: REST authoritatively confirms no bar for 18:15 (18:16 <= 18:32 - 900s)
+            # and returns 18:16..18:31 -> partial 18:15 bar deleted, J1 retired, fences empty, LIVE!
+            rest.mode = "outcome2_absence"
+            svc._contracts[CID_MES].unhealed_gap_buckets.clear()
+            svc._contracts[CID_MES].unhealed_gap_starts.clear()
+            await svc.trigger_contract_recovery(CID_MES, now_utc=startup_now)
+            assert svc._contracts[CID_MES].state == "LIVE"
+            assert await sqlite.get_startup_pending_fences(key=key_mes) == []
+            assert svc._has_journal_entries_for_contract(CID_MES, True) is False
+            partial_1815 = await parquet.read_bars(key_mes, start_ts=t_1815, end_ts=t_1815)
+            assert partial_1815 == []
+            # Indicators now succeed cleanly!
+            ind_ok = await ctx_svc.list_indicators(pane_id="pane-1")
+            assert ind_ok["pane_id"] == "pane-1"
+            prev_ok = await ctx_svc.run_indicator_preview(
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=rule_spec,
+                spec_digest=val_res["spec_digest"],
+            )
+            await ctx_svc.apply_indicator(
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=rule_spec,
+                spec_digest=val_res["spec_digest"],
+                preview_token=prev_ok["preview_token"],
+            )
+
+            # Control Case 2 (deliberate CORRUPTED [18:05, 18:06) stays blocked after heal):
+            await sqlite.record_coverage(key_mes, t_1805, t_1806, status="CORRUPTED")
+            with pytest.raises(DataQualityError):
+                await ctx_svc.list_indicators(pane_id="pane-1")
+            with pytest.raises(DataQualityError):
+                await ctx_svc.run_indicator_preview(
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=rule_spec,
+                    spec_digest=val_res["spec_digest"],
+                )
+            mtf_corrupt = await ctx_svc.get_mtf_table(pane_id="pane-1")
+            assert mtf_corrupt["status_by_indicator_id"].get("tm-probe-mes") != "ok"
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_clean_shutdown_marker_invalidation_failure_and_rollback_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract:
+    1) Clean shutdown writes clean_shutdown.marker; OSError on boot invalidation blocks Parquet
+       mutations and live alerts fail-closed.
+    2) per_contract_recovery_enabled=False restores global recovery fallback.
+    """
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        per_contract_recovery_enabled=False,
+    )
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    parquet.set_mutation_blocked_provider(lambda: False)
+
+    try:
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-2b-clean")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                parquet,
+                sqlite,
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+            )
+            parquet.set_mutation_blocked_provider(lambda: svc.is_parquet_mutations_blocked)
+            assert await svc.finalize_clean_shutdown_marker() is True
+            assert svc._clean_marker_path.exists()
+
+            # Simulate OSError when invalidating clean_shutdown.marker on next boot!
+            svc2 = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                parquet,
+                sqlite,
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+            )
+            parquet.set_mutation_blocked_provider(lambda: svc2.is_parquet_mutations_blocked)
+            orig_unlink = Path.unlink
+
+            def _fail_unlink(self_path: Path, missing_ok: bool = False) -> None:
+                if self_path.name == "clean_shutdown.marker":
+                    raise OSError("permission denied")
+                orig_unlink(self_path, missing_ok=missing_ok)
+
+            monkeypatch.setattr(Path, "unlink", _fail_unlink)
+            await svc2.run_startup_integrity_barrier()
+            assert svc2.is_parquet_mutations_blocked is True
+            await svc2.set_active_contracts([CID_MES], live_mode=False)
+            svc2._contracts[CID_MES].state = "LIVE"
+            svc2._feed_state = "LIVE"
+            assert svc2.is_contract_live_alerts_enabled(CID_MES) is False
+            t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+            with pytest.raises(RuntimeError, match="blocked"):
+                await parquet.upsert_bars(
+                    StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+                    [OHLCVBar(t_1814, 100.0, 101.0, 99.0, 100.5, 1.0, is_closed=True)],
+                    root_symbol="MES",
+                )
+    finally:
+        sqlite.close()

@@ -189,6 +189,7 @@ class Settings(BaseSettings):
     signalr_ping_interval_sec: float = Field(default=15.0, gt=0.0)
     signalr_heartbeat_timeout_sec: float = Field(default=45.0, gt=0.0)
     late_tick_grace_sec: int = Field(default=2, ge=0, le=30)
+    per_contract_recovery_enabled: bool = True
 
     ws_client_queue_maxsize: int = Field(default=64, ge=1, le=4096)
     ws_send_timeout_sec: float = Field(default=5.0, gt=0.0)

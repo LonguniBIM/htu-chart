@@ -1134,6 +1134,22 @@ class ChartContextService:
                 "durable quarantine write (R04 fail-closed)"
             )
 
+    async def _require_no_startup_pending_fences(
+        self,
+        contract_id: str | None,
+        live_mode: bool,
+    ) -> None:
+        if self._sqlite_store is None or not contract_id:
+            return
+        if await self._sqlite_store.has_startup_pending_fences(
+            live_mode=bool(live_mode),
+            contract_id=contract_id,
+        ):
+            raise DataQualityError(
+                f"Indicator evaluation refused: dirty-startup pending verification fence "
+                f"active for {contract_id} (live_mode={bool(live_mode)}) (R04 fail-closed)"
+            )
+
     def _workspace_lock(self, workspace_id: str) -> asyncio.Lock:
         lock = self._workspace_locks.get(workspace_id)
         if lock is None:
@@ -1629,17 +1645,31 @@ class ChartContextService:
                 result["next_corrupted_start_ts"] = None
             return result
         intervals: list[CoverageInterval] = await self._sqlite_store.get_coverage_intervals(key)
+        pending_fences = await self._sqlite_store.get_startup_pending_fences(key=key)
         if start_ts is not None and end_ts is not None:
             if half_open:
                 overlapping = [
                     iv for iv in intervals if iv.start_ts < end_ts and iv.end_ts > start_ts
                 ]
+                overlapping_fences = [
+                    pf
+                    for pf in pending_fences
+                    if pf.reason in ("unknown_floor", "unreadable_journal")
+                    or (pf.start_ts < end_ts and pf.end_ts > start_ts)
+                ]
             else:
                 overlapping = [
                     iv for iv in intervals if iv.start_ts <= end_ts and iv.end_ts >= start_ts
                 ]
+                overlapping_fences = [
+                    pf
+                    for pf in pending_fences
+                    if pf.reason in ("unknown_floor", "unreadable_journal")
+                    or (pf.start_ts <= end_ts and pf.end_ts >= start_ts)
+                ]
         else:
             overlapping = intervals
+            overlapping_fences = pending_fences
         next_corrupted_start_ts: int | None = None
         if include_next_corrupted_start and end_ts is not None:
             future_starts = [
@@ -1649,20 +1679,30 @@ class ChartContextService:
                 and (iv.start_ts >= end_ts if half_open else iv.start_ts > end_ts)
                 and (start_ts is None or iv.end_ts > start_ts)
             ]
+            future_starts.extend(
+                pf.start_ts
+                for pf in pending_fences
+                if (pf.start_ts >= end_ts if half_open else pf.start_ts > end_ts)
+                and (start_ts is None or pf.end_ts > start_ts)
+            )
             if future_starts:
                 next_corrupted_start_ts = min(future_starts)
         truncated = any(iv.truncated for iv in overlapping)
         provider_gap = any(iv.provider_gap for iv in overlapping)
         quarantined_count = sum(iv.quarantined_count for iv in overlapping)
-        has_corrupted = any(
+        has_corrupted = bool(overlapping_fences) or any(
             iv.status == "CORRUPTED" or iv.quarantined_count > 0 for iv in overlapping
         )
-        all_clean = bool(overlapping) and all(
-            iv.status == "COMPLETE"
-            and not iv.truncated
-            and not iv.provider_gap
-            and iv.quarantined_count == 0
-            for iv in overlapping
+        all_clean = (
+            not overlapping_fences
+            and bool(overlapping)
+            and all(
+                iv.status == "COMPLETE"
+                and not iv.truncated
+                and not iv.provider_gap
+                and iv.quarantined_count == 0
+                for iv in overlapping
+            )
         )
         if start_ts is None or end_ts is None or not all_clean:
             is_complete = False
@@ -1738,9 +1778,15 @@ class ChartContextService:
             root_symbol=root_symbol,
         )
 
+        if pane_contract_id is not None:
+            await self._require_no_startup_pending_fences(pane_contract_id, pane_live_mode)
         for rec in records:
             if not self._indicator_scope_matches(rec.scope_key, pane_scope_probe):
                 continue
+            if pane_contract_id is None and rec.resolved_contract_id is not None:
+                await self._require_no_startup_pending_fences(
+                    rec.resolved_contract_id, pane_live_mode
+                )
             outputs: dict[str, Any]
             eval_cursor: int | None = None
             if rec.tier == "rule_spec" and rec.rule_spec is not None:
@@ -3610,11 +3656,14 @@ class ChartContextService:
         if self._sqlite_store is None:
             return []
         cov_rows = await self._sqlite_store.get_coverage_intervals(key)
-        return [
+        fences = await self._sqlite_store.get_startup_pending_fences(key=key)
+        defective = [
             (cov.start_ts, cov.end_ts)
             for cov in cov_rows
             if cov.status == "CORRUPTED" or cov.quarantined_count > 0
         ]
+        defective.extend((pf.start_ts, pf.end_ts) for pf in fences)
+        return defective
 
     @staticmethod
     def _bar_overlaps_intervals(
@@ -4721,6 +4770,9 @@ class ChartContextService:
                 f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id "
                 "for indicator preview"
             )
+        await self._require_no_startup_pending_fences(
+            eff_contract, bool(pane_snapshot["live_mode"])
+        )
 
         if tier == "rule_spec":
             if parsed is None:
@@ -4888,6 +4940,9 @@ class ChartContextService:
             raise ValueError(
                 f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id for apply_indicator"
             )
+        await self._require_no_startup_pending_fences(
+            eff_contract, bool(pane_snapshot["live_mode"])
+        )
 
         raw_ind_id = (
             indicator_id
@@ -5446,6 +5501,9 @@ class ChartContextService:
                         )
                     )
                     self._require_healthy_storage()
+                    await self._require_no_startup_pending_fences(
+                        eff_cid, bool(pane_snapshot["live_mode"])
+                    )
                     snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
                         relevant_keys,
                         pre_storage,
@@ -5508,7 +5566,8 @@ class ChartContextService:
 
         async with self._workspace_lock(norm_ws):
             ws = await self._ensure_workspace(norm_ws)
-            pane, _, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane, eff_cid_entry, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane_live_entry = bool(pane.live_mode)
             sf_key = (
                 norm_ws,
                 pane.pane_id,
@@ -5519,6 +5578,7 @@ class ChartContextService:
                 show_closed_bt7h,
                 bool(include_mtf_table),
             )
+        await self._require_no_startup_pending_fences(eff_cid_entry, pane_live_entry)
 
         entry = self._forming_indicators_inflight.get(sf_key)
         if entry is None or entry.cancelled or entry.task.done():
@@ -5547,6 +5607,7 @@ class ChartContextService:
         try:
             res = await asyncio.shield(entry.task)
             self._require_healthy_storage()
+            await self._require_no_startup_pending_fences(eff_cid_entry, pane_live_entry)
             return res
         finally:
             entry.waiters -= 1
@@ -5699,6 +5760,9 @@ class ChartContextService:
                         )
                     )
                     self._require_healthy_storage()
+                    await self._require_no_startup_pending_fences(
+                        eff_cid, bool(pane_snapshot["live_mode"])
+                    )
                     snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
                         relevant_keys,
                         pre_storage,
@@ -5782,9 +5846,15 @@ class ChartContextService:
             TrendMagicMtfTimeframeInput,
         ] = {}
         result: list[dict[str, Any]] = []
+        if pane_contract_id is not None:
+            await self._require_no_startup_pending_fences(pane_contract_id, pane_live_mode)
         for rec in records:
             if not self._indicator_scope_matches(rec.scope_key, pane_scope_probe):
                 continue
+            if pane_contract_id is None and rec.resolved_contract_id is not None:
+                await self._require_no_startup_pending_fences(
+                    rec.resolved_contract_id, pane_live_mode
+                )
             if rec.tier != "rule_spec" or rec.rule_spec is None:
                 continue
             rule = rec.rule_spec.detection_rule
@@ -5877,7 +5947,8 @@ class ChartContextService:
                     ws.context_revision,
                     expected_context_revision,
                 )
-            pane, _, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane, eff_cid_mtf, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+            pane_live_mtf = bool(pane.live_mode)
             sf_key = (
                 norm_ws,
                 pane.pane_id,
@@ -5888,6 +5959,7 @@ class ChartContextService:
                 expected_context_revision,
                 clean_indicator_ids,
             )
+        await self._require_no_startup_pending_fences(eff_cid_mtf, pane_live_mtf)
 
         entry = self._mtf_table_inflight.get(sf_key)
         if entry is None or entry.cancelled or entry.task.done():
@@ -5915,6 +5987,7 @@ class ChartContextService:
         try:
             res = await asyncio.shield(entry.task)
             self._require_healthy_storage()
+            await self._require_no_startup_pending_fences(eff_cid_mtf, pane_live_mtf)
             return res
         finally:
             entry.waiters -= 1

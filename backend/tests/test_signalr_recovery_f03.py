@@ -3442,7 +3442,7 @@ async def test_f03_dynamic_subscribe_non_live_and_buffered_while_ack_pending(
             )
         return httpx.Response(404)
 
-    settings = Settings(data_dir=tmp_path / "data")
+    settings = Settings(data_dir=tmp_path / "data", per_contract_recovery_enabled=False)
     sqlite_store = SqliteStore(tmp_path / "meta.db")
     sqlite_store.initialize()
     try:
@@ -8277,7 +8277,11 @@ async def test_f03_late_tick_auto_recovery_fences_generation_and_other_contracts
     _generation or transitioning other LIVE contracts to RECOVERING, leaving live ticks on
     contract B to spawn uncancelled persistence tasks that overwrite REST HTF bars.
     """
-    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        per_contract_recovery_enabled=False,
+    )
     sqlite = SqliteStore(tmp_path / "meta.db")
     sqlite.initialize()
     parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite)

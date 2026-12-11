@@ -1346,13 +1346,14 @@ async def test_p1_03_p2_01_overflow_marks_inflight_queued_and_incoming_corrupted
                 assert resync_reasons == []
 
                 await asyncio.wait_for(sql_entered.wait(), timeout=2.0)
-                # Tick arriving while CORRUPTED commit is pending MUST fence into _recovery_queue.
+                # Tick arriving while CORRUPTED commit is pending MUST fence into recovery queue.
                 svc.handle_hub_event(
                     SignalRTickEvent(
                         CID_MES, False, t_1815 + 5, 5999.0, 1.0, "GatewayTrade", 100.0
                     )
                 )
-                assert svc._recovery_queue.qsize() == 1
+                mes_rqueue = svc._contracts[CID_MES].recovery_queue
+                assert mes_rqueue is not None and mes_rqueue.qsize() == 1
                 assert svc._aggregator.get_open_bar(CID_MES, False, "1m") is None
 
                 release_upsert.set()

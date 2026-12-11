@@ -192,6 +192,7 @@ class ParquetStore:
         sqlite_store: SqliteStore | None = None,
         coordinator: _StoragePublicationCoordinator | None = None,
         arbiter: _SharedExecutorArbiter | None = None,
+        mutation_blocked_provider: Callable[[], bool] | None = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._parquet_root = (self._data_dir / "parquet").resolve()
@@ -202,10 +203,22 @@ class ParquetStore:
             or _StoragePublicationCoordinator()
         )
         self._arbiter = arbiter
+        self._mutation_blocked_provider = mutation_blocked_provider
         self._locks: dict[str, asyncio.Lock] = {}
         self._thread_locks: dict[str, threading.RLock] = {}
         self._active_replaced_flag_by_key: dict[str, list[bool]] = {}
         self._locks_guard = threading.Lock()
+
+    def set_mutation_blocked_provider(self, provider: Callable[[], bool] | None) -> None:
+        """Configure a predicate blocking Parquet mutations when storage fence is unsafe."""
+        self._mutation_blocked_provider = provider
+
+    def _require_mutations_allowed(self) -> None:
+        if self._mutation_blocked_provider is not None and self._mutation_blocked_provider():
+            raise RuntimeError(
+                "Parquet mutations blocked: storage is unhealthy or clean-shutdown marker "
+                "invalidation failed"
+            )
 
     def _path_lock_key(self, key: StorageDatasetKey) -> str:
         return os.path.normcase(str(self.resolve_path(key)))
@@ -459,6 +472,7 @@ class ParquetStore:
         fence_guard: Callable[[], bool] | None = None,
     ) -> UpsertResult:
         """Validate, merge with provisional-bar precedence, and atomically persist bars."""
+        self._require_mutations_allowed()
         normalize_timeframe(key.timeframe)
         validate_root_symbol(key.contract_id, root_symbol)
         target = self.resolve_path(key)
@@ -596,6 +610,159 @@ class ParquetStore:
             last_closed_bar_time=last_closed,
             preserved_existing_closed_times=preserved,
         )
+
+    def _delete_bars_in_ranges_sync(
+        self,
+        target: Path,
+        key: StorageDatasetKey,
+        ranges: Sequence[tuple[int, int]],
+        root_symbol: str | None,
+        *,
+        replaced_flag: list[bool] | None = None,
+        fence_guard: Callable[[], bool] | None = None,
+    ) -> tuple[int, int, int | None, int | None, int | None, str | None]:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._get_thread_lock(key):
+            if not target.exists():
+                eff_root = validate_root_symbol(key.contract_id, root_symbol)
+                return 0, 0, None, None, None, eff_root
+            existing_df, existing_root = self._read_table_sync(target, key)
+            eff_root = validate_root_symbol(
+                key.contract_id,
+                root_symbol,
+                stored_root_symbol=existing_root,
+            )
+            if existing_df.is_empty():
+                return 0, 0, None, None, None, eff_root
+            keep_expr = pl.lit(True)
+            for s_ts, e_ts in ranges:
+                if e_ts > s_ts:
+                    keep_expr = keep_expr & ~((pl.col("time") >= s_ts) & (pl.col("time") < e_ts))
+            filtered = existing_df.filter(keep_expr).sort("time")
+            deleted_count = existing_df.height - filtered.height
+            if deleted_count <= 0:
+                min_t = int(existing_df["time"].min())
+                max_t = int(existing_df["time"].max())
+                closed_df = existing_df.filter(pl.col("is_closed"))
+                last_closed = int(closed_df["time"].max()) if not closed_df.is_empty() else None
+                return 0, existing_df.height, min_t, max_t, last_closed, eff_root
+
+            arrow_table = filtered.to_arrow().cast(PARQUET_ARROW_SCHEMA)
+            metadata = {
+                b"topstep_provider": key.provider.encode("utf-8"),
+                b"topstep_live_mode": key.mode_label.encode("utf-8"),
+                b"topstep_contract_id": key.contract_id.encode("utf-8"),
+                b"topstep_timeframe": key.timeframe.encode("utf-8"),
+                b"topstep_root_symbol": (eff_root or "").encode("utf-8"),
+            }
+            arrow_table = arrow_table.replace_schema_metadata(metadata)
+            tmp_file = tempfile.NamedTemporaryFile(
+                dir=target.parent,
+                prefix=f".{target.stem}.",
+                suffix=".tmp",
+                delete=False,
+            )
+            tmp_path = Path(tmp_file.name)
+            tmp_file.close()
+            try:
+                if fence_guard is not None and not fence_guard():
+                    return 0, existing_df.height, None, None, None, eff_root
+                pq.write_table(arrow_table, tmp_path, compression="zstd")
+                _atomic_replace_with_retry(tmp_path, target)
+                if replaced_flag is not None:
+                    replaced_flag.append(True)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+            min_t = int(filtered["time"].min()) if not filtered.is_empty() else None
+            max_t = int(filtered["time"].max()) if not filtered.is_empty() else None
+            closed_df = filtered.filter(pl.col("is_closed"))
+            last_closed = int(closed_df["time"].max()) if not closed_df.is_empty() else None
+            return deleted_count, filtered.height, min_t, max_t, last_closed, eff_root
+
+    async def delete_bars_in_ranges(
+        self,
+        key: StorageDatasetKey,
+        ranges: Sequence[tuple[int, int]],
+        *,
+        root_symbol: str | None = None,
+        _quality_lock_held: bool = False,
+        fence_guard: Callable[[], bool] | None = None,
+    ) -> int:
+        """Remove unconfirmed local Parquet rows whose timestamps fall in [start, end)."""
+        self._require_mutations_allowed()
+        clean_ranges = [(int(s), int(e)) for s, e in ranges if int(e) > int(s)]
+        if not clean_ranges:
+            return 0
+        normalize_timeframe(key.timeframe)
+        validate_root_symbol(key.contract_id, root_symbol)
+        target = self.resolve_path(key)
+        min_touched_ts = min(s for s, _ in clean_ranges)
+        eff_fence_guard = (
+            fence_guard
+            if fence_guard is not None
+            else (
+                self._coordinator.get_active_fence_guard()
+                if self._coordinator is not None
+                else None
+            )
+        )
+
+        async def _work() -> int:
+            coord = self._coordinator
+            replaced_flag: list[bool] = []
+            if coord is not None:
+                coord.begin_write(key, min_ts=min_touched_ts)
+            try:
+                (
+                    deleted_count,
+                    remaining_rows,
+                    min_t,
+                    max_t,
+                    last_closed,
+                    eff_root,
+                ) = await run_in_arbiter(
+                    self._delete_bars_in_ranges_sync,
+                    target,
+                    key,
+                    clean_ranges,
+                    root_symbol,
+                    replaced_flag=replaced_flag,
+                    fence_guard=eff_fence_guard,
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P0,
+                )
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=bool(replaced_flag),
+                        min_ts=min_touched_ts,
+                    )
+            if deleted_count > 0 and self._sqlite_store is not None and target.exists():
+                await self._sqlite_store.upsert_dataset_metadata(
+                    key,
+                    root_symbol=eff_root,
+                    parquet_rel_path=key.relative_parquet_path().as_posix(),
+                    row_count=remaining_rows,
+                    min_bar_time=min_t,
+                    max_bar_time=max_t,
+                    last_closed_bar_time=last_closed,
+                )
+            return deleted_count
+
+        if (
+            not _quality_lock_held
+            and self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        return await self._run_locked(key, _work)
 
     def _read_bars_sync(
         self,

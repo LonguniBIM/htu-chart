@@ -389,10 +389,31 @@ export interface ResumeFeedResponse {
   pause_reason: string | null;
 }
 
+export interface ContractHealthSnapshot {
+  contract_id: string;
+  live_mode: boolean;
+  root_symbol?: string | null | undefined;
+  state: string;
+  generation?: number | undefined;
+  local_overflowed?: boolean | undefined;
+  write_owner_mode?: string | undefined;
+  watermarks?: Record<string, number> | undefined;
+  unresolved_gaps?: number | undefined;
+  recovery_duration_ms?: number | null | undefined;
+  last_error?: string | null | undefined;
+  is_scanner?: boolean | undefined;
+  scanner_ready?: boolean | undefined;
+  last_135m_close_utc?: number | null | undefined;
+}
+
 export interface StatusResponse {
   connected?: boolean;
   live?: boolean;
-  feed_state?: string;
+  boot_id?: string | undefined;
+  status_seq?: number | undefined;
+  hub_connected?: boolean | undefined;
+  global_recovery_active?: boolean | undefined;
+  feed_state?: string | undefined;
   hub_paused?: boolean | undefined;
   pause_reason?: string | null | undefined;
   provider_restriction_uncertain?: boolean | undefined;
@@ -401,6 +422,7 @@ export interface StatusResponse {
   key_age_days?: number | null;
   key_rotation_days?: number;
   key_rotation_due?: boolean;
+  contracts?: Record<string, ContractHealthSnapshot> | undefined;
   scanner?: ScannerStatusSnapshot | undefined;
   alerts?: AlertsStatusSnapshot | undefined;
   agent?: AgentStatusSnapshot | undefined;
@@ -420,12 +442,17 @@ export interface WsBarUpdateMessage {
 
 export interface WsFeedStatusMessage {
   type: "feed_status";
-  feed_state?: string;
+  boot_id?: string | undefined;
+  status_seq?: number | undefined;
+  hub_connected?: boolean | undefined;
+  global_recovery_active?: boolean | undefined;
+  feed_state?: string | undefined;
   hub_paused?: boolean | undefined;
   pause_reason?: string | null | undefined;
   provider_restriction_uncertain?: boolean | undefined;
   transport_unverified?: boolean | undefined;
   cooldown_remaining_sec?: number | undefined;
+  contracts?: Record<string, ContractHealthSnapshot> | undefined;
   scanner?: ScannerStatusSnapshot;
   [key: string]: unknown;
 }

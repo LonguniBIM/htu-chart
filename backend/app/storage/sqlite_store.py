@@ -165,6 +165,7 @@ class CoverageInterval:
     truncated: bool
     provider_gap: bool
     updated_at_utc: int
+    repair_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,21 @@ class FeedWatermark:
     timeframe: str
     last_closed_bar_time: int
     updated_at_utc: int
+
+
+@dataclass(frozen=True)
+class StartupPendingFence:
+    """Persistent dirty-startup pending verification fence orthogonal to coverage_intervals."""
+
+    id: int
+    provider: str
+    live_mode: bool
+    contract_id: str
+    timeframe: str
+    start_ts: int
+    end_ts: int
+    reason: str
+    created_at_utc: int
 
 
 @dataclass(frozen=True)
@@ -1215,6 +1231,23 @@ class SqliteStore:
                     PRIMARY KEY (provider, live_mode, contract_id, timeframe)
                 );
 
+                CREATE TABLE IF NOT EXISTS startup_pending_fences (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    live_mode INTEGER NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    start_ts INTEGER NOT NULL,
+                    end_ts INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_startup_pending_fences_key
+                    ON startup_pending_fences (
+                        provider, live_mode, contract_id, timeframe, start_ts
+                    );
+
                 CREATE TABLE IF NOT EXISTS alert_outbox (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     strategy_id TEXT NOT NULL,
@@ -1504,6 +1537,71 @@ class SqliteStore:
         return await run_in_arbiter(
             self._get_dataset_metadata_sync,
             key,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def _list_dataset_metadata_sync(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT provider, live_mode, contract_id, timeframe, root_symbol,
+                       parquet_rel_path, row_count, min_bar_time, max_bar_time,
+                       last_closed_bar_time, updated_at_utc
+                FROM datasets
+                ORDER BY provider ASC, live_mode ASC, contract_id ASC, timeframe ASC
+                """
+            ).fetchall()
+            return [
+                {
+                    "provider": str(row["provider"]),
+                    "live_mode": bool(row["live_mode"]),
+                    "contract_id": str(row["contract_id"]),
+                    "timeframe": str(row["timeframe"]),
+                    "root_symbol": row["root_symbol"],
+                    "parquet_rel_path": str(row["parquet_rel_path"]),
+                    "row_count": int(row["row_count"]),
+                    "min_bar_time": row["min_bar_time"],
+                    "max_bar_time": row["max_bar_time"],
+                    "last_closed_bar_time": row["last_closed_bar_time"],
+                    "updated_at_utc": int(row["updated_at_utc"]),
+                }
+                for row in rows
+            ]
+
+    async def list_dataset_metadata(self) -> list[dict[str, Any]]:
+        """List all persisted dataset metadata rows."""
+        return await run_in_arbiter(
+            self._list_dataset_metadata_sync,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def _list_coverage_stream_keys_sync(self) -> list[StorageDatasetKey]:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT DISTINCT provider, live_mode, contract_id, timeframe
+                FROM coverage_intervals
+                ORDER BY provider ASC, live_mode ASC, contract_id ASC, timeframe ASC
+                """
+            ).fetchall()
+            return [
+                StorageDatasetKey(
+                    str(row["provider"]),
+                    bool(row["live_mode"]),
+                    str(row["contract_id"]),
+                    str(row["timeframe"]),
+                )
+                for row in rows
+            ]
+
+    async def list_coverage_stream_keys(self) -> list[StorageDatasetKey]:
+        """List distinct StorageDatasetKeys present in coverage_intervals."""
+        return await run_in_arbiter(
+            self._list_coverage_stream_keys_sync,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -2636,7 +2734,7 @@ class SqliteStore:
             """
             SELECT provider, live_mode, contract_id, timeframe,
                    start_ts, end_ts, status, quarantined_count,
-                   truncated, provider_gap, updated_at_utc
+                   truncated, provider_gap, updated_at_utc, repair_reason
             FROM coverage_intervals
             WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
             ORDER BY start_ts ASC, end_ts ASC, id ASC
@@ -2656,6 +2754,7 @@ class SqliteStore:
                 truncated=bool(row["truncated"]),
                 provider_gap=bool(row["provider_gap"]),
                 updated_at_utc=int(row["updated_at_utc"]),
+                repair_reason=str(row["repair_reason"] or ""),
             )
             for row in rows
         ]
@@ -3151,6 +3250,404 @@ class SqliteStore:
             live_mode=live_mode,
             contract_id=contract_id,
             op_default_class=PriorityClass.P1,
+        )
+
+    @staticmethod
+    def _row_to_startup_pending_fence(row: sqlite3.Row) -> StartupPendingFence:
+        return StartupPendingFence(
+            id=int(row["id"]),
+            provider=str(row["provider"]),
+            live_mode=bool(row["live_mode"]),
+            contract_id=str(row["contract_id"]),
+            timeframe=str(row["timeframe"]),
+            start_ts=int(row["start_ts"]),
+            end_ts=int(row["end_ts"]),
+            reason=str(row["reason"]),
+            created_at_utc=int(row["created_at_utc"]),
+        )
+
+    def _add_startup_pending_fences_sync(
+        self,
+        key: StorageDatasetKey,
+        intervals: Sequence[tuple[int, int, str]],
+    ) -> int:
+        clean_items: list[tuple[int, int, str]] = []
+        for s_ts, e_ts, reason in intervals:
+            s_val = _validate_sqlite_int64(int(s_ts), "start_ts")
+            e_val = _validate_sqlite_int64(int(e_ts), "end_ts")
+            if e_val <= s_val:
+                continue
+            clean_items.append((s_val, e_val, _validate_non_empty_str(reason, "reason")))
+        if not clean_items:
+            return 0
+        min_s = min(s_val for s_val, _, _ in clean_items)
+        coord = self._coordinator
+        quality_thread_lock = (
+            coord.get_quality_thread_lock(key) if coord is not None else contextlib.nullcontext()
+        )
+        inserted = 0
+        committed = False
+        with quality_thread_lock:
+            if coord is not None:
+                coord.begin_write(key, min_ts=min_s)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    now_ts = self._now_utc()
+                    provider, live_int, cid, tf = self._key_params(key)
+                    existing_rows = conn.execute(
+                        """
+                        SELECT start_ts, end_ts, reason
+                        FROM startup_pending_fences
+                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                        """,
+                        (provider, live_int, cid, tf),
+                    ).fetchall()
+                    existing_set = {
+                        (int(r["start_ts"]), int(r["end_ts"]), str(r["reason"]))
+                        for r in existing_rows
+                    }
+                    for s_val, e_val, reason in clean_items:
+                        if (s_val, e_val, reason) in existing_set:
+                            continue
+                        conn.execute(
+                            """
+                            INSERT INTO startup_pending_fences (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, reason, created_at_utc
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (provider, live_int, cid, tf, s_val, e_val, reason, now_ts),
+                        )
+                        existing_set.add((s_val, e_val, reason))
+                        inserted += 1
+                    conn.commit()
+                    committed = True
+                    return inserted
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=committed,
+                        min_ts=min_s,
+                        is_quality_mutation=True,
+                    )
+
+    async def add_startup_pending_fences(
+        self,
+        key: StorageDatasetKey,
+        intervals: Sequence[tuple[int, int, str]],
+    ) -> int:
+        """Persist dirty-startup pending verification intervals orthogonal to coverage."""
+        return await run_in_arbiter(
+            self._add_startup_pending_fences_sync,
+            key,
+            list(intervals),
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def _get_startup_pending_fences_sync(
+        self,
+        *,
+        key: StorageDatasetKey | None = None,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+    ) -> list[StartupPendingFence]:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            if key is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, provider, live_mode, contract_id, timeframe,
+                           start_ts, end_ts, reason, created_at_utc
+                    FROM startup_pending_fences
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                    ORDER BY start_ts ASC, id ASC
+                    """,
+                    self._key_params(key),
+                ).fetchall()
+            elif contract_id is not None and live_mode is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, provider, live_mode, contract_id, timeframe,
+                           start_ts, end_ts, reason, created_at_utc
+                    FROM startup_pending_fences
+                    WHERE contract_id = ? AND live_mode = ?
+                    ORDER BY start_ts ASC, id ASC
+                    """,
+                    (contract_id.strip().upper(), int(bool(live_mode))),
+                ).fetchall()
+            elif contract_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, provider, live_mode, contract_id, timeframe,
+                           start_ts, end_ts, reason, created_at_utc
+                    FROM startup_pending_fences
+                    WHERE contract_id = ?
+                    ORDER BY start_ts ASC, id ASC
+                    """,
+                    (contract_id.strip().upper(),),
+                ).fetchall()
+            elif live_mode is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, provider, live_mode, contract_id, timeframe,
+                           start_ts, end_ts, reason, created_at_utc
+                    FROM startup_pending_fences
+                    WHERE live_mode = ?
+                    ORDER BY start_ts ASC, id ASC
+                    """,
+                    (int(bool(live_mode)),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, provider, live_mode, contract_id, timeframe,
+                           start_ts, end_ts, reason, created_at_utc
+                    FROM startup_pending_fences
+                    ORDER BY start_ts ASC, id ASC
+                    """,
+                ).fetchall()
+            return [self._row_to_startup_pending_fence(r) for r in rows]
+
+    async def get_startup_pending_fences(
+        self,
+        *,
+        key: StorageDatasetKey | None = None,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+    ) -> list[StartupPendingFence]:
+        """Return active startup_pending_fences matching optional key or contract/mode."""
+        return await run_in_arbiter(
+            self._get_startup_pending_fences_sync,
+            key=key,
+            contract_id=contract_id,
+            live_mode=live_mode,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def has_startup_pending_fences_sync(
+        self,
+        *,
+        provider: str = "topstepx",
+        live_mode: bool,
+        contract_id: str,
+        timeframe: str | None = None,
+    ) -> bool:
+        """Synchronously return True iff any startup_pending_fences row exists for stream."""
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            cid = contract_id.strip().upper()
+            if timeframe is not None:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM startup_pending_fences
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                    LIMIT 1
+                    """,
+                    (
+                        provider,
+                        int(bool(live_mode)),
+                        cid,
+                        timeframe.strip().lower(),
+                    ),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM startup_pending_fences
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ?
+                    LIMIT 1
+                    """,
+                    (provider, int(bool(live_mode)), cid),
+                ).fetchone()
+            return row is not None
+
+    async def has_startup_pending_fences(
+        self,
+        *,
+        provider: str = "topstepx",
+        live_mode: bool,
+        contract_id: str,
+        timeframe: str | None = None,
+    ) -> bool:
+        """Return True iff any startup_pending_fences row is active for stream."""
+        return await run_in_arbiter(
+            self.has_startup_pending_fences_sync,
+            provider=provider,
+            live_mode=live_mode,
+            contract_id=contract_id,
+            timeframe=timeframe,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def _remove_startup_pending_fence_intervals_sync(
+        self,
+        key: StorageDatasetKey,
+        resolved_spans: Sequence[tuple[int, int]],
+        *,
+        clear_unknown_floor: bool = False,
+    ) -> int:
+        valid_spans = _coalesce_intervals(
+            [(int(s), int(e)) for s, e in resolved_spans if int(e) > int(s)]
+        )
+        if not valid_spans and not clear_unknown_floor:
+            return 0
+        min_s = 0 if clear_unknown_floor else min(s for s, _ in valid_spans)
+        coord = self._coordinator
+        quality_thread_lock = (
+            coord.get_quality_thread_lock(key) if coord is not None else contextlib.nullcontext()
+        )
+        removed = 0
+        committed = False
+        with quality_thread_lock:
+            if coord is not None:
+                coord.begin_write(key, min_ts=min_s)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    provider, live_int, cid, tf = self._key_params(key)
+                    rows = conn.execute(
+                        """
+                        SELECT id, start_ts, end_ts, reason, created_at_utc
+                        FROM startup_pending_fences
+                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                        ORDER BY id ASC
+                        """,
+                        (provider, live_int, cid, tf),
+                    ).fetchall()
+                    for row in rows:
+                        row_id = int(row["id"])
+                        r_s = int(row["start_ts"])
+                        r_e = int(row["end_ts"])
+                        reason = str(row["reason"])
+                        created_at = int(row["created_at_utc"])
+                        if reason in ("unknown_floor", "unreadable_journal"):
+                            if clear_unknown_floor:
+                                conn.execute(
+                                    "DELETE FROM startup_pending_fences WHERE id = ?",
+                                    (row_id,),
+                                )
+                                removed += 1
+                            continue
+                        if not valid_spans or not any(
+                            v_s < r_e and v_e > r_s for v_s, v_e in valid_spans
+                        ):
+                            continue
+                        remainders = _subtract_intervals_many([(r_s, r_e)], valid_spans)
+                        conn.execute(
+                            "DELETE FROM startup_pending_fences WHERE id = ?",
+                            (row_id,),
+                        )
+                        removed += 1
+                        for rem_s, rem_e in remainders:
+                            conn.execute(
+                                """
+                                INSERT INTO startup_pending_fences (
+                                    provider, live_mode, contract_id, timeframe,
+                                    start_ts, end_ts, reason, created_at_utc
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    provider,
+                                    live_int,
+                                    cid,
+                                    tf,
+                                    rem_s,
+                                    rem_e,
+                                    reason,
+                                    created_at,
+                                ),
+                            )
+                    conn.commit()
+                    committed = True
+                    return removed
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=committed,
+                        min_ts=min_s,
+                        is_quality_mutation=True,
+                    )
+
+    async def remove_startup_pending_fence_intervals(
+        self,
+        key: StorageDatasetKey,
+        resolved_spans: Sequence[tuple[int, int]],
+        *,
+        clear_unknown_floor: bool = False,
+    ) -> int:
+        """Retire resolved subranges from startup_pending_fences, keeping unresolved rows."""
+        return await run_in_arbiter(
+            self._remove_startup_pending_fence_intervals_sync,
+            key,
+            list(resolved_spans),
+            clear_unknown_floor=clear_unknown_floor,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def _clear_startup_pending_fences_sync(
+        self,
+        *,
+        key: StorageDatasetKey | None = None,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+    ) -> int:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            if key is not None:
+                cur = conn.execute(
+                    """
+                    DELETE FROM startup_pending_fences
+                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                    """,
+                    self._key_params(key),
+                )
+            elif contract_id is not None and live_mode is not None:
+                cur = conn.execute(
+                    """
+                    DELETE FROM startup_pending_fences
+                    WHERE contract_id = ? AND live_mode = ?
+                    """,
+                    (contract_id.strip().upper(), int(bool(live_mode))),
+                )
+            elif contract_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM startup_pending_fences WHERE contract_id = ?",
+                    (contract_id.strip().upper(),),
+                )
+            elif live_mode is not None:
+                cur = conn.execute(
+                    "DELETE FROM startup_pending_fences WHERE live_mode = ?",
+                    (int(bool(live_mode)),),
+                )
+            else:
+                cur = conn.execute("DELETE FROM startup_pending_fences")
+            conn.commit()
+            return int(cur.rowcount)
+
+    async def clear_startup_pending_fences(
+        self,
+        *,
+        key: StorageDatasetKey | None = None,
+        contract_id: str | None = None,
+        live_mode: bool | None = None,
+    ) -> int:
+        """Clear startup_pending_fences rows matching optional key or contract/mode."""
+        return await run_in_arbiter(
+            self._clear_startup_pending_fences_sync,
+            key=key,
+            contract_id=contract_id,
+            live_mode=live_mode,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
 
     @staticmethod

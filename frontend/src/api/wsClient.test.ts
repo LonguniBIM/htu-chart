@@ -5,6 +5,7 @@ import {
   type WsAgentContextUpdateMessage,
   type WsAgentIndicatorsUpdateMessage,
   type WsDrawingsUpdateMessage,
+  type WsFeedStatusMessage,
   type WsResyncRequiredMessage,
   type WsSubscribedMessage,
 } from "./types";
@@ -940,5 +941,147 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
     });
 
     expect(received).toEqual([validClock, null]);
+  });
+
+  it("merges cross-channel (boot_id, status_seq), handles restart 914->1, rejects stale REST/partial weakening, and enforces per-contract isolation (Packet 2B)", () => {
+    const client = new MarketWsClient(() => "ws://127.0.0.1:8000/ws/market");
+    const delivered: WsFeedStatusMessage[] = [];
+    client.onFeedStatus((msg) => delivered.push(msg));
+
+    // Before WS open, effective health is DISCONNECTED regardless of REST.
+    expect(client.getEffectiveContractHealth("CON.F.US.MES.Z26", false)).toBe("DISCONNECTED");
+
+    client.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitOpen();
+
+    // Boot A at status_seq=914 sets global_recovery_active=true.
+    ws.emitMessage({
+      type: "feed_status",
+      boot_id: "boot-A",
+      status_seq: 914,
+      hub_connected: true,
+      global_recovery_active: true,
+      feed_state: "RECOVERING",
+      contracts: {
+        "CON.F.US.MES.Z26": {
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          state: "LIVE",
+        },
+        "CON.F.US.MNQ.Z26": {
+          contract_id: "CON.F.US.MNQ.Z26",
+          live_mode: false,
+          state: "LIVE",
+        },
+      },
+    });
+    expect(client.getActiveBootId()).toBe("boot-A");
+    expect(client.getLastStatusSeq()).toBe(914);
+    expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("RECOVERING");
+
+    // Stale REST (same boot, seq <= 914) is discarded.
+    expect(
+      client.applyRestStatusSnapshot({
+        boot_id: "boot-A",
+        status_seq: 914,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+      }),
+    ).toBe(false);
+    expect(client.getGlobalRecoveryActive()).toBe(true);
+
+    // Partial WS frame without global_recovery_active NEVER clears global fence.
+    ws.emitMessage({
+      type: "feed_status",
+      boot_id: "boot-A",
+      status_seq: 915,
+      feed_state: "LIVE",
+    });
+    expect(client.getGlobalRecoveryActive()).toBe(true);
+    expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("RECOVERING");
+
+    // Out-of-order lower status_seq=914 frame is rejected.
+    ws.emitMessage({
+      type: "feed_status",
+      boot_id: "boot-A",
+      status_seq: 914,
+      global_recovery_active: false,
+      feed_state: "LIVE",
+    });
+    expect(client.getLastStatusSeq()).toBe(915);
+    expect(delivered.some((m) => m.status_seq === 914 && m.global_recovery_active === false)).toBe(
+      false,
+    );
+
+    // Server restarts: boot-B status_seq=1 is adopted immediately despite 915 -> 1!
+    ws.emitMessage({
+      type: "feed_status",
+      boot_id: "boot-B",
+      status_seq: 1,
+      hub_connected: true,
+      global_recovery_active: false,
+      feed_state: "RECOVERING",
+      contracts: {
+        "CON.F.US.MES.Z26": {
+          contract_id: "CON.F.US.MES.Z26",
+          live_mode: false,
+          state: "RECOVERING",
+        },
+        "CON.F.US.MNQ.Z26": {
+          contract_id: "CON.F.US.MNQ.Z26",
+          live_mode: false,
+          state: "LIVE",
+        },
+      },
+    });
+    expect(client.getActiveBootId()).toBe("boot-B");
+    expect(client.getLastStatusSeq()).toBe(1);
+    expect(client.getEffectiveContractHealth("CON.F.US.MES.Z26", false)).toBe("RECOVERING");
+    expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("LIVE");
+    // Unknown contract or live_mode mismatch resolves fail-closed to DISCONNECTED.
+    expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", true)).toBe("DISCONNECTED");
+    expect(client.getEffectiveContractHealth("CON.F.US.MYM.Z26", false)).toBe("DISCONNECTED");
+
+    // Delayed REST from retired boot-A (seq=999) is discarded!
+    expect(
+      client.applyRestStatusSnapshot({
+        boot_id: "boot-A",
+        status_seq: 999,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+      }),
+    ).toBe(false);
+    expect(client.getActiveBootId()).toBe("boot-B");
+
+    // Newer REST from boot-B (seq=2 > 1) is accepted cleanly.
+    expect(
+      client.applyRestStatusSnapshot({
+        boot_id: "boot-B",
+        status_seq: 2,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+        contracts: {
+          "CON.F.US.MES.Z26": {
+            contract_id: "CON.F.US.MES.Z26",
+            live_mode: false,
+            state: "LIVE",
+          },
+          "CON.F.US.MNQ.Z26": {
+            contract_id: "CON.F.US.MNQ.Z26",
+            live_mode: false,
+            state: "LIVE",
+          },
+        },
+      }),
+    ).toBe(true);
+    expect(client.getEffectiveContractHealth("CON.F.US.MES.Z26", false)).toBe("LIVE");
+
+    // Browser WS close immediately forces DISCONNECTED even if REST was LIVE.
+    ws.emitClose(1006, "network drop");
+    expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("DISCONNECTED");
   });
 });

@@ -42,12 +42,15 @@ import {
   type MtfIndicatorStatus,
   type PlaybackMode,
   type RootSymbol,
+  type StatusResponse,
   type TableSnapshotToken,
   type Timeframe,
   type TrendMagicMtfTableRowStatus,
   type WsAgentContextUpdateMessage,
   type WsAgentIndicatorsUpdateMessage,
+  type WsFeedStatusMessage,
 } from "../api/types";
+import type { WsConnectionState } from "../api/wsClient";
 import { useChartSettingsStore } from "../chart/chartSettingsStore";
 import { useDrawingStore, type DrawingScopeTarget, buildDrawingScopeKey } from "../store/drawingStore";
 import { type AuthErrorHandler, useLayoutStore } from "../store/layoutStore";
@@ -421,11 +424,26 @@ export interface AgentStoreState {
   sessionEpoch: number;
   authErrorHandler: AuthErrorHandler | null;
   liveFeedState: string | null;
+  wsConnectionState: WsConnectionState | null;
+  hubConnected: boolean | null;
+  globalRecoveryActive: boolean | null;
+  activeHealthBootId: string | null;
+  lastHealthStatusSeq: number;
+  hasAuthoritativeContractsSnapshot: boolean;
   contractHealthByKey: Record<string, string>;
   tableCapacityStaleByPane: Record<string, boolean>;
   tableQualityStatusByPane: Record<string, Record<string, MtfIndicatorStatus>>;
 
   setAuthErrorHandler: (handler: AuthErrorHandler | null) => void;
+  setWsConnectionState: (wsState: WsConnectionState | null) => void;
+  applyHealthSnapshot: (
+    snapshot: WsFeedStatusMessage | StatusResponse,
+    source: "ws" | "rest",
+  ) => boolean;
+  getEffectiveContractHealth: (
+    contractId: string | null | undefined,
+    liveMode?: boolean | null,
+  ) => string | null;
   setLiveFeedState: (feedState: string | null) => void;
   setContractHealthState: (
     contractId: string,
@@ -1138,6 +1156,8 @@ const paneLastAppliedTableDispatchSeq = new Map<string, number>();
 const lastAppliedTableTokenByPane = new Map<string, TableSnapshotToken>();
 const paneHydrationFallbackUsedKeys = new Set<string>();
 const seenRetiredBootIds = new Set<string>();
+const retiredHealthBootIds = new Set<string>();
+let activeHealthBootIdSource: "ws" | "rest" | null = null;
 let activeTableServerBootId: string | null = null;
 let lastBootAdoptionDispatchSeq = 0;
 let globalTableDispatchSeq = 0;
@@ -1210,11 +1230,80 @@ function commitAppliedTableToken(
   }
 }
 
+export function computeEffectiveContractHealth(
+  state: Pick<
+    AgentStoreState,
+    | "liveFeedState"
+    | "wsConnectionState"
+    | "hubConnected"
+    | "globalRecoveryActive"
+    | "hasAuthoritativeContractsSnapshot"
+    | "contractHealthByKey"
+  >,
+  contractId: string | null | undefined,
+  liveMode?: boolean | null,
+): string | null {
+  if (state.wsConnectionState !== null && state.wsConnectionState !== "connected") {
+    return "DISCONNECTED";
+  }
+  if (state.hubConnected === false) {
+    return "DISCONNECTED";
+  }
+  if (state.globalRecoveryActive === true) {
+    return "RECOVERING";
+  }
+  const cid = contractId?.trim().toUpperCase() ?? "";
+  if (state.hasAuthoritativeContractsSnapshot) {
+    if (!cid) {
+      return "DISCONNECTED";
+    }
+    if (liveMode !== undefined && liveMode !== null) {
+      const entry = state.contractHealthByKey[`${cid}|${liveMode ? "1" : "0"}`];
+      return entry ?? "DISCONNECTED";
+    }
+    const liveEntry = state.contractHealthByKey[`${cid}|1`];
+    const simEntry = state.contractHealthByKey[`${cid}|0`];
+    return liveEntry ?? simEntry ?? "DISCONNECTED";
+  }
+  if (cid && liveMode !== undefined && liveMode !== null) {
+    const legacyEntry = state.contractHealthByKey[`${cid}|${liveMode ? "1" : "0"}`];
+    if (legacyEntry !== undefined) {
+      return legacyEntry;
+    }
+  }
+  return state.liveFeedState;
+}
+
+function abortBlockedPaneFormingWork(curState: AgentStoreState): void {
+  const candidatePaneIds = new Set<string>([
+    ...paneFormingFlushTimer.keys(),
+    ...paneMtfTableControllers.keys(),
+    ...paneIndicatorsControllers.keys(),
+  ]);
+  for (const paneId of candidatePaneIds) {
+    if (!isPaneLiveFeedBlockedForForming(paneId, curState)) {
+      continue;
+    }
+    clearPaneFormingFlushTimer(paneId);
+    paneMtfTableControllers.get(paneId)?.abort();
+    if (paneIndicatorsTriggerByPane.get(paneId) === "forming") {
+      paneIndicatorsControllers.get(paneId)?.abort();
+    }
+  }
+}
+
 function isPaneLiveFeedBlockedForForming(
   paneId: string,
   state: Pick<
     AgentStoreState,
-    "workspaceContext" | "indicatorScopeByPane" | "liveFeedState" | "contractHealthByKey"
+    | "workspaceContext"
+    | "indicatorScopeByPane"
+    | "liveFeedState"
+    | "wsConnectionState"
+    | "hubConnected"
+    | "globalRecoveryActive"
+    | "hasAuthoritativeContractsSnapshot"
+    | "contractHealthByKey"
   >,
 ): boolean {
   const meta = resolvePaneMtfContext(paneId, state);
@@ -1223,23 +1312,17 @@ function isPaneLiveFeedBlockedForForming(
     return false;
   }
   const scopeParts = meta.scopeKey?.split("|");
-  if (scopeParts && scopeParts.length === 4 && scopeParts[1]) {
-    const cid = scopeParts[1].trim().toUpperCase();
-    const live = scopeParts[3] === "1" ? "1" : "0";
-    const contractState = state.contractHealthByKey[`${cid}|${live}`];
-    if (
-      contractState === "DEGRADED" ||
-      contractState === "RECOVERING" ||
-      contractState === "DISCONNECTED"
-    ) {
-      return true;
-    }
-  }
-  const feedState = state.liveFeedState;
+  const cid =
+    scopeParts && scopeParts.length === 4 && scopeParts[1]
+      ? scopeParts[1].trim().toUpperCase()
+      : null;
+  const live =
+    scopeParts && scopeParts.length === 4 ? scopeParts[3] === "1" : null;
+  const effective = computeEffectiveContractHealth(state, cid, live);
   return (
-    feedState === "DEGRADED" ||
-    feedState === "RECOVERING" ||
-    feedState === "DISCONNECTED"
+    effective === "DEGRADED" ||
+    effective === "RECOVERING" ||
+    effective === "DISCONNECTED"
   );
 }
 
@@ -1770,6 +1853,8 @@ function abortAllAgentControllers(): void {
   lastAppliedTableTokenByPane.clear();
   paneHydrationFallbackUsedKeys.clear();
   seenRetiredBootIds.clear();
+  retiredHealthBootIds.clear();
+  activeHealthBootIdSource = null;
   activeTableServerBootId = null;
   lastBootAdoptionDispatchSeq = 0;
   globalTableDispatchSeq = 0;
@@ -2809,12 +2894,144 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     sessionEpoch: 0,
     authErrorHandler: null,
     liveFeedState: null,
+    wsConnectionState: null,
+    hubConnected: null,
+    globalRecoveryActive: null,
+    activeHealthBootId: null,
+    lastHealthStatusSeq: 0,
+    hasAuthoritativeContractsSnapshot: false,
     contractHealthByKey: {},
     tableCapacityStaleByPane: {},
     tableQualityStatusByPane: {},
 
     setAuthErrorHandler: (handler) => {
       set({ authErrorHandler: handler });
+    },
+
+    setWsConnectionState: (wsState) => {
+      const prev = get().wsConnectionState;
+      if (prev === wsState) {
+        return;
+      }
+      set({ wsConnectionState: wsState });
+      if (wsState !== "connected" && wsState !== null) {
+        abortBlockedPaneFormingWork(get());
+      }
+    },
+
+    getEffectiveContractHealth: (contractId, liveMode) => {
+      return computeEffectiveContractHealth(get(), contractId, liveMode);
+    },
+
+    applyHealthSnapshot: (snapshot, source) => {
+      const rawBootId =
+        typeof snapshot.boot_id === "string" && snapshot.boot_id.trim().length > 0
+          ? snapshot.boot_id.trim()
+          : null;
+      const rawSeq =
+        typeof snapshot.status_seq === "number" &&
+        Number.isFinite(snapshot.status_seq) &&
+        snapshot.status_seq >= 0
+          ? Math.floor(snapshot.status_seq)
+          : null;
+      const cur = get();
+      let nextBootId = cur.activeHealthBootId;
+      let nextSeq = cur.lastHealthStatusSeq;
+      let nextHubConnected = cur.hubConnected;
+      let nextGlobalRecovery = cur.globalRecoveryActive;
+      let nextHasAuthContracts = cur.hasAuthoritativeContractsSnapshot;
+      let nextContractHealth = cur.contractHealthByKey;
+      let nextLiveFeedState = cur.liveFeedState;
+
+      if (rawBootId !== null && rawSeq !== null) {
+        if (nextBootId !== null && rawBootId !== nextBootId) {
+          if (
+            source === "rest" &&
+            (retiredHealthBootIds.has(rawBootId) ||
+              activeHealthBootIdSource === "ws" ||
+              cur.wsConnectionState === "connected")
+          ) {
+            return false;
+          }
+          retiredHealthBootIds.add(nextBootId);
+          seenRetiredBootIds.add(nextBootId);
+          if (activeTableServerBootId !== rawBootId) {
+            lastAppliedTableTokenByPane.clear();
+            paneLastAppliedTableDispatchSeq.clear();
+            activeTableServerBootId = rawBootId;
+          }
+          nextBootId = rawBootId;
+          activeHealthBootIdSource = source;
+          nextSeq = rawSeq;
+          nextHubConnected = null;
+          nextGlobalRecovery = null;
+          nextHasAuthContracts = false;
+          nextContractHealth = {};
+          nextLiveFeedState = null;
+        } else if (nextBootId === null) {
+          if (source === "rest" && retiredHealthBootIds.has(rawBootId)) {
+            return false;
+          }
+          nextBootId = rawBootId;
+          activeHealthBootIdSource = source;
+          nextSeq = rawSeq;
+        } else {
+          if (source === "rest" && rawSeq <= nextSeq) {
+            return false;
+          }
+          if (source === "ws" && rawSeq < nextSeq) {
+            return false;
+          }
+          nextSeq = rawSeq;
+          if (source === "ws") {
+            activeHealthBootIdSource = "ws";
+          }
+        }
+      } else if (source === "rest" && nextBootId !== null) {
+        return false;
+      }
+
+      if (typeof snapshot.hub_connected === "boolean") {
+        nextHubConnected = snapshot.hub_connected;
+      }
+      if (typeof snapshot.global_recovery_active === "boolean") {
+        nextGlobalRecovery = snapshot.global_recovery_active;
+      }
+      if (
+        snapshot.contracts !== undefined &&
+        snapshot.contracts !== null &&
+        typeof snapshot.contracts === "object"
+      ) {
+        const rebuilt: Record<string, string> = {};
+        for (const [k, entry] of Object.entries(snapshot.contracts)) {
+          if (!entry || typeof entry !== "object") {
+            continue;
+          }
+          const cid = (entry.contract_id || k).trim().toUpperCase();
+          if (!cid) {
+            continue;
+          }
+          const liveFlag = entry.live_mode ? "1" : "0";
+          rebuilt[`${cid}|${liveFlag}`] = entry.state;
+        }
+        nextContractHealth = rebuilt;
+        nextHasAuthContracts = true;
+      }
+      if (typeof snapshot.feed_state === "string" && snapshot.feed_state.trim()) {
+        nextLiveFeedState = snapshot.feed_state.trim();
+      }
+
+      set({
+        activeHealthBootId: nextBootId,
+        lastHealthStatusSeq: nextSeq,
+        hubConnected: nextHubConnected,
+        globalRecoveryActive: nextGlobalRecovery,
+        hasAuthoritativeContractsSnapshot: nextHasAuthContracts,
+        contractHealthByKey: nextContractHealth,
+        liveFeedState: nextLiveFeedState,
+      });
+      abortBlockedPaneFormingWork(get());
+      return true;
     },
 
     setLiveFeedState: (feedState) => {
@@ -5746,6 +5963,12 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         error: null,
         notice: null,
         liveFeedState: null,
+        wsConnectionState: null,
+        hubConnected: null,
+        globalRecoveryActive: null,
+        activeHealthBootId: null,
+        lastHealthStatusSeq: 0,
+        hasAuthoritativeContractsSnapshot: false,
         contractHealthByKey: {},
         tableCapacityStaleByPane: {},
         tableQualityStatusByPane: {},

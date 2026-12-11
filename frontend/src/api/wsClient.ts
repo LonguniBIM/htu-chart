@@ -1,5 +1,7 @@
 import {
   decodeMarketClock,
+  type ContractHealthSnapshot,
+  type StatusResponse,
   type Timeframe,
   type WsAgentContextUpdateMessage,
   type WsAgentIndicatorsUpdateMessage,
@@ -57,6 +59,14 @@ export class MarketWsClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private connectionState: WsConnectionState = "disconnected";
   private lastFeedState: string | null = null;
+  private activeBootId: string | null = null;
+  private activeBootIdSource: "ws" | "rest" | null = null;
+  private readonly retiredBootIds = new Set<string>();
+  private lastStatusSeq = 0;
+  private hubConnected: boolean | null = null;
+  private globalRecoveryActive: boolean | null = null;
+  private contractsHealth: Record<string, ContractHealthSnapshot> = {};
+  private hasAuthoritativeContracts = false;
 
   private readonly subscriptions = new Map<string, SubscriptionEntry>();
   private readonly barListeners = new Set<BarUpdateListener>();
@@ -96,6 +106,145 @@ export class MarketWsClient {
     return this.lastFeedState;
   }
 
+  getActiveBootId(): string | null {
+    return this.activeBootId;
+  }
+
+  getLastStatusSeq(): number {
+    return this.lastStatusSeq;
+  }
+
+  getHubConnected(): boolean | null {
+    return this.hubConnected;
+  }
+
+  getGlobalRecoveryActive(): boolean | null {
+    return this.globalRecoveryActive;
+  }
+
+  getContractsHealth(): Record<string, ContractHealthSnapshot> {
+    return { ...this.contractsHealth };
+  }
+
+  getEffectiveContractHealth(
+    contractId: string | null | undefined,
+    liveMode?: boolean | null,
+  ): string | null {
+    if (this.connectionState !== "connected") {
+      return "DISCONNECTED";
+    }
+    if (this.hubConnected === false) {
+      return "DISCONNECTED";
+    }
+    if (this.globalRecoveryActive === true) {
+      return "RECOVERING";
+    }
+    if (this.hasAuthoritativeContracts) {
+      const normalizedCid = contractId?.trim().toUpperCase() ?? "";
+      if (!normalizedCid) {
+        return "DISCONNECTED";
+      }
+      const entry = this.contractsHealth[normalizedCid];
+      if (entry === undefined) {
+        return "DISCONNECTED";
+      }
+      if (
+        liveMode !== undefined &&
+        liveMode !== null &&
+        entry.live_mode !== liveMode
+      ) {
+        return "DISCONNECTED";
+      }
+      return entry.state;
+    }
+    return this.lastFeedState;
+  }
+
+  applyRestStatusSnapshot(status: StatusResponse): boolean {
+    return this.mergeHealthSnapshot(status, "rest");
+  }
+
+  private mergeHealthSnapshot(
+    msg: WsFeedStatusMessage | StatusResponse,
+    source: "ws" | "rest",
+  ): boolean {
+    const rawBootId =
+      typeof msg.boot_id === "string" && msg.boot_id.trim().length > 0
+        ? msg.boot_id.trim()
+        : null;
+    const rawSeq =
+      typeof msg.status_seq === "number" &&
+      Number.isFinite(msg.status_seq) &&
+      msg.status_seq >= 0
+        ? Math.floor(msg.status_seq)
+        : null;
+
+    if (rawBootId !== null && rawSeq !== null) {
+      if (this.activeBootId !== null && rawBootId !== this.activeBootId) {
+        if (source === "rest") {
+          if (
+            this.retiredBootIds.has(rawBootId) ||
+            this.activeBootIdSource === "ws" ||
+            this.connectionState === "connected"
+          ) {
+            return false;
+          }
+        }
+        this.retiredBootIds.add(this.activeBootId);
+        this.activeBootId = rawBootId;
+        this.activeBootIdSource = source;
+        this.lastStatusSeq = rawSeq;
+        this.hubConnected = null;
+        this.globalRecoveryActive = null;
+        this.contractsHealth = {};
+        this.hasAuthoritativeContracts = false;
+        this.lastFeedState = null;
+      } else if (this.activeBootId === null) {
+        if (source === "rest" && this.retiredBootIds.has(rawBootId)) {
+          return false;
+        }
+        this.activeBootId = rawBootId;
+        this.activeBootIdSource = source;
+        this.lastStatusSeq = rawSeq;
+      } else {
+        if (source === "rest" && rawSeq <= this.lastStatusSeq) {
+          return false;
+        }
+        if (source === "ws" && rawSeq < this.lastStatusSeq) {
+          return false;
+        }
+        this.lastStatusSeq = rawSeq;
+        if (source === "ws") {
+          this.activeBootIdSource = "ws";
+        }
+      }
+    } else if (source === "rest" && this.activeBootId !== null) {
+      // Legacy unversioned REST payload cannot supersede versioned WS state.
+      return false;
+    }
+
+    if (typeof msg.hub_connected === "boolean") {
+      this.hubConnected = msg.hub_connected;
+    }
+    if (typeof msg.global_recovery_active === "boolean") {
+      this.globalRecoveryActive = msg.global_recovery_active;
+    }
+    if (msg.contracts !== undefined && msg.contracts !== null && typeof msg.contracts === "object") {
+      const normalized: Record<string, ContractHealthSnapshot> = {};
+      for (const [k, v] of Object.entries(msg.contracts)) {
+        if (v && typeof v === "object") {
+          normalized[k.trim().toUpperCase()] = { ...v };
+        }
+      }
+      this.contractsHealth = normalized;
+      this.hasAuthoritativeContracts = true;
+    }
+    if (typeof msg.feed_state === "string") {
+      this.lastFeedState = msg.feed_state;
+    }
+    return true;
+  }
+
   connect(): void {
     this.shouldRun = true;
     if (
@@ -116,6 +265,10 @@ export class MarketWsClient {
     this.hasConnectedOnce = false;
     this.reconnectAttempt = 0;
     this.lastFeedState = null;
+    this.hubConnected = null;
+    this.globalRecoveryActive = null;
+    this.contractsHealth = {};
+    this.hasAuthoritativeContracts = false;
     this.connectionEpoch += 1;
     this.abortSessionCheck();
     this.clearTimers();
@@ -336,8 +489,9 @@ export class MarketWsClient {
           listener(normalizedBarMessage);
         }
       } else if (parsed.type === "feed_status") {
-        if (typeof parsed.feed_state === "string") {
-          this.lastFeedState = parsed.feed_state;
+        const accepted = this.mergeHealthSnapshot(parsed, "ws");
+        if (!accepted) {
+          return;
         }
         for (const listener of this.feedStatusListeners) {
           listener(parsed);
