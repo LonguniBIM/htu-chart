@@ -8,13 +8,16 @@ import contextlib
 import contextvars
 import threading
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
 from app.engine.instruments import StorageDatasetKey
 
 ScopedStamp = tuple[tuple[StorageDatasetKey, int], ...]
 _HELD_QUALITY_LOCKS: contextvars.ContextVar[frozenset[StorageDatasetKey]] = (
     contextvars.ContextVar("_held_quality_locks", default=frozenset())
+)
+_ACTIVE_FENCE_GUARD: contextvars.ContextVar[Callable[[], bool] | None] = (
+    contextvars.ContextVar("_active_fence_guard", default=None)
 )
 
 
@@ -126,6 +129,19 @@ class _StoragePublicationCoordinator:
                 lock = threading.RLock()
                 self._dataset_quality_thread_locks[key] = lock
             return lock
+
+    @contextlib.contextmanager
+    def active_fence_guard(self, guard: Callable[[], bool]) -> Iterator[None]:
+        """Bind a synchronous fence_guard callback across async parquet_write dispatch."""
+        token = _ACTIVE_FENCE_GUARD.set(guard)
+        try:
+            yield
+        finally:
+            _ACTIVE_FENCE_GUARD.reset(token)
+
+    def get_active_fence_guard(self) -> Callable[[], bool] | None:
+        """Return active per-async-context fence_guard callback, if any."""
+        return _ACTIVE_FENCE_GUARD.get()
 
     def _get_tracker_locked(self, key: StorageDatasetKey) -> _DatasetVersionTracker:
         tracker = self._trackers.get(key)

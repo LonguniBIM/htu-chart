@@ -2437,9 +2437,23 @@ class SqliteStore:
             op_default_class=PriorityClass.P0,
         )
         if fence_seq > 0 and parquet_write is not None:
-            res = parquet_write()
-            if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
-                await res
+            def _quarantine_fence_guard() -> bool:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    return (
+                        self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+                        <= fence_seq
+                    )
+
+            guard_ctx = (
+                self._coordinator.active_fence_guard(_quarantine_fence_guard)
+                if self._coordinator is not None
+                else contextlib.nullcontext()
+            )
+            with guard_ctx:
+                res = parquet_write()
+                if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                    await res
         return fence_seq
 
     def _begin_paired_repair_sync(
@@ -2517,9 +2531,23 @@ class SqliteStore:
             if max_seq > fence_seq:
                 return False
             if parquet_write is not None:
-                res = parquet_write()
-                if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
-                    await res
+                def _repair_fence_guard() -> bool:
+                    with self._lock:
+                        conn = self._ensure_conn_locked()
+                        return (
+                            self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+                            <= fence_seq
+                        )
+
+                guard_ctx = (
+                    self._coordinator.active_fence_guard(_repair_fence_guard)
+                    if self._coordinator is not None
+                    else contextlib.nullcontext()
+                )
+                with guard_ctx:
+                    res = parquet_write()
+                    if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                        await res
             if post_parquet_hook is not None:
                 hook_res = post_parquet_hook()
                 if asyncio.iscoroutine(hook_res) or isinstance(hook_res, asyncio.Future):

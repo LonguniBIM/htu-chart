@@ -285,6 +285,8 @@ class ParquetStore:
         *,
         preserve_existing_closed: bool,
         replaced_flag: list[bool] | None = None,
+        fence_guard: Callable[[], bool] | None = None,
+        aborted_flag: list[bool] | None = None,
     ) -> tuple[int, int | None, int | None, int | None, str | None, tuple[int, ...]]:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -379,6 +381,10 @@ class ParquetStore:
             tmp_file.close()
 
             try:
+                if fence_guard is not None and not fence_guard():
+                    if aborted_flag is not None:
+                        aborted_flag.append(True)
+                    return 0, None, None, None, eff_root, preserved
                 pq.write_table(arrow_table, tmp_path, compression="zstd")
                 _atomic_replace_with_retry(tmp_path, target)
                 if replaced_flag is not None:
@@ -418,6 +424,9 @@ class ParquetStore:
         key: StorageDatasetKey,
         valid_bars: list[OHLCVBar],
         root_symbol: str | None,
+        *,
+        fence_guard: Callable[[], bool] | None = None,
+        aborted_flag: list[bool] | None = None,
     ) -> tuple[int, int | None, int | None, int | None, str | None]:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -425,7 +434,18 @@ class ParquetStore:
             else contextlib.nullcontext()
         )
         with quality_thread_lock, self._get_thread_lock(key):
-            return self._upsert_sync(target, key, valid_bars, root_symbol)
+            if fence_guard is None and aborted_flag is None:
+                return self._upsert_sync(target, key, valid_bars, root_symbol)
+            written_rows, min_t, max_t, last_closed, eff_root, _ = self._upsert_locked_sync(
+                target,
+                key,
+                valid_bars,
+                root_symbol,
+                preserve_existing_closed=False,
+                fence_guard=fence_guard,
+                aborted_flag=aborted_flag,
+            )
+            return written_rows, min_t, max_t, last_closed, eff_root
 
     async def upsert_bars(
         self,
@@ -436,6 +456,7 @@ class ParquetStore:
         now_utc: int | None = None,
         preserve_existing_closed: bool = False,
         _quality_lock_held: bool = False,
+        fence_guard: Callable[[], bool] | None = None,
     ) -> UpsertResult:
         """Validate, merge with provisional-bar precedence, and atomically persist bars."""
         normalize_timeframe(key.timeframe)
@@ -468,10 +489,20 @@ class ParquetStore:
                 rejected.append(res)
 
         min_touched_ts = min((b.time for b in valid_bars), default=None)
+        eff_fence_guard = (
+            fence_guard
+            if fence_guard is not None
+            else (
+                self._coordinator.get_active_fence_guard()
+                if self._coordinator is not None
+                else None
+            )
+        )
 
         async def _work() -> tuple[int, int | None, int | None, int | None, tuple[int, ...]]:
             coord = self._coordinator
             replaced_flag: list[bool] = []
+            aborted_flag: list[bool] = []
             path_lock_key = self._path_lock_key(key)
             self._active_replaced_flag_by_key[path_lock_key] = replaced_flag
             if coord is not None:
@@ -493,9 +524,24 @@ class ParquetStore:
                         root_symbol,
                         preserve_existing_closed=True,
                         replaced_flag=replaced_flag,
+                        fence_guard=eff_fence_guard,
+                        aborted_flag=aborted_flag,
                         arbiter=self._arbiter,
                         op_default_class=PriorityClass.P0,
                     )
+                elif eff_fence_guard is not None:
+                    written_rows, min_t, max_t, last_closed, eff_root = await run_in_arbiter(
+                        self._upsert_sync_with_thread_lock,
+                        target,
+                        key,
+                        valid_bars,
+                        root_symbol,
+                        fence_guard=eff_fence_guard,
+                        aborted_flag=aborted_flag,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                    preserved = ()
                 else:
                     written_rows, min_t, max_t, last_closed, eff_root = await run_in_arbiter(
                         self._upsert_sync_with_thread_lock,
@@ -515,6 +561,8 @@ class ParquetStore:
                         committed=bool(replaced_flag),
                         min_ts=min_touched_ts,
                     )
+            if aborted_flag:
+                return 0, None, None, None, ()
             if self._sqlite_store is not None and (valid_bars or target.exists()):
                 await self._sqlite_store.upsert_dataset_metadata(
                     key,

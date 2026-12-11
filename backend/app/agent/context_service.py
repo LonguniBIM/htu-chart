@@ -1020,6 +1020,7 @@ class _InflightMtfTableEntry:
 
     task: asyncio.Task[dict[str, Any]]
     waiters: int = 0
+    cancelled: bool = False
 
 
 @dataclass
@@ -5501,7 +5502,7 @@ class ChartContextService:
             )
 
         entry = self._forming_indicators_inflight.get(sf_key)
-        if entry is None or entry.task.done():
+        if entry is None or entry.cancelled or entry.task.done():
             task = asyncio.create_task(
                 self._compute_indicators_snapshot(
                     norm_ws=norm_ws,
@@ -5528,7 +5529,10 @@ class ChartContextService:
             return await asyncio.shield(entry.task)
         finally:
             entry.waiters -= 1
-            if entry.waiters == 0 and not entry.task.done():
+            if entry.waiters <= 0 and not entry.task.done():
+                entry.cancelled = True
+                if self._forming_indicators_inflight.get(sf_key) is entry:
+                    self._forming_indicators_inflight.pop(sf_key, None)
                 entry.task.cancel()
 
     async def _compute_mtf_table_snapshot(
@@ -5862,7 +5866,7 @@ class ChartContextService:
             )
 
         entry = self._mtf_table_inflight.get(sf_key)
-        if entry is None or entry.task.done():
+        if entry is None or entry.cancelled or entry.task.done():
             task = asyncio.create_task(
                 self._compute_mtf_table_snapshot(
                     norm_ws=norm_ws,
@@ -5888,7 +5892,10 @@ class ChartContextService:
             return await asyncio.shield(entry.task)
         finally:
             entry.waiters -= 1
-            if entry.waiters == 0 and not entry.task.done():
+            if entry.waiters <= 0 and not entry.task.done():
+                entry.cancelled = True
+                if self._mtf_table_inflight.get(sf_key) is entry:
+                    self._mtf_table_inflight.pop(sf_key, None)
                 entry.task.cancel()
 
     def get_status_snapshot(self) -> dict[str, Any]:

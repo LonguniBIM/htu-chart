@@ -26,8 +26,6 @@ from app.engine.session_calendar import (
 from app.main import create_app
 from app.services.command_service import CommandService
 from app.services.live_feed_service import LiveFeedService
-from app.storage import executor_arbiter as arb_mod
-from app.storage import publication as pub_mod
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
@@ -314,7 +312,7 @@ def test_forming_rev_race_rejects_mixed_snapshot_and_fails_closed_after_max_atte
 
     Defect caught: Mixed (epoch 12, forming 5) snapshot passing post-verify or getting an order_id.
     """
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -452,7 +450,7 @@ def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
     Defect caught: Executor saturation by forming/background work, P3->P0 escalation, or
     detaching active threads on drain timeout.
     """
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     PriorityClass = mod.PriorityClass
     SharedExecutorArbiter = mod._SharedExecutorArbiter
     ExecutorOverloadError = mod.ExecutorOverloadError
@@ -693,7 +691,7 @@ def test_asgi_disconnect_cancels_queued_and_tracks_running_worker(tmp_path: Path
     Defect caught: Disconnected clients consuming queued compute slots or releasing running
     worker slots prematurely.
     """
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     PriorityClass = mod.PriorityClass
     settings = _make_settings(tmp_path)
     t_now = _et_ts(2026, 11, 12, 10, 5, 0)
@@ -757,7 +755,7 @@ def test_two_writer_r10_aborts_before_replace_after_r11_commits(tmp_path: Path) 
     Defect caught: Stale repair R10 overwriting newer completed repair R11 Parquet bytes or
     SQLite COMPLETE(11) status.
     """
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -827,7 +825,7 @@ def test_paired_repair_crash_between_step0_and_step2_fails_closed_after_restart(
     Defect caught: Partial repair leaving clean/incomplete SQLite coverage exposing stale/partial
     Parquet after restart.
     """
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -913,7 +911,7 @@ def test_cutoff_zero_and_out_of_cutoff_same_key_write_no_spurious_retry(tmp_path
     Defect caught: `0 or tracker.version` fallback and live 1m append causing BT7H cache miss
     or spurious retry.
     """
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -1011,7 +1009,7 @@ def test_cache_entry_stamp_mismatch_and_upsert_end_write_ordering(tmp_path: Path
     Defect caught: Stale entry_scoped_stamp served on cache hit or metadata failure leaving
     in_flight_writes dangling.
     """
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -1104,7 +1102,7 @@ def test_4pane_minute_cohort_metrics_with_toggles_off(tmp_path: Path) -> None:
     Defect caught: Unrelated contract writes or live 1m appends degrading 4-pane cache
     stability with optional toggles OFF.
     """
-    pub = pub_mod
+    from app.storage import publication as pub
     settings = _make_settings(tmp_path)
     assert settings.parquet_lock_free_reads is False
     assert settings.agent_dedicated_compute_executor is False
@@ -1345,7 +1343,7 @@ def test_4pane_minute_cohort_metrics_with_toggles_off(tmp_path: Path) -> None:
 
 def test_route_level_mtf_table_disconnect_cancels_queued_parquet_read(tmp_path: Path) -> None:
     """Contract: Real ASGI disconnect on /mtf-table cancels queued unshielded Parquet reads."""
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     PriorityClass = mod.PriorityClass
     t_now = _et_ts(2026, 11, 12, 10, 5, 0)
     settings = _make_settings(tmp_path)
@@ -1656,7 +1654,7 @@ def test_history_backfill_two_rest_barrier_b_survives_slow_a(tmp_path: Path) -> 
 
 def test_disjoint_interval_repair_isolation_r11_b_does_not_block_r10_a(tmp_path: Path) -> None:
     """Contract: Disjoint repair R11 on interval B does not supersede or block R10 on A."""
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -1723,7 +1721,7 @@ def test_disjoint_interval_repair_isolation_r11_b_does_not_block_r10_a(tmp_path:
 
 def test_mtf_table_overload_returns_503_not_200_corrupted(tmp_path: Path) -> None:
     """Contract: ExecutorOverloadError during MTF read returns HTTP 503, not 200 corrupted."""
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     ExecutorOverloadError = mod.ExecutorOverloadError
     t_now = _et_ts(2026, 11, 12, 10, 5, 0)
     settings = _make_settings(tmp_path)
@@ -1974,7 +1972,7 @@ def test_lifespan_shutdown_lock_holder_returns_drain_timeout_nonblocking(tmp_pat
     """Contract: Lifespan shutdown returns DRAIN_TIMEOUT_ACTIVE_WORKERS without blocking."""
     import time
 
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     PriorityClass = mod.PriorityClass
     t_now = _et_ts(2026, 11, 12, 10, 5, 0)
     settings = _make_settings(tmp_path)
@@ -2029,7 +2027,7 @@ def test_lifespan_shutdown_stuck_recovery_worker_hits_shared_5s_deadline(tmp_pat
     """Contract: Recovery task stuck in _await_shielded honors shared 5s deadline on shutdown."""
     import time
 
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     PriorityClass = mod.PriorityClass
     t_now = _et_ts(2026, 11, 12, 10, 5, 0)
     settings = _make_settings(tmp_path)
@@ -2326,7 +2324,7 @@ def test_history_quarantine_plus_valid_bars_race_does_not_overwrite_newer_b(tmp_
 
 def test_forming_indicators_single_flight_and_replay_ignores_forming_rev(tmp_path: Path) -> None:
     """Contract: trigger=forming dedups single-flight (cancel on 0 waiters) & Replay ignores rev."""
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -2496,11 +2494,11 @@ def test_forming_indicators_single_flight_and_replay_ignores_forming_rev(tmp_pat
 
 def test_queued_p3_read_does_not_block_p0_write_on_same_key(tmp_path: Path) -> None:
     """Contract: Queued P3 read_bars does not hold dataset lock or block P0 upsert_bars."""
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     PriorityClass = mod.PriorityClass
     with_offload_class = mod.with_offload_class
     SharedExecutorArbiter = mod._SharedExecutorArbiter
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     arbiter = SharedExecutorArbiter(pool_size=8)
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator, arbiter=arbiter)
@@ -2557,7 +2555,7 @@ def test_queued_p3_read_does_not_block_p0_write_on_same_key(tmp_path: Path) -> N
 
 def test_parquet_preserve_existing_closed_noop_does_not_bump_version(tmp_path: Path) -> None:
     """Contract: preserve_existing_closed no-op passes committed=False without bumping version."""
-    pub = pub_mod
+    from app.storage import publication as pub
     coordinator = pub._StoragePublicationCoordinator()
     sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
     sqlite.initialize()
@@ -2591,7 +2589,7 @@ def test_parquet_preserve_existing_closed_noop_does_not_bump_version(tmp_path: P
 
 def test_market_route_executor_overload_returns_503(tmp_path: Path) -> None:
     """Contract: ExecutorOverloadError on /api/bars returns HTTP 503 via app handler."""
-    mod = arb_mod
+    from app.storage import executor_arbiter as mod
     ExecutorOverloadError = mod.ExecutorOverloadError
     t_now = _et_ts(2026, 11, 12, 10, 0, 0)
     settings = _make_settings(tmp_path)
@@ -2762,6 +2760,9 @@ def test_queued_p3_quarantine_does_not_block_p0_parquet_write_same_key(
     """Contract: Queued P3 quarantine/coverage writes never block P0 Parquet writes on same key."""
     import concurrent.futures
 
+    from app.storage import executor_arbiter as arb_mod
+    from app.storage import publication as pub_mod
+
     coord = pub_mod._StoragePublicationCoordinator()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
     arbiter = arb_mod._SharedExecutorArbiter(pool_size=8, executor=pool)
@@ -2849,3 +2850,150 @@ def test_queued_p3_quarantine_does_not_block_p0_parquet_write_same_key(
     finally:
         sqlite.close()
         pool.shutdown(wait=True)
+
+
+def test_superseded_quarantine_parquet_write_aborted_under_fence_guard(tmp_path: Path) -> None:
+    """Contract: Delayed quarantine parquet_write superseded by newer repair aborts via guard."""
+    from app.storage import publication as pub_mod
+
+    coord = pub_mod._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "app.db", coordinator=coord)
+    parquet = ParquetStore(tmp_path / "parquet", sqlite_store=sqlite, coordinator=coord)
+    sqlite.initialize()
+    key = StorageDatasetKey("topstepx", False, "CON.F.US.MES.Z26", "1m")
+    t0 = _et_ts(2026, 11, 12, 10, 0, 0)
+
+    async def _run() -> None:
+        entered_pw = asyncio.Event()
+        release_pw = asyncio.Event()
+
+        async def _stale_quarantine_pw() -> None:
+            entered_pw.set()
+            await release_pw.wait()
+            await parquet.upsert_bars(
+                key,
+                [OHLCVBar(t0, 4444.0, 4445.0, 4443.0, 4444.0, 1.0, True)],
+                root_symbol="MES",
+                now_utc=t0 + 120,
+            )
+
+        q_task = asyncio.create_task(
+            sqlite.commit_quarantine_rule_a(
+                key,
+                t0,
+                t0 + 60,
+                quarantined_count=1,
+                parquet_write=_stale_quarantine_pw,
+            )
+        )
+        await asyncio.wait_for(entered_pw.wait(), timeout=2.0)
+
+        repair_seq = await sqlite.begin_paired_repair(key, t0, t0 + 60)
+        ok = await sqlite.commit_paired_repair(
+            key,
+            t0,
+            t0 + 60,
+            fence_seq=repair_seq,
+            parquet_write=lambda: parquet.upsert_bars(
+                key,
+                [OHLCVBar(t0, 5123.0, 5124.0, 5122.0, 5123.0, 10.0, True)],
+                root_symbol="MES",
+                now_utc=t0 + 120,
+                _quality_lock_held=True,
+            ),
+        )
+        assert ok is True
+
+        release_pw.set()
+        await q_task
+
+        bars = await parquet.read_bars(key)
+        assert len(bars) == 1
+        assert bars[0].close == 5123.0
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_lane2_single_flight_cancelled_entry_not_joined_by_new_waiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract: Cancelling last Lane 2 waiter marks entry cancelled so new callers do not join."""
+    settings = _make_settings(tmp_path)
+    t_now = _et_ts(2026, 11, 12, 18, 10, 0)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    cid = "CON.F.US.MES.Z26"
+
+    with TestClient(app) as client:
+        csrf = _login_client(client)
+        headers = {
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:8000",
+            "X-CSRF-Token": csrf,
+        }
+        parquet: ParquetStore = app.state.parquet_store
+        sqlite: SqliteStore = app.state.sqlite_store
+        svc: ChartContextService = app.state.chart_context_service
+        q_end = latest_closed_bucket_end_utc(t_now, "405m", root_symbol="MES")
+        for tf, step, cnt in (
+            ("15m", 900, 100),
+            ("45m", 2700, 50),
+            ("135m", 8100, 35),
+            ("405m", 24300, 20),
+        ):
+            key = StorageDatasetKey("topstepx", False, cid, tf)
+            bars = _seed_closed_bars(q_end - cnt * step, step, cnt)
+            asyncio.run(parquet.upsert_bars(key, bars, root_symbol="MES", now_utc=t_now))
+            asyncio.run(
+                sqlite.record_coverage(key, 0, q_end, status="COMPLETE", heal_existing=True)
+            )
+        assert (
+            client.put(
+                "/api/agent/context",
+                json={
+                    "workspace_id": "default",
+                    "active_pane_id": "pane-1",
+                    "panes": [
+                        {
+                            "pane_id": "pane-1",
+                            "root_symbol": "MES",
+                            "contract_id": cid,
+                            "timeframe": "135m",
+                            "live_mode": False,
+                            "playback_mode": "live",
+                        }
+                    ],
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        async def _run() -> None:
+            entered_first = asyncio.Event()
+            release_first = asyncio.Event()
+            orig_compute = svc._compute_mtf_table_snapshot
+            calls = 0
+
+            async def _gated_compute(**kwargs: Any) -> dict[str, Any]:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    entered_first.set()
+                    await release_first.wait()
+                return await orig_compute(**kwargs)
+
+            monkeypatch.setattr(svc, "_compute_mtf_table_snapshot", _gated_compute)
+            t1 = asyncio.create_task(svc.get_mtf_table(workspace_id="default", pane_id="pane-1"))
+            await asyncio.wait_for(entered_first.wait(), timeout=2.0)
+            t1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t1
+
+            res2 = await svc.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            assert res2["pane_id"] == "pane-1"
+            assert calls == 2
+
+        asyncio.run(_run())
