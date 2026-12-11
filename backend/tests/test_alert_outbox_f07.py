@@ -682,7 +682,10 @@ async def test_f07_f03_live_feed_signal_suppression_integration(tmp_path: Path) 
         tr = transports[-1]
         await tr.handshake_done.wait()
 
-        # Ingest live ticks while DEGRADED -> closed bar must emit tag="SUPPRESSED" & enqueue 0
+        # Fenced DEGRADED + RECOVERY_OWNED routes ticks into recovery_queue (0 live signals/outbox)
+        c_mes = live_feed._contracts[CID_MES]
+        assert c_mes.write_owner_mode == "RECOVERY_OWNED"
+        assert live_feed.is_contract_live_alerts_enabled(CID_MES) is False
         m1_open = base_t + 180
         m2_open = base_t + 240
         clock.now = m1_open + 15
@@ -692,11 +695,12 @@ async def test_f07_f03_live_feed_signal_suppression_integration(tmp_path: Path) 
         await tr.push_frame(_trade_frame(m2_open + 10, 5951.5, 4))
 
         for _ in range(100):
-            if any(tag == "SUPPRESSED" for _, tag in observed_signals):
+            if c_mes.recovery_queue is not None and c_mes.recovery_queue.qsize() >= 2:
                 break
             await asyncio.sleep(0.02)
-        assert (m1_open, "SUPPRESSED") in observed_signals
-        assert engine.suppressed_signals >= 1
+        assert c_mes.recovery_queue is not None
+        assert c_mes.recovery_queue.qsize() == 2
+        assert observed_signals == []
         assert (await sqlite_store.get_outbox_summary())["total"] == 0
 
         # 2) Recover to LIVE at m3_open + 2 -> REST confirms prior bars & emits RECOVERED_HISTORICAL
