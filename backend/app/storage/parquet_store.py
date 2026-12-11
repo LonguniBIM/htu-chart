@@ -203,7 +203,8 @@ class ParquetStore:
         )
         self._arbiter = arbiter
         self._locks: dict[str, asyncio.Lock] = {}
-        self._thread_locks: dict[str, threading.Lock] = {}
+        self._thread_locks: dict[str, threading.RLock] = {}
+        self._active_replaced_flag_by_key: dict[str, list[bool]] = {}
         self._locks_guard = threading.Lock()
 
     def _path_lock_key(self, key: StorageDatasetKey) -> str:
@@ -218,12 +219,12 @@ class ParquetStore:
                 self._locks[lock_key] = lock
             return lock
 
-    def _get_thread_lock(self, key: StorageDatasetKey) -> threading.Lock:
+    def _get_thread_lock(self, key: StorageDatasetKey) -> threading.RLock:
         lock_key = self._path_lock_key(key)
         with self._locks_guard:
             lock = self._thread_locks.get(lock_key)
             if lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 self._thread_locks[lock_key] = lock
             return lock
 
@@ -377,6 +378,9 @@ class ParquetStore:
                 _atomic_replace_with_retry(tmp_path, target)
                 if replaced_flag is not None:
                     replaced_flag.append(True)
+                active_flag = self._active_replaced_flag_by_key.get(self._path_lock_key(key))
+                if active_flag is not None and active_flag is not replaced_flag:
+                    active_flag.append(True)
             finally:
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
@@ -393,8 +397,6 @@ class ParquetStore:
         key: StorageDatasetKey,
         valid_bars: list[OHLCVBar],
         root_symbol: str | None,
-        *,
-        replaced_flag: list[bool] | None = None,
     ) -> tuple[int, int | None, int | None, int | None, str | None]:
         written_rows, min_t, max_t, last_closed, eff_root, _ = self._upsert_locked_sync(
             target,
@@ -402,9 +404,18 @@ class ParquetStore:
             valid_bars,
             root_symbol,
             preserve_existing_closed=False,
-            replaced_flag=replaced_flag,
         )
         return written_rows, min_t, max_t, last_closed, eff_root
+
+    def _upsert_sync_with_thread_lock(
+        self,
+        target: Path,
+        key: StorageDatasetKey,
+        valid_bars: list[OHLCVBar],
+        root_symbol: str | None,
+    ) -> tuple[int, int | None, int | None, int | None, str | None]:
+        with self._get_thread_lock(key):
+            return self._upsert_sync(target, key, valid_bars, root_symbol)
 
     async def upsert_bars(
         self,
@@ -451,6 +462,8 @@ class ParquetStore:
         async def _work() -> tuple[int, int | None, int | None, int | None, tuple[int, ...]]:
             coord = self._coordinator
             replaced_flag: list[bool] = []
+            path_lock_key = self._path_lock_key(key)
+            self._active_replaced_flag_by_key[path_lock_key] = replaced_flag
             if coord is not None:
                 coord.begin_write(key, min_ts=min_touched_ts)
             try:
@@ -475,17 +488,17 @@ class ParquetStore:
                     )
                 else:
                     written_rows, min_t, max_t, last_closed, eff_root = await run_in_arbiter(
-                        self._upsert_sync,
+                        self._upsert_sync_with_thread_lock,
                         target,
                         key,
                         valid_bars,
                         root_symbol,
-                        replaced_flag=replaced_flag,
                         arbiter=self._arbiter,
                         op_default_class=PriorityClass.P0,
                     )
                     preserved = ()
             finally:
+                self._active_replaced_flag_by_key.pop(path_lock_key, None)
                 if coord is not None:
                     coord.end_write(
                         key,
@@ -565,6 +578,16 @@ class ParquetStore:
     ) -> list[OHLCVBar]:
         """Read cached bars under worker thread lock without holding async lock while queued."""
         target = self.resolve_path(key)
+        if (
+            self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        lock = self._get_lock(key)
+        if lock.locked():
+            async with lock:
+                pass
         return await run_in_arbiter(
             self._read_bars_sync,
             target,
@@ -713,6 +736,16 @@ class ParquetStore:
         validate_root_symbol(source_key.contract_id, root_symbol)
         target = self.resolve_path(source_key)
         eff_now = now_utc if now_utc is not None else int(datetime.now(UTC).timestamp())
+        if (
+            self._coordinator is not None
+            and self._coordinator.get_quality_lock(source_key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(source_key):
+                pass
+        lock = self._get_lock(source_key)
+        if lock.locked():
+            async with lock:
+                pass
         return await run_in_arbiter(
             self._resample_sync,
             target,
