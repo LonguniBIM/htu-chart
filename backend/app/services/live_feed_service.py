@@ -394,6 +394,7 @@ class LiveFeedService:
         self._pending_recovery_ticks_count = 0
         self._recovery_task: asyncio.Task[None] | None = None
         self._live_tick_tasks: set[asyncio.Task[None]] = set()
+        self._corrupt_commit_tasks: set[asyncio.Task[None]] = set()
         self._live_persist_queue: deque[_LivePersistItem] = deque()
         self._live_pending_open: dict[tuple[str, bool, str], _LivePersistItem] = {}
         self._pending_close_ack: dict[tuple[str, bool, str], set[int]] = {}
@@ -1794,6 +1795,19 @@ class LiveFeedService:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
         self._live_tick_tasks.clear()
+        pending_corrupt = [t for t in self._corrupt_commit_tasks if not t.done()]
+        if pending_corrupt:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_corrupt, return_exceptions=True),
+                    timeout=2.0,
+                )
+            for task in pending_corrupt:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        self._corrupt_commit_tasks.clear()
         self._live_persist_worker_task = None
         self._live_persist_busy = False
         self._in_flight_persist_batch = ()
@@ -2410,17 +2424,25 @@ class LiveFeedService:
         )
 
     def _hold_successor_open(self, bar_evt: AggregatedBarEvent) -> None:
-        last_closed = self._aggregator.get_last_closed_time(
-            bar_evt.contract_id,
-            bar_evt.live_mode,
-            bar_evt.timeframe,
-        )
-        if last_closed is not None and bar_evt.bar.time <= last_closed:
-            return
         skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
-        existing = self._held_successor_open.get(skey)
-        if existing is None or bar_evt.bar.time >= existing.bar.time:
-            self._held_successor_open[skey] = bar_evt
+        active_open = self._aggregator.get_open_bar(*skey)
+        if active_open is None:
+            self._held_successor_open.pop(skey, None)
+            return
+        last_closed = self._aggregator.get_last_closed_time(*skey)
+        if last_closed is not None and active_open.time <= last_closed:
+            self._held_successor_open.pop(skey, None)
+            return
+        if bar_evt.bar.time != active_open.time:
+            bar_evt = AggregatedBarEvent(
+                contract_id=bar_evt.contract_id,
+                live_mode=bar_evt.live_mode,
+                timeframe=bar_evt.timeframe,
+                bar=active_open,
+                is_recovered_historical=False,
+                root_symbol=bar_evt.root_symbol,
+            )
+        self._held_successor_open[skey] = bar_evt
 
     def _release_ready_held_opens(
         self,
@@ -2445,6 +2467,9 @@ class LiveFeedService:
             held_evt = self._held_successor_open.pop(skey, None)
             if held_evt is None:
                 continue
+            active_open = self._aggregator.get_open_bar(skey[0], skey[1], skey[2])
+            if active_open is None:
+                continue
             last_closed = self._aggregator.get_last_closed_time(skey[0], skey[1], skey[2])
             batch_closed = (
                 closed_times_by_stream.get(skey)
@@ -2455,10 +2480,18 @@ class LiveFeedService:
                 (t for t in (last_closed, batch_closed) if t is not None),
                 default=None,
             )
-            if cutoff is not None and held_evt.bar.time <= cutoff:
+            if cutoff is not None and active_open.time <= cutoff:
                 continue
+            release_evt = AggregatedBarEvent(
+                contract_id=held_evt.contract_id,
+                live_mode=held_evt.live_mode,
+                timeframe=held_evt.timeframe,
+                bar=active_open,
+                is_recovered_historical=False,
+                root_symbol=held_evt.root_symbol,
+            )
             if self._broadcaster is not None:
-                self._broadcaster.publish_bar(held_evt)
+                self._broadcaster.publish_bar(release_evt)
 
     def _bump_generation_and_cancel_live_tasks(self) -> int:
         self._generation += 1
@@ -4424,14 +4457,19 @@ class LiveFeedService:
                             )
 
                 self._ensure_generation(recovery_gen)
-                if recovered_closed and self._broadcaster is not None:
+                if self._recovery_overflowed or c_state.unhealed_gap_starts:
+                    contract_had_gap = True
+
+                if (
+                    recovered_closed
+                    and not contract_had_gap
+                    and not c_state.unhealed_gap_starts
+                    and self._broadcaster is not None
+                ):
                     self._broadcaster.publish_resync_required(
                         "recovery_complete",
                         contract_id=cid,
                     )
-
-                if self._recovery_overflowed or c_state.unhealed_gap_starts:
-                    contract_had_gap = True
 
                 contract_degraded[cid] = contract_had_gap
                 if contract_had_gap:
@@ -4559,6 +4597,67 @@ class LiveFeedService:
             if exc is not None:
                 logger.warning("Unexpected live task error: %s", self._redact(str(exc)))
 
+    def _on_corrupt_commit_task_done(self, task: asyncio.Task[None]) -> None:
+        self._corrupt_commit_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning(
+                    "Unexpected corrupt-commit task error: %s",
+                    self._redact(str(exc)),
+                )
+
+    def _can_start_recovery_now(self) -> bool:
+        return (
+            self._running
+            and self._settings.signalr_enabled
+            and self._auth.is_connected
+            and self._hub.is_connected
+            and not self._is_rate_limit_cooldown_active()
+            and (self._recovery_task is None or self._recovery_task.done())
+        )
+
+    def _collect_unacked_closed_bars(
+        self,
+        closed_events: Sequence[AggregatedBarEvent],
+    ) -> list[AggregatedBarEvent]:
+        return (
+            [evt for evt in self._in_flight_persist_batch if evt.bar.is_closed]
+            + [
+                item.bar_evt
+                for item in self._live_persist_queue
+                if item.bar_evt.bar.is_closed
+            ]
+            + [evt for evt in closed_events if evt.bar.is_closed]
+        )
+
+    def _spawn_corrupt_commit_task(
+        self,
+        unacked_closed: Sequence[AggregatedBarEvent],
+        *,
+        err_msg: str,
+        name: str,
+        trigger_recovery: bool,
+    ) -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        task = asyncio.create_task(
+            self._handle_closed_batch_failure_or_overflow(
+                unacked_closed,
+                err_msg=err_msg,
+                expected_gen=None,
+                reraise_abort=False,
+                trigger_recovery=trigger_recovery,
+                already_fenced=True,
+            ),
+            name=name,
+        )
+        self._corrupt_commit_tasks.add(task)
+        task.add_done_callback(self._on_corrupt_commit_task_done)
+        return True
+
     def _handle_discarded_incomplete_bars(
         self,
         *,
@@ -4609,15 +4708,7 @@ class LiveFeedService:
         c_state.unresolved_gaps += 1
         c_state.last_error = "Late trade arrived after local bar close; reconciliation required"
         self._last_error = c_state.last_error
-        if (
-            trigger_reconcile
-            and self._running
-            and self._settings.signalr_enabled
-            and self._auth.is_connected
-            and self._hub.is_connected
-            and not self._is_rate_limit_cooldown_active()
-            and (self._recovery_task is None or self._recovery_task.done())
-        ):
+        if trigger_reconcile and self._can_start_recovery_now():
             self._bump_generation_and_cancel_live_tasks()
             self._transition_all_contracts("RECOVERING")
             self._start_recovery_task()
@@ -4796,7 +4887,26 @@ class LiveFeedService:
             return []
         if event.source_target == "GatewayTrade":
             c_state.last_trade_utc = eff_now
+        closed_events = [evt for evt in res.events if evt.bar.is_closed]
+        open_events = [evt for evt in res.events if not evt.bar.is_closed]
         if res.stale_local_buckets and event.source_target != "GatewayQuote":
+            if closed_events and self._can_start_recovery_now():
+                self._handle_stale_local_buckets(
+                    event.contract_id,
+                    res.stale_local_buckets,
+                    trigger_reconcile=False,
+                )
+                unacked_closed = self._collect_unacked_closed_bars(closed_events)
+                self._corrupt_commit_pending = True
+                self._bump_generation_and_cancel_live_tasks()
+                if not self._spawn_corrupt_commit_task(
+                    unacked_closed,
+                    err_msg="Stale local bucket reconcile interrupted live close commit",
+                    name="live_stale_reconcile_corrupt",
+                    trigger_recovery=True,
+                ):
+                    self._corrupt_commit_pending = False
+                return list(res.events)
             self._handle_stale_local_buckets(
                 event.contract_id,
                 res.stale_local_buckets,
@@ -4804,8 +4914,6 @@ class LiveFeedService:
             )
         if not res.events:
             return []
-        closed_events = [evt for evt in res.events if evt.bar.is_closed]
-        open_events = [evt for evt in res.events if not evt.bar.is_closed]
         if closed_events:
             overflowed = self._enqueue_live_persist_events(
                 closed_events,
@@ -4859,6 +4967,7 @@ class LiveFeedService:
                 and not self._live_persist_worker_task.done()
             )
             or any(not t.done() for t in self._live_tick_tasks)
+            or any(not t.done() for t in self._corrupt_commit_tasks)
         ):
             if self._live_persist_queue and (
                 self._live_persist_worker_task is None
@@ -4869,6 +4978,8 @@ class LiveFeedService:
                 await asyncio.gather(self._live_persist_worker_task, return_exceptions=True)
             elif self._live_tick_tasks:
                 await asyncio.gather(*tuple(self._live_tick_tasks), return_exceptions=True)
+            elif self._corrupt_commit_tasks:
+                await asyncio.gather(*tuple(self._corrupt_commit_tasks), return_exceptions=True)
             else:
                 break
 
@@ -4958,7 +5069,7 @@ class LiveFeedService:
     ) -> None:
         if not already_fenced and expected_gen is not None and self._generation != expected_gen:
             return
-        if self._stopping:
+        if self._stopping and not already_fenced:
             return
         prev_feed_state = self._feed_state
         self._last_error = err_msg
@@ -5055,15 +5166,8 @@ class LiveFeedService:
         self._broadcast_status()
         if cancelled_exc is not None:
             raise cancelled_exc
-        if trigger_recovery and not reraise_abort:
-            if (
-                self._running
-                and self._settings.signalr_enabled
-                and self._auth.is_connected
-                and self._hub.is_connected
-                and not self._is_rate_limit_cooldown_active()
-                and (self._recovery_task is None or self._recovery_task.done())
-            ):
+        if trigger_recovery and not reraise_abort and not self._stopping:
+            if self._can_start_recovery_now():
                 if not already_fenced:
                     self._bump_generation_and_cancel_live_tasks()
                 self._transition_all_contracts("RECOVERING")
@@ -5085,15 +5189,7 @@ class LiveFeedService:
         closed_events = [evt for evt in events if evt.bar.is_closed]
         open_events = [evt for evt in events if not evt.bar.is_closed]
         if closed_events and len(self._live_persist_queue) + len(closed_events) > maxsize:
-            unacked_closed = (
-                [evt for evt in self._in_flight_persist_batch if evt.bar.is_closed]
-                + [
-                    item.bar_evt
-                    for item in self._live_persist_queue
-                    if item.bar_evt.bar.is_closed
-                ]
-                + closed_events
-            )
+            unacked_closed = self._collect_unacked_closed_bars(closed_events)
             prev_feed_state = self._feed_state
             self._queue_overflow_count += 1
             self._corrupt_commit_pending = True
@@ -5120,24 +5216,14 @@ class LiveFeedService:
             self._recompute_aggregate_state()
             self._mark_degraded_timestamp(prev_feed_state)
             self._broadcast_status()
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
+            if not self._spawn_corrupt_commit_task(
+                unacked_closed,
+                err_msg="Live persist queue overflowed on closed bar batch",
+                name="live_persist_overflow_corrupt",
+                trigger_recovery=True,
+            ):
                 self._corrupt_commit_pending = False
                 return True
-            ovf_task = asyncio.create_task(
-                self._handle_closed_batch_failure_or_overflow(
-                    unacked_closed,
-                    err_msg="Live persist queue overflowed on closed bar batch",
-                    expected_gen=None,
-                    reraise_abort=False,
-                    trigger_recovery=True,
-                    already_fenced=True,
-                ),
-                name="live_persist_overflow_corrupt",
-            )
-            self._live_tick_tasks.add(ovf_task)
-            ovf_task.add_done_callback(self._on_live_task_done)
             return True
 
         ordered_events = closed_events + open_events
@@ -5728,66 +5814,67 @@ class LiveFeedService:
             return
 
         # Only flush elapsed open bars for LIVE contracts; RECOVERING uses REST + buffered ticks.
-        for cid, c_state in list(self._contracts.items()):
-            if c_state.state != "LIVE":
-                continue
-            live_gen = self._generation
-            with self._forming_lock:
-                open_before = {
-                    tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
-                    for tf_name in self._aggregator.timeframes
-                    if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
-                    is not None
-                }
-                flush_now = (
-                    now_ts
-                    if self._late_tick_grace_sec > 0
-                    else max(0, now_ts - self._bar_close_flush_grace_sec)
-                )
-                flushed = self._aggregator.flush_closed_bars(
-                    now_utc=flush_now,
+        if not self._corrupt_commit_pending:
+            for cid, c_state in list(self._contracts.items()):
+                if c_state.state != "LIVE":
+                    continue
+                live_gen = self._generation
+                with self._forming_lock:
+                    open_before = {
+                        tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+                        for tf_name in self._aggregator.timeframes
+                        if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
+                        is not None
+                    }
+                    flush_now = (
+                        now_ts
+                        if self._late_tick_grace_sec > 0
+                        else max(0, now_ts - self._bar_close_flush_grace_sec)
+                    )
+                    flushed = self._aggregator.flush_closed_bars(
+                        now_utc=flush_now,
+                        contract_id=cid,
+                        live_mode=c_state.live_mode,
+                    )
+                    open_after_bars = {
+                        tf_name: bar
+                        for tf_name in self._aggregator.timeframes
+                        if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
+                        is not None
+                    }
+                    open_after = {
+                        tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+                        for tf_name, bar in open_after_bars.items()
+                    }
+                    if flushed or open_after != open_before:
+                        k_rev = (cid.strip().upper(), bool(c_state.live_mode))
+                        self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
+                discarded_any = self._handle_discarded_incomplete_bars(
                     contract_id=cid,
                     live_mode=c_state.live_mode,
                 )
-                open_after_bars = {
-                    tf_name: bar
-                    for tf_name in self._aggregator.timeframes
-                    if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
-                    is not None
-                }
-                open_after = {
-                    tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
-                    for tf_name, bar in open_after_bars.items()
-                }
-                if flushed or open_after != open_before:
-                    k_rev = (cid.strip().upper(), bool(c_state.live_mode))
-                    self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
-            discarded_any = self._handle_discarded_incomplete_bars(
-                contract_id=cid,
-                live_mode=c_state.live_mode,
-            )
-            if flushed:
-                overflowed = self._enqueue_live_persist_events(
-                    flushed,
-                    now_utc=now_ts,
-                    broadcast=True,
-                    expected_gen=live_gen,
-                )
-                if not overflowed and not discarded_any:
-                    for tf_name, promoted_bar in open_after_bars.items():
-                        prev_meta = open_before.get(tf_name)
-                        if prev_meta is None or prev_meta[0] != promoted_bar.time:
-                            self._hold_successor_open(
-                                AggregatedBarEvent(
-                                    contract_id=cid,
-                                    live_mode=c_state.live_mode,
-                                    timeframe=tf_name,
-                                    bar=promoted_bar,
-                                    is_recovered_historical=False,
-                                    root_symbol=c_state.root_symbol,
+                if flushed:
+                    overflowed = self._enqueue_live_persist_events(
+                        flushed,
+                        now_utc=now_ts,
+                        broadcast=True,
+                        expected_gen=live_gen,
+                    )
+                    if not overflowed and not discarded_any:
+                        for tf_name, promoted_bar in open_after_bars.items():
+                            prev_meta = open_before.get(tf_name)
+                            if prev_meta is None or prev_meta[0] != promoted_bar.time:
+                                self._hold_successor_open(
+                                    AggregatedBarEvent(
+                                        contract_id=cid,
+                                        live_mode=c_state.live_mode,
+                                        timeframe=tf_name,
+                                        bar=promoted_bar,
+                                        is_recovered_historical=False,
+                                        root_symbol=c_state.root_symbol,
+                                    )
                                 )
-                            )
-                await self._flush_live_persist_worker()
+                    await self._flush_live_persist_worker()
 
         hub_token_stale = (
             self._feed_state in {"LIVE", "DEGRADED"}

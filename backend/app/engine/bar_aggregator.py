@@ -699,11 +699,32 @@ class BarAggregator:
                 # Never double-count ticks belonging to REST-confirmed 1m minutes into HTF bars.
                 return TickProcessResult(accepted=True, reason=None, events=())
             m1_last_closed = self._last_closed_times.get(m1_key)
-            if m1_last_closed is not None and m1_bucket <= m1_last_closed:
+            m1_projected_closed = m1_last_closed
+            if self._late_tick_grace_sec > 0 and "1m" not in skip_timeframes:
+                for state in self._collect_staged_states(m1_key):
+                    if eff_now < self._bar_deadline_utc(state.bar.time, "1m", eff_root):
+                        break
+                    m1_projected_closed = (
+                        state.bar.time
+                        if m1_projected_closed is None
+                        else max(m1_projected_closed, state.bar.time)
+                    )
+            if m1_projected_closed is not None and m1_bucket <= m1_projected_closed:
+                drained_events: list[AggregatedBarEvent] = []
+                if self._late_tick_grace_sec > 0:
+                    for drain_tf in self._timeframes:
+                        if drain_tf in skip_timeframes:
+                            continue
+                        due_closed, promoted_open = self._drain_due_grace_bars(
+                            (cid, live_mode, drain_tf), eff_now, eff_root
+                        )
+                        drained_events.extend(due_closed)
+                        if promoted_open is not None:
+                            drained_events.append(promoted_open)
                 return TickProcessResult(
                     accepted=True,
                     reason=None,
-                    events=(),
+                    events=tuple(drained_events),
                     stale_local_buckets=(("1m", m1_bucket),),
                 )
         for tf in self._timeframes:
@@ -1080,6 +1101,9 @@ class BarAggregator:
                     continue
 
                 # existing is None in grace mode
+                if eff_now >= self._bar_deadline_utc(bucket_ts, tf, eff_root):
+                    stale_local.append((tf, bucket_ts))
+                    continue
                 new_open = self._build_new_open_bar(
                     bucket_ts=bucket_ts,
                     price=price,

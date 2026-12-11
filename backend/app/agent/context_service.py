@@ -5445,6 +5445,7 @@ class ChartContextService:
                             )
                         )
                     )
+                    self._require_healthy_storage()
                     snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
                         relevant_keys,
                         pre_storage,
@@ -5544,7 +5545,9 @@ class ChartContextService:
 
         entry.waiters += 1
         try:
-            return await asyncio.shield(entry.task)
+            res = await asyncio.shield(entry.task)
+            self._require_healthy_storage()
+            return res
         finally:
             entry.waiters -= 1
             if entry.waiters <= 0 and not entry.task.done():
@@ -5695,6 +5698,7 @@ class ChartContextService:
                             )
                         )
                     )
+                    self._require_healthy_storage()
                     snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
                         relevant_keys,
                         pre_storage,
@@ -5909,7 +5913,9 @@ class ChartContextService:
 
         entry.waiters += 1
         try:
-            return await asyncio.shield(entry.task)
+            res = await asyncio.shield(entry.task)
+            self._require_healthy_storage()
+            return res
         finally:
             entry.waiters -= 1
             if entry.waiters <= 0 and not entry.task.done():
