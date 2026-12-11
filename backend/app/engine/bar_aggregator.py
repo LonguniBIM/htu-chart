@@ -114,13 +114,15 @@ def _collect_empty_elapsed_htf_buckets(
     eff_now: int,
     root_symbol: str | None,
     present_buckets: Collection[int],
+    late_tick_grace_sec: int = 0,
 ) -> list[tuple[int, str, str]]:
     """Reject elapsed open-session HTF buckets in covered range that have zero 1m bars."""
     if covered_start_utc is None:
         return []
+    effective_now = max(0, eff_now - late_tick_grace_sec) if late_tick_grace_sec > 0 else eff_now
     missing: list[tuple[int, str, str]] = []
     cur_open = first_bucket_open_at_or_after(covered_start_utc, timeframe)
-    while is_bar_closed(cur_open, timeframe, eff_now, root_symbol=root_symbol):
+    while is_bar_closed(cur_open, timeframe, effective_now, root_symbol=root_symbol):
         _, cur_end = bucket_bounds(cur_open, timeframe, root_symbol=root_symbol)
         if cur_open not in present_buckets and has_open_session_in_range(
             cur_open, cur_end, root_symbol=root_symbol
@@ -505,6 +507,17 @@ class BarAggregator:
     ) -> int:
         _, bar_end = bucket_bounds(bar_time, timeframe, root_symbol=eff_root)
         return bar_end + self._late_tick_grace_sec
+
+    def _is_bucket_due(
+        self,
+        bar_time: int,
+        timeframe: str,
+        eff_now: int,
+        eff_root: str | None,
+    ) -> bool:
+        if self._late_tick_grace_sec > 0:
+            return eff_now >= self._bar_deadline_utc(bar_time, timeframe, eff_root)
+        return is_bar_closed(bar_time, timeframe, eff_now, root_symbol=eff_root)
 
     def _update_pending_state(
         self,
@@ -1595,6 +1608,57 @@ class BarAggregator:
             rejected_ticks=tuple(rejected_ticks),
         )
 
+    def _restore_htf_staged_state(
+        self,
+        *,
+        stream_key: StreamKey,
+        tf: str,
+        eff_now: int,
+        eff_root: str | None,
+        pre_grace: _PendingBarState | None,
+        pre_future: dict[int, _PendingBarState] | None,
+        closed_times: set[int],
+        rejected_times: set[int],
+        last_closed: int | None,
+        open_bar_time: int | None,
+        incomplete_buckets: Collection[int] = (),
+    ) -> None:
+        """Restore unexpired pre-reconcile HTF grace/future bars when not superseded."""
+        if (
+            pre_grace is not None
+            and self._late_tick_grace_sec > 0
+            and eff_now < self._bar_deadline_utc(pre_grace.bar.time, tf, eff_root)
+            and pre_grace.bar.time not in closed_times
+            and pre_grace.bar.time not in rejected_times
+            and (last_closed is None or pre_grace.bar.time > last_closed)
+            and (open_bar_time is None or open_bar_time > pre_grace.bar.time)
+        ):
+            if pre_grace.bar.time in incomplete_buckets:
+                pre_grace.incomplete = True
+            self._grace_open_bars[stream_key] = pre_grace
+        if pre_future and self._late_tick_grace_sec > 0 and not rejected_times:
+            restored_grace = self._grace_open_bars.get(stream_key)
+            min_allowed = max(
+                (
+                    t
+                    for t in (
+                        last_closed,
+                        open_bar_time,
+                        restored_grace.bar.time if restored_grace is not None else None,
+                    )
+                    if t is not None
+                ),
+                default=None,
+            )
+            retained_futures = {
+                b_ts: f_state
+                for b_ts, f_state in pre_future.items()
+                if (min_allowed is None or b_ts > min_allowed)
+                and eff_now < self._bar_deadline_utc(b_ts, tf, eff_root)
+            }
+            if retained_futures:
+                self._pending_future_bars[stream_key] = retained_futures
+
     def reconcile_from_1m_bars(
         self,
         *,
@@ -1645,6 +1709,7 @@ class BarAggregator:
                 eff_now=eff_now,
                 root_symbol=eff_root,
                 present_buckets=(),
+                late_tick_grace_sec=self._late_tick_grace_sec,
             )
             current_htf_open = bucket_open_utc(eff_now, tf)
             key_1m = (cid, eff_live, "1m")
@@ -1692,6 +1757,19 @@ class BarAggregator:
                 )
 
             if pre_open is not None and (prev_closed is None or pre_open.time > prev_closed):
+                self._restore_htf_staged_state(
+                    stream_key=stream_key,
+                    tf=tf,
+                    eff_now=eff_now,
+                    eff_root=eff_root,
+                    pre_grace=pre_grace,
+                    pre_future=pre_future,
+                    closed_times=set(),
+                    rejected_times={r[0] for r in empty_rejected},
+                    last_closed=prev_closed,
+                    open_bar_time=pre_open.time,
+                    incomplete_buckets=htf_incomplete_buckets,
+                )
                 open_event = AggregatedBarEvent(
                     contract_id=cid,
                     live_mode=eff_live,
@@ -1709,6 +1787,19 @@ class BarAggregator:
                     last_closed_bar_time=prev_closed,
                     rejected_bars=tuple(empty_rejected),
                 )
+            self._restore_htf_staged_state(
+                stream_key=stream_key,
+                tf=tf,
+                eff_now=eff_now,
+                eff_root=eff_root,
+                pre_grace=pre_grace,
+                pre_future=pre_future,
+                closed_times=set(),
+                rejected_times={r[0] for r in empty_rejected},
+                last_closed=prev_closed,
+                open_bar_time=None,
+                incomplete_buckets=htf_incomplete_buckets,
+            )
             return ReconciliationResult(
                 contract_id=cid,
                 live_mode=eff_live,
@@ -1734,6 +1825,7 @@ class BarAggregator:
             eff_now=eff_now,
             root_symbol=eff_root,
             present_buckets=grouped,
+            late_tick_grace_sec=self._late_tick_grace_sec,
         )
         latest_open_bar: OHLCVBar | None = None
         latest_open_incomplete = False
@@ -1743,7 +1835,7 @@ class BarAggregator:
             _, htf_end = bucket_bounds(htf_open, tf, root_symbol=eff_root)
             expected_1m_count = max(1, (htf_end - htf_open) // 60)
             all_inputs_closed = all(b.is_closed for b in members)
-            bucket_elapsed = is_bar_closed(htf_open, tf, eff_now, root_symbol=eff_root)
+            bucket_elapsed = self._is_bucket_due(htf_open, tf, eff_now, eff_root)
             covered_ok = covered_start_utc is None or covered_start_utc <= htf_open
             full_1m_coverage = (
                 covered_ok
@@ -1912,45 +2004,18 @@ class BarAggregator:
         if rest_last_closed is not None:
             self._rest_authoritative_closed_times[stream_key] = rest_last_closed
 
-        closed_times_set = {e.bar.time for e in closed_events}
-        rejected_times_set = {r[0] for r in rejected_bars}
-        if (
-            pre_grace is not None
-            and self._late_tick_grace_sec > 0
-            and eff_now < self._bar_deadline_utc(pre_grace.bar.time, tf, eff_root)
-            and pre_grace.bar.time not in closed_times_set
-            and pre_grace.bar.time not in rejected_times_set
-            and (final_last_closed is None or pre_grace.bar.time > final_last_closed)
-            and (latest_open_bar is None or latest_open_bar.time > pre_grace.bar.time)
-        ):
-            self._grace_open_bars[stream_key] = pre_grace
-        if (
-            pre_future
-            and self._late_tick_grace_sec > 0
-            and not rejected_times_set
-        ):
-            min_allowed = max(
-                (
-                    t
-                    for t in (
-                        final_last_closed,
-                        latest_open_bar.time if latest_open_bar is not None else None,
-                        pre_grace.bar.time
-                        if stream_key in self._grace_open_bars and pre_grace is not None
-                        else None,
-                    )
-                    if t is not None
-                ),
-                default=None,
-            )
-            retained_futures = {
-                b_ts: f_state
-                for b_ts, f_state in pre_future.items()
-                if (min_allowed is None or b_ts > min_allowed)
-                and eff_now < self._bar_deadline_utc(b_ts, tf, eff_root)
-            }
-            if retained_futures:
-                self._pending_future_bars[stream_key] = retained_futures
+        self._restore_htf_staged_state(
+            stream_key=stream_key,
+            tf=tf,
+            eff_now=eff_now,
+            eff_root=eff_root,
+            pre_grace=pre_grace,
+            pre_future=pre_future,
+            closed_times={e.bar.time for e in closed_events},
+            rejected_times={r[0] for r in rejected_bars},
+            last_closed=final_last_closed,
+            open_bar_time=latest_open_bar.time if latest_open_bar is not None else None,
+        )
 
         return ReconciliationResult(
             contract_id=cid,

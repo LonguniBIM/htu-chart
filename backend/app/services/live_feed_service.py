@@ -3013,6 +3013,63 @@ class LiveFeedService:
                 c_state.unhealed_gap_buckets.pop(htf, None)
                 c_state.unhealed_gap_starts.pop(htf, None)
 
+    def _snapshot_contract_open_bars(
+        self,
+        contract_id: str,
+        live_mode: bool,
+    ) -> dict[str, tuple[int, float, float, float, float, float]]:
+        return {
+            tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+            for tf_name in self._aggregator.timeframes
+            if (bar := self._aggregator.get_open_bar(contract_id, live_mode, tf_name))
+            is not None
+        }
+
+    @staticmethod
+    def _resolve_effective_open_bar(
+        *,
+        recon_open_bar: AggregatedBarEvent | None,
+        live_open_bar: OHLCVBar | None,
+        cid: str,
+        live_mode: bool,
+        timeframe: str,
+        root_symbol: str | None,
+    ) -> AggregatedBarEvent | None:
+        if live_open_bar is None:
+            return None
+        if recon_open_bar is not None and recon_open_bar.bar == live_open_bar:
+            return recon_open_bar
+        return AggregatedBarEvent(
+            contract_id=cid,
+            live_mode=live_mode,
+            timeframe=timeframe,
+            bar=live_open_bar,
+            is_recovered_historical=False,
+            root_symbol=root_symbol,
+        )
+
+    def _publish_or_hold_recovery_open(
+        self,
+        open_evt: AggregatedBarEvent | None,
+        *,
+        expected_gen: int,
+        deferred_grace_flushes: Sequence[AggregatedBarEvent] | None = None,
+    ) -> None:
+        if open_evt is None:
+            return
+        skey_open = (open_evt.contract_id, open_evt.live_mode, open_evt.timeframe)
+        deferred_held = deferred_grace_flushes is not None and any(
+            e.contract_id == open_evt.contract_id
+            and e.live_mode == open_evt.live_mode
+            and e.timeframe == open_evt.timeframe
+            for e in deferred_grace_flushes
+        )
+        if deferred_held or self._is_stream_held(skey_open):
+            self._hold_successor_open(open_evt)
+        elif self._broadcaster is not None:
+            self._ensure_generation(expected_gen)
+            self._broadcaster.publish_bar(open_evt)
+
     async def _recover_single_timeframe_rest(
         self,
         *,
@@ -3025,6 +3082,7 @@ class LiveFeedService:
         align_for_higher_tfs: Sequence[str] = (),
         buffered_ticks_override: Sequence[SignalRTickEvent] | None = None,
         consume_pending: bool = True,
+        deferred_grace_flushes: list[AggregatedBarEvent] | None = None,
     ) -> tuple[bool, int, Any, bool, tuple[tuple[int, int], ...]]:
         self._ensure_generation(expected_gen)
         key = StorageDatasetKey("topstepx", c_state.live_mode, cid, tf)
@@ -3562,39 +3620,29 @@ class LiveFeedService:
 
         if flushed_grace:
             self._ensure_generation(expected_gen)
-            self._enqueue_live_persist_events(
-                flushed_grace,
-                now_utc=grace_flush_now,
-                broadcast=True,
-                expected_gen=expected_gen,
-            )
+            if deferred_grace_flushes is not None:
+                deferred_grace_flushes.extend(flushed_grace)
+            else:
+                self._enqueue_live_persist_events(
+                    flushed_grace,
+                    now_utc=grace_flush_now,
+                    broadcast=True,
+                    expected_gen=expected_gen,
+                )
 
-        effective_open_bar: AggregatedBarEvent | None
-        if live_open_bar is None:
-            effective_open_bar = None
-        elif recon.open_bar is not None and recon.open_bar.bar == live_open_bar:
-            effective_open_bar = recon.open_bar
-        else:
-            effective_open_bar = AggregatedBarEvent(
-                contract_id=cid,
-                live_mode=c_state.live_mode,
-                timeframe=tf,
-                bar=live_open_bar,
-                is_recovered_historical=False,
-                root_symbol=c_state.root_symbol,
-            )
-
-        if effective_open_bar is not None:
-            skey_open = (
-                effective_open_bar.contract_id,
-                effective_open_bar.live_mode,
-                effective_open_bar.timeframe,
-            )
-            if self._is_stream_held(skey_open):
-                self._hold_successor_open(effective_open_bar)
-            elif self._broadcaster is not None:
-                self._ensure_generation(expected_gen)
-                self._broadcaster.publish_bar(effective_open_bar)
+        effective_open_bar = self._resolve_effective_open_bar(
+            recon_open_bar=recon.open_bar,
+            live_open_bar=live_open_bar,
+            cid=cid,
+            live_mode=c_state.live_mode,
+            timeframe=tf,
+            root_symbol=c_state.root_symbol,
+        )
+        self._publish_or_hold_recovery_open(
+            effective_open_bar,
+            expected_gen=expected_gen,
+            deferred_grace_flushes=deferred_grace_flushes,
+        )
 
         effective_recon = (
             recon
@@ -3621,6 +3669,7 @@ class LiveFeedService:
         had_1m_gap: bool,
         expected_gen: int,
         non_blocking_1m_gap_spans: Sequence[tuple[int, int]] = (),
+        deferred_grace_flushes: list[AggregatedBarEvent] | None = None,
     ) -> bool:
         self._ensure_generation(expected_gen)
         key_1m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "1m")
@@ -3713,6 +3762,8 @@ class LiveFeedService:
                 )
                 c_state.watermarks[htf] = wm_htf.last_closed_bar_time
 
+            htf_flushed_grace: Sequence[AggregatedBarEvent] = ()
+            htf_flush_now = eff_now
             with self._forming_lock:
                 recon_htf = self._aggregator.reconcile_from_1m_bars(
                     contract_id=cid,
@@ -3725,6 +3776,25 @@ class LiveFeedService:
                     covered_start_utc=covered_start_utc,
                     excused_1m_gap_spans=effective_non_blocking_1m_spans,
                 )
+                if (
+                    self._late_tick_grace_sec > 0
+                    and self._aggregator.has_grace_open_bar(cid, c_state.live_mode, htf)
+                ):
+                    htf_flush_now = max(eff_now, self._clock())
+                    if htf_flush_now > eff_now:
+                        htf_flushed_grace = self._aggregator.flush_closed_bars(
+                            now_utc=htf_flush_now,
+                            contract_id=cid,
+                            live_mode=c_state.live_mode,
+                            timeframe=htf,
+                        )
+                        htf_discarded = self._aggregator.pop_discarded_incomplete_bars(
+                            contract_id=cid, live_mode=c_state.live_mode, timeframe=htf
+                        )
+                        for _dc, _dl, _dtf, d_time in htf_discarded:
+                            c_state.unresolved_gaps += 1
+                            self._record_gap_bucket(c_state, htf, d_time)
+                htf_live_open_bar = self._aggregator.get_open_bar(cid, c_state.live_mode, htf)
                 forming_k = (cid.strip().upper(), bool(c_state.live_mode))
                 self._forming_revs[forming_k] = self._forming_revs.get(forming_k, 0) + 1
             htf_closed_end = latest_closed_bucket_end_utc(
@@ -3971,17 +4041,31 @@ class LiveFeedService:
                 self._recovered_historical_count += 1
                 await self._emit_signal(closed_evt, "RECOVERED_HISTORICAL")
 
-            if recon_htf.open_bar is not None:
-                skey_open = (
-                    recon_htf.open_bar.contract_id,
-                    recon_htf.open_bar.live_mode,
-                    recon_htf.open_bar.timeframe,
-                )
-                if self._is_stream_held(skey_open):
-                    self._hold_successor_open(recon_htf.open_bar)
-                elif self._broadcaster is not None:
-                    self._ensure_generation(expected_gen)
-                    self._broadcaster.publish_bar(recon_htf.open_bar)
+            if htf_flushed_grace:
+                self._ensure_generation(expected_gen)
+                if deferred_grace_flushes is not None:
+                    deferred_grace_flushes.extend(htf_flushed_grace)
+                else:
+                    self._enqueue_live_persist_events(
+                        htf_flushed_grace,
+                        now_utc=htf_flush_now,
+                        broadcast=True,
+                        expected_gen=expected_gen,
+                    )
+
+            effective_htf_open = self._resolve_effective_open_bar(
+                recon_open_bar=recon_htf.open_bar,
+                live_open_bar=htf_live_open_bar,
+                cid=cid,
+                live_mode=c_state.live_mode,
+                timeframe=htf,
+                root_symbol=c_state.root_symbol,
+            )
+            self._publish_or_hold_recovery_open(
+                effective_htf_open,
+                expected_gen=expected_gen,
+                deferred_grace_flushes=deferred_grace_flushes,
+            )
         return recovered_any_closed
 
     async def _bootstrap_scanner_15m_history(
@@ -4411,6 +4495,7 @@ class LiveFeedService:
                 c_state.state = "RECOVERING"
                 contract_had_gap = False
                 recovered_closed = False
+                deferred_grace_flushes: list[AggregatedBarEvent] = []
                 try:
                     if "1m" in self._recovery_timeframes:
                         higher_tfs = [tf for tf in self._recovery_timeframes if tf != "1m"]
@@ -4428,6 +4513,7 @@ class LiveFeedService:
                             expected_gen=recovery_gen,
                             pending_by_contract=pending_by_contract,
                             align_for_higher_tfs=higher_tfs,
+                            deferred_grace_flushes=deferred_grace_flushes,
                         )
                         if had_gap:
                             contract_had_gap = True
@@ -4444,6 +4530,7 @@ class LiveFeedService:
                                 had_1m_gap=had_gap,
                                 expected_gen=recovery_gen,
                                 non_blocking_1m_gap_spans=non_blocking_1m_gap_spans,
+                                deferred_grace_flushes=deferred_grace_flushes,
                             ):
                                 recovered_closed = True
                     else:
@@ -4460,6 +4547,7 @@ class LiveFeedService:
                                         pending_by_contract=pending_by_contract,
                                         buffered_ticks_override=replayed_ticks,
                                         consume_pending=False,
+                                        deferred_grace_flushes=deferred_grace_flushes,
                                     )
                                 )
                                 if tf_idx == 0:
@@ -4476,6 +4564,14 @@ class LiveFeedService:
                             raise
                         if replayed_ticks:
                             self._consume_pending_contract_ticks(cid, len(replayed_ticks))
+                    if deferred_grace_flushes:
+                        self._ensure_generation(recovery_gen)
+                        self._enqueue_live_persist_events(
+                            deferred_grace_flushes,
+                            now_utc=max(eff_now, self._clock()),
+                            broadcast=True,
+                            expected_gen=recovery_gen,
+                        )
                 except (asyncio.CancelledError, _StaleGenerationAbort):
                     raise
                 except Exception as exc:
@@ -4955,8 +5051,19 @@ class LiveFeedService:
             )
         gen = self._generation
         with self._forming_lock:
+            open_before = self._snapshot_contract_open_bars(
+                c_state.contract_id, c_state.live_mode
+            )
+            discarded_before = len(self._aggregator._discarded_incomplete_bars)
             res = self._aggregator.process_tick(tick, now_utc=eff_now, root_symbol=root_sym)
-            if res.accepted and res.events:
+            open_after = self._snapshot_contract_open_bars(
+                c_state.contract_id, c_state.live_mode
+            )
+            if res.accepted and (
+                res.events
+                or open_after != open_before
+                or len(self._aggregator._discarded_incomplete_bars) != discarded_before
+            ):
                 k_rev = (c_state.contract_id.strip().upper(), bool(c_state.live_mode))
                 self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
         self._handle_discarded_incomplete_bars(
@@ -5109,13 +5216,24 @@ class LiveFeedService:
         if self._should_suppress_quote_rollover(event, c_state, eff_now):
             return
         with self._forming_lock:
+            open_before = self._snapshot_contract_open_bars(
+                c_state.contract_id, c_state.live_mode
+            )
+            discarded_before = len(self._aggregator._discarded_incomplete_bars)
             res = self._aggregator.process_tick(
                 tick,
                 now_utc=eff_now,
                 root_symbol=root_sym,
                 skip_timeframes=skip_timeframes,
             )
-            if res.accepted and res.events:
+            open_after = self._snapshot_contract_open_bars(
+                c_state.contract_id, c_state.live_mode
+            )
+            if res.accepted and (
+                res.events
+                or open_after != open_before
+                or len(self._aggregator._discarded_incomplete_bars) != discarded_before
+            ):
                 k_rev = (c_state.contract_id.strip().upper(), bool(c_state.live_mode))
                 self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
         self._handle_discarded_incomplete_bars(
