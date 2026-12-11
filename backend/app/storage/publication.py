@@ -81,7 +81,7 @@ class _StoragePublicationCoordinator:
         self._trackers: dict[StorageDatasetKey, _DatasetVersionTracker] = {}
         self._quality_locks_guard = threading.Lock()
         self._dataset_quality_locks: dict[StorageDatasetKey, asyncio.Lock] = {}
-        self._dataset_quality_thread_locks: dict[StorageDatasetKey, threading.Lock] = {}
+        self._dataset_quality_thread_locks: dict[StorageDatasetKey, threading.RLock] = {}
 
     @property
     def boot_id(self) -> str:
@@ -118,12 +118,12 @@ class _StoragePublicationCoordinator:
             finally:
                 _HELD_QUALITY_LOCKS.reset(token)
 
-    def get_quality_thread_lock(self, key: StorageDatasetKey) -> threading.Lock:
+    def get_quality_thread_lock(self, key: StorageDatasetKey) -> threading.RLock:
         """Return outer per-dataset logical quality/repair threading lock (Lock Level 1)."""
         with self._quality_locks_guard:
             lock = self._dataset_quality_thread_locks.get(key)
             if lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 self._dataset_quality_thread_locks[key] = lock
             return lock
 

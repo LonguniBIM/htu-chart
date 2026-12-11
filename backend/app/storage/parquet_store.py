@@ -286,7 +286,12 @@ class ParquetStore:
         preserve_existing_closed: bool,
         replaced_flag: list[bool] | None = None,
     ) -> tuple[int, int | None, int | None, int | None, str | None, tuple[int, ...]]:
-        with self._get_thread_lock(key):
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._get_thread_lock(key):
             existing_df = pl.DataFrame(schema=_POLARS_SCHEMA)
             existing_root: str | None = None
             if target.exists():
@@ -414,7 +419,12 @@ class ParquetStore:
         valid_bars: list[OHLCVBar],
         root_symbol: str | None,
     ) -> tuple[int, int | None, int | None, int | None, str | None]:
-        with self._get_thread_lock(key):
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._get_thread_lock(key):
             return self._upsert_sync(target, key, valid_bars, root_symbol)
 
     async def upsert_bars(
@@ -517,15 +527,16 @@ class ParquetStore:
                 )
             return written_rows, min_t, max_t, last_closed, preserved
 
-        quality_lock = (
-            self._coordinator.dataset_quality_lock(key)
-            if not _quality_lock_held and self._coordinator is not None
-            else contextlib.nullcontext()
+        if (
+            not _quality_lock_held
+            and self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        written_rows, min_t, max_t, last_closed, preserved = await self._run_locked(
+            key, _work
         )
-        async with quality_lock:
-            written_rows, min_t, max_t, last_closed, preserved = await self._run_locked(
-                key, _work
-            )
 
         return UpsertResult(
             key=key,

@@ -3499,17 +3499,20 @@ class LiveFeedService:
                 )
                 c_state.watermarks[htf] = wm_htf.last_closed_bar_time
 
-            recon_htf = self._aggregator.reconcile_from_1m_bars(
-                contract_id=cid,
-                live_mode=c_state.live_mode,
-                timeframe=htf,
-                closed_1m_bars=all_closed_1m,
-                open_1m_bar=open_1m_bar,
-                now_utc=eff_now,
-                root_symbol=c_state.root_symbol,
-                covered_start_utc=covered_start_utc,
-                excused_1m_gap_spans=effective_non_blocking_1m_spans,
-            )
+            with self._forming_lock:
+                recon_htf = self._aggregator.reconcile_from_1m_bars(
+                    contract_id=cid,
+                    live_mode=c_state.live_mode,
+                    timeframe=htf,
+                    closed_1m_bars=all_closed_1m,
+                    open_1m_bar=open_1m_bar,
+                    now_utc=eff_now,
+                    root_symbol=c_state.root_symbol,
+                    covered_start_utc=covered_start_utc,
+                    excused_1m_gap_spans=effective_non_blocking_1m_spans,
+                )
+                forming_k = (cid.strip().upper(), bool(c_state.live_mode))
+                self._forming_revs[forming_k] = self._forming_revs.get(forming_k, 0) + 1
             htf_closed_end = latest_closed_bucket_end_utc(
                 eff_now, htf, root_symbol=c_state.root_symbol
             )
@@ -3662,8 +3665,8 @@ class LiveFeedService:
                             )
                             for c_s, c_e in clean_htf_spans
                         ]
-                        wrote_htf_parquet = False
                         for (c_s, c_e), htf_fence in zip(clean_htf_spans, htf_fences, strict=True):
+                            span_bars = [b for b in closed_htf if c_s <= b.time < c_e]
                             committed = await self._await_shielded(
                                 self._sqlite.commit_paired_repair(
                                     key_htf,
@@ -3671,12 +3674,13 @@ class LiveFeedService:
                                     c_e,
                                     fence_seq=htf_fence,
                                     parquet_write=(
-                                        _write_htf_closed if not wrote_htf_parquet else None
+                                        (lambda sb=span_bars: _write_htf_closed(_closed_htf=sb))
+                                        if span_bars
+                                        else None
                                     ),
                                 )
                             )
                             if committed:
-                                wrote_htf_parquet = True
                                 c_state.coverage_heal_seq += 1
                                 self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
                     else:

@@ -408,7 +408,7 @@ def create_app(
             else:
                 loop._default_executor = None  # allow loop reuse in tests
             if drain_res.status == "QUIESCED_CLEAN":
-                shared_executor.shutdown(wait=True, cancel_futures=False)
+                shared_executor.shutdown(wait=False, cancel_futures=False)
                 sqlite_store.close()
             else:
                 logger.error(

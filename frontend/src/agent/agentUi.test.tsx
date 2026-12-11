@@ -11174,6 +11174,70 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         await store.loadPaneMtfTable("pane-2");
       });
       expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(2);
+
+      // 6) Adopting a new boot_id resets indicatorRevisionByPane so Boot A rev 10 -> Boot B rev 1 order 1 -> Boot B rev 1 order 2 succeeds.
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 10,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx],
+        },
+        contextRevision: 10,
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|135m|0" },
+        indicatorsByPane: { "pane-1": [initialInd] },
+      });
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentMtfTableMock.mockReset();
+      const makeBootRevResp = (
+        bootId: string,
+        rev: number,
+        orderId: number,
+        level: number,
+      ): AgentMtfTableResponse => ({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: rev,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: bootId, context_revision: rev, snapshot_order_id: orderId },
+        status_by_indicator_id: { "tm-fence-1": "ok" },
+        tables_by_indicator_id: {
+          "tm-fence-1": [
+            {
+              ...baseTable,
+              rows: [{ ...baseTable.rows[0]!, level }],
+            },
+          ],
+        },
+      });
+      fetchAgentMtfTableMock
+        .mockResolvedValueOnce(makeBootRevResp("boot-a", 10, 1, 5010))
+        .mockResolvedValueOnce(makeBootRevResp("boot-b", 1, 1, 6001))
+        .mockResolvedValueOnce(makeBootRevResp("boot-b", 1, 2, 6002));
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5010);
+      expect(useAgentStore.getState().contextRevision).toBe(10);
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(6001);
+      expect(useAgentStore.getState().contextRevision).toBe(1);
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(fetchAgentMtfTableMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ expected_context_revision: 1 }),
+        expect.any(AbortSignal),
+      );
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(6002);
     } finally {
       useChartSettingsStore.getState().reset();
     }

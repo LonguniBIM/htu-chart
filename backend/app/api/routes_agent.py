@@ -476,6 +476,8 @@ async def get_agent_mtf_table(
     context_service: Annotated[ChartContextService, Depends(_get_context_service)],
     workspace_id: Annotated[str, Query()] = "default",
     pane_id: Annotated[str | None, Query()] = None,
+    expected_context_revision: Annotated[int | None, Query(ge=0)] = None,
+    indicator_ids: Annotated[list[str] | None, Query()] = None,
 ) -> dict[str, Any] | Response:
     """Return lightweight linearizable Trend Magic MTF table snapshot on Lane 2 (P3)."""
     _require_agent_enabled(settings)
@@ -485,6 +487,8 @@ async def get_agent_mtf_table(
             context_service.get_mtf_table(
                 workspace_id=workspace_id,
                 pane_id=pane_id,
+                expected_context_revision=expected_context_revision,
+                indicator_ids=indicator_ids,
             ),
         )
     except asyncio.CancelledError:

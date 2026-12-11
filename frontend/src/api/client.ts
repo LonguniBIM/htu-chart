@@ -843,6 +843,8 @@ export async function fetchAgentMtfTable(
   params?: {
     workspace_id?: string | undefined;
     pane_id?: string | undefined;
+    expected_context_revision?: number | undefined;
+    indicator_ids?: string[] | undefined;
   },
   signal?: AbortSignal,
 ): Promise<AgentMtfTableResponse> {
@@ -852,6 +854,14 @@ export async function fetchAgentMtfTable(
   }
   if (params?.pane_id !== undefined) {
     query.set("pane_id", params.pane_id);
+  }
+  if (params?.expected_context_revision !== undefined) {
+    query.set("expected_context_revision", String(params.expected_context_revision));
+  }
+  if (params?.indicator_ids !== undefined) {
+    for (const id of params.indicator_ids) {
+      query.append("indicator_ids", id);
+    }
   }
   const qs = query.toString();
   const opts: RequestOptions = {};

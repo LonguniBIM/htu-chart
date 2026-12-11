@@ -5496,7 +5496,7 @@ class ChartContextService:
                 pane.playback_mode,
                 pane.replay_cursor_time,
                 ws.context_revision,
-                bool(show_closed_bt7h),
+                show_closed_bt7h,
                 bool(include_mtf_table),
             )
 
@@ -5536,7 +5536,10 @@ class ChartContextService:
         *,
         norm_ws: str,
         pane_id: str | None,
+        expected_context_revision: int | None = None,
+        indicator_ids: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
+        requested_id_set = set(indicator_ids) if indicator_ids is not None else None
         with with_offload_class(PriorityClass.P3):
             max_attempts = 3
             last_initial_rev = 0
@@ -5546,6 +5549,14 @@ class ChartContextService:
             for attempt in range(max_attempts):
                 async with self._workspace_lock(norm_ws):
                     ws = await self._ensure_workspace(norm_ws)
+                    if (
+                        expected_context_revision is not None
+                        and ws.context_revision != expected_context_revision
+                    ):
+                        raise RevisionConflictError(
+                            ws.context_revision,
+                            expected_context_revision,
+                        )
                     pane, eff_cid, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
                     replay_cutoff_utc = self._resolve_replay_cutoff_utc(
                         eff_cursor,
@@ -5567,6 +5578,7 @@ class ChartContextService:
                         and rec.tier == "rule_spec"
                         and rec.rule_spec is not None
                         and isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule)
+                        and (requested_id_set is None or rec.indicator_id in requested_id_set)
                     ]
                     initial_indicator_sigs = [
                         (rec.indicator_id, rec.spec_digest) for rec in mtf_records
@@ -5630,7 +5642,16 @@ class ChartContextService:
                         and rec.tier == "rule_spec"
                         and rec.rule_spec is not None
                         and isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule)
+                        and (requested_id_set is None or rec.indicator_id in requested_id_set)
                     ]
+                    if (
+                        expected_context_revision is not None
+                        and ws.context_revision != expected_context_revision
+                    ):
+                        raise RevisionConflictError(
+                            ws.context_revision,
+                            expected_context_revision,
+                        )
                     last_initial_rev = initial_context_revision
                     last_current_rev = ws.context_revision
                     if not (
@@ -5666,6 +5687,10 @@ class ChartContextService:
                         tables_by_indicator_id[ind_id] = list(
                             (ind.get("outputs") or {}).get("tables") or []
                         )
+                    spec_digests_by_indicator_id = {
+                        rec.indicator_id: rec.spec_digest
+                        for rec in mtf_records
+                    }
                     return {
                         "workspace_id": norm_ws,
                         "pane_id": cur_pane.pane_id,
@@ -5680,6 +5705,7 @@ class ChartContextService:
                         "status_by_indicator_id": self._derive_status_by_indicator_id(
                             evaluated_indicators
                         ),
+                        "spec_digests_by_indicator_id": spec_digests_by_indicator_id,
                         "tables_by_indicator_id": tables_by_indicator_id,
                     }
 
@@ -5796,12 +5822,33 @@ class ChartContextService:
         *,
         workspace_id: str = "default",
         pane_id: str | None = None,
+        expected_context_revision: int | None = None,
+        indicator_ids: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Return linearizable Trend Magic MTF table snapshot on Lane 2 (P3) with single-flight."""
         self._require_enabled()
         norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        clean_indicator_ids: tuple[str, ...] | None = None
+        if indicator_ids is not None:
+            seen_ids: set[str] = set()
+            ordered_ids: list[str] = []
+            for raw_id in indicator_ids:
+                for part in str(raw_id).split(","):
+                    clean_part = part.strip()
+                    if clean_part and clean_part not in seen_ids:
+                        seen_ids.add(clean_part)
+                        ordered_ids.append(clean_part)
+            clean_indicator_ids = tuple(ordered_ids)
         async with self._workspace_lock(norm_ws):
             ws = await self._ensure_workspace(norm_ws)
+            if (
+                expected_context_revision is not None
+                and ws.context_revision != expected_context_revision
+            ):
+                raise RevisionConflictError(
+                    ws.context_revision,
+                    expected_context_revision,
+                )
             pane, _, _ = self._resolve_target_pane(ws, pane_id=pane_id)
             sf_key = (
                 norm_ws,
@@ -5810,12 +5857,19 @@ class ChartContextService:
                 pane.playback_mode,
                 pane.replay_cursor_time,
                 ws.context_revision,
+                expected_context_revision,
+                clean_indicator_ids,
             )
 
         entry = self._mtf_table_inflight.get(sf_key)
         if entry is None or entry.task.done():
             task = asyncio.create_task(
-                self._compute_mtf_table_snapshot(norm_ws=norm_ws, pane_id=pane_id)
+                self._compute_mtf_table_snapshot(
+                    norm_ws=norm_ws,
+                    pane_id=pane_id,
+                    expected_context_revision=expected_context_revision,
+                    indicator_ids=clean_indicator_ids,
+                )
             )
             entry = _InflightMtfTableEntry(task=task)
             self._mtf_table_inflight[sf_key] = entry

@@ -3877,6 +3877,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 (res.table_snapshot_token !== undefined ||
                   lastAppliedTableTokenByPane.get(res.pane_id) === undefined ||
                   requestDispatchSeq >= prevAppliedSeq);
+              const bootChanged =
+                tokenBootId !== undefined &&
+                activeTableServerBootId !== null &&
+                tokenBootId !== activeTableServerBootId;
               let indicatorsToCommit = normalizedIndicators;
               if (!canApplyTables && tableVisibleAtStart && nowVisible) {
                 const existingById = new Map(
@@ -3900,14 +3904,19 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                       },
                     };
                   }
-                  return ind;
+                  return {
+                    ...ind,
+                    outputs: stripTablesFromOutputs(ind.outputs),
+                  };
                 });
               } else if (canApplyTables) {
                 appliedIncomingTables = true;
               }
               wroteState = true;
               return {
-                contextRevision: Math.max(state.contextRevision, res.context_revision),
+                contextRevision: bootChanged
+                  ? res.context_revision
+                  : Math.max(state.contextRevision, res.context_revision),
                 indicatorsByPane: {
                   ...state.indicatorsByPane,
                   [res.pane_id]: indicatorsToCommit,
@@ -3950,7 +3959,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
+            const adoptedNewBoot =
+              tokenBootId !== undefined &&
+              activeTableServerBootId !== null &&
+              tokenBootId !== activeTableServerBootId;
             if (appliedIncomingTables) {
+              if (adoptedNewBoot) {
+                indicatorRevisionByPane.clear();
+              }
               commitAppliedTableToken(
                 res.pane_id,
                 res.table_snapshot_token,
@@ -4195,6 +4211,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
         let wroteState = false;
         let digestMismatch = false;
+        let adoptedNewBoot = false;
         let updatedIndicators: AgentActiveIndicator[] | null = null;
         set((state) => {
           const curVisible = useChartSettingsStore.getState().trendMagicTableVisible;
@@ -4260,10 +4277,16 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           if (digestMismatch) {
             return state;
           }
+          adoptedNewBoot =
+            tokenBootId !== undefined &&
+            activeTableServerBootId !== null &&
+            tokenBootId !== activeTableServerBootId;
           wroteState = true;
           updatedIndicators = nextIndicators;
           return {
-            contextRevision: Math.max(state.contextRevision, res.context_revision),
+            contextRevision: adoptedNewBoot
+              ? res.context_revision
+              : Math.max(state.contextRevision, res.context_revision),
             indicatorsByPane: {
               ...state.indicatorsByPane,
               [res.pane_id]: nextIndicators,
@@ -4288,6 +4311,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (!wroteState || updatedIndicators === null) {
           return null;
         }
+        if (adoptedNewBoot) {
+          indicatorRevisionByPane.clear();
+        }
         commitAppliedTableToken(
           res.pane_id,
           res.table_snapshot_token,
@@ -4302,7 +4328,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         });
         indicatorRevisionByPane.set(
           res.pane_id,
-          Math.max(indicatorRevisionByPane.get(res.pane_id) ?? 0, res.context_revision),
+          adoptedNewBoot
+            ? res.context_revision
+            : Math.max(indicatorRevisionByPane.get(res.pane_id) ?? 0, res.context_revision),
         );
         return updatedIndicators;
       } catch (err: unknown) {

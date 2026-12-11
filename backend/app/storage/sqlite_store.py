@@ -644,6 +644,21 @@ class SqliteStore:
                 self._conn.close()
                 self._conn = None
 
+    async def _run_arbiter[T](
+        self,
+        func: Callable[..., T],
+        *args: Any,
+        op_default_class: PriorityClass = PriorityClass.P2,
+        **kwargs: Any,
+    ) -> T:
+        return await run_in_arbiter(
+            func,
+            *args,
+            arbiter=self._arbiter,
+            op_default_class=op_default_class,
+            **kwargs,
+        )
+
     _BT7H_CLAIMS_SELECT_BY_KEY_SQL = """
         SELECT id, provider, live_mode, contract_id, calculation_version,
                zone_id, claim_group, zone_kind, first_event_id,
@@ -1569,6 +1584,47 @@ class SqliteStore:
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
     ) -> None:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock:
+            self._record_coverage_sync_body(
+                key,
+                start_ts,
+                end_ts,
+                status=status,
+                quarantined_count=quarantined_count,
+                truncated=truncated,
+                provider_gap=provider_gap,
+                heal_existing=heal_existing,
+                skip_if_complete=skip_if_complete,
+                skip_if_source_complete_key=skip_if_source_complete_key,
+                fence_seq=fence_seq,
+                repair_reason=repair_reason,
+                repair_fence_seq=repair_fence_seq,
+                clear_provider_gaps=clear_provider_gaps,
+            )
+
+    def _record_coverage_sync_body(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        status: CoverageStatus,
+        quarantined_count: int = 0,
+        truncated: bool = False,
+        provider_gap: bool = False,
+        heal_existing: bool = False,
+        skip_if_complete: bool = False,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
+        fence_seq: int = 0,
+        repair_reason: str = "",
+        repair_fence_seq: int | None = None,
+        clear_provider_gaps: bool = False,
+    ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
         if status not in _VALID_COVERAGE_STATUSES:
@@ -1892,31 +1948,32 @@ class SqliteStore:
         _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
-        lock_ctx = (
-            self._coordinator.dataset_quality_lock(key)
-            if not _quality_lock_held and self._coordinator is not None
-            else contextlib.nullcontext()
+        if (
+            not _quality_lock_held
+            and self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        await run_in_arbiter(
+            self._record_coverage_sync,
+            key,
+            start_ts,
+            end_ts,
+            status=status,
+            quarantined_count=quarantined_count,
+            truncated=truncated,
+            provider_gap=provider_gap,
+            heal_existing=heal_existing,
+            skip_if_complete=skip_if_complete,
+            skip_if_source_complete_key=skip_if_source_complete_key,
+            fence_seq=fence_seq,
+            repair_reason=repair_reason,
+            repair_fence_seq=repair_fence_seq,
+            clear_provider_gaps=clear_provider_gaps,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
-        async with lock_ctx:
-            await run_in_arbiter(
-                self._record_coverage_sync,
-                key,
-                start_ts,
-                end_ts,
-                status=status,
-                quarantined_count=quarantined_count,
-                truncated=truncated,
-                provider_gap=provider_gap,
-                heal_existing=heal_existing,
-                skip_if_complete=skip_if_complete,
-                skip_if_source_complete_key=skip_if_source_complete_key,
-                fence_seq=fence_seq,
-                repair_reason=repair_reason,
-                repair_fence_seq=repair_fence_seq,
-                clear_provider_gaps=clear_provider_gaps,
-                arbiter=self._arbiter,
-                op_default_class=PriorityClass.P0,
-            )
 
     def _get_verified_complete_spans_locked(
         self,
@@ -2016,6 +2073,25 @@ class SqliteStore:
         return planned_ops
 
     def _clear_provider_gap_intervals_sync(
+        self,
+        key: StorageDatasetKey,
+        complete_ranges: Sequence[tuple[int, int]],
+        *,
+        require_complete_key: StorageDatasetKey | None = None,
+    ) -> int:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock:
+            return self._clear_provider_gap_intervals_sync_body(
+                key,
+                complete_ranges,
+                require_complete_key=require_complete_key,
+            )
+
+    def _clear_provider_gap_intervals_sync_body(
         self,
         key: StorageDatasetKey,
         complete_ranges: Sequence[tuple[int, int]],
@@ -2290,6 +2366,47 @@ class SqliteStore:
                     is_quality_mutation=True,
                 )
 
+    def _commit_quarantine_rule_a_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        quarantined_count: int = 1,
+        truncated: bool = False,
+        provider_gap: bool = False,
+        repair_reason: str = "quarantine",
+        skip_if_complete: bool = False,
+        if_not_superseded_since: int | None = None,
+    ) -> int:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._lock:
+            conn = self._ensure_conn_locked()
+            if if_not_superseded_since is not None:
+                max_seq = self._max_overlapping_fence_seq_locked(
+                    conn, key, start_ts, end_ts
+                )
+                if max_seq > if_not_superseded_since:
+                    return 0
+            fence_seq = self._allocate_fence_seq()
+            self._record_coverage_sync(
+                key,
+                start_ts,
+                end_ts,
+                status="CORRUPTED",
+                quarantined_count=quarantined_count,
+                truncated=truncated,
+                provider_gap=provider_gap,
+                skip_if_complete=skip_if_complete,
+                fence_seq=fence_seq,
+                repair_reason=repair_reason,
+            )
+            return fence_seq
+
     async def commit_quarantine_rule_a(
         self,
         key: StorageDatasetKey,
@@ -2304,42 +2421,49 @@ class SqliteStore:
         if_not_superseded_since: int | None = None,
         parquet_write: Callable[[], Any] | None = None,
     ) -> int:
-        """Rule A: Under per-key quality lock, durably commit fenced SQLite CORRUPTED first."""
-        quality_lock = (
-            self._coordinator.dataset_quality_lock(key)
+        """Rule A: Under worker quality lock, durably commit fenced SQLite CORRUPTED first."""
+        fence_seq = await run_in_arbiter(
+            self._commit_quarantine_rule_a_sync,
+            key,
+            start_ts,
+            end_ts,
+            quarantined_count=quarantined_count,
+            truncated=truncated,
+            provider_gap=provider_gap,
+            repair_reason=repair_reason,
+            skip_if_complete=skip_if_complete,
+            if_not_superseded_since=if_not_superseded_since,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+        if fence_seq > 0 and parquet_write is not None:
+            res = parquet_write()
+            if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                await res
+        return fence_seq
+
+    def _begin_paired_repair_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> int:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
             if self._coordinator is not None
             else contextlib.nullcontext()
         )
-        async with quality_lock:
-            if if_not_superseded_since is not None:
-                max_seq = await run_in_arbiter(
-                    self._max_overlapping_fence_seq_sync,
-                    key,
-                    start_ts,
-                    end_ts,
-                    arbiter=self._arbiter,
-                    op_default_class=PriorityClass.P0,
-                )
-                if max_seq > if_not_superseded_since:
-                    return 0
+        with quality_thread_lock, self._lock:
             fence_seq = self._allocate_fence_seq()
-            await self.record_coverage(
+            self._record_coverage_sync(
                 key,
                 start_ts,
                 end_ts,
                 status="CORRUPTED",
-                quarantined_count=quarantined_count,
-                truncated=truncated,
-                provider_gap=provider_gap,
-                skip_if_complete=skip_if_complete,
+                quarantined_count=0,
                 fence_seq=fence_seq,
-                repair_reason=repair_reason,
-                _quality_lock_held=True,
+                repair_reason="repair_in_progress",
             )
-            if parquet_write is not None:
-                res = parquet_write()
-                if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
-                    await res
             return fence_seq
 
     async def begin_paired_repair(
@@ -2348,25 +2472,15 @@ class SqliteStore:
         start_ts: int,
         end_ts: int,
     ) -> int:
-        """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality lock."""
-        quality_lock = (
-            self._coordinator.dataset_quality_lock(key)
-            if self._coordinator is not None
-            else contextlib.nullcontext()
+        """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality thread lock."""
+        return await run_in_arbiter(
+            self._begin_paired_repair_sync,
+            key,
+            start_ts,
+            end_ts,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
-        async with quality_lock:
-            fence_seq = self._allocate_fence_seq()
-            await self.record_coverage(
-                key,
-                start_ts,
-                end_ts,
-                status="CORRUPTED",
-                quarantined_count=0,
-                fence_seq=fence_seq,
-                repair_reason="repair_in_progress",
-                _quality_lock_held=True,
-            )
-            return fence_seq
 
     async def commit_paired_repair(
         self,
@@ -2943,11 +3057,12 @@ class SqliteStore:
         force: bool = False,
     ) -> FeedWatermark:
         """Persist a closed-bar watermark (advancing monotonically unless force=True)."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._upsert_watermark_sync,
             key,
             last_closed_bar_time,
             force=force,
+            op_default_class=PriorityClass.P0,
         )
 
     def _list_watermarks_sync(
@@ -3002,11 +3117,12 @@ class SqliteStore:
         contract_id: str | None = None,
     ) -> list[FeedWatermark]:
         """List persisted closed-bar watermarks with optional filters."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._list_watermarks_sync,
             provider=provider,
             live_mode=live_mode,
             contract_id=contract_id,
+            op_default_class=PriorityClass.P1,
         )
 
     @staticmethod
@@ -3157,7 +3273,7 @@ class SqliteStore:
         next_attempt_at_utc: int | None = None,
     ) -> EnqueueAlertResult:
         """Transactionally enqueue an alert into alert_outbox with UNIQUE dedup."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._enqueue_alert_outbox_sync,
             strategy_id=strategy_id,
             strategy_version=strategy_version,
@@ -3172,6 +3288,7 @@ class SqliteStore:
             alert_kind=alert_kind,
             max_attempts=max_attempts,
             next_attempt_at_utc=next_attempt_at_utc,
+            op_default_class=PriorityClass.P0,
         )
 
     _EXPIRE_LEGACY_BT7H_FORMATION_OUTBOX_SQL = """
@@ -3221,7 +3338,11 @@ class SqliteStore:
 
     async def expire_stale_outbox_alerts(self, now_utc: int) -> int:
         """Atomically expire all PENDING outbox alerts whose TTL has elapsed."""
-        return await asyncio.to_thread(self._expire_stale_outbox_alerts_sync, now_utc)
+        return await self._run_arbiter(
+            self._expire_stale_outbox_alerts_sync,
+            now_utc,
+            op_default_class=PriorityClass.P2,
+        )
 
     def _claim_due_outbox_alerts_sync(
         self,
@@ -3294,11 +3415,12 @@ class SqliteStore:
         exclude_ids: Collection[int] = (),
     ) -> list[AlertOutboxRecord]:
         """Expire stale rows and return non-expired PENDING alerts due for delivery."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._claim_due_outbox_alerts_sync,
             now_utc,
             limit,
             exclude_ids=exclude_ids,
+            op_default_class=PriorityClass.P0,
         )
 
     def _mark_outbox_delivered_sync(self, alert_id: int, now_utc: int) -> bool:
@@ -3323,7 +3445,12 @@ class SqliteStore:
 
     async def mark_outbox_delivered(self, alert_id: int, now_utc: int) -> bool:
         """Transition a PENDING outbox alert to terminal DELIVERED state."""
-        return await asyncio.to_thread(self._mark_outbox_delivered_sync, alert_id, now_utc)
+        return await self._run_arbiter(
+            self._mark_outbox_delivered_sync,
+            alert_id,
+            now_utc,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _mark_outbox_retry_sync(
         self,
@@ -3384,12 +3511,13 @@ class SqliteStore:
         error: str,
     ) -> AlertStatus | None:
         """Record a transient failure, respecting TTL expiry and max_attempts bounds."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._mark_outbox_retry_sync,
             alert_id,
             now_utc,
             next_attempt_at_utc,
             error,
+            op_default_class=PriorityClass.P0,
         )
 
     def _mark_outbox_failed_sync(
@@ -3429,12 +3557,13 @@ class SqliteStore:
         increment_attempt: bool = True,
     ) -> bool:
         """Transition a PENDING outbox alert to terminal FAILED state."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._mark_outbox_failed_sync,
             alert_id,
             now_utc,
             error,
             increment_attempt=increment_attempt,
+            op_default_class=PriorityClass.P0,
         )
 
     def _mark_outbox_expired_sync(
@@ -3468,11 +3597,12 @@ class SqliteStore:
         error: str | None = None,
     ) -> bool:
         """Transition a PENDING outbox alert to terminal EXPIRED state."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._mark_outbox_expired_sync,
             alert_id,
             now_utc,
             error,
+            op_default_class=PriorityClass.P2,
         )
 
     def _get_outbox_alert_sync(self, alert_id: int) -> AlertOutboxRecord | None:
@@ -3487,7 +3617,11 @@ class SqliteStore:
 
     async def get_outbox_alert(self, alert_id: int) -> AlertOutboxRecord | None:
         """Fetch a single outbox alert record by ID, or None if absent."""
-        return await asyncio.to_thread(self._get_outbox_alert_sync, alert_id)
+        return await self._run_arbiter(
+            self._get_outbox_alert_sync,
+            alert_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_outbox_alerts_sync(
         self,
@@ -3526,7 +3660,12 @@ class SqliteStore:
         limit: int = 50,
     ) -> list[AlertOutboxRecord]:
         """List alert outbox records ordered newest-first, optionally filtered by status."""
-        return await asyncio.to_thread(self._list_outbox_alerts_sync, status, limit)
+        return await self._run_arbiter(
+            self._list_outbox_alerts_sync,
+            status,
+            limit,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_outbox_summary_sync(self) -> dict[str, int]:
         with self._lock:
@@ -3553,7 +3692,10 @@ class SqliteStore:
 
     async def get_outbox_summary(self) -> dict[str, int]:
         """Return aggregate alert_outbox row counts by status."""
-        return await asyncio.to_thread(self._get_outbox_summary_sync)
+        return await self._run_arbiter(
+            self._get_outbox_summary_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     _LAYOUT_SELECT = """
         SELECT id, name, template_id, panes_json, sync_config_json,
@@ -3907,11 +4049,17 @@ class SqliteStore:
 
     async def revert_default_tf_135m_migration(self) -> bool:
         """Atomically revert the 135m migration if layout-4-future is unchanged post-migration."""
-        return await asyncio.to_thread(self._revert_default_tf_135m_migration_sync)
+        return await self._run_arbiter(
+            self._revert_default_tf_135m_migration_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     async def ensure_default_layout(self) -> LayoutRecord:
         """Idempotently seed the default '4 Future' layout when layouts table is empty."""
-        return await asyncio.to_thread(self._ensure_default_layout_sync)
+        return await self._run_arbiter(
+            self._ensure_default_layout_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_layouts_sync(self) -> list[LayoutRecord]:
         with self._lock:
@@ -3936,7 +4084,10 @@ class SqliteStore:
 
     async def list_layouts(self) -> list[LayoutRecord]:
         """Return all layouts ordered by is_default DESC, created_at_utc ASC, id ASC."""
-        return await asyncio.to_thread(self._list_layouts_sync)
+        return await self._run_arbiter(
+            self._list_layouts_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_layout_sync(self, layout_id: str) -> LayoutRecord | None:
         if not isinstance(layout_id, str) or not layout_id.strip():
@@ -3952,7 +4103,11 @@ class SqliteStore:
 
     async def get_layout(self, layout_id: str) -> LayoutRecord | None:
         """Fetch a single layout by ID, or None if absent."""
-        return await asyncio.to_thread(self._get_layout_sync, layout_id)
+        return await self._run_arbiter(
+            self._get_layout_sync,
+            layout_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _create_layout_sync(
         self,
@@ -4033,7 +4188,7 @@ class SqliteStore:
         layout_id: str | None = None,
     ) -> LayoutRecord:
         """Create and persist a named layout atomically inside a SQLite transaction."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._create_layout_sync,
             name=name,
             template_id=template_id,
@@ -4041,6 +4196,7 @@ class SqliteStore:
             sync_config=sync_config,
             is_default=is_default,
             layout_id=layout_id,
+            op_default_class=PriorityClass.P1,
         )
 
     def _update_layout_sync(
@@ -4141,7 +4297,7 @@ class SqliteStore:
         is_default: bool | None = None,
     ) -> LayoutRecord | None:
         """Update an existing named layout atomically, or return None if absent."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._update_layout_sync,
             layout_id,
             name=name,
@@ -4149,6 +4305,7 @@ class SqliteStore:
             panes=panes,
             sync_config=sync_config,
             is_default=is_default,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_layout_sync(self, layout_id: str) -> bool:
@@ -4195,7 +4352,11 @@ class SqliteStore:
 
     async def delete_layout(self, layout_id: str) -> bool:
         """Delete a layout, promoting oldest remaining if default; guard last layout."""
-        return await asyncio.to_thread(self._delete_layout_sync, layout_id)
+        return await self._run_arbiter(
+            self._delete_layout_sync,
+            layout_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     @staticmethod
     def _normalize_drawing_scope_params(
@@ -4563,11 +4724,12 @@ class SqliteStore:
         pane_id: str | None = None,
     ) -> DrawingScopeSnapshot:
         """Return persisted drawings and scope revision metadata for a target scope."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._list_drawings_scope_sync,
             symbol,
             contract_id=contract_id,
             pane_id=pane_id,
+            op_default_class=PriorityClass.P1,
         )
 
     def _execute_drawing_command_sync(
@@ -4838,7 +5000,7 @@ class SqliteStore:
         | None = None,
     ) -> DrawingCommandExecutionResult:
         """Atomically execute a drawing command with idempotency, OCC, and Undo history."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._execute_drawing_command_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -4850,6 +5012,7 @@ class SqliteStore:
             request_fingerprint=request_fingerprint,
             idempotency_key=idempotency_key,
             merge_validator=merge_validator,
+            op_default_class=PriorityClass.P1,
         )
 
     def _undo_drawing_command_sync(
@@ -4997,7 +5160,7 @@ class SqliteStore:
         idempotency_key: str | None = None,
     ) -> DrawingCommandExecutionResult:
         """Atomically undo the latest drawing command in scope with OCC and idempotency."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._undo_drawing_command_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -5006,6 +5169,7 @@ class SqliteStore:
             actor=actor,
             request_fingerprint=request_fingerprint,
             idempotency_key=idempotency_key,
+            op_default_class=PriorityClass.P1,
         )
 
     def _redo_drawing_command_sync(
@@ -5143,7 +5307,7 @@ class SqliteStore:
         idempotency_key: str | None = None,
     ) -> DrawingCommandExecutionResult:
         """Atomically redo the next undone drawing command in scope with OCC and idempotency."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._redo_drawing_command_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -5152,6 +5316,7 @@ class SqliteStore:
             actor=actor,
             request_fingerprint=request_fingerprint,
             idempotency_key=idempotency_key,
+            op_default_class=PriorityClass.P1,
         )
 
     @staticmethod
@@ -5200,7 +5365,11 @@ class SqliteStore:
         self, drawing_type: str | None = None
     ) -> list[DrawingTemplateRecord]:
         """List saved drawing style/metadata templates, optionally filtered by drawing_type."""
-        return await asyncio.to_thread(self._list_drawing_templates_sync, drawing_type)
+        return await self._run_arbiter(
+            self._list_drawing_templates_sync,
+            drawing_type,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_drawing_template_sync(
         self,
@@ -5292,12 +5461,13 @@ class SqliteStore:
         metadata: dict[str, Any],
     ) -> DrawingTemplateRecord:
         """Create or update a named drawing template keyed by (drawing_type, name)."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._upsert_drawing_template_sync,
             name=name,
             drawing_type=drawing_type,
             style=style,
             metadata=metadata,
+            op_default_class=PriorityClass.P1,
         )
 
     def _set_default_drawing_template_sync(
@@ -5370,8 +5540,11 @@ class SqliteStore:
         self, template_id: str, is_default: bool = True
     ) -> DrawingTemplateRecord | None:
         """Atomically set or unset a saved drawing template as the default for its drawing_type."""
-        return await asyncio.to_thread(
-            self._set_default_drawing_template_sync, template_id, is_default
+        return await self._run_arbiter(
+            self._set_default_drawing_template_sync,
+            template_id,
+            is_default,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_drawing_template_sync(self, template_id: str) -> bool:
@@ -5387,7 +5560,11 @@ class SqliteStore:
 
     async def delete_drawing_template(self, template_id: str) -> bool:
         """Delete a saved drawing template by ID."""
-        return await asyncio.to_thread(self._delete_drawing_template_sync, template_id)
+        return await self._run_arbiter(
+            self._delete_drawing_template_sync,
+            template_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_user_preference_sync(self, key: str) -> dict[str, Any] | None:
         clean_key = _validate_non_empty_str(key, "key")
@@ -5404,7 +5581,11 @@ class SqliteStore:
 
     async def get_user_preference(self, key: str) -> dict[str, Any] | None:
         """Read a JSON preference object by key."""
-        return await asyncio.to_thread(self._get_user_preference_sync, key)
+        return await self._run_arbiter(
+            self._get_user_preference_sync,
+            key,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_user_preference_sync(
         self, key: str, value: Mapping[str, Any]
@@ -5437,7 +5618,12 @@ class SqliteStore:
         self, key: str, value: Mapping[str, Any]
     ) -> dict[str, Any]:
         """Persist a JSON preference object keyed by name."""
-        return await asyncio.to_thread(self._upsert_user_preference_sync, key, value)
+        return await self._run_arbiter(
+            self._upsert_user_preference_sync,
+            key,
+            value,
+            op_default_class=PriorityClass.P1,
+        )
 
     @staticmethod
     def _row_to_chart_setting_template(row: sqlite3.Row) -> dict[str, Any]:
@@ -5463,7 +5649,10 @@ class SqliteStore:
 
     async def list_chart_setting_templates(self) -> list[dict[str, Any]]:
         """List saved Chart Settings templates ordered by name."""
-        return await asyncio.to_thread(self._list_chart_setting_templates_sync)
+        return await self._run_arbiter(
+            self._list_chart_setting_templates_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_chart_setting_template_sync(
         self, name: str, settings: Mapping[str, Any]
@@ -5531,8 +5720,11 @@ class SqliteStore:
         self, name: str, settings: Mapping[str, Any]
     ) -> dict[str, Any]:
         """Create or update a named Chart Settings template (case-insensitive name match)."""
-        return await asyncio.to_thread(
-            self._upsert_chart_setting_template_sync, name, settings
+        return await self._run_arbiter(
+            self._upsert_chart_setting_template_sync,
+            name,
+            settings,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_chart_setting_template_sync(self, template_id: str) -> bool:
@@ -5548,7 +5740,11 @@ class SqliteStore:
 
     async def delete_chart_setting_template(self, template_id: str) -> bool:
         """Delete a saved Chart Settings template by ID."""
-        return await asyncio.to_thread(self._delete_chart_setting_template_sync, template_id)
+        return await self._run_arbiter(
+            self._delete_chart_setting_template_sync,
+            template_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_agent_indicators_sync(self, workspace_id: str) -> list[dict[str, Any]]:
         clean_ws = _validate_non_empty_str(workspace_id, "workspace_id")
@@ -6979,7 +7175,7 @@ class SqliteStore:
         max_attempts: int = 4,
     ) -> Bt7hLiveEventClaimResult:
         """Atomically persist BT_7H event, claim 1st-per-zone reservation, and enqueue outbox."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._record_bt7h_live_event_and_claim_outbox_sync,
             event_id=event_id,
             provider=provider,
@@ -6998,6 +7194,7 @@ class SqliteStore:
             created_at_utc=created_at_utc,
             expires_at_utc=expires_at_utc,
             max_attempts=max_attempts,
+            op_default_class=PriorityClass.P0,
         )
 
     def _get_bt7h_signal_event_sync(self, event_id: str) -> Bt7hSignalEventRecord | None:
@@ -7012,7 +7209,11 @@ class SqliteStore:
 
     async def get_bt7h_signal_event(self, event_id: str) -> Bt7hSignalEventRecord | None:
         """Fetch a single BT_7H signal event by event_id with derived outbox delivery status."""
-        return await asyncio.to_thread(self._get_bt7h_signal_event_sync, event_id)
+        return await self._run_arbiter(
+            self._get_bt7h_signal_event_sync,
+            event_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_bt7h_signal_events_sync(
         self,
@@ -7055,12 +7256,13 @@ class SqliteStore:
         limit: int = 200,
     ) -> list[Bt7hSignalEventRecord]:
         """List persisted BT_7H signal events with derived alert_outbox delivery status."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._list_bt7h_signal_events_sync,
             symbol=symbol,
             contract_id=contract_id,
             zone_id=zone_id,
             limit=limit,
+            op_default_class=PriorityClass.P1,
         )
 
     def _get_bt7h_zone_claim_sync(
@@ -7105,7 +7307,7 @@ class SqliteStore:
         claim_group: BT7HClaimGroup = "REVERSE",
     ) -> Bt7hZoneClaimRecord | None:
         """Fetch a durable 1st-per-zone-and-claim-group Telegram alert claim, or None."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._get_bt7h_zone_claim_sync,
             provider=provider,
             live_mode=live_mode,
@@ -7113,6 +7315,7 @@ class SqliteStore:
             calculation_version=calculation_version,
             zone_id=zone_id,
             claim_group=claim_group,
+            op_default_class=PriorityClass.P1,
         )
 
     @staticmethod
@@ -7489,10 +7692,11 @@ class SqliteStore:
         stop_event: threading.Event | None = None,
     ) -> Bt7hHistoricalBatchResult:
         """Atomically upsert historical BT_7H events without overwriting live provenance."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._upsert_bt7h_historical_events_batch_sync,
             items,
             stop_event=stop_event,
+            op_default_class=PriorityClass.P2,
         )
 
     def _query_bt7h_signal_events_sync(
@@ -7627,7 +7831,7 @@ class SqliteStore:
         order: Literal["asc", "desc"] = "asc",
     ) -> Bt7hSignalEventPage:
         """Query bt7h_signal_events with filters, pagination, and derived outbox delivery."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._query_bt7h_signal_events_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -7642,6 +7846,7 @@ class SqliteStore:
             limit=limit,
             offset=offset,
             order=order,
+            op_default_class=PriorityClass.P1,
         )
 
     def _load_hub_restriction_state_sync(self) -> HubRestrictionLoadResult:
@@ -7739,7 +7944,10 @@ class SqliteStore:
 
     async def load_hub_restriction_state(self) -> HubRestrictionLoadResult:
         """Load persisted hub_restriction_state safely, failing closed on corruption/PENDING."""
-        return await asyncio.to_thread(self._load_hub_restriction_state_sync)
+        return await self._run_arbiter(
+            self._load_hub_restriction_state_sync,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _write_hub_restriction_state_sync(
         self,
@@ -7809,10 +8017,11 @@ class SqliteStore:
         reason: str = "",
     ) -> HubRestrictionState:
         """Persist hub_restriction_state durably with PRAGMA synchronous=FULL + BEGIN IMMEDIATE."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._write_hub_restriction_state_sync,
             kind=kind,
             duration_sec=duration_sec,
             paused=paused,
             reason=reason,
+            op_default_class=PriorityClass.P0,
         )
