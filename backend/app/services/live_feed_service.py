@@ -213,6 +213,10 @@ class _StaleGenerationAbort(Exception):
     """Internal control-flow signal when a newer disconnect/recovery supersedes work."""
 
 
+class _RestAuthoritativeBarMissingError(RuntimeError):
+    """Raised when SQLite COMPLETE claims a bar that is missing in Parquet/REST."""
+
+
 class FeedResumeDeniedError(Exception):
     """Typed barrier denial raised when manual feed resume is blocked."""
 
@@ -305,11 +309,14 @@ class LiveFeedService:
             self._late_tick_grace_sec = self._aggregator.late_tick_grace_sec
         else:
             self._aggregator = aggregator
-            self._late_tick_grace_sec = (
-                aggregator.late_tick_grace_sec
-                if late_tick_grace_sec is None
-                else max(0, int(late_tick_grace_sec))
-            )
+            if late_tick_grace_sec is not None:
+                req_grace = max(0, int(late_tick_grace_sec))
+                if req_grace != aggregator.late_tick_grace_sec:
+                    raise ValueError(
+                        "late_tick_grace_sec must match injected aggregator.late_tick_grace_sec "
+                        f"({req_grace} != {aggregator.late_tick_grace_sec})"
+                    )
+            self._late_tick_grace_sec = self._aggregator.late_tick_grace_sec
         self._broadcaster = broadcaster
         raw_tfs = (
             self._aggregator.timeframes
@@ -391,6 +398,8 @@ class LiveFeedService:
         self._live_pending_open: dict[tuple[str, bool, str], _LivePersistItem] = {}
         self._pending_close_ack: dict[tuple[str, bool, str], set[int]] = {}
         self._held_successor_open: dict[tuple[str, bool, str], AggregatedBarEvent] = {}
+        self._in_flight_persist_batch: tuple[AggregatedBarEvent, ...] = ()
+        self._corrupt_commit_pending: bool = False
         self._storage_unhealthy: bool = False
         self._live_persist_busy = False
         self._live_persist_worker_task: asyncio.Task[None] | None = None
@@ -1787,6 +1796,8 @@ class LiveFeedService:
         self._live_tick_tasks.clear()
         self._live_persist_worker_task = None
         self._live_persist_busy = False
+        self._in_flight_persist_batch = ()
+        self._corrupt_commit_pending = False
         self._clear_stream_hold_state()
 
         if self._quarantine_worker_task is not None and not self._quarantine_worker_task.done():
@@ -1930,7 +1941,8 @@ class LiveFeedService:
             c_state.last_event_monotonic = event.received_monotonic
 
             if (
-                self._feed_state == "RECOVERING"
+                self._corrupt_commit_pending
+                or self._feed_state == "RECOVERING"
                 or c_state.state == "RECOVERING"
                 or (self._hub.is_connected and c_state.state == "DISCONNECTED")
             ):
@@ -2398,6 +2410,13 @@ class LiveFeedService:
         )
 
     def _hold_successor_open(self, bar_evt: AggregatedBarEvent) -> None:
+        last_closed = self._aggregator.get_last_closed_time(
+            bar_evt.contract_id,
+            bar_evt.live_mode,
+            bar_evt.timeframe,
+        )
+        if last_closed is not None and bar_evt.bar.time <= last_closed:
+            return
         skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
         existing = self._held_successor_open.get(skey)
         if existing is None or bar_evt.bar.time >= existing.bar.time:
@@ -2409,6 +2428,7 @@ class LiveFeedService:
         contract_id: str | None = None,
         live_mode: bool | None = None,
         expected_gen: int | None = None,
+        closed_times_by_stream: dict[tuple[str, bool, str], int] | None = None,
     ) -> None:
         ready_keys = [
             skey
@@ -2423,13 +2443,28 @@ class LiveFeedService:
         for skey in ready_keys:
             self._ensure_generation(expected_gen)
             held_evt = self._held_successor_open.pop(skey, None)
-            if held_evt is not None and self._broadcaster is not None:
+            if held_evt is None:
+                continue
+            last_closed = self._aggregator.get_last_closed_time(skey[0], skey[1], skey[2])
+            batch_closed = (
+                closed_times_by_stream.get(skey)
+                if closed_times_by_stream is not None
+                else None
+            )
+            cutoff = max(
+                (t for t in (last_closed, batch_closed) if t is not None),
+                default=None,
+            )
+            if cutoff is not None and held_evt.bar.time <= cutoff:
+                continue
+            if self._broadcaster is not None:
                 self._broadcaster.publish_bar(held_evt)
 
     def _bump_generation_and_cancel_live_tasks(self) -> int:
         self._generation += 1
         self._live_persist_queue.clear()
         self._live_pending_open.clear()
+        self._in_flight_persist_batch = ()
         self._clear_stream_hold_state()
         if (
             self._live_persist_worker_task is not None
@@ -4255,6 +4290,8 @@ class LiveFeedService:
             await asyncio.gather(*prior_tasks, return_exceptions=True)
         self._live_persist_queue.clear()
         self._live_pending_open.clear()
+        self._in_flight_persist_batch = ()
+        self._corrupt_commit_pending = False
         self._clear_stream_hold_state()
         self._live_persist_busy = False
 
@@ -4719,7 +4756,7 @@ class LiveFeedService:
         *,
         now_utc: int | None = None,
     ) -> list[AggregatedBarEvent]:
-        if self._stopping:
+        if self._stopping or self._corrupt_commit_pending:
             return []
         c_state = self._validate_tracked_tick_identity(event)
         if c_state is None:
@@ -4917,8 +4954,9 @@ class LiveFeedService:
         expected_gen: int | None,
         reraise_abort: bool = False,
         trigger_recovery: bool = True,
+        already_fenced: bool = False,
     ) -> None:
-        if expected_gen is not None and self._generation != expected_gen:
+        if not already_fenced and expected_gen is not None and self._generation != expected_gen:
             return
         if self._stopping:
             return
@@ -4965,44 +5003,58 @@ class LiveFeedService:
         if not marked_any and unique_closed:
             self._global_unresolved_gaps += 1
 
-        for bar_evt in unique_closed:
-            key = StorageDatasetKey(
-                "topstepx",
-                bar_evt.live_mode,
-                bar_evt.contract_id,
-                bar_evt.timeframe,
-            )
-            _, bar_end = bucket_bounds(
-                bar_evt.bar.time,
-                bar_evt.timeframe,
-                root_symbol=bar_evt.root_symbol,
-            )
-            try:
-                await self._record_coverage_locked(
-                    key,
+        async def _commit_all_corrupted() -> None:
+            for bar_evt in unique_closed:
+                key = StorageDatasetKey(
+                    "topstepx",
+                    bar_evt.live_mode,
+                    bar_evt.contract_id,
+                    bar_evt.timeframe,
+                )
+                _, bar_end = bucket_bounds(
                     bar_evt.bar.time,
-                    bar_end,
-                    status="CORRUPTED",
-                    expected_gen=expected_gen,
-                    quarantined_count=1,
+                    bar_evt.timeframe,
+                    root_symbol=bar_evt.root_symbol,
                 )
-            except (asyncio.CancelledError, _StaleGenerationAbort):
-                raise
-            except Exception as sql_exc:
-                self._storage_unhealthy = True
-                sql_err = self._redact(str(sql_exc) or type(sql_exc).__name__)
-                self._last_error = sql_err
-                c_state = self._contracts.get(bar_evt.contract_id)
-                if c_state is not None:
-                    c_state.last_error = sql_err
-                logger.error(
-                    "Durable SQLite CORRUPTED fallback failed; storage_unhealthy=True: %s",
-                    sql_err,
-                )
+                try:
+                    await self._record_coverage_locked(
+                        key,
+                        bar_evt.bar.time,
+                        bar_end,
+                        status="CORRUPTED",
+                        expected_gen=None,
+                        quarantined_count=1,
+                    )
+                except Exception as sql_exc:
+                    self._storage_unhealthy = True
+                    sql_err = self._redact(str(sql_exc) or type(sql_exc).__name__)
+                    self._last_error = sql_err
+                    c_state = self._contracts.get(bar_evt.contract_id)
+                    if c_state is not None:
+                        c_state.last_error = sql_err
+                    logger.error(
+                        "Durable SQLite CORRUPTED fallback failed; storage_unhealthy=True: %s",
+                        sql_err,
+                    )
+
+        self._corrupt_commit_pending = True
+        cancelled_exc: asyncio.CancelledError | None = None
+        try:
+            corrupt_task = asyncio.ensure_future(_commit_all_corrupted())
+            while not corrupt_task.done():
+                try:
+                    await asyncio.shield(corrupt_task)
+                except asyncio.CancelledError as exc:
+                    if cancelled_exc is None:
+                        cancelled_exc = exc
+        finally:
+            self._corrupt_commit_pending = False
 
         self._recompute_aggregate_state()
         self._mark_degraded_timestamp(prev_feed_state)
         self._broadcast_status()
+        if cancelled_exc is not None:
+            raise cancelled_exc
         if trigger_recovery and not reraise_abort:
             if (
                 self._running
@@ -5012,10 +5064,11 @@ class LiveFeedService:
                 and not self._is_rate_limit_cooldown_active()
                 and (self._recovery_task is None or self._recovery_task.done())
             ):
-                self._bump_generation_and_cancel_live_tasks()
+                if not already_fenced:
+                    self._bump_generation_and_cancel_live_tasks()
                 self._transition_all_contracts("RECOVERING")
                 self._start_recovery_task()
-            else:
+            elif not already_fenced:
                 self._bump_generation_and_cancel_live_tasks()
 
     def _enqueue_live_persist_events(
@@ -5032,21 +5085,22 @@ class LiveFeedService:
         closed_events = [evt for evt in events if evt.bar.is_closed]
         open_events = [evt for evt in events if not evt.bar.is_closed]
         if closed_events and len(self._live_persist_queue) + len(closed_events) > maxsize:
-            unacked_closed = [
-                item.bar_evt
-                for item in self._live_persist_queue
-                if item.bar_evt.bar.is_closed
-            ] + closed_events
+            unacked_closed = (
+                [evt for evt in self._in_flight_persist_batch if evt.bar.is_closed]
+                + [
+                    item.bar_evt
+                    for item in self._live_persist_queue
+                    if item.bar_evt.bar.is_closed
+                ]
+                + closed_events
+            )
             prev_feed_state = self._feed_state
             self._queue_overflow_count += 1
-            self._live_persist_queue.clear()
-            self._live_pending_open.clear()
+            self._corrupt_commit_pending = True
+            self._bump_generation_and_cancel_live_tasks()
             affected_cids: set[str] = set()
             for bar_evt in unacked_closed:
                 affected_cids.add(bar_evt.contract_id)
-                skey = (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe)
-                self._held_successor_open.pop(skey, None)
-                self._pending_close_ack.pop(skey, None)
                 c_state = self._contracts.get(bar_evt.contract_id)
                 if c_state is not None:
                     c_state.unresolved_gaps += 1
@@ -5066,23 +5120,19 @@ class LiveFeedService:
             self._recompute_aggregate_state()
             self._mark_degraded_timestamp(prev_feed_state)
             self._broadcast_status()
-            if self._broadcaster is not None:
-                for cid in sorted(affected_cids):
-                    self._broadcaster.publish_resync_required(
-                        "live_queue_overflow",
-                        contract_id=cid,
-                    )
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
+                self._corrupt_commit_pending = False
                 return True
             ovf_task = asyncio.create_task(
                 self._handle_closed_batch_failure_or_overflow(
                     unacked_closed,
                     err_msg="Live persist queue overflowed on closed bar batch",
-                    expected_gen=expected_gen,
+                    expected_gen=None,
                     reraise_abort=False,
                     trigger_recovery=True,
+                    already_fenced=True,
                 ),
                 name="live_persist_overflow_corrupt",
             )
@@ -5189,6 +5239,9 @@ class LiveFeedService:
                         else:
                             break
                 self._live_persist_busy = True
+                self._in_flight_persist_batch = tuple(
+                    evt for evt in batch if evt.bar.is_closed
+                )
                 try:
                     await self._safe_persist_and_signal_events(
                         tuple(batch),
@@ -5197,6 +5250,7 @@ class LiveFeedService:
                         expected_gen=item.gen,
                     )
                 finally:
+                    self._in_flight_persist_batch = ()
                     self._live_persist_busy = False
         except asyncio.CancelledError:
             raise
@@ -5227,6 +5281,11 @@ class LiveFeedService:
             if expected_gen is not None and self._generation != expected_gen:
                 return
             redacted_err = self._redact(str(exc) or type(exc).__name__)
+            queued_closed = [
+                item.bar_evt
+                for item in self._live_persist_queue
+                if item.bar_evt.bar.is_closed
+            ]
             unacked_closed = [
                 bar_evt
                 for bar_evt in events
@@ -5238,8 +5297,10 @@ class LiveFeedService:
                     bar_evt.bar.time,
                 )
                 not in acked_closed
-            ]
+            ] + queued_closed
             if unacked_closed:
+                self._live_persist_queue.clear()
+                self._live_pending_open.clear()
                 try:
                     await self._handle_closed_batch_failure_or_overflow(
                         unacked_closed,
@@ -5317,11 +5378,6 @@ class LiveFeedService:
             self._recompute_aggregate_state()
             self._mark_degraded_timestamp(prev_feed_state)
             self._broadcast_status()
-            if broadcast and self._broadcaster is not None:
-                self._broadcaster.publish_resync_required(
-                    "rest_bar_authoritative",
-                    contract_id=bar_evt.contract_id,
-                )
             return None
         return AggregatedBarEvent(
             contract_id=bar_evt.contract_id,
@@ -5482,13 +5538,13 @@ class LiveFeedService:
 
         # F-02: At each shared close timestamp T, persist & watermark all timeframes first
         # (LTF->HTF) before signaling in HTF-first order (405m -> 135m -> 45m -> 15m -> ...).
+        published_closed_by_stream: dict[tuple[str, bool, str], int] = {}
         for close_end_utc in sorted(closed_by_close_time):
             persist_order = sorted(
                 closed_by_close_time[close_end_utc],
                 key=lambda evt: timeframe_seconds(evt.timeframe),
             )
             persisted_group: list[AggregatedBarEvent] = []
-            failed_ack_keys: list[tuple[tuple[str, bool, str], int]] = []
             for bar_evt in persist_order:
                 effective_evt = await self._persist_single_closed_bar_event(
                     bar_evt,
@@ -5496,25 +5552,12 @@ class LiveFeedService:
                     broadcast=broadcast,
                     expected_gen=expected_gen,
                 )
-                if effective_evt is not None:
-                    persisted_group.append(effective_evt)
-                else:
-                    failed_ack_keys.append(
-                        (
-                            (bar_evt.contract_id, bar_evt.live_mode, bar_evt.timeframe),
-                            bar_evt.bar.time,
-                        )
+                if effective_evt is None:
+                    raise _RestAuthoritativeBarMissingError(
+                        f"Missing authoritative REST/Parquet bar for {bar_evt.timeframe} "
+                        f"at {bar_evt.bar.time}"
                     )
-
-            for skey, bar_time in failed_ack_keys:
-                self._held_successor_open.pop(skey, None)
-                ack_set = self._pending_close_ack.get(skey)
-                if ack_set is not None:
-                    ack_set.discard(bar_time)
-                    if not ack_set:
-                        self._pending_close_ack.pop(skey, None)
-                if acked_closed_out is not None:
-                    acked_closed_out.add((skey[0], skey[1], skey[2], bar_time))
+                persisted_group.append(effective_evt)
 
             signal_order = sorted(
                 persisted_group,
@@ -5545,6 +5588,9 @@ class LiveFeedService:
                 if broadcast and self._broadcaster is not None:
                     self._ensure_generation(expected_gen)
                     self._broadcaster.publish_bar(effective_evt)
+                prev_pub = published_closed_by_stream.get(skey)
+                if prev_pub is None or effective_evt.bar.time > prev_pub:
+                    published_closed_by_stream[skey] = effective_evt.bar.time
                 ack_set = self._pending_close_ack.get(skey)
                 if ack_set is not None:
                     ack_set.discard(effective_evt.bar.time)
@@ -5564,6 +5610,7 @@ class LiveFeedService:
                     contract_id=cid,
                     live_mode=lmode,
                     expected_gen=expected_gen,
+                    closed_times_by_stream=published_closed_by_stream,
                 )
 
         # F03 invariant: provisional bars broadcast to WS only, never _emit_signal.
@@ -5574,10 +5621,15 @@ class LiveFeedService:
                 if self._is_stream_held(skey):
                     self._hold_successor_open(open_evt)
                 elif self._broadcaster is not None:
-                    self._ensure_generation(expected_gen)
-                    self._broadcaster.publish_bar(open_evt)
+                    last_closed = self._aggregator.get_last_closed_time(*skey)
+                    if last_closed is None or open_evt.bar.time > last_closed:
+                        self._ensure_generation(expected_gen)
+                        self._broadcaster.publish_bar(open_evt)
         if broadcast:
-            self._release_ready_held_opens(expected_gen=expected_gen)
+            self._release_ready_held_opens(
+                expected_gen=expected_gen,
+                closed_times_by_stream=published_closed_by_stream,
+            )
 
     async def run_watchdog_tick(self) -> None:
         """Execute one watchdog pass: bar-close flush, auth/rotation check, heartbeat, retry."""

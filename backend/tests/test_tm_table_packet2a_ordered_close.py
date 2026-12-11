@@ -940,3 +940,672 @@ def test_session_calendar_1d_deadline_and_reconcile_from_1m_bars_clears_staged()
     assert (CID_MES, False, "15m") not in agg2._pending_future_bars
     assert (CID_MES, False, "15m") in agg2._incomplete_open_buckets
     assert t_1800 in agg2._incomplete_open_buckets[(CID_MES, False, "15m")]
+
+
+def test_p1_01_earliest_future_bucket_second_tick_merges_without_duplicate() -> None:
+    """Contract: When _grace_open_bars is empty and a tick arrives matching
+    min(_pending_future_bars), that buffered bucket promotes into _open_bars and merges OHLCV
+    without leaving a duplicate entry in _pending_future_bars.
+
+    Defect caught (P1-01): Checking `min(future_map) < bucket_ts` instead of `<=`, which created
+    a duplicate _open_bars bar and let the stale _pending_future_bars entry overwrite it later.
+    """
+    agg = BarAggregator(timeframes=("1m",), late_tick_grace_sec=2)
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+    t_1815 = t_1814 + 60
+    t_1816 = t_1814 + 120
+    m1_key = (CID_MES, False, "1m")
+
+    agg.process_tick(
+        NormalizedTick(CID_MES, False, t_1814 + 10, 100.0, 1.0), now_utc=t_1814 + 10
+    )
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1815, 101.0, 2.0), now_utc=t_1815)
+    agg.process_tick(
+        NormalizedTick(CID_MES, False, t_1816 + 1, 102.0, 3.0), now_utc=t_1815 + 1
+    )
+    agg.process_tick(
+        NormalizedTick(CID_MES, False, t_1816 + 2, 105.0, 1.0), now_utc=t_1815 + 1
+    )
+    assert agg._pending_future_bars[m1_key][t_1816].bar.high == 105.0
+    assert agg._pending_future_bars[m1_key][t_1816].bar.volume == 4.0
+
+    # Flush 18:14 at 18:15:02 -> grace empty, open=18:15, future={18:16}.
+    flushed_1814 = agg.flush_closed_bars(now_utc=t_1815 + 2)
+    assert [e.bar.time for e in flushed_1814] == [t_1814]
+    assert agg.has_grace_open_bar(CID_MES, False, "1m") is False
+
+    # Tick at 18:15:03 for 18:16 (== min(future_map)): must promote & merge with prior 18:16 OHLCV.
+    res_merge = agg.process_tick(
+        NormalizedTick(CID_MES, False, t_1816 + 5, 99.0, 5.0),
+        now_utc=t_1815 + 3,
+    )
+    assert res_merge.accepted is True
+    assert m1_key not in agg._pending_future_bars
+    assert agg.has_grace_open_bar(CID_MES, False, "1m") is True
+    open_1816 = agg.get_open_bar(CID_MES, False, "1m")
+    assert open_1816 is not None
+    assert open_1816.time == t_1816
+    assert open_1816.open == 102.0
+    assert open_1816.high == 105.0
+    assert open_1816.low == 99.0
+    assert open_1816.close == 99.0
+    assert open_1816.volume == 9.0
+
+    flushed_rest = agg.flush_closed_bars(now_utc=t_1816 + 62)
+    assert [e.bar.time for e in flushed_rest] == [t_1815, t_1816]
+    assert flushed_rest[1].bar.volume == 9.0
+    assert flushed_rest[1].bar.open == 102.0
+    assert flushed_rest[1].bar.high == 105.0
+
+
+class _RecordingWsTransport:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+
+    async def send_json(self, data: Any) -> None:
+        if isinstance(data, dict):
+            self.messages.append(data)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_p1_02_late_watchdog_closing_two_bars_discards_stale_held_open(
+    tmp_path: Path,
+) -> None:
+    """Contract: When a late watchdog pass closes both 18:14 and 18:15 in one flush with no new
+    open bar, any held 18:15(open) in _held_successor_open is discarded and never emitted to WS
+    after 18:15(closed).
+
+    Defect caught (P1-02/P2-04): Releasing held 18:15(open) onto WsBroadcaster after 18:15(closed)
+    was already published.
+    """
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+    t_1815 = t_1814 + 60
+    clock_ref = [t_1814 + 10]
+
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=2)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        broadcaster = WsBroadcaster(supported_timeframes=("1m",))
+        ws_transport = _RecordingWsTransport()
+        session = broadcaster.register(ws_transport, client_id="ws-p1-02")
+        broadcaster.subscribe(session.client_id, CID_MES, "1m")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1-02"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p1-02")
+            agg = BarAggregator(timeframes=("1m",), late_tick_grace_sec=2)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                aggregator=agg,
+                broadcaster=broadcaster,
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m",),
+                clock=lambda: clock_ref[0],
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                svc._contracts[CID_MES].state = "LIVE"
+                svc._feed_state = "LIVE"
+
+                svc.handle_hub_event(
+                    SignalRTickEvent(
+                        CID_MES, False, t_1814 + 10, 5950.0, 1.0, "GatewayTrade", 100.0
+                    )
+                )
+                clock_ref[0] = t_1815
+                svc.handle_hub_event(
+                    SignalRTickEvent(CID_MES, False, t_1815, 5951.0, 2.0, "GatewayTrade", 100.0)
+                )
+                await svc.flush_pending_tasks()
+                await asyncio.sleep(0.02)
+                assert (CID_MES, False, "1m") in svc._held_successor_open
+                ws_transport.messages.clear()
+
+                # Jump directly to 18:16:02 -> closes BOTH 18:14 and 18:15 in one watchdog pass.
+                clock_ref[0] = t_1815 + 62
+                await svc.run_watchdog_tick()
+                await asyncio.sleep(0.05)
+
+                bar_msgs = [
+                    (m["bar"]["time"], m["bar"]["is_closed"])
+                    for m in ws_transport.messages
+                    if m.get("type") == "bar_update"
+                ]
+                assert bar_msgs == [(t_1814, True), (t_1815, True)]
+                assert svc._held_successor_open == {}
+            finally:
+                await broadcaster.close_all()
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_02_mid_corrupted_commit_cancellation_still_marks_all_tfs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Cancelling a task mid-loop during multi-TF CORRUPTED commits still durably
+    marks every unacked timeframe (1m and 15m) CORRUPTED in SQLite before raising CancelledError.
+
+    Defect caught (P2-02): Unshielded multi-TF CORRUPTED loop aborting after marking 1m and
+    leaving 15m unmarked in SQLite on cancellation or generation bump.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1814 = _et_ts(2026, 11, 10, 18, 14, 0)
+    t_1815 = _et_ts(2026, 11, 10, 18, 15, 0)
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=2)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p2-02"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p2-02")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m", "15m"),
+                clock=lambda: t_1815 + 2,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                svc._contracts[CID_MES].state = "LIVE"
+                svc._feed_state = "LIVE"
+
+                m1_sql_entered = asyncio.Event()
+                release_m1_sql = asyncio.Event()
+                orig_record_cov = sqlite_store.record_coverage
+
+                async def _gated_record_cov(
+                    key: StorageDatasetKey, *args: Any, **kwargs: Any
+                ) -> Any:
+                    if key.timeframe == "1m" and not m1_sql_entered.is_set():
+                        m1_sql_entered.set()
+                        await asyncio.wait_for(release_m1_sql.wait(), timeout=2.0)
+                    return await orig_record_cov(key, *args, **kwargs)
+
+                monkeypatch.setattr(sqlite_store, "record_coverage", _gated_record_cov)
+
+                b_1m = OHLCVBar(t_1814, 100.0, 101.0, 99.0, 100.5, 2.0, is_closed=True)
+                b_15m = OHLCVBar(t_1800, 100.0, 102.0, 98.0, 100.5, 20.0, is_closed=True)
+                task = asyncio.create_task(
+                    svc._handle_closed_batch_failure_or_overflow(
+                        [
+                            AggregatedBarEvent(CID_MES, False, "1m", b_1m, root_symbol="MES"),
+                            AggregatedBarEvent(CID_MES, False, "15m", b_15m, root_symbol="MES"),
+                        ],
+                        err_msg="injected failure",
+                        expected_gen=svc._generation,
+                        trigger_recovery=False,
+                    )
+                )
+                await asyncio.wait_for(m1_sql_entered.wait(), timeout=2.0)
+                # Cancel outer task AND bump generation while 1m SQLite commit is in flight.
+                svc._generation += 1
+                task.cancel()
+                release_m1_sql.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                iv_1m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "1m")
+                )
+                iv_15m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "15m")
+                )
+                assert any(iv.status == "CORRUPTED" and iv.start_ts <= t_1814 for iv in iv_1m)
+                assert any(iv.status == "CORRUPTED" and iv.start_ts <= t_1800 for iv in iv_15m)
+            finally:
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_03_p2_01_overflow_marks_inflight_queued_and_incoming_corrupted_and_fences_ingress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Persist queue overflow marks in-flight + queued + incoming unacked closed bars
+    CORRUPTED in SQLite, suppresses premature resync_required, and fences live tick ingress
+    into _recovery_queue until durable CORRUPTED commits finish.
+
+    Defect caught (P1-03/P2-01): Losing in-flight/queued bars on overflow, emitting premature
+    resync_required, or ingesting new ticks into live aggregation before CORRUPTED commits.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1812 = t_1800 + (12 * 60)
+    t_1813 = t_1800 + (13 * 60)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        signalr_recovery_queue_maxsize=1,
+        late_tick_grace_sec=2,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        broadcaster = WsBroadcaster()
+        resync_reasons: list[str] = []
+        orig_pub_resync = broadcaster.publish_resync_required
+        monkeypatch.setattr(
+            broadcaster,
+            "publish_resync_required",
+            lambda reason, **kw: (resync_reasons.append(reason), orig_pub_resync(reason, **kw))[1],
+        )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1-03"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p1-03")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                broadcaster=broadcaster,
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m", "15m"),
+                clock=lambda: t_1815 + 2,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                svc._contracts[CID_MES].state = "LIVE"
+                svc._feed_state = "LIVE"
+
+                upsert_entered = asyncio.Event()
+                release_upsert = asyncio.Event()
+                orig_upsert = parquet_store.upsert_bars
+
+                async def _gated_upsert(key: Any, bars: Any, **kw: Any) -> Any:
+                    if not upsert_entered.is_set():
+                        upsert_entered.set()
+                        await asyncio.wait_for(release_upsert.wait(), timeout=2.0)
+                    return await orig_upsert(key, bars, **kw)
+
+                monkeypatch.setattr(parquet_store, "upsert_bars", _gated_upsert)
+
+                # Batch 1 (18:12) enters worker and blocks at Parquet barrier (_in_flight).
+                b_1812 = OHLCVBar(t_1812, 100.0, 101.0, 99.0, 100.5, 1.0, is_closed=True)
+                svc._enqueue_live_persist_events(
+                    [AggregatedBarEvent(CID_MES, False, "1m", b_1812, root_symbol="MES")],
+                    now_utc=t_1813 + 2,
+                    broadcast=True,
+                    expected_gen=svc._generation,
+                )
+                await asyncio.wait_for(upsert_entered.wait(), timeout=2.0)
+
+                # Batch 2 (18:13) occupies maxsize=1 queue slot.
+                b_1813 = OHLCVBar(t_1813, 100.5, 101.5, 99.5, 101.0, 1.0, is_closed=True)
+                svc._enqueue_live_persist_events(
+                    [AggregatedBarEvent(CID_MES, False, "1m", b_1813, root_symbol="MES")],
+                    now_utc=t_1814 + 2,
+                    broadcast=True,
+                    expected_gen=svc._generation,
+                )
+
+                # Gate SQLite CORRUPTED commit so we can test tick fencing while commit is pending.
+                sql_entered = asyncio.Event()
+                release_sql = asyncio.Event()
+                orig_record_cov = sqlite_store.record_coverage
+
+                async def _gated_cov(key: Any, *args: Any, **kwargs: Any) -> Any:
+                    if kwargs.get("status") == "CORRUPTED" and not sql_entered.is_set():
+                        sql_entered.set()
+                        await asyncio.wait_for(release_sql.wait(), timeout=2.0)
+                    return await orig_record_cov(key, *args, **kwargs)
+
+                monkeypatch.setattr(sqlite_store, "record_coverage", _gated_cov)
+
+                # Batch 3 (1m@18:14 + 15m@18:00) overflows queue!
+                b_1814 = OHLCVBar(t_1814, 101.0, 102.0, 100.0, 101.5, 1.0, is_closed=True)
+                b_1800 = OHLCVBar(t_1800, 100.0, 102.0, 99.0, 101.5, 15.0, is_closed=True)
+                overflowed = svc._enqueue_live_persist_events(
+                    [
+                        AggregatedBarEvent(CID_MES, False, "1m", b_1814, root_symbol="MES"),
+                        AggregatedBarEvent(CID_MES, False, "15m", b_1800, root_symbol="MES"),
+                    ],
+                    now_utc=t_1815 + 2,
+                    broadcast=True,
+                    expected_gen=svc._generation,
+                )
+                assert overflowed is True
+                assert svc._corrupt_commit_pending is True
+                assert resync_reasons == []
+
+                await asyncio.wait_for(sql_entered.wait(), timeout=2.0)
+                # Tick arriving while CORRUPTED commit is pending MUST fence into _recovery_queue.
+                svc.handle_hub_event(
+                    SignalRTickEvent(
+                        CID_MES, False, t_1815 + 5, 5999.0, 1.0, "GatewayTrade", 100.0
+                    )
+                )
+                assert svc._recovery_queue.qsize() == 1
+                assert svc._aggregator.get_open_bar(CID_MES, False, "1m") is None
+
+                release_upsert.set()
+                release_sql.set()
+                await svc.flush_pending_tasks()
+                assert svc._corrupt_commit_pending is False
+
+                iv_1m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "1m")
+                )
+                iv_15m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "15m")
+                )
+                for ts_bar in (t_1812, t_1813, t_1814):
+                    assert any(
+                        iv.status == "CORRUPTED"
+                        and iv.start_ts <= ts_bar
+                        and iv.end_ts >= ts_bar + 60
+                        for iv in iv_1m
+                    ), f"Missing 1m CORRUPTED for {ts_bar}: {iv_1m}"
+                assert any(
+                    iv.status == "CORRUPTED"
+                    and iv.start_ts <= t_1800
+                    and iv.end_ts >= t_1815
+                    for iv in iv_15m
+                )
+            finally:
+                release_upsert.set()
+                release_sql.set()
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_04_inflight_failure_also_marks_queued_batch_b_corrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When in-flight batch A fails persistence while batch B is queued in
+    _live_persist_queue, both batch A and batch B are durably marked CORRUPTED in SQLite.
+
+    Defect caught (P1-04): Clearing queued batch B via _bump_generation_and_cancel_live_tasks
+    after batch A failed without committing CORRUPTED for batch B.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1813 = t_1800 + (13 * 60)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=2)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1-04"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p1-04")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m", "15m"),
+                clock=lambda: t_1815 + 2,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                svc._contracts[CID_MES].state = "LIVE"
+                svc._feed_state = "LIVE"
+
+                batch_a_entered = asyncio.Event()
+                release_batch_a = asyncio.Event()
+
+                async def _failing_gated_upsert(*_a: Any, **_kw: Any) -> Any:
+                    if not batch_a_entered.is_set():
+                        batch_a_entered.set()
+                        await asyncio.wait_for(release_batch_a.wait(), timeout=2.0)
+                    raise OSError("disk full on batch A")
+
+                monkeypatch.setattr(parquet_store, "upsert_bars", _failing_gated_upsert)
+
+                # Batch A enters worker and holds before failing.
+                b_1813 = OHLCVBar(t_1813, 100.0, 101.0, 99.0, 100.5, 1.0, is_closed=True)
+                svc._enqueue_live_persist_events(
+                    [AggregatedBarEvent(CID_MES, False, "1m", b_1813, root_symbol="MES")],
+                    now_utc=t_1814 + 2,
+                    broadcast=True,
+                    expected_gen=svc._generation,
+                )
+                await asyncio.wait_for(batch_a_entered.wait(), timeout=2.0)
+
+                # Batch B (1m@18:14 + 15m@18:00) sits in _live_persist_queue while A is in flight.
+                b_1814 = OHLCVBar(t_1814, 100.5, 101.5, 99.5, 101.0, 2.0, is_closed=True)
+                b_1800 = OHLCVBar(t_1800, 100.0, 102.0, 99.0, 101.0, 20.0, is_closed=True)
+                svc._enqueue_live_persist_events(
+                    [
+                        AggregatedBarEvent(CID_MES, False, "1m", b_1814, root_symbol="MES"),
+                        AggregatedBarEvent(CID_MES, False, "15m", b_1800, root_symbol="MES"),
+                    ],
+                    now_utc=t_1815 + 2,
+                    broadcast=True,
+                    expected_gen=svc._generation,
+                )
+                assert len(svc._live_persist_queue) == 2
+
+                release_batch_a.set()
+                await svc.flush_pending_tasks()
+
+                iv_1m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "1m")
+                )
+                iv_15m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "15m")
+                )
+                assert any(iv.status == "CORRUPTED" and iv.start_ts <= t_1813 for iv in iv_1m)
+                assert any(
+                    iv.status == "CORRUPTED"
+                    and iv.start_ts <= t_1814
+                    and iv.end_ts >= t_1814 + 60
+                    for iv in iv_1m
+                )
+                assert any(
+                    iv.status == "CORRUPTED"
+                    and iv.start_ts <= t_1800
+                    and iv.end_ts >= t_1815
+                    for iv in iv_15m
+                )
+            finally:
+                release_batch_a.set()
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_05_p2_03_rest_authoritative_missing_in_coincident_batch_fails_whole_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When SQLite COMPLETE exists for 1m@18:14 in a coincident (1m, 15m) batch
+    but Parquet is missing the bar (_resolve_rest_authoritative_event returns None), the entire
+    coincident batch fails closed: zero signals/WS broadcasts, held opens dropped, both 1m and
+    15m durably marked CORRUPTED, and global recovery triggered.
+
+    Defect caught (P1-05/P2-03): Signaling/publishing 15m and releasing held opens when 1m
+    resolved to None.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=2)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        broadcaster = WsBroadcaster()
+        ws_events: list[tuple[str, int, bool]] = []
+        signals: list[tuple[str, int]] = []
+        orig_pub_bar = broadcaster.publish_bar
+        monkeypatch.setattr(
+            broadcaster,
+            "publish_bar",
+            lambda evt: (
+                ws_events.append((evt.timeframe, evt.bar.time, evt.bar.is_closed)),
+                orig_pub_bar(evt),
+            )[1],
+        )
+
+        async def _on_sig(evt: AggregatedBarEvent, _tag: str | None) -> None:
+            signals.append((evt.timeframe, evt.bar.time))
+
+        # Pre-seed SQLite COMPLETE on 1m[18:14, 18:15) WITHOUT any Parquet bar!
+        await sqlite_store.record_coverage(
+            StorageDatasetKey("topstepx", False, CID_MES, "1m"),
+            t_1814,
+            t_1815,
+            status="COMPLETE",
+        )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-p1-05"})
+            )
+        ) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p1-05")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                broadcaster=broadcaster,
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m", "15m"),
+                on_bar_signal=_on_sig,
+                clock=lambda: t_1815 + 2,
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                svc._contracts[CID_MES].state = "LIVE"
+                svc._feed_state = "LIVE"
+                svc._running = True
+                recovery_calls = [0]
+                monkeypatch.setattr(
+                    svc,
+                    "_start_recovery_task",
+                    lambda **_kw: (recovery_calls.__setitem__(0, recovery_calls[0] + 1), None)[1],
+                )
+
+                b_1814 = OHLCVBar(t_1814, 100.0, 101.0, 99.0, 100.5, 2.0, is_closed=True)
+                b_1800 = OHLCVBar(t_1800, 100.0, 102.0, 98.0, 100.5, 20.0, is_closed=True)
+                b_open = OHLCVBar(t_1815, 100.5, 100.5, 100.5, 100.5, 1.0, is_closed=False)
+                svc._hold_successor_open(
+                    AggregatedBarEvent(CID_MES, False, "1m", b_open, root_symbol="MES")
+                )
+                svc._enqueue_live_persist_events(
+                    [
+                        AggregatedBarEvent(CID_MES, False, "1m", b_1814, root_symbol="MES"),
+                        AggregatedBarEvent(CID_MES, False, "15m", b_1800, root_symbol="MES"),
+                    ],
+                    now_utc=t_1815 + 2,
+                    broadcast=True,
+                    expected_gen=svc._generation,
+                )
+                await svc.flush_pending_tasks()
+
+                assert signals == []
+                assert ws_events == []
+                assert svc._held_successor_open == {}
+                assert svc._pending_close_ack == {}
+                assert recovery_calls[0] == 1
+
+                iv_1m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "1m")
+                )
+                iv_15m = await sqlite_store.get_coverage_intervals(
+                    StorageDatasetKey("topstepx", False, CID_MES, "15m")
+                )
+                assert any(iv.status == "CORRUPTED" and iv.start_ts <= t_1814 for iv in iv_1m)
+                assert any(iv.status == "CORRUPTED" and iv.start_ts <= t_1800 for iv in iv_15m)
+            finally:
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_06_injected_aggregator_single_source_of_truth_grace(
+    tmp_path: Path,
+) -> None:
+    """Contract: Injecting an explicit BarAggregator derives LiveFeedService._late_tick_grace_sec
+    from aggregator.late_tick_grace_sec and rejects conflicting explicit late_tick_grace_sec.
+
+    Defect caught (P1-06): Divergent grace clocks between BarAggregator and LiveFeedService
+    watchdog when an explicit aggregator is injected with a conflicting late_tick_grace_sec.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False, late_tick_grace_sec=2)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+        async with httpx.AsyncClient() as client:
+            auth = TopstepAuthService(settings, client)
+            agg = BarAggregator(timeframes=("1m",), late_tick_grace_sec=3)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                aggregator=agg,
+            )
+            assert svc._late_tick_grace_sec == 3
+            await svc.stop()
+
+            with pytest.raises(ValueError, match="late_tick_grace_sec must match"):
+                LiveFeedService(
+                    settings,
+                    auth,
+                    cast(Any, object()),
+                    parquet_store,
+                    sqlite_store,
+                    aggregator=agg,
+                    late_tick_grace_sec=1,
+                )
+    finally:
+        sqlite_store.close()

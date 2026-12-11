@@ -942,55 +942,89 @@ class BarAggregator:
                             last_ts=prev_last,
                             incomplete=prev_inc,
                         )
-                        if future_map and min(future_map) < bucket_ts:
+                        if future_map and min(future_map) <= bucket_ts:
                             earliest_future_ts = min(future_map)
                             promoted_state = future_map.pop(earliest_future_ts)
-                            self._open_bars[stream_key] = promoted_state.bar
-                            self._open_bar_ts_bounds[stream_key] = (
-                                promoted_state.first_ts,
-                                promoted_state.last_ts,
-                            )
-                            if promoted_state.incomplete:
-                                self._incomplete_open_bars.add(stream_key)
-                            if bucket_ts in future_map:
-                                _, upd_err = self._update_pending_state(
-                                    future_map[bucket_ts],
+                            if not future_map:
+                                self._pending_future_bars.pop(stream_key, None)
+                            if earliest_future_ts == bucket_ts:
+                                upd_bar, upd_err = self._update_pending_state(
+                                    promoted_state,
                                     price=price,
                                     volume=volume,
                                     raw_ts=raw_ts,
                                     eff_now=eff_now,
                                     tf=tf,
                                 )
-                                if upd_err is not None:
+                                if upd_bar is None:
                                     return TickProcessResult(
                                         accepted=False, reason=upd_err, events=()
                                     )
-                            else:
-                                f_bar = self._build_new_open_bar(
-                                    bucket_ts=bucket_ts,
-                                    price=price,
-                                    volume=volume,
-                                    eff_now=eff_now,
+                                self._open_bars[stream_key] = upd_bar
+                                self._open_bar_ts_bounds[stream_key] = (
+                                    promoted_state.first_ts,
+                                    promoted_state.last_ts,
                                 )
-                                if f_bar is not None:
-                                    future_map[bucket_ts] = _PendingBarState(
-                                        bar=f_bar,
-                                        first_ts=raw_ts,
-                                        last_ts=raw_ts,
-                                        incomplete=self._consume_pending_incomplete(
-                                            stream_key, bucket_ts
-                                        ),
+                                if promoted_state.incomplete:
+                                    self._incomplete_open_bars.add(stream_key)
+                                emitted.append(
+                                    AggregatedBarEvent(
+                                        contract_id=cid,
+                                        live_mode=live_mode,
+                                        timeframe=tf,
+                                        bar=upd_bar,
+                                        is_recovered_historical=False,
+                                        root_symbol=eff_root,
                                     )
-                            emitted.append(
-                                AggregatedBarEvent(
-                                    contract_id=cid,
-                                    live_mode=live_mode,
-                                    timeframe=tf,
-                                    bar=promoted_state.bar,
-                                    is_recovered_historical=False,
-                                    root_symbol=eff_root,
                                 )
-                            )
+                            else:
+                                self._open_bars[stream_key] = promoted_state.bar
+                                self._open_bar_ts_bounds[stream_key] = (
+                                    promoted_state.first_ts,
+                                    promoted_state.last_ts,
+                                )
+                                if promoted_state.incomplete:
+                                    self._incomplete_open_bars.add(stream_key)
+                                f_map = self._pending_future_bars.setdefault(stream_key, {})
+                                if bucket_ts in f_map:
+                                    _, upd_err = self._update_pending_state(
+                                        f_map[bucket_ts],
+                                        price=price,
+                                        volume=volume,
+                                        raw_ts=raw_ts,
+                                        eff_now=eff_now,
+                                        tf=tf,
+                                    )
+                                    if upd_err is not None:
+                                        return TickProcessResult(
+                                            accepted=False, reason=upd_err, events=()
+                                        )
+                                else:
+                                    f_bar = self._build_new_open_bar(
+                                        bucket_ts=bucket_ts,
+                                        price=price,
+                                        volume=volume,
+                                        eff_now=eff_now,
+                                    )
+                                    if f_bar is not None:
+                                        f_map[bucket_ts] = _PendingBarState(
+                                            bar=f_bar,
+                                            first_ts=raw_ts,
+                                            last_ts=raw_ts,
+                                            incomplete=self._consume_pending_incomplete(
+                                                stream_key, bucket_ts
+                                            ),
+                                        )
+                                emitted.append(
+                                    AggregatedBarEvent(
+                                        contract_id=cid,
+                                        live_mode=live_mode,
+                                        timeframe=tf,
+                                        bar=promoted_state.bar,
+                                        is_recovered_historical=False,
+                                        root_symbol=eff_root,
+                                    )
+                                )
                         else:
                             new_open = self._build_new_open_bar(
                                 bucket_ts=bucket_ts,
