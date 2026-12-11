@@ -29,6 +29,8 @@ from app.engine.bt7h_signals import (
 )
 from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
+from app.storage.executor_arbiter import PriorityClass, _SharedExecutorArbiter, run_in_arbiter
+from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
 
 CoverageStatus = Literal["COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"]
 _VALID_COVERAGE_STATUSES = frozenset({"COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"})
@@ -616,10 +618,19 @@ def _subtract_intervals_many(
 class SqliteStore:
     """Thread-safe SQLite metadata, coverage, and quarantine store using WAL mode."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        coordinator: _StoragePublicationCoordinator | None = None,
+        arbiter: _SharedExecutorArbiter | None = None,
+    ) -> None:
         self._db_path = Path(db_path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._coordinator = coordinator or _StoragePublicationCoordinator()
+        self._arbiter = arbiter
+        self._local_fence_seq = 0
 
     def initialize(self) -> None:
         """Open SQLite connection with WAL mode and create required schema tables."""
@@ -632,6 +643,21 @@ class SqliteStore:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+    async def _run_arbiter[T](
+        self,
+        func: Callable[..., T],
+        *args: Any,
+        op_default_class: PriorityClass = PriorityClass.P2,
+        **kwargs: Any,
+    ) -> T:
+        return await run_in_arbiter(
+            func,
+            *args,
+            arbiter=self._arbiter,
+            op_default_class=op_default_class,
+            **kwargs,
+        )
 
     _BT7H_CLAIMS_SELECT_BY_KEY_SQL = """
         SELECT id, provider, live_mode, contract_id, calculation_version,
@@ -1054,6 +1080,37 @@ class SqliteStore:
             with contextlib.suppress(sqlite3.Error):
                 conn.execute("PRAGMA synchronous = NORMAL")
 
+    @staticmethod
+    def _migrate_coverage_fence_columns_locked(conn: sqlite3.Connection) -> None:
+        cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(coverage_intervals)").fetchall()
+        }
+        if "fence_seq" not in cols:
+            conn.execute(
+                "ALTER TABLE coverage_intervals ADD COLUMN fence_seq INTEGER NOT NULL DEFAULT 0"
+            )
+        if "repair_reason" not in cols:
+            conn.execute(
+                "ALTER TABLE coverage_intervals ADD COLUMN repair_reason TEXT NOT NULL DEFAULT ''"
+            )
+        conn.commit()
+
+    def _seed_fence_seq_locked(self, conn: sqlite3.Connection) -> None:
+        row_ci = conn.execute(
+            "SELECT COALESCE(MAX(fence_seq), 0) AS max_seq FROM coverage_intervals"
+        ).fetchone()
+        row_fl = conn.execute(
+            "SELECT COALESCE(MAX(fence_seq), 0) AS max_seq FROM coverage_fence_log"
+        ).fetchone()
+        max_seq = max(
+            int(row_ci["max_seq"]) if row_ci is not None else 0,
+            int(row_fl["max_seq"]) if row_fl is not None else 0,
+        )
+        self._local_fence_seq = max(self._local_fence_seq, max_seq)
+        if self._coordinator is not None:
+            self._coordinator.seed_quality_fence_seq(max_seq)
+
     def _ensure_conn_locked(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
@@ -1111,6 +1168,22 @@ class SqliteStore:
 
                 CREATE INDEX IF NOT EXISTS idx_coverage_key
                     ON coverage_intervals (provider, live_mode, contract_id, timeframe, start_ts);
+
+                CREATE TABLE IF NOT EXISTS coverage_fence_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    live_mode INTEGER NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    start_ts INTEGER NOT NULL,
+                    end_ts INTEGER NOT NULL,
+                    fence_seq INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at_utc INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_coverage_fence_key
+                    ON coverage_fence_log (provider, live_mode, contract_id, timeframe, fence_seq);
 
                 CREATE TABLE IF NOT EXISTS data_quality_issues (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1312,7 +1385,9 @@ class SqliteStore:
             conn.commit()
             self._migrate_bt7h_tables_locked(conn)
             self._migrate_drawing_templates_locked(conn)
+            self._migrate_coverage_fence_columns_locked(conn)
             self._ensure_hub_restriction_state_locked(conn)
+            self._seed_fence_seq_locked(conn)
         except BaseException:
             conn.close()
             raise
@@ -1382,7 +1457,7 @@ class SqliteStore:
         last_closed_bar_time: int | None,
     ) -> None:
         """Insert or update Parquet dataset summary metadata."""
-        await asyncio.to_thread(
+        await run_in_arbiter(
             self._upsert_dataset_metadata_sync,
             key,
             root_symbol=root_symbol,
@@ -1391,6 +1466,8 @@ class SqliteStore:
             min_bar_time=min_bar_time,
             max_bar_time=max_bar_time,
             last_closed_bar_time=last_closed_bar_time,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
 
     def _get_dataset_metadata_sync(self, key: StorageDatasetKey) -> dict[str, Any] | None:
@@ -1424,7 +1501,12 @@ class SqliteStore:
 
     async def get_dataset_metadata(self, key: StorageDatasetKey) -> dict[str, Any] | None:
         """Fetch dataset summary metadata for a StorageDatasetKey, or None if absent."""
-        return await asyncio.to_thread(self._get_dataset_metadata_sync, key)
+        return await run_in_arbiter(
+            self._get_dataset_metadata_sync,
+            key,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     @staticmethod
     def _trim_non_complete_rows_locked(
@@ -1457,14 +1539,18 @@ class SqliteStore:
                     )
             else:
                 conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row["id"],))
+                row_keys = set(row.keys())
+                row_fence_seq = int(row["fence_seq"]) if "fence_seq" in row_keys else 0
+                row_reason = str(row["repair_reason"]) if "repair_reason" in row_keys else ""
                 for r_s, r_e in rem:
                     conn.execute(
                         """
                         INSERT INTO coverage_intervals (
                             provider, live_mode, contract_id, timeframe,
                             start_ts, end_ts, status, quarantined_count,
-                            truncated, provider_gap, updated_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            truncated, provider_gap, updated_at_utc,
+                            fence_seq, repair_reason
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             *key_params,
@@ -1475,6 +1561,8 @@ class SqliteStore:
                             int(row["truncated"]),
                             int(row["provider_gap"]),
                             now_ts,
+                            row_fence_seq,
+                            row_reason,
                         ),
                     )
 
@@ -1491,6 +1579,51 @@ class SqliteStore:
         heal_existing: bool = False,
         skip_if_complete: bool = False,
         skip_if_source_complete_key: StorageDatasetKey | None = None,
+        fence_seq: int = 0,
+        repair_reason: str = "",
+        repair_fence_seq: int | None = None,
+        clear_provider_gaps: bool = False,
+    ) -> None:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock:
+            self._record_coverage_sync_body(
+                key,
+                start_ts,
+                end_ts,
+                status=status,
+                quarantined_count=quarantined_count,
+                truncated=truncated,
+                provider_gap=provider_gap,
+                heal_existing=heal_existing,
+                skip_if_complete=skip_if_complete,
+                skip_if_source_complete_key=skip_if_source_complete_key,
+                fence_seq=fence_seq,
+                repair_reason=repair_reason,
+                repair_fence_seq=repair_fence_seq,
+                clear_provider_gaps=clear_provider_gaps,
+            )
+
+    def _record_coverage_sync_body(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        status: CoverageStatus,
+        quarantined_count: int = 0,
+        truncated: bool = False,
+        provider_gap: bool = False,
+        heal_existing: bool = False,
+        skip_if_complete: bool = False,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
+        fence_seq: int = 0,
+        repair_reason: str = "",
+        repair_fence_seq: int | None = None,
+        clear_provider_gaps: bool = False,
     ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
@@ -1501,121 +1634,122 @@ class SqliteStore:
                 "COMPLETE coverage cannot have quarantined_count > 0, truncated, or provider_gap"
             )
 
+        if status == "CORRUPTED" and fence_seq <= 0:
+            fence_seq = self._allocate_fence_seq()
+
         now_ts = self._now_utc()
         key_params = self._key_params(key)
         use_immediate = (
-            status != "COMPLETE"
-            and start_ts < end_ts
-            and (skip_if_complete or skip_if_source_complete_key is not None)
+            repair_fence_seq is not None
+            or (
+                status != "COMPLETE"
+                and start_ts < end_ts
+                and (skip_if_complete or skip_if_source_complete_key is not None)
+            )
         )
+        coord = self._coordinator
+        commit_ok = False
+        if coord is not None:
+            coord.begin_write(key, min_ts=start_ts)
+        try:
+            with self._lock:
+                conn = self._ensure_conn_locked()
+                started_tx = False
+                try:
+                    if use_immediate and not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
 
-        with self._lock:
-            conn = self._ensure_conn_locked()
-            started_tx = False
-            try:
-                if use_immediate and not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
-                    started_tx = True
-
-                rows = conn.execute(
-                    """
-                    SELECT id, start_ts, end_ts, status, quarantined_count, truncated, provider_gap
-                    FROM coverage_intervals
-                    WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                    ORDER BY start_ts ASC, id ASC
-                    """,
-                    key_params,
-                ).fetchall()
-
-                complete_ranges: list[tuple[int, int]] = []
-                non_complete_rows: list[sqlite3.Row] = []
-                for row in rows:
-                    if row["status"] == "COMPLETE":
-                        complete_ranges.append((int(row["start_ts"]), int(row["end_ts"])))
-                    else:
-                        non_complete_rows.append(row)
-
-                if status == "COMPLETE":
-                    if heal_existing:
-                        self._trim_non_complete_rows_locked(
-                            conn,
-                            key_params,
-                            non_complete_rows,
-                            [(start_ts, end_ts)] if start_ts < end_ts else [],
-                            now_ts,
+                    if repair_fence_seq is not None:
+                        max_seq = self._max_overlapping_fence_seq_locked(
+                            conn, key, start_ts, end_ts
                         )
-                        candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
-                    else:
-                        candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
-                        for row in non_complete_rows:
-                            candidate_pieces = _subtract_interval(
-                                candidate_pieces,
-                                int(row["start_ts"]),
-                                int(row["end_ts"]),
-                            )
-
-                    coalesced = _coalesce_intervals(complete_ranges + candidate_pieces)
-                    conn.execute(
-                        """
-                        DELETE FROM coverage_intervals
-                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                          AND status = 'COMPLETE'
-                        """,
-                        key_params,
-                    )
-                    for c_s, c_e in coalesced:
-                        conn.execute(
-                            """
-                            INSERT INTO coverage_intervals (
-                                provider, live_mode, contract_id, timeframe,
-                                start_ts, end_ts, status, quarantined_count,
-                                truncated, provider_gap, updated_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
-                            """,
-                            (*key_params, c_s, c_e, now_ts),
-                        )
-                else:
-                    pending_pieces: list[tuple[int, int]] = (
-                        [(start_ts, end_ts)] if start_ts < end_ts else []
-                    )
-                    if use_immediate:
-                        if skip_if_complete:
-                            pending_pieces = _subtract_intervals_many(
-                                pending_pieces, complete_ranges
-                            )
-                        if status == "PROVIDER_GAP" and pending_pieces:
-                            protected_non_complete = [
-                                (int(row["start_ts"]), int(row["end_ts"]))
-                                for row in non_complete_rows
-                                if row["status"] in ("CORRUPTED", "TRUNCATED")
-                            ]
-                            pending_pieces = _subtract_intervals_many(
-                                pending_pieces, protected_non_complete
-                            )
-                        pending_pieces = _coalesce_intervals(pending_pieces)
-                        if not pending_pieces:
+                        if max_seq > repair_fence_seq:
                             if started_tx and conn.in_transaction:
                                 conn.rollback()
-                            return
-                        if skip_if_source_complete_key is not None:
-                            src_verified_complete = self._get_verified_complete_spans_locked(
-                                conn, skip_if_source_complete_key
+                            raise PairedRepairAbortedError(
+                                f"Repair fence {repair_fence_seq} superseded by {max_seq} for {key}"
                             )
-                            if not _subtract_intervals_many(
-                                [(start_ts, end_ts)], src_verified_complete
-                            ):
-                                if started_tx and conn.in_transaction:
-                                    conn.rollback()
-                                return
-                    if not pending_pieces:
-                        return
-                    self._trim_non_complete_rows_locked(
-                        conn, key_params, non_complete_rows, pending_pieces, now_ts
-                    )
-                    if complete_ranges and not (use_immediate and skip_if_complete):
-                        coalesced_complete = _subtract_intervals_many(
-                            complete_ranges, pending_pieces
-                        )
+
+                    rows = conn.execute(
+                        """
+                        SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
+                               provider_gap, fence_seq, repair_reason
+                        FROM coverage_intervals
+                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                        ORDER BY start_ts ASC, id ASC
+                        """,
+                        key_params,
+                    ).fetchall()
+
+                    complete_ranges: list[tuple[int, int]] = []
+                    non_complete_rows: list[sqlite3.Row] = []
+                    for row in rows:
+                        if row["status"] == "COMPLETE":
+                            complete_ranges.append((int(row["start_ts"]), int(row["end_ts"])))
+                        else:
+                            non_complete_rows.append(row)
+
+                    if repair_fence_seq is not None:
+                        clearable_rows = [
+                            row
+                            for row in non_complete_rows
+                            if int(row["fence_seq"]) == repair_fence_seq
+                            or (clear_provider_gaps and row["status"] == "PROVIDER_GAP")
+                        ]
+                        blocking_other_rows = [
+                            row
+                            for row in non_complete_rows
+                            if row not in clearable_rows
+                        ]
+                    elif status == "CORRUPTED":
+                        clearable_rows = non_complete_rows
+                        blocking_other_rows = []
+                    else:
+                        # Direct heal/coverage writes without a paired repair fence MUST NOT
+                        # clear active CORRUPTED rows owned by a paired repair or Rule A
+                        # quarantine (fence_seq > 0 with explicit repair_reason).
+                        clearable_rows = [
+                            row
+                            for row in non_complete_rows
+                            if not (
+                                row["status"] == "CORRUPTED"
+                                and int(row["fence_seq"]) > 0
+                                and str(row["repair_reason"] or "") != ""
+                            )
+                        ]
+                        blocking_other_rows = [
+                            row
+                            for row in non_complete_rows
+                            if row not in clearable_rows
+                        ]
+
+                    if status == "COMPLETE":
+                        if heal_existing or repair_fence_seq is not None:
+                            self._trim_non_complete_rows_locked(
+                                conn,
+                                key_params,
+                                clearable_rows,
+                                [(start_ts, end_ts)] if start_ts < end_ts else [],
+                                now_ts,
+                            )
+                            candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
+                            for row in blocking_other_rows:
+                                candidate_pieces = _subtract_interval(
+                                    candidate_pieces,
+                                    int(row["start_ts"]),
+                                    int(row["end_ts"]),
+                                )
+                        else:
+                            candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
+                            for row in non_complete_rows:
+                                candidate_pieces = _subtract_interval(
+                                    candidate_pieces,
+                                    int(row["start_ts"]),
+                                    int(row["end_ts"]),
+                                )
+
+                        coalesced = _coalesce_intervals(complete_ranges + candidate_pieces)
                         conn.execute(
                             """
                             DELETE FROM coverage_intervals
@@ -1625,43 +1759,174 @@ class SqliteStore:
                             """,
                             key_params,
                         )
-                        for c_s, c_e in coalesced_complete:
+                        for c_s, c_e in coalesced:
                             conn.execute(
                                 """
                                 INSERT INTO coverage_intervals (
                                     provider, live_mode, contract_id, timeframe,
                                     start_ts, end_ts, status, quarantined_count,
-                                    truncated, provider_gap, updated_at_utc
-                                ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?)
+                                    truncated, provider_gap, updated_at_utc,
+                                    fence_seq, repair_reason
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, 0, '')
                                 """,
                                 (*key_params, c_s, c_e, now_ts),
                             )
-                    for p_s, p_e in pending_pieces:
-                        conn.execute(
-                            """
-                            INSERT INTO coverage_intervals (
-                                provider, live_mode, contract_id, timeframe,
-                                start_ts, end_ts, status, quarantined_count,
-                                truncated, provider_gap, updated_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                *key_params,
-                                p_s,
-                                p_e,
-                                status,
-                                int(quarantined_count),
-                                int(truncated),
-                                int(provider_gap),
-                                now_ts,
-                            ),
+                        if fence_seq > 0 and start_ts < end_ts:
+                            conn.execute(
+                                """
+                                INSERT INTO coverage_fence_log (
+                                    provider, live_mode, contract_id, timeframe,
+                                    start_ts, end_ts, fence_seq, status, created_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPLETE', ?)
+                                """,
+                                (*key_params, start_ts, end_ts, int(fence_seq), now_ts),
+                            )
+                    else:
+                        pending_pieces: list[tuple[int, int]] = (
+                            [(start_ts, end_ts)] if start_ts < end_ts else []
                         )
+                        if use_immediate:
+                            if skip_if_complete:
+                                pending_pieces = _subtract_intervals_many(
+                                    pending_pieces, complete_ranges
+                                )
+                            if repair_fence_seq is not None or blocking_other_rows:
+                                protected_other = [
+                                    (int(row["start_ts"]), int(row["end_ts"]))
+                                    for row in blocking_other_rows
+                                ]
+                                pending_pieces = _subtract_intervals_many(
+                                    pending_pieces, protected_other
+                                )
+                            if status == "PROVIDER_GAP" and pending_pieces:
+                                protected_non_complete = [
+                                    (int(row["start_ts"]), int(row["end_ts"]))
+                                    for row in clearable_rows
+                                    if row["status"] in ("CORRUPTED", "TRUNCATED")
+                                    and int(row["fence_seq"]) != repair_fence_seq
+                                ]
+                                pending_pieces = _subtract_intervals_many(
+                                    pending_pieces, protected_non_complete
+                                )
+                            pending_pieces = _coalesce_intervals(pending_pieces)
+                            if not pending_pieces:
+                                if started_tx and conn.in_transaction:
+                                    conn.rollback()
+                                return
+                            if skip_if_source_complete_key is not None:
+                                src_verified_complete = self._get_verified_complete_spans_locked(
+                                    conn, skip_if_source_complete_key
+                                )
+                                if not _subtract_intervals_many(
+                                    [(start_ts, end_ts)], src_verified_complete
+                                ):
+                                    if started_tx and conn.in_transaction:
+                                        conn.rollback()
+                                    return
+                        if not pending_pieces:
+                            return
+                        trim_targets = (
+                            clearable_rows
+                            if (repair_fence_seq is not None or blocking_other_rows)
+                            else non_complete_rows
+                        )
+                        self._trim_non_complete_rows_locked(
+                            conn, key_params, trim_targets, pending_pieces, now_ts
+                        )
+                        if complete_ranges and not (use_immediate and skip_if_complete):
+                            coalesced_complete = _subtract_intervals_many(
+                                complete_ranges, pending_pieces
+                            )
+                            conn.execute(
+                                """
+                                DELETE FROM coverage_intervals
+                                WHERE provider = ? AND live_mode = ?
+                                  AND contract_id = ? AND timeframe = ?
+                                  AND status = 'COMPLETE'
+                                """,
+                                key_params,
+                            )
+                            for c_s, c_e in coalesced_complete:
+                                conn.execute(
+                                    """
+                                    INSERT INTO coverage_intervals (
+                                        provider, live_mode, contract_id, timeframe,
+                                        start_ts, end_ts, status, quarantined_count,
+                                        truncated, provider_gap, updated_at_utc,
+                                        fence_seq, repair_reason
+                                    ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, 0, '')
+                                    """,
+                                    (*key_params, c_s, c_e, now_ts),
+                                )
+                        for p_s, p_e in pending_pieces:
+                            conn.execute(
+                                """
+                                INSERT INTO coverage_intervals (
+                                    provider, live_mode, contract_id, timeframe,
+                                    start_ts, end_ts, status, quarantined_count,
+                                    truncated, provider_gap, updated_at_utc,
+                                    fence_seq, repair_reason
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    *key_params,
+                                    p_s,
+                                    p_e,
+                                    status,
+                                    int(quarantined_count),
+                                    int(truncated),
+                                    int(provider_gap),
+                                    now_ts,
+                                    int(fence_seq),
+                                    repair_reason,
+                                ),
+                            )
+                        if fence_seq > 0 and start_ts < end_ts and (
+                            status == "CORRUPTED" or repair_fence_seq is not None
+                        ):
+                            log_status = (
+                                "REPAIR_IN_PROGRESS"
+                                if repair_reason == "repair_in_progress"
+                                else status
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO coverage_fence_log (
+                                    provider, live_mode, contract_id, timeframe,
+                                    start_ts, end_ts, fence_seq, status, created_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    *key_params,
+                                    start_ts,
+                                    end_ts,
+                                    int(fence_seq),
+                                    log_status,
+                                    now_ts,
+                                ),
+                            )
 
-                conn.commit()
-            except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+                    conn.commit()
+                    commit_ok = True
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+        finally:
+            if coord is not None:
+                if status == "CORRUPTED" or heal_existing or quarantined_count > 0:
+                    coord.end_write(
+                        key,
+                        committed=commit_ok,
+                        min_ts=start_ts,
+                        is_quality_mutation=True,
+                    )
+                else:
+                    coord.end_write(
+                        key,
+                        committed=commit_ok,
+                        min_ts=start_ts,
+                    )
 
     async def record_coverage(
         self,
@@ -1676,9 +1941,21 @@ class SqliteStore:
         heal_existing: bool = False,
         skip_if_complete: bool = False,
         skip_if_source_complete_key: StorageDatasetKey | None = None,
+        fence_seq: int = 0,
+        repair_reason: str = "",
+        repair_fence_seq: int | None = None,
+        clear_provider_gaps: bool = False,
+        _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
-        await asyncio.to_thread(
+        if (
+            not _quality_lock_held
+            and self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        await run_in_arbiter(
             self._record_coverage_sync,
             key,
             start_ts,
@@ -1690,6 +1967,12 @@ class SqliteStore:
             heal_existing=heal_existing,
             skip_if_complete=skip_if_complete,
             skip_if_source_complete_key=skip_if_source_complete_key,
+            fence_seq=fence_seq,
+            repair_reason=repair_reason,
+            repair_fence_seq=repair_fence_seq,
+            clear_provider_gaps=clear_provider_gaps,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
 
     def _get_verified_complete_spans_locked(
@@ -1796,76 +2079,109 @@ class SqliteStore:
         *,
         require_complete_key: StorageDatasetKey | None = None,
     ) -> int:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock:
+            return self._clear_provider_gap_intervals_sync_body(
+                key,
+                complete_ranges,
+                require_complete_key=require_complete_key,
+            )
+
+    def _clear_provider_gap_intervals_sync_body(
+        self,
+        key: StorageDatasetKey,
+        complete_ranges: Sequence[tuple[int, int]],
+        *,
+        require_complete_key: StorageDatasetKey | None = None,
+    ) -> int:
         raw_spans = [(int(s), int(e)) for s, e in complete_ranges if int(s) < int(e)]
         if not raw_spans:
             return 0
         now_ts = self._now_utc()
         key_params = self._key_params(key)
         modified = 0
-        with self._lock:
-            conn = self._ensure_conn_locked()
-            # Phase 1: Lock-free read pre-check so no-op calls never acquire a SQLite write lock.
-            planned_ops = self._plan_provider_gap_ops_locked(
-                conn, key_params, raw_spans, require_complete_key
-            )
-            if not planned_ops:
-                return 0
-            # Phase 2: Acquire write lock and re-validate against live SQLite state.
-            started_tx = False
-            try:
-                if not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
-                    started_tx = True
+        earliest_touched_ts = min(s for s, _ in raw_spans)
+        coord = self._coordinator
+        commit_ok = False
+        if coord is not None:
+            coord.begin_write(key, min_ts=earliest_touched_ts)
+        try:
+            with self._lock:
+                conn = self._ensure_conn_locked()
+                # Phase 1: Lock-free read pre-check so no-op calls skip SQLite write lock.
                 planned_ops = self._plan_provider_gap_ops_locked(
                     conn, key_params, raw_spans, require_complete_key
                 )
                 if not planned_ops:
-                    if started_tx and conn.in_transaction:
-                        conn.rollback()
                     return 0
-                for op, payload in planned_ops:
-                    if op == "delete":
-                        conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (payload,))
-                        modified += 1
-                    elif op == "update":
-                        new_s, new_e, row_id = payload
-                        conn.execute(
-                            """
-                            UPDATE coverage_intervals
-                            SET start_ts = ?, end_ts = ?, updated_at_utc = ?
-                            WHERE id = ?
-                            """,
-                            (new_s, new_e, now_ts, row_id),
-                        )
-                        modified += 1
-                    else:
-                        row_id, rem_spans, q_count, trunc, pgap = payload
-                        conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row_id,))
-                        for r_s, r_e in rem_spans:
+                # Phase 2: Acquire write lock and re-validate against live SQLite state.
+                started_tx = False
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    planned_ops = self._plan_provider_gap_ops_locked(
+                        conn, key_params, raw_spans, require_complete_key
+                    )
+                    if not planned_ops:
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        return 0
+                    for op, payload in planned_ops:
+                        if op == "delete":
+                            conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (payload,))
+                            modified += 1
+                        elif op == "update":
+                            new_s, new_e, row_id = payload
                             conn.execute(
                                 """
-                                INSERT INTO coverage_intervals (
-                                    provider, live_mode, contract_id, timeframe,
-                                    start_ts, end_ts, status, quarantined_count,
-                                    truncated, provider_gap, updated_at_utc
-                                ) VALUES (?, ?, ?, ?, ?, ?, 'PROVIDER_GAP', ?, ?, ?, ?)
+                                UPDATE coverage_intervals
+                                SET start_ts = ?, end_ts = ?, updated_at_utc = ?
+                                WHERE id = ?
                                 """,
-                                (
-                                    *key_params,
-                                    r_s,
-                                    r_e,
-                                    q_count,
-                                    trunc,
-                                    pgap,
-                                    now_ts,
-                                ),
+                                (new_s, new_e, now_ts, row_id),
                             )
-                        modified += 1
-                conn.commit()
-            except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+                            modified += 1
+                        else:
+                            row_id, rem_spans, q_count, trunc, pgap = payload
+                            conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row_id,))
+                            for r_s, r_e in rem_spans:
+                                conn.execute(
+                                    """
+                                    INSERT INTO coverage_intervals (
+                                        provider, live_mode, contract_id, timeframe,
+                                        start_ts, end_ts, status, quarantined_count,
+                                        truncated, provider_gap, updated_at_utc
+                                    ) VALUES (?, ?, ?, ?, ?, ?, 'PROVIDER_GAP', ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        *key_params,
+                                        r_s,
+                                        r_e,
+                                        q_count,
+                                        trunc,
+                                        pgap,
+                                        now_ts,
+                                    ),
+                                )
+                            modified += 1
+                    conn.commit()
+                    commit_ok = modified > 0
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+        finally:
+            if coord is not None:
+                coord.end_write(
+                    key,
+                    committed=commit_ok,
+                    min_ts=earliest_touched_ts,
+                )
         return modified
 
     async def clear_provider_gap_intervals(
@@ -1876,12 +2192,442 @@ class SqliteStore:
         require_complete_key: StorageDatasetKey | None = None,
     ) -> int:
         """Subtract complete_ranges from PROVIDER_GAP rows for key without altering other rows."""
-        return await asyncio.to_thread(
+        return await run_in_arbiter(
             self._clear_provider_gap_intervals_sync,
             key,
             complete_ranges,
             require_complete_key=require_complete_key,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
+
+    def _allocate_fence_seq(self) -> int:
+        if self._coordinator is not None:
+            return self._coordinator.next_quality_fence_seq()
+        with self._lock:
+            self._local_fence_seq += 1
+            return self._local_fence_seq
+
+    def _max_overlapping_fence_seq_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> int:
+        key_params = self._key_params(key)
+        row_fl = conn.execute(
+            """
+            SELECT COALESCE(MAX(fence_seq), 0) AS max_seq
+            FROM coverage_fence_log
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND start_ts < ? AND end_ts > ?
+            """,
+            (*key_params, end_ts, start_ts),
+        ).fetchone()
+        row_ci = conn.execute(
+            """
+            SELECT COALESCE(MAX(fence_seq), 0) AS max_seq
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND status != 'COMPLETE'
+              AND start_ts < ? AND end_ts > ?
+            """,
+            (*key_params, end_ts, start_ts),
+        ).fetchone()
+        return max(
+            int(row_fl["max_seq"]) if row_fl is not None else 0,
+            int(row_ci["max_seq"]) if row_ci is not None else 0,
+        )
+
+    def _max_overlapping_fence_seq_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> int:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            return self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+
+    def _complete_paired_repair_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        fence_seq: int,
+        *,
+        clear_provider_gaps: bool = True,
+    ) -> bool:
+        now_ts = self._now_utc()
+        key_params = self._key_params(key)
+        coord = self._coordinator
+        commit_ok = False
+        if coord is not None:
+            coord.begin_write(key, min_ts=start_ts)
+        try:
+            with self._lock:
+                conn = self._ensure_conn_locked()
+                started_tx = False
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    max_seq = self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+                    if max_seq > fence_seq:
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        return False
+
+                    rows = conn.execute(
+                        """
+                        SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
+                               provider_gap, fence_seq, repair_reason
+                        FROM coverage_intervals
+                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                        ORDER BY start_ts ASC, id ASC
+                        """,
+                        key_params,
+                    ).fetchall()
+                    complete_ranges: list[tuple[int, int]] = []
+                    clearable_rows: list[sqlite3.Row] = []
+                    blocking_other_rows: list[sqlite3.Row] = []
+                    for row in rows:
+                        if row["status"] == "COMPLETE":
+                            complete_ranges.append((int(row["start_ts"]), int(row["end_ts"])))
+                        elif (
+                            int(row["fence_seq"]) == fence_seq
+                            or (clear_provider_gaps and row["status"] == "PROVIDER_GAP")
+                        ):
+                            clearable_rows.append(row)
+                        else:
+                            blocking_other_rows.append(row)
+
+                    if clearable_rows:
+                        self._trim_non_complete_rows_locked(
+                            conn,
+                            key_params,
+                            clearable_rows,
+                            [(start_ts, end_ts)] if start_ts < end_ts else [],
+                            now_ts,
+                        )
+                    candidate_pieces = [(start_ts, end_ts)] if start_ts < end_ts else []
+                    for row in blocking_other_rows:
+                        candidate_pieces = _subtract_interval(
+                            candidate_pieces,
+                            int(row["start_ts"]),
+                            int(row["end_ts"]),
+                        )
+                    coalesced = _coalesce_intervals(complete_ranges + candidate_pieces)
+                    conn.execute(
+                        """
+                        DELETE FROM coverage_intervals
+                        WHERE provider = ? AND live_mode = ?
+                          AND contract_id = ? AND timeframe = ?
+                          AND status = 'COMPLETE'
+                        """,
+                        key_params,
+                    )
+                    for c_s, c_e in coalesced:
+                        conn.execute(
+                            """
+                            INSERT INTO coverage_intervals (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, status, quarantined_count,
+                                truncated, provider_gap, updated_at_utc,
+                                fence_seq, repair_reason
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, '')
+                            """,
+                            (*key_params, c_s, c_e, now_ts, int(fence_seq)),
+                        )
+                    if start_ts < end_ts:
+                        conn.execute(
+                            """
+                            INSERT INTO coverage_fence_log (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, fence_seq, status, created_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPLETE', ?)
+                            """,
+                            (*key_params, start_ts, end_ts, int(fence_seq), now_ts),
+                        )
+                    conn.commit()
+                    commit_ok = True
+                    return True
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+        finally:
+            if coord is not None:
+                coord.end_write(
+                    key,
+                    committed=commit_ok,
+                    min_ts=start_ts,
+                    is_quality_mutation=True,
+                )
+
+    def _commit_quarantine_rule_a_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        quarantined_count: int = 1,
+        truncated: bool = False,
+        provider_gap: bool = False,
+        repair_reason: str = "quarantine",
+        skip_if_complete: bool = False,
+        if_not_superseded_since: int | None = None,
+    ) -> int:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._lock:
+            conn = self._ensure_conn_locked()
+            if if_not_superseded_since is not None:
+                max_seq = self._max_overlapping_fence_seq_locked(
+                    conn, key, start_ts, end_ts
+                )
+                if max_seq > if_not_superseded_since:
+                    return 0
+            fence_seq = self._allocate_fence_seq()
+            self._record_coverage_sync(
+                key,
+                start_ts,
+                end_ts,
+                status="CORRUPTED",
+                quarantined_count=quarantined_count,
+                truncated=truncated,
+                provider_gap=provider_gap,
+                skip_if_complete=skip_if_complete,
+                fence_seq=fence_seq,
+                repair_reason=repair_reason,
+            )
+            return fence_seq
+
+    async def commit_quarantine_rule_a(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        quarantined_count: int = 1,
+        truncated: bool = False,
+        provider_gap: bool = False,
+        repair_reason: str = "quarantine",
+        skip_if_complete: bool = False,
+        if_not_superseded_since: int | None = None,
+        parquet_write: Callable[[], Any] | None = None,
+    ) -> int:
+        """Rule A: Under worker quality lock, durably commit fenced SQLite CORRUPTED first."""
+        fence_seq = await run_in_arbiter(
+            self._commit_quarantine_rule_a_sync,
+            key,
+            start_ts,
+            end_ts,
+            quarantined_count=quarantined_count,
+            truncated=truncated,
+            provider_gap=provider_gap,
+            repair_reason=repair_reason,
+            skip_if_complete=skip_if_complete,
+            if_not_superseded_since=if_not_superseded_since,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+        if fence_seq > 0 and parquet_write is not None:
+            def _quarantine_fence_guard() -> bool:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    return (
+                        self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+                        <= fence_seq
+                    )
+
+            guard_ctx = (
+                self._coordinator.active_fence_guard(_quarantine_fence_guard)
+                if self._coordinator is not None
+                else contextlib.nullcontext()
+            )
+            with guard_ctx:
+                res = parquet_write()
+                if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                    await res
+        return fence_seq
+
+    def _begin_paired_repair_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> int:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._lock:
+            fence_seq = self._allocate_fence_seq()
+            self._record_coverage_sync(
+                key,
+                start_ts,
+                end_ts,
+                status="CORRUPTED",
+                quarantined_count=0,
+                fence_seq=fence_seq,
+                repair_reason="repair_in_progress",
+            )
+            return fence_seq
+
+    async def begin_paired_repair(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> int:
+        """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality thread lock."""
+        return await run_in_arbiter(
+            self._begin_paired_repair_sync,
+            key,
+            start_ts,
+            end_ts,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    async def commit_paired_repair(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        fence_seq: int,
+        parquet_write: Callable[[], Any] | None,
+        post_parquet_hook: Callable[[], Any] | None = None,
+        clear_provider_gaps: bool = True,
+        terminal_status: CoverageStatus = "COMPLETE",
+        truncated: bool = False,
+        provider_gap: bool = False,
+        partial_complete_start: int | None = None,
+        extra_complete_spans: Sequence[tuple[int, int]] | None = None,
+        extra_gap_spans: Sequence[tuple[int, int]] | None = None,
+    ) -> bool:
+        """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
+        quality_lock = (
+            self._coordinator.dataset_quality_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        async with quality_lock:
+            max_seq = await run_in_arbiter(
+                self._max_overlapping_fence_seq_sync,
+                key,
+                start_ts,
+                end_ts,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P0,
+            )
+            if max_seq > fence_seq:
+                return False
+            if parquet_write is not None:
+                def _repair_fence_guard() -> bool:
+                    with self._lock:
+                        conn = self._ensure_conn_locked()
+                        return (
+                            self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+                            <= fence_seq
+                        )
+
+                guard_ctx = (
+                    self._coordinator.active_fence_guard(_repair_fence_guard)
+                    if self._coordinator is not None
+                    else contextlib.nullcontext()
+                )
+                with guard_ctx:
+                    res = parquet_write()
+                    if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                        await res
+            if post_parquet_hook is not None:
+                hook_res = post_parquet_hook()
+                if asyncio.iscoroutine(hook_res) or isinstance(hook_res, asyncio.Future):
+                    await hook_res
+            try:
+                if extra_complete_spans is not None or extra_gap_spans is not None:
+                    for g_s, g_e in extra_gap_spans or ():
+                        await self.record_coverage(
+                            key,
+                            g_s,
+                            g_e,
+                            status="PROVIDER_GAP",
+                            provider_gap=True,
+                            fence_seq=fence_seq,
+                            repair_reason="paired_repair_gap",
+                            repair_fence_seq=fence_seq,
+                            clear_provider_gaps=clear_provider_gaps,
+                            _quality_lock_held=True,
+                        )
+                    for c_s, c_e in extra_complete_spans or ():
+                        await self.record_coverage(
+                            key,
+                            c_s,
+                            c_e,
+                            status="COMPLETE",
+                            heal_existing=True,
+                            fence_seq=fence_seq,
+                            repair_reason="paired_repair_complete",
+                            repair_fence_seq=fence_seq,
+                            clear_provider_gaps=clear_provider_gaps,
+                            _quality_lock_held=True,
+                        )
+                    return True
+                if partial_complete_start is not None:
+                    await self.record_coverage(
+                        key,
+                        start_ts,
+                        partial_complete_start,
+                        status="TRUNCATED",
+                        truncated=True,
+                        fence_seq=fence_seq,
+                        repair_reason="paired_repair_truncated",
+                        repair_fence_seq=fence_seq,
+                        clear_provider_gaps=clear_provider_gaps,
+                        _quality_lock_held=True,
+                    )
+                    await self.record_coverage(
+                        key,
+                        partial_complete_start,
+                        end_ts,
+                        status="COMPLETE",
+                        heal_existing=True,
+                        fence_seq=fence_seq,
+                        repair_reason="paired_repair_complete",
+                        repair_fence_seq=fence_seq,
+                        clear_provider_gaps=clear_provider_gaps,
+                        _quality_lock_held=True,
+                    )
+                    return True
+                await self.record_coverage(
+                    key,
+                    start_ts,
+                    end_ts,
+                    status=terminal_status,
+                    truncated=truncated,
+                    provider_gap=provider_gap,
+                    heal_existing=(terminal_status == "COMPLETE"),
+                    fence_seq=fence_seq,
+                    repair_reason=(
+                        "paired_repair_complete"
+                        if terminal_status == "COMPLETE"
+                        else f"paired_repair_{terminal_status.lower()}"
+                    ),
+                    repair_fence_seq=fence_seq,
+                    clear_provider_gaps=clear_provider_gaps,
+                    _quality_lock_held=True,
+                )
+            except PairedRepairAbortedError:
+                return False
+            return True
 
     def _fetch_coverage_intervals_locked(
         self, conn: sqlite3.Connection, key: StorageDatasetKey
@@ -1921,7 +2667,12 @@ class SqliteStore:
 
     async def get_coverage_intervals(self, key: StorageDatasetKey) -> list[CoverageInterval]:
         """Return sorted coverage intervals for the dataset key."""
-        return await asyncio.to_thread(self._get_coverage_intervals_sync, key)
+        return await run_in_arbiter(
+            self._get_coverage_intervals_sync,
+            key,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _get_coverage_intervals_batch_sync(
         self, keys: Sequence[StorageDatasetKey]
@@ -1951,7 +2702,12 @@ class SqliteStore:
         self, keys: Sequence[StorageDatasetKey]
     ) -> dict[StorageDatasetKey, list[CoverageInterval]]:
         """Return sorted coverage intervals for all keys from one atomic read snapshot."""
-        return await asyncio.to_thread(self._get_coverage_intervals_batch_sync, keys)
+        return await run_in_arbiter(
+            self._get_coverage_intervals_batch_sync,
+            keys,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _compute_missing_ranges_sync(
         self,
@@ -1988,7 +2744,14 @@ class SqliteStore:
         end_ts: int,
     ) -> list[tuple[int, int]]:
         """Return sorted sub-ranges of [start_ts, end_ts] not covered by COMPLETE intervals."""
-        return await asyncio.to_thread(self._compute_missing_ranges_sync, key, start_ts, end_ts)
+        return await run_in_arbiter(
+            self._compute_missing_ranges_sync,
+            key,
+            start_ts,
+            end_ts,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _is_interval_complete_sync(
         self,
@@ -2033,7 +2796,14 @@ class SqliteStore:
         end_ts: int,
     ) -> bool:
         """Return True iff [start_ts, end_ts] is fully COMPLETE with zero non-COMPLETE overlap."""
-        return await asyncio.to_thread(self._is_interval_complete_sync, key, start_ts, end_ts)
+        return await run_in_arbiter(
+            self._is_interval_complete_sync,
+            key,
+            start_ts,
+            end_ts,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _record_quality_issues_sync(
         self,
@@ -2099,11 +2869,13 @@ class SqliteStore:
         deduplicate: bool = False,
     ) -> int:
         """Persist quarantined OHLCV validation issues for auditability."""
-        return await asyncio.to_thread(
+        return await run_in_arbiter(
             self._record_quality_issues_sync,
             key,
             issues,
             deduplicate=deduplicate,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
 
     def _list_quality_issues_sync(
@@ -2163,7 +2935,13 @@ class SqliteStore:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """List recent quarantined OHLCV quality issues."""
-        return await asyncio.to_thread(self._list_quality_issues_sync, key, limit)
+        return await run_in_arbiter(
+            self._list_quality_issues_sync,
+            key,
+            limit,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_quality_summary_sync(self) -> dict[str, Any]:
         with self._lock:
@@ -2200,7 +2978,11 @@ class SqliteStore:
 
     async def get_quality_summary(self) -> dict[str, Any]:
         """Return aggregated data quality counters for /api/status."""
-        return await asyncio.to_thread(self._get_quality_summary_sync)
+        return await run_in_arbiter(
+            self._get_quality_summary_sync,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_watermark_sync(self, key: StorageDatasetKey) -> FeedWatermark | None:
         with self._lock:
@@ -2227,7 +3009,12 @@ class SqliteStore:
 
     async def get_watermark(self, key: StorageDatasetKey) -> FeedWatermark | None:
         """Return the persistent closed-bar watermark for a dataset key, or None."""
-        return await asyncio.to_thread(self._get_watermark_sync, key)
+        return await run_in_arbiter(
+            self._get_watermark_sync,
+            key,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_watermark_sync(
         self,
@@ -2298,11 +3085,12 @@ class SqliteStore:
         force: bool = False,
     ) -> FeedWatermark:
         """Persist a closed-bar watermark (advancing monotonically unless force=True)."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._upsert_watermark_sync,
             key,
             last_closed_bar_time,
             force=force,
+            op_default_class=PriorityClass.P0,
         )
 
     def _list_watermarks_sync(
@@ -2357,11 +3145,12 @@ class SqliteStore:
         contract_id: str | None = None,
     ) -> list[FeedWatermark]:
         """List persisted closed-bar watermarks with optional filters."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._list_watermarks_sync,
             provider=provider,
             live_mode=live_mode,
             contract_id=contract_id,
+            op_default_class=PriorityClass.P1,
         )
 
     @staticmethod
@@ -2512,7 +3301,7 @@ class SqliteStore:
         next_attempt_at_utc: int | None = None,
     ) -> EnqueueAlertResult:
         """Transactionally enqueue an alert into alert_outbox with UNIQUE dedup."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._enqueue_alert_outbox_sync,
             strategy_id=strategy_id,
             strategy_version=strategy_version,
@@ -2527,6 +3316,7 @@ class SqliteStore:
             alert_kind=alert_kind,
             max_attempts=max_attempts,
             next_attempt_at_utc=next_attempt_at_utc,
+            op_default_class=PriorityClass.P0,
         )
 
     _EXPIRE_LEGACY_BT7H_FORMATION_OUTBOX_SQL = """
@@ -2576,7 +3366,11 @@ class SqliteStore:
 
     async def expire_stale_outbox_alerts(self, now_utc: int) -> int:
         """Atomically expire all PENDING outbox alerts whose TTL has elapsed."""
-        return await asyncio.to_thread(self._expire_stale_outbox_alerts_sync, now_utc)
+        return await self._run_arbiter(
+            self._expire_stale_outbox_alerts_sync,
+            now_utc,
+            op_default_class=PriorityClass.P2,
+        )
 
     def _claim_due_outbox_alerts_sync(
         self,
@@ -2649,11 +3443,12 @@ class SqliteStore:
         exclude_ids: Collection[int] = (),
     ) -> list[AlertOutboxRecord]:
         """Expire stale rows and return non-expired PENDING alerts due for delivery."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._claim_due_outbox_alerts_sync,
             now_utc,
             limit,
             exclude_ids=exclude_ids,
+            op_default_class=PriorityClass.P0,
         )
 
     def _mark_outbox_delivered_sync(self, alert_id: int, now_utc: int) -> bool:
@@ -2678,7 +3473,12 @@ class SqliteStore:
 
     async def mark_outbox_delivered(self, alert_id: int, now_utc: int) -> bool:
         """Transition a PENDING outbox alert to terminal DELIVERED state."""
-        return await asyncio.to_thread(self._mark_outbox_delivered_sync, alert_id, now_utc)
+        return await self._run_arbiter(
+            self._mark_outbox_delivered_sync,
+            alert_id,
+            now_utc,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _mark_outbox_retry_sync(
         self,
@@ -2739,12 +3539,13 @@ class SqliteStore:
         error: str,
     ) -> AlertStatus | None:
         """Record a transient failure, respecting TTL expiry and max_attempts bounds."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._mark_outbox_retry_sync,
             alert_id,
             now_utc,
             next_attempt_at_utc,
             error,
+            op_default_class=PriorityClass.P0,
         )
 
     def _mark_outbox_failed_sync(
@@ -2784,12 +3585,13 @@ class SqliteStore:
         increment_attempt: bool = True,
     ) -> bool:
         """Transition a PENDING outbox alert to terminal FAILED state."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._mark_outbox_failed_sync,
             alert_id,
             now_utc,
             error,
             increment_attempt=increment_attempt,
+            op_default_class=PriorityClass.P0,
         )
 
     def _mark_outbox_expired_sync(
@@ -2823,11 +3625,12 @@ class SqliteStore:
         error: str | None = None,
     ) -> bool:
         """Transition a PENDING outbox alert to terminal EXPIRED state."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._mark_outbox_expired_sync,
             alert_id,
             now_utc,
             error,
+            op_default_class=PriorityClass.P2,
         )
 
     def _get_outbox_alert_sync(self, alert_id: int) -> AlertOutboxRecord | None:
@@ -2842,7 +3645,11 @@ class SqliteStore:
 
     async def get_outbox_alert(self, alert_id: int) -> AlertOutboxRecord | None:
         """Fetch a single outbox alert record by ID, or None if absent."""
-        return await asyncio.to_thread(self._get_outbox_alert_sync, alert_id)
+        return await self._run_arbiter(
+            self._get_outbox_alert_sync,
+            alert_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_outbox_alerts_sync(
         self,
@@ -2881,7 +3688,12 @@ class SqliteStore:
         limit: int = 50,
     ) -> list[AlertOutboxRecord]:
         """List alert outbox records ordered newest-first, optionally filtered by status."""
-        return await asyncio.to_thread(self._list_outbox_alerts_sync, status, limit)
+        return await self._run_arbiter(
+            self._list_outbox_alerts_sync,
+            status,
+            limit,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_outbox_summary_sync(self) -> dict[str, int]:
         with self._lock:
@@ -2908,7 +3720,10 @@ class SqliteStore:
 
     async def get_outbox_summary(self) -> dict[str, int]:
         """Return aggregate alert_outbox row counts by status."""
-        return await asyncio.to_thread(self._get_outbox_summary_sync)
+        return await self._run_arbiter(
+            self._get_outbox_summary_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     _LAYOUT_SELECT = """
         SELECT id, name, template_id, panes_json, sync_config_json,
@@ -3262,11 +4077,17 @@ class SqliteStore:
 
     async def revert_default_tf_135m_migration(self) -> bool:
         """Atomically revert the 135m migration if layout-4-future is unchanged post-migration."""
-        return await asyncio.to_thread(self._revert_default_tf_135m_migration_sync)
+        return await self._run_arbiter(
+            self._revert_default_tf_135m_migration_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     async def ensure_default_layout(self) -> LayoutRecord:
         """Idempotently seed the default '4 Future' layout when layouts table is empty."""
-        return await asyncio.to_thread(self._ensure_default_layout_sync)
+        return await self._run_arbiter(
+            self._ensure_default_layout_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_layouts_sync(self) -> list[LayoutRecord]:
         with self._lock:
@@ -3291,7 +4112,10 @@ class SqliteStore:
 
     async def list_layouts(self) -> list[LayoutRecord]:
         """Return all layouts ordered by is_default DESC, created_at_utc ASC, id ASC."""
-        return await asyncio.to_thread(self._list_layouts_sync)
+        return await self._run_arbiter(
+            self._list_layouts_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_layout_sync(self, layout_id: str) -> LayoutRecord | None:
         if not isinstance(layout_id, str) or not layout_id.strip():
@@ -3307,7 +4131,11 @@ class SqliteStore:
 
     async def get_layout(self, layout_id: str) -> LayoutRecord | None:
         """Fetch a single layout by ID, or None if absent."""
-        return await asyncio.to_thread(self._get_layout_sync, layout_id)
+        return await self._run_arbiter(
+            self._get_layout_sync,
+            layout_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _create_layout_sync(
         self,
@@ -3388,7 +4216,7 @@ class SqliteStore:
         layout_id: str | None = None,
     ) -> LayoutRecord:
         """Create and persist a named layout atomically inside a SQLite transaction."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._create_layout_sync,
             name=name,
             template_id=template_id,
@@ -3396,6 +4224,7 @@ class SqliteStore:
             sync_config=sync_config,
             is_default=is_default,
             layout_id=layout_id,
+            op_default_class=PriorityClass.P1,
         )
 
     def _update_layout_sync(
@@ -3496,7 +4325,7 @@ class SqliteStore:
         is_default: bool | None = None,
     ) -> LayoutRecord | None:
         """Update an existing named layout atomically, or return None if absent."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._update_layout_sync,
             layout_id,
             name=name,
@@ -3504,6 +4333,7 @@ class SqliteStore:
             panes=panes,
             sync_config=sync_config,
             is_default=is_default,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_layout_sync(self, layout_id: str) -> bool:
@@ -3550,7 +4380,11 @@ class SqliteStore:
 
     async def delete_layout(self, layout_id: str) -> bool:
         """Delete a layout, promoting oldest remaining if default; guard last layout."""
-        return await asyncio.to_thread(self._delete_layout_sync, layout_id)
+        return await self._run_arbiter(
+            self._delete_layout_sync,
+            layout_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     @staticmethod
     def _normalize_drawing_scope_params(
@@ -3918,11 +4752,12 @@ class SqliteStore:
         pane_id: str | None = None,
     ) -> DrawingScopeSnapshot:
         """Return persisted drawings and scope revision metadata for a target scope."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._list_drawings_scope_sync,
             symbol,
             contract_id=contract_id,
             pane_id=pane_id,
+            op_default_class=PriorityClass.P1,
         )
 
     def _execute_drawing_command_sync(
@@ -4193,7 +5028,7 @@ class SqliteStore:
         | None = None,
     ) -> DrawingCommandExecutionResult:
         """Atomically execute a drawing command with idempotency, OCC, and Undo history."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._execute_drawing_command_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -4205,6 +5040,7 @@ class SqliteStore:
             request_fingerprint=request_fingerprint,
             idempotency_key=idempotency_key,
             merge_validator=merge_validator,
+            op_default_class=PriorityClass.P1,
         )
 
     def _undo_drawing_command_sync(
@@ -4352,7 +5188,7 @@ class SqliteStore:
         idempotency_key: str | None = None,
     ) -> DrawingCommandExecutionResult:
         """Atomically undo the latest drawing command in scope with OCC and idempotency."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._undo_drawing_command_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -4361,6 +5197,7 @@ class SqliteStore:
             actor=actor,
             request_fingerprint=request_fingerprint,
             idempotency_key=idempotency_key,
+            op_default_class=PriorityClass.P1,
         )
 
     def _redo_drawing_command_sync(
@@ -4498,7 +5335,7 @@ class SqliteStore:
         idempotency_key: str | None = None,
     ) -> DrawingCommandExecutionResult:
         """Atomically redo the next undone drawing command in scope with OCC and idempotency."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._redo_drawing_command_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -4507,6 +5344,7 @@ class SqliteStore:
             actor=actor,
             request_fingerprint=request_fingerprint,
             idempotency_key=idempotency_key,
+            op_default_class=PriorityClass.P1,
         )
 
     @staticmethod
@@ -4555,7 +5393,11 @@ class SqliteStore:
         self, drawing_type: str | None = None
     ) -> list[DrawingTemplateRecord]:
         """List saved drawing style/metadata templates, optionally filtered by drawing_type."""
-        return await asyncio.to_thread(self._list_drawing_templates_sync, drawing_type)
+        return await self._run_arbiter(
+            self._list_drawing_templates_sync,
+            drawing_type,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_drawing_template_sync(
         self,
@@ -4647,12 +5489,13 @@ class SqliteStore:
         metadata: dict[str, Any],
     ) -> DrawingTemplateRecord:
         """Create or update a named drawing template keyed by (drawing_type, name)."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._upsert_drawing_template_sync,
             name=name,
             drawing_type=drawing_type,
             style=style,
             metadata=metadata,
+            op_default_class=PriorityClass.P1,
         )
 
     def _set_default_drawing_template_sync(
@@ -4725,8 +5568,11 @@ class SqliteStore:
         self, template_id: str, is_default: bool = True
     ) -> DrawingTemplateRecord | None:
         """Atomically set or unset a saved drawing template as the default for its drawing_type."""
-        return await asyncio.to_thread(
-            self._set_default_drawing_template_sync, template_id, is_default
+        return await self._run_arbiter(
+            self._set_default_drawing_template_sync,
+            template_id,
+            is_default,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_drawing_template_sync(self, template_id: str) -> bool:
@@ -4742,7 +5588,11 @@ class SqliteStore:
 
     async def delete_drawing_template(self, template_id: str) -> bool:
         """Delete a saved drawing template by ID."""
-        return await asyncio.to_thread(self._delete_drawing_template_sync, template_id)
+        return await self._run_arbiter(
+            self._delete_drawing_template_sync,
+            template_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_user_preference_sync(self, key: str) -> dict[str, Any] | None:
         clean_key = _validate_non_empty_str(key, "key")
@@ -4759,7 +5609,11 @@ class SqliteStore:
 
     async def get_user_preference(self, key: str) -> dict[str, Any] | None:
         """Read a JSON preference object by key."""
-        return await asyncio.to_thread(self._get_user_preference_sync, key)
+        return await self._run_arbiter(
+            self._get_user_preference_sync,
+            key,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_user_preference_sync(
         self, key: str, value: Mapping[str, Any]
@@ -4792,7 +5646,12 @@ class SqliteStore:
         self, key: str, value: Mapping[str, Any]
     ) -> dict[str, Any]:
         """Persist a JSON preference object keyed by name."""
-        return await asyncio.to_thread(self._upsert_user_preference_sync, key, value)
+        return await self._run_arbiter(
+            self._upsert_user_preference_sync,
+            key,
+            value,
+            op_default_class=PriorityClass.P1,
+        )
 
     @staticmethod
     def _row_to_chart_setting_template(row: sqlite3.Row) -> dict[str, Any]:
@@ -4818,7 +5677,10 @@ class SqliteStore:
 
     async def list_chart_setting_templates(self) -> list[dict[str, Any]]:
         """List saved Chart Settings templates ordered by name."""
-        return await asyncio.to_thread(self._list_chart_setting_templates_sync)
+        return await self._run_arbiter(
+            self._list_chart_setting_templates_sync,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_chart_setting_template_sync(
         self, name: str, settings: Mapping[str, Any]
@@ -4886,8 +5748,11 @@ class SqliteStore:
         self, name: str, settings: Mapping[str, Any]
     ) -> dict[str, Any]:
         """Create or update a named Chart Settings template (case-insensitive name match)."""
-        return await asyncio.to_thread(
-            self._upsert_chart_setting_template_sync, name, settings
+        return await self._run_arbiter(
+            self._upsert_chart_setting_template_sync,
+            name,
+            settings,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_chart_setting_template_sync(self, template_id: str) -> bool:
@@ -4903,7 +5768,11 @@ class SqliteStore:
 
     async def delete_chart_setting_template(self, template_id: str) -> bool:
         """Delete a saved Chart Settings template by ID."""
-        return await asyncio.to_thread(self._delete_chart_setting_template_sync, template_id)
+        return await self._run_arbiter(
+            self._delete_chart_setting_template_sync,
+            template_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_agent_indicators_sync(self, workspace_id: str) -> list[dict[str, Any]]:
         clean_ws = _validate_non_empty_str(workspace_id, "workspace_id")
@@ -4951,7 +5820,12 @@ class SqliteStore:
 
     async def list_agent_indicators(self, workspace_id: str) -> list[dict[str, Any]]:
         """List persisted active Agent indicators for a workspace."""
-        return await asyncio.to_thread(self._list_agent_indicators_sync, workspace_id)
+        return await run_in_arbiter(
+            self._list_agent_indicators_sync,
+            workspace_id,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_agent_indicator_sync(
         self, workspace_id: str, pane_id: str, record: Mapping[str, Any]
@@ -5030,8 +5904,13 @@ class SqliteStore:
         self, workspace_id: str, pane_id: str, record: Mapping[str, Any]
     ) -> None:
         """Persist or update an active Agent indicator for a workspace pane."""
-        await asyncio.to_thread(
-            self._upsert_agent_indicator_sync, workspace_id, pane_id, record
+        await run_in_arbiter(
+            self._upsert_agent_indicator_sync,
+            workspace_id,
+            pane_id,
+            record,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_agent_indicator_sync(
@@ -5056,8 +5935,13 @@ class SqliteStore:
         self, workspace_id: str, pane_id: str, indicator_id: str
     ) -> bool:
         """Remove a persisted Agent indicator for a workspace pane."""
-        return await asyncio.to_thread(
-            self._delete_agent_indicator_sync, workspace_id, pane_id, indicator_id
+        return await run_in_arbiter(
+            self._delete_agent_indicator_sync,
+            workspace_id,
+            pane_id,
+            indicator_id,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
         )
 
     _BT7H_EVENT_SELECT = """
@@ -6319,7 +7203,7 @@ class SqliteStore:
         max_attempts: int = 4,
     ) -> Bt7hLiveEventClaimResult:
         """Atomically persist BT_7H event, claim 1st-per-zone reservation, and enqueue outbox."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._record_bt7h_live_event_and_claim_outbox_sync,
             event_id=event_id,
             provider=provider,
@@ -6338,6 +7222,7 @@ class SqliteStore:
             created_at_utc=created_at_utc,
             expires_at_utc=expires_at_utc,
             max_attempts=max_attempts,
+            op_default_class=PriorityClass.P0,
         )
 
     def _get_bt7h_signal_event_sync(self, event_id: str) -> Bt7hSignalEventRecord | None:
@@ -6352,7 +7237,11 @@ class SqliteStore:
 
     async def get_bt7h_signal_event(self, event_id: str) -> Bt7hSignalEventRecord | None:
         """Fetch a single BT_7H signal event by event_id with derived outbox delivery status."""
-        return await asyncio.to_thread(self._get_bt7h_signal_event_sync, event_id)
+        return await self._run_arbiter(
+            self._get_bt7h_signal_event_sync,
+            event_id,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _list_bt7h_signal_events_sync(
         self,
@@ -6395,12 +7284,13 @@ class SqliteStore:
         limit: int = 200,
     ) -> list[Bt7hSignalEventRecord]:
         """List persisted BT_7H signal events with derived alert_outbox delivery status."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._list_bt7h_signal_events_sync,
             symbol=symbol,
             contract_id=contract_id,
             zone_id=zone_id,
             limit=limit,
+            op_default_class=PriorityClass.P1,
         )
 
     def _get_bt7h_zone_claim_sync(
@@ -6445,7 +7335,7 @@ class SqliteStore:
         claim_group: BT7HClaimGroup = "REVERSE",
     ) -> Bt7hZoneClaimRecord | None:
         """Fetch a durable 1st-per-zone-and-claim-group Telegram alert claim, or None."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._get_bt7h_zone_claim_sync,
             provider=provider,
             live_mode=live_mode,
@@ -6453,6 +7343,7 @@ class SqliteStore:
             calculation_version=calculation_version,
             zone_id=zone_id,
             claim_group=claim_group,
+            op_default_class=PriorityClass.P1,
         )
 
     @staticmethod
@@ -6829,10 +7720,11 @@ class SqliteStore:
         stop_event: threading.Event | None = None,
     ) -> Bt7hHistoricalBatchResult:
         """Atomically upsert historical BT_7H events without overwriting live provenance."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._upsert_bt7h_historical_events_batch_sync,
             items,
             stop_event=stop_event,
+            op_default_class=PriorityClass.P2,
         )
 
     def _query_bt7h_signal_events_sync(
@@ -6967,7 +7859,7 @@ class SqliteStore:
         order: Literal["asc", "desc"] = "asc",
     ) -> Bt7hSignalEventPage:
         """Query bt7h_signal_events with filters, pagination, and derived outbox delivery."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._query_bt7h_signal_events_sync,
             symbol=symbol,
             contract_id=contract_id,
@@ -6982,6 +7874,7 @@ class SqliteStore:
             limit=limit,
             offset=offset,
             order=order,
+            op_default_class=PriorityClass.P1,
         )
 
     def _load_hub_restriction_state_sync(self) -> HubRestrictionLoadResult:
@@ -7079,7 +7972,10 @@ class SqliteStore:
 
     async def load_hub_restriction_state(self) -> HubRestrictionLoadResult:
         """Load persisted hub_restriction_state safely, failing closed on corruption/PENDING."""
-        return await asyncio.to_thread(self._load_hub_restriction_state_sync)
+        return await self._run_arbiter(
+            self._load_hub_restriction_state_sync,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _write_hub_restriction_state_sync(
         self,
@@ -7149,10 +8045,11 @@ class SqliteStore:
         reason: str = "",
     ) -> HubRestrictionState:
         """Persist hub_restriction_state durably with PRAGMA synchronous=FULL + BEGIN IMMEDIATE."""
-        return await asyncio.to_thread(
+        return await self._run_arbiter(
             self._write_hub_restriction_state_sync,
             kind=kind,
             duration_sec=duration_sec,
             paused=paused,
             reason=reason,
+            op_default_class=PriorityClass.P0,
         )

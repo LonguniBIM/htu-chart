@@ -18,6 +18,7 @@ from typing import Any
 from app.config import Settings
 from app.engine.session_calendar import session_trading_date
 from app.security import redact_secrets
+from app.storage.executor_arbiter import PriorityClass, _SharedExecutorArbiter, run_in_arbiter
 
 if os.name == "nt":
     import msvcrt
@@ -649,10 +650,12 @@ class ResearchStatusService:
         *,
         clock: Callable[[], int] | None = None,
         monotonic_clock: Callable[[], float] | None = None,
+        arbiter: _SharedExecutorArbiter | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock or (lambda: int(datetime.now(UTC).timestamp()))
         self._monotonic = monotonic_clock or time.monotonic
+        self._arbiter = arbiter
         self._cache_lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._cached_snapshot: dict[str, Any] | None = None
@@ -753,7 +756,12 @@ class ResearchStatusService:
         task = self._inflight_task if self._inflight_loop is loop else None
         if task is None or task.done():
             task = loop.create_task(
-                asyncio.to_thread(self.get_status_sync, force_refresh=force_refresh)
+                run_in_arbiter(
+                    self.get_status_sync,
+                    force_refresh=force_refresh,
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P2,
+                )
             )
             self._inflight_loop = loop
             self._inflight_task = task

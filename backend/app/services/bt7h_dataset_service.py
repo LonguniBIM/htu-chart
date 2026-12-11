@@ -72,6 +72,12 @@ from app.services.alert_service import (
     _spans_cover,
 )
 from app.services.history_service import HistoryBackfillService
+from app.storage.executor_arbiter import (
+    PriorityClass,
+    _SharedExecutorArbiter,
+    run_in_arbiter,
+    with_offload_class,
+)
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import (
     BT7H_EXPORT_MAX_LIMIT,
@@ -282,10 +288,15 @@ async def _run_cancellable_thread[T](
     *,
     stop_event: threading.Event,
     deadline_monotonic: float | None = None,
+    arbiter: _SharedExecutorArbiter | None = None,
 ) -> T:
     """Run CPU-bound work in a thread and always join it on timeout or cancellation."""
     return await _join_thread_coro(
-        lambda: asyncio.to_thread(fn),
+        lambda: run_in_arbiter(
+            fn,
+            arbiter=arbiter,
+            op_default_class=PriorityClass.P2,
+        ),
         stop_event=stop_event,
         deadline_monotonic=deadline_monotonic,
     )
@@ -1063,11 +1074,13 @@ class Bt7hDatasetService:
         job_timeout_sec: float = _DEFAULT_JOB_TIMEOUT_SEC,
         zones_timeout_sec: float = _DEFAULT_ZONES_TIMEOUT_SEC,
         write_batch_size: int = _DEFAULT_WRITE_BATCH_SIZE,
+        arbiter: _SharedExecutorArbiter | None = None,
     ) -> None:
         self._settings = settings
         self._parquet = parquet_store
         self._sqlite = sqlite_store
         self._history_service = history_service
+        self._arbiter = arbiter
         self._clock = clock or (lambda: int(datetime.now(UTC).timestamp()))
         self._max_queued_jobs = max(1, int(max_queued_jobs))
         self._max_jobs_retained = max(1, int(max_jobs_retained))
@@ -1767,13 +1780,15 @@ class Bt7hDatasetService:
 
             return merged_out, verified_15m_spans, effective_defective_by_tf
 
-        merged_by_tf, verified_15m_spans, effective_defective_by_tf = (
-            await _run_cancellable_thread(
-                _filter_and_merge_sync,
-                stop_event=eff_stop,
-                deadline_monotonic=deadline_monotonic,
+        with with_offload_class(PriorityClass.P2):
+            merged_by_tf, verified_15m_spans, effective_defective_by_tf = (
+                await _run_cancellable_thread(
+                    _filter_and_merge_sync,
+                    stop_event=eff_stop,
+                    deadline_monotonic=deadline_monotonic,
+                    arbiter=self._arbiter,
+                )
             )
-        )
 
         flags: dict[str, Any] = {}
         for tf in ("405m", "135m", "45m"):
@@ -1905,25 +1920,27 @@ class Bt7hDatasetService:
             flags["prefix_truncated"] = True
 
         tick_size = get_instrument_spec(root_symbol).tick_size
-        evaluated, bars_scanned = await _run_cancellable_thread(
-            lambda: _evaluate_historical_scan_sync(
-                contract_id=contract_id,
-                root_symbol=root_symbol,
-                live_mode=live_mode,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                bars_by_tf=merged_by_tf,
-                defective_405_ranges=defective_405,
-                defective_135_all_ranges=defective_135_all,
-                extra_flags=flags,
-                tick_size=tick_size,
-                updated_at_utc=now_utc,
-                prefix_truncated=prefix_truncated,
+        with with_offload_class(PriorityClass.P2):
+            evaluated, bars_scanned = await _run_cancellable_thread(
+                lambda: _evaluate_historical_scan_sync(
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    bars_by_tf=merged_by_tf,
+                    defective_405_ranges=defective_405,
+                    defective_135_all_ranges=defective_135_all,
+                    extra_flags=flags,
+                    tick_size=tick_size,
+                    updated_at_utc=now_utc,
+                    prefix_truncated=prefix_truncated,
+                    stop_event=eff_stop,
+                ),
                 stop_event=eff_stop,
-            ),
-            stop_event=eff_stop,
-            deadline_monotonic=eff_deadline,
-        )
+                deadline_monotonic=eff_deadline,
+                arbiter=self._arbiter,
+            )
 
         total_inserted = 0
         total_updated = 0
@@ -2149,20 +2166,22 @@ class Bt7hDatasetService:
             if prefix_truncated:
                 flags["prefix_truncated"] = True
 
-            zones, gap_detected = await _run_cancellable_thread(
-                lambda: compute_bt7h_zones_with_gaps(
-                    merged_by_tf["405m"],
-                    live_mode=live_mode,
-                    contract_id=clean_contract,
-                    root_symbol=resolved_root,
-                    defective_405_ranges=defective_405,
-                    horizon_405_end_utc=horizon_405_end,
-                    prefix_truncated=prefix_truncated,
+            with with_offload_class(PriorityClass.P2):
+                zones, gap_detected = await _run_cancellable_thread(
+                    lambda: compute_bt7h_zones_with_gaps(
+                        merged_by_tf["405m"],
+                        live_mode=live_mode,
+                        contract_id=clean_contract,
+                        root_symbol=resolved_root,
+                        defective_405_ranges=defective_405,
+                        horizon_405_end_utc=horizon_405_end,
+                        prefix_truncated=prefix_truncated,
+                        stop_event=stop_event,
+                    ),
                     stop_event=stop_event,
-                ),
-                stop_event=stop_event,
-                deadline_monotonic=deadline,
-            )
+                    deadline_monotonic=deadline,
+                    arbiter=self._arbiter,
+                )
         if eff_status is not None:
             zones = [z for z in zones if z.status == eff_status]
 

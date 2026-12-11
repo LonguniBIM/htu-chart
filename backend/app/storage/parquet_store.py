@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -35,6 +36,8 @@ from app.engine.session_calendar import (
     normalize_timeframe,
     timeframe_seconds,
 )
+from app.storage.executor_arbiter import PriorityClass, _SharedExecutorArbiter, run_in_arbiter
+from app.storage.publication import _StoragePublicationCoordinator
 
 if TYPE_CHECKING:
     from app.storage.sqlite_store import SqliteStore
@@ -187,12 +190,21 @@ class ParquetStore:
         data_dir: Path,
         *,
         sqlite_store: SqliteStore | None = None,
+        coordinator: _StoragePublicationCoordinator | None = None,
+        arbiter: _SharedExecutorArbiter | None = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._parquet_root = (self._data_dir / "parquet").resolve()
         self._sqlite_store = sqlite_store
+        self._coordinator = (
+            coordinator
+            or (sqlite_store._coordinator if sqlite_store is not None else None)
+            or _StoragePublicationCoordinator()
+        )
+        self._arbiter = arbiter
         self._locks: dict[str, asyncio.Lock] = {}
-        self._thread_locks: dict[str, threading.Lock] = {}
+        self._thread_locks: dict[str, threading.RLock] = {}
+        self._active_replaced_flag_by_key: dict[str, list[bool]] = {}
         self._locks_guard = threading.Lock()
 
     def _path_lock_key(self, key: StorageDatasetKey) -> str:
@@ -207,12 +219,12 @@ class ParquetStore:
                 self._locks[lock_key] = lock
             return lock
 
-    def _get_thread_lock(self, key: StorageDatasetKey) -> threading.Lock:
+    def _get_thread_lock(self, key: StorageDatasetKey) -> threading.RLock:
         lock_key = self._path_lock_key(key)
         with self._locks_guard:
             lock = self._thread_locks.get(lock_key)
             if lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 self._thread_locks[lock_key] = lock
             return lock
 
@@ -220,8 +232,12 @@ class ParquetStore:
         self,
         key: StorageDatasetKey,
         work: Callable[[], Awaitable[_T]],
+        *,
+        shield_cancellation: bool = True,
     ) -> _T:
         async with self._get_lock(key):
+            if not shield_cancellation:
+                return await work()
             task = asyncio.create_task(work())
             cancelled_exc: asyncio.CancelledError | None = None
             while not task.done():
@@ -268,8 +284,16 @@ class ParquetStore:
         root_symbol: str | None,
         *,
         preserve_existing_closed: bool,
+        replaced_flag: list[bool] | None = None,
+        fence_guard: Callable[[], bool] | None = None,
+        aborted_flag: list[bool] | None = None,
     ) -> tuple[int, int | None, int | None, int | None, str | None, tuple[int, ...]]:
-        with self._get_thread_lock(key):
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._get_thread_lock(key):
             existing_df = pl.DataFrame(schema=_POLARS_SCHEMA)
             existing_root: str | None = None
             if target.exists():
@@ -357,8 +381,17 @@ class ParquetStore:
             tmp_file.close()
 
             try:
+                if fence_guard is not None and not fence_guard():
+                    if aborted_flag is not None:
+                        aborted_flag.append(True)
+                    return 0, None, None, None, eff_root, preserved
                 pq.write_table(arrow_table, tmp_path, compression="zstd")
                 _atomic_replace_with_retry(tmp_path, target)
+                if replaced_flag is not None:
+                    replaced_flag.append(True)
+                active_flag = self._active_replaced_flag_by_key.get(self._path_lock_key(key))
+                if active_flag is not None and active_flag is not replaced_flag:
+                    active_flag.append(True)
             finally:
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
@@ -385,6 +418,35 @@ class ParquetStore:
         )
         return written_rows, min_t, max_t, last_closed, eff_root
 
+    def _upsert_sync_with_thread_lock(
+        self,
+        target: Path,
+        key: StorageDatasetKey,
+        valid_bars: list[OHLCVBar],
+        root_symbol: str | None,
+        *,
+        fence_guard: Callable[[], bool] | None = None,
+        aborted_flag: list[bool] | None = None,
+    ) -> tuple[int, int | None, int | None, int | None, str | None]:
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock, self._get_thread_lock(key):
+            if fence_guard is None and aborted_flag is None:
+                return self._upsert_sync(target, key, valid_bars, root_symbol)
+            written_rows, min_t, max_t, last_closed, eff_root, _ = self._upsert_locked_sync(
+                target,
+                key,
+                valid_bars,
+                root_symbol,
+                preserve_existing_closed=False,
+                fence_guard=fence_guard,
+                aborted_flag=aborted_flag,
+            )
+            return written_rows, min_t, max_t, last_closed, eff_root
+
     async def upsert_bars(
         self,
         key: StorageDatasetKey,
@@ -393,6 +455,8 @@ class ParquetStore:
         root_symbol: str | None = None,
         now_utc: int | None = None,
         preserve_existing_closed: bool = False,
+        _quality_lock_held: bool = False,
+        fence_guard: Callable[[], bool] | None = None,
     ) -> UpsertResult:
         """Validate, merge with provisional-bar precedence, and atomically persist bars."""
         normalize_timeframe(key.timeframe)
@@ -424,32 +488,81 @@ class ParquetStore:
             else:
                 rejected.append(res)
 
+        min_touched_ts = min((b.time for b in valid_bars), default=None)
+        eff_fence_guard = (
+            fence_guard
+            if fence_guard is not None
+            else (
+                self._coordinator.get_active_fence_guard()
+                if self._coordinator is not None
+                else None
+            )
+        )
+
         async def _work() -> tuple[int, int | None, int | None, int | None, tuple[int, ...]]:
-            if preserve_existing_closed:
-                (
-                    written_rows,
-                    min_t,
-                    max_t,
-                    last_closed,
-                    eff_root,
-                    preserved,
-                ) = await asyncio.to_thread(
-                    self._upsert_locked_sync,
-                    target,
-                    key,
-                    valid_bars,
-                    root_symbol,
-                    preserve_existing_closed=True,
-                )
-            else:
-                written_rows, min_t, max_t, last_closed, eff_root = await asyncio.to_thread(
-                    self._upsert_sync,
-                    target,
-                    key,
-                    valid_bars,
-                    root_symbol,
-                )
-                preserved = ()
+            coord = self._coordinator
+            replaced_flag: list[bool] = []
+            aborted_flag: list[bool] = []
+            path_lock_key = self._path_lock_key(key)
+            self._active_replaced_flag_by_key[path_lock_key] = replaced_flag
+            if coord is not None:
+                coord.begin_write(key, min_ts=min_touched_ts)
+            try:
+                if preserve_existing_closed:
+                    (
+                        written_rows,
+                        min_t,
+                        max_t,
+                        last_closed,
+                        eff_root,
+                        preserved,
+                    ) = await run_in_arbiter(
+                        self._upsert_locked_sync,
+                        target,
+                        key,
+                        valid_bars,
+                        root_symbol,
+                        preserve_existing_closed=True,
+                        replaced_flag=replaced_flag,
+                        fence_guard=eff_fence_guard,
+                        aborted_flag=aborted_flag,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                elif eff_fence_guard is not None:
+                    written_rows, min_t, max_t, last_closed, eff_root = await run_in_arbiter(
+                        self._upsert_sync_with_thread_lock,
+                        target,
+                        key,
+                        valid_bars,
+                        root_symbol,
+                        fence_guard=eff_fence_guard,
+                        aborted_flag=aborted_flag,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                    preserved = ()
+                else:
+                    written_rows, min_t, max_t, last_closed, eff_root = await run_in_arbiter(
+                        self._upsert_sync_with_thread_lock,
+                        target,
+                        key,
+                        valid_bars,
+                        root_symbol,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                    preserved = ()
+            finally:
+                self._active_replaced_flag_by_key.pop(path_lock_key, None)
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=bool(replaced_flag),
+                        min_ts=min_touched_ts,
+                    )
+            if aborted_flag:
+                return 0, None, None, None, ()
             if self._sqlite_store is not None and (valid_bars or target.exists()):
                 await self._sqlite_store.upsert_dataset_metadata(
                     key,
@@ -462,7 +575,16 @@ class ParquetStore:
                 )
             return written_rows, min_t, max_t, last_closed, preserved
 
-        written_rows, min_t, max_t, last_closed, preserved = await self._run_locked(key, _work)
+        if (
+            not _quality_lock_held
+            and self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        written_rows, min_t, max_t, last_closed, preserved = await self._run_locked(
+            key, _work
+        )
 
         return UpsertResult(
             key=key,
@@ -513,21 +635,29 @@ class ParquetStore:
         include_provisional: bool = False,
         limit: int | None = None,
     ) -> list[OHLCVBar]:
-        """Read cached bars under dataset lock, excluding provisional bars by default."""
+        """Read cached bars under worker thread lock without holding async lock while queued."""
         target = self.resolve_path(key)
-
-        async def _work() -> list[OHLCVBar]:
-            return await asyncio.to_thread(
-                self._read_bars_sync,
-                target,
-                key,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                include_provisional=include_provisional,
-                limit=limit,
-            )
-
-        return await self._run_locked(key, _work)
+        if (
+            self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        lock = self._get_lock(key)
+        if lock.locked():
+            async with lock:
+                pass
+        return await run_in_arbiter(
+            self._read_bars_sync,
+            target,
+            key,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            include_provisional=include_provisional,
+            limit=limit,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _resample_sync(
         self,
@@ -665,23 +795,31 @@ class ParquetStore:
         validate_root_symbol(source_key.contract_id, root_symbol)
         target = self.resolve_path(source_key)
         eff_now = now_utc if now_utc is not None else int(datetime.now(UTC).timestamp())
-
-        async def _work() -> ResampleResult:
-            return await asyncio.to_thread(
-                self._resample_sync,
-                target,
-                source_key,
-                target_tf,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                include_provisional=include_provisional,
-                now_utc=eff_now,
-                root_symbol=root_symbol,
-                holiday_overrides=holiday_overrides,
-                limit=limit,
-            )
-
-        return await self._run_locked(source_key, _work)
+        if (
+            self._coordinator is not None
+            and self._coordinator.get_quality_lock(source_key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(source_key):
+                pass
+        lock = self._get_lock(source_key)
+        if lock.locked():
+            async with lock:
+                pass
+        return await run_in_arbiter(
+            self._resample_sync,
+            target,
+            source_key,
+            target_tf,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            include_provisional=include_provisional,
+            now_utc=eff_now,
+            root_symbol=root_symbol,
+            holiday_overrides=holiday_overrides,
+            limit=limit,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     async def resample(
         self,

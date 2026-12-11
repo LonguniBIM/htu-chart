@@ -28,6 +28,7 @@ from app.engine.indicators import (
     RuleSpec,
     TrendMagicDetectionRule,
     TrendMagicMtfTimeframeInput,
+    compute_trend_magic_mtf_table,
     evaluate_rule_spec,
     validate_rule_spec,
 )
@@ -61,7 +62,15 @@ from app.engine.session_calendar import (
 )
 from app.services.command_service import BatchOperation, CommandService, DrawingCommandRequest
 from app.services.ws_broadcaster import WsBroadcaster
+from app.storage.executor_arbiter import (
+    ExecutorOverloadError,
+    PriorityClass,
+    _SharedExecutorArbiter,
+    run_in_arbiter,
+    with_offload_class,
+)
 from app.storage.parquet_store import ParquetStore, ResampleIssue, validate_resample_path
+from app.storage.publication import ScopedStamp, _StoragePublicationCoordinator
 from app.storage.sqlite_store import (
     DEFAULT_LAYOUT_PANES,
     CoverageInterval,
@@ -104,6 +113,10 @@ class IndicatorNotFoundError(ChartContextError):
 
 class DataQualityError(ChartContextError):
     """Raised when overlapping bar coverage contains CORRUPTED or quarantined data."""
+
+
+class ServiceUnavailableError(ChartContextError):
+    """Raised when bounded overload or linearizable snapshot capture fails closed."""
 
 
 @dataclass
@@ -980,15 +993,34 @@ _UNSTATABLE_CACHE_PATH = object()
 async def _run_to_thread_draining[ThreadResultT](
     func: Callable[..., ThreadResultT],
     *args: Any,
+    arbiter: _SharedExecutorArbiter | None = None,
+    op_default_class: PriorityClass = PriorityClass.P1,
     **kwargs: Any,
 ) -> ThreadResultT:
     """Run sync work in a worker thread, draining the thread on cancellation before unwinding."""
-    thread_fut = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    thread_fut = asyncio.ensure_future(
+        run_in_arbiter(
+            func,
+            *args,
+            arbiter=arbiter,
+            op_default_class=op_default_class,
+            **kwargs,
+        )
+    )
     try:
         return await asyncio.shield(thread_fut)
     except asyncio.CancelledError:
         await asyncio.gather(thread_fut, return_exceptions=True)
         raise
+
+
+@dataclass
+class _InflightMtfTableEntry:
+    """Ref-counted single-flight holder for Lane 2 MTF table evaluation."""
+
+    task: asyncio.Task[dict[str, Any]]
+    waiters: int = 0
+    cancelled: bool = False
 
 
 @dataclass
@@ -1035,6 +1067,12 @@ class ChartContextService:
         broadcaster: WsBroadcaster | None = None,
         clock: Callable[[], int] | None = None,
         open_bar_provider: Callable[[str, bool, str], OHLCVBar | None] | None = None,
+        coordinator: _StoragePublicationCoordinator | None = None,
+        arbiter: _SharedExecutorArbiter | None = None,
+        forming_snapshot_provider: (
+            Callable[[str, bool], tuple[dict[str, OHLCVBar], int]] | None
+        ) = None,
+        forming_rev_provider: Callable[[str, bool], int] | None = None,
     ) -> None:
         self._settings = settings
         self._parquet_store = parquet_store
@@ -1044,6 +1082,15 @@ class ChartContextService:
         self._broadcaster = broadcaster
         self._clock = clock or (lambda: int(datetime.now(UTC).timestamp()))
         self._open_bar_provider = open_bar_provider
+        self._coordinator = (
+            coordinator
+            or getattr(parquet_store, "_coordinator", None)
+            or getattr(sqlite_store, "_coordinator", None)
+            or _StoragePublicationCoordinator()
+        )
+        self._arbiter = arbiter
+        self._forming_snapshot_provider = forming_snapshot_provider
+        self._forming_rev_provider = forming_rev_provider
         self._workspaces: dict[str, WorkspaceState] = {}
         self._workspace_locks: dict[str, asyncio.Lock] = {}
         self._validated_digests: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -1057,13 +1104,16 @@ class ChartContextService:
                 bool,
                 tuple[OHLCVBar, ...],
                 int | None,
+                ScopedStamp | None,
             ],
         ] = OrderedDict()
         self._bt7h_eval_inputs_cache: OrderedDict[
             tuple[Any, ...],
-            tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None],
+            tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None, ScopedStamp | None],
         ] = OrderedDict()
         self._bt7h_eval_inflight: dict[tuple[Any, ...], _InflightBt7hEntry] = {}
+        self._mtf_table_inflight: dict[tuple[Any, ...], _InflightMtfTableEntry] = {}
+        self._forming_indicators_inflight: dict[tuple[Any, ...], _InflightMtfTableEntry] = {}
 
     def _now_utc(self) -> int:
         return int(self._clock())
@@ -1392,7 +1442,7 @@ class ChartContextService:
                                 include_provisional=include_partial,
                                 limit=limit,
                             )
-                    reconstructed = await asyncio.to_thread(
+                    reconstructed = await run_in_arbiter(
                         _resample_source_bars,
                         m1_straddling,
                         source_tf="1m",
@@ -1401,6 +1451,8 @@ class ChartContextService:
                         include_provisional=include_partial,
                         effective_cursor=effective_cursor,
                         causal_closed_bounds=causal_closed_bounds,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P1,
                     )
                     filtered_straddle: list[OHLCVBar] = []
                     for bar in reconstructed:
@@ -1479,7 +1531,7 @@ class ChartContextService:
                     and bucket_bounds(b.time, source_tf, root_symbol=root_symbol)[1]
                     <= effective_cursor
                 ]
-            resampled = await asyncio.to_thread(
+            resampled = await run_in_arbiter(
                 _resample_source_bars,
                 raw_source,
                 source_tf=source_tf,
@@ -1488,6 +1540,8 @@ class ChartContextService:
                 include_provisional=include_partial,
                 effective_cursor=effective_cursor,
                 causal_closed_bounds=causal_closed_bounds,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P1,
             )
             filtered: list[OHLCVBar] = []
             for bar in resampled:
@@ -1630,6 +1684,9 @@ class ChartContextService:
         effective_cursor: int | None,
         show_closed_bt7h: bool | None = None,
         include_mtf_table: bool = True,
+        forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+        pre_storage_stamp: ScopedStamp | None = None,
+        now_utc: int | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, tuple[dict[str, Any], str, int | None]]]:
         if not records:
             return [], {}
@@ -1685,6 +1742,7 @@ class ChartContextService:
                             live_mode=pane_live_mode,
                             effective_cursor=effective_cursor,
                             limit=None,
+                            pre_storage_stamp=pre_storage_stamp,
                         )
                     edge_key = (eff_cid, rec.confirmation_timing)
                     if edge_key not in right_edge_cache:
@@ -1717,7 +1775,7 @@ class ChartContextService:
                                 )
                             }
                         )
-                    raw_eval = await asyncio.to_thread(
+                    raw_eval = await run_in_arbiter(
                         evaluate_rule_spec,
                         eval_rule_spec,
                         tail_405m,
@@ -1731,6 +1789,8 @@ class ChartContextService:
                         root_symbol=root_symbol,
                         initial_state=initial_state,
                         history_truncated=history_truncated,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P1,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
                 elif isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule):
@@ -1746,8 +1806,9 @@ class ChartContextService:
                         )
                     tm_rule = rec.rule_spec.detection_rule
                     mtf_inputs: dict[str, TrendMagicMtfTimeframeInput] | None = None
+                    eval_now = now_utc if now_utc is not None else self._now_utc()
                     horizon_utc = (
-                        replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+                        replay_cutoff_utc if replay_cutoff_utc is not None else eval_now
                     )
                     if tm_rule.show_mtf_table and include_mtf_table:
                         mtf_inputs = await self._load_trend_magic_mtf_inputs(
@@ -1757,8 +1818,10 @@ class ChartContextService:
                             live_mode=pane_live_mode,
                             replay_cutoff_utc=replay_cutoff_utc,
                             cache=mtf_load_cache,
+                            forming_snapshot=forming_snapshot,
+                            now_utc=eval_now,
                         )
-                    raw_eval = await asyncio.to_thread(
+                    raw_eval = await run_in_arbiter(
                         evaluate_rule_spec,
                         rec.rule_spec,
                         bars_cache[cache_key],
@@ -1773,6 +1836,8 @@ class ChartContextService:
                         replay_cursor_time=effective_cursor,
                         replay_cutoff_utc=replay_cutoff_utc,
                         as_of_time=horizon_utc,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P1,
                     )
                     outputs = _filter_outputs_at_cursor(
                         raw_eval,
@@ -1792,11 +1857,13 @@ class ChartContextService:
                             limit=None,
                             resample_from=None,
                         )
-                    raw_eval = await asyncio.to_thread(
+                    raw_eval = await run_in_arbiter(
                         evaluate_rule_spec,
                         rec.rule_spec,
                         bars_cache[cache_key],
                         tick_size=inst.tick_size,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P1,
                     )
                     outputs = _filter_outputs_at_cursor(raw_eval, effective_cursor)
             elif rec.tier == "custom_code":
@@ -1833,6 +1900,8 @@ class ChartContextService:
                                 effective_cursor,
                             )
                             eval_cursor = effective_cursor
+                        except (asyncio.CancelledError, ExecutorOverloadError):
+                            raise
                         except Exception as exc:
                             logger.warning(
                                 "Failed to re-evaluate custom_code indicator %s on %s: %s",
@@ -2132,7 +2201,11 @@ class ChartContextService:
                     )
                 )
             )
-        runtime_status = await asyncio.to_thread(self._sandbox_runner.probe_runtime)
+        runtime_status = await run_in_arbiter(
+            self._sandbox_runner.probe_runtime,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
         snapshot["target_pane"] = pane.to_dict()
         snapshot["active_indicators"] = indicators
         snapshot["has_capture"] = has_valid_capture
@@ -2833,7 +2906,11 @@ class ChartContextService:
     ) -> dict[str, Any]:
         """Validate Tier 1 Rule Spec or Tier 2 syntax/readiness without executing code."""
         self._require_enabled()
-        runtime_status = await asyncio.to_thread(self._sandbox_runner.probe_runtime)
+        runtime_status = await run_in_arbiter(
+            self._sandbox_runner.probe_runtime,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
         errors: list[str] = []
         warnings: list[str] = []
 
@@ -2969,13 +3046,22 @@ class ChartContextService:
                 deduplicate=True,
             )
             for issue in issues:
-                await self._sqlite_store.record_coverage(
-                    target_key,
-                    issue.interval_start,
-                    issue.interval_end,
-                    status="CORRUPTED",
-                    quarantined_count=1,
-                )
+                if hasattr(self._sqlite_store, "commit_quarantine_rule_a"):
+                    await self._sqlite_store.commit_quarantine_rule_a(
+                        target_key,
+                        issue.interval_start,
+                        issue.interval_end,
+                        quarantined_count=1,
+                        repair_reason="resample_quarantine",
+                    )
+                else:
+                    await self._sqlite_store.record_coverage(
+                        target_key,
+                        issue.interval_start,
+                        issue.interval_end,
+                        status="CORRUPTED",
+                        quarantined_count=1,
+                    )
         raise DataQualityError(
             f"Indicator evaluation refused: resampling {source_tf}->{target_tf} "
             f"encountered {len(issues)} corrupted bar(s)"
@@ -3080,7 +3166,7 @@ class ChartContextService:
 
         raw_src, hit_ceiling = await self._read_bars_paginated_bounded(
             source_key,
-            end_ts=effective_cursor,
+            end_ts=(max(0, q_end - 1) if effective_cursor is None else effective_cursor),
             chunk_limit=raw_chunk_limit,
         )
         truncated = truncated or hit_ceiling
@@ -3097,6 +3183,7 @@ class ChartContextService:
             effective_cursor=effective_cursor,
             now_utc=self._now_utc(),
             require_complete_buckets=True,
+            arbiter=self._arbiter,
         )
         if issues:
             await self._quarantine_resample_issues(
@@ -3163,7 +3250,7 @@ class ChartContextService:
 
         direct_405m, direct_hit_ceiling = await self._read_bars_paginated_bounded(
             key_405m,
-            end_ts=effective_cursor,
+            end_ts=(max(0, q_end - 1) if effective_cursor is None else effective_cursor),
             chunk_limit=max_bars,
         )
         history_truncated = history_truncated or direct_hit_ceiling
@@ -3197,44 +3284,45 @@ class ChartContextService:
         eff_limit: int,
         effective_cursor: int | None,
         now_utc: int,
+        scoped_stamp: ScopedStamp | None = None,
     ) -> tuple[Any, ...] | None:
         if effective_cursor is not None:
+            return None
+        if self._settings.agent_cache_strict_stat_bypass:
             return None
         if not isinstance(self._parquet_store, ParquetStore):
             return None
         if not isinstance(self._sqlite_store, SqliteStore):
             return None
-        metadata_db_fp = self._resolve_sqlite_metadata_fp()
-        if metadata_db_fp is None:
-            return None
-        resolve_path = self._resolve_parquet_path_fn()
-        if resolve_path is None:
-            return None
 
-        fps: list[tuple[int, int] | None] = []
-        for tf_name in ("1m", "5m", "15m", "405m"):
-            ds_key = StorageDatasetKey("topstepx", live_mode, contract_id, tf_name)
-            fp = self._stat_parquet_dataset(resolve_path, ds_key)
-            if fp is _UNSTATABLE_CACHE_PATH:
-                return None
-            if fp is not None and not isinstance(fp, tuple):
-                return None
-            fps.append(fp)
-
-        fp_1m, fp_5m, fp_15m, fp_405m = fps
+        _, q_end = self._closed_405m_quality_bounds(
+            root_symbol=root_symbol,
+            effective_cursor=None,
+            now_utc=now_utc,
+        )
+        stamp = (
+            scoped_stamp
+            if scoped_stamp is not None
+            else self._coordinator.capture_scoped_stamp(
+                self._bt7h_relevant_keys(
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    effective_cursor=None,
+                    now_utc=now_utc,
+                )
+            )
+        )
+        if stamp is None:
+            return None
         return (
             contract_id,
             root_symbol,
             live_mode,
             max_bars,
             eff_limit,
-            bucket_open_utc(now_utc, "405m"),
-            bucket_open_utc(now_utc, "1m"),
-            fp_1m,
-            fp_5m,
-            fp_15m,
-            fp_405m,
-            metadata_db_fp,
+            q_end,
+            stamp,
         )
 
     async def _compute_bt7h_eval_inputs(
@@ -3268,6 +3356,7 @@ class ChartContextService:
                 live_mode=live_mode,
                 contract_id=contract_id,
                 root_symbol=root_symbol,
+                arbiter=self._arbiter,
             )
         next_corrupted_start_ts = (
             min(next_corrupted_candidates) if next_corrupted_candidates else None
@@ -3279,6 +3368,25 @@ class ChartContextService:
             next_corrupted_start_ts,
         )
 
+    def _bt7h_relevant_keys(
+        self,
+        *,
+        contract_id: str,
+        root_symbol: str,
+        live_mode: bool,
+        effective_cursor: int | None,
+        now_utc: int,
+    ) -> list[tuple[StorageDatasetKey, int | None]]:
+        _, q_end = self._closed_405m_quality_bounds(
+            root_symbol=root_symbol,
+            effective_cursor=effective_cursor,
+            now_utc=now_utc,
+        )
+        return [
+            (StorageDatasetKey("topstepx", live_mode, contract_id, tf_name), q_end)
+            for tf_name in ("1m", "5m", "15m", "405m")
+        ]
+
     async def _prepare_bt7h_eval_inputs(
         self,
         *,
@@ -3287,6 +3395,7 @@ class ChartContextService:
         live_mode: bool,
         effective_cursor: int | None,
         limit: int | None,
+        pre_storage_stamp: ScopedStamp | None = None,
     ) -> tuple[list[OHLCVBar], BT7HState | None, bool]:
         max_bars = self._settings.agent_sandbox_max_bars
         eff_limit = self._validate_indicator_limit(limit, default_limit=max_bars)
@@ -3294,16 +3403,29 @@ class ChartContextService:
         max_attempts = 3
         for _attempt in range(max_attempts):
             now_utc = self._now_utc()
-            attempt_key = self._build_bt7h_eval_inputs_cache_key(
+            bt7h_keys = self._bt7h_relevant_keys(
                 contract_id=contract_id,
                 root_symbol=root_symbol,
                 live_mode=live_mode,
-                max_bars=max_bars,
-                eff_limit=eff_limit,
                 effective_cursor=effective_cursor,
                 now_utc=now_utc,
             )
-            if attempt_key is None:
+            scoped_stamp = self._coordinator.capture_scoped_stamp(bt7h_keys)
+            attempt_key = (
+                None
+                if self._settings.agent_cache_strict_stat_bypass
+                else self._build_bt7h_eval_inputs_cache_key(
+                    contract_id=contract_id,
+                    root_symbol=root_symbol,
+                    live_mode=live_mode,
+                    max_bars=max_bars,
+                    eff_limit=eff_limit,
+                    effective_cursor=effective_cursor,
+                    now_utc=now_utc,
+                    scoped_stamp=scoped_stamp,
+                )
+            )
+            if attempt_key is None or scoped_stamp is None:
                 tail_tuple, state_snap, history_truncated, _ = await self._compute_bt7h_eval_inputs(
                     contract_id=contract_id,
                     root_symbol=root_symbol,
@@ -3320,8 +3442,17 @@ class ChartContextService:
 
             cached_entry = self._bt7h_eval_inputs_cache.get(attempt_key)
             if cached_entry is not None:
-                cached_tail, cached_state, cached_truncated, next_corrupted_start_ts = cached_entry
-                if next_corrupted_start_ts is not None:
+                (
+                    cached_tail,
+                    cached_state,
+                    cached_truncated,
+                    next_corrupted_start_ts,
+                    entry_scoped_stamp,
+                ) = cached_entry
+                if entry_scoped_stamp != scoped_stamp:
+                    self._bt7h_eval_inputs_cache.pop(attempt_key, None)
+                    cached_entry = None
+                elif next_corrupted_start_ts is not None:
                     _, q_end = self._closed_405m_quality_bounds(
                         root_symbol=root_symbol,
                         effective_cursor=effective_cursor,
@@ -3352,6 +3483,8 @@ class ChartContextService:
 
                 async def _load_and_cache(
                     bound_key: tuple[Any, ...] = attempt_key,
+                    bound_stamp: ScopedStamp = scoped_stamp,
+                    bound_keys: list[tuple[StorageDatasetKey, int | None]] = bt7h_keys,
                 ) -> tuple[tuple[OHLCVBar, ...], BT7HState | None, bool, int | None]:
                     try:
                         entry = await self._compute_bt7h_eval_inputs(
@@ -3363,6 +3496,14 @@ class ChartContextService:
                             collect_next_corrupted=True,
                         )
                         post_now_utc = self._now_utc()
+                        post_keys = self._bt7h_relevant_keys(
+                            contract_id=contract_id,
+                            root_symbol=root_symbol,
+                            live_mode=live_mode,
+                            effective_cursor=effective_cursor,
+                            now_utc=post_now_utc,
+                        )
+                        post_stamp = self._coordinator.capture_scoped_stamp(post_keys)
                         post_key = self._build_bt7h_eval_inputs_cache_key(
                             contract_id=contract_id,
                             root_symbol=root_symbol,
@@ -3371,9 +3512,10 @@ class ChartContextService:
                             eff_limit=eff_limit,
                             effective_cursor=effective_cursor,
                             now_utc=post_now_utc,
+                            scoped_stamp=post_stamp,
                         )
-                        if post_key == bound_key:
-                            self._bt7h_eval_inputs_cache[bound_key] = entry
+                        if post_key == bound_key and post_stamp == bound_stamp:
+                            self._bt7h_eval_inputs_cache[bound_key] = (*entry, bound_stamp)
                             self._bt7h_eval_inputs_cache.move_to_end(bound_key)
                             while (
                                 len(self._bt7h_eval_inputs_cache)
@@ -3810,22 +3952,26 @@ class ChartContextService:
         source_key: StorageDatasetKey | None,
         live_source_key: StorageDatasetKey | None,
         active_bucket_open_utc: int | None,
+        scoped_stamp: ScopedStamp | None = None,
     ) -> tuple[Any, ...] | None:
-        metadata_db_fp = self._resolve_sqlite_metadata_fp()
-        if metadata_db_fp is None:
+        if self._settings.agent_cache_strict_stat_bypass:
             return None
-        resolve_path = self._resolve_parquet_path_fn()
-        if resolve_path is None:
+        if not isinstance(self._parquet_store, ParquetStore):
+            return None
+        if not isinstance(self._sqlite_store, SqliteStore):
             return None
 
-        target_fp = self._stat_parquet_dataset(resolve_path, target_key)
-        source_fp = self._stat_parquet_dataset(resolve_path, source_key)
-        live_source_fp = self._stat_parquet_dataset(resolve_path, live_source_key)
-        if (
-            target_fp is _UNSTATABLE_CACHE_PATH
-            or source_fp is _UNSTATABLE_CACHE_PATH
-            or live_source_fp is _UNSTATABLE_CACHE_PATH
-        ):
+        stamp = scoped_stamp
+        if stamp is None:
+            mtf_scoped_keys: list[tuple[StorageDatasetKey, int | None]] = [
+                (target_key, expected_closed_end_utc)
+            ]
+            if source_key is not None:
+                mtf_scoped_keys.append((source_key, expected_closed_end_utc))
+            if live_source_key is not None:
+                mtf_scoped_keys.append((live_source_key, None))
+            stamp = self._coordinator.capture_scoped_stamp(mtf_scoped_keys)
+        if stamp is None:
             return None
 
         source_bucket_open_utc = (
@@ -3837,6 +3983,7 @@ class ChartContextService:
             else None
         )
 
+        quality_cutoff_utc = horizon_utc + 1 if allow_forming else horizon_utc
         return (
             contract_id,
             root_symbol,
@@ -3848,10 +3995,13 @@ class ChartContextService:
             expected_closed_end_utc,
             source_bucket_open_utc,
             live_source_bucket_open_utc,
-            target_fp,
-            source_fp,
-            live_source_fp,
-            metadata_db_fp,
+            stamp,
+            self._coordinator.capture_quality_stamp(
+                [
+                    (target_key, quality_cutoff_utc),
+                    *(([(source_key, quality_cutoff_utc)]) if source_key is not None else []),
+                ]
+            ),
             active_bucket_open_utc,
         )
 
@@ -3870,11 +4020,15 @@ class ChartContextService:
             dict[tuple[str, bool, str, int], tuple[int, asyncio.Task[list[OHLCVBar]]]] | None
         ) = None,
         dataset_max_limits: Mapping[str, int] | None = None,
+        forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+        now_utc: int | None = None,
     ) -> TrendMagicMtfTimeframeInput:
         norm_tf = normalize_timeframe(timeframe)
         allow_forming = include_forming and (replay_cutoff_utc is None)
         horizon_utc = (
-            replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+            replay_cutoff_utc
+            if replay_cutoff_utc is not None
+            else (now_utc if now_utc is not None else self._now_utc())
         )
         live_source_tf = resolve_live_stream_timeframe(norm_tf)
         is_native_live_tf = norm_tf in LIVE_AGGREGATION_TIMEFRAMES
@@ -3882,13 +4036,19 @@ class ChartContextService:
         # Per-row open-bar-first capture BEFORE reading Parquet to prevent rollover races.
         snap_open_bar: OHLCVBar | None = None
         snap_source_open: OHLCVBar | None = None
-        if allow_forming and self._open_bar_provider is not None:
-            if is_native_live_tf:
-                snap_open_bar = self._open_bar_provider(contract_id, live_mode, norm_tf)
-            else:
-                snap_source_open = self._open_bar_provider(
-                    contract_id, live_mode, live_source_tf
-                )
+        if allow_forming:
+            if forming_snapshot is not None:
+                if is_native_live_tf:
+                    snap_open_bar = forming_snapshot.get(norm_tf)
+                else:
+                    snap_source_open = forming_snapshot.get(live_source_tf)
+            elif self._open_bar_provider is not None:
+                if is_native_live_tf:
+                    snap_open_bar = self._open_bar_provider(contract_id, live_mode, norm_tf)
+                else:
+                    snap_source_open = self._open_bar_provider(
+                        contract_id, live_mode, live_source_tf
+                    )
 
         async def _read_closed_bars(
             key: StorageDatasetKey, needed_limit: int
@@ -3959,6 +4119,15 @@ class ChartContextService:
             if horizon_utc < t_end:
                 active_bucket_open_utc = t_open
 
+        mtf_scoped_keys: list[tuple[StorageDatasetKey, int | None]] = [
+            (target_key, expected_closed_end_utc)
+        ]
+        if source_key is not None:
+            mtf_scoped_keys.append((source_key, expected_closed_end_utc))
+        if live_source_key is not None:
+            mtf_scoped_keys.append((live_source_key, None))
+        entry_stamp = self._coordinator.capture_scoped_stamp(mtf_scoped_keys)
+
         mtf_cache_key = (
             self._build_mtf_closed_bar_cache_key(
                 contract_id=contract_id,
@@ -3977,8 +4146,12 @@ class ChartContextService:
                 source_key=source_key,
                 live_source_key=live_source_key,
                 active_bucket_open_utc=active_bucket_open_utc,
+                scoped_stamp=entry_stamp,
             )
-            if replay_cutoff_utc is None
+            if (
+                replay_cutoff_utc is None
+                and not self._settings.agent_cache_strict_stat_bypass
+            )
             else None
         )
         cached_entry = (
@@ -3998,8 +4171,13 @@ class ChartContextService:
                 has_live_source_corrupted,
                 live_closed_source_tuple,
                 next_corrupted_start_ts,
+                entry_scoped_stamp,
             ) = cached_entry
-            if next_corrupted_start_ts is not None and horizon_utc > next_corrupted_start_ts:
+            if entry_stamp is None or entry_scoped_stamp != entry_stamp:
+                self._mtf_closed_bar_cache.pop(mtf_cache_key, None)
+                cached_entry = None
+            elif next_corrupted_start_ts is not None and horizon_utc > next_corrupted_start_ts:
+                self._mtf_closed_bar_cache.pop(mtf_cache_key, None)
                 cached_entry = None
             else:
                 self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
@@ -4043,7 +4221,7 @@ class ChartContextService:
 
                 if source_exists:
                     used_source_key = source_key
-                    resampled, issues, _ = await asyncio.to_thread(
+                    resampled, issues, _ = await run_in_arbiter(
                         _resample_source_bars_with_issues,
                         closed_source,
                         source_tf=source_tf,
@@ -4054,6 +4232,8 @@ class ChartContextService:
                         now_utc=horizon_utc,
                         require_complete_buckets=require_complete_buckets,
                         causal_closed_bounds=True,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P1,
                     )
                     has_resample_issues = bool(issues)
                     eligible_bars = _filter_closed_causal(resampled, norm_tf)[-closed_limit:]
@@ -4088,12 +4268,14 @@ class ChartContextService:
             missing_bucket_count = (
                 0
                 if corrupted
-                else await asyncio.to_thread(
+                else await run_in_arbiter(
                     self._compute_mtf_missing_bucket_count,
                     eligible_bars,
                     timeframe=norm_tf,
                     root_symbol=root_symbol,
                     expected_closed_end_utc=expected_closed_end_utc,
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P1,
                 )
             )
             closed_corrupted = corrupted
@@ -4168,18 +4350,21 @@ class ChartContextService:
             next_corrupted_start_ts = (
                 min(next_corrupted_candidates) if next_corrupted_candidates else None
             )
-            if mtf_cache_key is not None:
-                self._mtf_closed_bar_cache[mtf_cache_key] = (
-                    eligible_bars_tuple,
-                    closed_corrupted,
-                    missing_bucket_count,
-                    has_live_source_corrupted,
-                    live_closed_source_tuple,
-                    next_corrupted_start_ts,
-                )
-                self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
-                while len(self._mtf_closed_bar_cache) > _MTF_CLOSED_BAR_CACHE_MAX_ENTRIES:
-                    self._mtf_closed_bar_cache.popitem(last=False)
+            if mtf_cache_key is not None and entry_stamp is not None:
+                post_entry_stamp = self._coordinator.capture_scoped_stamp(mtf_scoped_keys)
+                if post_entry_stamp == entry_stamp:
+                    self._mtf_closed_bar_cache[mtf_cache_key] = (
+                        eligible_bars_tuple,
+                        closed_corrupted,
+                        missing_bucket_count,
+                        has_live_source_corrupted,
+                        live_closed_source_tuple,
+                        next_corrupted_start_ts,
+                        entry_stamp,
+                    )
+                    self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
+                    while len(self._mtf_closed_bar_cache) > _MTF_CLOSED_BAR_CACHE_MAX_ENTRIES:
+                        self._mtf_closed_bar_cache.popitem(last=False)
 
         target_open_bar: OHLCVBar | None = None
         if allow_forming and not corrupted:
@@ -4247,7 +4432,10 @@ class ChartContextService:
             dict[tuple[str, bool, str, int, int | None, bool, bool], TrendMagicMtfTimeframeInput]
             | None
         ) = None,
+        forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+        now_utc: int | None = None,
     ) -> dict[str, TrendMagicMtfTimeframeInput]:
+        eff_now_utc = now_utc if now_utc is not None else self._now_utc()
         closed_limit = min(
             self._settings.agent_sandbox_max_bars,
             max(_DEFAULT_BAR_LIMIT, max(rule.cci_period, rule.atr_period) + 200),
@@ -4307,7 +4495,11 @@ class ChartContextService:
                         include_forming=include_forming,
                         shared_raw_reads=shared_raw_reads,
                         dataset_max_limits=dataset_max_limits,
+                        forming_snapshot=forming_snapshot,
+                        now_utc=eff_now_utc,
                     )
+                except (asyncio.CancelledError, ExecutorOverloadError):
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "Trend Magic MTF load failed for contract=%s tf=%s: %s",
@@ -4370,7 +4562,7 @@ class ChartContextService:
                 if anchor_ref_price is not None
                 else (float(tail_405m[-1].close) if tail_405m else None)
             )
-            raw_outputs = await asyncio.to_thread(
+            raw_outputs = await run_in_arbiter(
                 evaluate_rule_spec,
                 parsed,
                 tail_405m,
@@ -4384,6 +4576,8 @@ class ChartContextService:
                 root_symbol=pane_snapshot["root_symbol"],
                 initial_state=initial_state,
                 history_truncated=history_truncated,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P1,
             )
             return raw_outputs, len(tail_405m)
 
@@ -4405,8 +4599,9 @@ class ChartContextService:
                 pane_timeframe=pane_tf,
                 root_symbol=root_symbol,
             )
+            eval_now = self._now_utc()
             horizon_utc = (
-                replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+                replay_cutoff_utc if replay_cutoff_utc is not None else eval_now
             )
             mtf_inputs = (
                 await self._load_trend_magic_mtf_inputs(
@@ -4415,11 +4610,12 @@ class ChartContextService:
                     root_symbol=root_symbol,
                     live_mode=live_mode,
                     replay_cutoff_utc=replay_cutoff_utc,
+                    now_utc=eval_now,
                 )
                 if tm_rule.show_mtf_table and include_mtf_table
                 else None
             )
-            raw_outputs = await asyncio.to_thread(
+            raw_outputs = await run_in_arbiter(
                 evaluate_rule_spec,
                 parsed,
                 bars,
@@ -4434,14 +4630,18 @@ class ChartContextService:
                 replay_cursor_time=effective_cursor,
                 replay_cutoff_utc=replay_cutoff_utc,
                 as_of_time=horizon_utc,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P1,
             )
             return raw_outputs, len(bars)
 
-        raw_outputs = await asyncio.to_thread(
+        raw_outputs = await run_in_arbiter(
             evaluate_rule_spec,
             parsed,
             bars,
             tick_size=inst.tick_size,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
         )
         return raw_outputs, len(bars)
 
@@ -4958,84 +5158,285 @@ class ChartContextService:
             "indicators": active_list,
         }
 
-    async def list_indicators(
+    def _collect_relevant_keys_with_cutoffs(
+        self,
+        records: Sequence[ActiveIndicatorRecord],
+        pane_snapshot: Mapping[str, Any],
+        *,
+        effective_cursor: int | None,
+        replay_cutoff_utc: int | None,
+        include_mtf_table: bool,
+        now_utc: int,
+        tables_only: bool = False,
+    ) -> list[tuple[StorageDatasetKey, int | None]]:
+        eff_cid = (
+            str(pane_snapshot["contract_id"])
+            if pane_snapshot.get("contract_id") is not None
+            else None
+        )
+        live_mode = bool(pane_snapshot["live_mode"])
+        root_symbol = str(pane_snapshot["root_symbol"])
+        pane_tf = str(pane_snapshot["timeframe"])
+        cutoffs_by_key: dict[StorageDatasetKey, int | None] = {}
+
+        def _add_key(k: StorageDatasetKey, cutoff: int | None) -> None:
+            if k not in cutoffs_by_key:
+                cutoffs_by_key[k] = cutoff
+            elif cutoff is None or cutoffs_by_key[k] is None:
+                cutoffs_by_key[k] = None
+            else:
+                cutoffs_by_key[k] = max(cutoffs_by_key[k], cutoff)
+
+        def _add_pane_keys(cid_val: str) -> None:
+            _add_key(
+                StorageDatasetKey("topstepx", live_mode, cid_val, pane_tf),
+                replay_cutoff_utc,
+            )
+            pane_src = resolve_resample_source(pane_tf)
+            if pane_src is not None:
+                _add_key(
+                    StorageDatasetKey("topstepx", live_mode, cid_val, pane_src),
+                    replay_cutoff_utc,
+                )
+
+        for rec in records:
+            cid = eff_cid or rec.resolved_contract_id
+            if cid is None:
+                continue
+            if rec.tier == "rule_spec" and rec.rule_spec is not None:
+                rule = rec.rule_spec.detection_rule
+                if isinstance(rule, Bt7hDetectionRule):
+                    for k, c in self._bt7h_relevant_keys(
+                        contract_id=cid,
+                        root_symbol=root_symbol,
+                        live_mode=live_mode,
+                        effective_cursor=effective_cursor,
+                        now_utc=now_utc,
+                    ):
+                        _add_key(k, c)
+                    if not tables_only:
+                        _add_pane_keys(cid)
+                        for src_tf in ("15m", "5m", "1m"):
+                            _add_key(
+                                StorageDatasetKey("topstepx", live_mode, cid, src_tf),
+                                replay_cutoff_utc,
+                            )
+                elif isinstance(rule, TrendMagicDetectionRule):
+                    if not tables_only:
+                        _add_pane_keys(cid)
+                    if rule.show_mtf_table and include_mtf_table:
+                        horizon_utc = (
+                            replay_cutoff_utc if replay_cutoff_utc is not None else now_utc
+                        )
+                        closed_cutoff = (
+                            replay_cutoff_utc
+                            if replay_cutoff_utc is not None
+                            else horizon_utc + 1
+                        )
+                        for raw_tf in rule.mtf_timeframes:
+                            norm_tf = normalize_timeframe(raw_tf)
+                            _add_key(
+                                StorageDatasetKey("topstepx", live_mode, cid, norm_tf),
+                                closed_cutoff,
+                            )
+                            source_tf = resolve_resample_source(norm_tf)
+                            if source_tf is not None:
+                                _add_key(
+                                    StorageDatasetKey("topstepx", live_mode, cid, source_tf),
+                                    closed_cutoff,
+                                )
+                            live_source_tf = resolve_live_stream_timeframe(norm_tf)
+                            if (
+                                replay_cutoff_utc is None
+                                and norm_tf not in LIVE_AGGREGATION_TIMEFRAMES
+                            ):
+                                _add_key(
+                                    StorageDatasetKey("topstepx", live_mode, cid, live_source_tf),
+                                    None,
+                                )
+                else:
+                    _add_pane_keys(cid)
+            else:
+                _add_pane_keys(cid)
+
+        return sorted(
+            cutoffs_by_key.items(),
+            key=lambda kv: (kv[0].provider, kv[0].live_mode, kv[0].contract_id, kv[0].timeframe),
+        )
+
+    def _capture_forming_state(
+        self,
+        contract_id: str | None,
+        live_mode: bool,
+    ) -> tuple[dict[str, OHLCVBar] | None, int]:
+        if contract_id is None or self._forming_snapshot_provider is None:
+            return None, 0
+        bars, rev = self._forming_snapshot_provider(contract_id, live_mode)
+        return dict(bars), int(rev)
+
+    def _is_forming_rev_unchanged(
+        self,
+        contract_id: str | None,
+        live_mode: bool,
+        expected_rev: int,
+    ) -> bool:
+        if contract_id is None or self._forming_rev_provider is None:
+            return True
+        return int(self._forming_rev_provider(contract_id, live_mode)) == expected_rev
+
+    @staticmethod
+    def _derive_status_by_indicator_id(
+        indicators: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Literal["ok", "corrupted", "unavailable"]]:
+        status_map: dict[str, Literal["ok", "corrupted", "unavailable"]] = {}
+        for ind in indicators:
+            ind_id = str(ind["indicator_id"])
+            outputs = ind.get("outputs") or {}
+            tables = outputs.get("tables") or []
+            if tables:
+                rows = [row for tbl in tables for row in (tbl.get("rows") or [])]
+                if any(row.get("status") == "corrupted" for row in rows):
+                    status_map[ind_id] = "corrupted"
+                elif rows and all(
+                    row.get("status") in {"no_data", "incomplete", "stale"} for row in rows
+                ):
+                    status_map[ind_id] = "unavailable"
+                else:
+                    status_map[ind_id] = "ok"
+            else:
+                status_map[ind_id] = "ok"
+        return status_map
+
+    async def _compute_indicators_snapshot(
         self,
         *,
-        workspace_id: str = "default",
+        norm_ws: str,
         pane_id: str | None = None,
         show_closed_bt7h: bool | None = None,
         include_mtf_table: bool = True,
+        trigger: Literal["interactive", "forming"] | None = None,
     ) -> dict[str, Any]:
-        """List active indicators on target pane evaluated causally against replay cursor."""
-        self._require_enabled()
-        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
-        max_attempts = 3
-        last_initial_rev = 0
-        last_current_rev = 0
-        for _attempt in range(max_attempts):
-            async with self._workspace_lock(norm_ws):
-                ws = await self._ensure_workspace(norm_ws)
-                pane, _, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
-                replay_cutoff_utc = self._resolve_replay_cutoff_utc(
-                    eff_cursor,
-                    pane_timeframe=pane.timeframe,
-                    root_symbol=pane.root_symbol,
-                )
-                pane_records = ws.active_indicators.get(pane.pane_id, {})
-                pane_snapshot = pane.to_dict()
-                initial_scope = (
-                    pane.scope_key(),
-                    pane.playback_mode,
-                    pane.replay_cursor_time,
-                )
-                initial_context_revision = ws.context_revision
-                matching_records = [
-                    _snapshot_indicator_record(rec)
-                    for rec in pane_records.values()
-                    if self._indicator_scope_matches(rec.scope_key, pane)
-                ]
-                initial_indicator_sigs = [
-                    (rec.indicator_id, rec.spec_digest) for rec in matching_records
-                ]
+        lane_class = PriorityClass.P3 if trigger == "forming" else PriorityClass.P1
+        with with_offload_class(lane_class):
+            max_attempts = 3
+            last_initial_rev = 0
+            last_current_rev = 0
+            saw_revision_conflict = False
+            saw_coherence_failure = False
+            for attempt in range(max_attempts):
+                async with self._workspace_lock(norm_ws):
+                    ws = await self._ensure_workspace(norm_ws)
+                    pane, eff_cid, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+                    replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+                        eff_cursor,
+                        pane_timeframe=pane.timeframe,
+                        root_symbol=pane.root_symbol,
+                    )
+                    pane_records = ws.active_indicators.get(pane.pane_id, {})
+                    pane_snapshot = pane.to_dict()
+                    initial_scope = (
+                        pane.scope_key(),
+                        pane.playback_mode,
+                        pane.replay_cursor_time,
+                    )
+                    initial_context_revision = ws.context_revision
+                    matching_records = [
+                        _snapshot_indicator_record(rec)
+                        for rec in pane_records.values()
+                        if self._indicator_scope_matches(rec.scope_key, pane)
+                    ]
+                    initial_indicator_sigs = [
+                        (rec.indicator_id, rec.spec_digest) for rec in matching_records
+                    ]
 
-            if not matching_records:
-                indicators = []
-                custom_cache_updates: dict[str, tuple[dict[str, Any], str, int | None]] = {}
-            else:
-                indicators, custom_cache_updates = await self._evaluate_indicator_records(
+                now_utc = self._now_utc()
+                relevant_keys = self._collect_relevant_keys_with_cutoffs(
                     matching_records,
                     pane_snapshot,
                     effective_cursor=eff_cursor,
-                    show_closed_bt7h=show_closed_bt7h,
+                    replay_cutoff_utc=replay_cutoff_utc,
                     include_mtf_table=include_mtf_table,
+                    now_utc=now_utc,
                 )
-
-            async with self._workspace_lock(norm_ws):
-                ws = await self._ensure_workspace(norm_ws)
-                cur_pane = ws.panes.get(str(pane_snapshot["pane_id"]))
-                if cur_pane is None:
-                    raise PaneNotFoundError(
-                        f"Pane {pane_snapshot['pane_id']!r} not found in workspace "
-                        f"{ws.workspace_id!r}"
+                pre_storage = self._coordinator.capture_scoped_stamp(relevant_keys)
+                if pre_storage is None:
+                    saw_coherence_failure = True
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(0.005)
+                    continue
+                if eff_cursor is not None:
+                    # F08: Replay snapshots never depend on live forming ticks.
+                    forming_snapshot: dict[str, OHLCVBar] | None = None
+                    pre_forming_rev: int | None = None
+                else:
+                    forming_snapshot, pre_forming_rev = self._capture_forming_state(
+                        eff_cid,
+                        bool(pane_snapshot["live_mode"]),
                     )
-                cur_scope = (
-                    cur_pane.scope_key(),
-                    cur_pane.playback_mode,
-                    cur_pane.replay_cursor_time,
-                )
-                cur_records = ws.active_indicators.get(cur_pane.pane_id, {})
-                cur_indicator_sigs = [
-                    (rec.indicator_id, rec.spec_digest)
-                    for rec in cur_records.values()
-                    if self._indicator_scope_matches(rec.scope_key, cur_pane)
-                ]
-                last_initial_rev = initial_context_revision
-                last_current_rev = ws.context_revision
-                if (
-                    cur_scope == initial_scope
-                    and ws.context_revision == initial_context_revision
-                    and cur_indicator_sigs == initial_indicator_sigs
-                ):
+
+                if not matching_records:
+                    indicators: list[dict[str, Any]] = []
+                    custom_cache_updates: dict[str, tuple[dict[str, Any], str, int | None]] = {}
+                else:
+                    indicators, custom_cache_updates = await self._evaluate_indicator_records(
+                        matching_records,
+                        pane_snapshot,
+                        effective_cursor=eff_cursor,
+                        show_closed_bt7h=show_closed_bt7h,
+                        include_mtf_table=include_mtf_table,
+                        forming_snapshot=forming_snapshot,
+                        pre_storage_stamp=pre_storage,
+                        now_utc=now_utc,
+                    )
+
+                async with self._workspace_lock(norm_ws):
+                    ws = await self._ensure_workspace(norm_ws)
+                    cur_pane = ws.panes.get(str(pane_snapshot["pane_id"]))
+                    if cur_pane is None:
+                        raise PaneNotFoundError(
+                            f"Pane {pane_snapshot['pane_id']!r} not found in workspace "
+                            f"{ws.workspace_id!r}"
+                        )
+                    cur_scope = (
+                        cur_pane.scope_key(),
+                        cur_pane.playback_mode,
+                        cur_pane.replay_cursor_time,
+                    )
+                    cur_records = ws.active_indicators.get(cur_pane.pane_id, {})
+                    cur_indicator_sigs = [
+                        (rec.indicator_id, rec.spec_digest)
+                        for rec in cur_records.values()
+                        if self._indicator_scope_matches(rec.scope_key, cur_pane)
+                    ]
+                    last_initial_rev = initial_context_revision
+                    last_current_rev = ws.context_revision
+                    if not (
+                        cur_scope == initial_scope
+                        and ws.context_revision == initial_context_revision
+                        and cur_indicator_sigs == initial_indicator_sigs
+                    ):
+                        saw_revision_conflict = True
+                        continue
+
+                    bound_live_mode = bool(pane_snapshot["live_mode"])
+                    forming_check = (
+                        None
+                        if pre_forming_rev is None
+                        else (
+                            lambda cid=eff_cid, live=bound_live_mode, rev=pre_forming_rev: (
+                                self._is_forming_rev_unchanged(cid, live, rev)
+                            )
+                        )
+                    )
+                    snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
+                        relevant_keys,
+                        pre_storage,
+                        forming_rev_check=forming_check,
+                    )
+                    if snapshot_order_id is None:
+                        saw_coherence_failure = True
+                        continue
+
                     for ind_id, (cached_out, eval_tf, eval_cur) in custom_cache_updates.items():
                         rec = cur_records.get(ind_id)
                         if rec is not None:
@@ -5048,10 +5449,454 @@ class ChartContextService:
                         "context_revision": initial_context_revision,
                         "replay_cursor_time": eff_cursor,
                         "replay_cutoff_utc": replay_cutoff_utc,
+                        "table_snapshot_token": {
+                            "boot_id": self._coordinator.boot_id,
+                            "context_revision": initial_context_revision,
+                            "snapshot_order_id": snapshot_order_id,
+                        },
+                        "status_by_indicator_id": self._derive_status_by_indicator_id(indicators),
                         "indicators": indicators,
                     }
 
-        raise RevisionConflictError(last_current_rev, last_initial_rev)
+            if saw_coherence_failure:
+                raise ServiceUnavailableError(
+                    "Indicator snapshot coherence check failed after 3 attempts"
+                )
+            if saw_revision_conflict:
+                raise RevisionConflictError(last_current_rev, last_initial_rev)
+            raise ServiceUnavailableError("Unable to produce coherent indicator snapshot")
+
+    async def list_indicators(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        show_closed_bt7h: bool | None = None,
+        include_mtf_table: bool = True,
+        trigger: Literal["interactive", "forming"] | None = None,
+    ) -> dict[str, Any]:
+        """List active indicators on target pane evaluated causally against replay cursor."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        if trigger != "forming":
+            return await self._compute_indicators_snapshot(
+                norm_ws=norm_ws,
+                pane_id=pane_id,
+                show_closed_bt7h=show_closed_bt7h,
+                include_mtf_table=include_mtf_table,
+                trigger=trigger,
+            )
+
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, _, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+            sf_key = (
+                norm_ws,
+                pane.pane_id,
+                pane.scope_key(),
+                pane.playback_mode,
+                pane.replay_cursor_time,
+                ws.context_revision,
+                show_closed_bt7h,
+                bool(include_mtf_table),
+            )
+
+        entry = self._forming_indicators_inflight.get(sf_key)
+        if entry is None or entry.cancelled or entry.task.done():
+            task = asyncio.create_task(
+                self._compute_indicators_snapshot(
+                    norm_ws=norm_ws,
+                    pane_id=pane_id,
+                    show_closed_bt7h=show_closed_bt7h,
+                    include_mtf_table=include_mtf_table,
+                    trigger="forming",
+                )
+            )
+            entry = _InflightMtfTableEntry(task=task)
+            self._forming_indicators_inflight[sf_key] = entry
+
+            def _cleanup_forming_ind(done_task: asyncio.Task[Any]) -> None:
+                if not done_task.cancelled():
+                    done_task.exception()
+                cur = self._forming_indicators_inflight.get(sf_key)
+                if cur is not None and cur.task is done_task:
+                    self._forming_indicators_inflight.pop(sf_key, None)
+
+            task.add_done_callback(_cleanup_forming_ind)
+
+        entry.waiters += 1
+        try:
+            return await asyncio.shield(entry.task)
+        finally:
+            entry.waiters -= 1
+            if entry.waiters <= 0 and not entry.task.done():
+                entry.cancelled = True
+                if self._forming_indicators_inflight.get(sf_key) is entry:
+                    self._forming_indicators_inflight.pop(sf_key, None)
+                entry.task.cancel()
+
+    async def _compute_mtf_table_snapshot(
+        self,
+        *,
+        norm_ws: str,
+        pane_id: str | None,
+        expected_context_revision: int | None = None,
+        indicator_ids: tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        requested_id_set = set(indicator_ids) if indicator_ids is not None else None
+        with with_offload_class(PriorityClass.P3):
+            max_attempts = 3
+            last_initial_rev = 0
+            last_current_rev = 0
+            saw_revision_conflict = False
+            saw_coherence_failure = False
+            for attempt in range(max_attempts):
+                async with self._workspace_lock(norm_ws):
+                    ws = await self._ensure_workspace(norm_ws)
+                    if (
+                        expected_context_revision is not None
+                        and ws.context_revision != expected_context_revision
+                    ):
+                        raise RevisionConflictError(
+                            ws.context_revision,
+                            expected_context_revision,
+                        )
+                    pane, eff_cid, eff_cursor = self._resolve_target_pane(ws, pane_id=pane_id)
+                    replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+                        eff_cursor,
+                        pane_timeframe=pane.timeframe,
+                        root_symbol=pane.root_symbol,
+                    )
+                    pane_records = ws.active_indicators.get(pane.pane_id, {})
+                    pane_snapshot = pane.to_dict()
+                    initial_scope = (
+                        pane.scope_key(),
+                        pane.playback_mode,
+                        pane.replay_cursor_time,
+                    )
+                    initial_context_revision = ws.context_revision
+                    mtf_records = [
+                        _snapshot_indicator_record(rec)
+                        for rec in pane_records.values()
+                        if self._indicator_scope_matches(rec.scope_key, pane)
+                        and rec.tier == "rule_spec"
+                        and rec.rule_spec is not None
+                        and isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule)
+                        and (requested_id_set is None or rec.indicator_id in requested_id_set)
+                    ]
+                    initial_indicator_sigs = [
+                        (rec.indicator_id, rec.spec_digest) for rec in mtf_records
+                    ]
+
+                now_utc = self._now_utc()
+                relevant_keys = self._collect_relevant_keys_with_cutoffs(
+                    mtf_records,
+                    pane_snapshot,
+                    effective_cursor=eff_cursor,
+                    replay_cutoff_utc=replay_cutoff_utc,
+                    include_mtf_table=True,
+                    now_utc=now_utc,
+                    tables_only=True,
+                )
+                pre_storage = self._coordinator.capture_scoped_stamp(relevant_keys)
+                if pre_storage is None:
+                    saw_coherence_failure = True
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(0.005)
+                    continue
+                if eff_cursor is not None:
+                    # F08: Replay snapshots never depend on live forming ticks.
+                    forming_snapshot = None
+                    pre_forming_rev: int | None = None
+                else:
+                    forming_snapshot, pre_forming_rev = self._capture_forming_state(
+                        eff_cid,
+                        bool(pane_snapshot["live_mode"]),
+                    )
+
+                if not mtf_records:
+                    evaluated_indicators: list[dict[str, Any]] = []
+                else:
+                    evaluated_indicators = await self._evaluate_mtf_tables_only(
+                        mtf_records,
+                        pane_snapshot,
+                        effective_cursor=eff_cursor,
+                        forming_snapshot=forming_snapshot,
+                        now_utc=now_utc,
+                    )
+
+                async with self._workspace_lock(norm_ws):
+                    ws = await self._ensure_workspace(norm_ws)
+                    cur_pane = ws.panes.get(str(pane_snapshot["pane_id"]))
+                    if cur_pane is None:
+                        raise PaneNotFoundError(
+                            f"Pane {pane_snapshot['pane_id']!r} not found in workspace "
+                            f"{ws.workspace_id!r}"
+                        )
+                    cur_scope = (
+                        cur_pane.scope_key(),
+                        cur_pane.playback_mode,
+                        cur_pane.replay_cursor_time,
+                    )
+                    cur_records = ws.active_indicators.get(cur_pane.pane_id, {})
+                    cur_indicator_sigs = [
+                        (rec.indicator_id, rec.spec_digest)
+                        for rec in cur_records.values()
+                        if self._indicator_scope_matches(rec.scope_key, cur_pane)
+                        and rec.tier == "rule_spec"
+                        and rec.rule_spec is not None
+                        and isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule)
+                        and (requested_id_set is None or rec.indicator_id in requested_id_set)
+                    ]
+                    if (
+                        expected_context_revision is not None
+                        and ws.context_revision != expected_context_revision
+                    ):
+                        raise RevisionConflictError(
+                            ws.context_revision,
+                            expected_context_revision,
+                        )
+                    last_initial_rev = initial_context_revision
+                    last_current_rev = ws.context_revision
+                    if not (
+                        cur_scope == initial_scope
+                        and ws.context_revision == initial_context_revision
+                        and cur_indicator_sigs == initial_indicator_sigs
+                    ):
+                        saw_revision_conflict = True
+                        continue
+
+                    bound_live_mode = bool(pane_snapshot["live_mode"])
+                    forming_check = (
+                        None
+                        if pre_forming_rev is None
+                        else (
+                            lambda cid=eff_cid, live=bound_live_mode, rev=pre_forming_rev: (
+                                self._is_forming_rev_unchanged(cid, live, rev)
+                            )
+                        )
+                    )
+                    snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
+                        relevant_keys,
+                        pre_storage,
+                        forming_rev_check=forming_check,
+                    )
+                    if snapshot_order_id is None:
+                        saw_coherence_failure = True
+                        continue
+
+                    tables_by_indicator_id: dict[str, list[dict[str, Any]]] = {}
+                    for ind in evaluated_indicators:
+                        ind_id = str(ind["indicator_id"])
+                        tables_by_indicator_id[ind_id] = list(
+                            (ind.get("outputs") or {}).get("tables") or []
+                        )
+                    spec_digests_by_indicator_id = {
+                        rec.indicator_id: rec.spec_digest
+                        for rec in mtf_records
+                    }
+                    return {
+                        "workspace_id": norm_ws,
+                        "pane_id": cur_pane.pane_id,
+                        "context_revision": initial_context_revision,
+                        "replay_cursor_time": eff_cursor,
+                        "replay_cutoff_utc": replay_cutoff_utc,
+                        "table_snapshot_token": {
+                            "boot_id": self._coordinator.boot_id,
+                            "context_revision": initial_context_revision,
+                            "snapshot_order_id": snapshot_order_id,
+                        },
+                        "status_by_indicator_id": self._derive_status_by_indicator_id(
+                            evaluated_indicators
+                        ),
+                        "spec_digests_by_indicator_id": spec_digests_by_indicator_id,
+                        "tables_by_indicator_id": tables_by_indicator_id,
+                    }
+
+            if saw_coherence_failure:
+                raise ServiceUnavailableError(
+                    "MTF table snapshot coherence check failed after 3 attempts"
+                )
+            if saw_revision_conflict:
+                raise RevisionConflictError(last_current_rev, last_initial_rev)
+            raise ServiceUnavailableError("Unable to produce coherent MTF table snapshot")
+
+    async def _evaluate_mtf_tables_only(
+        self,
+        records: Sequence[ActiveIndicatorRecord],
+        pane_snapshot: Mapping[str, Any],
+        *,
+        effective_cursor: int | None,
+        forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+        now_utc: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate ONLY Trend Magic MTF tables without loading pane bars or pane series."""
+        if not records:
+            return []
+        pane_id = str(pane_snapshot["pane_id"])
+        root_symbol = str(pane_snapshot["root_symbol"])
+        pane_timeframe = str(pane_snapshot["timeframe"])
+        pane_contract_id = (
+            str(pane_snapshot["contract_id"])
+            if pane_snapshot.get("contract_id") is not None
+            else None
+        )
+        pane_live_mode = bool(pane_snapshot["live_mode"])
+        pane_scope_probe = PaneState(
+            pane_id=pane_id,
+            root_symbol=root_symbol,
+            contract_id=pane_contract_id,
+            timeframe=pane_timeframe,
+            live_mode=pane_live_mode,
+        )
+        replay_cutoff_utc = self._resolve_replay_cutoff_utc(
+            effective_cursor,
+            pane_timeframe=pane_timeframe,
+            root_symbol=root_symbol,
+        )
+        mtf_load_cache: dict[
+            tuple[str, bool, str, int, int | None, bool, bool],
+            TrendMagicMtfTimeframeInput,
+        ] = {}
+        result: list[dict[str, Any]] = []
+        for rec in records:
+            if not self._indicator_scope_matches(rec.scope_key, pane_scope_probe):
+                continue
+            if rec.tier != "rule_spec" or rec.rule_spec is None:
+                continue
+            rule = rec.rule_spec.detection_rule
+            if not isinstance(rule, TrendMagicDetectionRule):
+                continue
+            eff_cid = pane_contract_id or rec.resolved_contract_id
+            if eff_cid is None or not rule.show_mtf_table:
+                result.append(
+                    {
+                        "indicator_id": rec.indicator_id,
+                        "outputs": {"lines": [], "markers": [], "boxes": []},
+                    }
+                )
+                continue
+            eval_now = now_utc if now_utc is not None else self._now_utc()
+            horizon_utc = (
+                replay_cutoff_utc if replay_cutoff_utc is not None else eval_now
+            )
+            mtf_inputs = await self._load_trend_magic_mtf_inputs(
+                rule=rule,
+                contract_id=eff_cid,
+                root_symbol=root_symbol,
+                live_mode=pane_live_mode,
+                replay_cutoff_utc=replay_cutoff_utc,
+                cache=mtf_load_cache,
+                forming_snapshot=forming_snapshot,
+                now_utc=eval_now,
+            )
+            resolved_table = await run_in_arbiter(
+                compute_trend_magic_mtf_table,
+                rule,
+                mtf_inputs,
+                indicator_id=rec.indicator_id,
+                playback_mode="replay" if effective_cursor is not None else "live",
+                contract_id=eff_cid,
+                live_mode=pane_live_mode,
+                pane_timeframe=pane_timeframe,
+                replay_cursor_time=effective_cursor,
+                replay_cutoff_utc=replay_cutoff_utc,
+                as_of_time=horizon_utc,
+                root_symbol=root_symbol,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P3,
+            )
+            outputs = _filter_outputs_at_cursor(
+                {"lines": [], "markers": [], "boxes": [], "tables": [resolved_table]},
+                effective_cursor,
+                pane=pane_snapshot,
+                contract_id=eff_cid,
+                expected_cutoff_utc=replay_cutoff_utc,
+            )
+            result.append(
+                {
+                    "indicator_id": rec.indicator_id,
+                    "outputs": outputs,
+                }
+            )
+        return result
+
+    async def get_mtf_table(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        expected_context_revision: int | None = None,
+        indicator_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Return linearizable Trend Magic MTF table snapshot on Lane 2 (P3) with single-flight."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        clean_indicator_ids: tuple[str, ...] | None = None
+        if indicator_ids is not None:
+            seen_ids: set[str] = set()
+            ordered_ids: list[str] = []
+            for raw_id in indicator_ids:
+                for part in str(raw_id).split(","):
+                    clean_part = part.strip()
+                    if clean_part and clean_part not in seen_ids:
+                        seen_ids.add(clean_part)
+                        ordered_ids.append(clean_part)
+            clean_indicator_ids = tuple(ordered_ids)
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            if (
+                expected_context_revision is not None
+                and ws.context_revision != expected_context_revision
+            ):
+                raise RevisionConflictError(
+                    ws.context_revision,
+                    expected_context_revision,
+                )
+            pane, _, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+            sf_key = (
+                norm_ws,
+                pane.pane_id,
+                pane.scope_key(),
+                pane.playback_mode,
+                pane.replay_cursor_time,
+                ws.context_revision,
+                expected_context_revision,
+                clean_indicator_ids,
+            )
+
+        entry = self._mtf_table_inflight.get(sf_key)
+        if entry is None or entry.cancelled or entry.task.done():
+            task = asyncio.create_task(
+                self._compute_mtf_table_snapshot(
+                    norm_ws=norm_ws,
+                    pane_id=pane_id,
+                    expected_context_revision=expected_context_revision,
+                    indicator_ids=clean_indicator_ids,
+                )
+            )
+            entry = _InflightMtfTableEntry(task=task)
+            self._mtf_table_inflight[sf_key] = entry
+
+            def _cleanup_mtf(done_task: asyncio.Task[Any]) -> None:
+                if not done_task.cancelled():
+                    done_task.exception()
+                cur = self._mtf_table_inflight.get(sf_key)
+                if cur is not None and cur.task is done_task:
+                    self._mtf_table_inflight.pop(sf_key, None)
+
+            task.add_done_callback(_cleanup_mtf)
+
+        entry.waiters += 1
+        try:
+            return await asyncio.shield(entry.task)
+        finally:
+            entry.waiters -= 1
+            if entry.waiters <= 0 and not entry.task.done():
+                entry.cancelled = True
+                if self._mtf_table_inflight.get(sf_key) is entry:
+                    self._mtf_table_inflight.pop(sf_key, None)
+                entry.task.cancel()
 
     def get_status_snapshot(self) -> dict[str, Any]:
         """Return strictly redacted agent and sandbox readiness status for /api/status."""

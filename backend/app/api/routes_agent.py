@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+from collections.abc import Coroutine, Mapping
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -16,6 +19,7 @@ from app.agent.context_service import (
     IndicatorNotFoundError,
     IndicatorWorkflowOrderError,
     PaneNotFoundError,
+    ServiceUnavailableError,
 )
 from app.agent.sandbox import (
     SandboxDisabledError,
@@ -27,6 +31,7 @@ from app.agent.sandbox import (
 from app.config import Settings
 from app.mcp.server import McpServer
 from app.security import SessionData, get_settings, redact_secrets, require_csrf, require_session
+from app.storage.executor_arbiter import ExecutorOverloadError
 from app.storage.sqlite_store import (
     DrawingConflictError,
     DrawingNotFoundError,
@@ -38,6 +43,46 @@ from app.storage.sqlite_store import (
 )
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
+
+
+async def _await_with_disconnect_watch[T](
+    request: Request,
+    work: Coroutine[Any, Any, T] | asyncio.Task[T],
+) -> T:
+    """Pair an async route operation with an active ASGI http.disconnect watcher."""
+    work_task = work if isinstance(work, asyncio.Task) else asyncio.create_task(work)
+
+    async def _watch_disconnect() -> None:
+        while not work_task.done():
+            try:
+                msg = await request.receive()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.Future()
+                return
+            if isinstance(msg, Mapping) and msg.get("type") == "http.disconnect":
+                return
+
+    watch_task = asyncio.create_task(_watch_disconnect())
+    try:
+        done, _ = await asyncio.wait(
+            {work_task, watch_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if work_task in done:
+            return await work_task
+        work_task.cancel()
+        await asyncio.gather(work_task, return_exceptions=True)
+        raise asyncio.CancelledError("Client disconnected before response completed")
+    finally:
+        if not watch_task.done():
+            watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await watch_task
+        if not work_task.done():
+            work_task.cancel()
+            await asyncio.gather(work_task, return_exceptions=True)
 
 
 class ContextUpdateRequest(BaseModel):
@@ -170,6 +215,11 @@ def _translate_agent_error(exc: Exception, settings: Settings) -> HTTPException:
         settings.telegram_chat_id,
     )
     msg = redact_secrets(str(exc), secrets)
+    if isinstance(exc, (ServiceUnavailableError, ExecutorOverloadError)):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "service_unavailable", "message": msg},
+        )
     if isinstance(exc, AgentDisabledError):
         return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg)
     if isinstance(exc, SandboxDisabledError):
@@ -387,8 +437,9 @@ async def redo_agent_objects(
         raise _translate_agent_error(exc, settings) from exc
 
 
-@router.get("/indicators")
+@router.get("/indicators", response_model=None)
 async def list_agent_indicators(
+    request: Request,
     _session: Annotated[SessionData, Depends(require_session)],
     settings: Annotated[Settings, Depends(get_settings)],
     context_service: Annotated[ChartContextService, Depends(_get_context_service)],
@@ -396,16 +447,52 @@ async def list_agent_indicators(
     pane_id: Annotated[str | None, Query()] = None,
     show_closed_bt7h: Annotated[bool | None, Query()] = None,
     include_mtf_table: Annotated[bool, Query()] = True,
-) -> dict[str, Any]:
+    trigger: Annotated[Literal["interactive", "forming"] | None, Query()] = None,
+) -> dict[str, Any] | Response:
     """List active indicators on target pane evaluated causally against replay cursor."""
     _require_agent_enabled(settings)
     try:
-        return await context_service.list_indicators(
-            workspace_id=workspace_id,
-            pane_id=pane_id,
-            show_closed_bt7h=show_closed_bt7h,
-            include_mtf_table=include_mtf_table,
+        return await _await_with_disconnect_watch(
+            request,
+            context_service.list_indicators(
+                workspace_id=workspace_id,
+                pane_id=pane_id,
+                show_closed_bt7h=show_closed_bt7h,
+                include_mtf_table=include_mtf_table,
+                trigger=trigger,
+            ),
         )
+    except asyncio.CancelledError:
+        return Response(status_code=499)
+    except Exception as exc:
+        raise _translate_agent_error(exc, settings) from exc
+
+
+@router.get("/indicators/mtf-table", response_model=None)
+async def get_agent_mtf_table(
+    request: Request,
+    _session: Annotated[SessionData, Depends(require_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    context_service: Annotated[ChartContextService, Depends(_get_context_service)],
+    workspace_id: Annotated[str, Query()] = "default",
+    pane_id: Annotated[str | None, Query()] = None,
+    expected_context_revision: Annotated[int | None, Query(ge=0)] = None,
+    indicator_ids: Annotated[list[str] | None, Query()] = None,
+) -> dict[str, Any] | Response:
+    """Return lightweight linearizable Trend Magic MTF table snapshot on Lane 2 (P3)."""
+    _require_agent_enabled(settings)
+    try:
+        return await _await_with_disconnect_watch(
+            request,
+            context_service.get_mtf_table(
+                workspace_id=workspace_id,
+                pane_id=pane_id,
+                expected_context_revision=expected_context_revision,
+                indicator_ids=indicator_ids,
+            ),
+        )
+    except asyncio.CancelledError:
+        return Response(status_code=499)
     except Exception as exc:
         raise _translate_agent_error(exc, settings) from exc
 

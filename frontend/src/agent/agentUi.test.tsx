@@ -12,6 +12,7 @@ import type {
   AgentContextUpdateRequest,
   AgentIndicatorsListResponse,
   AgentMcpToolsResponse,
+  AgentMtfTableResponse,
   AgentPreviewIndicatorRequest,
   AgentPreviewIndicatorResponse,
   AgentRemoveIndicatorResponse,
@@ -55,6 +56,7 @@ import {
   MTF_FORMING_TICK_MIN_INTERVAL_MS,
   filterAgentOutputsByReplayCursor,
   getAgentOutputsMaxTime,
+  getLastPaneLoadOutcome,
   getPaneMtfDemandGen,
   isBt7hActiveIndicator,
   mergeCapabilityOnlyIndicators,
@@ -266,6 +268,17 @@ const redoAgentObjectsMock = vi.fn<
 const fetchAgentMcpToolsMock = vi.fn<
   (signal?: AbortSignal) => Promise<AgentMcpToolsResponse>
 >();
+const fetchAgentMtfTableMock = vi.fn<
+  (
+    params?: {
+      workspace_id?: string | undefined;
+      pane_id?: string | undefined;
+      indicator_ids?: readonly string[] | undefined;
+      expected_context_revision?: number | undefined;
+    },
+    signal?: AbortSignal,
+  ) => Promise<AgentMtfTableResponse>
+>();
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
@@ -304,6 +317,7 @@ vi.mock("../api/client", async (importOriginal) => {
         pane_id?: string | undefined;
         show_closed_bt7h?: boolean | undefined;
         include_mtf_table?: boolean | undefined;
+        trigger?: "interactive" | "forming" | undefined;
       },
       signal?: AbortSignal,
     ) => fetchAgentIndicatorsMock(params, signal),
@@ -323,6 +337,15 @@ vi.mock("../api/client", async (importOriginal) => {
     redoAgentObjects: (payload: AgentUndoRedoRequest, signal?: AbortSignal) =>
       redoAgentObjectsMock(payload, signal),
     fetchAgentMcpTools: (signal?: AbortSignal) => fetchAgentMcpToolsMock(signal),
+    fetchAgentMtfTable: (
+      params?: {
+        workspace_id?: string | undefined;
+        pane_id?: string | undefined;
+        indicator_ids?: readonly string[] | undefined;
+        expected_context_revision?: number | undefined;
+      },
+      signal?: AbortSignal,
+    ) => fetchAgentMtfTableMock(params, signal),
   };
 });
 
@@ -7870,6 +7893,20 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         replay_cutoff_utc: null,
         indicators: [tmInd],
       });
+      fetchAgentMtfTableMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 1,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: {
+          boot_id: "boot-mtf-1",
+          context_revision: 1,
+          snapshot_order_id: 1,
+        },
+        status_by_indicator_id: { "tm-405": "ok" },
+        tables_by_indicator_id: {},
+      });
       useAgentStore.setState({
         indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|405m|0" },
         indicatorsByPane: { "pane-1": [tmInd] },
@@ -7932,11 +7969,12 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
       expect(candleSetData).not.toHaveBeenCalled();
 
-      // Advance past 1500ms cooldown, then fire 20 15m forming ticks over 3000ms
+      // Advance past 2500ms cooldown, then fire 20 15m forming ticks over 3000ms -> routed to /mtf-table
       await act(async () => {
         await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
       });
       fetchAgentIndicatorsMock.mockClear();
+      fetchAgentMtfTableMock.mockClear();
 
       for (let i = 0; i < 20; i += 1) {
         await act(async () => {
@@ -7963,8 +8001,9 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
       });
-      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeGreaterThanOrEqual(1);
-      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(fetchAgentMtfTableMock.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(fetchAgentMtfTableMock.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
 
       // Hide table -> immediately releases off-pane subs while keeping 405m ordinary sub
@@ -10368,6 +10407,838 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     } finally {
       refreshSpy.mockRestore();
       vi.unstubAllGlobals();
+      useChartSettingsStore.getState().reset();
+    }
+  });
+
+  it("Packet 1A unified arbiter: enforces 2500ms cadence via /mtf-table, DEGRADED vs Replay isolation, late 503 fence, and token ordering preserving series identity", async () => {
+    /**
+     * Contract:
+     * 1. MTF_FORMING_TICK_MIN_INTERVAL_MS is 2500ms and steady no-intrabar forming ticks route to fetchAgentMtfTable (0 full GETs).
+     * 2. Live DEGRADED suppresses forming_tick trigger & pending timer fire while full/interactive loadPaneIndicators remains allowed;
+     *    Replay mode (F08) never checks live feed health and continues applying replay-causal outputs.tables under DEGRADED/DISCONNECTED.
+     * 3. Late 503 with requestDispatchSeq < lastAppliedTableDispatchSeq is discarded without marking tableCapacityStaleByPane.
+     * 4. Same-revision table_snapshot_token enforces monotonic (context_revision, snapshot_order_id), adopts new boot_id, and table-only patches preserve outputs.lines/boxes/markers identity.
+     * Defect caught: Baseline 1500ms cadence, full /indicators GETs on forming ticks, DEGRADED fall-through, Replay health leakage, late-503 clobber, and out-of-order token application.
+     */
+    expect(MTF_FORMING_TICK_MIN_INTERVAL_MS).toBe(2500);
+
+    vi.useFakeTimers();
+    const origLines = [
+      {
+        id: "tm-line-1",
+        name: "Trend Magic",
+        kind: "trend_magic",
+        pane: "main",
+        color: "#2962ff",
+        points: [{ time: 1700000000, value: 5000 }],
+      },
+    ];
+    const origMarkers = [
+      {
+        time: 1700000000,
+        direction: "bullish" as const,
+        position: "belowBar" as const,
+        color: "#22c55e",
+        shape: "arrowUp" as const,
+        text: "TM",
+      },
+    ];
+    const origBoxes = [
+      {
+        kind: "fvg" as const,
+        direction: "bullish" as const,
+        top: 5010,
+        bottom: 4990,
+        midpoint: 5000,
+        start_time: 1700000000,
+        end_time: 1700000900,
+        color: "#22c55e",
+      },
+    ];
+    const baseTable: AgentIndicatorTable = {
+      id: "tm-tbl-arb-1",
+      kind: "trend_magic_mtf",
+      indicator_id: "tm-arb-1",
+      position: "top_right",
+      contract_id: "CON.F.US.MES.H26",
+      live_mode: false,
+      pane_timeframe: "135m",
+      playback_mode: "live",
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      as_of_time: 1700000000,
+      rows: [
+        {
+          timeframe: "405m",
+          level: 5000,
+          direction: "bull",
+          is_bull: true,
+          status: "ok",
+          is_forming: false,
+          bar_time: 1700000000,
+          bar_close_time: 1700024300,
+        },
+      ],
+    };
+    const initialInd: AgentActiveIndicator = {
+      indicator_id: "tm-arb-1",
+      name: "Trend Magic",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-arb-1",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000000,
+      mtf_table_spec: { eligible: true, default_position: "top_right", timeframes: ["405m", "135m", "45m", "15m"] },
+      outputs: { lines: origLines, markers: origMarkers, boxes: origBoxes, tables: [baseTable] },
+    };
+
+    try {
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      const store = useAgentStore.getState() as unknown as Record<string, unknown>;
+      expect(typeof store.setLiveFeedState).toBe("function");
+
+      const livePaneCtx = {
+        pane_id: "pane-1",
+        root_symbol: "MES" as const,
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "live" as const,
+        visible_time_range: null,
+        replay_cursor_time: null,
+        selected_object_ids: [],
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 5,
+          updated_at_utc: 1700000000,
+          active_pane: livePaneCtx,
+          panes: [livePaneCtx],
+        },
+        contextRevision: 5,
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|135m|0" },
+        indicatorsByPane: { "pane-1": [initialInd] },
+      });
+
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentMtfTableMock.mockReset();
+
+      let resolveFirst503!: (val: AgentMtfTableResponse) => void;
+      let rejectFirst503!: (err: unknown) => void;
+      fetchAgentMtfTableMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((res, rej) => {
+              resolveFirst503 = res;
+              rejectFirst503 = rej;
+            }),
+        )
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 5,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-1", context_revision: 5, snapshot_order_id: 20 },
+          status_by_indicator_id: { "tm-arb-1": "ok" },
+          tables_by_indicator_id: {
+            "tm-arb-1": [
+              {
+                ...baseTable,
+                rows: [
+                  {
+                    timeframe: "405m",
+                    level: 5020,
+                    direction: "bull",
+                    is_bull: true,
+                    status: "ok",
+                    is_forming: false,
+                    bar_time: 1700000600,
+                    bar_close_time: 1700024900,
+                  },
+                ],
+              },
+            ],
+          },
+        })
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 5,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-1", context_revision: 5, snapshot_order_id: 19 },
+          status_by_indicator_id: { "tm-arb-1": "ok" },
+          tables_by_indicator_id: {
+            "tm-arb-1": [
+              {
+                ...baseTable,
+                rows: [
+                  {
+                    timeframe: "405m",
+                    level: 4999,
+                    direction: "bear",
+                    is_bull: false,
+                    status: "ok",
+                    is_forming: false,
+                    bar_time: 1700000300,
+                    bar_close_time: 1700024600,
+                  },
+                ],
+              },
+            ],
+          },
+        })
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 5,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-2", context_revision: 5, snapshot_order_id: 1 },
+          status_by_indicator_id: { "tm-arb-1": "ok" },
+          tables_by_indicator_id: {
+            "tm-arb-1": [
+              {
+                ...baseTable,
+                rows: [
+                  {
+                    timeframe: "405m",
+                    level: 5030,
+                    direction: "bull",
+                    is_bull: true,
+                    status: "ok",
+                    is_forming: false,
+                    bar_time: 1700000900,
+                    bar_close_time: 1700025200,
+                  },
+                ],
+              },
+            ],
+          },
+        });
+
+      const setLiveFeedState = store.setLiveFeedState as (state: string | null) => void;
+      setLiveFeedState("LIVE");
+
+      // Trigger 1st forming tick -> dispatches fetchAgentMtfTableMock #1 (0 full GETs)
+      await act(async () => {
+        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+        await Promise.resolve();
+      });
+      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(1);
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      // Trigger 2nd forming tick immediately -> coalesced onto 2500ms trailing timer
+      await act(async () => {
+        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+        await vi.advanceTimersByTimeAsync(2400);
+      });
+      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      // Request #2 dispatched and applied token (5, 20) with level=5020
+      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(2);
+      const afterSecond = useAgentStore.getState().indicatorsByPane["pane-1"]![0]!;
+      expect(afterSecond.outputs.tables![0]!.rows[0]!.level).toBe(5020);
+      // Series/zones/markers object identity preserved!
+      expect(afterSecond.outputs.lines).toBe(origLines);
+      expect(afterSecond.outputs.markers).toBe(origMarkers);
+      expect(afterSecond.outputs.boxes).toBe(origBoxes);
+
+      // Late 503 for request #1 arrives AFTER #2 applied -> MUST be discarded!
+      await act(async () => {
+        rejectFirst503(new ApiError(503, "Overloaded"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      void resolveFirst503;
+      const staleFlags = (useAgentStore.getState() as unknown as { tableCapacityStaleByPane?: Record<string, boolean> }).tableCapacityStaleByPane;
+      expect(staleFlags?.["pane-1"] ?? false).toBe(false);
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      // Request #3 returns lower same-revision snapshot_order_id=19 < 20 -> discarded!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5020);
+
+      // Request #4 returns new boot_id="boot-2" with snapshot_order_id=1 -> adopted and applied!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5030);
+
+      // 409 triggers bounded <= 1 full hydration fallback per (scopeKey, targetRevision)
+      fetchAgentMtfTableMock.mockRejectedValue(new ApiError(409, "Revision mismatch"));
+      fetchAgentIndicatorsMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 5,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: "boot-2", context_revision: 5, snapshot_order_id: 2 },
+        status_by_indicator_id: { "tm-arb-1": "ok" },
+        indicators: [
+          {
+            ...initialInd,
+            outputs: { lines: origLines, markers: origMarkers, boxes: origBoxes, tables: [baseTable] },
+          },
+        ],
+      });
+      await act(async () => {
+        await useAgentStore.getState().loadPaneMtfTable("pane-1");
+        await useAgentStore.getState().loadPaneMtfTable("pane-1");
+      });
+      expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+      fetchAgentIndicatorsMock.mockClear();
+
+      // Arm a pending forming_tick trailing timer under LIVE, then switch to DEGRADED before timer fires -> must suppress timer fire too
+      fetchAgentMtfTableMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 5,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: "boot-2", context_revision: 5, snapshot_order_id: 3 },
+        status_by_indicator_id: { "tm-arb-1": "ok" },
+        tables_by_indicator_id: { "tm-arb-1": [baseTable] },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+        await Promise.resolve();
+        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+      });
+      const mtfCallsBeforeArmedDegraded = fetchAgentMtfTableMock.mock.calls.length;
+      setLiveFeedState("DEGRADED");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+        await useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+      });
+      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(mtfCallsBeforeArmedDegraded);
+
+      // Full/interactive loadPaneIndicators still works in DEGRADED Live mode AND Replay mode (F08) stays completely isolated from live DEGRADED
+      const replayTable: AgentIndicatorTable = {
+        ...baseTable,
+        playback_mode: "replay",
+        replay_cursor_time: 1700000300,
+        replay_cutoff_utc: 1700000300,
+        as_of_time: 1700000300,
+        rows: [
+          {
+            timeframe: "405m",
+            level: 5015,
+            direction: "bull",
+            is_bull: true,
+            status: "ok",
+            is_forming: false,
+            bar_time: 1700000000,
+            bar_close_time: 1700000300,
+          },
+        ],
+      };
+      const replayPaneCtx = {
+        pane_id: "pane-1",
+        root_symbol: "MES" as const,
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "replay" as const,
+        visible_time_range: null,
+        replay_cursor_time: 1700000300,
+        selected_object_ids: [],
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 6,
+          updated_at_utc: 1700000300,
+          active_pane: replayPaneCtx,
+          panes: [replayPaneCtx],
+        },
+        contextRevision: 6,
+      });
+      fetchAgentIndicatorsMock.mockResolvedValueOnce({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 6,
+        replay_cursor_time: 1700000300,
+        replay_cutoff_utc: 1700000300,
+        table_snapshot_token: { boot_id: "boot-2", context_revision: 6, snapshot_order_id: 2 },
+        status_by_indicator_id: { "tm-arb-1": "ok" },
+        indicators: [
+          {
+            ...initialInd,
+            outputs: { lines: origLines, markers: origMarkers, boxes: origBoxes, tables: [replayTable] },
+          },
+        ],
+      });
+      await act(async () => {
+        const res = await useAgentStore.getState().loadPaneIndicators("pane-1", { forceReload: true });
+        expect(res).not.toBeNull();
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5015);
+
+      // Even while liveFeedState === "DEGRADED", Replay (F08) mode does not suppress Replay refresh (intrabar / boundary)
+      const replayIntrabarInd: AgentActiveIndicator = {
+        ...initialInd,
+        confirmation_timing: "intrabar",
+        outputs: { lines: origLines, markers: origMarkers, boxes: origBoxes, tables: [replayTable] },
+      };
+      useAgentStore.setState({
+        indicatorsByPane: { "pane-1": [replayIntrabarInd] },
+      });
+      fetchAgentIndicatorsMock.mockResolvedValueOnce({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 6,
+        replay_cursor_time: 1700000300,
+        replay_cutoff_utc: 1700000300,
+        table_snapshot_token: { boot_id: "boot-2", context_revision: 6, snapshot_order_id: 3 },
+        status_by_indicator_id: { "tm-arb-1": "ok" },
+        indicators: [
+          {
+            ...replayIntrabarInd,
+            outputs: { lines: origLines, markers: origMarkers, boxes: origBoxes, tables: [replayTable] },
+          },
+        ],
+      });
+      fetchAgentIndicatorsMock.mockClear();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+        await useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+      });
+      expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      useChartSettingsStore.getState().reset();
+    }
+  });
+
+  it("rejects old-boot reclaim, discards forming 200 after LIVE->DEGRADED, and fences late 409 without hydration fallback", async () => {
+    const baseTable: AgentIndicatorTable = {
+      id: "tm-tbl-fence-1",
+      kind: "trend_magic_mtf",
+      indicator_id: "tm-fence-1",
+      position: "top_right",
+      contract_id: "CON.F.US.MES.H26",
+      live_mode: false,
+      pane_timeframe: "135m",
+      playback_mode: "live",
+      replay_cursor_time: null,
+      replay_cutoff_utc: null,
+      as_of_time: 1700000000,
+      rows: [
+        {
+          timeframe: "405m",
+          level: 5000,
+          direction: "bull",
+          is_bull: true,
+          status: "ok",
+          is_forming: false,
+          bar_time: 1700000000,
+          bar_close_time: 1700024300,
+        },
+      ],
+    };
+    const initialInd: AgentActiveIndicator = {
+      indicator_id: "tm-fence-1",
+      name: "Trend Magic",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-fence-1",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000000,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m"],
+      },
+      outputs: { lines: [], markers: [], boxes: [], tables: [baseTable] },
+    };
+
+    try {
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      const pane1Ctx = {
+        pane_id: "pane-1",
+        root_symbol: "MES" as const,
+        contract_id: "CON.F.US.MES.H26",
+        timeframe: "135m",
+        live_mode: false,
+        playback_mode: "live" as const,
+        visible_time_range: null,
+        replay_cursor_time: null,
+        selected_object_ids: [],
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 10,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx],
+        },
+        contextRevision: 10,
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|135m|0" },
+        indicatorsByPane: { "pane-1": [initialInd] },
+      });
+      const store = useAgentStore.getState() as unknown as {
+        setLiveFeedState: (state: string | null) => void;
+        loadPaneMtfTable: (paneId: string) => Promise<AgentActiveIndicator[] | null>;
+      };
+      store.setLiveFeedState("LIVE");
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentMtfTableMock.mockReset();
+
+      const makeResp = (bootId: string, orderId: number, level: number): AgentMtfTableResponse => ({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 10,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: bootId, context_revision: 10, snapshot_order_id: orderId },
+        status_by_indicator_id: { "tm-fence-1": "ok" },
+        tables_by_indicator_id: {
+          "tm-fence-1": [
+            {
+              ...baseTable,
+              rows: [{ ...baseTable.rows[0]!, level }],
+            },
+          ],
+        },
+      });
+
+      // 1) Old-boot reclaim rejected: boot-1 established -> slow boot-1 request vs faster boot-2 -> late boot-1 ignored + retired boot-1 rejected.
+      fetchAgentMtfTableMock.mockResolvedValueOnce(makeResp("boot-1", 1, 5010));
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5010);
+
+      let resolveSlowOldBoot!: (v: AgentMtfTableResponse) => void;
+      fetchAgentMtfTableMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveSlowOldBoot = res;
+            }),
+        )
+        .mockResolvedValueOnce(makeResp("boot-2", 1, 5025))
+        .mockResolvedValueOnce(makeResp("boot-1", 99, 4901));
+
+      let slowOldPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        slowOldPromise = store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5025);
+
+      await act(async () => {
+        resolveSlowOldBoot(makeResp("boot-1", 50, 4900));
+        await slowOldPromise;
+        // Even a fresh dispatch carrying retired boot-1 must be rejected.
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5025);
+
+      // 2) In-flight forming 200 discarded after LIVE -> DEGRADED transition (aborts signal AND rejects un-aborted 200 inside set()).
+      let resolveInFlightDegraded!: (v: AgentMtfTableResponse) => void;
+      let capturedSignal: AbortSignal | undefined;
+      fetchAgentMtfTableMock.mockImplementationOnce((_req, signal) => {
+        capturedSignal = signal;
+        return new Promise((res) => {
+          resolveInFlightDegraded = res;
+        });
+      });
+      let degradedPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        degradedPromise = store.loadPaneMtfTable("pane-1");
+      });
+      expect(capturedSignal?.aborted).toBe(false);
+      await act(async () => {
+        store.setLiveFeedState("DEGRADED");
+      });
+      expect(capturedSignal?.aborted).toBe(true);
+      await act(async () => {
+        resolveInFlightDegraded(makeResp("boot-2", 5, 4888));
+        const out = await degradedPromise;
+        expect(out).toBeNull();
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5025);
+
+      // 3) Late 409 on a NON-aborted request (separate full-load controller advancing revision)
+      //    and stale boot/revision error fencing across panes.
+      store.setLiveFeedState("LIVE");
+      let rejectNonAborted409!: (err: unknown) => void;
+      let nonAbortedSignal409: AbortSignal | undefined;
+      fetchAgentMtfTableMock.mockImplementationOnce((_req, signal) => {
+        nonAbortedSignal409 = signal;
+        return new Promise((_res, rej) => {
+          rejectNonAborted409 = rej;
+        });
+      });
+
+      let nonAborted409Promise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        nonAborted409Promise = store.loadPaneMtfTable("pane-1");
+      });
+      // Advance contextRevision via separate loadPaneIndicators controller (does NOT abort pane-1 MTF controller!)
+      fetchAgentIndicatorsMock.mockResolvedValueOnce({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 11,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: "boot-2", context_revision: 11, snapshot_order_id: 1 },
+        status_by_indicator_id: { "tm-fence-1": "ok" },
+        indicators: [
+          {
+            ...initialInd,
+            outputs: {
+              lines: [],
+              markers: [],
+              boxes: [],
+              tables: [{ ...baseTable, rows: [{ ...baseTable.rows[0]!, level: 5060 }] }],
+            },
+          },
+        ],
+      });
+      await act(async () => {
+        useAgentStore.setState({ contextRevision: 11 });
+        await useAgentStore.getState().loadPaneIndicators("pane-1", { forceReload: true });
+      });
+      expect(nonAbortedSignal409?.aborted).toBe(false);
+      fetchAgentIndicatorsMock.mockClear();
+
+      await act(async () => {
+        rejectNonAborted409(new ApiError(409, "Revision mismatch"));
+        const res = await nonAborted409Promise;
+        expect(res).toBeNull();
+      });
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      // Cross-pane boot adoption: pane-1 in-flight (non-aborted) under boot-2 while pane-2 adopts boot-3
+      const pane2Ctx = {
+        ...pane1Ctx,
+        pane_id: "pane-2",
+        contract_id: "CON.F.US.MNQ.H26",
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 11,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx, pane2Ctx],
+        },
+        contextRevision: 11,
+        indicatorScopeByPane: {
+          "pane-1": "MES|CON.F.US.MES.H26|135m|0",
+          "pane-2": "MES|CON.F.US.MNQ.H26|135m|0",
+        },
+        indicatorsByPane: {
+          "pane-1": useAgentStore.getState().indicatorsByPane["pane-1"]!,
+          "pane-2": [{ ...initialInd, indicator_id: "tm-fence-2" }],
+        },
+        tableCapacityStaleByPane: { "pane-1": false, "pane-2": false },
+      });
+
+      let rejectCrossBoot409!: (err: unknown) => void;
+      let crossBootSignal: AbortSignal | undefined;
+      fetchAgentMtfTableMock
+        .mockImplementationOnce((_req, signal) => {
+          crossBootSignal = signal;
+          return new Promise((_res, rej) => {
+            rejectCrossBoot409 = rej;
+          });
+        })
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-2",
+          context_revision: 11,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-3", context_revision: 11, snapshot_order_id: 1 },
+          status_by_indicator_id: { "tm-fence-2": "ok" },
+          tables_by_indicator_id: {
+            "tm-fence-2": [{ ...baseTable, indicator_id: "tm-fence-2" }],
+          },
+        });
+
+      let crossBootPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        crossBootPromise = store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-2");
+      });
+      expect(crossBootSignal?.aborted).toBe(false);
+      await act(async () => {
+        rejectCrossBoot409(new ApiError(503, "Overloaded from old boot"));
+        const res = await crossBootPromise;
+        expect(res).toBeNull();
+      });
+      expect(useAgentStore.getState().tableCapacityStaleByPane["pane-1"]).toBe(false);
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      // 4) Stale-revision 503 on loadPaneIndicators does not set tableCapacityStaleByPane or overwrite lastPaneLoadOutcome.
+      let rejectStaleFull503!: (err: unknown) => void;
+      fetchAgentIndicatorsMock.mockImplementationOnce(
+        () =>
+          new Promise((_res, rej) => {
+            rejectStaleFull503 = rej;
+          }),
+      );
+      let staleFullPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        staleFullPromise = useAgentStore.getState().loadPaneIndicators("pane-1", { forceReload: true });
+      });
+      await act(async () => {
+        useAgentStore.setState({ contextRevision: 12 });
+        rejectStaleFull503(new ApiError(503, "Stale revision overload"));
+        const out = await staleFullPromise;
+        expect(out).toBeNull();
+      });
+      expect(useAgentStore.getState().tableCapacityStaleByPane["pane-1"]).toBe(false);
+      expect(getLastPaneLoadOutcome("pane-1")?.kind).toBe("ok");
+
+      // 5) Two panes sharing the SAME scopeKey each get their own 1-shot 409 bounded hydration fallback.
+      const sharedScopePane2 = {
+        ...pane1Ctx,
+        pane_id: "pane-2",
+        contract_id: "CON.F.US.MES.H26",
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 12,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx, sharedScopePane2],
+        },
+        contextRevision: 12,
+        indicatorScopeByPane: {
+          "pane-1": "MES|CON.F.US.MES.H26|135m|0",
+          "pane-2": "MES|CON.F.US.MES.H26|135m|0",
+        },
+        indicatorsByPane: {
+          "pane-1": [{ ...initialInd, indicator_id: "tm-shared-1" }],
+          "pane-2": [{ ...initialInd, indicator_id: "tm-shared-2" }],
+        },
+      });
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentMtfTableMock.mockReset();
+      fetchAgentMtfTableMock.mockRejectedValue(new ApiError(409, "Revision mismatch"));
+      fetchAgentIndicatorsMock
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 12,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-3", context_revision: 12, snapshot_order_id: 2 },
+          status_by_indicator_id: { "tm-shared-1": "ok" },
+          indicators: [{ ...initialInd, indicator_id: "tm-shared-1" }],
+        })
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-2",
+          context_revision: 12,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-3", context_revision: 12, snapshot_order_id: 3 },
+          status_by_indicator_id: { "tm-shared-2": "ok" },
+          indicators: [{ ...initialInd, indicator_id: "tm-shared-2" }],
+        });
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-2");
+        await store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-2");
+      });
+      expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(2);
+
+      // 6) Adopting a new boot_id resets indicatorRevisionByPane so Boot A rev 10 -> Boot B rev 1 order 1 -> Boot B rev 1 order 2 succeeds.
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 10,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx],
+        },
+        contextRevision: 10,
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|135m|0" },
+        indicatorsByPane: { "pane-1": [initialInd] },
+      });
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentMtfTableMock.mockReset();
+      const makeBootRevResp = (
+        bootId: string,
+        rev: number,
+        orderId: number,
+        level: number,
+      ): AgentMtfTableResponse => ({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: rev,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: bootId, context_revision: rev, snapshot_order_id: orderId },
+        status_by_indicator_id: { "tm-fence-1": "ok" },
+        tables_by_indicator_id: {
+          "tm-fence-1": [
+            {
+              ...baseTable,
+              rows: [{ ...baseTable.rows[0]!, level }],
+            },
+          ],
+        },
+      });
+      fetchAgentMtfTableMock
+        .mockResolvedValueOnce(makeBootRevResp("boot-a", 10, 1, 5010))
+        .mockResolvedValueOnce(makeBootRevResp("boot-b", 1, 1, 6001))
+        .mockResolvedValueOnce(makeBootRevResp("boot-b", 1, 2, 6002));
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5010);
+      expect(useAgentStore.getState().contextRevision).toBe(10);
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(6001);
+      expect(useAgentStore.getState().contextRevision).toBe(1);
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+      });
+      expect(fetchAgentMtfTableMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ expected_context_revision: 1 }),
+        expect.any(AbortSignal),
+      );
+      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(6002);
+    } finally {
       useChartSettingsStore.getState().reset();
     }
   });

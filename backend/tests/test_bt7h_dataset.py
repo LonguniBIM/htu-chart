@@ -3219,7 +3219,8 @@ async def test_real_history_service_cancellation_and_stop_joins_sqlite_thread(
 
             def _slow_rec_cov(*args: Any, **kwargs: Any) -> Any:
                 nonlocal stall_rec
-                if stall_rec:
+                # Stall only on Step 2 post-REST COMPLETE commit (not Step 0 repair_in_progress).
+                if stall_rec and kwargs.get("status") == "COMPLETE":
                     stall_rec = False
                     cov_entered.set()
                     try:
