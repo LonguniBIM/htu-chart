@@ -675,6 +675,10 @@ class ParquetStore:
                         aborted_flag.append(True)
                     return 0, existing_df.height, None, None, None, eff_root
                 pq.write_table(arrow_table, tmp_path, compression="zstd")
+                if fence_guard is not None and not fence_guard():
+                    if aborted_flag is not None:
+                        aborted_flag.append(True)
+                    return 0, existing_df.height, None, None, None, eff_root
                 _atomic_replace_with_retry(tmp_path, target)
                 if replaced_flag is not None:
                     replaced_flag.append(True)

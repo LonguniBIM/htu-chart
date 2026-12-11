@@ -11462,5 +11462,80 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
       "LIVE",
     );
+
+    // Reconnect barrier keeps DISCONNECTED: missing feed_state and REST snapshots must be rejected
+    // until a complete WS snapshot arrives!
+    useAgentStore.getState().setWsConnectionState("disconnected");
+    useAgentStore.getState().setWsConnectionState("connected");
+    expect(useAgentStore.getState().awaitingCompleteHealthSnapshot).toBe(true);
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "DISCONNECTED",
+    );
+    expect(
+      useAgentStore.getState().applyHealthSnapshot(
+        {
+          type: "feed_status",
+          boot_id: "boot-2",
+          status_seq: 2,
+          hub_connected: true,
+          global_recovery_active: false,
+          contracts: {
+            "CON.F.US.MNQ.Z26": {
+              contract_id: "CON.F.US.MNQ.Z26",
+              live_mode: false,
+              state: "LIVE",
+            },
+          },
+        },
+        "ws",
+      ),
+    ).toBe(false);
+    expect(
+      useAgentStore.getState().applyHealthSnapshot(
+        {
+          boot_id: "boot-2",
+          status_seq: 3,
+          hub_connected: true,
+          global_recovery_active: false,
+          feed_state: "LIVE",
+          contracts: {
+            "CON.F.US.MNQ.Z26": {
+              contract_id: "CON.F.US.MNQ.Z26",
+              live_mode: false,
+              state: "LIVE",
+            },
+          },
+        },
+        "rest",
+      ),
+    ).toBe(false);
+    expect(useAgentStore.getState().awaitingCompleteHealthSnapshot).toBe(true);
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "DISCONNECTED",
+    );
+    expect(
+      useAgentStore.getState().applyHealthSnapshot(
+        {
+          type: "feed_status",
+          boot_id: "boot-2",
+          status_seq: 4,
+          hub_connected: true,
+          global_recovery_active: false,
+          feed_state: "LIVE",
+          contracts: {
+            "CON.F.US.MNQ.Z26": {
+              contract_id: "CON.F.US.MNQ.Z26",
+              live_mode: false,
+              state: "LIVE",
+            },
+          },
+        },
+        "ws",
+      ),
+    ).toBe(true);
+    expect(useAgentStore.getState().awaitingCompleteHealthSnapshot).toBe(false);
+    expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
+      "LIVE",
+    );
   });
 });

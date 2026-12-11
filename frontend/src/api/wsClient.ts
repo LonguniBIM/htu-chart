@@ -123,6 +123,10 @@ export class MarketWsClient {
     return this.globalRecoveryActive;
   }
 
+  isAwaitingInitialSnapshot(): boolean {
+    return this.awaitingCompleteSnapshotAfterConnect;
+  }
+
   getContractsHealth(): Record<string, ContractHealthSnapshot> {
     return { ...this.contractsHealth };
   }
@@ -187,8 +191,14 @@ export class MarketWsClient {
       msg.contracts !== null &&
       typeof msg.contracts === "object" &&
       !Array.isArray(msg.contracts);
+    const hasFeedState =
+      typeof msg.feed_state === "string" && msg.feed_state.trim().length > 0;
     const isComplete =
-      rawBootId !== null && rawSeq !== null && hasBooleanFlags && hasContractsMap;
+      rawBootId !== null &&
+      rawSeq !== null &&
+      hasBooleanFlags &&
+      hasContractsMap &&
+      hasFeedState;
 
     if (
       rawBootId !== null ||
@@ -197,6 +207,9 @@ export class MarketWsClient {
       this.awaitingCompleteSnapshotAfterConnect
     ) {
       if (!isComplete) {
+        return false;
+      }
+      if (this.awaitingCompleteSnapshotAfterConnect && source !== "ws") {
         return false;
       }
     } else {

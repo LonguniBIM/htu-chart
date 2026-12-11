@@ -2956,8 +2956,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         snapshot.contracts !== null &&
         typeof snapshot.contracts === "object" &&
         !Array.isArray(snapshot.contracts);
+      const hasFeedState =
+        typeof snapshot.feed_state === "string" && snapshot.feed_state.trim().length > 0;
       const isComplete =
-        rawBootId !== null && rawSeq !== null && hasBooleanFlags && hasContractsMap;
+        rawBootId !== null &&
+        rawSeq !== null &&
+        hasBooleanFlags &&
+        hasContractsMap &&
+        hasFeedState;
       const cur = get();
 
       if (
@@ -2967,6 +2973,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         cur.awaitingCompleteHealthSnapshot
       ) {
         if (!isComplete) {
+          return false;
+        }
+        if (cur.awaitingCompleteHealthSnapshot && source !== "ws") {
           return false;
         }
       } else {

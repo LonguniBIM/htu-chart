@@ -3466,6 +3466,41 @@ class SqliteStore:
                 ).fetchone()
             return row is not None
 
+    def has_corrupted_coverage_sync(
+        self,
+        *,
+        provider: str = "topstepx",
+        live_mode: bool,
+        contract_id: str,
+        timeframes: Sequence[str] | None = None,
+    ) -> bool:
+        """Return True iff unresolved CORRUPTED or quarantined coverage exists for contract."""
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            cid = contract_id.strip().upper()
+            tf_filter = (
+                {tf.strip().lower() for tf in timeframes if tf and tf.strip()}
+                if timeframes is not None
+                else None
+            )
+            if tf_filter is not None and not tf_filter:
+                return False
+            rows = conn.execute(
+                """
+                SELECT timeframe FROM coverage_intervals
+                WHERE provider = ? AND live_mode = ? AND contract_id = ?
+                  AND (
+                    (status = 'CORRUPTED'
+                     AND COALESCE(repair_reason, '') != 'repair_in_progress')
+                    OR quarantined_count > 0
+                  )
+                """,
+                (provider, int(bool(live_mode)), cid),
+            ).fetchall()
+            if tf_filter is None:
+                return bool(rows)
+            return any(str(row[0]).strip().lower() in tf_filter for row in rows)
+
     async def has_startup_pending_fences(
         self,
         *,

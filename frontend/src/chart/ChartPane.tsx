@@ -4325,7 +4325,14 @@ export function ChartPane({
     }
     const existingBootId =
       typeof wsClient.getActiveBootId === "function" ? wsClient.getActiveBootId() : null;
-    if (existingBootId !== null && typeof wsClient.getContractsHealth === "function") {
+    const awaitingInitial =
+      typeof wsClient.isAwaitingInitialSnapshot === "function" &&
+      wsClient.isAwaitingInitialSnapshot();
+    if (
+      !awaitingInitial &&
+      existingBootId !== null &&
+      typeof wsClient.getContractsHealth === "function"
+    ) {
       const hubConn = wsClient.getHubConnected();
       const globalRec = wsClient.getGlobalRecoveryActive();
       agentStore.applyHealthSnapshot(
@@ -4340,7 +4347,7 @@ export function ChartPane({
         },
         "ws",
       );
-    } else {
+    } else if (!awaitingInitial) {
       agentStore.setLiveFeedState(feedStateRef.current);
     }
     if (typeof wsClient.onFeedStatus !== "function") {

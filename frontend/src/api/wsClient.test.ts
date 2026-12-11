@@ -1098,6 +1098,37 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
       ws2.emitOpen();
       expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("DISCONNECTED");
 
+      // Partial snapshot missing feed_state after reconnect is rejected and keeps DISCONNECTED.
+      ws2.emitMessage({
+        type: "feed_status",
+        boot_id: "boot-B",
+        status_seq: 3,
+        hub_connected: true,
+        global_recovery_active: false,
+        contracts: {},
+      });
+      expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("DISCONNECTED");
+
+      // REST /api/status while awaiting initial WS snapshot MUST NOT clear DISCONNECTED!
+      expect(
+        client.applyRestStatusSnapshot({
+          boot_id: "boot-B",
+          status_seq: 4,
+          hub_connected: true,
+          global_recovery_active: false,
+          feed_state: "LIVE",
+          contracts: {
+            "CON.F.US.MNQ.Z26": {
+              contract_id: "CON.F.US.MNQ.Z26",
+              live_mode: false,
+              state: "LIVE",
+            },
+          },
+        }),
+      ).toBe(false);
+      expect(client.isAwaitingInitialSnapshot()).toBe(true);
+      expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("DISCONNECTED");
+
       // Partial snapshot after reconnect is rejected and keeps DISCONNECTED.
       ws2.emitMessage({
         type: "feed_status",
@@ -1111,7 +1142,7 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
       ws2.emitMessage({
         type: "feed_status",
         boot_id: "boot-B",
-        status_seq: 3,
+        status_seq: 5,
         hub_connected: true,
         global_recovery_active: false,
         feed_state: "LIVE",
@@ -1123,6 +1154,7 @@ describe("MarketWsClient (P1-04, P1-05, P2-003)", () => {
           },
         },
       });
+      expect(client.isAwaitingInitialSnapshot()).toBe(false);
       expect(client.getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe("LIVE");
     } finally {
       vi.useRealTimers();
