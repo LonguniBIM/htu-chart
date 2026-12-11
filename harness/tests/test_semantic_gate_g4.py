@@ -1130,29 +1130,46 @@ def test_v_g4_02_real_observer_unconditional_visibility_unverified_and_loss_isol
 # ===========================================================================
 
 
-def test_v_g4_03_checked_in_policy_is_disabled_and_pinned(tmp_path: Path) -> None:
+def test_v_g4_03_checked_in_policy_is_pinned_and_fail_closed(tmp_path: Path) -> None:
+    # 1. Checked-in policy (OP-G4-REAL Owner-authorized activation) validates cleanly and pins manifest SHA
     policy, policy_sha = sg4.load_g4_policy(CHECKED_IN_G4_POLICY_PATH)
     assert len(policy_sha) == 64
-    assert policy.mode == "disabled"
-    assert policy.outbound_data_policy == "synthetic_only"
+    assert policy.mode == "advisory_with_fallback"
+    assert policy.outbound_data_policy == "redacted_g4_allowed"
     assert policy.synthetic_manifest_sha256 == PINNED_MANIFEST_SHA256
 
     calls = {"count": 0}
 
     def fail_if_called(**_kw: Any) -> sg.ProviderCallOutcome:
         calls["count"] += 1
-        raise AssertionError("Disabled G4.5 policy must never invoke worker or transport.")
+        raise AssertionError("Fail-closed G4.5 path must never invoke worker or transport.")
 
-    summary = sg4.run_g4_observer(
+    # 2. Kill switch on checked-in policy makes 0 provider calls
+    summary_ks = sg4.run_g4_observer(
         repo_root=REPO_ROOT,
         policy_path=CHECKED_IN_G4_POLICY_PATH,
+        rubric_path=RUBRIC_PATH,
+        state_dir=tmp_path / "state",
+        synthetic_case_id="smoke_g4_fix_in_peer",
+        env={"GEMINI_API_KEY": "dummy-key", sg.DISABLE_ENV_VAR: "1"},
+        worker_runner=fail_if_called,
+    )
+    assert summary_ks["status_counts"] == {"SKIPPED_DISABLED": 1}
+
+    # 3. Disabled policy mode makes 0 provider calls
+    disabled_policy_path = _write_json(
+        tmp_path / "disabled-policy.json", _base_policy_dict(mode="disabled")
+    )
+    summary_dis = sg4.run_g4_observer(
+        repo_root=REPO_ROOT,
+        policy_path=disabled_policy_path,
         rubric_path=RUBRIC_PATH,
         state_dir=tmp_path / "state",
         synthetic_case_id="smoke_g4_fix_in_peer",
         env={"GEMINI_API_KEY": "dummy-key"},
         worker_runner=fail_if_called,
     )
-    assert summary["status_counts"] == {"SKIPPED_DISABLED": 1}
+    assert summary_dis["status_counts"] == {"SKIPPED_DISABLED": 1}
     assert calls["count"] == 0
 
 
@@ -1360,7 +1377,7 @@ def test_v_g4_04_phase1_visibility_unverified_and_offline_eval_and_loss_isolatio
     assert g05b_loss["dedup_epochs"] == 1 and g05b_loss["by_reason"] == {"g05b_loss": 1}
     assert g4_loss["dedup_entries"] == 1 and g4_loss["by_reason"] == {"g4_loss": 1}
 
-    # Independent G4 report executes cleanly on checked-in disabled policy
+    # Independent G4 report executes cleanly on checked-in OP-G4-REAL policy
     report = sgr.generate_g4_shadow_report(
         repo_root=REPO_ROOT,
         state_dir=state_dir,
@@ -1368,6 +1385,7 @@ def test_v_g4_04_phase1_visibility_unverified_and_offline_eval_and_loss_isolatio
         g4_eval_path=G4_EVAL_PATH,
     )
     assert report["profile"] == "g4_finding_triage"
-    assert report["g4_mode"] == "disabled"
+    assert report["g4_mode"] == "advisory_with_fallback"
+    assert report["g4_outbound_data_policy"] == "redacted_g4_allowed"
     assert report["g4_verdict"] == "INSUFFICIENT_EVIDENCE"
     assert report["telemetry_loss_g4"]["dedup_entries"] == 1

@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
-  "mode": "disabled",
-  "outbound_data_policy": "synthetic_only",
+  "mode": "advisory_with_fallback",
+  "outbound_data_policy": "redacted_g4_allowed",
   "model": "gemini-decision-1",
   "g4_criteria_version": "1.0.0",
   "projection_version": "1.0.0-structured-only",
