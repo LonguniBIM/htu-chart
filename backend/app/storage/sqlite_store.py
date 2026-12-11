@@ -1893,8 +1893,8 @@ class SqliteStore:
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
         lock_ctx = (
-            self._coordinator.get_quality_lock(key)
-            if status == "CORRUPTED" and not _quality_lock_held and self._coordinator is not None
+            self._coordinator.dataset_quality_lock(key)
+            if not _quality_lock_held and self._coordinator is not None
             else contextlib.nullcontext()
         )
         async with lock_ctx:
@@ -2306,7 +2306,7 @@ class SqliteStore:
     ) -> int:
         """Rule A: Under per-key quality lock, durably commit fenced SQLite CORRUPTED first."""
         quality_lock = (
-            self._coordinator.get_quality_lock(key)
+            self._coordinator.dataset_quality_lock(key)
             if self._coordinator is not None
             else contextlib.nullcontext()
         )
@@ -2350,7 +2350,7 @@ class SqliteStore:
     ) -> int:
         """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality lock."""
         quality_lock = (
-            self._coordinator.get_quality_lock(key)
+            self._coordinator.dataset_quality_lock(key)
             if self._coordinator is not None
             else contextlib.nullcontext()
         )
@@ -2387,7 +2387,7 @@ class SqliteStore:
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
         quality_lock = (
-            self._coordinator.get_quality_lock(key)
+            self._coordinator.dataset_quality_lock(key)
             if self._coordinator is not None
             else contextlib.nullcontext()
         )
@@ -2793,7 +2793,13 @@ class SqliteStore:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """List recent quarantined OHLCV quality issues."""
-        return await asyncio.to_thread(self._list_quality_issues_sync, key, limit)
+        return await run_in_arbiter(
+            self._list_quality_issues_sync,
+            key,
+            limit,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_quality_summary_sync(self) -> dict[str, Any]:
         with self._lock:
@@ -2830,7 +2836,11 @@ class SqliteStore:
 
     async def get_quality_summary(self) -> dict[str, Any]:
         """Return aggregated data quality counters for /api/status."""
-        return await asyncio.to_thread(self._get_quality_summary_sync)
+        return await run_in_arbiter(
+            self._get_quality_summary_sync,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _get_watermark_sync(self, key: StorageDatasetKey) -> FeedWatermark | None:
         with self._lock:
@@ -2857,7 +2867,12 @@ class SqliteStore:
 
     async def get_watermark(self, key: StorageDatasetKey) -> FeedWatermark | None:
         """Return the persistent closed-bar watermark for a dataset key, or None."""
-        return await asyncio.to_thread(self._get_watermark_sync, key)
+        return await run_in_arbiter(
+            self._get_watermark_sync,
+            key,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_watermark_sync(
         self,
@@ -5581,7 +5596,12 @@ class SqliteStore:
 
     async def list_agent_indicators(self, workspace_id: str) -> list[dict[str, Any]]:
         """List persisted active Agent indicators for a workspace."""
-        return await asyncio.to_thread(self._list_agent_indicators_sync, workspace_id)
+        return await run_in_arbiter(
+            self._list_agent_indicators_sync,
+            workspace_id,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
+        )
 
     def _upsert_agent_indicator_sync(
         self, workspace_id: str, pane_id: str, record: Mapping[str, Any]
@@ -5660,8 +5680,13 @@ class SqliteStore:
         self, workspace_id: str, pane_id: str, record: Mapping[str, Any]
     ) -> None:
         """Persist or update an active Agent indicator for a workspace pane."""
-        await asyncio.to_thread(
-            self._upsert_agent_indicator_sync, workspace_id, pane_id, record
+        await run_in_arbiter(
+            self._upsert_agent_indicator_sync,
+            workspace_id,
+            pane_id,
+            record,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
         )
 
     def _delete_agent_indicator_sync(
@@ -5686,8 +5711,13 @@ class SqliteStore:
         self, workspace_id: str, pane_id: str, indicator_id: str
     ) -> bool:
         """Remove a persisted Agent indicator for a workspace pane."""
-        return await asyncio.to_thread(
-            self._delete_agent_indicator_sync, workspace_id, pane_id, indicator_id
+        return await run_in_arbiter(
+            self._delete_agent_indicator_sync,
+            workspace_id,
+            pane_id,
+            indicator_id,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P1,
         )
 
     _BT7H_EVENT_SELECT = """

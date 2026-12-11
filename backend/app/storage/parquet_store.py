@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -392,6 +393,8 @@ class ParquetStore:
         key: StorageDatasetKey,
         valid_bars: list[OHLCVBar],
         root_symbol: str | None,
+        *,
+        replaced_flag: list[bool] | None = None,
     ) -> tuple[int, int | None, int | None, int | None, str | None]:
         written_rows, min_t, max_t, last_closed, eff_root, _ = self._upsert_locked_sync(
             target,
@@ -399,6 +402,7 @@ class ParquetStore:
             valid_bars,
             root_symbol,
             preserve_existing_closed=False,
+            replaced_flag=replaced_flag,
         )
         return written_rows, min_t, max_t, last_closed, eff_root
 
@@ -410,6 +414,7 @@ class ParquetStore:
         root_symbol: str | None = None,
         now_utc: int | None = None,
         preserve_existing_closed: bool = False,
+        _quality_lock_held: bool = False,
     ) -> UpsertResult:
         """Validate, merge with provisional-bar precedence, and atomically persist bars."""
         normalize_timeframe(key.timeframe)
@@ -445,7 +450,7 @@ class ParquetStore:
 
         async def _work() -> tuple[int, int | None, int | None, int | None, tuple[int, ...]]:
             coord = self._coordinator
-            replaced_ok = False
+            replaced_flag: list[bool] = []
             if coord is not None:
                 coord.begin_write(key, min_ts=min_touched_ts)
             try:
@@ -464,6 +469,7 @@ class ParquetStore:
                         valid_bars,
                         root_symbol,
                         preserve_existing_closed=True,
+                        replaced_flag=replaced_flag,
                         arbiter=self._arbiter,
                         op_default_class=PriorityClass.P0,
                     )
@@ -474,16 +480,16 @@ class ParquetStore:
                         key,
                         valid_bars,
                         root_symbol,
+                        replaced_flag=replaced_flag,
                         arbiter=self._arbiter,
                         op_default_class=PriorityClass.P0,
                     )
                     preserved = ()
-                replaced_ok = bool(valid_bars)
             finally:
                 if coord is not None:
                     coord.end_write(
                         key,
-                        committed=replaced_ok,
+                        committed=bool(replaced_flag),
                         min_ts=min_touched_ts,
                     )
             if self._sqlite_store is not None and (valid_bars or target.exists()):
@@ -498,7 +504,15 @@ class ParquetStore:
                 )
             return written_rows, min_t, max_t, last_closed, preserved
 
-        written_rows, min_t, max_t, last_closed, preserved = await self._run_locked(key, _work)
+        quality_lock = (
+            self._coordinator.dataset_quality_lock(key)
+            if not _quality_lock_held and self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        async with quality_lock:
+            written_rows, min_t, max_t, last_closed, preserved = await self._run_locked(
+                key, _work
+            )
 
         return UpsertResult(
             key=key,
@@ -549,23 +563,19 @@ class ParquetStore:
         include_provisional: bool = False,
         limit: int | None = None,
     ) -> list[OHLCVBar]:
-        """Read cached bars under dataset lock, excluding provisional bars by default."""
+        """Read cached bars under worker thread lock without holding async lock while queued."""
         target = self.resolve_path(key)
-
-        async def _work() -> list[OHLCVBar]:
-            return await run_in_arbiter(
-                self._read_bars_sync,
-                target,
-                key,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                include_provisional=include_provisional,
-                limit=limit,
-                arbiter=self._arbiter,
-                op_default_class=PriorityClass.P0,
-            )
-
-        return await self._run_locked(key, _work, shield_cancellation=False)
+        return await run_in_arbiter(
+            self._read_bars_sync,
+            target,
+            key,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            include_provisional=include_provisional,
+            limit=limit,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     def _resample_sync(
         self,
@@ -703,25 +713,21 @@ class ParquetStore:
         validate_root_symbol(source_key.contract_id, root_symbol)
         target = self.resolve_path(source_key)
         eff_now = now_utc if now_utc is not None else int(datetime.now(UTC).timestamp())
-
-        async def _work() -> ResampleResult:
-            return await run_in_arbiter(
-                self._resample_sync,
-                target,
-                source_key,
-                target_tf,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                include_provisional=include_provisional,
-                now_utc=eff_now,
-                root_symbol=root_symbol,
-                holiday_overrides=holiday_overrides,
-                limit=limit,
-                arbiter=self._arbiter,
-                op_default_class=PriorityClass.P0,
-            )
-
-        return await self._run_locked(source_key, _work, shield_cancellation=False)
+        return await run_in_arbiter(
+            self._resample_sync,
+            target,
+            source_key,
+            target_tf,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            include_provisional=include_provisional,
+            now_utc=eff_now,
+            root_symbol=root_symbol,
+            holiday_overrides=holiday_overrides,
+            limit=limit,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     async def resample(
         self,

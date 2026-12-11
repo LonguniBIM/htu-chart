@@ -553,51 +553,102 @@ def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
         await asyncio.gather(*lower_tasks, *q_p3_tasks, return_exceptions=True)
 
         # 4. Continuous P0 backlog + 3:1 anti-starvation yield + P1 timeout -> ExecutorOverloadError
-        hold_p0 = threading.Event()
-        release_one_p0 = threading.Semaphore(0)
-        p0_entered = threading.Semaphore(0)
-        order: list[str] = []
+        # Occupy ALL W=8 threads (7 P0 + 1 P2), queue 2 P1 + 5 P0, release slots one-by-one.
+        slot_evs = [threading.Event() for _ in range(7)]
+        p2_slot_ev = threading.Event()
+        init_entered = threading.Semaphore(0)
+        dispatch_order: list[str] = []
+        dispatch_lock = threading.Lock()
+        queued_events = {
+            name: threading.Event()
+            for name in (
+                "p1-first",
+                "p0-q-0",
+                "p0-q-1",
+                "p0-q-2",
+                "p1-second",
+                "p0-q-3",
+                "p0-q-4",
+            )
+        }
+        q_step_evs = [threading.Event() for _ in range(5)]
 
-        def _p0_worker(idx: int) -> str:
-            p0_entered.release()
-            hold_p0.wait(timeout=3.0)
-            order.append(f"p0-{idx}")
+        def _p0_hold(idx: int) -> str:
+            init_entered.release()
+            slot_evs[idx].wait(timeout=4.0)
             return f"p0-{idx}"
 
-        def _p1_worker() -> str:
-            order.append("p1")
-            return "p1"
+        def _p2_hold() -> str:
+            init_entered.release()
+            p2_slot_ev.wait(timeout=4.0)
+            return "p2-hold"
+
+        def _record_dispatch(name: str, hold_ev: threading.Event | None = None) -> str:
+            with dispatch_lock:
+                dispatch_order.append(name)
+            queued_events[name].set()
+            if hold_ev is not None:
+                hold_ev.wait(timeout=4.0)
+            return name
 
         arb_anti = SharedExecutorArbiter(pool_size=8, interactive_wait_timeout_sec=5.0)
-        # Fill all P0_max = 7 slots
         initial_p0 = [
-            asyncio.create_task(arb_anti.run(_p0_worker, i, priority_class=PriorityClass.P0))
+            asyncio.create_task(arb_anti.run(_p0_hold, i, priority_class=PriorityClass.P0))
             for i in range(7)
         ]
-        for _ in range(7):
-            await asyncio.to_thread(p0_entered.acquire, timeout=2.0)
-
-        # Queue 5 more P0 and 1 P1
-        def _step_p0(idx: int) -> str:
-            release_one_p0.acquire(timeout=3.0)
-            order.append(f"p0-q-{idx}")
-            return f"p0-q-{idx}"
+        initial_p2 = asyncio.create_task(arb_anti.run(_p2_hold, priority_class=PriorityClass.P2))
+        for _ in range(8):
+            await asyncio.to_thread(init_entered.acquire, timeout=2.0)
 
         queued_p0 = [
-            asyncio.create_task(arb_anti.run(_step_p0, i, priority_class=PriorityClass.P0))
+            asyncio.create_task(
+                arb_anti.run(
+                    _record_dispatch, f"p0-q-{i}", q_step_evs[i], priority_class=PriorityClass.P0
+                )
+            )
             for i in range(5)
         ]
-        queued_p1 = asyncio.create_task(arb_anti.run(_p1_worker, priority_class=PriorityClass.P1))
+        queued_p1_first = asyncio.create_task(
+            arb_anti.run(_record_dispatch, "p1-first", None, priority_class=PriorityClass.P1)
+        )
+        queued_p1_second = asyncio.create_task(
+            arb_anti.run(_record_dispatch, "p1-second", None, priority_class=PriorityClass.P1)
+        )
         await asyncio.sleep(0.02)
-        # Release all initial P0 -> 3 queued P0 dispatch, then 4th release yields to P1!
-        hold_p0.set()
-        for _ in range(5):
-            release_one_p0.release()
-        await asyncio.gather(*initial_p0, *queued_p0, queued_p1)
-        # Verify P1 ran before all 5 queued P0 finished (anti-starvation 3:1)
-        p1_idx = order.index("p1")
-        p0_q_indices = [order.index(f"p0-q-{i}") for i in range(5)]
-        assert p1_idx < max(p0_q_indices)
+
+        # Release slot 0 -> p1-first drains (resets P0 streak=0), then p0-q-0 takes slot 0.
+        slot_evs[0].set()
+        await asyncio.to_thread(queued_events["p1-first"].wait, 2.0)
+        await queued_p1_first
+        await asyncio.to_thread(queued_events["p0-q-0"].wait, 2.0)
+
+        # Release slots 1 & 2 -> p0-q-1 and p0-q-2 dispatch (P0 streak reaches 3).
+        slot_evs[1].set()
+        await asyncio.to_thread(queued_events["p0-q-1"].wait, 2.0)
+        slot_evs[2].set()
+        await asyncio.to_thread(queued_events["p0-q-2"].wait, 2.0)
+
+        # Release slot 3 -> 3:1 anti-starvation MUST dispatch p1-second BEFORE p0-q-3!
+        slot_evs[3].set()
+        await asyncio.to_thread(queued_events["p1-second"].wait, 2.0)
+        await queued_p1_second
+
+        # Release remaining P0 / queued P0 / P2 slots.
+        for ev in slot_evs[4:]:
+            ev.set()
+        for ev in q_step_evs:
+            ev.set()
+        p2_slot_ev.set()
+        await asyncio.gather(*initial_p0, initial_p2, *queued_p0)
+        assert dispatch_order == [
+            "p1-first",
+            "p0-q-0",
+            "p0-q-1",
+            "p0-q-2",
+            "p1-second",
+            "p0-q-3",
+            "p0-q-4",
+        ]
 
         # P1 timeout under blocked P0 saturation
         block_all = threading.Event()
@@ -2436,3 +2487,136 @@ def test_forming_indicators_single_flight_and_replay_ignores_forming_rev(tmp_pat
         asyncio.run(_run())
     finally:
         sqlite.close()
+
+
+def test_queued_p3_read_does_not_block_p0_write_on_same_key(tmp_path: Path) -> None:
+    """Contract: Queued P3 read_bars does not hold dataset lock or block P0 upsert_bars."""
+    mod = _import_arbiter_module()
+    PriorityClass = mod.PriorityClass
+    with_offload_class = mod.with_offload_class
+    SharedExecutorArbiter = mod._SharedExecutorArbiter
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    arbiter = SharedExecutorArbiter(pool_size=8)
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator, arbiter=arbiter)
+    sqlite.initialize()
+    parquet = ParquetStore(
+        tmp_path, sqlite_store=sqlite, coordinator=coordinator, arbiter=arbiter
+    )
+    t0 = _et_ts(2026, 11, 12, 9, 30, 0)
+    cid = "CON.F.US.MES.Z26"
+    key = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    async def _run() -> None:
+        bar1 = OHLCVBar(t0, 5000.0, 5002.0, 4999.0, 5001.0, 10.0, True)
+        bar2 = OHLCVBar(t0 + 900, 5010.0, 5012.0, 5009.0, 5011.0, 20.0, True)
+        await parquet.upsert_bars(key, [bar1], root_symbol="MES", now_utc=t0 + 1800)
+
+        # Saturate P3_max slot so subsequent P3 read_bars stays queued in arbiter.
+        hold_p3 = threading.Event()
+        p3_started = threading.Event()
+
+        def _hold_p3() -> None:
+            p3_started.set()
+            hold_p3.wait(timeout=3.0)
+
+        p3_cap = arbiter.slot_caps[PriorityClass.P3]
+        p3_blockers = [
+            asyncio.create_task(arbiter.run(_hold_p3, priority_class=PriorityClass.P3))
+            for _ in range(p3_cap)
+        ]
+        await asyncio.to_thread(p3_started.wait, 2.0)
+
+        with with_offload_class(PriorityClass.P3):
+            queued_p3_read = asyncio.create_task(parquet.read_bars(key))
+        await asyncio.sleep(0.02)
+        assert not queued_p3_read.done()
+
+        # P0 write on the SAME key MUST complete without waiting on queued P3 read!
+        await asyncio.wait_for(
+            parquet.upsert_bars(key, [bar2], root_symbol="MES", now_utc=t0 + 1800),
+            timeout=1.5,
+        )
+        assert not queued_p3_read.done()
+
+        hold_p3.set()
+        await asyncio.gather(*p3_blockers)
+        bars_read = await queued_p3_read
+        assert [b.time for b in bars_read] == [t0, t0 + 900]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_parquet_preserve_existing_closed_noop_does_not_bump_version(tmp_path: Path) -> None:
+    """Contract: preserve_existing_closed no-op passes committed=False without bumping version."""
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+    t0 = _et_ts(2026, 11, 12, 9, 30, 0)
+    cid = "CON.F.US.MES.Z26"
+    key = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    async def _run() -> None:
+        bar1 = OHLCVBar(t0, 5000.0, 5002.0, 4999.0, 5001.0, 10.0, True)
+        await parquet.upsert_bars(key, [bar1], root_symbol="MES", now_utc=t0 + 1800)
+        v1 = coordinator.get_tracker(key).version
+        assert v1 == 1
+
+        # Re-upserting identical closed timestamp with preserve_existing_closed=True is a no-op.
+        noop_res = await parquet.upsert_bars(
+            key,
+            [OHLCVBar(t0, 4900.0, 4905.0, 4895.0, 4901.0, 99.0, True)],
+            root_symbol="MES",
+            now_utc=t0 + 1800,
+            preserve_existing_closed=True,
+        )
+        assert noop_res.preserved_existing_closed_times == (t0,)
+        assert coordinator.get_tracker(key).version == v1
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_market_route_executor_overload_returns_503(tmp_path: Path) -> None:
+    """Contract: ExecutorOverloadError on /api/bars returns HTTP 503 via app handler."""
+    mod = _import_arbiter_module()
+    ExecutorOverloadError = mod.ExecutorOverloadError
+    t_now = _et_ts(2026, 11, 12, 10, 0, 0)
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    cid = "CON.F.US.MES.Z26"
+
+    with TestClient(app) as client:
+        _login_client(client)
+        parquet: ParquetStore = app.state.parquet_store
+        sqlite: SqliteStore = app.state.sqlite_store
+        key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+        bars_15m = _seed_closed_bars(t_now - 10 * 900, 900, 10)
+        asyncio.run(parquet.upsert_bars(key_15m, bars_15m, root_symbol="MES", now_utc=t_now))
+        asyncio.run(
+            sqlite.record_coverage(
+                key_15m,
+                bars_15m[0].time,
+                bars_15m[-1].time + 900,
+                status="COMPLETE",
+                heal_existing=True,
+            )
+        )
+
+        async def _raise_overload(*_args: Any, **_kwargs: Any) -> list[OHLCVBar]:
+            raise ExecutorOverloadError("simulated P2 overload")
+
+        parquet.read_bars = _raise_overload
+        resp = client.get(
+            f"/api/bars?contract_id={cid}&timeframe=15m"
+            f"&start_time={bars_15m[0].time}&end_time={bars_15m[-1].time}",
+            headers={"Host": "127.0.0.1:8000"},
+        )
+        assert resp.status_code == 503

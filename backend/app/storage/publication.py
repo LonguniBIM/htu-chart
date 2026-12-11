@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
+import contextvars
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 
 from app.engine.instruments import StorageDatasetKey
 
 ScopedStamp = tuple[tuple[StorageDatasetKey, int], ...]
+_HELD_QUALITY_LOCKS: contextvars.ContextVar[frozenset[StorageDatasetKey]] = (
+    contextvars.ContextVar("_held_quality_locks", default=frozenset())
+)
 
 
 class PairedRepairAbortedError(RuntimeError):
@@ -97,6 +102,21 @@ class _StoragePublicationCoordinator:
                 lock = asyncio.Lock()
                 self._dataset_quality_locks[key] = lock
             return lock
+
+    @contextlib.asynccontextmanager
+    async def dataset_quality_lock(self, key: StorageDatasetKey) -> AsyncIterator[None]:
+        """Acquire outer per-dataset quality/repair lock reentrantly per async context."""
+        held = _HELD_QUALITY_LOCKS.get()
+        if key in held:
+            yield
+            return
+        lock = self.get_quality_lock(key)
+        async with lock:
+            token = _HELD_QUALITY_LOCKS.set(held | {key})
+            try:
+                yield
+            finally:
+                _HELD_QUALITY_LOCKS.reset(token)
 
     def get_quality_thread_lock(self, key: StorageDatasetKey) -> threading.Lock:
         """Return outer per-dataset logical quality/repair threading lock (Lock Level 1)."""

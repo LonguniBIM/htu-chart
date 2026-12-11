@@ -54,6 +54,7 @@ from app.services.live_feed_service import LiveFeedService
 from app.services.research_service import ResearchStatusService
 from app.services.ws_broadcaster import WsBroadcaster
 from app.storage.executor_arbiter import (
+    ExecutorOverloadError,
     _SharedExecutorArbiter,
     compute_default_executor_size,
 )
@@ -429,6 +430,15 @@ def create_app(
     )
     application.state.settings = resolved_settings
     application.add_middleware(HostOriginMiddleware, settings=resolved_settings)
+
+    @application.exception_handler(ExecutorOverloadError)
+    async def _executor_overload_exception_handler(
+        _request: Request, exc: ExecutorOverloadError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": str(exc)},
+        )
 
     @application.exception_handler(RequestValidationError)
     async def _validation_exception_handler(

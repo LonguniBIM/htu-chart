@@ -5213,6 +5213,13 @@ class ChartContextService:
                         now_utc=now_utc,
                     ):
                         _add_key(k, c)
+                    if not tables_only:
+                        _add_pane_keys(cid)
+                        for src_tf in ("15m", "5m", "1m"):
+                            _add_key(
+                                StorageDatasetKey("topstepx", live_mode, cid, src_tf),
+                                replay_cutoff_utc,
+                            )
                 elif isinstance(rule, TrendMagicDetectionRule):
                     if not tables_only:
                         _add_pane_keys(cid)

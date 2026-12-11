@@ -56,6 +56,7 @@ import {
   MTF_FORMING_TICK_MIN_INTERVAL_MS,
   filterAgentOutputsByReplayCursor,
   getAgentOutputsMaxTime,
+  getLastPaneLoadOutcome,
   getPaneMtfDemandGen,
   isBt7hActiveIndicator,
   mergeCapabilityOnlyIndicators,
@@ -11094,6 +11095,85 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       });
       expect(useAgentStore.getState().tableCapacityStaleByPane["pane-1"]).toBe(false);
       expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      // 4) Stale-revision 503 on loadPaneIndicators does not set tableCapacityStaleByPane or overwrite lastPaneLoadOutcome.
+      let rejectStaleFull503!: (err: unknown) => void;
+      fetchAgentIndicatorsMock.mockImplementationOnce(
+        () =>
+          new Promise((_res, rej) => {
+            rejectStaleFull503 = rej;
+          }),
+      );
+      let staleFullPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        staleFullPromise = useAgentStore.getState().loadPaneIndicators("pane-1", { forceReload: true });
+      });
+      await act(async () => {
+        useAgentStore.setState({ contextRevision: 12 });
+        rejectStaleFull503(new ApiError(503, "Stale revision overload"));
+        const out = await staleFullPromise;
+        expect(out).toBeNull();
+      });
+      expect(useAgentStore.getState().tableCapacityStaleByPane["pane-1"]).toBe(false);
+      expect(getLastPaneLoadOutcome("pane-1")?.kind).toBe("ok");
+
+      // 5) Two panes sharing the SAME scopeKey each get their own 1-shot 409 bounded hydration fallback.
+      const sharedScopePane2 = {
+        ...pane1Ctx,
+        pane_id: "pane-2",
+        contract_id: "CON.F.US.MES.H26",
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 12,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx, sharedScopePane2],
+        },
+        contextRevision: 12,
+        indicatorScopeByPane: {
+          "pane-1": "MES|CON.F.US.MES.H26|135m|0",
+          "pane-2": "MES|CON.F.US.MES.H26|135m|0",
+        },
+        indicatorsByPane: {
+          "pane-1": [{ ...initialInd, indicator_id: "tm-shared-1" }],
+          "pane-2": [{ ...initialInd, indicator_id: "tm-shared-2" }],
+        },
+      });
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentMtfTableMock.mockReset();
+      fetchAgentMtfTableMock.mockRejectedValue(new ApiError(409, "Revision mismatch"));
+      fetchAgentIndicatorsMock
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-1",
+          context_revision: 12,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-3", context_revision: 12, snapshot_order_id: 2 },
+          status_by_indicator_id: { "tm-shared-1": "ok" },
+          indicators: [{ ...initialInd, indicator_id: "tm-shared-1" }],
+        })
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-2",
+          context_revision: 12,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-3", context_revision: 12, snapshot_order_id: 3 },
+          status_by_indicator_id: { "tm-shared-2": "ok" },
+          indicators: [{ ...initialInd, indicator_id: "tm-shared-2" }],
+        });
+
+      await act(async () => {
+        await store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-2");
+        await store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-2");
+      });
+      expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(2);
     } finally {
       useChartSettingsStore.getState().reset();
     }

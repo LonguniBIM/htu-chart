@@ -5293,12 +5293,24 @@ class LiveFeedService:
                 continue
             live_gen = self._generation
             with self._forming_lock:
+                open_before = {
+                    tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+                    for tf_name in self._aggregator.timeframes
+                    if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
+                    is not None
+                }
                 flushed = self._aggregator.flush_closed_bars(
                     now_utc=max(0, now_ts - self._bar_close_flush_grace_sec),
                     contract_id=cid,
                     live_mode=c_state.live_mode,
                 )
-                if flushed:
+                open_after = {
+                    tf_name: (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+                    for tf_name in self._aggregator.timeframes
+                    if (bar := self._aggregator.get_open_bar(cid, c_state.live_mode, tf_name))
+                    is not None
+                }
+                if flushed or open_after != open_before:
                     k_rev = (cid.strip().upper(), bool(c_state.live_mode))
                     self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
             self._handle_discarded_incomplete_bars(

@@ -419,10 +419,12 @@ class HistoryBackfillService:
         with self._rest.redaction_scope() as redaction_scope:
             for r_start, r_end in missing_closed:
                 _check_backfill_stop(stop_event)
-                # Step 0 (Rule B): claim durable repair fence BEFORE REST fetch.
+                # Step 0 (Rule B): claim durable repair fence BEFORE REST fetch,
+                # aligned to valid_window_start so no bar before fence_start is written.
+                fence_start = min(r_start, bucket_open_utc(r_start, source_tf))
                 fence_seq = await _await_thread_joined(
-                    lambda r_s=r_start, r_e=r_end: self._sqlite.begin_paired_repair(
-                        source_key, r_s, r_e
+                    lambda f_s=fence_start, r_e=r_end: self._sqlite.begin_paired_repair(
+                        source_key, f_s, r_e
                     )
                 )
                 page_res = await self._rest.retrieve_bars_paginated(
@@ -467,7 +469,7 @@ class HistoryBackfillService:
                         )
 
                     def _run_quarantine(
-                        r_s: int = r_start,
+                        f_s: int = fence_start,
                         r_e: int = r_end,
                         qc: int = q_count,
                         pr: Any = page_res,
@@ -476,7 +478,7 @@ class HistoryBackfillService:
                     ) -> Any:
                         return self._sqlite.commit_quarantine_rule_a(
                             source_key,
-                            r_s,
+                            f_s,
                             r_e,
                             quarantined_count=qc,
                             truncated=pr.truncated,
@@ -509,11 +511,11 @@ class HistoryBackfillService:
                         )
                         if (
                             earliest_valid_ts is not None
-                            and r_start < earliest_valid_ts < r_end
+                            and fence_start < earliest_valid_ts < r_end
                             and not page_res.provider_gap
                         ):
                             def _commit_partial(
-                                r_s: int = r_start,
+                                f_s: int = fence_start,
                                 r_e: int = r_end,
                                 seq: int = fence_seq,
                                 pw: Any = _repair_write,
@@ -521,7 +523,7 @@ class HistoryBackfillService:
                             ) -> Any:
                                 return self._sqlite.commit_paired_repair(
                                     source_key,
-                                    r_s,
+                                    f_s,
                                     r_e,
                                     fence_seq=seq,
                                     parquet_write=pw,
@@ -531,7 +533,7 @@ class HistoryBackfillService:
                             await _await_thread_joined(_commit_partial)
                         else:
                             def _commit_truncated(
-                                r_s: int = r_start,
+                                f_s: int = fence_start,
                                 r_e: int = r_end,
                                 seq: int = fence_seq,
                                 pw: Any = _repair_write,
@@ -539,7 +541,7 @@ class HistoryBackfillService:
                             ) -> Any:
                                 return self._sqlite.commit_paired_repair(
                                     source_key,
-                                    r_s,
+                                    f_s,
                                     r_e,
                                     fence_seq=seq,
                                     parquet_write=pw,
@@ -551,10 +553,10 @@ class HistoryBackfillService:
                             await _await_thread_joined(_commit_truncated)
                     elif page_res.provider_gap:
                         await _await_thread_joined(
-                            lambda r_s=r_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
+                            lambda f_s=fence_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
                                 self._sqlite.commit_paired_repair(
                                     source_key,
-                                    r_s,
+                                    f_s,
                                     r_e,
                                     fence_seq=seq,
                                     parquet_write=pw,
@@ -577,31 +579,40 @@ class HistoryBackfillService:
                         )
                         if not has_in_range_bar and expects_in_range_bar:
                             any_provider_gap = True
-                            await _await_thread_joined(
-                                lambda r_s=r_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
-                                    self._sqlite.commit_paired_repair(
-                                        source_key,
-                                        r_s,
-                                        r_e,
-                                        fence_seq=seq,
-                                        parquet_write=pw,
-                                        terminal_status="PROVIDER_GAP",
-                                        provider_gap=True,
-                                    )
+
+                            def _commit_gap(
+                                f_s: int = fence_start,
+                                r_e: int = r_end,
+                                seq: int = fence_seq,
+                                pw: Any = _repair_write,
+                            ) -> Any:
+                                return self._sqlite.commit_paired_repair(
+                                    source_key,
+                                    f_s,
+                                    r_e,
+                                    fence_seq=seq,
+                                    parquet_write=pw,
+                                    terminal_status="PROVIDER_GAP",
+                                    provider_gap=True,
                                 )
-                            )
+
+                            await _await_thread_joined(_commit_gap)
                         else:
-                            await _await_thread_joined(
-                                lambda r_s=r_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
-                                    self._sqlite.commit_paired_repair(
-                                        source_key,
-                                        r_s,
-                                        r_e,
-                                        fence_seq=seq,
-                                        parquet_write=pw,
-                                    )
+                            def _commit_complete(
+                                f_s: int = fence_start,
+                                r_e: int = r_end,
+                                seq: int = fence_seq,
+                                pw: Any = _repair_write,
+                            ) -> Any:
+                                return self._sqlite.commit_paired_repair(
+                                    source_key,
+                                    f_s,
+                                    r_e,
+                                    fence_seq=seq,
+                                    parquet_write=pw,
                                 )
-                            )
+
+                            await _await_thread_joined(_commit_complete)
 
             tail_truncated = False
             tail_provider_gap = False

@@ -1455,6 +1455,10 @@ const paneIndicatorsControllers = new Map<string, AbortController>();
 const paneIndicatorsInFlight = new Map<string, Promise<AgentActiveIndicator[] | null>>();
 const paneIndicatorsPendingReload = new Set<string>();
 const lastPaneLoadOutcome = new Map<string, PaneLoadOutcome>();
+
+export function getLastPaneLoadOutcome(paneId: string): PaneLoadOutcome | undefined {
+  return lastPaneLoadOutcome.get(paneId);
+}
 const paneHydrationRetryTimers = new Map<string, () => void>();
 const needsPostSyncHydration = new Set<string>();
 const removeControllersByPane = new Map<string, Map<string, AbortController>>();
@@ -3710,6 +3714,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           );
           const requestDispatchSeq = nextTableDispatchSeq(paneId);
           const requestGlobalDispatchSeq = ++globalTableDispatchSeq;
+          const dispatchBootId = activeTableServerBootId;
+          const dispatchRevision = Math.max(
+            get().contextRevision,
+            indicatorRevisionByPane.get(paneId) ?? 0,
+          );
 
           try {
             const showClosedBt7h = get().showClosedBt7h;
@@ -3986,25 +3995,39 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             }
             paneIndicatorsPendingReload.delete(paneId);
             const curStateAfterErr = get();
+            const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(paneId) ?? 0;
+            const currentRevision = Math.max(
+              curStateAfterErr.contextRevision,
+              indicatorRevisionByPane.get(paneId) ?? 0,
+            );
+            const bootChanged =
+              activeTableServerBootId !== dispatchBootId &&
+              (dispatchBootId !== null || activeTableServerBootId !== null);
+            const currentScopeKeyAfterErr = paneTrackMeta.get(paneId)?.scopeKey;
+            if (
+              bootChanged ||
+              currentRevision !== dispatchRevision ||
+              requestDispatchSeq < prevAppliedSeq ||
+              (paneScopeGen.get(paneId) ?? 0) !== capturedGen ||
+              (curStateAfterErr.hydrationGenByPane[paneId] ?? 0) !== capturedHydrationGen ||
+              (capturedHydrationScopeKey !== undefined &&
+                curStateAfterErr.hydrationByPane[paneId]?.scopeKey !==
+                  capturedHydrationScopeKey) ||
+              (currentScopeKeyAfterErr !== undefined &&
+                capturedScopeKey !== undefined &&
+                currentScopeKeyAfterErr !== capturedScopeKey) ||
+              !isPaneScopeReady()
+            ) {
+              return null;
+            }
             const status = err instanceof ApiError ? err.status : null;
             if (status === 503) {
-              const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(paneId) ?? 0;
-              if (
-                requestDispatchSeq >= prevAppliedSeq &&
-                (paneScopeGen.get(paneId) ?? 0) === capturedGen &&
-                (curStateAfterErr.hydrationGenByPane[paneId] ?? 0) === capturedHydrationGen &&
-                (capturedHydrationScopeKey === undefined ||
-                  curStateAfterErr.hydrationByPane[paneId]?.scopeKey ===
-                    capturedHydrationScopeKey) &&
-                isPaneScopeReady()
-              ) {
-                set((state) => ({
-                  tableCapacityStaleByPane: {
-                    ...state.tableCapacityStaleByPane,
-                    [paneId]: true,
-                  },
-                }));
-              }
+              set((state) => ({
+                tableCapacityStaleByPane: {
+                  ...state.tableCapacityStaleByPane,
+                  [paneId]: true,
+                },
+              }));
             }
             const message = err instanceof Error ? err.message : "Failed to load pane indicators";
             lastPaneLoadOutcome.set(paneId, { kind: "http_error", status, message });
@@ -4075,7 +4098,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
       const triggerBoundedHydrationFallback = (rev: number): Promise<AgentActiveIndicator[] | null> | null => {
         const fallbackScope = iterScopeKey ?? paneId;
-        const fallbackKey = `${fallbackScope}|${rev}`;
+        const fallbackKey = `${paneId}|${fallbackScope}|${rev}`;
         if (paneHydrationFallbackUsedKeys.has(fallbackKey)) {
           return null;
         }

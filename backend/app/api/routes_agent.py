@@ -80,6 +80,9 @@ async def _await_with_disconnect_watch[T](
             watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await watch_task
+        if not work_task.done():
+            work_task.cancel()
+            await asyncio.gather(work_task, return_exceptions=True)
 
 
 class ContextUpdateRequest(BaseModel):
