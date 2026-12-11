@@ -379,6 +379,7 @@ class LiveFeedService:
         self._parquet_mutations_blocked = False
         self._dirty_startup_active = False
         self._global_recovery_active = False
+        self._global_recovery_exec = False
         self._forming_lock = threading.Lock()
         self._forming_revs: dict[tuple[str, bool], int] = {}
         if aggregator is None:
@@ -843,6 +844,8 @@ class LiveFeedService:
             return self._feed_state
         prev_state = self._feed_state
         states = {c.state for c in self._contracts.values()}
+        if "RECOVERING" not in states and not self._global_recovery_exec:
+            self._global_recovery_active = False
         if self._global_recovery_active or "RECOVERING" in states:
             self._feed_state = "RECOVERING"
         elif "DISCONNECTED" in states and not self._hub.is_connected:
@@ -1418,6 +1421,10 @@ class LiveFeedService:
         parquet_set = set(parquet_keys)
         for pkey in parquet_keys:
             streams.setdefault(pkey, infer_root_symbol(pkey.contract_id))
+        reconcilable_tfs: set[str] = set(self._recovery_timeframes) | (
+            {"15m"} if self._scanner_enabled else set()
+        )
+        journal_keys: set[StorageDatasetKey] = set()
         for entry in entries.values():
             with contextlib.suppress(ValueError):
                 jkey = StorageDatasetKey(
@@ -1426,6 +1433,7 @@ class LiveFeedService:
                     str(entry["contract_id"]),
                     str(entry["timeframe"]),
                 )
+                journal_keys.add(jkey)
                 streams.setdefault(
                     jkey,
                     entry.get("root_symbol") or infer_root_symbol(jkey.contract_id),
@@ -1441,6 +1449,11 @@ class LiveFeedService:
                             tf,
                         )
                         streams.setdefault(rkey, c_state.root_symbol)
+        streams = {
+            k: v
+            for k, v in streams.items()
+            if k.timeframe in reconcilable_tfs or k in journal_keys
+        }
 
         existing_by_key: dict[StorageDatasetKey, set[tuple[int, int, str]]] = {}
         for fence in existing_fences:
@@ -1556,7 +1569,9 @@ class LiveFeedService:
             new_rows = [row for row in pending_rows if row not in already]
             if new_rows:
                 await self._sqlite.add_startup_pending_fences(key, new_rows)
-        return True
+        remaining_fences = await self._sqlite.get_startup_pending_fences()
+        self._dirty_startup_active = bool(journal_unreadable or entries or remaining_fences)
+        return self._dirty_startup_active
 
     async def finalize_clean_shutdown_marker(self) -> bool:
         """Write clean_shutdown.marker when writers, queues, journals, and fences are clean."""
@@ -3503,10 +3518,14 @@ class LiveFeedService:
         for task in list(c_state.live_tick_tasks):
             if not task.done():
                 task.cancel()
+        cur_task: asyncio.Task[Any] | None = None
+        with contextlib.suppress(RuntimeError):
+            cur_task = asyncio.current_task()
         if (
             cancel_recovery
             and c_state.recovery_task is not None
             and not c_state.recovery_task.done()
+            and c_state.recovery_task is not cur_task
         ):
             c_state.recovery_task.cancel()
         return self._generation, c_state.generation
@@ -5655,6 +5674,47 @@ class LiveFeedService:
                     continue
             clean_complete_405m[bar.time] = bar
 
+        missing_after_15m = await self._sqlite.compute_missing_ranges(
+            key_15m, bootstrap_start, closed_15m_end
+        )
+        hard_defective_15m = [
+            (cov.start_ts, cov.end_ts)
+            for cov in cov_15m_post
+            if cov.status in ("CORRUPTED", "TRUNCATED")
+        ]
+        recent_cutoff_15m = closed_15m_end - 900
+        qualified_pgap_15m: list[tuple[int, int]] = []
+        blocking_pgap_15m = False
+        for cov in cov_15m_post:
+            if cov.status == "PROVIDER_GAP" and cov.start_ts < cov.end_ts:
+                if cov.truncated or cov.end_ts > recent_cutoff_15m:
+                    blocking_pgap_15m = True
+                elif not any(
+                    self._spans_overlap((cov.start_ts, cov.end_ts), ds)
+                    for ds in hard_defective_15m
+                ):
+                    qualified_pgap_15m.append((cov.start_ts, cov.end_ts))
+        resolved_15m_spans = _subtract_spans(
+            _coalesce_spans([*complete_15m_post, *qualified_pgap_15m]),
+            hard_defective_15m,
+        )
+        clear_floor_15m = (
+            not hard_defective_15m and not missing_after_15m and not blocking_pgap_15m
+        )
+        if resolved_15m_spans or clear_floor_15m:
+            await self._sqlite.remove_startup_pending_fence_intervals(
+                key_15m,
+                resolved_15m_spans,
+                clear_unknown_floor=clear_floor_15m,
+            )
+            if resolved_15m_spans:
+                await self._journal_retire_resolved_for_stream(key_15m, resolved_15m_spans)
+            self._dirty_startup_active = bool(
+                self._journal_unreadable
+                or self._journal_entries
+                or await self._sqlite.get_startup_pending_fences()
+            )
+
         ready = len(clean_complete_405m) >= 2
         c_state.scanner_bootstrapped = ready
         return ready
@@ -5726,6 +5786,57 @@ class LiveFeedService:
         if self._recovery_task is None or self._recovery_task.done():
             self._recovery_task = c_state.recovery_task
         return c_state.recovery_task
+
+    def _launch_degraded_batch_recovery(
+        self,
+        contracts: Sequence[ContractFeedRuntime],
+    ) -> asyncio.Task[None] | None:
+        targets = [c for c in contracts if c.contract_id in self._contracts]
+        if not targets:
+            return None
+        if len(targets) == 1:
+            return self._launch_contract_recovery(targets[0], reason="watchdog_degraded_retry")
+        for c_state in targets:
+            c_state.local_overflowed = False
+            c_state.state = "RECOVERING"
+            self.bump_forming_rev(c_state.contract_id, c_state.live_mode)
+        self._recompute_aggregate_state()
+        self._broadcast_status()
+        batch_task = asyncio.create_task(
+            self._run_degraded_batch_recovery(targets),
+            name="live-feed-degraded-batch-recovery",
+        )
+        self._recovery_task = batch_task
+        for c_state in targets:
+            c_state.recovery_task = batch_task
+        return batch_task
+
+    async def _run_degraded_batch_recovery(
+        self,
+        targets: Sequence[ContractFeedRuntime],
+    ) -> None:
+        for idx, c_state in enumerate(targets):
+            if self._is_rate_limit_cooldown_active():
+                for rem_state in targets[idx:]:
+                    if self._hub.has_pending_subscription(rem_state.contract_id):
+                        rem_state.state = "DISCONNECTED"
+                        continue
+                    rem_state.state = "DEGRADED"
+                    rem_state.last_error = self._last_error
+                    rem_state.last_degraded_at_mono = self._mono_clock()
+                self._recompute_aggregate_state()
+                self._broadcast_status()
+                break
+            expected_global_gen, expected_contract_gen = (
+                self._bump_contract_generation_and_cancel_live_tasks(
+                    c_state, cancel_recovery=False
+                )
+            )
+            await self._run_contract_recovery(
+                c_state.contract_id,
+                expected_global_gen=expected_global_gen,
+                expected_contract_gen=expected_contract_gen,
+            )
 
     async def trigger_contract_recovery(
         self,
@@ -6071,6 +6182,8 @@ class LiveFeedService:
                 c_state.unresolved_gaps = 0
                 c_state.last_error = None
                 c_state.affected_intervals.clear()
+                if not contract_had_gap and not self._is_rate_limit_cooldown_active():
+                    self._rate_limit_cooldown_until_mono = None
             self._dirty_startup_active = bool(await self._sqlite.get_startup_pending_fences())
             self._recompute_aggregate_state()
             self._broadcast_status()
@@ -6105,6 +6218,7 @@ class LiveFeedService:
         if self._last_connected_utc is None:
             self._last_connected_utc = eff_now
         self._global_recovery_active = True
+        self._global_recovery_exec = True
         recovery_gen = self._generation
         recovery_scanner_gen = self._scanner_generation
         prior_tasks = [t for t in self._live_tick_tasks if not t.done()]
@@ -6448,6 +6562,7 @@ class LiveFeedService:
             self._transition_all_contracts("DEGRADED")
             logger.warning("Recovery coordinator error: %s", self._last_error)
         finally:
+            self._global_recovery_exec = False
             if self._feed_state != "RECOVERING":
                 self._global_recovery_active = False
             for r_state, r_gen_pair, r_writer_id in registered_writers:
@@ -8316,6 +8431,7 @@ class LiveFeedService:
             and "_start_recovery_task" not in self.__dict__
         ):
             if self._hub.is_connected and not cooldown_active:
+                due_degraded: list[ContractFeedRuntime] = []
                 for c_state in list(self._contracts.values()):
                     last_deg = (
                         c_state.last_degraded_at_mono
@@ -8328,7 +8444,13 @@ class LiveFeedService:
                         and last_deg is not None
                         and (now_mono - last_deg) >= self._degraded_retry_interval_sec
                     ):
-                        self._launch_contract_recovery(c_state, reason="watchdog_degraded_retry")
+                        due_degraded.append(c_state)
+                if len(due_degraded) == 1:
+                    self._launch_contract_recovery(
+                        due_degraded[0], reason="watchdog_degraded_retry"
+                    )
+                elif len(due_degraded) >= 2:
+                    self._launch_degraded_batch_recovery(due_degraded)
         elif (
             self._feed_state == "DEGRADED"
             and self._hub.is_connected
