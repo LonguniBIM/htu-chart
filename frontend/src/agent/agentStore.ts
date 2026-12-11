@@ -4071,6 +4071,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       paneMtfTableControllers.set(paneId, controller);
       const requestDispatchSeq = nextTableDispatchSeq(paneId);
       const requestGlobalDispatchSeq = ++globalTableDispatchSeq;
+      const dispatchBootId = activeTableServerBootId;
 
       const triggerBoundedHydrationFallback = (rev: number): Promise<AgentActiveIndicator[] | null> | null => {
         const fallbackScope = iterScopeKey ?? paneId;
@@ -4285,6 +4286,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         const curState = get();
         const currentScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
         const prevAppliedSeq = paneLastAppliedTableDispatchSeq.get(paneId) ?? 0;
+        const currentContextRevision = Math.max(
+          curState.contextRevision,
+          indicatorRevisionByPane.get(paneId) ?? 0,
+        );
+        const bootChanged =
+          activeTableServerBootId !== dispatchBootId &&
+          (dispatchBootId !== null || activeTableServerBootId !== null);
         if (
           controller.signal.aborted ||
           isAbortError(err) ||
@@ -4298,6 +4306,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           (currentScopeKey !== undefined &&
             capturedScopeKey !== undefined &&
             currentScopeKey !== capturedScopeKey) ||
+          bootChanged ||
+          currentContextRevision !== expectedRevision ||
           requestDispatchSeq < prevAppliedSeq
         ) {
           return null;

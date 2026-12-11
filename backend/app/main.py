@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -373,10 +374,32 @@ def create_app(
             await sandbox_runner.stop()
             await bt7h_dataset_service.stop()
             await backtest_service.stop()
-            await live_feed_service.stop()
+            executor_arbiter.begin_drain()
+            drain_deadline = time.monotonic() + 5.0
+            live_stop_task = asyncio.create_task(live_feed_service.stop())
+
+            def _swallow_late_live_stop_exc(done_task: asyncio.Task[Any]) -> None:
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            live_stop_task.add_done_callback(_swallow_late_live_stop_exc)
+            done_live, _ = await asyncio.wait(
+                {live_stop_task},
+                timeout=max(0.0, drain_deadline - time.monotonic()),
+            )
+            if not done_live:
+                logger.warning(
+                    "LiveFeedService.stop() exceeded shared 5.0s shutdown deadline; "
+                    "continuing to arbiter drain"
+                )
+                live_stop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait({live_stop_task}, timeout=0.05)
             await alert_service.stop()
             await ws_broadcaster.close_all()
-            drain_res = await executor_arbiter.shutdown(timeout_sec=5.0)
+            drain_res = await executor_arbiter.shutdown(
+                timeout_sec=max(0.0, drain_deadline - time.monotonic())
+            )
             if prev_default_executor is not None and not getattr(
                 prev_default_executor, "_shutdown", False
             ):

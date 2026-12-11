@@ -1646,9 +1646,22 @@ class SqliteStore:
                             for row in non_complete_rows
                             if row not in clearable_rows
                         ]
-                    else:
+                    elif status == "CORRUPTED":
                         clearable_rows = non_complete_rows
                         blocking_other_rows = []
+                    else:
+                        # Direct heal/coverage writes without a paired repair fence MUST NOT
+                        # clear active CORRUPTED rows owned by a fence (fence_seq > 0).
+                        clearable_rows = [
+                            row
+                            for row in non_complete_rows
+                            if not (row["status"] == "CORRUPTED" and int(row["fence_seq"]) > 0)
+                        ]
+                        blocking_other_rows = [
+                            row
+                            for row in non_complete_rows
+                            if row not in clearable_rows
+                        ]
 
                     if status == "COMPLETE":
                         if heal_existing or repair_fence_seq is not None:
@@ -1716,7 +1729,7 @@ class SqliteStore:
                                 pending_pieces = _subtract_intervals_many(
                                     pending_pieces, complete_ranges
                                 )
-                            if repair_fence_seq is not None:
+                            if repair_fence_seq is not None or blocking_other_rows:
                                 protected_other = [
                                     (int(row["start_ts"]), int(row["end_ts"]))
                                     for row in blocking_other_rows
@@ -1753,7 +1766,7 @@ class SqliteStore:
                             return
                         trim_targets = (
                             clearable_rows
-                            if repair_fence_seq is not None
+                            if (repair_fence_seq is not None or blocking_other_rows)
                             else non_complete_rows
                         )
                         self._trim_non_complete_rows_locked(
@@ -1871,27 +1884,34 @@ class SqliteStore:
         repair_reason: str = "",
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
+        _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
-        await run_in_arbiter(
-            self._record_coverage_sync,
-            key,
-            start_ts,
-            end_ts,
-            status=status,
-            quarantined_count=quarantined_count,
-            truncated=truncated,
-            provider_gap=provider_gap,
-            heal_existing=heal_existing,
-            skip_if_complete=skip_if_complete,
-            skip_if_source_complete_key=skip_if_source_complete_key,
-            fence_seq=fence_seq,
-            repair_reason=repair_reason,
-            repair_fence_seq=repair_fence_seq,
-            clear_provider_gaps=clear_provider_gaps,
-            arbiter=self._arbiter,
-            op_default_class=PriorityClass.P0,
+        lock_ctx = (
+            self._coordinator.get_quality_lock(key)
+            if status == "CORRUPTED" and not _quality_lock_held and self._coordinator is not None
+            else contextlib.nullcontext()
         )
+        async with lock_ctx:
+            await run_in_arbiter(
+                self._record_coverage_sync,
+                key,
+                start_ts,
+                end_ts,
+                status=status,
+                quarantined_count=quarantined_count,
+                truncated=truncated,
+                provider_gap=provider_gap,
+                heal_existing=heal_existing,
+                skip_if_complete=skip_if_complete,
+                skip_if_source_complete_key=skip_if_source_complete_key,
+                fence_seq=fence_seq,
+                repair_reason=repair_reason,
+                repair_fence_seq=repair_fence_seq,
+                clear_provider_gaps=clear_provider_gaps,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P0,
+            )
 
     def _get_verified_complete_spans_locked(
         self,
@@ -2277,6 +2297,7 @@ class SqliteStore:
         repair_reason: str = "quarantine",
         skip_if_complete: bool = False,
         if_not_superseded_since: int | None = None,
+        parquet_write: Callable[[], Any] | None = None,
     ) -> int:
         """Rule A: Under per-key quality lock, durably commit fenced SQLite CORRUPTED first."""
         quality_lock = (
@@ -2308,7 +2329,12 @@ class SqliteStore:
                 skip_if_complete=skip_if_complete,
                 fence_seq=fence_seq,
                 repair_reason=repair_reason,
+                _quality_lock_held=True,
             )
+            if parquet_write is not None:
+                res = parquet_write()
+                if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                    await res
             return fence_seq
 
     async def begin_paired_repair(
@@ -2333,6 +2359,7 @@ class SqliteStore:
                 quarantined_count=0,
                 fence_seq=fence_seq,
                 repair_reason="repair_in_progress",
+                _quality_lock_held=True,
             )
             return fence_seq
 
@@ -2391,6 +2418,7 @@ class SqliteStore:
                             repair_reason="paired_repair_gap",
                             repair_fence_seq=fence_seq,
                             clear_provider_gaps=clear_provider_gaps,
+                            _quality_lock_held=True,
                         )
                     for c_s, c_e in extra_complete_spans or ():
                         await self.record_coverage(
@@ -2403,6 +2431,7 @@ class SqliteStore:
                             repair_reason="paired_repair_complete",
                             repair_fence_seq=fence_seq,
                             clear_provider_gaps=clear_provider_gaps,
+                            _quality_lock_held=True,
                         )
                     return True
                 if partial_complete_start is not None:
@@ -2416,6 +2445,7 @@ class SqliteStore:
                         repair_reason="paired_repair_truncated",
                         repair_fence_seq=fence_seq,
                         clear_provider_gaps=clear_provider_gaps,
+                        _quality_lock_held=True,
                     )
                     await self.record_coverage(
                         key,
@@ -2427,6 +2457,7 @@ class SqliteStore:
                         repair_reason="paired_repair_complete",
                         repair_fence_seq=fence_seq,
                         clear_provider_gaps=clear_provider_gaps,
+                        _quality_lock_held=True,
                     )
                     return True
                 await self.record_coverage(
@@ -2445,6 +2476,7 @@ class SqliteStore:
                     ),
                     repair_fence_seq=fence_seq,
                     clear_provider_gaps=clear_provider_gaps,
+                    _quality_lock_held=True,
                 )
             except PairedRepairAbortedError:
                 return False

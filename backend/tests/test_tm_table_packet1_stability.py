@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import threading
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -882,10 +882,10 @@ def test_cutoff_zero_and_out_of_cutoff_same_key_write_no_spurious_retry(tmp_path
     parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
     settings = _make_settings(tmp_path)
 
-    # 2026-11-12 18:10 ET -> latest closed 405m bucket ended at 17:00 ET
+    # 2026-11-12 18:10 ET (EST UTC-5) -> 18:00 ET Globex 405m boundary is 23:00:00 UTC.
     t_now = _et_ts(2026, 11, 12, 18, 10, 0)
     cid = "CON.F.US.MES.Z26"
-    q_end = latest_closed_bucket_end_utc(t_now, "405m", root_symbol="MES")
+    q_end = int(datetime(2026, 11, 12, 23, 0, 0, tzinfo=UTC).timestamp())
     key_1m = StorageDatasetKey("topstepx", False, cid, "1m")
     key_405m = StorageDatasetKey("topstepx", False, cid, "405m")
 
@@ -934,7 +934,7 @@ def test_cutoff_zero_and_out_of_cutoff_same_key_write_no_spurious_retry(tmp_path
         await svc._prepare_bt7h_eval_inputs(
             contract_id=cid, root_symbol="MES", live_mode=False, effective_cursor=None, limit=None
         )
-        assert observed_end_ts and all(et == q_end - 1 for et in observed_end_ts if et is not None)
+        assert len(observed_end_ts) > 0 and all(et == q_end - 1 for et in observed_end_ts)
         reads_after_cold = len(observed_end_ts)
 
         # Out-of-cutoff 1m write at q_end + 480 must NOT invalidate BT7H cache
@@ -1967,3 +1967,470 @@ def test_lifespan_shutdown_lock_holder_returns_drain_timeout_nonblocking(tmp_pat
         asyncio.run(_run())
     finally:
         release_ev.set()
+
+
+def test_lifespan_shutdown_stuck_recovery_worker_hits_shared_5s_deadline(tmp_path: Path) -> None:
+    """Contract: Recovery task stuck in _await_shielded honors shared 5s deadline on shutdown."""
+    import time
+
+    mod = _import_arbiter_module()
+    PriorityClass = mod.PriorityClass
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    release_ev = threading.Event()
+    lock_acquired = threading.Event()
+    observed_status: str | None = None
+
+    async def _run() -> None:
+        nonlocal observed_status
+        ctx = app.router.lifespan_context(app)
+        await ctx.__aenter__()
+        sqlite: SqliteStore = app.state.sqlite_store
+        live_feed: LiveFeedService = app.state.live_feed_service
+        arbiter = app.state.executor_arbiter
+
+        orig_shutdown = arbiter.shutdown
+
+        async def _wrapped_shutdown(*args: Any, **kwargs: Any) -> Any:
+            nonlocal observed_status
+            res = await orig_shutdown(*args, **kwargs)
+            observed_status = res.status
+            return res
+
+        arbiter.shutdown = _wrapped_shutdown
+
+        def _hold_sqlite_lock() -> None:
+            with sqlite._lock:
+                lock_acquired.set()
+                release_ev.wait(timeout=10.0)
+
+        async def _stuck_recovery() -> None:
+            await live_feed._await_shielded(
+                arbiter.run(_hold_sqlite_lock, priority_class=PriorityClass.P2)
+            )
+
+        live_feed._recovery_task = asyncio.create_task(_stuck_recovery())
+        await asyncio.to_thread(lock_acquired.wait, 2.0)
+        assert lock_acquired.is_set()
+
+        t0 = time.monotonic()
+        await asyncio.wait_for(ctx.__aexit__(None, None, None), timeout=7.5)
+        elapsed = time.monotonic() - t0
+        assert observed_status == "DRAIN_TIMEOUT_ACTIVE_WORKERS"
+        assert elapsed < 7.5
+        release_ev.set()
+        if live_feed._recovery_task is not None:
+            with pytest.raises((asyncio.CancelledError, Exception)):
+                await live_feed._recovery_task
+
+    try:
+        asyncio.run(_run())
+    finally:
+        release_ev.set()
+
+
+def test_history_backfill_enforces_half_open_interval_end_boundary(tmp_path: Path) -> None:
+    """Contract: Backfill for [a, b) rejects bar at exact timestamp b owned by [b, c)."""
+    from app.services.history_service import HistoryBackfillService
+    from app.topstep.rest_client import PaginatedBarsResult
+
+    sqlite = SqliteStore(tmp_path / "metadata.db")
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite)
+    a_start = _et_ts(2026, 11, 12, 9, 30, 0)  # 14:30Z
+    b_bound = _et_ts(2026, 11, 12, 9, 45, 0)  # 14:45Z
+    c_end = _et_ts(2026, 11, 12, 10, 0, 0)  # 15:00Z
+    cid = "CON.F.US.MES.Z26"
+    key = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    async def _run() -> None:
+        # Seed authoritative bar at b_bound owned by [b_bound, c_end)
+        await parquet.upsert_bars(
+            key,
+            [OHLCVBar(b_bound, 5500.0, 5502.0, 5499.0, 5501.0, 40.0, True)],
+            root_symbol="MES",
+            now_utc=c_end,
+        )
+        await sqlite.record_coverage(
+            key, b_bound, c_end, status="COMPLETE", heal_existing=True
+        )
+
+        class _BoundaryRest:
+            @staticmethod
+            def active_redaction_secrets() -> tuple[str, ...]:
+                return ()
+
+            @staticmethod
+            def redaction_scope() -> Any:
+                import contextlib
+
+                @contextlib.contextmanager
+                def _ctx() -> Any:
+                    class _Scope:
+                        @staticmethod
+                        def secrets() -> tuple[str, ...]:
+                            return ()
+
+                    yield _Scope()
+
+                return _ctx()
+
+            async def retrieve_bars_paginated(self, **_kwargs: Any) -> PaginatedBarsResult:
+                raw = [
+                    {
+                        "t": "2026-11-12T14:30:00Z",
+                        "o": 5000.0,
+                        "h": 5002.0,
+                        "l": 4999.0,
+                        "c": 5001.0,
+                        "v": 15.0,
+                    },
+                    {
+                        # Exact right boundary b_bound MUST be rejected for [a_start, b_bound)!
+                        "t": "2026-11-12T14:45:00Z",
+                        "o": 4000.0,
+                        "h": 4002.0,
+                        "l": 3999.0,
+                        "c": 4001.0,
+                        "v": 99.0,
+                    },
+                ]
+                return PaginatedBarsResult(
+                    raw_bars=raw,
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=a_start,
+                    latest_bar_time=b_bound,
+                )
+
+        svc = HistoryBackfillService(
+            _make_settings(tmp_path), cast(Any, _BoundaryRest()), parquet, sqlite
+        )
+        await svc.sync_and_read_bars(
+            contract_id=cid,
+            live=False,
+            timeframe="15m",
+            start_ts=a_start,
+            end_ts=c_end,
+            root_symbol="MES",
+            now_utc=c_end,
+        )
+        bars_b = await parquet.read_bars(key, start_ts=b_bound, end_ts=b_bound)
+        assert len(bars_b) == 1
+        assert bars_b[0].close == 5501.0
+        cov = await sqlite.get_coverage_intervals(key)
+        assert any(iv.status == "CORRUPTED" and iv.end_ts == b_bound for iv in cov)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_history_quarantine_plus_valid_bars_race_does_not_overwrite_newer_b(tmp_path: Path) -> None:
+    """Contract: Slow backfill A with q_count>0 + valid_bars aborts under lock after B wins."""
+    from app.services.history_service import HistoryBackfillService
+    from app.topstep.rest_client import PaginatedBarsResult
+
+    sqlite = SqliteStore(tmp_path / "metadata.db")
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite)
+    r_start = _et_ts(2026, 11, 12, 9, 30, 0)  # 14:30Z
+    r_end = _et_ts(2026, 11, 12, 10, 0, 0)  # 15:00Z
+    cid = "CON.F.US.MES.Z26"
+    key = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    async def _run() -> None:
+        release_a = asyncio.Event()
+        a_at_rest = asyncio.Event()
+        call_num = 0
+
+        class _QuarantineRaceRest:
+            @staticmethod
+            def active_redaction_secrets() -> tuple[str, ...]:
+                return ()
+
+            @staticmethod
+            def redaction_scope() -> Any:
+                import contextlib
+
+                @contextlib.contextmanager
+                def _ctx() -> Any:
+                    class _Scope:
+                        @staticmethod
+                        def secrets() -> tuple[str, ...]:
+                            return ()
+
+                    yield _Scope()
+
+                return _ctx()
+
+            async def retrieve_bars_paginated(self, **_kwargs: Any) -> PaginatedBarsResult:
+                nonlocal call_num
+                call_num += 1
+                if call_num == 1:
+                    a_at_rest.set()
+                    await release_a.wait()
+                    # Slow A returns 1 valid bar (14:30Z) + 1 invalid bar (14:45Z high < low)
+                    raw = [
+                        {
+                            "t": "2026-11-12T14:30:00Z",
+                            "o": 4900.0,
+                            "h": 4902.0,
+                            "l": 4899.0,
+                            "c": 4901.0,
+                            "v": 10.0,
+                        },
+                        {
+                            "t": "2026-11-12T14:45:00Z",
+                            "o": 4900.0,
+                            "h": 4890.0,
+                            "l": 4910.0,
+                            "c": 4900.0,
+                            "v": 10.0,
+                        },
+                    ]
+                    return PaginatedBarsResult(
+                        raw_bars=raw,
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=r_start,
+                        latest_bar_time=r_start + 900,
+                    )
+                # Fast B returns clean bars for both 14:30Z and 14:45Z
+                raw = [
+                    {
+                        "t": "2026-11-12T14:30:00Z",
+                        "o": 5200.0,
+                        "h": 5202.0,
+                        "l": 5199.0,
+                        "c": 5201.0,
+                        "v": 25.0,
+                    },
+                    {
+                        "t": "2026-11-12T14:45:00Z",
+                        "o": 5210.0,
+                        "h": 5212.0,
+                        "l": 5209.0,
+                        "c": 5211.0,
+                        "v": 30.0,
+                    },
+                ]
+                return PaginatedBarsResult(
+                    raw_bars=raw,
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=r_start,
+                    latest_bar_time=r_start + 900,
+                )
+
+        svc = HistoryBackfillService(
+            _make_settings(tmp_path), cast(Any, _QuarantineRaceRest()), parquet, sqlite
+        )
+        task_a = asyncio.create_task(
+            svc.sync_and_read_bars(
+                contract_id=cid,
+                live=False,
+                timeframe="15m",
+                start_ts=r_start,
+                end_ts=r_end,
+                root_symbol="MES",
+                now_utc=r_end,
+            )
+        )
+        await a_at_rest.wait()
+        await svc.sync_and_read_bars(
+            contract_id=cid,
+            live=False,
+            timeframe="15m",
+            start_ts=r_start,
+            end_ts=r_end,
+            root_symbol="MES",
+            now_utc=r_end,
+        )
+        release_a.set()
+        await task_a
+
+        bars = await parquet.read_bars(key, start_ts=r_start, end_ts=r_end)
+        assert [b.close for b in bars] == [5201.0, 5211.0]
+        cov = await sqlite.get_coverage_intervals(key)
+        assert len(cov) == 1 and cov[0].status == "COMPLETE"
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_forming_indicators_single_flight_and_replay_ignores_forming_rev(tmp_path: Path) -> None:
+    """Contract: trigger=forming dedups single-flight (cancel on 0 waiters) & Replay ignores rev."""
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+    settings = _make_settings(tmp_path)
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    cid = "CON.F.US.MES.Z26"
+    agg = BarAggregator()
+    live_feed = LiveFeedService(
+        settings,
+        TopstepAuthService(settings, httpx.AsyncClient()),
+        TopstepRestClient(
+            settings, TopstepAuthService(settings, httpx.AsyncClient()), httpx.AsyncClient()
+        ),
+        parquet,
+        sqlite,
+        aggregator=agg,
+        signalr_hub=cast(Any, _StubSignalRHub()),
+        clock=lambda: t_now,
+    )
+
+    async def _run() -> None:
+        key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+        bars_15m = _seed_closed_bars(t_now - 100 * 900, 900, 98)
+        await parquet.upsert_bars(key_15m, bars_15m, root_symbol="MES", now_utc=t_now)
+        await sqlite.record_coverage(
+            key_15m,
+            bars_15m[0].time,
+            bars_15m[-1].time + 900,
+            status="COMPLETE",
+            heal_existing=True,
+        )
+        svc = ChartContextService(
+            settings,
+            parquet_store=parquet,
+            sqlite_store=sqlite,
+            command_service=CommandService(sqlite),
+            clock=lambda: t_now,
+            open_bar_provider=agg.get_open_bar,
+            coordinator=coordinator,
+            forming_snapshot_provider=live_feed.capture_forming_snapshot,
+            forming_rev_provider=live_feed.get_forming_rev,
+        )
+        await svc.update_context(
+            workspace_id="default",
+            active_pane_id="pane-1",
+            panes=[
+                {
+                    "pane_id": "pane-1",
+                    "root_symbol": "MES",
+                    "contract_id": cid,
+                    "timeframe": "15m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                }
+            ],
+        )
+        rule_spec = {
+            "spec_version": "1.0",
+            "indicator_id": "tm-sf",
+            "name": "Trend Magic",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {
+                "kind": "trend_magic",
+                "mtf_timeframes": ["15m"],
+                "show_mtf_table": True,
+            },
+        }
+        val = await svc.validate_indicator(tier="rule_spec", rule_spec=rule_spec)
+        prev = await svc.run_indicator_preview(
+            workspace_id="default",
+            pane_id="pane-1",
+            tier="rule_spec",
+            rule_spec=rule_spec,
+            spec_digest=val["spec_digest"],
+        )
+        await svc.apply_indicator(
+            workspace_id="default",
+            pane_id="pane-1",
+            tier="rule_spec",
+            rule_spec=rule_spec,
+            spec_digest=val["spec_digest"],
+            preview_token=prev["preview_token"],
+        )
+
+        # 1) Single-flight deduplication for trigger="forming" + cancel when 0 waiters.
+        eval_entered = asyncio.Event()
+        release_eval = asyncio.Event()
+        eval_calls = 0
+        orig_eval = svc._evaluate_indicator_records
+
+        async def _gated_eval(*args: Any, **kwargs: Any) -> Any:
+            nonlocal eval_calls
+            eval_calls += 1
+            eval_entered.set()
+            await release_eval.wait()
+            return await orig_eval(*args, **kwargs)
+
+        svc._evaluate_indicator_records = _gated_eval
+        t1 = asyncio.create_task(
+            svc.list_indicators(workspace_id="default", pane_id="pane-1", trigger="forming")
+        )
+        t2 = asyncio.create_task(
+            svc.list_indicators(workspace_id="default", pane_id="pane-1", trigger="forming")
+        )
+        await eval_entered.wait()
+        release_eval.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+        assert eval_calls == 1
+        assert r1["table_snapshot_token"] == r2["table_snapshot_token"]
+
+        # Cancelling all waiters cancels shared forming task cleanly.
+        eval_entered.clear()
+        release_eval.clear()
+        t3 = asyncio.create_task(
+            svc.list_indicators(workspace_id="default", pane_id="pane-1", trigger="forming")
+        )
+        await eval_entered.wait()
+        t3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t3
+        await asyncio.sleep(0.01)
+        assert not svc._forming_indicators_inflight
+
+        # 2) Replay mode (F08) ignores live forming_rev ticks for both list_indicators & mtf-table.
+        replay_cursor = bars_15m[-5].time
+        await svc.update_context(
+            workspace_id="default",
+            active_pane_id="pane-1",
+            panes=[
+                {
+                    "pane_id": "pane-1",
+                    "root_symbol": "MES",
+                    "contract_id": cid,
+                    "timeframe": "15m",
+                    "live_mode": False,
+                    "playback_mode": "replay",
+                    "replay_cursor_time": replay_cursor,
+                }
+            ],
+        )
+
+        async def _bump_rev_eval(*args: Any, **kwargs: Any) -> Any:
+            live_feed.bump_forming_rev(cid, False)
+            return await orig_eval(*args, **kwargs)
+
+        orig_mtf_eval = svc._evaluate_mtf_tables_only
+
+        async def _bump_rev_mtf(*args: Any, **kwargs: Any) -> Any:
+            live_feed.bump_forming_rev(cid, False)
+            return await orig_mtf_eval(*args, **kwargs)
+
+        svc._evaluate_indicator_records = _bump_rev_eval
+        svc._evaluate_mtf_tables_only = _bump_rev_mtf
+        rep_ind = await svc.list_indicators(workspace_id="default", pane_id="pane-1")
+        rep_mtf = await svc.get_mtf_table(workspace_id="default", pane_id="pane-1")
+        assert rep_ind["table_snapshot_token"]["snapshot_order_id"] >= 1
+        assert rep_mtf["table_snapshot_token"]["snapshot_order_id"] >= 1
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()

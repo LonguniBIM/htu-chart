@@ -1112,6 +1112,7 @@ class ChartContextService:
         ] = OrderedDict()
         self._bt7h_eval_inflight: dict[tuple[Any, ...], _InflightBt7hEntry] = {}
         self._mtf_table_inflight: dict[tuple[Any, ...], _InflightMtfTableEntry] = {}
+        self._forming_indicators_inflight: dict[tuple[Any, ...], _InflightMtfTableEntry] = {}
 
     def _now_utc(self) -> int:
         return int(self._clock())
@@ -1684,6 +1685,7 @@ class ChartContextService:
         include_mtf_table: bool = True,
         forming_snapshot: Mapping[str, OHLCVBar] | None = None,
         pre_storage_stamp: ScopedStamp | None = None,
+        now_utc: int | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, tuple[dict[str, Any], str, int | None]]]:
         if not records:
             return [], {}
@@ -1803,8 +1805,9 @@ class ChartContextService:
                         )
                     tm_rule = rec.rule_spec.detection_rule
                     mtf_inputs: dict[str, TrendMagicMtfTimeframeInput] | None = None
+                    eval_now = now_utc if now_utc is not None else self._now_utc()
                     horizon_utc = (
-                        replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+                        replay_cutoff_utc if replay_cutoff_utc is not None else eval_now
                     )
                     if tm_rule.show_mtf_table and include_mtf_table:
                         mtf_inputs = await self._load_trend_magic_mtf_inputs(
@@ -1815,6 +1818,7 @@ class ChartContextService:
                             replay_cutoff_utc=replay_cutoff_utc,
                             cache=mtf_load_cache,
                             forming_snapshot=forming_snapshot,
+                            now_utc=eval_now,
                         )
                     raw_eval = await run_in_arbiter(
                         evaluate_rule_spec,
@@ -3978,6 +3982,7 @@ class ChartContextService:
             else None
         )
 
+        quality_cutoff_utc = horizon_utc + 1 if allow_forming else horizon_utc
         return (
             contract_id,
             root_symbol,
@@ -3992,8 +3997,8 @@ class ChartContextService:
             stamp,
             self._coordinator.capture_quality_stamp(
                 [
-                    (target_key, horizon_utc),
-                    *(([(source_key, horizon_utc)]) if source_key is not None else []),
+                    (target_key, quality_cutoff_utc),
+                    *(([(source_key, quality_cutoff_utc)]) if source_key is not None else []),
                 ]
             ),
             active_bucket_open_utc,
@@ -4015,11 +4020,14 @@ class ChartContextService:
         ) = None,
         dataset_max_limits: Mapping[str, int] | None = None,
         forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+        now_utc: int | None = None,
     ) -> TrendMagicMtfTimeframeInput:
         norm_tf = normalize_timeframe(timeframe)
         allow_forming = include_forming and (replay_cutoff_utc is None)
         horizon_utc = (
-            replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+            replay_cutoff_utc
+            if replay_cutoff_utc is not None
+            else (now_utc if now_utc is not None else self._now_utc())
         )
         live_source_tf = resolve_live_stream_timeframe(norm_tf)
         is_native_live_tf = norm_tf in LIVE_AGGREGATION_TIMEFRAMES
@@ -4424,7 +4432,9 @@ class ChartContextService:
             | None
         ) = None,
         forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+        now_utc: int | None = None,
     ) -> dict[str, TrendMagicMtfTimeframeInput]:
+        eff_now_utc = now_utc if now_utc is not None else self._now_utc()
         closed_limit = min(
             self._settings.agent_sandbox_max_bars,
             max(_DEFAULT_BAR_LIMIT, max(rule.cci_period, rule.atr_period) + 200),
@@ -4485,6 +4495,7 @@ class ChartContextService:
                         shared_raw_reads=shared_raw_reads,
                         dataset_max_limits=dataset_max_limits,
                         forming_snapshot=forming_snapshot,
+                        now_utc=eff_now_utc,
                     )
                 except (asyncio.CancelledError, ExecutorOverloadError):
                     raise
@@ -4587,8 +4598,9 @@ class ChartContextService:
                 pane_timeframe=pane_tf,
                 root_symbol=root_symbol,
             )
+            eval_now = self._now_utc()
             horizon_utc = (
-                replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+                replay_cutoff_utc if replay_cutoff_utc is not None else eval_now
             )
             mtf_inputs = (
                 await self._load_trend_magic_mtf_inputs(
@@ -4597,6 +4609,7 @@ class ChartContextService:
                     root_symbol=root_symbol,
                     live_mode=live_mode,
                     replay_cutoff_utc=replay_cutoff_utc,
+                    now_utc=eval_now,
                 )
                 if tm_rule.show_mtf_table and include_mtf_table
                 else None
@@ -5173,6 +5186,18 @@ class ChartContextService:
             else:
                 cutoffs_by_key[k] = max(cutoffs_by_key[k], cutoff)
 
+        def _add_pane_keys(cid_val: str) -> None:
+            _add_key(
+                StorageDatasetKey("topstepx", live_mode, cid_val, pane_tf),
+                replay_cutoff_utc,
+            )
+            pane_src = resolve_resample_source(pane_tf)
+            if pane_src is not None:
+                _add_key(
+                    StorageDatasetKey("topstepx", live_mode, cid_val, pane_src),
+                    replay_cutoff_utc,
+                )
+
         for rec in records:
             cid = eff_cid or rec.resolved_contract_id
             if cid is None:
@@ -5190,21 +5215,18 @@ class ChartContextService:
                         _add_key(k, c)
                 elif isinstance(rule, TrendMagicDetectionRule):
                     if not tables_only:
-                        _add_key(
-                            StorageDatasetKey("topstepx", live_mode, cid, pane_tf),
-                            replay_cutoff_utc,
-                        )
+                        _add_pane_keys(cid)
                     if rule.show_mtf_table and include_mtf_table:
                         horizon_utc = (
                             replay_cutoff_utc if replay_cutoff_utc is not None else now_utc
                         )
+                        closed_cutoff = (
+                            replay_cutoff_utc
+                            if replay_cutoff_utc is not None
+                            else horizon_utc + 1
+                        )
                         for raw_tf in rule.mtf_timeframes:
                             norm_tf = normalize_timeframe(raw_tf)
-                            closed_cutoff = (
-                                replay_cutoff_utc
-                                if replay_cutoff_utc is not None
-                                else horizon_utc
-                            )
                             _add_key(
                                 StorageDatasetKey("topstepx", live_mode, cid, norm_tf),
                                 closed_cutoff,
@@ -5225,15 +5247,9 @@ class ChartContextService:
                                     None,
                                 )
                 else:
-                    _add_key(
-                        StorageDatasetKey("topstepx", live_mode, cid, pane_tf),
-                        replay_cutoff_utc,
-                    )
+                    _add_pane_keys(cid)
             else:
-                _add_key(
-                    StorageDatasetKey("topstepx", live_mode, cid, pane_tf),
-                    replay_cutoff_utc,
-                )
+                _add_pane_keys(cid)
 
         return sorted(
             cutoffs_by_key.items(),
@@ -5283,18 +5299,15 @@ class ChartContextService:
                 status_map[ind_id] = "ok"
         return status_map
 
-    async def list_indicators(
+    async def _compute_indicators_snapshot(
         self,
         *,
-        workspace_id: str = "default",
+        norm_ws: str,
         pane_id: str | None = None,
         show_closed_bt7h: bool | None = None,
         include_mtf_table: bool = True,
         trigger: Literal["interactive", "forming"] | None = None,
     ) -> dict[str, Any]:
-        """List active indicators on target pane evaluated causally against replay cursor."""
-        self._require_enabled()
-        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
         lane_class = PriorityClass.P3 if trigger == "forming" else PriorityClass.P1
         with with_offload_class(lane_class):
             max_attempts = 3
@@ -5343,10 +5356,15 @@ class ChartContextService:
                     if attempt + 1 < max_attempts:
                         await asyncio.sleep(0.005)
                     continue
-                forming_snapshot, pre_forming_rev = self._capture_forming_state(
-                    eff_cid,
-                    bool(pane_snapshot["live_mode"]),
-                )
+                if eff_cursor is not None:
+                    # F08: Replay snapshots never depend on live forming ticks.
+                    forming_snapshot: dict[str, OHLCVBar] | None = None
+                    pre_forming_rev: int | None = None
+                else:
+                    forming_snapshot, pre_forming_rev = self._capture_forming_state(
+                        eff_cid,
+                        bool(pane_snapshot["live_mode"]),
+                    )
 
                 if not matching_records:
                     indicators: list[dict[str, Any]] = []
@@ -5360,6 +5378,7 @@ class ChartContextService:
                         include_mtf_table=include_mtf_table,
                         forming_snapshot=forming_snapshot,
                         pre_storage_stamp=pre_storage,
+                        now_utc=now_utc,
                     )
 
                 async with self._workspace_lock(norm_ws):
@@ -5392,14 +5411,19 @@ class ChartContextService:
                         continue
 
                     bound_live_mode = bool(pane_snapshot["live_mode"])
-                    snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
-                        relevant_keys,
-                        pre_storage,
-                        forming_rev_check=(
+                    forming_check = (
+                        None
+                        if pre_forming_rev is None
+                        else (
                             lambda cid=eff_cid, live=bound_live_mode, rev=pre_forming_rev: (
                                 self._is_forming_rev_unchanged(cid, live, rev)
                             )
-                        ),
+                        )
+                    )
+                    snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
+                        relevant_keys,
+                        pre_storage,
+                        forming_rev_check=forming_check,
                     )
                     if snapshot_order_id is None:
                         saw_coherence_failure = True
@@ -5433,6 +5457,72 @@ class ChartContextService:
             if saw_revision_conflict:
                 raise RevisionConflictError(last_current_rev, last_initial_rev)
             raise ServiceUnavailableError("Unable to produce coherent indicator snapshot")
+
+    async def list_indicators(
+        self,
+        *,
+        workspace_id: str = "default",
+        pane_id: str | None = None,
+        show_closed_bt7h: bool | None = None,
+        include_mtf_table: bool = True,
+        trigger: Literal["interactive", "forming"] | None = None,
+    ) -> dict[str, Any]:
+        """List active indicators on target pane evaluated causally against replay cursor."""
+        self._require_enabled()
+        norm_ws = _validate_identifier(workspace_id, _WORKSPACE_ID_RE, "workspace_id")
+        if trigger != "forming":
+            return await self._compute_indicators_snapshot(
+                norm_ws=norm_ws,
+                pane_id=pane_id,
+                show_closed_bt7h=show_closed_bt7h,
+                include_mtf_table=include_mtf_table,
+                trigger=trigger,
+            )
+
+        async with self._workspace_lock(norm_ws):
+            ws = await self._ensure_workspace(norm_ws)
+            pane, _, _ = self._resolve_target_pane(ws, pane_id=pane_id)
+            sf_key = (
+                norm_ws,
+                pane.pane_id,
+                pane.scope_key(),
+                pane.playback_mode,
+                pane.replay_cursor_time,
+                ws.context_revision,
+                bool(show_closed_bt7h),
+                bool(include_mtf_table),
+            )
+
+        entry = self._forming_indicators_inflight.get(sf_key)
+        if entry is None or entry.task.done():
+            task = asyncio.create_task(
+                self._compute_indicators_snapshot(
+                    norm_ws=norm_ws,
+                    pane_id=pane_id,
+                    show_closed_bt7h=show_closed_bt7h,
+                    include_mtf_table=include_mtf_table,
+                    trigger="forming",
+                )
+            )
+            entry = _InflightMtfTableEntry(task=task)
+            self._forming_indicators_inflight[sf_key] = entry
+
+            def _cleanup_forming_ind(done_task: asyncio.Task[Any]) -> None:
+                if not done_task.cancelled():
+                    done_task.exception()
+                cur = self._forming_indicators_inflight.get(sf_key)
+                if cur is not None and cur.task is done_task:
+                    self._forming_indicators_inflight.pop(sf_key, None)
+
+            task.add_done_callback(_cleanup_forming_ind)
+
+        entry.waiters += 1
+        try:
+            return await asyncio.shield(entry.task)
+        finally:
+            entry.waiters -= 1
+            if entry.waiters == 0 and not entry.task.done():
+                entry.task.cancel()
 
     async def _compute_mtf_table_snapshot(
         self,
@@ -5491,10 +5581,15 @@ class ChartContextService:
                     if attempt + 1 < max_attempts:
                         await asyncio.sleep(0.005)
                     continue
-                forming_snapshot, pre_forming_rev = self._capture_forming_state(
-                    eff_cid,
-                    bool(pane_snapshot["live_mode"]),
-                )
+                if eff_cursor is not None:
+                    # F08: Replay snapshots never depend on live forming ticks.
+                    forming_snapshot = None
+                    pre_forming_rev: int | None = None
+                else:
+                    forming_snapshot, pre_forming_rev = self._capture_forming_state(
+                        eff_cid,
+                        bool(pane_snapshot["live_mode"]),
+                    )
 
                 if not mtf_records:
                     evaluated_indicators: list[dict[str, Any]] = []
@@ -5504,6 +5599,7 @@ class ChartContextService:
                         pane_snapshot,
                         effective_cursor=eff_cursor,
                         forming_snapshot=forming_snapshot,
+                        now_utc=now_utc,
                     )
 
                 async with self._workspace_lock(norm_ws):
@@ -5539,14 +5635,19 @@ class ChartContextService:
                         continue
 
                     bound_live_mode = bool(pane_snapshot["live_mode"])
-                    snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
-                        relevant_keys,
-                        pre_storage,
-                        forming_rev_check=(
+                    forming_check = (
+                        None
+                        if pre_forming_rev is None
+                        else (
                             lambda cid=eff_cid, live=bound_live_mode, rev=pre_forming_rev: (
                                 self._is_forming_rev_unchanged(cid, live, rev)
                             )
-                        ),
+                        )
+                    )
+                    snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
+                        relevant_keys,
+                        pre_storage,
+                        forming_rev_check=forming_check,
                     )
                     if snapshot_order_id is None:
                         saw_coherence_failure = True
@@ -5590,6 +5691,7 @@ class ChartContextService:
         *,
         effective_cursor: int | None,
         forming_snapshot: Mapping[str, OHLCVBar] | None = None,
+        now_utc: int | None = None,
     ) -> list[dict[str, Any]]:
         """Evaluate ONLY Trend Magic MTF tables without loading pane bars or pane series."""
         if not records:
@@ -5637,8 +5739,9 @@ class ChartContextService:
                     }
                 )
                 continue
+            eval_now = now_utc if now_utc is not None else self._now_utc()
             horizon_utc = (
-                replay_cutoff_utc if replay_cutoff_utc is not None else self._now_utc()
+                replay_cutoff_utc if replay_cutoff_utc is not None else eval_now
             )
             mtf_inputs = await self._load_trend_magic_mtf_inputs(
                 rule=rule,
@@ -5648,6 +5751,7 @@ class ChartContextService:
                 replay_cutoff_utc=replay_cutoff_utc,
                 cache=mtf_load_cache,
                 forming_snapshot=forming_snapshot,
+                now_utc=eval_now,
             )
             resolved_table = await run_in_arbiter(
                 compute_trend_magic_mtf_table,

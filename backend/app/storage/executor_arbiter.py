@@ -361,6 +361,20 @@ class _SharedExecutorArbiter:
             # If already dispatched, worker retains its slot in _running_workers until thread exit.
             raise
 
+    def begin_drain(self) -> None:
+        """Stop new admissions and cancel queued waiters immediately on shutdown."""
+        queued_waiters: list[asyncio.Future[Any]] = []
+        with self._state_lock:
+            self._draining = True
+            for q in self._queues.values():
+                while q:
+                    item = q.popleft()
+                    item.cancelled = True
+                    if not item.waiter.done():
+                        queued_waiters.append(item.waiter)
+        for waiter in queued_waiters:
+            waiter.cancel()
+
     async def shutdown(self, *, timeout_sec: float = DEFAULT_DRAIN_TIMEOUT_SEC) -> DrainResult:
         """Stop admissions, cancel queued waiters, and wait honestly up to timeout_sec."""
         started = time.monotonic()

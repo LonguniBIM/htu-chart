@@ -10981,31 +10981,118 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       });
       expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5025);
 
-      // 3) Late 409 discarded by requestDispatchSeq fence without triggering full hydration fallback.
+      // 3) Late 409 on a NON-aborted request (separate full-load controller advancing revision)
+      //    and stale boot/revision error fencing across panes.
       store.setLiveFeedState("LIVE");
-      let rejectLate409!: (err: unknown) => void;
-      fetchAgentMtfTableMock
-        .mockImplementationOnce(
-          () =>
-            new Promise((_res, rej) => {
-              rejectLate409 = rej;
-            }),
-        )
-        .mockResolvedValueOnce(makeResp("boot-2", 6, 5060));
-
-      let late409Promise!: Promise<AgentActiveIndicator[] | null>;
-      await act(async () => {
-        late409Promise = store.loadPaneMtfTable("pane-1");
-        await store.loadPaneMtfTable("pane-1");
+      let rejectNonAborted409!: (err: unknown) => void;
+      let nonAbortedSignal409: AbortSignal | undefined;
+      fetchAgentMtfTableMock.mockImplementationOnce((_req, signal) => {
+        nonAbortedSignal409 = signal;
+        return new Promise((_res, rej) => {
+          rejectNonAborted409 = rej;
+        });
       });
-      expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5060);
+
+      let nonAborted409Promise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        nonAborted409Promise = store.loadPaneMtfTable("pane-1");
+      });
+      // Advance contextRevision via separate loadPaneIndicators controller (does NOT abort pane-1 MTF controller!)
+      fetchAgentIndicatorsMock.mockResolvedValueOnce({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 11,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        table_snapshot_token: { boot_id: "boot-2", context_revision: 11, snapshot_order_id: 1 },
+        status_by_indicator_id: { "tm-fence-1": "ok" },
+        indicators: [
+          {
+            ...initialInd,
+            outputs: {
+              lines: [],
+              markers: [],
+              boxes: [],
+              tables: [{ ...baseTable, rows: [{ ...baseTable.rows[0]!, level: 5060 }] }],
+            },
+          },
+        ],
+      });
+      await act(async () => {
+        useAgentStore.setState({ contextRevision: 11 });
+        await useAgentStore.getState().loadPaneIndicators("pane-1", { forceReload: true });
+      });
+      expect(nonAbortedSignal409?.aborted).toBe(false);
       fetchAgentIndicatorsMock.mockClear();
 
       await act(async () => {
-        rejectLate409(new ApiError(409, "Revision mismatch"));
-        const res = await late409Promise;
+        rejectNonAborted409(new ApiError(409, "Revision mismatch"));
+        const res = await nonAborted409Promise;
         expect(res).toBeNull();
       });
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      // Cross-pane boot adoption: pane-1 in-flight (non-aborted) under boot-2 while pane-2 adopts boot-3
+      const pane2Ctx = {
+        ...pane1Ctx,
+        pane_id: "pane-2",
+        contract_id: "CON.F.US.MNQ.H26",
+      };
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 11,
+          updated_at_utc: 1700000000,
+          active_pane: pane1Ctx,
+          panes: [pane1Ctx, pane2Ctx],
+        },
+        contextRevision: 11,
+        indicatorScopeByPane: {
+          "pane-1": "MES|CON.F.US.MES.H26|135m|0",
+          "pane-2": "MES|CON.F.US.MNQ.H26|135m|0",
+        },
+        indicatorsByPane: {
+          "pane-1": useAgentStore.getState().indicatorsByPane["pane-1"]!,
+          "pane-2": [{ ...initialInd, indicator_id: "tm-fence-2" }],
+        },
+        tableCapacityStaleByPane: { "pane-1": false, "pane-2": false },
+      });
+
+      let rejectCrossBoot409!: (err: unknown) => void;
+      let crossBootSignal: AbortSignal | undefined;
+      fetchAgentMtfTableMock
+        .mockImplementationOnce((_req, signal) => {
+          crossBootSignal = signal;
+          return new Promise((_res, rej) => {
+            rejectCrossBoot409 = rej;
+          });
+        })
+        .mockResolvedValueOnce({
+          workspace_id: "default",
+          pane_id: "pane-2",
+          context_revision: 11,
+          replay_cursor_time: null,
+          replay_cutoff_utc: null,
+          table_snapshot_token: { boot_id: "boot-3", context_revision: 11, snapshot_order_id: 1 },
+          status_by_indicator_id: { "tm-fence-2": "ok" },
+          tables_by_indicator_id: {
+            "tm-fence-2": [{ ...baseTable, indicator_id: "tm-fence-2" }],
+          },
+        });
+
+      let crossBootPromise!: Promise<AgentActiveIndicator[] | null>;
+      await act(async () => {
+        crossBootPromise = store.loadPaneMtfTable("pane-1");
+        await store.loadPaneMtfTable("pane-2");
+      });
+      expect(crossBootSignal?.aborted).toBe(false);
+      await act(async () => {
+        rejectCrossBoot409(new ApiError(503, "Overloaded from old boot"));
+        const res = await crossBootPromise;
+        expect(res).toBeNull();
+      });
+      expect(useAgentStore.getState().tableCapacityStaleByPane["pane-1"]).toBe(false);
       expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
     } finally {
       useChartSettingsStore.getState().reset();

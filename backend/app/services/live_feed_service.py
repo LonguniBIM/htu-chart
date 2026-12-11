@@ -3041,6 +3041,7 @@ class LiveFeedService:
             had_gap = False
             gap_from_rest_issues = False
             superseded_by_newer_fence = False
+            corrupted_end = backfill_end
             if issues:
                 corrupted_end = (
                     closed_end
@@ -3050,21 +3051,6 @@ class LiveFeedService:
                     )
                     else backfill_end
                 )
-                q_fence_seq = await self._await_shielded(
-                    self._sqlite.commit_quarantine_rule_a(
-                        key,
-                        backfill_start,
-                        corrupted_end,
-                        quarantined_count=len(issues),
-                        truncated=page_res.truncated,
-                        provider_gap=page_res.provider_gap,
-                        if_not_superseded_since=repair_fence_seq,
-                    )
-                )
-                if q_fence_seq > 0:
-                    await self._sqlite.record_quality_issues(key, issues)
-                else:
-                    superseded_by_newer_fence = True
                 had_gap = True
                 gap_from_rest_issues = True
                 c_state.unresolved_gaps += 1
@@ -3348,7 +3334,22 @@ class LiveFeedService:
             had_gap = True
         else:
             if issues:
-                await _write_closed_to_persist()
+                q_fence_seq = await self._await_shielded(
+                    self._sqlite.commit_quarantine_rule_a(
+                        key,
+                        backfill_start,
+                        corrupted_end,
+                        quarantined_count=len(issues),
+                        truncated=page_res.truncated,
+                        provider_gap=page_res.provider_gap,
+                        if_not_superseded_since=repair_fence_seq,
+                        parquet_write=_write_closed_to_persist,
+                    )
+                )
+                if q_fence_seq > 0:
+                    await self._sqlite.record_quality_issues(key, issues)
+                else:
+                    superseded_by_newer_fence = True
             elif repair_fence_seq is not None:
                 committed = await self._await_shielded(
                     self._sqlite.commit_paired_repair(
@@ -3815,6 +3816,17 @@ class LiveFeedService:
                     interval_end=r_end,
                 )
                 if issues:
+                    async def _quarantine_bootstrap_write(
+                        vb: list[OHLCVBar] = valid_bars,
+                    ) -> Any:
+                        await self._parquet.upsert_bars(
+                            key_15m,
+                            vb,
+                            root_symbol=c_state.root_symbol,
+                            now_utc=eff_now,
+                        )
+                        self._ensure_generation(expected_gen)
+
                     q_seq = await self._await_shielded(
                         self._sqlite.commit_quarantine_rule_a(
                             key_15m,
@@ -3824,17 +3836,11 @@ class LiveFeedService:
                             truncated=page_res.truncated,
                             provider_gap=page_res.provider_gap,
                             if_not_superseded_since=fence_seq,
+                            parquet_write=_quarantine_bootstrap_write,
                         )
                     )
                     if q_seq > 0:
                         await self._sqlite.record_quality_issues(key_15m, issues)
-                        await self._parquet.upsert_bars(
-                            key_15m,
-                            valid_bars,
-                            root_symbol=c_state.root_symbol,
-                            now_utc=eff_now,
-                        )
-                        self._ensure_generation(expected_gen)
                 else:
                     async def _bootstrap_write(
                         vb: list[OHLCVBar] = valid_bars,

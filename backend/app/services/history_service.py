@@ -222,7 +222,7 @@ class HistoryBackfillService:
                             )[:2048],
                         )
                     )
-                elif val.bar.time < valid_window_start or val.bar.time > interval_end:
+                elif val.bar.time < valid_window_start or val.bar.time >= interval_end:
                     safe_bar_time = (
                         val.bar.time
                         if _SQLITE_INT64_MIN <= val.bar.time <= _SQLITE_INT64_MAX
@@ -230,7 +230,7 @@ class HistoryBackfillService:
                     )
                     detail = self._redact(
                         f"Bar timestamp {val.bar.time} outside "
-                        f"[{valid_window_start}, {interval_end}]",
+                        f"[{valid_window_start}, {interval_end})",
                         redaction_secrets,
                     )
                     issues.append(
@@ -452,31 +452,40 @@ class HistoryBackfillService:
                     any_provider_gap = True
 
                 if q_count > 0:
-                    q_fence_seq = await _await_thread_joined(
-                        lambda r_s=r_start, r_e=r_end, qc=q_count, pr=page_res, seq=fence_seq: (
-                            self._sqlite.commit_quarantine_rule_a(
-                                source_key,
-                                r_s,
-                                r_e,
-                                quarantined_count=qc,
-                                truncated=pr.truncated,
-                                provider_gap=pr.provider_gap,
-                                if_not_superseded_since=seq,
-                            )
+                    async def _quarantine_write(
+                        vb: list[OHLCVBar] = valid_bars,
+                    ) -> Any:
+                        return await self._parquet.upsert_bars(
+                            source_key,
+                            vb,
+                            root_symbol=eff_root,
+                            now_utc=eff_now,
                         )
-                    )
+
+                    def _run_quarantine(
+                        r_s: int = r_start,
+                        r_e: int = r_end,
+                        qc: int = q_count,
+                        pr: Any = page_res,
+                        seq: int = fence_seq,
+                        pw: Any = _quarantine_write,
+                    ) -> Any:
+                        return self._sqlite.commit_quarantine_rule_a(
+                            source_key,
+                            r_s,
+                            r_e,
+                            quarantined_count=qc,
+                            truncated=pr.truncated,
+                            provider_gap=pr.provider_gap,
+                            if_not_superseded_since=seq,
+                            parquet_write=pw,
+                        )
+
+                    q_fence_seq = await _await_thread_joined(_run_quarantine)
                     if q_fence_seq > 0:
                         await _await_thread_joined(
                             lambda issues=issues: self._sqlite.record_quality_issues(
                                 source_key, issues
-                            )
-                        )
-                        await _await_thread_joined(
-                            lambda valid_bars=valid_bars: self._parquet.upsert_bars(
-                                source_key,
-                                valid_bars,
-                                root_symbol=eff_root,
-                                now_utc=eff_now,
                             )
                         )
                 else:
@@ -619,31 +628,42 @@ class HistoryBackfillService:
                 )
                 _check_backfill_stop(stop_event)
                 if tail_issues:
+                    async def _tail_quarantine_write(
+                        vt: list[OHLCVBar] = valid_tail,
+                    ) -> Any:
+                        return await self._parquet.upsert_bars(
+                            source_key,
+                            vt,
+                            root_symbol=eff_root,
+                            now_utc=eff_now,
+                        )
+
                     await _await_thread_joined(
                         lambda tail_issues=tail_issues: self._sqlite.record_quality_issues(
                             source_key, tail_issues
                         )
                     )
+                    def _run_tail_quarantine(ts: int = tail_start) -> Any:
+                        return self._sqlite.commit_quarantine_rule_a(
+                            source_key,
+                            ts,
+                            fetch_end,
+                            quarantined_count=len(tail_issues),
+                            truncated=tail_res.truncated,
+                            provider_gap=tail_res.provider_gap,
+                            parquet_write=_tail_quarantine_write,
+                        )
+
+                    await _await_thread_joined(_run_tail_quarantine)
+                else:
                     await _await_thread_joined(
-                        lambda tail_start=tail_start, tail_issues=tail_issues, tail_res=tail_res: (
-                            self._sqlite.commit_quarantine_rule_a(
-                                source_key,
-                                tail_start,
-                                fetch_end,
-                                quarantined_count=len(tail_issues),
-                                truncated=tail_res.truncated,
-                                provider_gap=tail_res.provider_gap,
-                            )
+                        lambda valid_tail=valid_tail: self._parquet.upsert_bars(
+                            source_key,
+                            valid_tail,
+                            root_symbol=eff_root,
+                            now_utc=eff_now,
                         )
                     )
-                await _await_thread_joined(
-                    lambda valid_tail=valid_tail: self._parquet.upsert_bars(
-                        source_key,
-                        valid_tail,
-                        root_symbol=eff_root,
-                        now_utc=eff_now,
-                    )
-                )
 
                 tail_quarantined = len(tail_issues)
                 tail_truncated = tail_res.truncated
@@ -695,11 +715,10 @@ class HistoryBackfillService:
                     for issue in resample_issues:
                         await _await_thread_joined(
                             lambda target_key=target_key, issue=issue: (
-                                self._sqlite.record_coverage(
+                                self._sqlite.commit_quarantine_rule_a(
                                     target_key,
                                     issue.interval_start,
                                     issue.interval_end,
-                                    status="CORRUPTED",
                                     quarantined_count=1,
                                 )
                             )
