@@ -3546,13 +3546,13 @@ class LiveFeedService:
                             raw_payload=safe_detail[:2048],
                         )
                     )
-                    await self._record_coverage_locked(
-                        key_htf,
-                        rej_time,
-                        rej_end,
-                        status="CORRUPTED",
-                        expected_gen=expected_gen,
-                        quarantined_count=1,
+                    await self._await_shielded(
+                        self._sqlite.commit_quarantine_rule_a(
+                            key_htf,
+                            rej_time,
+                            rej_end,
+                            quarantined_count=1,
+                        )
                     )
                     self._record_gap_bucket(c_state, htf, rej_time)
                     c_state.unresolved_gaps += 1
@@ -3563,16 +3563,23 @@ class LiveFeedService:
                 self._ensure_generation(expected_gen)
 
             closed_htf = [evt.bar for evt in recon_htf.closed_bars]
+
+            async def _write_htf_closed(
+                _key_htf: StorageDatasetKey = key_htf,
+                _closed_htf: list[OHLCVBar] = closed_htf,
+            ) -> None:
+                if _closed_htf:
+                    self._ensure_generation(expected_gen)
+                    await self._parquet.upsert_bars(
+                        _key_htf,
+                        _closed_htf,
+                        root_symbol=c_state.root_symbol,
+                        now_utc=eff_now,
+                    )
+                    self._ensure_generation(expected_gen)
+
             if closed_htf:
                 recovered_any_closed = True
-                self._ensure_generation(expected_gen)
-                await self._parquet.upsert_bars(
-                    key_htf,
-                    closed_htf,
-                    root_symbol=c_state.root_symbol,
-                    now_utc=eff_now,
-                )
-                self._ensure_generation(expected_gen)
 
             htf_gap_start = c_state.unhealed_gap_starts.get(htf)
             htf_clean = (
@@ -3648,18 +3655,32 @@ class LiveFeedService:
                         else [],
                         overlapping_htf_spans,
                     )
-                    for c_s, c_e in clean_htf_spans:
-                        await self._record_coverage_locked(
-                            key_htf,
-                            c_s,
-                            c_e,
-                            status="COMPLETE",
-                            expected_gen=expected_gen,
-                            c_state=c_state,
-                            increment_heal_seq=True,
-                            heal_existing=True,
-                        )
-                        self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
+                    if clean_htf_spans:
+                        htf_fences = [
+                            await self._await_shielded(
+                                self._sqlite.begin_paired_repair(key_htf, c_s, c_e)
+                            )
+                            for c_s, c_e in clean_htf_spans
+                        ]
+                        wrote_htf_parquet = False
+                        for (c_s, c_e), htf_fence in zip(clean_htf_spans, htf_fences, strict=True):
+                            committed = await self._await_shielded(
+                                self._sqlite.commit_paired_repair(
+                                    key_htf,
+                                    c_s,
+                                    c_e,
+                                    fence_seq=htf_fence,
+                                    parquet_write=(
+                                        _write_htf_closed if not wrote_htf_parquet else None
+                                    ),
+                                )
+                            )
+                            if committed:
+                                wrote_htf_parquet = True
+                                c_state.coverage_heal_seq += 1
+                                self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
+                    else:
+                        await _write_htf_closed()
                     clean_closed_htf = [
                         b.time
                         for b in closed_htf
@@ -3700,22 +3721,32 @@ class LiveFeedService:
                             )
                 else:
                     if htf_closed_end > covered_start_utc:
-                        await self._record_coverage_locked(
-                            key_htf,
-                            covered_start_utc,
-                            htf_closed_end,
-                            status="COMPLETE",
-                            expected_gen=expected_gen,
-                            c_state=c_state,
-                            increment_heal_seq=True,
-                            heal_existing=True,
+                        htf_fence = await self._await_shielded(
+                            self._sqlite.begin_paired_repair(
+                                key_htf, covered_start_utc, htf_closed_end
+                            )
                         )
+                        committed = await self._await_shielded(
+                            self._sqlite.commit_paired_repair(
+                                key_htf,
+                                covered_start_utc,
+                                htf_closed_end,
+                                fence_seq=htf_fence,
+                                parquet_write=_write_htf_closed,
+                            )
+                        )
+                        if committed:
+                            c_state.coverage_heal_seq += 1
+                    else:
+                        await _write_htf_closed()
                     self._clear_healed_gap_buckets(c_state, htf, covered_start_utc, htf_closed_end)
                     if recon_htf.last_closed_bar_time is not None:
                         updated_wm = await self._sqlite.upsert_watermark(
                             key_htf, recon_htf.last_closed_bar_time
                         )
                         c_state.watermarks[htf] = updated_wm.last_closed_bar_time
+            else:
+                await _write_htf_closed()
 
             for closed_evt in recon_htf.closed_bars:
                 self._ensure_generation(expected_gen)

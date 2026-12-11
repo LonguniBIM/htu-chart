@@ -222,7 +222,7 @@ class HistoryBackfillService:
                             )[:2048],
                         )
                     )
-                elif val.bar.time < valid_window_start or val.bar.time >= interval_end:
+                elif val.bar.time < valid_window_start or val.bar.time > interval_end:
                     safe_bar_time = (
                         val.bar.time
                         if _SQLITE_INT64_MIN <= val.bar.time <= _SQLITE_INT64_MAX
@@ -246,6 +246,10 @@ class HistoryBackfillService:
                             )[:2048],
                         )
                     )
+                elif val.bar.time == interval_end:
+                    # TopstepX retrieveBars endTime is inclusive; drop exact right-edge bar
+                    # from valid_bars so [a, b) never overwrites bar b owned by [b, c).
+                    continue
                 else:
                     valid_bars.append(val.bar)
             else:

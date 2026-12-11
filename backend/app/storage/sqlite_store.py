@@ -1651,11 +1651,16 @@ class SqliteStore:
                         blocking_other_rows = []
                     else:
                         # Direct heal/coverage writes without a paired repair fence MUST NOT
-                        # clear active CORRUPTED rows owned by a fence (fence_seq > 0).
+                        # clear active CORRUPTED rows owned by a paired repair or Rule A
+                        # quarantine (fence_seq > 0 with explicit repair_reason).
                         clearable_rows = [
                             row
                             for row in non_complete_rows
-                            if not (row["status"] == "CORRUPTED" and int(row["fence_seq"]) > 0)
+                            if not (
+                                row["status"] == "CORRUPTED"
+                                and int(row["fence_seq"]) > 0
+                                and str(row["repair_reason"] or "") != ""
+                            )
                         ]
                         blocking_other_rows = [
                             row

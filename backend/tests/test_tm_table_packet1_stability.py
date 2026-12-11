@@ -2117,11 +2117,13 @@ def test_history_backfill_enforces_half_open_interval_end_boundary(tmp_path: Pat
             root_symbol="MES",
             now_utc=c_end,
         )
+        bars_a = await parquet.read_bars(key, start_ts=a_start, end_ts=b_bound - 1)
+        assert len(bars_a) == 1 and bars_a[0].close == 5001.0
         bars_b = await parquet.read_bars(key, start_ts=b_bound, end_ts=b_bound)
         assert len(bars_b) == 1
         assert bars_b[0].close == 5501.0
         cov = await sqlite.get_coverage_intervals(key)
-        assert any(iv.status == "CORRUPTED" and iv.end_ts == b_bound for iv in cov)
+        assert cov and all(iv.status == "COMPLETE" for iv in cov)
 
     try:
         asyncio.run(_run())
