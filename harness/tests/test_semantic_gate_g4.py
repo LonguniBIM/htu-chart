@@ -1983,3 +1983,59 @@ def test_g4_round3_regressions_bucket_counters_reboot_lease_nondict_decision_and
     )
     # 1 observed + 1 reconstructed MISSING_NEVER_OBSERVED = 2 visibility_unverified records
     assert rep["reconciled_census"]["visibility_unverified_count"] == 2
+
+
+def test_g4_final_regression_budget_skip_upgraded_by_live_evaluated(tmp_path: Path) -> None:
+    obs_dir = tmp_path / "obs_upgrade"
+    state_dir = tmp_path / "state_upgrade"
+    # 1st run hits transient SKIPPED_OBSERVER_BUDGET before reservation
+    p1 = sg4._write_non_advisory_observation(
+        canonical_out_dir=obs_dir,
+        state_dir=state_dir,
+        finding_id="F-01",
+        canonical_attempt_key="a" * 64,
+        decision_event_id="d1",
+        status="SKIPPED_OBSERVER_BUDGET",
+        replayed=False,
+        embargo_artifact_sha256=None,
+        provenance="real_g4_structured_only",
+        policy_sha256="p" * 64,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        eval_key_sha256="e" * 64,
+    )
+    assert p1 is not None and json.loads(p1.read_text(encoding="utf-8"))["status"] == "SKIPPED_OBSERVER_BUDGET"
+
+    # 2nd run succeeds with LIVE_EVALUATED -> upgrades the transient SKIPPED_OBSERVER_BUDGET observation
+    p2 = sg4._write_non_advisory_observation(
+        canonical_out_dir=obs_dir,
+        state_dir=state_dir,
+        finding_id="F-01",
+        canonical_attempt_key="a" * 64,
+        decision_event_id="d1",
+        status="LIVE_EVALUATED",
+        replayed=False,
+        embargo_artifact_sha256="f" * 64,
+        provenance="real_g4_structured_only",
+        policy_sha256="p" * 64,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        eval_key_sha256="e" * 64,
+    )
+    assert p2 == p1
+    assert json.loads(p2.read_text(encoding="utf-8"))["status"] == "LIVE_EVALUATED"
+
+    # 3rd write with a different status never overwrites LIVE_EVALUATED
+    sg4._write_non_advisory_observation(
+        canonical_out_dir=obs_dir,
+        state_dir=state_dir,
+        finding_id="F-01",
+        canonical_attempt_key="a" * 64,
+        decision_event_id="d1",
+        status="DEGRADED_FALLBACK",
+        replayed=False,
+        embargo_artifact_sha256=None,
+        provenance="real_g4_structured_only",
+        policy_sha256="p" * 64,
+        g4_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        eval_key_sha256="e" * 64,
+    )
+    assert json.loads(p2.read_text(encoding="utf-8"))["status"] == "LIVE_EVALUATED"

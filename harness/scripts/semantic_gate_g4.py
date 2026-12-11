@@ -2862,7 +2862,19 @@ def _write_non_advisory_observation(
         "advice_sealed": True,
     }
     try:
-        sg.atomic_link_publish(obs_path, obs_record)
+        won, _tmp = sg.atomic_link_publish(obs_path, obs_record)
+        if not won and status != "SKIPPED_OBSERVER_BUDGET" and obs_path.is_file():
+            # Upgrade transient pre-admission SKIPPED_OBSERVER_BUDGET observation to terminal/LIVE result
+            # without ever overwriting an existing LIVE_EVALUATED or terminal observation.
+            try:
+                existing_obs = json.loads(obs_path.read_text(encoding="utf-8"))
+            except Exception:
+                existing_obs = None
+            if (
+                isinstance(existing_obs, dict)
+                and existing_obs.get("status") == "SKIPPED_OBSERVER_BUDGET"
+            ):
+                _atomic_write_json(obs_path, obs_record)
         return obs_path
     except OSError:
         append_g4_telemetry_loss(
