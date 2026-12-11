@@ -1383,7 +1383,10 @@ class BarAggregator:
 
         eligible_ticks.sort(key=lambda item: (item[0], item[1]))
 
-        temp_agg = BarAggregator(timeframes=(tf,))
+        temp_agg = BarAggregator(
+            timeframes=(tf,),
+            late_tick_grace_sec=self._late_tick_grace_sec,
+        )
         if auth_cutoff is not None:
             temp_agg.set_last_closed_time(cid, eff_live, tf, auth_cutoff)
         pre_open = self._open_bars.get(stream_key)
@@ -1434,6 +1437,32 @@ class BarAggregator:
             if not pending_set:
                 self._incomplete_open_buckets.pop(stream_key, None)
                 pending_set = None
+
+        if self._late_tick_grace_sec > 0:
+            rebuilt_grace = temp_agg._grace_open_bars.get(stream_key)
+            if (
+                rebuilt_grace is not None
+                and (auth_cutoff is None or rebuilt_grace.bar.time > auth_cutoff)
+                and eff_now < self._bar_deadline_utc(rebuilt_grace.bar.time, tf, eff_root)
+            ):
+                if mark_open_incomplete:
+                    rebuilt_grace.incomplete = True
+                if pending_set is not None and rebuilt_grace.bar.time in pending_set:
+                    rebuilt_grace.incomplete = True
+                    pending_set.discard(rebuilt_grace.bar.time)
+                    if not pending_set:
+                        self._incomplete_open_buckets.pop(stream_key, None)
+                        pending_set = None
+                self._grace_open_bars[stream_key] = rebuilt_grace
+            rebuilt_futures = temp_agg._pending_future_bars.get(stream_key)
+            if rebuilt_futures:
+                copied_futures = {
+                    b_ts: st
+                    for b_ts, st in rebuilt_futures.items()
+                    if auth_cutoff is None or b_ts > auth_cutoff
+                }
+                if copied_futures:
+                    self._pending_future_bars[stream_key] = copied_futures
 
         rebuilt_open = temp_agg.get_open_bar(cid, eff_live, tf)
         open_event: AggregatedBarEvent | None = None

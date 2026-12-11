@@ -3545,9 +3545,17 @@ class LiveFeedService:
             self._recovered_historical_count += 1
             await self._emit_signal(closed_evt, "RECOVERED_HISTORICAL")
 
-        if recon.open_bar is not None and self._broadcaster is not None:
-            self._ensure_generation(expected_gen)
-            self._broadcaster.publish_bar(recon.open_bar)
+        if recon.open_bar is not None:
+            skey_open = (
+                recon.open_bar.contract_id,
+                recon.open_bar.live_mode,
+                recon.open_bar.timeframe,
+            )
+            if self._is_stream_held(skey_open):
+                self._hold_successor_open(recon.open_bar)
+            elif self._broadcaster is not None:
+                self._ensure_generation(expected_gen)
+                self._broadcaster.publish_bar(recon.open_bar)
 
         return had_gap, backfill_start, recon, bool(recon.closed_bars), non_blocking_gap_spans
 
@@ -3913,9 +3921,17 @@ class LiveFeedService:
                 self._recovered_historical_count += 1
                 await self._emit_signal(closed_evt, "RECOVERED_HISTORICAL")
 
-            if recon_htf.open_bar is not None and self._broadcaster is not None:
-                self._ensure_generation(expected_gen)
-                self._broadcaster.publish_bar(recon_htf.open_bar)
+            if recon_htf.open_bar is not None:
+                skey_open = (
+                    recon_htf.open_bar.contract_id,
+                    recon_htf.open_bar.live_mode,
+                    recon_htf.open_bar.timeframe,
+                )
+                if self._is_stream_held(skey_open):
+                    self._hold_successor_open(recon_htf.open_bar)
+                elif self._broadcaster is not None:
+                    self._ensure_generation(expected_gen)
+                    self._broadcaster.publish_bar(recon_htf.open_bar)
         return recovered_any_closed
 
     async def _bootstrap_scanner_15m_history(
@@ -4321,6 +4337,8 @@ class LiveFeedService:
             t.cancel()
         if prior_tasks:
             await asyncio.gather(*prior_tasks, return_exceptions=True)
+        while pending_corrupt := [t for t in self._corrupt_commit_tasks if not t.done()]:
+            await asyncio.gather(*pending_corrupt, return_exceptions=True)
         self._live_persist_queue.clear()
         self._live_pending_open.clear()
         self._in_flight_persist_batch = ()
@@ -4621,13 +4639,29 @@ class LiveFeedService:
         self,
         closed_events: Sequence[AggregatedBarEvent],
     ) -> list[AggregatedBarEvent]:
+        in_flight_unacked = [
+            evt
+            for evt in self._in_flight_persist_batch
+            if evt.bar.is_closed
+            and evt.bar.time
+            in self._pending_close_ack.get(
+                (evt.contract_id, evt.live_mode, evt.timeframe),
+                (),
+            )
+        ]
+        queued_unacked = [
+            item.bar_evt
+            for item in self._live_persist_queue
+            if item.bar_evt.bar.is_closed
+            and item.bar_evt.bar.time
+            in self._pending_close_ack.get(
+                (item.bar_evt.contract_id, item.bar_evt.live_mode, item.bar_evt.timeframe),
+                (),
+            )
+        ]
         return (
-            [evt for evt in self._in_flight_persist_batch if evt.bar.is_closed]
-            + [
-                item.bar_evt
-                for item in self._live_persist_queue
-                if item.bar_evt.bar.is_closed
-            ]
+            in_flight_unacked
+            + queued_unacked
             + [evt for evt in closed_events if evt.bar.is_closed]
         )
 
@@ -4890,17 +4924,17 @@ class LiveFeedService:
         closed_events = [evt for evt in res.events if evt.bar.is_closed]
         open_events = [evt for evt in res.events if not evt.bar.is_closed]
         if res.stale_local_buckets and event.source_target != "GatewayQuote":
-            if closed_events and self._can_start_recovery_now():
+            unacked_pending = self._collect_unacked_closed_bars(closed_events)
+            if unacked_pending and self._can_start_recovery_now():
                 self._handle_stale_local_buckets(
                     event.contract_id,
                     res.stale_local_buckets,
                     trigger_reconcile=False,
                 )
-                unacked_closed = self._collect_unacked_closed_bars(closed_events)
                 self._corrupt_commit_pending = True
                 self._bump_generation_and_cancel_live_tasks()
                 if not self._spawn_corrupt_commit_task(
-                    unacked_closed,
+                    unacked_pending,
                     err_msg="Stale local bucket reconcile interrupted live close commit",
                     name="live_stale_reconcile_corrupt",
                     trigger_recovery=True,
@@ -4974,11 +5008,14 @@ class LiveFeedService:
                 or self._live_persist_worker_task.done()
             ):
                 self._ensure_live_persist_worker()
-            if self._live_persist_worker_task is not None:
+            if (
+                self._live_persist_worker_task is not None
+                and not self._live_persist_worker_task.done()
+            ):
                 await asyncio.gather(self._live_persist_worker_task, return_exceptions=True)
-            elif self._live_tick_tasks:
+            elif any(not t.done() for t in self._live_tick_tasks):
                 await asyncio.gather(*tuple(self._live_tick_tasks), return_exceptions=True)
-            elif self._corrupt_commit_tasks:
+            elif any(not t.done() for t in self._corrupt_commit_tasks):
                 await asyncio.gather(*tuple(self._corrupt_commit_tasks), return_exceptions=True)
             else:
                 break
