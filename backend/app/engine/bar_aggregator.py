@@ -462,15 +462,18 @@ class BarAggregator:
         *,
         contract_id: str | None = None,
         live_mode: bool | None = None,
+        timeframe: str | None = None,
     ) -> list[tuple[str, bool, str, int]]:
         """Drain (contract_id, live_mode, tf, bar_time) entries rejected due to incomplete data."""
         target_cid = _normalize_contract_id(contract_id) if contract_id is not None else None
+        target_tf = normalize_timeframe(timeframe) if timeframe is not None else None
         matched: list[tuple[str, bool, str, int]] = []
         remaining: list[tuple[str, bool, str, int]] = []
         for item in self._discarded_incomplete_bars:
             cid_ok = target_cid is None or item[0] == target_cid
             mode_ok = live_mode is None or item[1] == bool(live_mode)
-            if cid_ok and mode_ok:
+            tf_ok = target_tf is None or item[2] == target_tf
+            if cid_ok and mode_ok and tf_ok:
                 matched.append(item)
             else:
                 remaining.append(item)
@@ -1252,10 +1255,12 @@ class BarAggregator:
         *,
         contract_id: str | None = None,
         live_mode: bool | None = None,
+        timeframe: str | None = None,
     ) -> list[AggregatedBarEvent]:
         """Finalize any provisional open bars whose CME bucket close has elapsed by now_utc."""
         eff_now = now_utc if now_utc is not None else _utc_now_sec()
         target_cid = _normalize_contract_id(contract_id) if contract_id is not None else None
+        target_tf = normalize_timeframe(timeframe) if timeframe is not None else None
         flushed: list[AggregatedBarEvent] = []
 
         if self._late_tick_grace_sec > 0:
@@ -1269,10 +1274,12 @@ class BarAggregator:
                 )
             )
             for stream_key in candidate_keys:
-                cid, lmode, _tf = stream_key
+                cid, lmode, tf = stream_key
                 if target_cid is not None and cid != target_cid:
                     continue
                 if live_mode is not None and lmode != bool(live_mode):
+                    continue
+                if target_tf is not None and tf != target_tf:
                     continue
                 eff_root = self._resolve_root(cid, lmode, None)
                 due_closed, _ = self._drain_due_grace_bars(stream_key, eff_now, eff_root)
@@ -1284,6 +1291,8 @@ class BarAggregator:
             if target_cid is not None and cid != target_cid:
                 continue
             if live_mode is not None and lmode != bool(live_mode):
+                continue
+            if target_tf is not None and tf != target_tf:
                 continue
             open_bar = self._open_bars[stream_key]
             eff_root = self._resolve_root(cid, lmode, None)
@@ -1335,8 +1344,8 @@ class BarAggregator:
         eff_now = now_utc if now_utc is not None else _utc_now_sec()
         eff_root = self._resolve_root(cid, eff_live, root_symbol)
         stream_key = (cid, eff_live, tf)
-        self._grace_open_bars.pop(stream_key, None)
-        self._pending_future_bars.pop(stream_key, None)
+        pre_grace = self._grace_open_bars.pop(stream_key, None)
+        pre_future = self._pending_future_bars.pop(stream_key, None)
 
         closed_by_time: dict[int, OHLCVBar] = {}
         for bar in historical_bars:
@@ -1389,11 +1398,27 @@ class BarAggregator:
         )
         if auth_cutoff is not None:
             temp_agg.set_last_closed_time(cid, eff_live, tf, auth_cutoff)
+        if (
+            self._late_tick_grace_sec > 0
+            and pre_grace is not None
+            and (auth_cutoff is None or pre_grace.bar.time > auth_cutoff)
+        ):
+            temp_agg._grace_open_bars[stream_key] = pre_grace
         pre_open = self._open_bars.get(stream_key)
         if pre_open is not None and (auth_cutoff is None or pre_open.time > auth_cutoff):
             temp_agg._open_bars[stream_key] = pre_open
             if stream_key in self._open_bar_ts_bounds:
                 temp_agg._open_bar_ts_bounds[stream_key] = self._open_bar_ts_bounds[stream_key]
+            if stream_key in self._incomplete_open_bars:
+                temp_agg._incomplete_open_bars.add(stream_key)
+        if self._late_tick_grace_sec > 0 and pre_future:
+            retained_futures = {
+                b_time: state
+                for b_time, state in pre_future.items()
+                if auth_cutoff is None or b_time > auth_cutoff
+            }
+            if retained_futures:
+                temp_agg._pending_future_bars[stream_key] = retained_futures
 
         tick_closed_bars: dict[int, OHLCVBar] = {}
         stale_unconfirmed_times: set[int] = set()
@@ -1414,7 +1439,10 @@ class BarAggregator:
         ):
             tick_closed_bars[flushed_evt.bar.time] = flushed_evt.bar
 
-        for unconfirmed_time in sorted(set(tick_closed_bars) | stale_unconfirmed_times):
+        discarded_times = {d_t for _, _, _, d_t in temp_agg._discarded_incomplete_bars}
+        for unconfirmed_time in sorted(
+            set(tick_closed_bars) | stale_unconfirmed_times | discarded_times
+        ):
             if unconfirmed_time not in closed_by_time:
                 self._discarded_incomplete_bars.append((cid, eff_live, tf, unconfirmed_time))
 

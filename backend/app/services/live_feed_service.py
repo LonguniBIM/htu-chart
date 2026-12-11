@@ -3288,6 +3288,7 @@ class LiveFeedService:
                             now_utc=grace_flush_now,
                             contract_id=cid,
                             live_mode=c_state.live_mode,
+                            timeframe=tf,
                         )
                 k_rev = (cid.strip().upper(), bool(c_state.live_mode))
                 self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
@@ -3329,7 +3330,7 @@ class LiveFeedService:
         # Preserve any unconfirmed tick-closed buckets at or after closed_end (P1-NEW-002),
         # and prevent local-only cached bars from self-healing buffered unconfirmed buckets.
         discarded_in_recon = self._aggregator.pop_discarded_incomplete_bars(
-            contract_id=cid, live_mode=c_state.live_mode
+            contract_id=cid, live_mode=c_state.live_mode, timeframe=tf
         )
         discarded_tf_times = {
             d_time

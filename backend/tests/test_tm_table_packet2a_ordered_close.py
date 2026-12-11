@@ -441,8 +441,21 @@ def test_due_bars_finalize_strictly_ascending_and_promote_earliest_non_due() -> 
         buffered_ticks=[],
         now_utc=t_1818 + 121,
     )
+    assert agg.has_grace_open_bar(CID_MES, False, "1m") is True
+    assert m1_key in agg._pending_future_bars
+    agg.reconcile_recovery(
+        contract_id=CID_MES,
+        live_mode=False,
+        timeframe="1m",
+        historical_bars=[
+            OHLCVBar(t_1818 + 180, 105.0, 107.0, 105.0, 107.0, 1.0, is_closed=True)
+        ],
+        buffered_ticks=[],
+        now_utc=t_1818 + 240,
+    )
     assert agg.has_grace_open_bar(CID_MES, False, "1m") is False
     assert m1_key not in agg._pending_future_bars
+    agg.pop_discarded_incomplete_bars(contract_id=CID_MES, live_mode=False)
 
     agg.process_tick(NormalizedTick(CID_MES, False, t_1818 + 250, 108.0, 1.0), now_utc=t_1818 + 245)
     agg.process_tick(NormalizedTick(CID_MES, False, t_1818 + 310, 109.0, 1.0), now_utc=t_1818 + 300)
@@ -2482,7 +2495,7 @@ async def test_r3_p1_04_reconcile_recovery_preserves_unexpired_grace_and_holds_o
     assert agg.has_grace_open_bar(CID_MES, False, "1m") is True
     m1_key = (CID_MES, False, "1m")
     assert agg._grace_open_bars[m1_key].bar.time == t_1814
-    assert agg._grace_open_bars[m1_key].bar.volume == 3.0
+    assert agg._grace_open_bars[m1_key].bar.volume == 4.0
     assert recon.open_bar is not None and recon.open_bar.bar.time == t_1815
 
     # End-to-end LiveFeedService recovery: 18:15 open bar stays held while 18:14 grace is active.
@@ -2693,6 +2706,168 @@ async def test_r3_p1_03_inflight_multi_group_overflow_keeps_already_acked_group_
                 )
             finally:
                 release_group2.set()
+                await svc.stop()
+    finally:
+        sqlite_store.close()
+
+
+def test_r4_p1_01_reconcile_recovery_empty_buffered_ticks_preserves_grace_and_future() -> None:
+    """Contract: reconcile_recovery at 18:15:01 with empty buffered_ticks (and REST not covering
+    18:14) preserves BOTH 1m@18:14 in _grace_open_bars and 1m@18:16 in _pending_future_bars, and
+    flushing at 18:15:02 closes 1m@18:14 cleanly with original OHLCV.
+
+    Defect caught (P1-01): Unconditionally popping _grace_open_bars and _pending_future_bars
+    before seeding temp_agg wiped unexpired pre-reconcile grace/future bars when buffered_ticks=[].
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1813 = t_1800 + (13 * 60)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+    t_1816 = t_1800 + (16 * 60)
+
+    agg = BarAggregator(timeframes=("1m",), late_tick_grace_sec=2)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1814 + 10, 5950.0, 2.0), now_utc=t_1814 + 10)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1814 + 30, 5952.0, 3.0), now_utc=t_1814 + 30)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1815 + 5, 5951.0, 1.0), now_utc=t_1815 + 1)
+    agg.process_tick(NormalizedTick(CID_MES, False, t_1816 + 5, 5954.0, 4.0), now_utc=t_1815 + 1)
+
+    m1_key = (CID_MES, False, "1m")
+    assert agg.has_grace_open_bar(CID_MES, False, "1m") is True
+    assert agg._grace_open_bars[m1_key].bar.volume == 5.0
+    assert set(agg._pending_future_bars[m1_key].keys()) == {t_1816}
+
+    recon = agg.reconcile_recovery(
+        contract_id=CID_MES,
+        live_mode=False,
+        timeframe="1m",
+        historical_bars=[OHLCVBar(t_1813, 5949.0, 5950.0, 5948.5, 5949.5, 6.0, is_closed=True)],
+        buffered_ticks=[],
+        now_utc=t_1815 + 1,
+        root_symbol="MES",
+        mark_open_incomplete=False,
+    )
+    assert agg.has_grace_open_bar(CID_MES, False, "1m") is True
+    assert agg._grace_open_bars[m1_key].bar.time == t_1814
+    assert agg._grace_open_bars[m1_key].bar.high == 5952.0
+    assert agg._grace_open_bars[m1_key].bar.volume == 5.0
+    assert set(agg._pending_future_bars[m1_key].keys()) == {t_1816}
+    assert recon.open_bar is not None and recon.open_bar.bar.time == t_1815
+
+    flushed = agg.flush_closed_bars(now_utc=t_1815 + 2)
+    assert [e.bar.time for e in flushed] == [t_1814]
+    assert flushed[0].bar.volume == 5.0
+    assert flushed[0].bar.high == 5952.0
+    assert agg.has_grace_open_bar(CID_MES, False, "1m") is False
+    open_1m = agg.get_open_bar(CID_MES, False, "1m")
+    assert open_1m is not None and open_1m.time == t_1815
+    assert set(agg._pending_future_bars[m1_key].keys()) == {t_1816}
+
+
+@pytest.mark.asyncio
+async def test_r4_p2_r04_02_single_tf_recovery_preserves_other_tf_discarded_markers(
+    tmp_path: Path,
+) -> None:
+    """Contract: Single-TF REST recovery for 1m flushes and pops discarded incomplete bars ONLY
+    for timeframe="1m", leaving 15m incomplete/discarded markers untouched for 15m recovery.
+
+    Defect caught (P2-R04-02): Calling flush_closed_bars and pop_discarded_incomplete_bars
+    without timeframe=tf during 1m recovery dropped 15m discarded markers.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1813 = t_1800 + (13 * 60)
+    t_1814 = t_1800 + (14 * 60)
+    t_1815 = t_1800 + (15 * 60)
+    clock_ref = [t_1815 + 1]
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True, late_tick_grace_sec=2)
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+
+        def _rest_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/Auth/loginKey":
+                return httpx.Response(200, json={"success": True, "token": "jwt-r4-p2r0402"})
+            if request.url.path == "/api/History/retrieveBars":
+                # Advance clock past 18:15:02 during 1m REST fetch.
+                clock_ref[0] = t_1815 + 2
+                payload = json.loads(request.content.decode("utf-8"))
+                unit_num = int(payload.get("unitNumber", 1))
+                if unit_num == 1:
+                    bars = [
+                        OHLCVBar(t_1813, 5949.0, 5950.0, 5948.5, 5949.5, 4.0, is_closed=True)
+                    ]
+                    return httpx.Response(
+                        200, json={"success": True, "bars": _bar_wire_payload(bars)}
+                    )
+                return httpx.Response(200, json={"success": True, "bars": []})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_rest_handler)) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-r4-p2r0402")
+            rest = TopstepRestClient(settings, auth, client)
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest,
+                parquet_store,
+                sqlite_store,
+                signalr_hub=cast(Any, _StubHub(connected=True)),
+                recovery_timeframes=("1m", "15m"),
+                clock=lambda: clock_ref[0],
+                monotonic_clock=lambda: 100.0,
+            )
+            try:
+                await svc.set_active_contracts([CID_MES], live_mode=False)
+                c_state = svc._contracts[CID_MES]
+                svc._record_gap_bucket(c_state, "1m", t_1813)
+
+                # Seed incomplete 15m@18:00 and incomplete 1m@18:14 in grace before 1m recovery.
+                svc._aggregator.process_tick(
+                    NormalizedTick(CID_MES, False, t_1814 + 10, 5950.0, 1.0),
+                    now_utc=t_1814 + 10,
+                )
+                svc._aggregator.process_tick(
+                    NormalizedTick(CID_MES, False, t_1815, 5951.0, 1.0),
+                    now_utc=t_1815 + 1,
+                )
+                svc._aggregator.mark_active_open_bars_incomplete(CID_MES, False)
+
+                # Single-TF recovery for 1m must NOT flush or pop 15m!
+                await svc._recover_single_timeframe_rest(
+                    cid=CID_MES,
+                    c_state=c_state,
+                    tf="1m",
+                    eff_now=t_1815 + 1,
+                    expected_gen=svc._generation,
+                    pending_by_contract={},
+                )
+
+                assert svc._aggregator.has_grace_open_bar(CID_MES, False, "15m") is True
+                remaining_15m = svc._aggregator.pop_discarded_incomplete_bars(
+                    contract_id=CID_MES, live_mode=False, timeframe="15m"
+                )
+                assert remaining_15m == []
+
+                # Subsequent 15m pass flushes 15m@18:00 at wall_now=18:15:02 and consumes its own
+                # discarded marker without interference from the earlier 1m pass.
+                had_15m_gap, *_ = await svc._recover_single_timeframe_rest(
+                    cid=CID_MES,
+                    c_state=c_state,
+                    tf="15m",
+                    eff_now=t_1815 + 1,
+                    expected_gen=svc._generation,
+                    pending_by_contract={},
+                )
+                assert had_15m_gap is True
+                assert svc._aggregator.has_grace_open_bar(CID_MES, False, "15m") is False
+                assert (
+                    svc._aggregator.pop_discarded_incomplete_bars(
+                        contract_id=CID_MES, live_mode=False, timeframe="15m"
+                    )
+                    == []
+                )
+            finally:
                 await svc.stop()
     finally:
         sqlite_store.close()
