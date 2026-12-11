@@ -1,6 +1,6 @@
 {
   "eval_version": "1.0.0",
-  "checkpoint_date": "2026-12-24",
+  "checkpoint_date": "2026-12-13",
   "provenance": "synthetic_eval",
   "description": "36 labeled synthetic eval samples split 18 dev / 18 held_out for comparing Deterministic Baseline vs 6-Question vs 2-Question semantic gate routing.",
   "cases": [

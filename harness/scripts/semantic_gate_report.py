@@ -1,6 +1,6 @@
 """Report-only shadow aggregation & offline evaluation script for Phase 1 Semantic Gate.
 
-Target checkpoint: 2026-12-24 (read-only; never mutates artifacts, ledgers, or policy).
+Target checkpoint: 2026-12-13 (end of day, Phase 2 decision gate; read-only, never mutates artifacts, ledgers, or policy).
 
 Capabilities:
   1. Separates per-attempt launch observations (`observations/semantic_gate_obs.*.json`)

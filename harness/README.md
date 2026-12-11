@@ -73,7 +73,7 @@ python topstep-chart-app/harness/scripts/semantic_gate.py `
   --worker-handle <WORKER_HANDLE> `
   --selected-peer-model gemini-4-hydrogen-high
 
-# Report-only shadow aggregation & offline eval comparison (target checkpoint 2026-12-24):
+# Report-only shadow aggregation & offline eval comparison (target checkpoint 2026-12-13):
 python topstep-chart-app/harness/scripts/semantic_gate_report.py --repo-root topstep-chart-app
 ```
 *(Set `TOPSTEP_SEMANTIC_GATE_DISABLE=1` for an instant hash-neutral operational stop without modifying `harness/model-policy.json`. Real-packet egress requires verified `%LOCALAPPDATA%/topstep-harness/paid-deployment-binding.json` and allowlist-only 3-field projection; Phase 2 enforcement remains deferred.)*
