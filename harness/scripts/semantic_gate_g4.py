@@ -1266,7 +1266,10 @@ def validate_real_attempt_provenance(
         raise G4ProvenanceError("SKIPPED_INELIGIBLE_STATE", "ledger.last_g4_status != CHANGES_REQUESTED.")
 
     g4_rounds = ledger_data.get("g4_rounds_in_packet")
-    failed_cands = ledger_data.get("failed_candidates_in_packet")
+    # task_runner.py writes `consecutive_failed_candidates`; also accept `failed_candidates_in_packet`
+    failed_cands = ledger_data.get(
+        "failed_candidates_in_packet", ledger_data.get("consecutive_failed_candidates")
+    )
     if type(g4_rounds) is not int or g4_rounds < 0 or type(failed_cands) is not int or failed_cands < 0:
         raise G4ProvenanceError("SKIPPED_INVALID_LEDGER", "Ledger missing integer g4_rounds/failed_candidates.")
 
