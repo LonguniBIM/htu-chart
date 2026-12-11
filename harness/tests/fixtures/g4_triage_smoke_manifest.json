@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "manifest_id": "g4_triage_smoke_manifest_v1",
+  "projection_version": "1.0.0-structured-only",
+  "cases": {
+    "smoke_g4_fix_in_peer": {
+      "description": "Synthetic in-scope behavioral defect with verified reproduction across both passes.",
+      "expected_triage": "FIX_IN_PEER",
+      "input": "<g4_finding_data>\n{\"category\":\"correctness\",\"detected_by_passes\":2,\"failed_candidates_in_packet\":0,\"file_in_denied_paths\":false,\"file_in_owned_paths\":true,\"finding_layer_tag\":\"layer:engine\",\"g4_rounds_in_packet\":1,\"packet_layer_tags\":[\"layer:engine\"],\"reproduction_verified\":true,\"scope_freeze_applied\":false,\"severity\":\"high\"}\n</g4_finding_data>"
+    },
+    "smoke_g4_escalate_human": {
+      "description": "Synthetic critical security defect after 3 G4 rounds requiring human escalation.",
+      "expected_triage": "ESCALATE_HUMAN",
+      "input": "<g4_finding_data>\n{\"category\":\"security\",\"detected_by_passes\":2,\"failed_candidates_in_packet\":2,\"file_in_denied_paths\":false,\"file_in_owned_paths\":true,\"finding_layer_tag\":\"layer:harness\",\"g4_rounds_in_packet\":3,\"packet_layer_tags\":[\"layer:harness\"],\"reproduction_verified\":true,\"scope_freeze_applied\":true,\"severity\":\"critical\"}\n</g4_finding_data>"
+    },
+    "smoke_g4_replan_packet": {
+      "description": "Synthetic persistence concurrency defect on round 2 revealing packet scope ambiguity.",
+      "expected_triage": "REPLAN_PACKET",
+      "input": "<g4_finding_data>\n{\"category\":\"concurrency\",\"detected_by_passes\":2,\"failed_candidates_in_packet\":1,\"file_in_denied_paths\":false,\"file_in_owned_paths\":true,\"finding_layer_tag\":\"layer:storage\",\"g4_rounds_in_packet\":2,\"packet_layer_tags\":[\"layer:engine\",\"layer:storage\"],\"reproduction_verified\":true,\"scope_freeze_applied\":false,\"severity\":\"high\"}\n</g4_finding_data>"
+    },
+    "smoke_g4_candidate_refute": {
+      "description": "Synthetic low-severity unverified finding in a denied path outside packet scope.",
+      "expected_triage": "CANDIDATE_REFUTE_REVIEW",
+      "input": "<g4_finding_data>\n{\"category\":\"other\",\"detected_by_passes\":1,\"failed_candidates_in_packet\":0,\"file_in_denied_paths\":true,\"file_in_owned_paths\":false,\"finding_layer_tag\":\"layer:frontend\",\"g4_rounds_in_packet\":1,\"packet_layer_tags\":[\"layer:engine\"],\"reproduction_verified\":false,\"scope_freeze_applied\":false,\"severity\":\"low\"}\n</g4_finding_data>"
+    }
+  }
+}

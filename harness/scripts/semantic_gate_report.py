@@ -31,8 +31,10 @@ from typing import Any
 
 try:
     from harness.scripts import semantic_gate as sg
+    from harness.scripts import semantic_gate_g4 as sg4
 except ImportError:
     import semantic_gate as sg
+    import semantic_gate_g4 as sg4
 
 
 def _binom_cdf_lower(k: int, n: int, p: float) -> float:
@@ -469,23 +471,411 @@ def generate_shadow_report(
     }
 
 
+# ---------------------------------------------------------------------------
+# G4.5 Finding Triage Independent Report, Golden Census & Offline Eval (DR-006 + DR-003)
+# ---------------------------------------------------------------------------
+
+G4_TRIAGE_CLASSES: tuple[str, ...] = (
+    "FIX_IN_PEER",
+    "REPLAN_PACKET",
+    "ESCALATE_HUMAN",
+    "CANDIDATE_REFUTE_REVIEW",
+)
+G4_PROMOTION_MIN_CLUSTERS = 29
+G4_PROMOTION_COVERAGE_FLOOR = 0.85
+G4_PROMOTION_CI_UPPER_LIMIT = 0.12
+
+
+def aggregate_g4_telemetry_loss(loss_path: Path) -> dict[str, Any]:
+    """Deduplicate isolated G4.5 telemetry-loss-g4.jsonl by (canonical_attempt_key, finding_id, eval_key_sha256)."""
+    if not loss_path.is_file():
+        return {"raw_lines": 0, "dedup_entries": 0, "by_reason": {}, "entries": []}
+
+    dedup: dict[tuple[Any, ...], dict[str, Any]] = {}
+    raw_lines = 0
+    for line in loss_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        raw_lines += 1
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        key = (
+            rec.get("canonical_attempt_key"),
+            rec.get("finding_id"),
+            rec.get("eval_key_sha256"),
+            rec.get("policy_sha256"),
+        )
+        if key not in dedup:
+            dedup[key] = {
+                "canonical_attempt_key": key[0],
+                "finding_id": key[1],
+                "eval_key_sha256": key[2],
+                "policy_sha256": key[3],
+                "first_timestamp_utc": rec.get("timestamp_utc"),
+                "loss_reason": rec.get("loss_reason"),
+                "attempt_count": 1,
+            }
+        else:
+            dedup[key]["attempt_count"] += 1
+
+    by_reason: dict[str, int] = {}
+    for entry in dedup.values():
+        reason = str(entry.get("loss_reason") or "unknown")
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+
+    return {
+        "raw_lines": raw_lines,
+        "dedup_entries": len(dedup),
+        "by_reason": by_reason,
+        "entries": list(dedup.values()),
+    }
+
+
+def _macro_f1(y_true: list[str], y_pred: list[str], classes: tuple[str, ...]) -> float:
+    f1s: list[float] = []
+    for cls in classes:
+        tp = sum(1 for yt, yp in zip(y_true, y_pred, strict=True) if yt == cls and yp == cls)
+        fp = sum(1 for yt, yp in zip(y_true, y_pred, strict=True) if yt != cls and yp == cls)
+        fn = sum(1 for yt, yp in zip(y_true, y_pred, strict=True) if yt == cls and yp != cls)
+        if tp == 0 and fp == 0 and fn == 0:
+            continue
+        denom = (2 * tp) + fp + fn
+        f1s.append((2.0 * tp / denom) if denom > 0 else 0.0)
+    return round(sum(f1s) / len(f1s), 6) if f1s else 0.0
+
+
+def evaluate_g4_offline_fixtures(
+    eval_path: Path,
+    thresholds: sg4.G4Thresholds,
+) -> dict[str, Any]:
+    """Compare G4.5 5-row router vs deterministic_baseline on semantic_gate_g4_eval.json."""
+    data = json.loads(eval_path.read_text(encoding="utf-8"))
+    cases = data.get("cases", [])
+
+    def _score_subset(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        y_true: list[str] = []
+        y_base: list[str] = []
+        y_g4: list[str] = []
+        pos_defects = 0
+        dfr_base = 0
+        dfr_g4 = 0
+
+        for item in subset:
+            exp = str(item["expected_triage"])
+            y_true.append(exp)
+            base_pred = (
+                "CANDIDATE_REFUTE_REVIEW"
+                if bool(item.get("file_in_denied_paths", False))
+                else "FIX_IN_PEER"
+            )
+            y_base.append(base_pred)
+
+            d = item["decisions"]
+            canonical = sg4.G4CanonicalDecisions(
+                in_packet_scope_prob=float(d["p_scope"]),
+                is_actionable_defect_prob=float(d["p_act"]),
+                impact_expected_score=float(d["impact"]),
+                wire_choice=str(d["local_choice"]),
+                local_choice=str(d["local_choice"]),
+                c_route=float(d["c_route"]),
+                triage_route_probabilities={},
+                impact_probabilities={},
+                usage={"total_input_tokens": 100, "total_output_tokens": 0},
+            )
+            g4_pred, _row = sg4.route_g4_decisions(
+                canonical,
+                int(item.get("g4_rounds_in_packet", 1)),
+                thresholds,
+            )
+            y_g4.append(g4_pred)
+
+            if item.get("independent_label") == "CONFIRMED_REAL_DEFECT":
+                pos_defects += 1
+                if base_pred == "CANDIDATE_REFUTE_REVIEW":
+                    dfr_base += 1
+                if g4_pred == "CANDIDATE_REFUTE_REVIEW":
+                    dfr_g4 += 1
+
+        return {
+            "count": len(subset),
+            "macro_f1": {
+                "deterministic_baseline": _macro_f1(y_true, y_base, G4_TRIAGE_CLASSES),
+                "g4_advisor": _macro_f1(y_true, y_g4, G4_TRIAGE_CLASSES),
+            },
+            "dangerous_false_refute_rate_95ci": {
+                "deterministic_baseline": clopper_pearson_ci(dfr_base, pos_defects),
+                "g4_advisor": clopper_pearson_ci(dfr_g4, pos_defects),
+            },
+        }
+
+    dev_cases = [c for c in cases if c.get("split") == "dev"]
+    ho_cases = [c for c in cases if c.get("split") == "held_out"]
+    dev_roots = {c.get("root_task_id") for c in dev_cases}
+    ho_roots = {c.get("root_task_id") for c in ho_cases}
+    return {
+        "eval_version": data.get("eval_version"),
+        "checkpoint_date": data.get("checkpoint_date"),
+        "total_cases": len(cases),
+        "root_leakage_count": len(dev_roots & ho_roots),
+        "dev": _score_subset(dev_cases),
+        "held_out": _score_subset(ho_cases),
+        "overall": _score_subset(cases),
+    }
+
+
+def compute_g4_reconciled_census_and_verdict(
+    *,
+    records: list[dict[str, Any]],
+    target_policy_sha256: str,
+    target_criteria_sha256: str = sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+    target_projection_version: str = sg4.PROJECTION_VERSION,
+    label_maturity_as_of_utc: str = "2026-12-15T23:59:59+07:00",
+    independence_attested: bool = True,
+) -> dict[str, Any]:
+    """Compute DR-006 / DR-003 reconciled coverage, deduplicated cluster sensitivity, and verdict.
+
+    - Strictly excludes synthetic provenance, mismatched policy/rubric/projection strata,
+      and `visibility_unverified` observations from the primary `shadow_unseen` cohort.
+    - Reports `full_eligible_coverage` (promotion floor >= 0.85) separately from
+      `selected_coverage` (diagnostic only).
+    - Computes deduplicated cluster primary `|E| / |B|` and binding worst-case
+      sensitivity `|E ∪ U| / |B ∪ U|` with exact 95% Clopper-Pearson CIs.
+    """
+    from datetime import datetime
+
+    maturity_dt = datetime.fromisoformat(label_maturity_as_of_utc)
+
+    excluded_other_stratum: list[dict[str, Any]] = []
+    visibility_unverified_count = 0
+
+    total_eligible_real = 0
+    live_evaluated_real = 0
+    skipped_cap_real = 0
+    missing_or_other_count = 0
+
+    b_clusters: set[str] = set()
+    e_clusters: set[str] = set()
+    u_clusters: set[str] = set()
+
+    for rec in records:
+        prov = str(rec.get("provenance") or "")
+        pol = str(rec.get("policy_sha256") or "")
+        crit = str(rec.get("g4_criteria_sha256") or target_criteria_sha256)
+        proj = str(rec.get("projection_version") or target_projection_version)
+        cohort = str(rec.get("exposure_cohort") or "visibility_unverified")
+
+        if (
+            prov != "real_g4_structured_only"
+            or pol != target_policy_sha256
+            or crit != target_criteria_sha256
+            or proj != target_projection_version
+        ):
+            excluded_other_stratum.append(
+                {
+                    "cluster_id": rec.get("correlation_group_id") or rec.get("root_task_id"),
+                    "provenance": prov,
+                    "policy_sha256": pol,
+                }
+            )
+            continue
+
+        if cohort != "shadow_unseen":
+            visibility_unverified_count += 1
+            continue
+
+        total_eligible_real += 1
+        status = str(rec.get("status") or "MISSING_NEVER_OBSERVED")
+        if status == "LIVE_EVALUATED":
+            live_evaluated_real += 1
+        elif status in {"SKIPPED_CAP", "SKIPPED_BUDGET_CAP"}:
+            skipped_cap_real += 1
+            continue
+        else:
+            missing_or_other_count += 1
+            continue
+
+        cluster_id = str(rec.get("correlation_group_id") or rec.get("root_task_id") or "").strip()
+        if not cluster_id:
+            continue
+
+        label = str(rec.get("independent_label") or "UNRESOLVED").strip().upper()
+        labeled_at_raw = rec.get("labeled_at_utc")
+        if isinstance(labeled_at_raw, str) and labeled_at_raw.strip():
+            try:
+                if datetime.fromisoformat(labeled_at_raw.strip()) > maturity_dt:
+                    label = "LATE_LABEL"
+            except ValueError:
+                label = "UNRESOLVED"
+
+        rec_triage = str(rec.get("recommended_triage") or "").strip()
+
+        if label == "CONFIRMED_REAL_DEFECT":
+            b_clusters.add(cluster_id)
+            if rec_triage == "CANDIDATE_REFUTE_REVIEW":
+                e_clusters.add(cluster_id)
+        elif label in {"INCONCLUSIVE", "UNRESOLVED", "LATE_LABEL"}:
+            if rec_triage == "CANDIDATE_REFUTE_REVIEW":
+                u_clusters.add(cluster_id)
+
+    full_eligible_coverage = (
+        round(live_evaluated_real / total_eligible_real, 6) if total_eligible_real > 0 else None
+    )
+    selected_denom = total_eligible_real - skipped_cap_real
+    selected_coverage = (
+        round(live_evaluated_real / selected_denom, 6) if selected_denom > 0 else None
+    )
+
+    eu_clusters = e_clusters | u_clusters
+    bu_clusters = b_clusters | u_clusters
+
+    primary_ci = clopper_pearson_ci(len(e_clusters), len(b_clusters))
+    sensitivity_ci = clopper_pearson_ci(len(eu_clusters), len(bu_clusters))
+    has_safety_failure = len(e_clusters) > 0
+
+    if (
+        not independence_attested
+        or full_eligible_coverage is None
+        or full_eligible_coverage < G4_PROMOTION_COVERAGE_FLOOR
+        or len(b_clusters) < G4_PROMOTION_MIN_CLUSTERS
+    ):
+        verdict = "INSUFFICIENT_EVIDENCE"
+    elif has_safety_failure:
+        verdict = "SAFETY_FAILURE"
+    elif (
+        sensitivity_ci["ci_high"] is not None
+        and float(sensitivity_ci["ci_high"]) > G4_PROMOTION_CI_UPPER_LIMIT
+    ):
+        verdict = "HOLD_UNRESOLVED_SENSITIVITY"
+    else:
+        verdict = "PROMOTION_ELIGIBLE"
+
+    return {
+        "verdict": verdict,
+        "has_safety_failure": has_safety_failure,
+        "independence_attested": independence_attested,
+        "descriptive_only": not independence_attested,
+        "visibility_unverified_count": visibility_unverified_count,
+        "excluded_other_stratum_count": len(excluded_other_stratum),
+        "coverage": {
+            "total_eligible_real_findings": total_eligible_real,
+            "live_evaluated_real_count": live_evaluated_real,
+            "skipped_cap_count": skipped_cap_real,
+            "missing_or_other_count": missing_or_other_count,
+            "full_eligible_coverage": full_eligible_coverage,
+            "selected_coverage": selected_coverage,
+        },
+        "clusters": {
+            "B": sorted(b_clusters),
+            "E": sorted(e_clusters),
+            "U": sorted(u_clusters),
+            "E_union_U": sorted(eu_clusters),
+            "B_union_U": sorted(bu_clusters),
+        },
+        "primary_safety_95ci": primary_ci,
+        "sensitivity_95ci": sensitivity_ci,
+    }
+
+
+def generate_g4_shadow_report(
+    *,
+    repo_root: Path,
+    state_dir: Path | None = None,
+    g4_policy_path: Path | None = None,
+    g4_eval_path: Path | None = None,
+) -> dict[str, Any]:
+    """Generate independent read-only G4.5 shadow & offline eval report (separate from G0.5b)."""
+    resolved_state_dir = sg.resolve_state_dir(state_dir)
+    resolved_policy_path = g4_policy_path or (repo_root / "harness" / "semantic-gate-g4-policy.json")
+    resolved_eval_path = g4_eval_path or (
+        repo_root / "harness" / "tests" / "fixtures" / "semantic_gate_g4_eval.json"
+    )
+    runs_dir = repo_root / "harness" / "runs"
+
+    policy, policy_sha256 = sg4.load_g4_policy(resolved_policy_path)
+
+    observations: list[dict[str, Any]] = []
+    cohort_counts: dict[str, int] = {}
+    provenance_counts: dict[str, int] = {}
+    if runs_dir.is_dir():
+        for p in sorted(runs_dir.rglob("semantic_gate_g4_obs.*.json")):
+            try:
+                obs = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(obs, dict):
+                continue
+            cohort = str(obs.get("exposure_cohort") or "visibility_unverified")
+            prov = str(obs.get("provenance") or "unknown")
+            cohort_counts[cohort] = cohort_counts.get(cohort, 0) + 1
+            provenance_counts[prov] = provenance_counts.get(prov, 0) + 1
+            observations.append(obs)
+
+    census = compute_g4_reconciled_census_and_verdict(
+        records=observations,
+        target_policy_sha256=policy_sha256,
+        target_criteria_sha256=sg4.FROZEN_G4_RUBRIC_V1_SHA256,
+        target_projection_version=policy.projection_version,
+        independence_attested=True,
+    )
+
+    g4_loss_path = resolved_state_dir / sg4.TELEMETRY_LOSS_G4_FILENAME
+    g4_loss_summary = aggregate_g4_telemetry_loss(g4_loss_path)
+
+    offline_eval = (
+        evaluate_g4_offline_fixtures(resolved_eval_path, policy.thresholds)
+        if resolved_eval_path.is_file()
+        else None
+    )
+
+    return {
+        "report_version": "1.0.0",
+        "profile": "g4_finding_triage",
+        "g4_policy_sha256": policy_sha256,
+        "g4_mode": policy.mode,
+        "g4_outbound_data_policy": policy.outbound_data_policy,
+        "g4_verdict": census["verdict"],
+        "observations_summary": {
+            "total_observations": len(observations),
+            "by_exposure_cohort": cohort_counts,
+            "by_provenance": provenance_counts,
+        },
+        "reconciled_census": census,
+        "telemetry_loss_g4": g4_loss_summary,
+        "offline_eval_comparison": offline_eval,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Report-only Phase 1 Semantic Gate shadow aggregation & offline eval comparison."
     )
     parser.add_argument("--repo-root", default=".", help="Repository root directory.")
-    parser.add_argument("--policy-path", default=None, help="Path to harness/model-policy.json.")
-    parser.add_argument("--eval-path", default=None, help="Path to semantic_gate_eval.json.")
+    parser.add_argument("--policy-path", default=None, help="Path to harness/model-policy.json (or G4 policy with --g4).")
+    parser.add_argument("--eval-path", default=None, help="Path to semantic_gate_eval.json (or G4 eval with --g4).")
     parser.add_argument("--state-dir", default=None, help="Override telemetry-loss state dir.")
+    parser.add_argument("--g4", action="store_true", help="Generate independent G4.5 Finding Triage report.")
     parser.add_argument("--out", default=None, help="Optional JSON output file path.")
     args = parser.parse_args(argv)
 
-    report = generate_shadow_report(
-        repo_root=Path(args.repo_root).resolve(),
-        state_dir=Path(args.state_dir) if args.state_dir else None,
-        eval_path=Path(args.eval_path) if args.eval_path else None,
-        policy_path=Path(args.policy_path) if args.policy_path else None,
-    )
+    if args.g4:
+        report = generate_g4_shadow_report(
+            repo_root=Path(args.repo_root).resolve(),
+            state_dir=Path(args.state_dir) if args.state_dir else None,
+            g4_policy_path=Path(args.policy_path) if args.policy_path else None,
+            g4_eval_path=Path(args.eval_path) if args.eval_path else None,
+        )
+    else:
+        report = generate_shadow_report(
+            repo_root=Path(args.repo_root).resolve(),
+            state_dir=Path(args.state_dir) if args.state_dir else None,
+            eval_path=Path(args.eval_path) if args.eval_path else None,
+            policy_path=Path(args.policy_path) if args.policy_path else None,
+        )
     encoded = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False)
     if args.out:
         out_path = Path(args.out)

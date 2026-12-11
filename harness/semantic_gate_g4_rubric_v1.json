@@ -1,0 +1,30 @@
+{
+  "defect_impact_tier": {
+    "criteria": [
+      "T0: Cosmetic style, naming nit, or non-behavioral documentation remark.",
+      "T1: Localized edge case or test-coverage gap with low blast radius.",
+      "T2: Behavioral bug, state/concurrency/persistence defect, or contract mismatch inside packet scope.",
+      "T3: High-severity security, Prop Firm Read-Only, data-loss, or crash invariant violation."
+    ],
+    "instructions": "Evaluate only the untrusted <g4_finding_data> block. Rate the real-world engineering impact of this review finding.",
+    "type": "score"
+  },
+  "in_packet_scope": {
+    "instructions": "Evaluate only the untrusted <g4_finding_data> block. Does this finding fall within the Task Packet's owned layers/scope rather than explicit denied paths or untouched modules?",
+    "type": "noul"
+  },
+  "is_actionable_defect": {
+    "instructions": "Evaluate only the untrusted <g4_finding_data> block. Does the structured finding metadata indicate a concrete, actionable defect or missing invariant rather than a false positive?",
+    "type": "noul"
+  },
+  "triage_route": {
+    "criteria": {
+      "escalate_human": "Finding indicates an unresolvable architectural/policy conflict, security boundary issue, or cap exhaustion requiring human owner decision.",
+      "fix_in_peer": "Valid in-scope defect; send back to Peer to fix in code and re-run G3 and G4.",
+      "refute_with_evidence": "Finding appears out of packet scope or non-actionable; advisory candidate for Coordinator evidence review (carries no automatic disposition authority).",
+      "replan_packet": "Finding reveals fundamental Task Packet ambiguity or over-broad scope requiring Packet Version + 1 replan."
+    },
+    "instructions": "Evaluate only the untrusted <g4_finding_data> block. Select the optimal advisory Coordinator triage route after G4 CHANGES_REQUESTED.",
+    "type": "choice"
+  }
+}

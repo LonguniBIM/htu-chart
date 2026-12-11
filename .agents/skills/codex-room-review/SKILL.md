@@ -42,3 +42,8 @@ python topstep-chart-app/harness/scripts/codex_room_review.py `
 - **If primary Codex CLI and canary-qualified fallback routes are unavailable or unauthenticated**: report `BLOCKED` honestly; never fake independent review or use excluded/unqualified models.
 - **If any code changes occur after review**: commit a new SHA and re-run **both** `build_verifier.py` and `codex_room_review.py` on the new SHA. Never carry forward a stale-SHA approval.
 - To refute a false-positive blocking finding without editing code, record `{ "id": "...", "status": "REFUTED_WITH_EVIDENCE", "rationale": "...", "evidence_ref": "..." }` in `dispositions.json` and pass it to `receipt.py`.
+
+## 4. Optional Advisory-Only G4.5 Finding Triage Observer (Disabled by Default)
+- **Zero Authority Over G4/G5:** `harness/scripts/semantic_gate_g4.py` is strictly advisory-only and **never** alters 2-pass `codex_room_review.py` verdicts, `receipt.py` exact-SHA acceptance, or Coordinator-owned `dispositions.json`. Even Row 3 (`CANDIDATE_REFUTE_REVIEW`) carries zero automatic dismissal authority.
+- **Default Disabled State:** `harness/semantic-gate-g4-policy.json` ships with `"mode": "disabled"` and `"outbound_data_policy": "synthetic_only"` (0 provider calls). Paid synthetic smoke (`OP-G4-SMOKE`) and real structured-only shadow (`OP-G4-REAL`) require separate interactive-TTY Owner authorization via `provision_paid_binding.py`.
+- **Causal Decision Barrier:** When authorized for real shadow runs, Coordinator must first commit write-once `g4_triage_decision.json` via `semantic_gate_g4.py record-decision` before launching `semantic_gate_g4.py observe`. All Phase 1 real-shadow observations are tagged `exposure_cohort = "visibility_unverified"` (`INSUFFICIENT_EVIDENCE` for promotion).

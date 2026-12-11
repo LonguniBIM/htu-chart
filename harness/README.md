@@ -78,6 +78,27 @@ python topstep-chart-app/harness/scripts/semantic_gate_report.py --repo-root top
 ```
 *(Set `TOPSTEP_SEMANTIC_GATE_DISABLE=1` for an instant hash-neutral operational stop without modifying `harness/model-policy.json`. Real-packet egress requires verified `%LOCALAPPDATA%/topstep-harness/paid-deployment-binding.json` and allowlist-only 3-field projection; Phase 2 enforcement remains deferred.)*
 
+### 7. G4.5 Finding Triage & Disposition Advisor (Phase 1, Advisory-Only, Disabled by Default)
+```powershell
+# Commit write-once Coordinator triage decisions after finalized G4 CHANGES_REQUESTED:
+python topstep-chart-app/harness/scripts/semantic_gate_g4.py record-decision `
+  --review-json <CONSOLIDATED_REVIEW_JSON> `
+  --ledger-json <LEDGER_JSON> `
+  --tracker-json <G4_TRACKER_JSON> `
+  --readiness-json <READINESS_JSON> `
+  --decisions-json <DECISIONS_MAP_JSON>
+
+# Detached Phase 1 observer (0 provider calls while harness/semantic-gate-g4-policy.json mode="disabled"):
+python topstep-chart-app/harness/scripts/semantic_gate_g4.py observe `
+  --repo-root topstep-chart-app `
+  --policy-path topstep-chart-app/harness/semantic-gate-g4-policy.json `
+  --synthetic-case-id smoke_g4_fix_in_peer
+
+# Report-only G4.5 census, golden sensitivity & offline eval (independent of G0.5b):
+python topstep-chart-app/harness/scripts/semantic_gate_report.py --repo-root topstep-chart-app --g4
+```
+*(G4.5 uses standalone `harness/semantic-gate-g4-policy.json` with `"mode": "disabled"` by default, preserving `harness/model-policy.json` and G0.5b parity untouched. Enabling paid grants via `provision_paid_binding.py --enable-g4-synthetic` / `--enable-g4-triage` requires interactive TTY confirmation under the `trusted_local_operator_v1` boundary; `--revoke-g4-synthetic` / `--revoke-g4-triage` linearize under `paid-deployment-binding.lock`. Supervisor and child worker share one absolute `time.monotonic()` cutoff (`QueryPerformanceCounter`/`QueryPerformanceFrequency` on Windows, `CLOCK_MONOTONIC` on POSIX). All Phase 1 real-shadow observations unconditionally record `exposure_cohort = "visibility_unverified"` and yield `INSUFFICIENT_EVIDENCE` for promotion.)*
+
 ---
 
 ## Starting Phase 1 with Coordinator (S-L-P)
