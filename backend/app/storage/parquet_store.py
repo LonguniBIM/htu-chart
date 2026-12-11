@@ -35,6 +35,8 @@ from app.engine.session_calendar import (
     normalize_timeframe,
     timeframe_seconds,
 )
+from app.storage.executor_arbiter import PriorityClass, _SharedExecutorArbiter, run_in_arbiter
+from app.storage.publication import _StoragePublicationCoordinator
 
 if TYPE_CHECKING:
     from app.storage.sqlite_store import SqliteStore
@@ -187,10 +189,18 @@ class ParquetStore:
         data_dir: Path,
         *,
         sqlite_store: SqliteStore | None = None,
+        coordinator: _StoragePublicationCoordinator | None = None,
+        arbiter: _SharedExecutorArbiter | None = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._parquet_root = (self._data_dir / "parquet").resolve()
         self._sqlite_store = sqlite_store
+        self._coordinator = (
+            coordinator
+            or (sqlite_store._coordinator if sqlite_store is not None else None)
+            or _StoragePublicationCoordinator()
+        )
+        self._arbiter = arbiter
         self._locks: dict[str, asyncio.Lock] = {}
         self._thread_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -268,6 +278,7 @@ class ParquetStore:
         root_symbol: str | None,
         *,
         preserve_existing_closed: bool,
+        replaced_flag: list[bool] | None = None,
     ) -> tuple[int, int | None, int | None, int | None, str | None, tuple[int, ...]]:
         with self._get_thread_lock(key):
             existing_df = pl.DataFrame(schema=_POLARS_SCHEMA)
@@ -359,6 +370,8 @@ class ParquetStore:
             try:
                 pq.write_table(arrow_table, tmp_path, compression="zstd")
                 _atomic_replace_with_retry(tmp_path, target)
+                if replaced_flag is not None:
+                    replaced_flag.append(True)
             finally:
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
@@ -424,32 +437,51 @@ class ParquetStore:
             else:
                 rejected.append(res)
 
+        min_touched_ts = min((b.time for b in valid_bars), default=None)
+
         async def _work() -> tuple[int, int | None, int | None, int | None, tuple[int, ...]]:
-            if preserve_existing_closed:
-                (
-                    written_rows,
-                    min_t,
-                    max_t,
-                    last_closed,
-                    eff_root,
-                    preserved,
-                ) = await asyncio.to_thread(
-                    self._upsert_locked_sync,
-                    target,
-                    key,
-                    valid_bars,
-                    root_symbol,
-                    preserve_existing_closed=True,
-                )
-            else:
-                written_rows, min_t, max_t, last_closed, eff_root = await asyncio.to_thread(
-                    self._upsert_sync,
-                    target,
-                    key,
-                    valid_bars,
-                    root_symbol,
-                )
-                preserved = ()
+            coord = self._coordinator
+            replaced_ok = False
+            if coord is not None:
+                coord.begin_write(key, min_ts=min_touched_ts)
+            try:
+                if preserve_existing_closed:
+                    (
+                        written_rows,
+                        min_t,
+                        max_t,
+                        last_closed,
+                        eff_root,
+                        preserved,
+                    ) = await run_in_arbiter(
+                        self._upsert_locked_sync,
+                        target,
+                        key,
+                        valid_bars,
+                        root_symbol,
+                        preserve_existing_closed=True,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                else:
+                    written_rows, min_t, max_t, last_closed, eff_root = await run_in_arbiter(
+                        self._upsert_sync,
+                        target,
+                        key,
+                        valid_bars,
+                        root_symbol,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                    preserved = ()
+                replaced_ok = bool(valid_bars)
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=replaced_ok,
+                        min_ts=min_touched_ts,
+                    )
             if self._sqlite_store is not None and (valid_bars or target.exists()):
                 await self._sqlite_store.upsert_dataset_metadata(
                     key,
@@ -517,7 +549,7 @@ class ParquetStore:
         target = self.resolve_path(key)
 
         async def _work() -> list[OHLCVBar]:
-            return await asyncio.to_thread(
+            return await run_in_arbiter(
                 self._read_bars_sync,
                 target,
                 key,
@@ -525,6 +557,8 @@ class ParquetStore:
                 end_ts=end_ts,
                 include_provisional=include_provisional,
                 limit=limit,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P0,
             )
 
         return await self._run_locked(key, _work)
@@ -667,7 +701,7 @@ class ParquetStore:
         eff_now = now_utc if now_utc is not None else int(datetime.now(UTC).timestamp())
 
         async def _work() -> ResampleResult:
-            return await asyncio.to_thread(
+            return await run_in_arbiter(
                 self._resample_sync,
                 target,
                 source_key,
@@ -679,6 +713,8 @@ class ParquetStore:
                 root_symbol=root_symbol,
                 holiday_overrides=holiday_overrides,
                 limit=limit,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P0,
             )
 
         return await self._run_locked(source_key, _work)

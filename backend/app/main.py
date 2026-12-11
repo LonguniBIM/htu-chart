@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -51,7 +52,12 @@ from app.services.history_service import HistoryBackfillService
 from app.services.live_feed_service import LiveFeedService
 from app.services.research_service import ResearchStatusService
 from app.services.ws_broadcaster import WsBroadcaster
+from app.storage.executor_arbiter import (
+    _SharedExecutorArbiter,
+    compute_default_executor_size,
+)
 from app.storage.parquet_store import ParquetStore
+from app.storage.publication import _StoragePublicationCoordinator
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService, build_httpx_timeout
 from app.topstep.errors import TopstepError, UpstreamHTTPError, UpstreamTimeoutError
@@ -154,6 +160,20 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        prev_default_executor = getattr(loop, "_default_executor", None)
+        worker_count = compute_default_executor_size()
+        shared_executor = ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="topstep-worker",
+        )
+        loop.set_default_executor(shared_executor)
+        storage_coordinator = _StoragePublicationCoordinator()
+        executor_arbiter = _SharedExecutorArbiter(
+            pool_size=worker_count,
+            executor=shared_executor,
+        )
+
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=build_httpx_timeout(resolved_settings))
         telegram_configured = bool(
@@ -179,17 +199,24 @@ def create_app(
             client,
             semaphore=upstream_semaphore,
         )
-        sqlite_store = SqliteStore(resolved_settings.data_dir / "metadata.db")
+        sqlite_store = SqliteStore(
+            resolved_settings.data_dir / "metadata.db",
+            coordinator=storage_coordinator,
+            arbiter=executor_arbiter,
+        )
         sqlite_store.initialize()
         parquet_store = ParquetStore(
             resolved_settings.data_dir,
             sqlite_store=sqlite_store,
+            coordinator=storage_coordinator,
+            arbiter=executor_arbiter,
         )
         history_service = HistoryBackfillService(
             resolved_settings,
             rest_client,
             parquet_store,
             sqlite_store,
+            arbiter=executor_arbiter,
         )
         session_manager = SessionManager(
             password_hash=resolved_settings.app_password_hash,
@@ -240,6 +267,7 @@ def create_app(
             on_bar_signal=alert_service.handle_bar_signal,
             clock=clock,
             history_service=history_service,
+            arbiter=executor_arbiter,
         )
         alert_service.set_on_scanner_toggled(live_feed_service.set_scanner_enabled)
         alert_service.set_live_alerts_check(
@@ -258,8 +286,13 @@ def create_app(
             sqlite_store=sqlite_store,
             history_service=history_service,
             clock=clock,
+            arbiter=executor_arbiter,
         )
-        research_service = ResearchStatusService(resolved_settings, clock=clock)
+        research_service = ResearchStatusService(
+            resolved_settings,
+            clock=clock,
+            arbiter=executor_arbiter,
+        )
         sandbox_runner = SandboxRunner(
             resolved_settings,
             container_executor=sandbox_container_executor,
@@ -273,6 +306,10 @@ def create_app(
             broadcaster=ws_broadcaster,
             clock=clock,
             open_bar_provider=bar_aggregator.get_open_bar,
+            coordinator=storage_coordinator,
+            arbiter=executor_arbiter,
+            forming_snapshot_provider=live_feed_service.capture_forming_snapshot,
+            forming_rev_provider=live_feed_service.get_forming_rev,
         )
         mcp_server = McpServer(resolved_settings, chart_context_service)
         mcp_bridge = McpLocalBridge(mcp_server, resolved_settings.data_dir)
@@ -306,6 +343,8 @@ def create_app(
         app_instance.state.chart_context_service = chart_context_service
         app_instance.state.mcp_server = mcp_server
         app_instance.state.mcp_bridge = mcp_bridge
+        app_instance.state.storage_coordinator = storage_coordinator
+        app_instance.state.executor_arbiter = executor_arbiter
 
         await alert_service.start()
         await live_feed_service.start()
@@ -337,6 +376,17 @@ def create_app(
             await live_feed_service.stop()
             await alert_service.stop()
             await ws_broadcaster.close_all()
+            drain_res = await executor_arbiter.shutdown(timeout_sec=5.0)
+            if prev_default_executor is not None and not getattr(
+                prev_default_executor, "_shutdown", False
+            ):
+                loop.set_default_executor(prev_default_executor)
+            else:
+                loop._default_executor = None  # allow loop reuse in tests
+            shared_executor.shutdown(
+                wait=(drain_res.status == "QUIESCED_CLEAN"),
+                cancel_futures=False,
+            )
             sqlite_store.close()
             if owns_telegram_client and tg_client is not None:
                 await tg_client.aclose()

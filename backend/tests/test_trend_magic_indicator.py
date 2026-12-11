@@ -3324,6 +3324,7 @@ async def test_trend_magic_mtf_isolates_parquet_read_exception_to_failing_tf(
                     raise RuntimeError("corrupt parquet footer")
                 return await orig_load_tf(**kwargs)
 
+            ctx._mtf_closed_bar_cache.clear()
             monkeypatch.setattr(app.state.parquet_store, "read_bars", _failing_read_bars)
             monkeypatch.setattr(ctx, "_load_trend_magic_mtf_bars_for_tf", _failing_load_tf)
 
@@ -3433,6 +3434,7 @@ async def test_trend_magic_mtf_single_pending_tf_exception_isolation(
                     raise OSError("simulated parquet I/O failure")
                 return await orig_read_bars(key, *args, **kwargs)
 
+            ctx._mtf_closed_bar_cache.clear()
             monkeypatch.setattr(app.state.parquet_store, "read_bars", _oserror_5m)
             single_res = await ctx.list_indicators(
                 workspace_id="default", pane_id="pane-1", include_mtf_table=True
@@ -3707,6 +3709,7 @@ async def test_trend_magic_mtf_shared_raw_read_falls_back_to_smaller_row_limit(
                         raise OSError("simulated corrupt block at larger 45m slice")
                 return await orig_read_bars(key, *args, **kwargs)
 
+            ctx._mtf_closed_bar_cache.clear()
             monkeypatch.setattr(app.state.parquet_store, "read_bars", _read_bars_fail_large_15m)
 
             listed = await ctx.list_indicators(
@@ -3858,6 +3861,7 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
                 indicator_id="tm-45m-cache",
             )
 
+            ctx._mtf_closed_bar_cache.clear()
             resample_calls = 0
             orig_resample = context_service_mod._resample_source_bars_with_issues
 
@@ -3962,23 +3966,29 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
             assert resample_calls == 1
             assert missing_calls == 1
 
-            # (b1) Direct on-disk Parquet rewrite at SAME now_box/bucket with ZERO SQLite writes
-            import os
-
-            import pyarrow as pa
+            # (b1) Scoped 15m Parquet upsert (zero SQLite writes) invalidates MTF cache cleanly
             import pyarrow.parquet as pq
 
             pq_path = app.state.parquet_store.resolve_path(key_15m)
             existing_tbl = pq.read_table(pq_path)
             updated_rows = existing_tbl.to_pylist()
             # Update the last closed 15m bar of the 16:15-17:00 closed 45m bucket (rows[-2])
-            updated_rows[-2]["high"] = 5450.0
-            updated_rows[-2]["low"] = 5380.0
-            updated_rows[-2]["close"] = 5400.0
-            rewritten_tbl = pa.Table.from_pylist(updated_rows, schema=existing_tbl.schema)
-            pq.write_table(rewritten_tbl, pq_path)
-            st_pq = os.stat(pq_path)
-            os.utime(pq_path, ns=(st_pq.st_atime_ns, st_pq.st_mtime_ns + 1_000_000_000))
+            target_row = updated_rows[-2]
+            await app.state.parquet_store.upsert_bars(
+                key_15m,
+                [
+                    OHLCVBar(
+                        time=int(target_row["time"]),
+                        open=5390.0,
+                        high=5450.0,
+                        low=5380.0,
+                        close=5400.0,
+                        volume=float(target_row["volume"]),
+                        is_closed=bool(target_row["is_closed"]),
+                    )
+                ],
+                root_symbol="MES",
+            )
 
             listed_3 = await ctx.list_indicators(
                 workspace_id="default", pane_id="pane-1", include_mtf_table=True
@@ -4250,6 +4260,7 @@ async def test_trend_magic_mtf_cache_invalidates_on_live_source_bucket_close(
 
             ctx = app.state.chart_context_service
 
+            ctx._mtf_closed_bar_cache.clear()
             resample_calls = 0
             orig_resample = context_service_mod._resample_source_bars_with_issues
 
@@ -4376,9 +4387,6 @@ async def test_bt7h_live_eval_inputs_cache_avoids_redundant_405m_resampling(
     Defect caught: Re-reading 1m/5m/15m/405m Parquet files and resampling to 405m on every
     forming_tick / list_indicators call while disk & WAL files and 1m/405m buckets are unchanged.
     """
-    import os
-
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
     from app.agent.context_service import ChartContextService as _CtxCls
@@ -4481,6 +4489,7 @@ async def test_bt7h_live_eval_inputs_cache_avoids_redundant_405m_resampling(
         preview_token=prev["preview_token"],
     )
 
+    ctx._bt7h_eval_inputs_cache.clear()
     load_calls = 0
     orig_load = ctx._load_canonical_405m_closed_bars
 
@@ -4507,17 +4516,27 @@ async def test_bt7h_live_eval_inputs_cache_avoids_redundant_405m_resampling(
     assert load_calls == 1
     assert boxes_2 == boxes_1
 
-    # Direct on-disk 15m Parquet rewrite (keeping clock & SQLite unchanged!) invalidates cache
+    # Scoped 15m Parquet upsert (keeping clock & SQLite unchanged!) invalidates cache
     pq_path = parquet_store.resolve_path(key_15m)
     existing_tbl = pq.read_table(pq_path)
     updated_rows = existing_tbl.to_pylist()
     # Last 15m bar of Bucket 2 is index 53 (followed by 2 partial Bucket 3 bars -> -3)
-    updated_rows[-3]["high"] = 5947.0
-    updated_rows[-3]["close"] = 5945.0
-    rewritten_tbl = pa.Table.from_pylist(updated_rows, schema=existing_tbl.schema)
-    pq.write_table(rewritten_tbl, pq_path)
-    st_pq = os.stat(pq_path)
-    os.utime(pq_path, ns=(st_pq.st_atime_ns, st_pq.st_mtime_ns + 1_000_000_000))
+    target_row = updated_rows[-3]
+    await parquet_store.upsert_bars(
+        key_15m,
+        [
+            OHLCVBar(
+                time=int(target_row["time"]),
+                open=float(target_row["open"]),
+                high=5947.0,
+                low=float(target_row["low"]),
+                close=5945.0,
+                volume=float(target_row["volume"]),
+                is_closed=bool(target_row["is_closed"]),
+            )
+        ],
+        root_symbol="MES",
+    )
 
     listed_3 = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
     boxes_3 = listed_3["indicators"][0]["outputs"]["boxes"]
@@ -4751,6 +4770,7 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
         preview_token=prev["preview_token"],
     )
 
+    ctx._bt7h_eval_inputs_cache.clear()
     load_calls = 0
     load_cancelled = False
     entered = asyncio.Event()
@@ -4787,6 +4807,7 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     assert boxes_1 == boxes_2
 
     # 2. Concurrent _prepare_bt7h_eval_inputs(..., limit=1) calls share one load & isolate copies
+    ctx._bt7h_eval_inputs_cache.clear()
     entered.clear()
     release.clear()
     now_box[0] = at_0800 + 125
@@ -4825,6 +4846,7 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     assert len(tail_2) == expected_len
 
     # 3. Cancelling one waiter does not cancel the shared load for peer waiters
+    ctx._bt7h_eval_inputs_cache.clear()
     entered.clear()
     release.clear()
     now_box[0] = at_0800 + 185
@@ -4842,6 +4864,7 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     assert peer_res["indicators"][0]["outputs"]["boxes"] == boxes_1
 
     # 4. Cancelling ALL waiters immediately cancels the orphaned underlying load task
+    ctx._bt7h_eval_inputs_cache.clear()
     entered.clear()
     release.clear()
     load_cancelled = False
@@ -4994,8 +5017,43 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
     assert len(ctx._bt7h_eval_inputs_cache) == 0
     assert len(ctx._bt7h_eval_inflight) == 0
 
-    # Persistent mid-flight bucket churn across all retry attempts falls back to uncached compute:
-    # clean coverage returns valid bars (no RevisionConflictError); CORRUPTED raises error
+    # 1m bucket rollover inside an open 405m bucket stays cached (1B Core); persistent 405m
+    # bucket rollover churn across retry attempts falls back cleanly (CORRUPTED still raises).
+    cid_stable_1m = "CON.F.US.MES.N26"
+    await parquet_store.upsert_bars(
+        StorageDatasetKey("topstepx", False, cid_stable_1m, "15m"),
+        m15_bars,
+        root_symbol="MES",
+    )
+    await sqlite_store.record_coverage(
+        StorageDatasetKey("topstepx", False, cid_stable_1m, "15m"),
+        t_open_1,
+        t_close_2,
+        status="COMPLETE",
+    )
+    stable_1m_calls = 0
+
+    async def _minute_tick_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal stable_1m_calls
+        stable_1m_calls += 1
+        now_box[0] += 60
+        return await orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _minute_tick_load)
+    tail_1m, state_1m, trunc_1m = await ctx._prepare_bt7h_eval_inputs(
+        contract_id=cid_stable_1m,
+        root_symbol="MES",
+        live_mode=False,
+        effective_cursor=None,
+        limit=None,
+    )
+    assert stable_1m_calls == 1
+    assert len(tail_1m) == 2
+    assert state_1m is None
+    assert trunc_1m is False
+    assert len(ctx._bt7h_eval_inputs_cache) == 1
+    ctx._bt7h_eval_inputs_cache.clear()
+
     cid_churn = "CON.F.US.MES.U26"
     await parquet_store.upsert_bars(
         StorageDatasetKey("topstepx", False, cid_churn, "15m"),
@@ -5014,7 +5072,7 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
     async def _churning_load(*args: Any, **kwargs: Any) -> Any:
         nonlocal churn_calls
         churn_calls += 1
-        now_box[0] += 60
+        now_box[0] += 24300
         return await orig_load(*args, **kwargs)
 
     monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _churning_load)
@@ -5025,7 +5083,7 @@ async def test_bt7h_live_eval_inputs_inflight_midflight_quarantine_not_cached(
         effective_cursor=None,
         limit=None,
     )
-    assert churn_calls == 4  # 3 churned attempts + 1 direct uncached fallback
+    assert churn_calls == 4  # 3 churned 405m rollover attempts + 1 direct uncached fallback
     assert len(tail_churn) == 2
     assert state_churn is None
     assert trunc_churn is False
@@ -5108,6 +5166,7 @@ async def test_bt7h_live_eval_inputs_unrelated_metadata_db_churn_returns_clean_b
     await parquet_store.upsert_bars(key_15m, m15_bars, root_symbol="MES")
     await sqlite_store.record_coverage(key_15m, t_open_1, t_close_2, status="COMPLETE")
 
+    # 1. Unrelated SQLite mtime churn + unrelated contract commit stay cached in 1 load (1B Core)
     db_churn_calls = 0
     orig_load = ctx._load_canonical_405m_closed_bars
 
@@ -5117,6 +5176,12 @@ async def test_bt7h_live_eval_inputs_unrelated_metadata_db_churn_returns_clean_b
         res = await orig_load(*args, **kwargs)
         st_db = os.stat(db_path)
         os.utime(db_path, ns=(st_db.st_atime_ns, st_db.st_mtime_ns + 1_000_000_000))
+        await sqlite_store.record_coverage(
+            StorageDatasetKey("topstepx", False, "CON.F.US.MNQ.H26", "15m"),
+            t_open_1,
+            t_close_2,
+            status="COMPLETE",
+        )
         return res
 
     monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _touch_db_each_load)
@@ -5128,10 +5193,41 @@ async def test_bt7h_live_eval_inputs_unrelated_metadata_db_churn_returns_clean_b
         effective_cursor=None,
         limit=None,
     )
-    assert db_churn_calls == 4  # 3 churned attempts + 1 direct uncached fallback
+    assert db_churn_calls == 1
     assert len(tail) == 2
     assert state is None
     assert truncated is False
+    assert len(ctx._bt7h_eval_inputs_cache) == 1
+    assert len(ctx._bt7h_eval_inflight) == 0
+
+    # 2. Persistent same-scope MES churn within cutoff falls back cleanly after max_attempts=3
+    ctx._bt7h_eval_inputs_cache.clear()
+    scoped_churn_calls = 0
+
+    async def _touch_scoped_each_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal scoped_churn_calls
+        scoped_churn_calls += 1
+        res = await orig_load(*args, **kwargs)
+        await sqlite_store.record_coverage(
+            key_15m,
+            t_open_1,
+            t_close_2,
+            status="COMPLETE",
+        )
+        return res
+
+    monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _touch_scoped_each_load)
+    tail2, state2, truncated2 = await ctx._prepare_bt7h_eval_inputs(
+        contract_id=cid,
+        root_symbol="MES",
+        live_mode=False,
+        effective_cursor=None,
+        limit=None,
+    )
+    assert scoped_churn_calls == 4  # 3 scoped-churn attempts + 1 direct uncached fallback
+    assert len(tail2) == 2
+    assert state2 is None
+    assert truncated2 is False
     assert len(ctx._bt7h_eval_inputs_cache) == 0
     assert len(ctx._bt7h_eval_inflight) == 0
 

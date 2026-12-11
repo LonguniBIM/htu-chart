@@ -1257,13 +1257,36 @@ export interface AgentActiveIndicator {
   outputs: AgentIndicatorOutputs;
 }
 
+export interface TableSnapshotToken {
+  boot_id: string;
+  context_revision: number;
+  snapshot_order_id: number;
+}
+
+export type MtfIndicatorStatus = "ok" | "corrupted" | "unavailable";
+
 export interface AgentIndicatorsListResponse {
   workspace_id: string;
   pane_id: string;
   context_revision: number;
   replay_cursor_time: number | null;
   replay_cutoff_utc?: number | null | undefined;
+  table_snapshot_token?: TableSnapshotToken | undefined;
+  status_by_indicator_id?: Record<string, MtfIndicatorStatus> | undefined;
   indicators: AgentActiveIndicator[];
+}
+
+export interface AgentMtfTableResponse {
+  workspace_id: string;
+  pane_id: string;
+  context_revision: number;
+  replay_cursor_time: number | null;
+  replay_cutoff_utc?: number | null | undefined;
+  table_snapshot_token: TableSnapshotToken;
+  status_by_indicator_id: Record<string, MtfIndicatorStatus>;
+  tables_by_indicator_id: Record<string, AgentIndicatorTable[]>;
+  spec_digests_by_indicator_id?: Record<string, string> | undefined;
+  needs_full_hydration?: boolean | undefined;
 }
 
 export interface AgentRemoveIndicatorResponse {

@@ -1,0 +1,1278 @@
+"""Packet 1 (Checkpoint 1A -> Checkpoint 1B Core) regression tests for TM Table stability."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+import pytest
+from argon2 import PasswordHasher
+from fastapi.testclient import TestClient
+
+from app.agent.context_service import ChartContextService, DataQualityError
+from app.config import Settings
+from app.engine.bar_aggregator import BarAggregator
+from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import (
+    NY_TZ,
+    bucket_bounds,
+    latest_closed_bucket_end_utc,
+)
+from app.main import create_app
+from app.services.command_service import CommandService
+from app.services.live_feed_service import LiveFeedService
+from app.storage.parquet_store import ParquetStore
+from app.storage.sqlite_store import SqliteStore
+from app.topstep.auth import TopstepAuthService
+from app.topstep.rest_client import TopstepRestClient
+
+
+def _et_ts(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=NY_TZ).timestamp())
+
+
+def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    password_hash = PasswordHasher().hash("packet1-pass-123")
+    base = {
+        "app_env": "development",
+        "app_password_hash": password_hash,
+        "app_session_secret": "packet1-session-secret-0123456789abcdef",
+        "topstepx_username": "",
+        "topstepx_api_key": "",
+        "signalr_enabled": False,
+        "alert_scanner_enabled": False,
+        "alert_dispatcher_enabled": False,
+        "agent_enabled": True,
+        "data_dir": tmp_path,
+    }
+    base.update(overrides)
+    return Settings(**base)
+
+
+def _seed_closed_bars(
+    start_ts: int,
+    step_sec: int,
+    count: int,
+    base_price: float = 5000.0,
+) -> list[OHLCVBar]:
+    bars: list[OHLCVBar] = []
+    for idx in range(count):
+        t = start_ts + idx * step_sec
+        px = base_price + (idx % 12) * 0.5
+        bars.append(
+            OHLCVBar(
+                time=t,
+                open=px,
+                high=px + 2.0,
+                low=px - 1.5,
+                close=px + 0.75,
+                volume=100.0 + idx,
+                is_closed=True,
+            )
+        )
+    return bars
+
+
+def _seed_globex_closed_bars(
+    now_utc: int,
+    tf: str,
+    count: int,
+    *,
+    root_symbol: str = "MES",
+    base_price: float = 5000.0,
+) -> tuple[list[OHLCVBar], int]:
+    end_cutoff = latest_closed_bucket_end_utc(now_utc, tf, root_symbol=root_symbol)
+    opens: list[int] = []
+    cursor = end_cutoff - 1
+    for _ in range(count):
+        open_ts, _close_ts = bucket_bounds(cursor, tf, root_symbol=root_symbol)
+        opens.append(open_ts)
+        cursor = open_ts - 1
+    opens.reverse()
+    bars: list[OHLCVBar] = []
+    for idx, t in enumerate(opens):
+        px = base_price + (idx % 12) * 0.5
+        bars.append(
+            OHLCVBar(
+                time=t,
+                open=px,
+                high=px + 2.0,
+                low=px - 1.5,
+                close=px + 0.75,
+                volume=100.0 + idx,
+                is_closed=True,
+            )
+        )
+    return bars, end_cutoff
+
+
+class _StubSignalRHub:
+    def __init__(self) -> None:
+        self.is_connected = True
+        self.last_event_monotonic: float | None = 100.0
+        self.queue_overflow_count = 0
+        self.connected_token_digest: str | None = None
+        self._on_event: Any = None
+
+    def has_pending_subscription(self, _cid: str) -> bool:
+        return False
+
+    async def update_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+        return None
+
+    async def sync_contracts(self, _contracts: Any, *, live_mode: bool) -> None:
+        return None
+
+    async def stop(self) -> None:
+        self.is_connected = False
+
+
+def _login_client(client: TestClient) -> str:
+    login_resp = client.post(
+        "/api/auth/login",
+        json={"password": "packet1-pass-123"},
+        headers={"Origin": "http://127.0.0.1:8000", "Host": "127.0.0.1:8000"},
+    )
+    assert login_resp.status_code == 200
+    csrf_token = login_resp.json()["csrf_token"]
+    assert isinstance(csrf_token, str) and csrf_token
+    return csrf_token
+
+
+def _import_publication_module() -> Any:
+    try:
+        return importlib.import_module("app.storage.publication")
+    except ModuleNotFoundError as exc:
+        pytest.fail(f"Missing Packet 1A module app.storage.publication: {exc}")
+
+
+def _import_arbiter_module() -> Any:
+    try:
+        return importlib.import_module("app.storage.executor_arbiter")
+    except ModuleNotFoundError as exc:
+        pytest.fail(f"Missing Packet 1A module app.storage.executor_arbiter: {exc}")
+
+
+def test_packet1b_optional_toggles_default_false() -> None:
+    """Contract: Optional Packet 1B toggles and strict-stat rollback switch default False.
+
+    Defect caught: Optional toggles accidentally enabled by default or missing from Settings.
+    """
+    settings = Settings()
+    assert settings.parquet_lock_free_reads is False
+    assert settings.agent_dedicated_compute_executor is False
+    assert settings.agent_cache_strict_stat_bypass is False
+
+
+def test_mtf_table_route_and_linearizable_token_ordering(tmp_path: Path) -> None:
+    """Contract: GET /api/agent/indicators/mtf-table returns linearizable table_snapshot_token.
+
+    Defect caught: Missing /api/agent/indicators/mtf-table route or non-linearizable
+    (epoch 12, forming 5) snapshots receiving higher snapshot_order_id.
+    """
+    settings = _make_settings(tmp_path)
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    app = create_app(settings=settings, clock=lambda: t_now)
+    with TestClient(app) as client:
+        # Unauthenticated request must fail closed with 401
+        unauth = client.get(
+            "/api/agent/indicators/mtf-table?workspace_id=default&pane_id=pane-1",
+            headers={"Host": "127.0.0.1:8000"},
+        )
+        assert unauth.status_code == 401
+
+        csrf = _login_client(client)
+        headers = {
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:8000",
+            "X-CSRF-Token": csrf,
+        }
+
+        # Seed Globex-aligned 15m/45m/135m/405m closed bars for pane-1 (MES @ 135m)
+        parquet: ParquetStore = app.state.parquet_store
+        sqlite: SqliteStore = app.state.sqlite_store
+        cid = "CON.F.US.MES.Z26"
+        for tf, cnt in (("15m", 120), ("45m", 60), ("135m", 40), ("405m", 35)):
+            key = StorageDatasetKey("topstepx", False, cid, tf)
+            bars, end_cutoff = _seed_globex_closed_bars(t_now, tf, cnt, root_symbol="MES")
+            asyncio.run(parquet.upsert_bars(key, bars, root_symbol="MES", now_utc=t_now))
+            asyncio.run(
+                sqlite.record_coverage(
+                    key,
+                    bars[0].time,
+                    end_cutoff,
+                    status="COMPLETE",
+                    heal_existing=True,
+                )
+            )
+
+        ctx_resp = client.put(
+            "/api/agent/context",
+            json={
+                "workspace_id": "default",
+                "active_pane_id": "pane-1",
+                "panes": [
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "135m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            },
+            headers=headers,
+        )
+        assert ctx_resp.status_code == 200
+
+        rule_spec = {
+            "spec_version": "1.0",
+            "indicator_id": "tm-1",
+            "name": "Trend Magic",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {
+                "kind": "trend_magic",
+                "cci_period": 20,
+                "atr_period": 5,
+                "atr_multiplier": 1.0,
+                "use_typical_price": True,
+                "atr_smoothing": "sma",
+                "show_mtf_table": True,
+                "mtf_table_position": "top_right",
+                "mtf_timeframes": ["405m", "135m", "45m", "15m"],
+            },
+        }
+        val = client.post(
+            "/api/agent/indicators/validate",
+            json={"tier": "rule_spec", "rule_spec": rule_spec},
+            headers=headers,
+        )
+        assert val.status_code == 200
+        digest = val.json()["spec_digest"]
+        prev = client.post(
+            "/api/agent/indicators/preview",
+            json={
+                "workspace_id": "default",
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": rule_spec,
+                "spec_digest": digest,
+            },
+            headers=headers,
+        )
+        assert prev.status_code == 200
+        tok = prev.json()["preview_token"]
+        app_res = client.post(
+            "/api/agent/indicators/apply",
+            json={
+                "workspace_id": "default",
+                "pane_id": "pane-1",
+                "tier": "rule_spec",
+                "rule_spec": rule_spec,
+                "spec_digest": digest,
+                "preview_token": tok,
+            },
+            headers=headers,
+        )
+        assert app_res.status_code == 200
+
+        mtf_resp = client.get(
+            "/api/agent/indicators/mtf-table?workspace_id=default&pane_id=pane-1",
+            headers={"Host": "127.0.0.1:8000"},
+        )
+        assert mtf_resp.status_code == 200
+        mtf_body = mtf_resp.json()
+        assert "table_snapshot_token" in mtf_body
+        assert "status_by_indicator_id" in mtf_body
+        assert mtf_body["status_by_indicator_id"]["tm-1"] == "ok"
+        token1 = mtf_body["table_snapshot_token"]
+        assert isinstance(token1["boot_id"], str) and len(token1["boot_id"]) > 8
+        assert token1["context_revision"] == mtf_body["context_revision"]
+        assert isinstance(token1["snapshot_order_id"], int) and token1["snapshot_order_id"] >= 1
+
+        full_resp = client.get(
+            "/api/agent/indicators?workspace_id=default&pane_id=pane-1",
+            headers={"Host": "127.0.0.1:8000"},
+        )
+        assert full_resp.status_code == 200
+        full_body = full_resp.json()
+        assert "table_snapshot_token" in full_body
+        token2 = full_body["table_snapshot_token"]
+        assert token2["boot_id"] == token1["boot_id"]
+        assert token2["snapshot_order_id"] > token1["snapshot_order_id"]
+
+        # Verify LiveFeedService exposes capture_forming_snapshot + get_forming_rev
+        live_feed: LiveFeedService = app.state.live_feed_service
+        assert hasattr(live_feed, "capture_forming_snapshot")
+        assert hasattr(live_feed, "get_forming_rev")
+        rev0 = live_feed.get_forming_rev(cid, False)
+        snap0, snap_rev0 = live_feed.capture_forming_snapshot(cid, False)
+        assert snap_rev0 == rev0
+        assert isinstance(snap0, dict)
+
+
+def test_forming_rev_race_rejects_mixed_snapshot_and_fails_closed_after_max_attempts(
+    tmp_path: Path,
+) -> None:
+    """Contract: Post-verify rejects snapshots whose forming_rev mutated and fails at 3 attempts.
+
+    Defect caught: Mixed (epoch 12, forming 5) snapshot passing post-verify or getting an order_id.
+    """
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+    settings = _make_settings(tmp_path)
+    cmd_service = CommandService(sqlite)
+
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    cid = "CON.F.US.MES.Z26"
+    agg = BarAggregator()
+    live_feed = LiveFeedService(
+        settings,
+        TopstepAuthService(settings, httpx.AsyncClient()),
+        TopstepRestClient(
+            settings, TopstepAuthService(settings, httpx.AsyncClient()), httpx.AsyncClient()
+        ),
+        parquet,
+        sqlite,
+        aggregator=agg,
+        signalr_hub=cast(Any, _StubSignalRHub()),
+        clock=lambda: t_now,
+    )
+
+    async def _run_clean() -> None:
+        key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+        bars_15m = _seed_closed_bars(t_now - 100 * 900, 900, 98)
+        await parquet.upsert_bars(key_15m, bars_15m, root_symbol="MES", now_utc=t_now)
+        await sqlite.record_coverage(
+            key_15m,
+            bars_15m[0].time,
+            bars_15m[-1].time + 900,
+            status="COMPLETE",
+            heal_existing=True,
+        )
+
+        svc = ChartContextService(
+            settings,
+            parquet_store=parquet,
+            sqlite_store=sqlite,
+            command_service=cmd_service,
+            clock=lambda: t_now,
+            open_bar_provider=agg.get_open_bar,
+            coordinator=coordinator,
+            forming_snapshot_provider=live_feed.capture_forming_snapshot,
+            forming_rev_provider=live_feed.get_forming_rev,
+        )
+        await svc.update_context(
+            workspace_id="default",
+            active_pane_id="pane-1",
+            panes=[
+                {
+                    "pane_id": "pane-1",
+                    "root_symbol": "MES",
+                    "contract_id": cid,
+                    "timeframe": "15m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                }
+            ],
+        )
+        rule_spec = {
+            "spec_version": "1.0",
+            "indicator_id": "tm-race",
+            "name": "Trend Magic",
+            "mode": "live_indicator",
+            "confirmation_timing": "on_bar_close",
+            "repaint_allowed": False,
+            "detection_rule": {
+                "kind": "trend_magic",
+                "mtf_timeframes": ["15m"],
+                "show_mtf_table": True,
+            },
+        }
+        val = await svc.validate_indicator(tier="rule_spec", rule_spec=rule_spec)
+        prev = await svc.run_indicator_preview(
+            workspace_id="default",
+            pane_id="pane-1",
+            tier="rule_spec",
+            rule_spec=rule_spec,
+            spec_digest=val["spec_digest"],
+        )
+        await svc.apply_indicator(
+            workspace_id="default",
+            pane_id="pane-1",
+            tier="rule_spec",
+            rule_spec=rule_spec,
+            spec_digest=val["spec_digest"],
+            preview_token=prev["preview_token"],
+        )
+
+        orig_eval = svc._evaluate_indicator_records
+        eval_calls = 0
+        fail_always = False
+
+        async def _mutating_eval(*args: Any, **kwargs: Any) -> Any:
+            nonlocal eval_calls
+            eval_calls += 1
+            res = await orig_eval(*args, **kwargs)
+            if fail_always or eval_calls == 1:
+                live_feed.bump_forming_rev(cid, False)
+            return res
+
+        svc._evaluate_indicator_records = _mutating_eval
+        resp = await svc.get_mtf_table(workspace_id="default", pane_id="pane-1")
+        assert eval_calls == 2
+        assert resp["table_snapshot_token"]["snapshot_order_id"] >= 1
+
+        fail_always = True
+        with pytest.raises(Exception) as exc_info:
+            await svc.get_mtf_table(workspace_id="default", pane_id="pane-1")
+        assert exc_info.type.__name__ in {
+            "ServiceUnavailableError",
+            "DataQualityError",
+            "ExecutorOverloadError",
+        }
+
+    try:
+        asyncio.run(_run_clean())
+    finally:
+        sqlite.close()
+
+
+def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
+    """Contract: Arbiter enforces W=8/9/10 caps, 3:1 yield, 5s P1 timeout, P3 inheritance, drain.
+
+    Defect caught: Executor saturation by forming/background work, P3->P0 escalation, or
+    detaching active threads on drain timeout.
+    """
+    mod = _import_arbiter_module()
+    PriorityClass = mod.PriorityClass
+    SharedExecutorArbiter = mod._SharedExecutorArbiter
+    ExecutorOverloadError = mod.ExecutorOverloadError
+    with_offload_class = mod.with_offload_class
+
+    # 1. Universal slot formula at W=8, 9, 10
+    assert mod.compute_slot_caps(8) == {
+        PriorityClass.P3: 1,
+        PriorityClass.P1: 2,
+        PriorityClass.P2: 3,
+        PriorityClass.P0: 7,
+    }
+    assert mod.compute_slot_caps(9) == {
+        PriorityClass.P3: 1,
+        PriorityClass.P1: 2,
+        PriorityClass.P2: 4,
+        PriorityClass.P0: 8,
+    }
+    assert mod.compute_slot_caps(10) == {
+        PriorityClass.P3: 2,
+        PriorityClass.P1: 3,
+        PriorityClass.P2: 3,
+        PriorityClass.P0: 9,
+    }
+    for w in (8, 9, 10, 12, 16):
+        caps = mod.compute_slot_caps(w)
+        assert caps[PriorityClass.P1] + caps[PriorityClass.P2] + caps[PriorityClass.P3] == w - 2
+        assert caps[PriorityClass.P0] == w - 1
+
+    # 2. Priority inheritance: P3 caller + P0 op_default_class stays P3
+    with with_offload_class(PriorityClass.P3):
+        assert mod.resolve_effective_class(PriorityClass.P0) == PriorityClass.P3
+    with with_offload_class(PriorityClass.P0):
+        assert mod.resolve_effective_class(PriorityClass.P0) == PriorityClass.P0
+        assert mod.resolve_effective_class(PriorityClass.P2) == PriorityClass.P2
+
+    async def _run() -> None:
+        # 3. W=8: saturate P1(2), P2(3), P3(1) = 6 threads; P0 still gets 2 threads immediately
+        arbiter = SharedExecutorArbiter(pool_size=8, interactive_wait_timeout_sec=0.15)
+        gate = threading.Event()
+        started_lower = threading.Event()
+        active_lower = 0
+        lock = threading.Lock()
+
+        def _hold_lower() -> str:
+            nonlocal active_lower
+            with lock:
+                active_lower += 1
+                if active_lower == 6:
+                    started_lower.set()
+            gate.wait(timeout=3.0)
+            return "lower-ok"
+
+        lower_tasks = [
+            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P3)),
+            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P1)),
+            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P1)),
+            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
+            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
+            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
+        ]
+        await asyncio.to_thread(started_lower.wait, 2.0)
+        assert started_lower.is_set()
+
+        # P0 dispatches immediately onto the 2 reserved threads!
+        p0_res = await asyncio.wait_for(
+            asyncio.gather(
+                arbiter.run(lambda: "p0-a", priority_class=PriorityClass.P0),
+                arbiter.run(lambda: "p0-b", priority_class=PriorityClass.P0),
+            ),
+            timeout=1.0,
+        )
+        assert p0_res == ["p0-a", "p0-b"]
+
+        # P3 queue cap <= 4: enqueue 4 then 5th fails fast with ExecutorOverloadError
+        q_p3_tasks = [
+            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P3))
+            for _ in range(4)
+        ]
+        await asyncio.sleep(0.02)
+        with pytest.raises(ExecutorOverloadError):
+            await arbiter.run(lambda: "overflow", priority_class=PriorityClass.P3)
+
+        gate.set()
+        await asyncio.gather(*lower_tasks, *q_p3_tasks, return_exceptions=True)
+
+        # 4. Continuous P0 backlog + 3:1 anti-starvation yield + P1 timeout -> ExecutorOverloadError
+        hold_p0 = threading.Event()
+        release_one_p0 = threading.Semaphore(0)
+        p0_entered = threading.Semaphore(0)
+        order: list[str] = []
+
+        def _p0_worker(idx: int) -> str:
+            p0_entered.release()
+            hold_p0.wait(timeout=3.0)
+            order.append(f"p0-{idx}")
+            return f"p0-{idx}"
+
+        def _p1_worker() -> str:
+            order.append("p1")
+            return "p1"
+
+        arb_anti = SharedExecutorArbiter(pool_size=8, interactive_wait_timeout_sec=5.0)
+        # Fill all P0_max = 7 slots
+        initial_p0 = [
+            asyncio.create_task(arb_anti.run(_p0_worker, i, priority_class=PriorityClass.P0))
+            for i in range(7)
+        ]
+        for _ in range(7):
+            await asyncio.to_thread(p0_entered.acquire, timeout=2.0)
+
+        # Queue 5 more P0 and 1 P1
+        def _step_p0(idx: int) -> str:
+            release_one_p0.acquire(timeout=3.0)
+            order.append(f"p0-q-{idx}")
+            return f"p0-q-{idx}"
+
+        queued_p0 = [
+            asyncio.create_task(arb_anti.run(_step_p0, i, priority_class=PriorityClass.P0))
+            for i in range(5)
+        ]
+        queued_p1 = asyncio.create_task(arb_anti.run(_p1_worker, priority_class=PriorityClass.P1))
+        await asyncio.sleep(0.02)
+        # Release all initial P0 -> 3 queued P0 dispatch, then 4th release yields to P1!
+        hold_p0.set()
+        for _ in range(5):
+            release_one_p0.release()
+        await asyncio.gather(*initial_p0, *queued_p0, queued_p1)
+        # Verify P1 ran before all 5 queued P0 finished (anti-starvation 3:1)
+        p1_idx = order.index("p1")
+        p0_q_indices = [order.index(f"p0-q-{i}") for i in range(5)]
+        assert p1_idx < max(p0_q_indices)
+
+        # P1 timeout under blocked P0 saturation
+        block_all = threading.Event()
+        all_p0_started = threading.Semaphore(0)
+
+        def _stuck_p0() -> str:
+            all_p0_started.release()
+            block_all.wait(timeout=3.0)
+            return "done"
+
+        arb_timeout = SharedExecutorArbiter(pool_size=8, interactive_wait_timeout_sec=0.1)
+        stuck_tasks = [
+            asyncio.create_task(arb_timeout.run(_stuck_p0, priority_class=PriorityClass.P0))
+            for _ in range(7)
+        ]
+        for _ in range(7):
+            await asyncio.to_thread(all_p0_started.acquire, timeout=2.0)
+        # Also occupy the 8th slot with P2 so pool is 8/8 full
+        p2_started = threading.Event()
+        p2_task = asyncio.create_task(
+            arb_timeout.run(
+                lambda: (p2_started.set(), block_all.wait(timeout=3.0)),
+                priority_class=PriorityClass.P2,
+            )
+        )
+        await asyncio.to_thread(p2_started.wait, 2.0)
+        with pytest.raises(ExecutorOverloadError):
+            await arbiter.run(
+                lambda: "x", priority_class=PriorityClass.P1
+            ) if False else await arb_timeout.run(lambda: "x", priority_class=PriorityClass.P1)
+
+        # 5. Tracked worker shutdown returns DRAIN_TIMEOUT_ACTIVE_WORKERS while workers stay stuck
+        drain_timeout_res = await arb_timeout.shutdown(timeout_sec=0.05)
+        assert drain_timeout_res.status == "DRAIN_TIMEOUT_ACTIVE_WORKERS"
+        assert len(drain_timeout_res.remaining_workers) == 8
+        assert arb_timeout.active_worker_count == 8
+        # New admissions rejected while draining
+        with pytest.raises(ExecutorOverloadError):
+            await arb_timeout.run(lambda: "nope", priority_class=PriorityClass.P0)
+
+        block_all.set()
+        await asyncio.gather(*stuck_tasks, p2_task)
+        clean_res = await arb_timeout.shutdown(timeout_sec=1.0)
+        assert clean_res.status == "QUIESCED_CLEAN"
+        assert clean_res.remaining_workers == ()
+        await arbiter.shutdown(timeout_sec=1.0)
+        await arb_anti.shutdown(timeout_sec=1.0)
+
+    asyncio.run(_run())
+
+
+def test_asgi_disconnect_cancels_queued_and_tracks_running_worker(tmp_path: Path) -> None:
+    """Contract: Active ASGI disconnect cancels queued Lane 2 tasks and retains running worker slot.
+
+    Defect caught: Disconnected clients consuming queued compute slots or releasing running
+    worker slots prematurely.
+    """
+    mod = _import_arbiter_module()
+    PriorityClass = mod.PriorityClass
+    settings = _make_settings(tmp_path)
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    app = create_app(settings=settings, clock=lambda: t_now)
+
+    async def _run() -> None:
+        async with app.router.lifespan_context(app):
+            arbiter = app.state.executor_arbiter
+            hold_event = threading.Event()
+            running_started = threading.Event()
+            queued_ran = False
+
+            def _running_work() -> str:
+                running_started.set()
+                hold_event.wait(timeout=3.0)
+                return "ran"
+
+            def _queued_work() -> str:
+                nonlocal queued_ran
+                queued_ran = True
+                return "should-not-run"
+
+            # Saturate P3_max slots in arbiter
+            p3_cap = arbiter.slot_caps[PriorityClass.P3]
+            running_tasks = [
+                asyncio.create_task(arbiter.run(_running_work, priority_class=PriorityClass.P3))
+                for _ in range(p3_cap)
+            ]
+            await asyncio.to_thread(running_started.wait, 2.0)
+
+            # Use routes_agent disconnect helper with an ASGI receive queue
+            from app.api.routes_agent import _await_with_disconnect_watch
+
+            async def _recv_disconnect_soon() -> dict[str, str]:
+                await asyncio.sleep(0.03)
+                return {"type": "http.disconnect"}
+
+            class _FakeReq:
+                async def receive(self) -> dict[str, str]:
+                    return await _recv_disconnect_soon()
+
+            queued_task = asyncio.create_task(
+                arbiter.run(_queued_work, priority_class=PriorityClass.P3)
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await _await_with_disconnect_watch(cast(Any, _FakeReq()), queued_task)
+
+            assert arbiter.active_count(PriorityClass.P3) == p3_cap
+            hold_event.set()
+            await asyncio.gather(*running_tasks)
+            await asyncio.sleep(0.02)
+            assert queued_ran is False
+            assert arbiter.active_count(PriorityClass.P3) == 0
+
+    asyncio.run(_run())
+
+
+def test_two_writer_r10_aborts_before_replace_after_r11_commits(tmp_path: Path) -> None:
+    """Contract: Stale R10 (seq=10) sees R11 (seq=11) committed and aborts before os.replace.
+
+    Defect caught: Stale repair R10 overwriting newer completed repair R11 Parquet bytes or
+    SQLite COMPLETE(11) status.
+    """
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+
+    t0 = _et_ts(2026, 11, 12, 9, 30, 0)
+    t1 = t0 + 300
+    key = StorageDatasetKey("topstepx", False, "CON.F.US.MES.Z26", "1m")
+    r10_bars = [OHLCVBar(t0, 5000.0, 5001.0, 4999.0, 5000.5, 10.0, True)]
+    r11_bars = [OHLCVBar(t0, 5010.0, 5012.0, 5009.0, 5011.5, 25.0, True)]
+
+    async def _run() -> None:
+        # R10 Step 0
+        seq10 = await sqlite.begin_paired_repair(key, t0, t1)
+        # R11 Step 0 + Step 1 + Step 2
+        seq11 = await sqlite.begin_paired_repair(key, t0, t1)
+        assert seq11 > seq10
+        committed_11 = await sqlite.commit_paired_repair(
+            key,
+            t0,
+            t1,
+            fence_seq=seq11,
+            parquet_write=lambda: parquet.upsert_bars(
+                key, r11_bars, root_symbol="MES", now_utc=t1 + 60
+            ),
+        )
+        assert committed_11 is True
+
+        # R10 resumes Step 1+2 -> MUST abort BEFORE os.replace!
+        replace_called = False
+
+        async def _r10_write() -> None:
+            nonlocal replace_called
+            replace_called = True
+            await parquet.upsert_bars(key, r10_bars, root_symbol="MES", now_utc=t1 + 60)
+
+        committed_10 = await sqlite.commit_paired_repair(
+            key,
+            t0,
+            t1,
+            fence_seq=seq10,
+            parquet_write=_r10_write,
+        )
+        assert committed_10 is False
+        assert replace_called is False
+
+        # R11 Parquet bytes & SQLite COMPLETE survive intact across restart
+        sqlite.close()
+        coord2 = pub._StoragePublicationCoordinator()
+        sqlite2 = SqliteStore(tmp_path / "metadata.db", coordinator=coord2)
+        sqlite2.initialize()
+        parquet2 = ParquetStore(tmp_path, sqlite_store=sqlite2, coordinator=coord2)
+        bars_disk = await parquet2.read_bars(key, include_provisional=False)
+        assert len(bars_disk) == 1
+        assert bars_disk[0].close == 5011.5
+        assert await sqlite2.is_interval_complete(key, t0, t1) is True
+        sqlite2.close()
+
+    asyncio.run(_run())
+
+
+def test_paired_repair_crash_between_step0_and_step2_fails_closed_after_restart(
+    tmp_path: Path,
+) -> None:
+    """Contract: Crash between Step 0 and Step 2 fails closed across restart and bypass toggle.
+
+    Defect caught: Partial repair leaving clean/incomplete SQLite coverage exposing stale/partial
+    Parquet after restart.
+    """
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+    cid = "CON.F.US.MES.Z26"
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    t0 = t_now - 3600
+    t1 = t_now - 1800
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    async def _run() -> None:
+        bars = _seed_closed_bars(t_now - 40 * 900, 900, 38)
+        await parquet.upsert_bars(key_15m, bars, root_symbol="MES", now_utc=t_now)
+        await sqlite.record_coverage(
+            key_15m, bars[0].time, bars[-1].time + 900, status="COMPLETE", heal_existing=True
+        )
+
+        seq = await sqlite.begin_paired_repair(key_15m, t0, t1)
+
+        async def _crash_before_step2() -> None:
+            raise RuntimeError("simulated crash after parquet replace before step 2")
+
+        with pytest.raises(RuntimeError):
+            await sqlite.commit_paired_repair(
+                key_15m,
+                t0,
+                t1,
+                fence_seq=seq,
+                parquet_write=lambda: parquet.upsert_bars(
+                    key_15m, bars, root_symbol="MES", now_utc=t_now
+                ),
+                post_parquet_hook=_crash_before_step2,
+            )
+        sqlite.close()
+
+        # Restart with both bypass=False and bypass=True -> both fail closed!
+        for bypass in (False, True):
+            coord_restart = pub._StoragePublicationCoordinator()
+            sqlite_r = SqliteStore(tmp_path / "metadata.db", coordinator=coord_restart)
+            sqlite_r.initialize()
+            parquet_r = ParquetStore(tmp_path, sqlite_store=sqlite_r, coordinator=coord_restart)
+            settings_r = _make_settings(tmp_path, agent_cache_strict_stat_bypass=bypass)
+            svc_r = ChartContextService(
+                settings_r,
+                parquet_store=parquet_r,
+                sqlite_store=sqlite_r,
+                command_service=CommandService(sqlite_r),
+                clock=lambda: t_now,
+                coordinator=coord_restart,
+            )
+            mtf_in = await svc_r._load_trend_magic_mtf_bars_for_tf(
+                contract_id=cid,
+                root_symbol="MES",
+                live_mode=False,
+                timeframe="15m",
+                closed_limit=30,
+                replay_cutoff_utc=None,
+            )
+            assert mtf_in.corrupted is True
+            with pytest.raises(DataQualityError):
+                await svc_r._load_causal_bars_for_indicator(
+                    pane_snapshot={
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                    },
+                    contract_id=cid,
+                    effective_cursor=None,
+                    confirmation_timing="on_bar_close",
+                    limit=30,
+                    resample_from=None,
+                )
+            sqlite_r.close()
+
+    asyncio.run(_run())
+
+
+def test_cutoff_zero_and_out_of_cutoff_same_key_write_no_spurious_retry(tmp_path: Path) -> None:
+    """Contract: _resolve_key_version preserves 0, ignores >=q_end writes, reads end_ts=q_end-1.
+
+    Defect caught: `0 or tracker.version` fallback and live 1m append causing BT7H cache miss
+    or spurious retry.
+    """
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+    settings = _make_settings(tmp_path)
+
+    # 2026-11-12 18:10 ET -> latest closed 405m bucket ended at 17:00 ET
+    t_now = _et_ts(2026, 11, 12, 18, 10, 0)
+    cid = "CON.F.US.MES.Z26"
+    q_end = latest_closed_bucket_end_utc(t_now, "405m", root_symbol="MES")
+    key_1m = StorageDatasetKey("topstepx", False, cid, "1m")
+    key_405m = StorageDatasetKey("topstepx", False, cid, "405m")
+
+    # Simulate 7 committed writes at >= q_end so version==7 while version_before(q_end)==0
+    for idx in range(7):
+        ts = q_end + idx * 60
+        coordinator.begin_write(key_1m, min_ts=ts)
+        coordinator.end_write(key_1m, committed=True, min_ts=ts)
+
+    tracker = coordinator.get_tracker(key_1m)
+    assert tracker.version == 7
+    assert tracker.version_before(q_end) == 0
+    assert pub._resolve_key_version(tracker, q_end) == 0
+
+    # In-flight 1m write at >= q_end must NOT conflict with cutoff q_end
+    coordinator.begin_write(key_1m, min_ts=q_end + 420)
+    assert coordinator.has_conflicting_in_flight(key_1m, q_end) is False
+    stamp_during = coordinator.capture_scoped_stamp([(key_1m, q_end), (key_405m, q_end)])
+    assert stamp_during is not None
+    coordinator.end_write(key_1m, committed=True, min_ts=q_end + 420)
+    stamp_after = coordinator.capture_scoped_stamp([(key_1m, q_end), (key_405m, q_end)])
+    assert stamp_after == stamp_during
+
+    # Verify BT7H live loader passes end_ts = q_end - 1 and hits cache on out-of-cutoff 1m write
+    async def _run() -> None:
+        bars_405 = _seed_closed_bars(q_end - 25 * 24300, 24300, 24)
+        await parquet.upsert_bars(key_405m, bars_405, root_symbol="MES", now_utc=t_now)
+        await sqlite.record_coverage(key_405m, 0, q_end, status="COMPLETE", heal_existing=True)
+
+        svc = ChartContextService(
+            settings,
+            parquet_store=parquet,
+            sqlite_store=sqlite,
+            command_service=CommandService(sqlite),
+            clock=lambda: t_now,
+            coordinator=coordinator,
+        )
+        observed_end_ts: list[int | None] = []
+        orig_read = parquet.read_bars
+
+        async def _spy_read(key: StorageDatasetKey, **kwargs: Any) -> list[OHLCVBar]:
+            observed_end_ts.append(kwargs.get("end_ts"))
+            return await orig_read(key, **kwargs)
+
+        parquet.read_bars = _spy_read
+        await svc._prepare_bt7h_eval_inputs(
+            contract_id=cid, root_symbol="MES", live_mode=False, effective_cursor=None, limit=None
+        )
+        assert observed_end_ts and all(et == q_end - 1 for et in observed_end_ts if et is not None)
+        reads_after_cold = len(observed_end_ts)
+
+        # Out-of-cutoff 1m write at q_end + 480 must NOT invalidate BT7H cache
+        await parquet.upsert_bars(
+            key_1m,
+            [OHLCVBar(q_end + 480, 5000.0, 5001.0, 4999.0, 5000.5, 5.0, True)],
+            root_symbol="MES",
+            now_utc=t_now,
+        )
+        await svc._prepare_bt7h_eval_inputs(
+            contract_id=cid, root_symbol="MES", live_mode=False, effective_cursor=None, limit=None
+        )
+        assert len(observed_end_ts) == reads_after_cold
+
+        # Conflicting write < q_end DOES invalidate cache
+        await parquet.upsert_bars(
+            key_1m,
+            [OHLCVBar(q_end - 60, 5000.0, 5001.0, 4999.0, 5000.5, 5.0, True)],
+            root_symbol="MES",
+            now_utc=t_now,
+        )
+        await svc._prepare_bt7h_eval_inputs(
+            contract_id=cid, root_symbol="MES", live_mode=False, effective_cursor=None, limit=None
+        )
+        assert len(observed_end_ts) > reads_after_cold
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_cache_entry_stamp_mismatch_and_upsert_end_write_ordering(tmp_path: Path) -> None:
+    """Contract: Mismatched entry_scoped_stamp recomputes; end_write runs before metadata upsert.
+
+    Defect caught: Stale entry_scoped_stamp served on cache hit or metadata failure leaving
+    in_flight_writes dangling.
+    """
+    pub = _import_publication_module()
+    coordinator = pub._StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata.db", coordinator=coordinator)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path, sqlite_store=sqlite, coordinator=coordinator)
+    settings = _make_settings(tmp_path)
+    t_now = _et_ts(2026, 11, 12, 10, 5, 0)
+    cid = "CON.F.US.MES.Z26"
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    async def _run() -> None:
+        bars = _seed_closed_bars(t_now - 40 * 900, 900, 38)
+        events: list[str] = []
+        orig_end_write = coordinator.end_write
+        orig_upsert_meta = sqlite.upsert_dataset_metadata
+
+        def _spy_end_write(
+            k: StorageDatasetKey,
+            *,
+            committed: bool,
+            min_ts: int | None = None,
+            **kwargs: Any,
+        ) -> None:
+            events.append("end_write")
+            orig_end_write(k, committed=committed, min_ts=min_ts, **kwargs)
+
+        async def _spy_upsert_meta(*args: Any, **kwargs: Any) -> None:
+            events.append("upsert_dataset_metadata")
+            await orig_upsert_meta(*args, **kwargs)
+
+        coordinator.end_write = _spy_end_write
+        sqlite.upsert_dataset_metadata = _spy_upsert_meta
+        await parquet.upsert_bars(key_15m, bars, root_symbol="MES", now_utc=t_now)
+        assert events == ["end_write", "upsert_dataset_metadata"]
+        await sqlite.record_coverage(
+            key_15m, bars[0].time, bars[-1].time + 900, status="COMPLETE", heal_existing=True
+        )
+
+        svc = ChartContextService(
+            settings,
+            parquet_store=parquet,
+            sqlite_store=sqlite,
+            command_service=CommandService(sqlite),
+            clock=lambda: t_now,
+            coordinator=coordinator,
+        )
+        await svc._load_trend_magic_mtf_bars_for_tf(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            timeframe="15m",
+            closed_limit=30,
+            replay_cutoff_utc=None,
+        )
+        assert len(svc._mtf_closed_bar_cache) == 1
+        k0 = next(iter(svc._mtf_closed_bar_cache))
+        entry = svc._mtf_closed_bar_cache[k0]
+        # Mutate stored entry_scoped_stamp on cached tuple/entry -> hit MUST reject & recompute
+        assert len(entry) >= 7
+        corrupted_stamp = ((key_15m, 999999),)
+        svc._mtf_closed_bar_cache[k0] = (*entry[:-1], corrupted_stamp)
+
+        read_calls = 0
+        orig_read = parquet.read_bars
+
+        async def _count_read(k: StorageDatasetKey, **kw: Any) -> list[OHLCVBar]:
+            nonlocal read_calls
+            read_calls += 1
+            return await orig_read(k, **kw)
+
+        parquet.read_bars = _count_read
+        await svc._load_trend_magic_mtf_bars_for_tf(
+            contract_id=cid,
+            root_symbol="MES",
+            live_mode=False,
+            timeframe="15m",
+            closed_limit=30,
+            replay_cutoff_utc=None,
+        )
+        assert read_calls >= 1
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sqlite.close()
+
+
+def test_4pane_minute_cohort_metrics_with_toggles_off(tmp_path: Path) -> None:
+    """Contract: 4-pane :00..:05 cohort (toggles OFF) hits 100% BT7H, >99% MTF, 0 retries.
+
+    Defect caught: Unrelated contract writes or live 1m appends degrading 4-pane cache
+    stability with optional toggles OFF.
+    """
+    pub = _import_publication_module()
+    settings = _make_settings(tmp_path)
+    assert settings.parquet_lock_free_reads is False
+    assert settings.agent_dedicated_compute_executor is False
+
+    t_now = _et_ts(2026, 11, 12, 18, 10, 0)
+    q_end = latest_closed_bucket_end_utc(t_now, "405m", root_symbol="MES")
+    app = create_app(settings=settings, clock=lambda: t_now)
+    symbols = [
+        ("pane-1", "MES", "CON.F.US.MES.Z26"),
+        ("pane-2", "MNQ", "CON.F.US.MNQ.Z26"),
+        ("pane-3", "MYM", "CON.F.US.MYM.Z26"),
+        ("pane-4", "MGC", "CON.F.US.MGC.Z26"),
+    ]
+
+    with TestClient(app) as client:
+        csrf = _login_client(client)
+        headers = {
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:8000",
+            "X-CSRF-Token": csrf,
+        }
+        parquet: ParquetStore = app.state.parquet_store
+        sqlite: SqliteStore = app.state.sqlite_store
+        svc: ChartContextService = app.state.chart_context_service
+
+        panes_payload = []
+        for pid, sym, cid in symbols:
+            panes_payload.append(
+                {
+                    "pane_id": pid,
+                    "root_symbol": sym,
+                    "contract_id": cid,
+                    "timeframe": "135m",
+                    "live_mode": False,
+                    "playback_mode": "live",
+                }
+            )
+            for tf, step, cnt in (
+                ("15m", 900, 100),
+                ("45m", 2700, 50),
+                ("135m", 8100, 35),
+                ("405m", 24300, 20),
+            ):
+                key = StorageDatasetKey("topstepx", False, cid, tf)
+                bars = _seed_closed_bars(q_end - cnt * step, step, cnt)
+                asyncio.run(parquet.upsert_bars(key, bars, root_symbol=sym, now_utc=t_now))
+                asyncio.run(
+                    sqlite.record_coverage(key, 0, q_end, status="COMPLETE", heal_existing=True)
+                )
+
+        assert (
+            client.put(
+                "/api/agent/context",
+                json={
+                    "workspace_id": "default",
+                    "active_pane_id": "pane-1",
+                    "panes": panes_payload,
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        # Apply BT7H + TM on all 4 panes
+        for pid, _sym, _cid in symbols:
+            for _ind_id, rule in (
+                (
+                    f"bt7h-{pid}",
+                    {
+                        "spec_version": "1.0",
+                        "indicator_id": f"bt7h-{pid}",
+                        "name": "BT7H",
+                        "mode": "live_indicator",
+                        "confirmation_timing": "on_bar_close",
+                        "repaint_allowed": False,
+                        "detection_rule": {"kind": "bt7h"},
+                    },
+                ),
+                (
+                    f"tm-{pid}",
+                    {
+                        "spec_version": "1.0",
+                        "indicator_id": f"tm-{pid}",
+                        "name": "TM",
+                        "mode": "live_indicator",
+                        "confirmation_timing": "on_bar_close",
+                        "repaint_allowed": False,
+                        "detection_rule": {
+                            "kind": "trend_magic",
+                            "show_mtf_table": True,
+                            "mtf_timeframes": ["405m", "135m", "45m", "15m"],
+                        },
+                    },
+                ),
+            ):
+                val = client.post(
+                    "/api/agent/indicators/validate",
+                    json={"tier": "rule_spec", "rule_spec": rule},
+                    headers=headers,
+                )
+                assert val.status_code == 200
+                dig = val.json()["spec_digest"]
+                prev = client.post(
+                    "/api/agent/indicators/preview",
+                    json={
+                        "workspace_id": "default",
+                        "pane_id": pid,
+                        "tier": "rule_spec",
+                        "rule_spec": rule,
+                        "spec_digest": dig,
+                    },
+                    headers=headers,
+                )
+                assert prev.status_code == 200
+                app_r = client.post(
+                    "/api/agent/indicators/apply",
+                    json={
+                        "workspace_id": "default",
+                        "pane_id": pid,
+                        "tier": "rule_spec",
+                        "rule_spec": rule,
+                        "spec_digest": dig,
+                        "preview_token": prev.json()["preview_token"],
+                    },
+                    headers=headers,
+                )
+                assert app_r.status_code == 200
+
+        # Warm pass on all 4 panes
+        for pid, _sym, _cid in symbols:
+            r = client.get(
+                f"/api/agent/indicators/mtf-table?workspace_id=default&pane_id={pid}",
+                headers={"Host": "127.0.0.1:8000"},
+            )
+            assert r.status_code == 200
+
+        import time
+
+        # Simulate :00..:05 1m closes across all 4 contracts while polling mtf-table
+        bt7h_hits = 0
+        bt7h_total = 0
+        mtf_hits = 0
+        mtf_total = 0
+        mtf_latencies_ms: list[float] = []
+        sqlite_write_latencies_ms: list[float] = []
+        read_counter = 0
+        orig_read = parquet.read_bars
+
+        async def _count_reads(key: StorageDatasetKey, **kwargs: Any) -> list[OHLCVBar]:
+            nonlocal read_counter
+            read_counter += 1
+            return await orig_read(key, **kwargs)
+
+        parquet.read_bars = _count_reads
+
+        for minute_idx in range(6):
+            for pid, sym, cid in symbols:
+                key_1m = StorageDatasetKey("topstepx", False, cid, "1m")
+                bar_ts = q_end + minute_idx * 60
+                bar_1m = OHLCVBar(bar_ts, 5000.0, 5001.0, 4999.0, 5000.5, 10.0, True)
+                asyncio.run(parquet.upsert_bars(key_1m, [bar_1m], root_symbol=sym, now_utc=t_now))
+                t_w0 = time.perf_counter()
+                asyncio.run(
+                    sqlite.record_coverage(
+                        key_1m,
+                        bar_ts,
+                        bar_ts + 60,
+                        status="COMPLETE",
+                    )
+                )
+                sqlite_write_latencies_ms.append((time.perf_counter() - t_w0) * 1000.0)
+
+                before_reads = read_counter
+                t_m0 = time.perf_counter()
+                r_mtf = client.get(
+                    f"/api/agent/indicators/mtf-table?workspace_id=default&pane_id={pid}",
+                    headers={"Host": "127.0.0.1:8000"},
+                )
+                mtf_latencies_ms.append((time.perf_counter() - t_m0) * 1000.0)
+                assert r_mtf.status_code == 200
+                mtf_total += 1
+                if read_counter == before_reads:
+                    mtf_hits += 1
+
+                before_bt = read_counter
+                asyncio.run(
+                    svc._prepare_bt7h_eval_inputs(
+                        contract_id=cid,
+                        root_symbol=sym,
+                        live_mode=False,
+                        effective_cursor=None,
+                        limit=None,
+                    )
+                )
+                bt7h_total += 1
+                if read_counter == before_bt:
+                    bt7h_hits += 1
+
+        mtf_sorted = sorted(mtf_latencies_ms)
+        mtf_p95 = mtf_sorted[min(len(mtf_sorted) - 1, int(0.95 * len(mtf_sorted)))]
+        sqlite_max = max(sqlite_write_latencies_ms)
+        print(
+            f"PACKET1B_COHORT_METRICS bt7h={bt7h_hits}/{bt7h_total} "
+            f"mtf={mtf_hits}/{mtf_total} mtf_p95_ms={mtf_p95:.2f} "
+            f"sqlite_write_max_ms={sqlite_max:.2f}"
+        )
+        assert bt7h_total == 24 and bt7h_hits == bt7h_total
+        assert mtf_total == 24 and (mtf_hits / mtf_total) > 0.99
+        assert mtf_p95 < 150.0
+        assert (
+            pub._resolve_key_version(
+                app.state.storage_coordinator.get_tracker(
+                    StorageDatasetKey("topstepx", False, "CON.F.US.MES.Z26", "1m")
+                ),
+                q_end,
+            )
+            == 0
+        )

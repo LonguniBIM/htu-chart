@@ -9,6 +9,7 @@ import type {
   AgentMcpCallRequest,
   AgentMcpCallResponse,
   AgentMcpToolsResponse,
+  AgentMtfTableResponse,
   AgentObjectsListResponse,
   AgentPreviewIndicatorRequest,
   AgentPreviewIndicatorResponse,
@@ -807,6 +808,7 @@ export async function fetchAgentIndicators(
     pane_id?: string | undefined;
     show_closed_bt7h?: boolean | undefined;
     include_mtf_table?: boolean | undefined;
+    trigger?: "interactive" | "forming" | undefined;
   },
   signal?: AbortSignal,
 ): Promise<AgentIndicatorsListResponse> {
@@ -823,6 +825,9 @@ export async function fetchAgentIndicators(
   if (params?.include_mtf_table !== undefined) {
     query.set("include_mtf_table", String(params.include_mtf_table));
   }
+  if (params?.trigger !== undefined) {
+    query.set("trigger", params.trigger);
+  }
   const qs = query.toString();
   const opts: RequestOptions = {};
   if (signal !== undefined) {
@@ -830,6 +835,31 @@ export async function fetchAgentIndicators(
   }
   return apiRequest<AgentIndicatorsListResponse>(
     qs ? `/api/agent/indicators?${qs}` : "/api/agent/indicators",
+    opts,
+  );
+}
+
+export async function fetchAgentMtfTable(
+  params?: {
+    workspace_id?: string | undefined;
+    pane_id?: string | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<AgentMtfTableResponse> {
+  const query = new URLSearchParams();
+  if (params?.workspace_id !== undefined) {
+    query.set("workspace_id", params.workspace_id);
+  }
+  if (params?.pane_id !== undefined) {
+    query.set("pane_id", params.pane_id);
+  }
+  const qs = query.toString();
+  const opts: RequestOptions = {};
+  if (signal !== undefined) {
+    opts.signal = signal;
+  }
+  return apiRequest<AgentMtfTableResponse>(
+    qs ? `/api/agent/indicators/mtf-table?${qs}` : "/api/agent/indicators/mtf-table",
     opts,
   );
 }

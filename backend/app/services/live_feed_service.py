@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import math
+import threading
 import time
 from bisect import bisect_left
 from collections import deque
@@ -50,6 +51,12 @@ from app.engine.session_calendar import (
 from app.security import redact_secrets
 from app.services.history_service import HistoryBackfillService
 from app.services.ws_broadcaster import WsBroadcaster
+from app.storage.executor_arbiter import (
+    PriorityClass,
+    _SharedExecutorArbiter,
+    run_in_arbiter,
+    with_offload_class,
+)
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import (
     CoverageInterval,
@@ -277,12 +284,16 @@ class LiveFeedService:
         scanner_rollover_interval_sec: float = 3600.0,
         rate_limit_cooldown_sec: float = 60.0,
         bar_close_flush_grace_sec: int = 2,
+        arbiter: _SharedExecutorArbiter | None = None,
     ) -> None:
         self._settings = settings
         self._auth = auth_service
         self._rest = rest_client
         self._parquet = parquet_store
         self._sqlite = sqlite_store
+        self._arbiter = arbiter
+        self._forming_lock = threading.Lock()
+        self._forming_revs: dict[tuple[str, bool], int] = {}
         self._aggregator = aggregator or BarAggregator()
         self._broadcaster = broadcaster
         raw_tfs = (
@@ -636,6 +647,54 @@ class LiveFeedService:
         """Broadcast current live-feed telemetry snapshot to connected WS clients."""
         self._broadcast_status()
 
+    def bump_forming_rev(self, contract_id: str, live_mode: bool | None = None) -> int:
+        """Increment and return monotonic forming revision for (contract_id, live_mode)."""
+        cid = contract_id.strip().upper()
+        with self._forming_lock:
+            if live_mode is None:
+                latest = 0
+                for mode in (False, True):
+                    k = (cid, mode)
+                    nxt = self._forming_revs.get(k, 0) + 1
+                    self._forming_revs[k] = nxt
+                    latest = max(latest, nxt)
+                return latest
+            k = (cid, bool(live_mode))
+            nxt = self._forming_revs.get(k, 0) + 1
+            self._forming_revs[k] = nxt
+            return nxt
+
+    def get_forming_rev(self, contract_id: str, live_mode: bool) -> int:
+        """Return monotonic forming revision for (contract_id, live_mode)."""
+        cid = contract_id.strip().upper()
+        with self._forming_lock:
+            return self._forming_revs.get((cid, bool(live_mode)), 0)
+
+    def capture_forming_snapshot(
+        self,
+        contract_id: str,
+        live_mode: bool,
+    ) -> tuple[dict[str, OHLCVBar], int]:
+        """Atomically capture immutable open-bar copies across timeframes and forming_rev."""
+        cid = contract_id.strip().upper()
+        mode = bool(live_mode)
+        with self._forming_lock:
+            rev = self._forming_revs.get((cid, mode), 0)
+            bars: dict[str, OHLCVBar] = {}
+            for tf in self._aggregator.timeframes:
+                bar = self._aggregator.get_open_bar(cid, mode, tf)
+                if bar is not None:
+                    bars[tf] = OHLCVBar(
+                        time=bar.time,
+                        open=bar.open,
+                        high=bar.high,
+                        low=bar.low,
+                        close=bar.close,
+                        volume=bar.volume,
+                        is_closed=bar.is_closed,
+                    )
+            return bars, rev
+
     def _mark_degraded_timestamp(
         self,
         prev_feed_state: FeedState | None = None,
@@ -656,6 +715,7 @@ class LiveFeedService:
         prev_feed_state = self._feed_state
         for c in self._contracts.values():
             c.state = new_state
+            self.bump_forming_rev(c.contract_id, c.live_mode)
         self._feed_state = new_state
         if new_state == "DEGRADED":
             self._mark_degraded_timestamp(prev_feed_state)
@@ -688,6 +748,7 @@ class LiveFeedService:
             self._contracts.pop(old_cid, None)
             self._consume_pending_contract_ticks(old_cid)
             self._aggregator.reset_contract(old_cid)
+            self.bump_forming_rev(old_cid)
 
         added_or_mode_changed = False
         added_cids: list[str] = []
@@ -701,6 +762,7 @@ class LiveFeedService:
             if existing is None or existing.live_mode != eff_live:
                 if existing is not None:
                     self._aggregator.reset_contract(cid)
+                    self.bump_forming_rev(cid)
                 self._contracts[cid] = ContractFeedRuntime(
                     contract_id=cid,
                     live_mode=eff_live,
@@ -1060,6 +1122,7 @@ class LiveFeedService:
                     self._contracts.pop(cid, None)
                     self._consume_pending_contract_ticks(cid)
                     self._aggregator.reset_contract(cid)
+                    self.bump_forming_rev(cid)
                 elif not had_same_runtime and prev_runtime is not None:
                     self._contracts[cid] = prev_runtime
                 self._last_degraded_at_mono = prev_degraded_mono
@@ -1109,6 +1172,7 @@ class LiveFeedService:
                 self._contracts.pop(old_cid, None)
                 self._consume_pending_contract_ticks(old_cid)
                 self._aggregator.reset_contract(old_cid)
+                self.bump_forming_rev(old_cid)
             if not self._contracts:
                 self._feed_state = "DISCONNECTED"
             else:
@@ -1142,6 +1206,7 @@ class LiveFeedService:
         if existing is None or existing.live_mode != eff_live:
             if existing is not None:
                 self._aggregator.reset_contract(cid)
+                self.bump_forming_rev(cid)
             eff_root = root_symbol.strip().upper() if root_symbol else infer_root_symbol(cid)
             sub_utc = (
                 self._clock()
@@ -1186,6 +1251,7 @@ class LiveFeedService:
         for cid, c_state in list(self._contracts.items()):
             if c_state.live_mode != eff_live:
                 self._aggregator.reset_contract(cid)
+                self.bump_forming_rev(cid)
                 self._contracts[cid] = ContractFeedRuntime(
                     contract_id=cid,
                     live_mode=eff_live,
@@ -2158,31 +2224,32 @@ class LiveFeedService:
             )
 
     async def _quarantine_worker_loop(self) -> None:
-        while True:
-            item = await self._quarantine_queue.get()
-            try:
-                (
-                    key,
-                    bar_time,
-                    bar_open_1m,
-                    issue_code,
-                    detail,
-                    raw_summary,
-                    queued_gen,
-                    queued_heal_seq,
-                ) = item
-                await self._quarantine_malformed_tick(
-                    key=key,
-                    bar_time=bar_time,
-                    bar_open_1m=bar_open_1m,
-                    issue_code=issue_code,
-                    detail=detail,
-                    raw_summary=raw_summary,
-                    queued_gen=queued_gen,
-                    queued_heal_seq=queued_heal_seq,
-                )
-            finally:
-                self._quarantine_queue.task_done()
+        with with_offload_class(PriorityClass.P0):
+            while True:
+                item = await self._quarantine_queue.get()
+                try:
+                    (
+                        key,
+                        bar_time,
+                        bar_open_1m,
+                        issue_code,
+                        detail,
+                        raw_summary,
+                        queued_gen,
+                        queued_heal_seq,
+                    ) = item
+                    await self._quarantine_malformed_tick(
+                        key=key,
+                        bar_time=bar_time,
+                        bar_open_1m=bar_open_1m,
+                        issue_code=issue_code,
+                        detail=detail,
+                        raw_summary=raw_summary,
+                        queued_gen=queued_gen,
+                        queued_heal_seq=queued_heal_seq,
+                    )
+                finally:
+                    self._quarantine_queue.task_done()
 
     async def _quarantine_malformed_tick(
         self,
@@ -3034,16 +3101,19 @@ class LiveFeedService:
             for b in valid_bars:
                 merged_hist[b.time] = b
             historical_bars_for_recon = sorted(merged_hist.values(), key=lambda b: b.time)
-            recon = self._aggregator.reconcile_recovery(
-                contract_id=cid,
-                live_mode=c_state.live_mode,
-                timeframe=tf,
-                historical_bars=historical_bars_for_recon,
-                buffered_ticks=normalized_ticks,
-                now_utc=eff_now,
-                root_symbol=c_state.root_symbol,
-                mark_open_incomplete=mark_open_inc,
-            )
+            with self._forming_lock:
+                recon = self._aggregator.reconcile_recovery(
+                    contract_id=cid,
+                    live_mode=c_state.live_mode,
+                    timeframe=tf,
+                    historical_bars=historical_bars_for_recon,
+                    buffered_ticks=normalized_ticks,
+                    now_utc=eff_now,
+                    root_symbol=c_state.root_symbol,
+                    mark_open_incomplete=mark_open_inc,
+                )
+                k_rev = (cid.strip().upper(), bool(c_state.live_mode))
+                self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
             if not consume_pending:
                 for t in unapplied_ticks:
                     self._replayed_tick_tfs.setdefault(id(t), set()).add(tf)
@@ -3110,13 +3180,15 @@ class LiveFeedService:
             else 0
         )
         if span_buckets > _MAX_SYNC_FIND_MISSING_BUCKETS:
-            missing_buckets = await asyncio.to_thread(
+            missing_buckets = await run_in_arbiter(
                 self._find_missing_open_buckets,
                 timeframe=tf,
                 backfill_start=backfill_start,
                 closed_end=closed_end,
                 present_closed_times=present_closed_times,
                 root_symbol=c_state.root_symbol,
+                arbiter=self._arbiter,
+                op_default_class=PriorityClass.P0,
             )
             self._ensure_generation(expected_gen)
         else:
@@ -3838,7 +3910,7 @@ class LiveFeedService:
                             for cov in cov_derived
                             if cov.status in ("CORRUPTED", "TRUNCATED")
                         ]
-                        resampled_derived = await asyncio.to_thread(
+                        resampled_derived = await run_in_arbiter(
                             resample_complete_buckets,
                             clean_15m_for_heal,
                             source_tf="15m",
@@ -3848,6 +3920,8 @@ class LiveFeedService:
                                 eff_now, derived_htf, root_symbol=c_state.root_symbol
                             ),
                             defective_target_ranges=hard_defective_derived,
+                            arbiter=self._arbiter,
+                            op_default_class=PriorityClass.P0,
                         )
                         self._ensure_generation(expected_gen)
                         verified_spans: list[tuple[int, int]] = []
@@ -3891,7 +3965,7 @@ class LiveFeedService:
             horizon_close_utc=closed_15m_end,
             defective_ranges=defective_15m_fresh,
         )
-        resampled_405 = await asyncio.to_thread(
+        resampled_405 = await run_in_arbiter(
             resample_complete_buckets,
             clean_15m_fresh,
             source_tf="15m",
@@ -3899,6 +3973,8 @@ class LiveFeedService:
             root_symbol=c_state.root_symbol,
             horizon_close_utc=closed_405m_end,
             defective_target_ranges=defective_405m_ranges,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
         )
         self._ensure_generation(expected_gen)
 
@@ -3974,6 +4050,10 @@ class LiveFeedService:
         return ready
 
     async def _run_recovery(self, *, now_utc: int | None = None) -> None:
+        with with_offload_class(PriorityClass.P0):
+            await self._run_recovery_impl(now_utc=now_utc)
+
+    async def _run_recovery_impl(self, *, now_utc: int | None = None) -> None:
         started_mono = self._mono_clock()
         eff_now = now_utc if now_utc is not None else self._clock()
         if self._last_connected_utc is None:
@@ -4467,7 +4547,11 @@ class LiveFeedService:
                 require_empty_open=True,
             )
         gen = self._generation
-        res = self._aggregator.process_tick(tick, now_utc=eff_now, root_symbol=root_sym)
+        with self._forming_lock:
+            res = self._aggregator.process_tick(tick, now_utc=eff_now, root_symbol=root_sym)
+            if res.accepted and res.events:
+                k_rev = (c_state.contract_id.strip().upper(), bool(c_state.live_mode))
+                self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
         self._handle_discarded_incomplete_bars(
             contract_id=event.contract_id,
             live_mode=event.live_mode,
@@ -4567,12 +4651,16 @@ class LiveFeedService:
         eff_now = now_utc if now_utc is not None else self._clock()
         if self._should_suppress_quote_rollover(event, c_state, eff_now):
             return
-        res = self._aggregator.process_tick(
-            tick,
-            now_utc=eff_now,
-            root_symbol=root_sym,
-            skip_timeframes=skip_timeframes,
-        )
+        with self._forming_lock:
+            res = self._aggregator.process_tick(
+                tick,
+                now_utc=eff_now,
+                root_symbol=root_sym,
+                skip_timeframes=skip_timeframes,
+            )
+            if res.accepted and res.events:
+                k_rev = (c_state.contract_id.strip().upper(), bool(c_state.live_mode))
+                self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
         self._handle_discarded_incomplete_bars(
             contract_id=event.contract_id,
             live_mode=event.live_mode,
@@ -4674,6 +4762,10 @@ class LiveFeedService:
             task.add_done_callback(self._on_live_task_done)
 
     async def _live_persist_worker_loop(self) -> None:
+        with with_offload_class(PriorityClass.P0):
+            await self._live_persist_worker_loop_impl()
+
+    async def _live_persist_worker_loop_impl(self) -> None:
         try:
             while self._live_persist_queue:
                 item = self._live_persist_queue.popleft()
@@ -5104,11 +5196,15 @@ class LiveFeedService:
             if c_state.state != "LIVE":
                 continue
             live_gen = self._generation
-            flushed = self._aggregator.flush_closed_bars(
-                now_utc=max(0, now_ts - self._bar_close_flush_grace_sec),
-                contract_id=cid,
-                live_mode=c_state.live_mode,
-            )
+            with self._forming_lock:
+                flushed = self._aggregator.flush_closed_bars(
+                    now_utc=max(0, now_ts - self._bar_close_flush_grace_sec),
+                    contract_id=cid,
+                    live_mode=c_state.live_mode,
+                )
+                if flushed:
+                    k_rev = (cid.strip().upper(), bool(c_state.live_mode))
+                    self._forming_revs[k_rev] = self._forming_revs.get(k_rev, 0) + 1
             self._handle_discarded_incomplete_bars(
                 contract_id=cid,
                 live_mode=c_state.live_mode,

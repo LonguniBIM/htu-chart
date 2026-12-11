@@ -35,6 +35,12 @@ from app.engine.session_calendar import (
     resolve_resample_source,
 )
 from app.security import redact_secrets
+from app.storage.executor_arbiter import (
+    PriorityClass,
+    _SharedExecutorArbiter,
+    run_in_arbiter,
+    with_offload_class,
+)
 from app.storage.parquet_store import ParquetStore, validate_resample_path
 from app.storage.sqlite_store import QualityIssueInput, SqliteStore
 from app.topstep.errors import TopstepAuthError
@@ -92,11 +98,14 @@ class HistoryBackfillService:
         rest_client: TopstepRestClient,
         parquet_store: ParquetStore,
         sqlite_store: SqliteStore,
+        *,
+        arbiter: _SharedExecutorArbiter | None = None,
     ) -> None:
         self._settings = settings
         self._rest = rest_client
         self._parquet = parquet_store
         self._sqlite = sqlite_store
+        self._arbiter = arbiter
 
     def _redact(self, text: str, extra_secrets: Iterable[str] = ()) -> str:
         raw_extra = (
@@ -278,7 +287,7 @@ class HistoryBackfillService:
     ) -> tuple[list[OHLCVBar], list[QualityIssueInput]]:
         try:
             return await _await_thread_joined(
-                lambda: asyncio.to_thread(
+                lambda: run_in_arbiter(
                     self._validate_and_quarantine,
                     page_result,
                     source_tf=source_tf,
@@ -288,6 +297,8 @@ class HistoryBackfillService:
                     interval_end=interval_end,
                     redaction_secrets=redaction_secrets,
                     stop_event=stop_event,
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P2,
                 )
             )
         except _BackfillAbortedError as exc:
@@ -310,6 +321,38 @@ class HistoryBackfillService:
         stop_event: threading.Event | None = None,
     ) -> HistoryQueryResult:
         """Backfill missing closed intervals, preserve provisional tail, and read bars."""
+        with with_offload_class(PriorityClass.P2):
+            return await self._sync_and_read_bars_impl(
+                contract_id=contract_id,
+                live=live,
+                timeframe=timeframe,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                include_partial=include_partial,
+                limit=limit,
+                resample_from=resample_from,
+                root_symbol=root_symbol,
+                now_utc=now_utc,
+                allow_upstream=allow_upstream,
+                stop_event=stop_event,
+            )
+
+    async def _sync_and_read_bars_impl(
+        self,
+        *,
+        contract_id: str,
+        live: bool,
+        timeframe: str,
+        start_ts: int,
+        end_ts: int,
+        include_partial: bool = False,
+        limit: int | None = None,
+        resample_from: str | None = None,
+        root_symbol: str | None = None,
+        now_utc: int | None = None,
+        allow_upstream: bool = True,
+        stop_event: threading.Event | None = None,
+    ) -> HistoryQueryResult:
         _check_backfill_stop(stop_event)
         validate_query_timestamp(start_ts, "start_ts")
         validate_query_timestamp(end_ts, "end_ts")
@@ -395,21 +438,6 @@ class HistoryBackfillService:
                 )
 
                 _check_backfill_stop(stop_event)
-                await _await_thread_joined(
-                    lambda valid_bars=valid_bars: self._parquet.upsert_bars(
-                        source_key,
-                        valid_bars,
-                        root_symbol=eff_root,
-                        now_utc=eff_now,
-                    )
-                )
-                if issues:
-                    await _await_thread_joined(
-                        lambda issues=issues: self._sqlite.record_quality_issues(
-                            source_key, issues
-                        )
-                    )
-
                 q_count = len(issues)
                 total_quarantined += q_count
                 if page_res.truncated:
@@ -419,19 +447,39 @@ class HistoryBackfillService:
 
                 if q_count > 0:
                     await _await_thread_joined(
+                        lambda issues=issues: self._sqlite.record_quality_issues(
+                            source_key, issues
+                        )
+                    )
+                    await _await_thread_joined(
                         lambda r_start=r_start, r_end=r_end, q_count=q_count, page_res=page_res: (
-                            self._sqlite.record_coverage(
+                            self._sqlite.commit_quarantine_rule_a(
                                 source_key,
                                 r_start,
                                 r_end,
-                                status="CORRUPTED",
                                 quarantined_count=q_count,
                                 truncated=page_res.truncated,
                                 provider_gap=page_res.provider_gap,
                             )
                         )
                     )
+                    await _await_thread_joined(
+                        lambda valid_bars=valid_bars: self._parquet.upsert_bars(
+                            source_key,
+                            valid_bars,
+                            root_symbol=eff_root,
+                            now_utc=eff_now,
+                        )
+                    )
                 elif page_res.truncated:
+                    await _await_thread_joined(
+                        lambda valid_bars=valid_bars: self._parquet.upsert_bars(
+                            source_key,
+                            valid_bars,
+                            root_symbol=eff_root,
+                            now_utc=eff_now,
+                        )
+                    )
                     earliest_valid_ts = min(b.time for b in valid_bars) if valid_bars else None
                     if (
                         earliest_valid_ts is not None
@@ -475,6 +523,14 @@ class HistoryBackfillService:
                         )
                 elif page_res.provider_gap:
                     await _await_thread_joined(
+                        lambda valid_bars=valid_bars: self._parquet.upsert_bars(
+                            source_key,
+                            valid_bars,
+                            root_symbol=eff_root,
+                            now_utc=eff_now,
+                        )
+                    )
+                    await _await_thread_joined(
                         lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
                             source_key,
                             r_start,
@@ -493,6 +549,14 @@ class HistoryBackfillService:
                     if not has_in_range_bar and expects_in_range_bar:
                         any_provider_gap = True
                         await _await_thread_joined(
+                            lambda valid_bars=valid_bars: self._parquet.upsert_bars(
+                                source_key,
+                                valid_bars,
+                                root_symbol=eff_root,
+                                now_utc=eff_now,
+                            )
+                        )
+                        await _await_thread_joined(
                             lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
                                 source_key,
                                 r_start,
@@ -502,13 +566,30 @@ class HistoryBackfillService:
                             )
                         )
                     else:
-                        await _await_thread_joined(
-                            lambda r_start=r_start, r_end=r_end: self._sqlite.record_coverage(
+                        fence_seq = await _await_thread_joined(
+                            lambda r_start=r_start, r_end=r_end: self._sqlite.begin_paired_repair(
+                                source_key, r_start, r_end
+                            )
+                        )
+                        async def _repair_write(
+                            vb: list[OHLCVBar] = valid_bars,
+                        ) -> Any:
+                            return await self._parquet.upsert_bars(
                                 source_key,
-                                r_start,
-                                r_end,
-                                status="COMPLETE",
-                                heal_existing=True,
+                                vb,
+                                root_symbol=eff_root,
+                                now_utc=eff_now,
+                            )
+
+                        await _await_thread_joined(
+                            lambda r_s=r_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
+                                self._sqlite.commit_paired_repair(
+                                    source_key,
+                                    r_s,
+                                    r_e,
+                                    fence_seq=seq,
+                                    parquet_write=pw,
+                                )
                             )
                         )
 
@@ -540,14 +621,6 @@ class HistoryBackfillService:
                     stop_event=stop_event,
                 )
                 _check_backfill_stop(stop_event)
-                await _await_thread_joined(
-                    lambda valid_tail=valid_tail: self._parquet.upsert_bars(
-                        source_key,
-                        valid_tail,
-                        root_symbol=eff_root,
-                        now_utc=eff_now,
-                    )
-                )
                 if tail_issues:
                     await _await_thread_joined(
                         lambda tail_issues=tail_issues: self._sqlite.record_quality_issues(
@@ -556,17 +629,24 @@ class HistoryBackfillService:
                     )
                     await _await_thread_joined(
                         lambda tail_start=tail_start, tail_issues=tail_issues, tail_res=tail_res: (
-                            self._sqlite.record_coverage(
+                            self._sqlite.commit_quarantine_rule_a(
                                 source_key,
                                 tail_start,
                                 fetch_end,
-                                status="CORRUPTED",
                                 quarantined_count=len(tail_issues),
                                 truncated=tail_res.truncated,
                                 provider_gap=tail_res.provider_gap,
                             )
                         )
                     )
+                await _await_thread_joined(
+                    lambda valid_tail=valid_tail: self._parquet.upsert_bars(
+                        source_key,
+                        valid_tail,
+                        root_symbol=eff_root,
+                        now_utc=eff_now,
+                    )
+                )
 
                 tail_quarantined = len(tail_issues)
                 tail_truncated = tail_res.truncated

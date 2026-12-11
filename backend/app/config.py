@@ -230,6 +230,9 @@ class Settings(BaseSettings):
     agent_sandbox_max_bars: int = Field(default=10000, ge=10, le=100000)
     agent_sandbox_max_output_bytes: int = Field(default=2_000_000, ge=1024, le=20_000_000)
     agent_capture_max_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
+    parquet_lock_free_reads: bool = False
+    agent_dedicated_compute_executor: bool = False
+    agent_cache_strict_stat_bypass: bool = False
 
     frontend_dist_dir: Path | None = None
     data_dir: Path = Path("data")

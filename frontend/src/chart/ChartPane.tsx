@@ -2346,6 +2346,7 @@ export function ChartPane({
           .getState()
           .requestPaneIndicatorsRefresh(paneIdRef.current, { reason: "bar_close" });
       } else if (
+        feedStateRef.current !== "DEGRADED" &&
         feedStateRef.current !== "RECOVERING" &&
         feedStateRef.current !== "DISCONNECTED"
       ) {
@@ -4300,6 +4301,7 @@ export function ChartPane({
       typeof wsClient.getLastFeedState === "function"
         ? wsClient.getLastFeedState()
         : (lastKnownFeedStateByClient.get(wsClient) ?? null);
+    useAgentStore.getState().setLiveFeedState(feedStateRef.current);
     if (typeof wsClient.onFeedStatus !== "function") {
       return;
     }
@@ -4307,11 +4309,13 @@ export function ChartPane({
       if (typeof msg.feed_state === "string") {
         feedStateRef.current = msg.feed_state;
         lastKnownFeedStateByClient.set(wsClient, msg.feed_state);
+        useAgentStore.getState().setLiveFeedState(msg.feed_state);
       }
     });
     return () => {
       removeFeedStatusListener();
       feedStateRef.current = null;
+      useAgentStore.getState().setLiveFeedState(null);
     };
   }, [wsClient]);
 
@@ -5896,7 +5900,9 @@ export function ChartPane({
       }
       if (
         !msg.bar.is_closed &&
-        (feedStateRef.current === "RECOVERING" || feedStateRef.current === "DISCONNECTED")
+        (feedStateRef.current === "DEGRADED" ||
+          feedStateRef.current === "RECOVERING" ||
+          feedStateRef.current === "DISCONNECTED")
       ) {
         return;
       }
