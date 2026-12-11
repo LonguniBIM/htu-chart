@@ -1396,6 +1396,7 @@ class BarAggregator:
                 temp_agg._open_bar_ts_bounds[stream_key] = self._open_bar_ts_bounds[stream_key]
 
         tick_closed_bars: dict[int, OHLCVBar] = {}
+        stale_unconfirmed_times: set[int] = set()
         for _, _, tick in eligible_ticks:
             res = temp_agg.process_tick(tick, now_utc=eff_now, root_symbol=eff_root)
             if not res.accepted:
@@ -1404,13 +1405,16 @@ class BarAggregator:
             for evt in res.events:
                 if evt.bar.is_closed:
                     tick_closed_bars[evt.bar.time] = evt.bar
+            for _s_tf, s_time in res.stale_local_buckets:
+                if s_time not in closed_by_time:
+                    stale_unconfirmed_times.add(s_time)
 
         for flushed_evt in temp_agg.flush_closed_bars(
             eff_now, contract_id=cid, live_mode=eff_live
         ):
             tick_closed_bars[flushed_evt.bar.time] = flushed_evt.bar
 
-        for unconfirmed_time in sorted(tick_closed_bars):
+        for unconfirmed_time in sorted(set(tick_closed_bars) | stale_unconfirmed_times):
             if unconfirmed_time not in closed_by_time:
                 self._discarded_incomplete_bars.append((cid, eff_live, tf, unconfirmed_time))
 

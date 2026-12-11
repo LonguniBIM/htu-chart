@@ -3265,6 +3265,7 @@ class LiveFeedService:
             for b in valid_bars:
                 merged_hist[b.time] = b
             historical_bars_for_recon = sorted(merged_hist.values(), key=lambda b: b.time)
+            recon_now = max(eff_now, self._clock())
             with self._forming_lock:
                 recon = self._aggregator.reconcile_recovery(
                     contract_id=cid,
@@ -3272,7 +3273,7 @@ class LiveFeedService:
                     timeframe=tf,
                     historical_bars=historical_bars_for_recon,
                     buffered_ticks=normalized_ticks,
-                    now_utc=eff_now,
+                    now_utc=recon_now,
                     root_symbol=c_state.root_symbol,
                     mark_open_incomplete=mark_open_inc,
                 )
