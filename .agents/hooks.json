@@ -12,5 +12,19 @@
         ]
       }
     ]
+  },
+  "topstep-semantic-gate-observer": {
+    "PostToolUse": [
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../harness/scripts/semantic_gate.py --repo-root .. --post-tool-use-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

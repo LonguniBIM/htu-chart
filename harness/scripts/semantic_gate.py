@@ -2756,6 +2756,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dispatch-attempt-id", default=None, help="Unique attempt ID.")
     parser.add_argument("--worker-handle", default=None, help="Accepted swarm worker handle.")
     parser.add_argument("--selected-peer-model", default=None, help="Coordinator selected model.")
+    parser.add_argument(
+        "--post-tool-use-hook",
+        action="store_true",
+        help=(
+            "Antigravity PostToolUse hook adapter: read JSON payload on stdin, spawn "
+            "detached --post-launch observer for accepted swarm(action='add') SLP dispatches, "
+            "and always output '{}' with exit code 0."
+        ),
+    )
     parser.add_argument("--_internal-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--worker-stage-out", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--expected-policy-sha256", default=None, help=argparse.SUPPRESS)
@@ -2765,11 +2774,237 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_HOOK_PATH_TOKEN_RE = re.compile(
+    r"""(?:[A-Za-z]:[\\/]|/)?[^\s"'`<>()\[\]{},;]+?(?:\.md|\.json)""",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_hook_id(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("._-")
+    if not cleaned:
+        cleaned = uuid.uuid4().hex[:16]
+    candidate = f"posthook-{cleaned}"[:128]
+    if not SAFE_ID_RE.match(candidate):
+        candidate = f"posthook-{uuid.uuid4().hex[:16]}"
+    return candidate
+
+
+def _resolve_hook_path(token: str, repo_root: Path) -> Path | None:
+    cleaned = token.strip().strip("\"'`()[]{}.,;:")
+    if not cleaned:
+        return None
+    norm = cleaned.replace("\\", "/")
+    candidates: list[Path] = []
+    raw_path = Path(cleaned)
+    if raw_path.is_absolute():
+        candidates.append(raw_path)
+    else:
+        candidates.append(repo_root / norm)
+        repo_name_prefix = f"{repo_root.name}/"
+        if norm.lower().startswith(repo_name_prefix.lower()):
+            candidates.append(repo_root / norm[len(repo_name_prefix) :])
+    resolved_root = repo_root.resolve()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve(strict=True)
+            resolved.relative_to(resolved_root)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _is_under_harness_runs(path: Path, repo_root: Path) -> bool:
+    try:
+        rel = path.resolve().relative_to(repo_root.resolve()).as_posix().lower()
+    except ValueError:
+        return False
+    return rel.startswith("harness/runs/")
+
+
+def _extract_packet_and_readiness_from_brief(
+    brief: str,
+    repo_root: Path,
+) -> tuple[Path | None, Path | None]:
+    tokens = _HOOK_PATH_TOKEN_RE.findall(brief)
+    packet_candidates: list[Path] = []
+    readiness_candidates: list[Path] = []
+    seen: set[Path] = set()
+    for tok in tokens:
+        resolved = _resolve_hook_path(tok, repo_root)
+        if resolved is None or resolved in seen or not _is_under_harness_runs(resolved, repo_root):
+            continue
+        seen.add(resolved)
+        lower_name = resolved.name.lower()
+        if lower_name.endswith(".md") and "packet" in lower_name:
+            packet_candidates.append(resolved)
+        elif lower_name.endswith(".json") and "readiness" in lower_name:
+            readiness_candidates.append(resolved)
+
+    packet_path = packet_candidates[0] if packet_candidates else None
+    if packet_path is None:
+        return (None, None)
+
+    try:
+        packet_sha = sha256_file(packet_path)
+    except OSError:
+        return (None, None)
+
+    search_pool: list[Path] = list(readiness_candidates)
+    try:
+        sibling_readiness = sorted(
+            packet_path.parent.glob("readiness*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        sibling_readiness = []
+    for p in sibling_readiness:
+        if p.is_file() and p not in search_pool:
+            search_pool.append(p)
+
+    best_ready_match: Path | None = None
+    best_sha_match: Path | None = None
+    for cand in search_pool:
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("packet_sha256") == packet_sha:
+            if data.get("status") == "READY" and best_ready_match is None:
+                best_ready_match = cand
+                break
+            if best_sha_match is None:
+                best_sha_match = cand
+
+    chosen_readiness = best_ready_match or best_sha_match or (search_pool[0] if search_pool else None)
+    return (packet_path, chosen_readiness)
+
+
+def _spawn_detached_observer(cmd: list[str], cwd: Path) -> None:
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = detached | new_group | no_window
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+def handle_post_tool_use_hook(
+    payload: Any,
+    *,
+    repo_root: Path,
+    spawn_fn: Callable[[list[str], Path], None] | None = None,
+) -> list[str] | None:
+    """Parse an Antigravity PostToolUse payload and spawn detached G0.5b observer if applicable.
+
+    Returns the spawned command argv when triggered, or None when skipped.
+    Never raises on malformed payloads or spawn failures (non-gating fail-open).
+    """
+    if os.environ.get(DISABLE_ENV_VAR, "").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("error"):
+        return None
+
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return None
+    if str(tool_call.get("name", "")).strip().lower() != "swarm":
+        return None
+
+    args = tool_call.get("args")
+    if not isinstance(args, dict):
+        return None
+    if str(args.get("action", "")).strip().lower() != "add":
+        return None
+
+    worker_handle = str(args.get("name") or "").strip()
+    brief = str(args.get("brief") or "").strip()
+    if not worker_handle or not brief:
+        return None
+
+    packet_path, readiness_path = _extract_packet_and_readiness_from_brief(brief, repo_root)
+    if packet_path is None or readiness_path is None:
+        return None
+
+    selected_peer_model = str(args.get("model") or "").strip()
+    if not selected_peer_model:
+        try:
+            readiness_obj = json.loads(readiness_path.read_text(encoding="utf-8"))
+            eligible = readiness_obj.get("eligible_peer_models")
+            if isinstance(eligible, list) and len(eligible) == 1 and isinstance(eligible[0], str):
+                selected_peer_model = eligible[0].strip()
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            selected_peer_model = ""
+    if not selected_peer_model:
+        return None
+
+    raw_call_id = str(tool_call.get("id") or "").strip()
+    if raw_call_id:
+        attempt_id = _sanitize_hook_id(raw_call_id)
+    else:
+        conv_id = str(payload.get("conversationId") or "conv")[:8]
+        step_idx = payload.get("stepIdx", 0)
+        attempt_id = _sanitize_hook_id(f"{conv_id}-s{step_idx}-{worker_handle}")
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--repo-root",
+        str(repo_root.resolve()),
+        "--packet",
+        str(packet_path),
+        "--readiness",
+        str(readiness_path),
+        "--post-launch",
+        "--dispatch-attempt-id",
+        attempt_id,
+        "--worker-handle",
+        worker_handle,
+        "--selected-peer-model",
+        selected_peer_model,
+    ]
+    launcher = spawn_fn or _spawn_detached_observer
+    try:
+        launcher(cmd, repo_root.resolve())
+    except OSError:
+        return None
+    return cmd
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args._internal_worker:
         return _execute_internal_worker(args)
+    if args.post_tool_use_hook:
+        repo_root = Path(args.repo_root).resolve()
+        try:
+            raw_stdin = sys.stdin.read()
+            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+        except Exception:
+            payload = {}
+        try:
+            handle_post_tool_use_hook(payload, repo_root=repo_root)
+        except Exception:
+            pass
+        print("{}")
+        return 0
 
     repo_root = Path(args.repo_root).resolve()
     result = run_semantic_gate(

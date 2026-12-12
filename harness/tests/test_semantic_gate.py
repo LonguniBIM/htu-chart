@@ -1868,3 +1868,150 @@ def test_step3_redacted_packet_allowed_gate_end_to_end_offline(tmp_path: Path) -
     assert "Ensure reconnect backoff retries transient timeout errors." in proj_tpl
     assert "When dial times out, retry with backoff." in proj_tpl
 
+
+# ---------------------------------------------------------------------------
+# PostToolUse Hook Auto-Trigger (G0.5b)
+# ---------------------------------------------------------------------------
+
+
+def test_post_tool_use_hook_spawns_detached_observer_for_accepted_swarm_add(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(sg.DISABLE_ENV_VAR, raising=False)
+    run_dir = tmp_path / "harness" / "runs" / "TP-20261212-01"
+    run_dir.mkdir(parents=True)
+    pkt_path = run_dir / "packet.md"
+    pkt_path.write_text("# Task Packet: Hook Test\n", encoding="utf-8")
+    pkt_sha = sg.sha256_file(pkt_path)
+
+    stale_ready = run_dir / "readiness.json"
+    stale_ready.write_text(
+        json.dumps({"status": "NEEDS_REPLAN", "packet_sha256": "0" * 64}),
+        encoding="utf-8",
+    )
+    good_ready = run_dir / "readiness_v2.json"
+    good_ready.write_text(
+        json.dumps(
+            {
+                "status": "READY",
+                "packet_sha256": pkt_sha,
+                "eligible_peer_models": ["gemini-4-hydrogen-high"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spawned: list[tuple[list[str], Path]] = []
+    payload = {
+        "hookEventName": "PostToolUse",
+        "conversationId": "c0501759-803c-4e34-886e-bff3f768a424",
+        "stepIdx": 14,
+        "toolCall": {
+            "id": "call_abc/123",
+            "name": "swarm",
+            "args": {
+                "action": "add",
+                "name": "peer-hook",
+                "model": "gemini-4-hydrogen-high",
+                "workspace": "share",
+                "brief": (
+                    "Read `harness/runs/TP-20261212-01/packet.md` and implement the scoped changes."
+                ),
+            },
+        },
+    }
+
+    cmd = sg.handle_post_tool_use_hook(
+        payload,
+        repo_root=tmp_path,
+        spawn_fn=lambda argv, cwd: spawned.append((argv, cwd)),
+    )
+    assert cmd is not None
+    assert len(spawned) == 1
+    argv, cwd = spawned[0]
+    assert cwd == tmp_path.resolve()
+    assert "--post-launch" in argv
+    assert argv[argv.index("--packet") + 1] == str(pkt_path.resolve())
+    assert argv[argv.index("--readiness") + 1] == str(good_ready.resolve())
+    assert argv[argv.index("--worker-handle") + 1] == "peer-hook"
+    assert argv[argv.index("--selected-peer-model") + 1] == "gemini-4-hydrogen-high"
+    attempt_id = argv[argv.index("--dispatch-attempt-id") + 1]
+    assert sg.SAFE_ID_RE.match(attempt_id)
+
+
+def test_post_tool_use_hook_skips_failed_non_add_disabled_or_non_slp_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "harness" / "runs" / "TP-20261212-02"
+    run_dir.mkdir(parents=True)
+    pkt_path = run_dir / "packet.md"
+    pkt_path.write_text("# Task Packet\n", encoding="utf-8")
+    (run_dir / "readiness.json").write_text(
+        json.dumps({"status": "READY", "packet_sha256": sg.sha256_file(pkt_path)}),
+        encoding="utf-8",
+    )
+
+    spawned: list[list[str]] = []
+
+    def _rec(argv: list[str], _cwd: Path) -> None:
+        spawned.append(argv)
+
+    base_args = {
+        "action": "add",
+        "name": "peer-x",
+        "model": "gemini-4-hydrogen-high",
+        "brief": "Read harness/runs/TP-20261212-02/packet.md",
+    }
+
+    # 1. Tool returned an error (denied/failed launch)
+    assert (
+        sg.handle_post_tool_use_hook(
+            {"error": "denied", "toolCall": {"name": "swarm", "args": base_args}},
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+    # 2. Non-add swarm action
+    assert (
+        sg.handle_post_tool_use_hook(
+            {"toolCall": {"name": "swarm", "args": {**base_args, "action": "kill"}}},
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+    # 3. Non-SLP brief without packet path
+    assert (
+        sg.handle_post_tool_use_hook(
+            {"toolCall": {"name": "swarm", "args": {**base_args, "brief": "Ad-hoc research"}}},
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+    # 4. Kill switch env var
+    monkeypatch.setenv(sg.DISABLE_ENV_VAR, "1")
+    assert (
+        sg.handle_post_tool_use_hook(
+            {"toolCall": {"name": "swarm", "args": base_args}},
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+    assert spawned == []
+
+
+def test_post_tool_use_hook_cli_always_outputs_empty_json_and_zero_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+    import sys as _sys
+
+    monkeypatch.setattr(_sys, "stdin", io.StringIO("not-valid-json{{{"))
+    rc = sg.main(["--repo-root", str(tmp_path), "--post-tool-use-hook"])
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "{}"
+
+
