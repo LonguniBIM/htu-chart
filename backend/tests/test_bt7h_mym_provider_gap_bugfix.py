@@ -508,16 +508,12 @@ async def test_bug1_scanner_bootstrap_heals_derived_htf_pgap_and_preserves_corru
                 await svc2.start()
                 await svc2.on_auth_connected()
                 for _ in range(100):
-                    if svc2.get_status_snapshot()["scanner"]["contracts"].get(CID_MYM, {}).get(
-                        "ready"
-                    ):
+                    c_mym = svc2._contracts.get(CID_MYM)
+                    if c_mym is not None and c_mym.scanner_bootstrapped:
                         break
                     await asyncio.sleep(0.01)
 
-                assert (
-                    svc2.get_status_snapshot()["scanner"]["contracts"][CID_MYM]["ready"]
-                    is True
-                )
+                assert svc2._contracts[CID_MYM].scanner_bootstrapped is True
                 for derived_htf in ("45m", "1h", "135m", "4h", "405m", "1d"):
                     rows = await sqlite2.get_coverage_intervals(
                         StorageDatasetKey("topstepx", False, CID_MYM, derived_htf)
@@ -541,6 +537,30 @@ async def test_bug1_scanner_bootstrap_heals_derived_htf_pgap_and_preserves_corru
                     == []
                 )
                 assert not list(settings2.data_dir.rglob("*405m.parquet"))
+                # P1-007 fail-closed: independent 405m CORRUPTED row blocks release/ready=True.
+                assert (
+                    svc2.get_status_snapshot()["scanner"]["contracts"][CID_MYM]["ready"]
+                    is False
+                )
+                key_405m_mym = StorageDatasetKey("topstepx", False, CID_MYM, "405m")
+                f405 = await sqlite2.begin_paired_repair(
+                    key_405m_mym, boot_start - 24_300, boot_start
+                )
+                assert (
+                    await sqlite2.commit_paired_repair(
+                        key_405m_mym,
+                        boot_start - 24_300,
+                        boot_start,
+                        fence_seq=f405,
+                        parquet_write=None,
+                    )
+                    is True
+                )
+                await svc2.trigger_contract_recovery(CID_MYM, now_utc=t_boot_now)
+                assert (
+                    svc2.get_status_snapshot()["scanner"]["contracts"][CID_MYM]["ready"]
+                    is True
+                )
             finally:
                 await svc2.stop()
     finally:

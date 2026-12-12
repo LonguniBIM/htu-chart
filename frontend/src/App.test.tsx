@@ -5240,7 +5240,18 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
       for (const listener of feedStatusListeners) {
         listener({
           type: "feed_status",
+          boot_id: "boot-ws",
+          status_seq: 9,
+          hub_connected: true,
+          global_recovery_active: true,
           feed_state: "DEGRADED",
+          contracts: {
+            "CON.F.US.MES.H26": {
+              contract_id: "CON.F.US.MES.H26",
+              live_mode: false,
+              state: "RECOVERING",
+            },
+          },
           hub_paused: true,
           pause_reason: "rate_limited_paused",
           provider_restriction_uncertain: false,
@@ -5264,12 +5275,23 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
       await flushMicrotasks();
     });
 
-    // Stale fetchStatus resolves claiming unpaused + scanner off
+    // Stale fetchStatus resolves claiming unpaused + LIVE + lower status_seq
     await act(async () => {
       resolveDelayedStatus({
         connected: true,
         live: false,
+        boot_id: "boot-ws",
+        status_seq: 2,
+        hub_connected: true,
+        global_recovery_active: false,
         feed_state: "LIVE",
+        contracts: {
+          "CON.F.US.MES.H26": {
+            contract_id: "CON.F.US.MES.H26",
+            live_mode: false,
+            state: "LIVE",
+          },
+        },
         hub_paused: false,
         pause_reason: null,
         provider_restriction_uncertain: false,
@@ -5295,5 +5317,8 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     );
     expect(screen.getByTestId("feed-resume-btn")).toBeTruthy();
     expect(screen.getByTestId("scanner-status-badge").textContent).toBe("Scanner: LIVE (1/1)");
+    expect(useAgentStore.getState().activeHealthBootId).toBe("boot-ws");
+    expect(useAgentStore.getState().lastHealthStatusSeq).toBe(9);
+    expect(useAgentStore.getState().globalRecoveryActive).toBe(true);
   });
 });

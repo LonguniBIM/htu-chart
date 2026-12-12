@@ -952,7 +952,12 @@ export function App() {
       if (controller.signal.aborted || requestEpoch !== sessionEpochRef.current) {
         return;
       }
-      if (feedStatusWsSeqRef.current !== wsSeqBefore) {
+      const wsAccepted =
+        typeof wsClient.applyRestStatusSnapshot === "function"
+          ? wsClient.applyRestStatusSnapshot(freshStatus)
+          : true;
+      const storeAccepted = useAgentStore.getState().applyHealthSnapshot(freshStatus, "rest");
+      if (feedStatusWsSeqRef.current !== wsSeqBefore || !wsAccepted || !storeAccepted) {
         setStatusData((prev) => {
           if (prev === null) {
             return freshStatus;
@@ -970,6 +975,13 @@ export function App() {
               : {};
           return {
             ...freshStatus,
+            ...(prev.boot_id !== undefined ? { boot_id: prev.boot_id } : {}),
+            ...(prev.status_seq !== undefined ? { status_seq: prev.status_seq } : {}),
+            ...(prev.hub_connected !== undefined ? { hub_connected: prev.hub_connected } : {}),
+            ...(prev.global_recovery_active !== undefined
+              ? { global_recovery_active: prev.global_recovery_active }
+              : {}),
+            ...(prev.contracts !== undefined ? { contracts: prev.contracts } : {}),
             ...(prev.feed_state !== undefined ? { feed_state: prev.feed_state } : {}),
             ...(prev.hub_paused !== undefined ? { hub_paused: prev.hub_paused } : {}),
             ...(prev.pause_reason !== undefined ? { pause_reason: prev.pause_reason } : {}),
@@ -987,16 +999,9 @@ export function App() {
           };
         });
       } else {
-        const wsAccepted =
-          typeof wsClient.applyRestStatusSnapshot === "function"
-            ? wsClient.applyRestStatusSnapshot(freshStatus)
-            : true;
-        const storeAccepted = useAgentStore.getState().applyHealthSnapshot(freshStatus, "rest");
-        if (wsAccepted && storeAccepted) {
-          setStatusData(freshStatus);
-          if (freshStatus.feed_state !== undefined) {
-            prevFeedStateRef.current = String(freshStatus.feed_state);
-          }
+        setStatusData(freshStatus);
+        if (freshStatus.feed_state !== undefined) {
+          prevFeedStateRef.current = String(freshStatus.feed_state);
         }
       }
     } catch (err: unknown) {

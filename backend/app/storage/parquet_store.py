@@ -182,6 +182,28 @@ def _df_to_bars(df: pl.DataFrame) -> list[OHLCVBar]:
     ]
 
 
+def _subtract_time_spans(
+    spans: Sequence[tuple[int, int]],
+    exclusions: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtract half-open [start, end) exclusion intervals from span list."""
+    result: list[tuple[int, int]] = [(int(s), int(e)) for s, e in spans if int(e) > int(s)]
+    for ex_s, ex_e in exclusions:
+        if ex_e <= ex_s:
+            continue
+        next_res: list[tuple[int, int]] = []
+        for s, e in result:
+            if ex_e <= s or ex_s >= e:
+                next_res.append((s, e))
+                continue
+            if s < ex_s:
+                next_res.append((s, ex_s))
+            if ex_e < e:
+                next_res.append((ex_e, e))
+        result = next_res
+    return result
+
+
 class ParquetStore:
     """Per-dataset locked, Windows-safe atomic Parquet cache and CME resampler."""
 
@@ -708,7 +730,6 @@ class ParquetStore:
         normalize_timeframe(key.timeframe)
         validate_root_symbol(key.contract_id, root_symbol)
         target = self.resolve_path(key)
-        min_touched_ts = min(s for s, _ in clean_ranges)
         eff_fence_guard = (
             fence_guard
             if fence_guard is not None
@@ -720,6 +741,19 @@ class ParquetStore:
         )
 
         async def _work() -> int:
+            effective_ranges = list(clean_ranges)
+            if self._sqlite_store is not None:
+                cov_rows = await self._sqlite_store.get_coverage_intervals(key)
+                complete_spans = [
+                    (r.start_ts, r.end_ts)
+                    for r in cov_rows
+                    if r.status == "COMPLETE" and r.start_ts < r.end_ts
+                ]
+                if complete_spans:
+                    effective_ranges = _subtract_time_spans(effective_ranges, complete_spans)
+            if not effective_ranges:
+                return 0
+            min_touched_ts = min(s for s, _ in effective_ranges)
             coord = self._coordinator
             replaced_flag: list[bool] = []
             aborted_flag: list[bool] = []
@@ -737,7 +771,7 @@ class ParquetStore:
                     self._delete_bars_in_ranges_sync,
                     target,
                     key,
-                    clean_ranges,
+                    effective_ranges,
                     root_symbol,
                     replaced_flag=replaced_flag,
                     fence_guard=eff_fence_guard,
@@ -766,13 +800,9 @@ class ParquetStore:
                 )
             return deleted_count
 
-        if (
-            not _quality_lock_held
-            and self._coordinator is not None
-            and self._coordinator.get_quality_lock(key).locked()
-        ):
+        if not _quality_lock_held and self._coordinator is not None:
             async with self._coordinator.dataset_quality_lock(key):
-                pass
+                return await self._run_locked(key, _work)
         return await self._run_locked(key, _work)
 
     def _read_bars_sync(

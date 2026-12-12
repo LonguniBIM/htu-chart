@@ -2733,7 +2733,7 @@ async def test_wp3_scanner_disable_mid_recovery_does_not_strand_browser_contract
             )
         if request.url.path == "/api/History/retrieveBars":
             payload = json.loads(request.content.decode("utf-8"))
-            if hold_recovery["active"] and payload.get("contractId") == cid_browser:
+            if hold_recovery["active"] and payload.get("contractId") == cid_scanner:
                 entered_recovery.set()
                 await release_recovery.wait()
             return httpx.Response(
@@ -2798,13 +2798,15 @@ async def test_wp3_scanner_disable_mid_recovery_does_not_strand_browser_contract
                         break
                     await asyncio.sleep(0.01)
 
-                # Trigger watchdog background scanner refresh + recovery with barrier held on MGC.
+                # Trigger background scanner refresh + recovery with barrier held on MES;
+                # healthy browser contract MGC must stay LIVE uninterrupted (P1-005).
                 hold_recovery["active"] = True
                 for cid in live_feed.active_contracts:
                     live_feed._contracts[cid].scanner_bootstrapped = False
                 mono_ref[0] += 40.0
                 await live_feed.run_watchdog_tick()
                 await asyncio.wait_for(entered_recovery.wait(), timeout=2.0)
+                assert live_feed.get_status_snapshot()["contracts"][cid_browser]["state"] == "LIVE"
 
                 # Disable scanner mid-recovery; must NOT strand browser contract in RECOVERING.
                 await live_feed.set_scanner_enabled(False)
