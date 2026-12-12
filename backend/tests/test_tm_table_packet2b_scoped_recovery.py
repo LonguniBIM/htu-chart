@@ -2091,10 +2091,23 @@ async def test_g4_closeout_round3_journal_scanner_drain_and_parquet_race(
             assert set(svc._journal_entries.keys()) == set(new_ids)
             await svc._journal_retire_entries(new_ids)
 
-            # 4) P2-005: Rapid overflow ticks coalesce into a single SQLite CORRUPTED task.
+            # 4) P2-005 + P1-006: Rapid overflow ticks coalesce into a single CORRUPTED task
+            # and immediately broadcast the new local_overflowed health state with monotonic seq.
             c_mes = svc._contracts[CID_MES]
             c_mes.state = "DEGRADED"
             c_mes.write_owner_mode = "RECOVERY_OWNED"
+            ovf_broadcaster = WsBroadcaster()
+            published_ovf: list[dict[str, Any]] = []
+            orig_ovf_pub = ovf_broadcaster.publish_feed_status
+
+            def _spy_ovf_status(payload: dict[str, Any]) -> None:
+                published_ovf.append(dict(payload))
+                orig_ovf_pub(payload)
+
+            cast(Any, ovf_broadcaster).publish_feed_status = _spy_ovf_status
+            prev_broadcaster = svc._broadcaster
+            svc._broadcaster = ovf_broadcaster
+            seq_before_ovf = svc.get_status_snapshot()["status_seq"]
             spawned = 0
             orig_ovf = svc._persist_contract_overflow_corrupted_and_journal
 
@@ -2104,21 +2117,34 @@ async def test_g4_closeout_round3_journal_scanner_drain_and_parquet_race(
                 return await orig_ovf(*args, **kwargs)
 
             monkeypatch.setattr(svc, "_persist_contract_overflow_corrupted_and_journal", _spy_ovf)
-            for idx in range(5):
-                svc.handle_hub_event(
-                    SignalRTickEvent(
-                        CID_MES,
-                        False,
-                        t_day + 610 + idx,
-                        101.0 + idx,
-                        1.0,
-                        "GatewayTrade",
-                        10.0 + idx,
+            try:
+                for idx in range(5):
+                    svc.handle_hub_event(
+                        SignalRTickEvent(
+                            CID_MES,
+                            False,
+                            t_day + 610 + idx,
+                            101.0 + idx,
+                            1.0,
+                            "GatewayTrade",
+                            10.0 + idx,
+                        )
                     )
+                snap_after_ovf = svc.get_status_snapshot()
+                assert snap_after_ovf["status_seq"] > seq_before_ovf
+                assert snap_after_ovf["contracts"][CID_MES]["local_overflowed"] is True
+                assert any(
+                    p["status_seq"] == snap_after_ovf["status_seq"]
+                    and p["contracts"][CID_MES]["local_overflowed"] is True
+                    for p in published_ovf
                 )
-            await svc.flush_pending_tasks()
-            assert spawned == 1
-            monkeypatch.setattr(svc, "_persist_contract_overflow_corrupted_and_journal", orig_ovf)
+                await svc.flush_pending_tasks()
+                assert spawned == 1
+            finally:
+                svc._broadcaster = prev_broadcaster
+                monkeypatch.setattr(
+                    svc, "_persist_contract_overflow_corrupted_and_journal", orig_ovf
+                )
             c_mes.affected_intervals.clear()
             c_mes.unhealed_gap_starts.clear()
             c_mes.unhealed_gap_buckets.clear()

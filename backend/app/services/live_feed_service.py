@@ -3429,6 +3429,7 @@ class LiveFeedService:
                     task.add_done_callback(
                         lambda _t, k=ovf_key: self._pending_overflow_corrupt_keys.discard(k)
                     )
+        self._broadcast_status()
 
     def _record_recovery_overflow(
         self,
@@ -3527,6 +3528,7 @@ class LiveFeedService:
             ts_hint=tick.timestamp_utc_sec if tick is not None else None,
             eff_now=eff_now,
         )
+        self._broadcast_status()
 
     def _validate_tracked_tick_identity(
         self,
