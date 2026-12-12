@@ -42,8 +42,9 @@ Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing b
    - On `<candidate_sha>`, run:
      `python topstep-chart-app/harness/scripts/build_verifier.py --root topstep-chart-app --phase <N> --strict-clean --commit <candidate_sha> --out topstep-chart-app/harness/runs/<task-id>/verifier.json`
    - If `FAILED`, send failures back to Peer (`REJECT_WITH_RATIONALE`) to fix and commit a new SHA.
-8. **G4 — 2-Pass Independent Review (`codex_room_review.py`)**:
+8. **G4 — 2-Pass Independent Review (`codex_room_review.py`) & G4.5 Shadow Observer (`OP-G4-REAL`)**:
    - Follow the `codex-room-review` skill on the exact same `<candidate_sha>` (token usage billed with dual-axis `usage_schema_version = 2` semantics into `ledger.json`).
+   - **Mandatory on every G4 `CHANGES_REQUESTED` (unless `TOPSTEP_SEMANTIC_GATE_DISABLE=1`):** After deciding Coordinator triage for each blocking `finding_id` (`FIX_IN_PEER` / `REPLAN_PACKET` / `ESCALATE_HUMAN` / `REFUTED_WITH_EVIDENCE`), commit the write-once Causal Decision Barrier via `python harness/scripts/semantic_gate_g4.py record-decision --review-json <CONSOLIDATED_REVIEW_JSON> --ledger-json <LEDGER_JSON> --tracker-json <G4_TRACKER_JSON> --readiness-json <READINESS_JSON> --decisions-json <DECISIONS_JSON>`. Once `record-decision` succeeds, `.agents/hooks.json` (`topstep-semantic-gate-g4-observer` `PostToolUse` on `run_command`) **automatically** spawns detached `semantic_gate_g4.py observe` (advisory-only, fail-closed, never alters G4/G5 authority).
    - If any blocking finding (`critical`/`high`/`medium`) is fixed in code, Peer commits a new SHA and **both** `build_verifier.py` and `codex_room_review.py` re-run on the new SHA.
 9. **G5 — Immutable Write-Once Receipt & Verdict**:
    - Run `python topstep-chart-app/harness/scripts/receipt.py ...`.

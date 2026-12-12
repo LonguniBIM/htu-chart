@@ -3559,11 +3559,185 @@ def run_g4_observer(
 # ---------------------------------------------------------------------------
 
 
+def _extract_record_decision_flags(cmd_line: str) -> dict[str, str] | None:
+    """Extract CLI path flags from a shell command running `semantic_gate_g4.py record-decision`."""
+    import shlex
+
+    # Normalize PowerShell backtick line continuations
+    normalized = re.sub(r"`\r?\n", " ", cmd_line)
+    segments = [seg.strip() for seg in re.split(r"[;&\r\n]+", normalized) if seg.strip()]
+    target_seg: str | None = None
+    for seg in segments:
+        if "semantic_gate_g4.py" in seg and "record-decision" in seg:
+            target_seg = seg
+            break
+    if not target_seg:
+        return None
+    try:
+        tokens = shlex.split(target_seg, posix=False)
+    except ValueError:
+        return None
+
+    cleaned_tokens = [
+        tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {'"', "'"} else tok
+        for tok in tokens
+    ]
+    wanted = {
+        "--review-json",
+        "--ledger-json",
+        "--tracker-json",
+        "--readiness-json",
+        "--policy-path",
+        "--rubric-path",
+        "--state-dir",
+    }
+    found: dict[str, str] = {}
+    i = 0
+    while i < len(cleaned_tokens):
+        tok = cleaned_tokens[i]
+        if tok in wanted and i + 1 < len(cleaned_tokens):
+            found[tok] = cleaned_tokens[i + 1]
+            i += 2
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in wanted and val:
+                found[flag] = val.strip("\"'")
+        i += 1
+    return found
+
+
+def _resolve_g4_hook_file(raw: str, repo_root: Path, cwd: Path | None) -> Path | None:
+    cleaned = raw.strip().strip("\"'")
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    candidates: list[Path] = []
+    if p.is_absolute():
+        candidates.append(p)
+    else:
+        if cwd is not None:
+            candidates.append(cwd / p)
+        candidates.append(repo_root / p)
+        repo_prefix = f"{repo_root.name}/"
+        norm = cleaned.replace("\\", "/")
+        if norm.lower().startswith(repo_prefix.lower()):
+            candidates.append(repo_root / norm[len(repo_prefix) :])
+    for cand in candidates:
+        try:
+            resolved = cand.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def handle_g4_post_tool_use_hook(
+    payload: Any,
+    *,
+    repo_root: Path,
+    spawn_fn: Callable[[list[str], Path], None] | None = None,
+) -> list[str] | None:
+    """Auto-spawn detached G4.5 `observe` after `record-decision` succeeds via run_command.
+
+    Preserves the Causal Decision Barrier: only fires after `record-decision` completes without
+    error AND `g4_triage_decision.json` exists alongside `consolidated-review.json`.
+    Returns the spawned command argv when triggered, or None when skipped.
+    """
+    if os.environ.get(sg.DISABLE_ENV_VAR, "").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return None
+    if str(tool_call.get("name", "")).strip().lower() != "run_command":
+        return None
+
+    args = tool_call.get("args")
+    if not isinstance(args, dict):
+        return None
+    cmd_line = str(args.get("CommandLine") or args.get("command") or "")
+    if "semantic_gate_g4.py" not in cmd_line or "record-decision" not in cmd_line:
+        return None
+    # Avoid double-launching if caller already chained `semantic_gate_g4.py observe`
+    if re.search(r"semantic_gate_g4\.py[^\r\n;&]*\bobserve\b", cmd_line):
+        return None
+
+    flags = _extract_record_decision_flags(cmd_line)
+    if not flags:
+        return None
+
+    raw_cwd = payload.get("cwd")
+    cwd_path = Path(raw_cwd).resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+    resolved_root = repo_root.resolve()
+
+    review_path = _resolve_g4_hook_file(flags.get("--review-json", ""), resolved_root, cwd_path)
+    ledger_path = _resolve_g4_hook_file(flags.get("--ledger-json", ""), resolved_root, cwd_path)
+    tracker_path = _resolve_g4_hook_file(flags.get("--tracker-json", ""), resolved_root, cwd_path)
+    readiness_path = _resolve_g4_hook_file(
+        flags.get("--readiness-json", ""), resolved_root, cwd_path
+    )
+    if not (review_path and ledger_path and tracker_path and readiness_path):
+        return None
+
+    # Enforce Causal Decision Barrier on disk: record-decision must have materialized its artifact
+    decision_artifact = review_path.parent / "g4_triage_decision.json"
+    if not decision_artifact.is_file():
+        return None
+
+    policy_arg = flags.get("--policy-path") or "harness/semantic-gate-g4-policy.json"
+    pol_resolved = _resolve_g4_hook_file(policy_arg, resolved_root, cwd_path)
+    policy_str = str(pol_resolved) if pol_resolved else str(resolved_root / policy_arg)
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "observe",
+        "--repo-root",
+        str(resolved_root),
+        "--policy-path",
+        policy_str,
+        "--review-json",
+        str(review_path),
+        "--ledger-json",
+        str(ledger_path),
+        "--tracker-json",
+        str(tracker_path),
+        "--readiness-json",
+        str(readiness_path),
+    ]
+    if flags.get("--rubric-path"):
+        rub_resolved = _resolve_g4_hook_file(flags["--rubric-path"], resolved_root, cwd_path)
+        if rub_resolved:
+            cmd.extend(["--rubric-path", str(rub_resolved)])
+    if flags.get("--state-dir"):
+        cmd.extend(["--state-dir", flags["--state-dir"]])
+
+    launcher = spawn_fn or sg._spawn_detached_observer
+    try:
+        launcher(cmd, resolved_root)
+    except OSError:
+        return None
+    return cmd
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="G4.5 Finding Triage & Disposition Advisor (Phase 1, Advisory-Only)."
     )
     parser.add_argument("--_internal-g4-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--post-tool-use-hook",
+        action="store_true",
+        help=(
+            "Antigravity PostToolUse hook adapter: when run_command completes "
+            "`semantic_gate_g4.py record-decision`, auto-spawn detached `observe` "
+            "and always output '{}' with exit code 0."
+        ),
+    )
     parser.add_argument("--policy-path", default="harness/semantic-gate-g4-policy.json")
     parser.add_argument("--rubric-path", default="harness/semantic_gate_g4_rubric_v1.json")
     parser.add_argument("--repo-root", default=".")
@@ -3607,6 +3781,20 @@ def main(argv: list[str] | None = None) -> int:
     p_obs.add_argument("--readiness-json", default=None)
 
     args = parser.parse_args(argv)
+
+    if args.post_tool_use_hook:
+        repo_root = Path(args.repo_root).resolve()
+        try:
+            raw_stdin = sys.stdin.read()
+            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+        except Exception:
+            payload = {}
+        try:
+            handle_g4_post_tool_use_hook(payload, repo_root=repo_root)
+        except Exception:
+            pass
+        print("{}")
+        return 0
 
     if args._internal_g4_worker:
         if (

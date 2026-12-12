@@ -26,5 +26,19 @@
         ]
       }
     ]
+  },
+  "topstep-semantic-gate-g4-observer": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../harness/scripts/semantic_gate_g4.py --repo-root .. --post-tool-use-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

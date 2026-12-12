@@ -2039,3 +2039,148 @@ def test_g4_final_regression_budget_skip_upgraded_by_live_evaluated(tmp_path: Pa
         eval_key_sha256="e" * 64,
     )
     assert json.loads(p2.read_text(encoding="utf-8"))["status"] == "LIVE_EVALUATED"
+
+
+# ---------------------------------------------------------------------------
+# PostToolUse Hook Auto-Observe (G4.5)
+# ---------------------------------------------------------------------------
+
+
+def test_g4_post_tool_use_hook_auto_spawns_observe_after_record_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(sg.DISABLE_ENV_VAR, raising=False)
+    run_dir = tmp_path / "harness" / "runs" / "TP-G4HOOK"
+    attempt_dir = run_dir / "attempts" / "attempt-1"
+    attempt_dir.mkdir(parents=True)
+    review_p = attempt_dir / "consolidated-review.json"
+    decision_p = attempt_dir / "g4_triage_decision.json"
+    ledger_p = run_dir / "ledger.json"
+    tracker_p = run_dir / "g4-tracker.json"
+    readiness_p = run_dir / "readiness.json"
+    policy_p = tmp_path / "harness" / "semantic-gate-g4-policy.json"
+    policy_p.parent.mkdir(parents=True, exist_ok=True)
+
+    for p in (review_p, decision_p, ledger_p, tracker_p, readiness_p, policy_p):
+        p.write_text("{}", encoding="utf-8")
+
+    cmd_line = (
+        "python harness/scripts/semantic_gate_g4.py record-decision `\n"
+        "  --review-json harness/runs/TP-G4HOOK/attempts/attempt-1/consolidated-review.json `\n"
+        "  --ledger-json harness/runs/TP-G4HOOK/ledger.json `\n"
+        "  --tracker-json harness/runs/TP-G4HOOK/g4-tracker.json `\n"
+        "  --readiness-json harness/runs/TP-G4HOOK/readiness.json `\n"
+        "  --decisions-json harness/runs/TP-G4HOOK/decisions.json"
+    )
+    spawned: list[tuple[list[str], Path]] = []
+    payload = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(tmp_path),
+        "toolCall": {
+            "id": "call_g4_1",
+            "name": "run_command",
+            "args": {"CommandLine": cmd_line},
+        },
+    }
+
+    argv = sg4.handle_g4_post_tool_use_hook(
+        payload,
+        repo_root=tmp_path,
+        spawn_fn=lambda c, cwd: spawned.append((c, cwd)),
+    )
+    assert argv is not None
+    assert len(spawned) == 1
+    assert argv[2] == "observe"
+    assert argv[argv.index("--review-json") + 1] == str(review_p.resolve())
+    assert argv[argv.index("--ledger-json") + 1] == str(ledger_p.resolve())
+    assert argv[argv.index("--tracker-json") + 1] == str(tracker_p.resolve())
+    assert argv[argv.index("--readiness-json") + 1] == str(readiness_p.resolve())
+    assert argv[argv.index("--policy-path") + 1] == str(policy_p.resolve())
+
+
+def test_g4_post_tool_use_hook_respects_barrier_error_chaining_and_kill_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(sg.DISABLE_ENV_VAR, raising=False)
+    run_dir = tmp_path / "harness" / "runs" / "TP-G4HOOK2"
+    attempt_dir = run_dir / "attempts" / "attempt-1"
+    attempt_dir.mkdir(parents=True)
+    review_p = attempt_dir / "consolidated-review.json"
+    ledger_p = run_dir / "ledger.json"
+    tracker_p = run_dir / "g4-tracker.json"
+    readiness_p = run_dir / "readiness.json"
+    for p in (review_p, ledger_p, tracker_p, readiness_p):
+        p.write_text("{}", encoding="utf-8")
+
+    cmd_line = (
+        f"python harness/scripts/semantic_gate_g4.py record-decision "
+        f"--review-json {review_p} --ledger-json {ledger_p} "
+        f"--tracker-json {tracker_p} --readiness-json {readiness_p} "
+        f"--decisions-json decisions.json"
+    )
+    spawned: list[list[str]] = []
+
+    def _rec(c: list[str], _cwd: Path) -> None:
+        spawned.append(c)
+
+    # 1. Missing g4_triage_decision.json (Causal Decision Barrier not committed)
+    assert (
+        sg4.handle_g4_post_tool_use_hook(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd_line}}},
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+
+    # Create decision artifact now
+    (attempt_dir / "g4_triage_decision.json").write_text("{}", encoding="utf-8")
+
+    # 2. Command errored
+    assert (
+        sg4.handle_g4_post_tool_use_hook(
+            {
+                "error": "exit status 1",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_line}},
+            },
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+
+    # 3. Caller already chained observe (avoid double-launch)
+    chained = f"{cmd_line}; python harness/scripts/semantic_gate_g4.py observe --review-json {review_p}"
+    assert (
+        sg4.handle_g4_post_tool_use_hook(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": chained}}},
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+
+    # 4. Kill switch env var
+    monkeypatch.setenv(sg.DISABLE_ENV_VAR, "1")
+    assert (
+        sg4.handle_g4_post_tool_use_hook(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd_line}}},
+            repo_root=tmp_path,
+            spawn_fn=_rec,
+        )
+        is None
+    )
+    assert spawned == []
+
+
+def test_g4_post_tool_use_hook_cli_always_outputs_empty_json_and_zero_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+    import sys as _sys
+
+    monkeypatch.setattr(_sys, "stdin", io.StringIO("invalid-json{{{"))
+    rc = sg4.main(["--repo-root", str(tmp_path), "--post-tool-use-hook"])
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "{}"
+
