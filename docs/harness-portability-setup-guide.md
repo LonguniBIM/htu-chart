@@ -1,8 +1,8 @@
 # Portable Multi-Agent Harness & Codex Room Setup Guide
 
 > **Audience:** Target-Repository Setup Agent (primary executor) and Human Engineering Maintainer (decision owner).  
-> **Source Reference Baseline:** `topstep-chart-app` (`htu-chart`), branch `main`, commit `2ca5784a636eef436f34106aba10bb56ed5f866e` (inspected `2026-11-24`).  
-> **Scope:** Self-contained blueprint for establishing or adapting the **Coordinator + Isolated Peer + 2-Pass Independent Review (`Codex Room`)** workflow across **greenfield** and **brownfield** codebases and across **Claude Code, OpenAI Codex CLI, Google Antigravity App/CLI, Gemini CLI, or custom API runtimes**.
+> **Source Reference Baseline:** `topstep-chart-app` (`htu-chart`), branch `main`, commit `9e534ba95dcc212e0c2d49c28c5460bbaaf744b4` (inspected `2026-12-13`).  
+> **Scope:** Self-contained blueprint for establishing or adapting the **Coordinator + Isolated Peer + 2-Pass Independent Review (`Codex Room`) + Advisory Semantic Observers (`G0.5b` / `G4.5`)** workflow across **greenfield** and **brownfield** codebases and across **Claude Code, OpenAI Codex CLI, Google Antigravity App/CLI, Gemini CLI, or custom API runtimes**.
 
 > [!IMPORTANT]
 > **Non-Certification Notice:** Authoring or reading this guide does **not** certify that any destination repository has been configured or verified. Keep **source baseline facts**, **guide examples / proposed configurations**, and **executed destination verification results** strictly separated in every status report.
@@ -11,7 +11,7 @@
 
 Every command block and configuration snippet in this guide carries one of three explicit labels:
 
-- **`[Demonstrated Source Command]`** — Exact command executed and verified in the source repository (`topstep-chart-app` at `2ca5784a636eef436f34106aba10bb56ed5f866e`).
+- **`[Demonstrated Source Command]`** — Exact command executed and verified in the source repository (`topstep-chart-app` at `9e534ba95dcc212e0c2d49c28c5460bbaaf744b4`).
 - **`[Example Target Command]`** — Concrete command pattern for a destination repository containing explicit `<PLACEHOLDER>` tokens; the setup agent **must** verify flags against the destination's installed CLI versions before execution.
 - **`[Proposed Configuration]`** — Reusable configuration, schema, prompt, or task-packet template to be adapted for the destination repository. Every block identifies its **Consumer(s)** and **Verification Check**.
 
@@ -26,12 +26,13 @@ Most multi-agent coding setups fail in one of two ways: either multiple agents e
 This guide extracts the **portable engineering harness** proven in `topstep-chart-app` so another agent can install or adapt the same guarantees in an unrelated codebase:
 
 1. **One accountable Coordinator** owns task decomposition, detailed Task Packets, scope boundaries, equal-colleague escalation (`REOPEN_REQUEST` / `DEPENDENCY_REQUEST` / `BLOCKED`), commit landing, and final acceptance (`test pass != acceptance`).
-2. **A mechanical Brief Readiness Gate (`G0.5`)** blocks Peer dispatch on missing, empty, schema-incomplete, stale-SHA, or unacknowledged high-risk Task Packets, emitting a write-once `readiness.json`.
-3. **Scoped, isolated Peer execution (`G1`/`G2`)** runs inside a separate context and isolated Git worktree, writes behavioral tests (including observed pre-fix `RED` -> post-fix `GREEN` for bugfixes), and delivers an immutable commit SHA (`CANDIDATE_READY`).
-4. **Durable root-task state and budget circuit breakers (`task_runner.py`)** persist attempt counts, replan counts, and deduplicated token spend across restarts, replans, and model switches under an OS-file-locked `ledger.json` keyed by `root_task_id`.
-5. **Frozen candidate verification (`G3`)** exports `candidate_sha` via `git archive` into a clean temporary directory with module-path isolation so untracked worktree files cannot mask broken imports or dirty state.
-6. **Independent 2-pass read-only review (`G4` Codex Room)** evaluates the exact frozen tree and `candidate.patch` in two separate zero-history contexts (`pass1`: correctness & test sensitivity; `pass2`: security & architectural invariants) validated against a strict JSON Schema, backed by typed failure classification and canary-qualified fallback routes.
-7. **Write-once acceptance receipts (`G5`)** cross-verify `readiness.json`, `verifier.json`, `red_proof.json` (for bugfixes), `consolidated-review.json`, and git-blob-verified `dispositions.json` on the exact same `candidate_sha`.
+2. **A mechanical Brief Readiness Gate (`G0.5`)** blocks Peer dispatch on missing, empty, schema-incomplete, stale-SHA, unacknowledged high-risk, or missing 5-column `Boundary & Failure Matrix` Task Packets, emitting a write-once `readiness.json`.
+3. **Scoped, isolated Peer execution (`G1`/`G2`)** runs inside a separate context and isolated Git worktree, writes behavioral tests (including frozen-tree re-executed pre-fix `RED` -> post-fix `GREEN` via `red_proof_verifier.py` for bugfixes), and delivers an immutable commit SHA (`CANDIDATE_READY`). Bounded escalation (`mint-escalation-grant`) uses single-use HMAC grants after `failed_candidates >= 2`.
+4. **Durable root-task state and budget circuit breakers (`task_runner.py`)** persist attempt counts, split/cap-increase replan counts, dual-axis (`usage_schema_version = 2`) deduplicated token spend, and `route_plan` execution across restarts, replans, and model switches under an OS-file-locked `ledger.json` keyed by `root_task_id`.
+5. **Frozen candidate verification (`G3`)** exports `candidate_sha` via `git archive` into a clean temporary directory with module-path isolation and scope-aware test steps so untracked worktree files cannot mask broken imports or dirty state.
+6. **Independent 2-pass read-only review (`G4` Codex Room)** evaluates the exact frozen tree and `candidate.patch` in two separate zero-history contexts (`pass1`: correctness & test sensitivity; `pass2`: security & architectural invariants) validated against a strict JSON Schema, backed by frozen-tree reproduction verification (`H1`), Round 2+ scope freeze & backlog guards (`H2`), atomic frozen-tree cleanup (`H8`), typed failure classification, and canary-qualified fallback routes.
+7. **Write-once acceptance receipts (`G5`)** cross-verify `readiness.json`, `verifier.json`, `red_proof.json` (for bugfixes), `consolidated-review.json`, `g4-tracker.json`/`ledger.json` caps, and git-blob-verified `dispositions.json` on the exact same `candidate_sha` — enforced at `git push` time by `safety_hook.py`.
+8. **Optional advisory-only semantic observers (`G0.5b` & `G4.5`)** run detached via `PostToolUse` hooks (`semantic_gate.py` on `swarm`, `semantic_gate_g4.py` on `run_command`) with strict allowlist-only projections, interactive-TTY paid-binding grants (`provision_paid_binding.py`), monotonic-clock wall deadlines, isolated per-account budget/cooldown state outside the repo, and zero gating authority in Phase 1.
 
 ### 1.2 Verified Source Baseline Snapshot
 
@@ -40,11 +41,11 @@ All source claims in this guide are anchored to the following inspected state:
 | Attribute | Verified Source Fact |
 | :--- | :--- |
 | **Source Repository** | `https://github.com/LonguniBIM/htu-chart` (`topstep-chart-app` workspace) |
-| **Inspected Branch & Commit** | `main` @ `2ca5784a636eef436f34106aba10bb56ed5f866e` (`git status --porcelain` clean) |
-| **Inspection Date** | `2026-11-24` |
+| **Inspected Branch & Commit** | `main` @ `9e534ba95dcc212e0c2d49c28c5460bbaaf744b4` (`git status --porcelain` clean) |
+| **Inspection Date** | `2026-12-13` |
 | **Source Host OS & Shell** | Windows (`win32`), PowerShell |
-| **Verified Tooling Versions** | `Python 3.14.3`, `uv 0.10.12`, `git 2.52.0.windows.1`, `codex-cli 0.172.0`, `agy 1.5.16` (Antigravity CLI), `ruff 0.15.15`, `pytest 8.4.2` |
-| **Source Validation Evidence** | `134` harness contract tests (`harness/tests/`) + `251` backend tests (`backend/tests/`) passing; `arch_check.py` `0` active violations; `verify_app.py doctor/launch/smoke/cleanup` `passed=true`; live 4-case `reviewer_canary.py` `4/4 PASS` on `gemini-4-carbon-high`; live 2-pass primary `codex` (`gpt-6.1-sol` `high`) review `PASSED` (`blocking_open=0`, `fallback=False`) + `VERIFIED` receipts through `R5B` |
+| **Verified Tooling Versions** | `Python 3.14.3`, `uv 0.10.12`, `git 2.52.0.windows.1`, `codex-cli 0.177.3`, `agy 1.5.29` (Antigravity CLI), `ruff 0.15.15`, `pytest 8.4.2` |
+| **Source Validation Evidence** | `500` harness contract tests (`harness/tests/`) + `752` backend tests (`backend/tests/`) collected & verified; `arch_check.py` `0` active violations; `verify_app.py doctor/launch/smoke/cleanup` `passed=true`; `model-policy.json` `v3.0.0` promoted (`gpt-6.2-sol` `medium` parallel primary Codex Room reviewer + `4/4 PASS` canary-qualified sequential `gemini-4-neon-medium` `agy` fallback); `build_verifier.py` Phases `0..6` (including frontend typecheck/test/build) verified; `G0.5b` (`redacted_packet_allowed`) & `G4.5` (`OP-G4-SMOKE` + `OP-G4-REAL`) live-tested with `PostToolUse` hooks and `VERIFIED` receipts |
 
 ### 1.3 Portable Contracts vs. Source-Specific Domain Rules
 
@@ -62,46 +63,50 @@ Do **not** copy source-specific trading rules, environment variable names, or di
 
 ### 1.4 Four-Bucket Classification of Reference Components
 
-Every component in `topstep-chart-app` at `2ca5784a636eef436f34106aba10bb56ed5f866e` falls into one of four verification buckets:
+Every component in `topstep-chart-app` at `9e534ba95dcc212e0c2d49c28c5460bbaaf744b4` falls into one of four verification buckets:
 
 1. **Implemented and verified (`production_verified` in source):**
-   - `harness/scripts/schema_utils.py` (451 lines)
-   - `harness/scripts/brief_gate.py` (1,060 lines)
-   - `harness/scripts/task_runner.py` (1,916 lines)
-   - `harness/scripts/build_verifier.py` (695 lines — Phases `0..2` verified in production runs)
-   - `harness/scripts/codex_room_sync.py` (629 lines) + `harness/codex-room/overlays/*.config.toml` + `harness/codex-room/schemas/review-output.schema.json` (117 lines)
-   - `harness/scripts/codex_room_review.py` (2,290 lines — both primary `codex` `gpt-6.1-sol` `high` and canary-qualified `agy` `gemini-4-carbon-high` fallback verified live)
-   - `harness/scripts/reviewer_canary.py` (550 lines — 4-case live qualification verified)
-   - `harness/scripts/receipt.py` (756 lines)
-   - `harness/model-policy.json` (91 lines) + `.agents/hooks.json` (16 lines) + `harness/scripts/safety_hook.py` (497 lines) + `MOD-001`/`TEST-001`/`SLOP-001` in `harness/scripts/arch_check.py` (866 lines)
-   - `AGENTS.md` (52 lines), `docs/WORKSPACE_PROTOCOL.md` (242 lines), `docs/statecharts.md` §4, `.references/test-required.md` (128 lines), and `.agents/skills/{slp-orchestrator,codex-room-review,correct-loop}/**`
+   - `harness/scripts/schema_utils.py` (842 lines)
+   - `harness/scripts/brief_gate.py` (1,471 lines — includes 5-column `Boundary & Failure Matrix` for `persistence`, `concurrency`/`websocket`, and `session_calendar` packets)
+   - `harness/scripts/task_runner.py` (6,047 lines — includes dual-axis `usage_schema_version = 2`, unified `route_plan`, H5 structured split/cap-increase/`ESCALATE_TO_HUMAN`, and Option 1 single-use HMAC `mint-escalation-grant`)
+   - `harness/scripts/build_verifier.py` (1,008 lines — Phases `0..6`, scope-aware `harness_pytest`, `research_pytest`, and frontend typecheck/test/build verified in production)
+   - `harness/scripts/red_proof_verifier.py` (1,299 lines — H6 frozen-tree `RED -> GREEN` re-execution verifier for bugfixes)
+   - `harness/scripts/codex_room_sync.py` (1,096 lines) + `harness/codex-room/overlays/*.config.toml` + `harness/codex-room/schemas/review-output.schema.json` (146 lines — includes `H1` `reproduction`, `behavior_affected`, `trigger_condition`, `verification_method`, `plan_ref`)
+   - `harness/scripts/codex_room_review.py` (7,744 lines — parallel primary `codex` `gpt-6.2-sol` `medium`, sequential canary-qualified `agy` `gemini-4-neon-medium` fallback, `H1` frozen-tree reproduction check, `H2` Round 2+ scope freeze & backlog guard, `H8` locked frozen-tree cleanup)
+   - `harness/scripts/reviewer_canary.py` (937 lines — 4-case live qualification verified on `gemini-4-neon-medium`; rejected `claude-opus-5-5-medium`)
+   - `harness/scripts/receipt.py` (3,847 lines — atomic `_ledger_lock` G4 cap check, H6 `red_proof_verifier` check, H8 frozen-cleanup guard)
+   - `harness/model-policy.json` (`v3.0.0`, 153 lines) + `.agents/hooks.json` (44 lines — `PreToolUse` safety guard + `PostToolUse` `G0.5b` & `G4.5` observers) + `harness/scripts/safety_hook.py` (1,067 lines — S-L-P role separation, `G4/G5 VERIFIED` `git push` gate, Option 1 HMAC escalation grant verification) + `MOD-001`/`TEST-001`/`SLOP-001`/`SLOP-002` in `harness/scripts/arch_check.py` (866 lines)
+   - `harness/scripts/semantic_gate.py` (3,038 lines) + `harness/semantic_gate_rubric_v1.json` (38 lines) + `harness/scripts/provision_paid_binding.py` (639 lines) + `harness/scripts/semantic_gate_report.py` (936 lines) — `G0.5b` Phase 1 advisory-only post-launch shadow observer (`redacted_packet_allowed`)
+   - `harness/scripts/semantic_gate_g4.py` (3,883 lines) + `harness/semantic_gate_g4_rubric_v1.json` (30 lines) + `harness/semantic-gate-g4-policy.json` (41 lines) — `G4.5` Phase 1 advisory-only finding triage & disposition advisor (`OP-G4-SMOKE` and `OP-G4-REAL` live-tested)
+   - `AGENTS.md` (70 lines), `docs/WORKSPACE_PROTOCOL.md` (98 lines), `docs/statecharts.md` §4, `.references/test-required.md`, and `.agents/skills/{slp-orchestrator,codex-room-review,correct-loop}/**`
 2. **Implemented in code/policy, but partially verified or scope-constrained:**
    - `gemini-4-hydrogen-low` low-risk Peer route: gated mechanically by `brief_gate.py` (eligible only when all 5 `risk_flags` are `false`), `0` live task trials executed yet (`constrained_candidate`).
-   - `build_verifier.py` `phase >= 3` (`frontend_typecheck`, `frontend_build`): implemented in `build_verifier.py` and `receipt.py`, not yet exercised on live `frontend/` code because source Phase 3 has not started.
-   - `claude-opus-5-5-medium` and `gemini-4-neon-high` fallback reviewer entries: listed in `unqualified_candidates_requiring_canary` in `harness/model-policy.json` and intentionally blocked from `--backend auto` until `reviewer_canary.py` passes (`4/4`).
-   - Antigravity App `Orchestrator` UI mode (`Gemini 4 Neon Medium` planner + `Gemini 4 Hydrogen High` internal executor): documented and hook-guarded (`forbid_internal_executor_product_writes: true`), while App UI transcripts do not expose resolved `effort` (`observed_effort: "unknown"`).
+   - `G0.5b` (`semantic_gate.py`) and `G4.5` (`semantic_gate_g4.py`) Phase 1 observers: strictly **advisory-only** (zero gating authority); Phase 2 enforcement / visibility-blinded promotion remains deferred (`INSUFFICIENT_EVIDENCE` until blinded cohorts are collected).
+   - `claude-opus-5-5-medium` (canary-rejected) and `gemini-4-neon-high` (Coordinator T3 benchmark `0/3` timeout / `2.01x` cost, not promoted): remain in `unqualified_candidates_requiring_canary` in `harness/model-policy.json` and intentionally blocked from `--backend auto`.
+   - Antigravity App `Orchestrator` UI mode (`Gemini 4 Neon Medium` planner + `Gemini 4 Hydrogen High` internal executor): `deprecated_optional` (`required: false`) and hook-guarded (`forbid_internal_executor_product_writes: true`), while App UI transcripts do not expose resolved `effort` (`observed_effort: "unknown"`).
 3. **Proposed only (adapter patterns authored in this guide, not standalone scripts in source):**
    - Native Claude Code `.claude/settings.json` + `.claude/agents/peer.md` (`isolation: "worktree"`) adapter.
    - Native Gemini CLI `.gemini/settings.json` (`BeforeTool` hook + `general.defaultApprovalMode: "plan"`) adapter.
    - Portable Git-worktree CLI wrapper (`dispatch_peer_worktree.py` / `codex exec --worktree`) for runtimes without Antigravity's native `swarm(workspace="share")` tool.
 4. **Specific to the source project's domain or environment (do not port as-is):**
    - `SEC-001..003` and `ARCH-001..006` rules in `harness/scripts/arch_check.py` and `harness/scripts/safety_hook.py`.
-   - `harness/scripts/verify_app.py` (616 lines — probes TopstepX FastAPI `/api/health`, `/api/status`, and SignalR read-only invariants; port only its `doctor/launch/smoke/cleanup` lifecycle pattern).
-   - `harness/evidence/benchmarks/reconciled_metrics_v2.json` and `harness/evidence/canary-carbon-high/canary-report.json` (source-project empirical evidence artifacts, not destination certifications).
+   - `harness/scripts/verify_app.py` (617 lines — probes TopstepX FastAPI `/api/health`, `/api/status`, and SignalR read-only invariants; port only its `doctor/launch/smoke/cleanup` lifecycle pattern).
+   - `harness/evidence/benchmarks/reconciled_metrics_v2.json`, `harness/evidence/cycle2-benchmarks/`, and `harness/evidence/canary-neon-medium/canary-report.json` (source-project empirical evidence artifacts, not destination certifications).
 
 ### 1.5 Source Provenance Manifest and Precise Retrieval / Adaptation Instructions
 
-Never copy the entire `harness/` directory blindly. Retrieve only portable files from pinned commit `2ca5784a636eef436f34106aba10bb56ed5f866e` and apply the exact adaptations in the rightmost column.
+Never copy the entire `harness/` directory blindly. Retrieve only portable files from pinned commit `9e534ba95dcc212e0c2d49c28c5460bbaaf744b4` and apply the exact adaptations in the rightmost column.
 
 **`[Example Target Command]` — Selective Extraction from Source Repository:**
 
 ```bash
 # Run from destination repository root after fetching or cloning the source repo at <SOURCE_REPO_DIR>
-git -C "<SOURCE_REPO_DIR>" archive 2ca5784a636eef436f34106aba10bb56ed5f866e \
+git -C "<SOURCE_REPO_DIR>" archive 9e534ba95dcc212e0c2d49c28c5460bbaaf744b4 \
   harness/scripts/schema_utils.py \
   harness/scripts/brief_gate.py \
   harness/scripts/task_runner.py \
   harness/scripts/build_verifier.py \
+  harness/scripts/red_proof_verifier.py \
   harness/scripts/codex_room_sync.py \
   harness/scripts/codex_room_review.py \
   harness/scripts/reviewer_canary.py \
@@ -112,20 +117,33 @@ git -C "<SOURCE_REPO_DIR>" archive 2ca5784a636eef436f34106aba10bb56ed5f866e \
   harness/codex-room/prompts/pass1-correctness.md \
   harness/codex-room/prompts/pass2-security.md \
   | tar -x -C "<DEST_REPO_DIR>"
+
+# Optional: extract advisory-only semantic observers (G0.5b + G4.5) if using Gemini Decision API
+git -C "<SOURCE_REPO_DIR>" archive 9e534ba95dcc212e0c2d49c28c5460bbaaf744b4 \
+  harness/scripts/semantic_gate.py \
+  harness/scripts/semantic_gate_g4.py \
+  harness/scripts/provision_paid_binding.py \
+  harness/scripts/semantic_gate_report.py \
+  harness/semantic_gate_rubric_v1.json \
+  harness/semantic_gate_g4_rubric_v1.json \
+  harness/semantic-gate-g4-policy.json \
+  | tar -x -C "<DEST_REPO_DIR>"
 ```
 
-| Component | Source Path @ `2ca5784a636e` | Purpose | Dependencies | Status Bucket | Required Destination Adaptation |
+| Component | Source Path @ `9e534ba95dcc` | Purpose | Dependencies | Status Bucket | Required Destination Adaptation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Schema & Process Primitives** | `harness/scripts/schema_utils.py` (451L) | Strict Draft 2020-12 subset validator (`bool`!=`int`, `additionalProperties`), `git archive` tree materializer (`0o444` read-only option), SHA-256 tree hashing, Win32 Job Object / POSIX `start_new_session` process-tree runner | Python `>=3.11` stdlib + `git` | Bucket 1 (`production_verified`) | Portable as-is. Keep `remove_readonly` `shutil.rmtree` handler for Windows compatibility. |
-| **Brief Readiness Gate (`G0.5`)** | `harness/scripts/brief_gate.py` (1,060L) | Validates Task Packet sections, `base_sha` git commit existence, owned/denied path disjointness, bugfix regression plan, and Layer-2 high-risk path acknowledgment; writes `O_EXCL` `readiness.json` | `schema_utils.py`, `harness/model-policy.json` | Bucket 1 (`production_verified`) | Replace `RISK_PATH_MARKERS` (auth, migrations, billing, public API, `harness/`) and replace default Peer model IDs if primary runtime is Claude or Codex. |
-| **Task State & Budget Runner** | `harness/scripts/task_runner.py` (1,916L) | OS-file-locked (`msvcrt`/`fcntl`) atomic `ledger.json` keyed by `root_task_id`; enforces attempt/replan/infra caps, `git diff --no-renames` scope check, cumulative vs delta token deduplication, and `80%/100%` USD budget gates | `schema_utils.py`, `brief_gate.py`, `harness/model-policy.json` | Bucket 1 (`production_verified`) | Update pricing table in `model-policy.json` and tune numeric thresholds (`max_attempts_per_packet`, `budget_usd`) in policy/CLI flags if task granularity differs. |
-| **Frozen Build Verifier (`G3`)** | `harness/scripts/build_verifier.py` (695L) | Exports `--commit <sha>` to temp archive, isolates Python `sys.path` via `_site_guard/sitecustomize.py`, runs static/lint/test phases, fails on `0 collected` tests, emits `verifier.json` | `schema_utils.py`, target build/test tools | Bucket 1 (`phase 0..2`), Bucket 2 (`phase >=3`) | **Mandatory edits:** (1) Change extracted archive folder basename from `"topstep-chart-app"` to `<PROJECT_SLUG>`; (2) Replace `arch_check`/`ruff`/`pytest` phase table with destination lint, typecheck, test, and build commands; (3) Keep empty-test-suite detection (`0 collected` / `0 tests`). |
-| **Codex Room Runtime Sync** | `harness/scripts/codex_room_sync.py` (629L) + `overlays/*.config.toml` | Syncs `~/.codex/auth.json` into isolated runtime homes (`<SLUG>-review-pass1`, `<SLUG>-review-pass2`) and locks `sandbox_mode="read-only"`, `approval_policy="never"`, `multi_agent=false` | `tomllib` (Python `>=3.11`), `harness/model-policy.json`, `codex` CLI (when used) | Bucket 1 (`production_verified`) | Rename runtime directory prefix from `topstep-review-pass{1,2}` to `<PROJECT_SLUG>-review-pass{1,2}` so multiple repositories do not overwrite each other's synced configs. |
-| **2-Pass Reviewer (`G4`)** | `harness/scripts/codex_room_review.py` (2,290L) + `review-output.schema.json` (117L) | Materializes `frozen/` + `frozen/candidate.patch` + `frozen/prompts/`, runs Pass 1 & Pass 2 (`codex` primary or canary-qualified fallback), classifies failures, tracks quota pools, supports 7-tuple `--resume-from`, writes `consolidated-review.json` | `schema_utils.py`, `codex_room_sync.py`, `model-policy.json` | Bucket 1 (`production_verified`) | Rewrite Pass 2 prompt invariants (`_build_pass2_prompt`) to check `<DEST_SECURITY_AND_ARCH_INVARIANTS>` instead of TopstepX `SEC-001..003`/`ARCH-001..006`. Add a `"claude"` backend runner if Claude CLI (`claude -p --json-schema`) is used as fallback instead of `agy`. |
-| **Fallback Qualification Canary** | `harness/scripts/reviewer_canary.py` (550L) | Runs 4 synthetic git-repo test cases (`clean_control`, `seeded_logic_bug`, `seeded_boundary_violation`, `malformed_contract_rejection`) to qualify fallback reviewer models | `codex_room_review.py`, `schema_utils.py` | Bucket 1 (`production_verified`) | Replace Case 3 (`seeded_boundary_violation`) synthetic payload with a violation matching `<DEST_SECURITY_INVARIANT>` so Pass 2 tests real destination detection sensitivity. |
-| **Immutable Receipt Gate (`G5`)** | `harness/scripts/receipt.py` (756L) | Cross-checks `readiness.json`, `verifier.json`, `red_proof.json` (bugfix), `consolidated-review.json`, and git-blob `dispositions.json` on `candidate_sha`; writes `O_EXCL` `receipt.json` | `schema_utils.py`, `model-policy.json` | Bucket 1 (`production_verified`) | Update required `verifier.json` step names (`REQUIRED_STEPS_BY_PHASE`) to match the destination `build_verifier.py` step IDs. |
-| **Pre-Tool Safety Hook** | `.agents/hooks.json` (16L) + `harness/scripts/safety_hook.py` (497L) | Intercepts file edits and shell commands before execution; enforces `.env` deny, policy immutability, canonical path resolution, and internal-executor write guards | Host hook runner (`.agents/hooks.json`, `.claude/settings.json`, or `.gemini/settings.json`) | Bucket 1 (AGY), Bucket 3 (Claude/Gemini adapters) | Strip TopstepX `/api/Order` and `lightweight-charts` checks; configure `<DEST_PROTECTED_PATHS>`, `<DEST_SECRET_PATTERNS>`, and host-specific JSON output format (Section 9.5). |
-| **Static Policy & Test Linter** | `harness/scripts/arch_check.py` (866L) | Enforces `MOD-001` (denylisted models across code/configs/docs), `TEST-001` (tautological assertions / swallowed exceptions), and expiring `EXEMPT(...)` tags | Python `ast` stdlib, `harness/model-policy.json` | Bucket 1 (`MOD-001`, `TEST-001`), Bucket 4 (`SEC-*`/`ARCH-*`) | Retain `_scan_model_policy_compliance` (`MOD-001`), `TEST-001`, and `parse_exempt`; replace `SEC-001..003` and `ARCH-001..006` with destination module/security boundaries. |
+| **Schema & Process Primitives** | `harness/scripts/schema_utils.py` (842L) | Strict Draft 2020-12 subset validator (`bool`!=`int`, `additionalProperties`), `git archive` tree materializer (`0o444` read-only option), SHA-256 tree hashing, Win32 Job Object / POSIX `start_new_session` process-tree runner | Python `>=3.11` stdlib + `git` | Bucket 1 (`production_verified`) | Portable as-is. Keep `remove_readonly` `shutil.rmtree` handler for Windows compatibility. |
+| **Brief Readiness Gate (`G0.5`)** | `harness/scripts/brief_gate.py` (1,471L) | Validates Task Packet sections, `base_sha` git commit existence, owned/denied path disjointness, bugfix regression plan, 5-column `Boundary & Failure Matrix` for high-risk surfaces, and Layer-2 high-risk path acknowledgment; writes `O_EXCL` `readiness.json` | `schema_utils.py`, `harness/model-policy.json` | Bucket 1 (`production_verified`) | Replace `RISK_PATH_MARKERS` (auth, migrations, billing, public API, `harness/`) and replace default Peer model IDs if primary runtime is Claude or Codex. |
+| **Task State & Budget Runner** | `harness/scripts/task_runner.py` (6,047L) | OS-file-locked (`msvcrt`/`fcntl`) atomic `ledger.json` keyed by `root_task_id`; enforces attempt/replan/split/cap-increase/`ESCALATE_TO_HUMAN` caps, Option 1 single-use HMAC `mint-escalation-grant`, `git diff --no-renames` scope check, dual-axis (`usage_schema_version = 2`) deduplicated token accounting, and `80%/100%` USD budget gates | `schema_utils.py`, `brief_gate.py`, `harness/model-policy.json` | Bucket 1 (`production_verified`) | Update pricing table in `model-policy.json` and tune numeric thresholds (`max_candidates_per_packet_version`, `api_equiv_budget_usd`) in policy/CLI flags if task granularity differs. |
+| **Frozen Build Verifier (`G3`)** | `harness/scripts/build_verifier.py` (1,008L) | Exports `--commit <sha>` to temp archive, isolates Python `sys.path` via `_site_guard/sitecustomize.py`, runs scope-aware static/lint/test/frontend phases (`0..6`), classifies timeouts/spawn errors as `BLOCKED`, fails on `0 collected` tests, emits `verifier.json` | `schema_utils.py`, target build/test tools | Bucket 1 (`production_verified`, Phases `0..6`) | **Mandatory edits:** (1) Change extracted archive folder basename from `"topstep-chart-app"` to `<PROJECT_SLUG>`; (2) Replace `arch_check`/`ruff`/`pytest`/frontend phase table with destination lint, typecheck, test, and build commands; (3) Keep empty-test-suite detection (`0 collected` / `0 tests`). |
+| **Frozen RED->GREEN Verifier (`H6`)** | `harness/scripts/red_proof_verifier.py` (1,299L) | Mechanically re-executes bugfix regression commands (`pytest`/`vitest`) inside isolated frozen archives of `base_sha` (`RED`) and `candidate_sha` (`GREEN`) with env isolation and outcome/count checks | `schema_utils.py`, `git`, target test runners | Bucket 1 (`production_verified`) | Adapt allowed test runner commands (`pytest`/`vitest`/target runner) and cwd defaults to match destination stack. |
+| **Codex Room Runtime Sync** | `harness/scripts/codex_room_sync.py` (1,096L) + `overlays/*.config.toml` | Syncs `~/.codex/auth.json` into isolated runtime homes (`<SLUG>-review-pass1`, `<SLUG>-review-pass2`) and locks `sandbox_mode="read-only"`, `approval_policy="never"`, `multi_agent=false` | `tomllib` (Python `>=3.11`), `harness/model-policy.json`, `codex` CLI (when used) | Bucket 1 (`production_verified`) | Rename runtime directory prefix from `topstep-review-pass{1,2}` to `<PROJECT_SLUG>-review-pass{1,2}` so multiple repositories do not overwrite each other's synced configs. |
+| **2-Pass Reviewer (`G4`)** | `harness/scripts/codex_room_review.py` (7,744L) + `review-output.schema.json` (146L) | Materializes `frozen/` + `frozen/candidate.patch` + `frozen/prompts/`, runs parallel `codex` primary or sequential canary-qualified fallback, verifies `H1` reproductions in `frozen/`, enforces `H2` Round 2+ scope freeze & backlog guard, runs `H8` locked cleanup, classifies failures, tracks quota pools, supports 7-tuple `--resume-from`, writes `consolidated-review.json` | `schema_utils.py`, `codex_room_sync.py`, `model-policy.json` | Bucket 1 (`production_verified`) | Rewrite Pass 2 prompt invariants (`_build_pass2_prompt`) to check `<DEST_SECURITY_AND_ARCH_INVARIANTS>` instead of TopstepX `SEC-001..003`/`ARCH-001..006`. Add a `"claude"` backend runner if Claude CLI (`claude -p --json-schema`) is used as fallback instead of `agy`. |
+| **Fallback Qualification Canary** | `harness/scripts/reviewer_canary.py` (937L) | Runs 4 synthetic git-repo test cases (`clean_control`, `seeded_logic_bug`, `seeded_boundary_violation`, `malformed_contract_rejection`) to qualify fallback reviewer models | `codex_room_review.py`, `schema_utils.py` | Bucket 1 (`production_verified`) | Replace Case 3 (`seeded_boundary_violation`) synthetic payload with a violation matching `<DEST_SECURITY_INVARIANT>` so Pass 2 tests real destination detection sensitivity. |
+| **Immutable Receipt Gate (`G5`)** | `harness/scripts/receipt.py` (3,847L) | Cross-checks `readiness.json`, `verifier.json`, `red_proof.json` (bugfix + `H6`), `consolidated-review.json`, `g4-tracker.json`/`ledger.json` caps under `_ledger_lock`, `H8` frozen-cleanup guard, and git-blob `dispositions.json` on `candidate_sha`; writes `O_EXCL` `receipt.json` | `schema_utils.py`, `red_proof_verifier.py`, `model-policy.json` | Bucket 1 (`production_verified`) | Update required `verifier.json` step names (`REQUIRED_STEPS_BY_PHASE`) to match the destination `build_verifier.py` step IDs. |
+| **Pre-Tool Safety & Push Gate Hook** | `.agents/hooks.json` (44L) + `harness/scripts/safety_hook.py` (1,067L) | Intercepts file edits, shell commands, and `swarm`/`invoke_subagent`; enforces `.env` deny, policy immutability, canonical path resolution, S-L-P role separation (Coordinator blocked from editing product dirs), Option 1 HMAC escalation grant check, and `G4/G5 VERIFIED` `git push` gate | Host hook runner (`.agents/hooks.json`, `.claude/settings.json`, or `.gemini/settings.json`) | Bucket 1 (AGY), Bucket 3 (Claude/Gemini adapters) | Strip TopstepX `/api/Order` and `lightweight-charts` checks; configure `<DEST_PRODUCT_DIRS>`, `<DEST_PROTECTED_PATHS>`, `<DEST_SECRET_PATTERNS>`, and host-specific JSON output format (Section 9.5). |
+| **Static Policy & Test Linter** | `harness/scripts/arch_check.py` (866L) | Enforces `MOD-001` (denylisted models across code/configs/docs), `TEST-001` (tautological assertions / swallowed exceptions), `SLOP-001`/`SLOP-002`, and expiring `EXEMPT(...)` tags | Python `ast` stdlib, `harness/model-policy.json` | Bucket 1 (`MOD-001`, `TEST-001`), Bucket 4 (`SEC-*`/`ARCH-*`) | Retain `_scan_model_policy_compliance` (`MOD-001`), `TEST-001`, and `parse_exempt`; replace `SEC-001..003` and `ARCH-001..006` with destination module/security boundaries. |
+| **Optional Advisory Semantic Observers (`G0.5b` & `G4.5`)** | `semantic_gate.py` (3,038L), `semantic_gate_g4.py` (3,883L), `provision_paid_binding.py` (639L), `semantic_gate_report.py` (936L), `semantic_gate*_rubric_v1.json`, `semantic-gate-g4-policy.json` | Detached `PostToolUse` advisory observers (`G0.5b` on `swarm` brief triage; `G4.5` on `run_command` G4 finding triage) with allowlist-only projections, interactive-TTY paid-binding grants, monotonic wall deadlines, isolated per-account ledgers, and offline/reconciled evaluation reports | `google-genai` SDK (`gemini-decision-1`), paid deployment binding in per-user state dir | Bucket 1 (live-tested advisory Phase 1) / Bucket 2 (Phase 2 enforcement deferred) | Optional. Replace `deployment_binding_id`, rubric domain phrasing (e.g., Prop Firm risk question), and local state directory slug (`<PROJECT_SLUG>-harness`). Start with `mode: "disabled"` and `synthetic_only` before interactive-TTY paid grant activation. |
 
 ---
 
@@ -274,14 +292,14 @@ Thank you. Two/three final calibration questions before I generate your model re
 
 Model catalogs, CLI flags, and effort controls change over time. After `Q1` establishes the primary runtime, the setup agent **must** inspect the locally installed CLI and check current official vendor documentation rather than relying on stale memory.
 
-**`[Demonstrated Source Command]` — Verified Inspection Probes on Source Host (`2026-11-24`):**
+**`[Demonstrated Source Command]` — Verified Inspection Probes on Source Host (`2026-12-13`):**
 
 ```powershell
-# Antigravity CLI (verified on agy 1.5.16)
+# Antigravity CLI (verified on agy 1.5.29)
 agy --version
 agy models
 
-# OpenAI Codex CLI (verified on codex-cli 0.172.0)
+# OpenAI Codex CLI (verified on codex-cli 0.177.3)
 codex --version
 codex exec --help
 ```
@@ -300,7 +318,7 @@ gemini --help
 
 Check these five runtime properties before writing `harness/model-policy.json`:
 
-1. **Callable model IDs** accepted by CLI/config (do **not** assume a GUI dropdown label such as `"Gemini 4 Neon Medium"` is the CLI model ID; on `agy 1.5.16`, the CLI slug is `gemini-4-neon-medium`).
+1. **Callable model IDs** accepted by CLI/config (do **not** assume a GUI dropdown label such as `"Gemini 4 Neon Medium"` is the CLI model ID; on `agy 1.5.29`, the CLI slug is `gemini-4-neon-medium`).
 2. **Effort / reasoning control mechanism** (separate config key/flag, baked into model slug, automatic, or unsupported).
 3. **Subagent / isolated Git worktree primitive** (`swarm(workspace="share")`, `.claude/agents/*.md` with `isolation: "worktree"`, `codex exec --worktree`, or external `git worktree add` script).
 4. **Deterministic tool-interception hook** (`.agents/hooks.json` `PreToolUse`, `.claude/settings.json` `PreToolUse`, `.gemini/settings.json` `BeforeTool`, or OS/CLI sandbox where client hooks are absent).
@@ -335,14 +353,14 @@ Always enforce explicit user exclusions in `harness/model-policy.json` (`exclude
 
 Use the table matching the destination's `primary_agent_family` from `intake-record.json` as the baseline `[Proposed Configuration]`, adapting `<PLACEHOLDER>` paths and user preferences.
 
-#### Profile A — Google Antigravity / Gemini Primary + Codex Room Review (Source-Proven Reference)
+#### Profile A — Google Antigravity / Gemini Primary + Codex Room Review (Source-Proven Reference, `model-policy.json` `v3.0.0`)
 
 | Role | Runtime/route | Model | Effort or supported equivalent | Configuration location and key | Rationale | Escalation/fallback | Verification status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Coordinator | Antigravity CLI (`agy`) or App session | `gemini-4-neon-medium` (CLI) / `Gemini 4 Neon Medium` (App) | `fixed` in CLI slug (`-medium`); App UI effort `unexposed` (`observed: unknown`) | `harness/model-policy.json` -> `roles.coordinator.cli_default_model` | Empirical source benchmark (`reconciled_metrics_v2.json`): `3/3` pass rate at `$1.54` mean task cost vs `$2.12` on heavier orchestrator comparator | Escalate to `gemini-4-carbon-high` or `gemini-4-neon-high` on `>=2` failed replans or cross-layer architecture redesign | `production_verified` (CLI & benchmarked in source); App `observed_effort` `unknown` |
-| Peer | Antigravity native `swarm(action="add", workspace="share")` | `gemini-4-hydrogen-high` | `fixed` in CLI/swarm slug (`-high`) | `harness/model-policy.json` -> `roles.peer.default_model`; validated by `task_runner.py check-dispatch` | Reliable multi-file coding + value-first test authoring inside isolated `share` git worktree | Optional `gemini-4-hydrogen-low` **only** when `brief_gate.py` certifies `all 5 risk_flags == false`; escalate to `gemini-4-neon-high` after `2` failed implementation attempts | `gemini-4-hydrogen-high`: `production_verified`; `gemini-4-hydrogen-low`: `constrained_candidate` (`0` live trials) |
-| Independent Reviewer — pass 1 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass1` home) | `gpt-6.1-sol` | `model_reasoning_effort = "high"` | `harness/codex-room/overlays/review-pass1-correctness.config.toml` + `model-policy.json` -> `roles.reviewer.primary` | Dedicated zero-history read-only pass focused on logic, concurrency, state transitions, and test sensitivity (`TEST-001`) | On `CONFIRMED_QUOTA_EXHAUSTED` only: `agy --sandbox --mode plan` with canary-qualified `gemini-4-carbon-high` (7-tuple pass reuse enabled) | Primary `gpt-6.1-sol` `high` & fallback `gemini-4-carbon-high`: `production_verified` (`4/4` canary `PASS`) |
-| Independent Reviewer — pass 2 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass2` home) | `gpt-6.1-sol` | `model_reasoning_effort = "high"` | `harness/codex-room/overlays/review-pass2-security.config.toml` + `model-policy.json` -> `roles.independent_reviewer_primary` | Separate zero-history read-only pass focused on security, secrets, permissions, and architectural boundaries | Same typed quota-only fallback (`gemini-4-carbon-high`); code findings (`CHANGES_REQUESTED`) **never** trigger fallback | Primary `gpt-6.1-sol` `high` & fallback `gemini-4-carbon-high`: `production_verified` (`4/4` canary `PASS`) |
+| Coordinator | Antigravity CLI (`agy`) | `gemini-4-neon-medium` | `fixed` in CLI slug (`-medium`); App `Orchestrator` `deprecated_optional` (`required: false`) | `harness/model-policy.json` -> `roles.cli_coordinator.selected_model` | Sole recommended Coordinator across `T0`–`T3`; `gemini-4-neon-high` not promoted after `0/3` timeout / `2.01x` cost in `T3` benchmark (`cycle2-benchmarks/t3-summary.json`) | Escalate to human on `ESCALATE_TO_HUMAN` / replan cap; do not promote `gemini-4-neon-high` without new evidence | `production_qualified` (CLI & benchmarked in source) |
+| Peer | Antigravity native `swarm(action="add", workspace="share")` | `gemini-4-hydrogen-high` | `fixed` in CLI/swarm slug (`-high`) | `harness/model-policy.json` -> `roles.peer_default.selected_model`; validated by `task_runner.py check-dispatch` | Reliable multi-file coding + value-first test authoring inside isolated `share` git worktree (`~$0.10/task`) | Optional `gemini-4-hydrogen-low` **only** when `brief_gate.py` certifies `all 5 risk_flags == false`; `gemini-4-neon-medium` escalation Peer active **strictly** via Option 1 single-use HMAC grant (`mint-escalation-grant`) after `failed_candidates >= 2` | `gemini-4-hydrogen-high`: `benchmark_pilot_qualified`; `gemini-4-neon-medium` escalation: `option1_bounded_grant_active`; `gemini-4-hydrogen-low`: `constrained_candidate` (`0` live trials) |
+| Independent Reviewer — pass 1 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass1` home, `parallel_passes: true`) | `gpt-6.2-sol` | `model_reasoning_effort = "medium"` | `harness/codex-room/overlays/review-pass1-correctness.config.toml` + `model-policy.json` -> `roles.independent_reviewer_primary` | Dedicated zero-history read-only pass focused on logic, concurrency, state transitions, frozen-tree `H1` reproduction, and test sensitivity (`TEST-001`) | On `CONFIRMED_QUOTA_EXHAUSTED` or `>= 90%` 5h window only: sequential `agy --sandbox --mode plan` with canary-qualified `gemini-4-neon-medium` (7-tuple pass reuse enabled; `gemini-4-carbon-high` removed) | Primary `gpt-6.2-sol` `medium` & fallback `gemini-4-neon-medium`: `production_qualified` (`4/4` canary `PASS`) |
+| Independent Reviewer — pass 2 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass2` home, `parallel_passes: true`) | `gpt-6.2-sol` | `model_reasoning_effort = "medium"` | `harness/codex-room/overlays/review-pass2-security.config.toml` + `model-policy.json` -> `roles.independent_reviewer_primary` | Separate zero-history read-only pass focused on security, secrets, permissions, and architectural boundaries | Same typed quota-only sequential fallback (`gemini-4-neon-medium`); code findings (`CHANGES_REQUESTED`) **never** trigger fallback | Primary `gpt-6.2-sol` `medium` & fallback `gemini-4-neon-medium`: `production_qualified` (`4/4` canary `PASS`) |
 
 #### Profile B — Claude Code Primary + Codex Room Review (or Qualified Fallback)
 
@@ -350,17 +368,17 @@ Use the table matching the destination's `primary_agent_family` from `intake-rec
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Coordinator | Claude Code CLI / IDE (`claude`) | `claude-sonnet-5-5` *(quality alternative: `claude-opus-5-5`)* | `effortLevel: "medium"` (or `--effort medium`) | `.claude/settings.json` -> `model`, `effortLevel` + `harness/model-policy.json` -> `roles.coordinator` | Strong repository planning, Task Packet authoring, and escalation adjudication without incurring `max`/Opus cost on every turn | Escalate Coordinator session to `claude-opus-5-5` with `--effort high` for ambiguous brownfield architecture or `REOPEN_REQUEST` deadlock | `configured` pattern (CLI flags/settings verified in official Claude Code docs `2026-11-24`; run destination smoke check to mark `tested`) |
 | Peer | Claude Code subagent with isolated Git worktree (`.claude/agents/peer.md`) | `claude-sonnet-5-5` | `effort: "high"` in subagent frontmatter | `.claude/agents/peer.md` (`isolation: "worktree"`, `model`, `effort`) + `task_runner.py check-dispatch` | Executes scoped Task Packet in `.claude/worktrees/` with dedicated context and strong code/test synthesis | Escalate to `claude-opus-5-5` (`effort: "high"`) on complex concurrency/state bugs after reassess threshold (`2` attempts) | `configured` pattern (official Claude Code docs `2026-11-24`; verify worktree commit retention in Step 5) |
-| Independent Reviewer — pass 1 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass1`) | `gpt-6.1-sol` | `model_reasoning_effort = "high"` | `harness/codex-room/overlays/review-pass1-correctness.config.toml` | Independent zero-history read-only correctness & test-sensitivity lens on `frozen/` archive | If OpenAI/Codex is unavailable or quota-exhausted: run `reviewer_canary.py` (`4/4`) to qualify `claude -p --permission-mode plan --output-format json --json-schema` (`claude-opus-5-5` `high`) or `agy` `gemini-4-carbon-high` before enabling fallback | Primary `codex`: `production_verified` in source; Claude CLI fallback adapter: `unqualified_until_canary_passes` |
-| Independent Reviewer — pass 2 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass2`) | `gpt-6.1-sol` | `model_reasoning_effort = "high"` | `harness/codex-room/overlays/review-pass2-security.config.toml` | Independent zero-history read-only security & boundary lens on `frozen/` archive | Same canary-gated fallback rule; if neither `codex` nor a canary-qualified read-only schema reviewer is available, mark `G4` `DEGRADED`/`BLOCKED` | Primary `codex`: `production_verified` in source; Claude CLI fallback adapter: `unqualified_until_canary_passes` |
+| Independent Reviewer — pass 1 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass1`) | `gpt-6.2-sol` | `model_reasoning_effort = "medium"` | `harness/codex-room/overlays/review-pass1-correctness.config.toml` | Independent zero-history read-only correctness & test-sensitivity lens on `frozen/` archive | If OpenAI/Codex is unavailable or quota-exhausted: run `reviewer_canary.py` (`4/4`) to qualify `claude -p --permission-mode plan --output-format json --json-schema` (`claude-opus-5-5` `high`) or `agy` `gemini-4-neon-medium` before enabling fallback | Primary `codex`: `production_qualified` in source; Claude CLI fallback adapter: `unqualified_until_canary_passes` |
+| Independent Reviewer — pass 2 | `codex_room_review.py` -> `codex exec` (`<SLUG>-review-pass2`) | `gpt-6.2-sol` | `model_reasoning_effort = "medium"` | `harness/codex-room/overlays/review-pass2-security.config.toml` | Independent zero-history read-only security & boundary lens on `frozen/` archive | Same canary-gated fallback rule; if neither `codex` nor a canary-qualified read-only schema reviewer is available, mark `G4` `DEGRADED`/`BLOCKED` | Primary `codex`: `production_qualified` in source; Claude CLI fallback adapter: `unqualified_until_canary_passes` |
 
 #### Profile C — OpenAI Codex CLI Primary + Codex Room Review (Single-Provider, Multi-Context Independence)
 
 | Role | Runtime/route | Model | Effort or supported equivalent | Configuration location and key | Rationale | Escalation/fallback | Verification status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Coordinator | OpenAI Codex CLI interactive session (`codex`) | `gpt-6.1-sol` | `model_reasoning_effort = "medium"` | `.codex/config.toml` -> `model`, `model_reasoning_effort` + `harness/model-policy.json` | Native `AGENTS.md` ingestion and disciplined planning/adjudication at moderate reasoning budget | Escalate `-c model_reasoning_effort="high"` when adjudicating architectural `REOPEN_REQUEST` or complex multi-module packets | `configured` pattern (`codex-cli 0.172.0` flags verified locally `2026-11-24`) |
-| Peer | Non-interactive worktree worker (`codex exec --worktree`) | `gpt-6.1-sol` | `-c model_reasoning_effort="high"` | Peer launcher wrapper invoking `codex exec --worktree -s workspace-write` + `task_runner.py` | Runs in a fresh managed Git worktree with zero Coordinator chat history and `workspace-write` sandbox | Lower `-c model_reasoning_effort="medium"` only for zero-risk `brief_gate`-certified packets if latency/quota is tight | `configured` pattern (`--worktree` and `-s workspace-write` verified in `codex-cli 0.172.0 --help`) |
-| Independent Reviewer — pass 1 | `codex_room_review.py` -> `codex exec --ephemeral --ignore-user-config` (`CODEX_HOME=<SLUG>-pass1`) | `gpt-6.1-sol` | `model_reasoning_effort = "high"` | `overlays/review-pass1-correctness.config.toml` (`sandbox_mode="read-only"`, `approval_policy="never"`) | Independence comes from ephemeral zero-history execution over read-only `frozen/` + `candidate.patch`, even when Coordinator/Peer also use `gpt-6.1-sol` | Note: Shares `openai_codex` quota pool with Coordinator/Peer! Configure a cross-pool canary-qualified fallback (`claude` or `agy`) if quota continuity is required; otherwise fail closed (`BLOCKED_INFRA`) on pool exhaustion | `production_verified` in source (`codex-cli 0.172.0`) |
-| Independent Reviewer — pass 2 | `codex_room_review.py` -> `codex exec --ephemeral --ignore-user-config` (`CODEX_HOME=<SLUG>-pass2`) | `gpt-6.1-sol` | `model_reasoning_effort = "high"` | `overlays/review-pass2-security.config.toml` (`sandbox_mode="read-only"`, `approval_policy="never"`) | Second isolated zero-history read-only pass for security, permissions, and boundary invariants | Same cross-pool fallback or fail-closed `BLOCKED_INFRA` rule | `production_verified` in source (`codex-cli 0.172.0`) |
+| Coordinator | OpenAI Codex CLI interactive session (`codex`) | `gpt-6.2-sol` | `model_reasoning_effort = "medium"` | `.codex/config.toml` -> `model`, `model_reasoning_effort` + `harness/model-policy.json` | Native `AGENTS.md` ingestion and disciplined planning/adjudication at moderate reasoning budget | Escalate `-c model_reasoning_effort="high"` when adjudicating architectural `REOPEN_REQUEST` or complex multi-module packets | `configured` pattern (`codex-cli 0.177.3` flags verified locally `2026-12-13`) |
+| Peer | Non-interactive worktree worker (`codex exec --worktree`) | `gpt-6.2-sol` | `-c model_reasoning_effort="high"` | Peer launcher wrapper invoking `codex exec --worktree -s workspace-write` + `task_runner.py` | Runs in a fresh managed Git worktree with zero Coordinator chat history and `workspace-write` sandbox | Lower `-c model_reasoning_effort="medium"` only for zero-risk `brief_gate`-certified packets if latency/quota is tight | `configured` pattern (`--worktree` and `-s workspace-write` verified in `codex-cli 0.177.3 --help`) |
+| Independent Reviewer — pass 1 | `codex_room_review.py` -> `codex exec --ephemeral --ignore-user-config` (`CODEX_HOME=<SLUG>-pass1`) | `gpt-6.2-sol` | `model_reasoning_effort = "medium"` | `overlays/review-pass1-correctness.config.toml` (`sandbox_mode="read-only"`, `approval_policy="never"`) | Independence comes from ephemeral zero-history execution over read-only `frozen/` + `candidate.patch`, even when Coordinator/Peer also use `gpt-6.2-sol` | Note: Shares `openai_codex` quota pool with Coordinator/Peer! Configure a cross-pool canary-qualified fallback (`claude` or `agy`) if quota continuity is required; otherwise fail closed (`BLOCKED_INFRA`) on pool exhaustion | `production_qualified` in source (`codex-cli 0.177.3`) |
+| Independent Reviewer — pass 2 | `codex_room_review.py` -> `codex exec --ephemeral --ignore-user-config` (`CODEX_HOME=<SLUG>-pass2`) | `gpt-6.2-sol` | `model_reasoning_effort = "medium"` | `overlays/review-pass2-security.config.toml` (`sandbox_mode="read-only"`, `approval_policy="never"`) | Second isolated zero-history read-only pass for security, permissions, and boundary invariants | Same cross-pool fallback or fail-closed `BLOCKED_INFRA` rule | `production_qualified` in source (`codex-cli 0.177.3`) |
 
 > [!NOTE]
 > **Gemini CLI (`gemini`) Note:** If the user selects standalone open-source **Gemini CLI** as primary runtime, configure Coordinator in `.gemini/settings.json` (`GEMINI.md` instructions + `hooks.BeforeTool`), dispatch Peer via a dedicated `git worktree add` subprocess running `gemini -p` in the isolated worktree (fixing any model exclusions in `model-policy.json`), and record effort as **`automatic / UI-display-only`** unless the installed `gemini --version` exposes an explicit `thinkingBudget`/`thinkingLevel` key in `settings.schema.json`.
@@ -381,8 +399,8 @@ Every run record (`readiness.json`, `ledger.json`, `consolidated-review.json`, c
 | Telemetry Field | Meaning | Example (`Verified`) | Honest Fallback When Unexposed |
 | :--- | :--- | :--- | :--- |
 | **`configured`** | Value written in `model-policy.json`, `.claude/settings.json`, or `config.toml` | `model: "gemini-4-neon-medium"`, `effort: "medium"` | N/A (always known from file) |
-| **`resolved`** | Value selected after applying CLI overrides, profile merges, and fallback routing | `codex_room_sync.py` merged `gpt-6.1-sol` + `high` | Record `"unresolved"` if dry-run aborted before sync |
-| **`observed`** | Runtime model/effort/token metadata actually emitted in CLI JSONL events or API response headers | `codex exec --json` event stream (`gpt-6.1-sol`); `agy` `stream-json` `conversation_id` usage | Record `"unknown"` (e.g., Antigravity App UI does not emit resolved effort in transcript logs) |
+| **`resolved`** | Value selected after applying CLI overrides, profile merges, and fallback routing | `codex_room_sync.py` merged `gpt-6.2-sol` + `medium` | Record `"unresolved"` if dry-run aborted before sync |
+| **`observed`** | Runtime model/effort/token metadata actually emitted in CLI JSONL events or API response headers | `codex exec --json` event stream (`gpt-6.2-sol`); `agy` `stream-json` `conversation_id` usage | Record `"unknown"` (e.g., Antigravity App UI does not emit resolved effort in transcript logs) |
 
 ---
 
@@ -397,7 +415,8 @@ Every run record (`readiness.json`, `ledger.json`, `consolidated-review.json`, c
 | **Isolated Peer (`G1` / `G2`)** | Isolated Git Worktree Worker | Scoped code + behavioral tests inside `owned_paths`, pre-fix `RED` proof (bugfixes), immutable git commit (`CANDIDATE_READY`), or `REOPEN_REQUEST` / `DEPENDENCY_REQUEST` / `BLOCKED` | Touching `denied_paths` or files outside `owned_paths`; editing `harness/model-policy.json` or `.env*`; force-pushing or merging into `main` | Task Packet (`packet.md`), Peer agent definition, `PreToolUse` hook, `git diff --no-renames` check |
 | **Frozen Build Verifier (`G3`)** | `build_verifier.py --commit <sha>` | Ephemeral archive verification + `verifier.json` | Running against dirty/uncommitted working tree for final acceptance; passing when `0` tests are collected | `harness/scripts/build_verifier.py` |
 | **Independent Reviewer Pass 1 & Pass 2 (`G4`)** | `codex_room_review.py` (`pass1` + `pass2`) | `pass1-correctness.json`, `pass2-security.json`, `consolidated-review.json` | Editing repository files; reading Coordinator/Peer chat transcripts; spawning subagents; dismissing Pass 1 findings because Pass 2 was clean | `overlays/*.config.toml`, `review-output.schema.json`, `model-policy.json` |
-| **Immutable Receipt Gate (`G5`)** | `receipt.py` | Write-once `receipt.json` (`VERIFIED`) | Overwriting existing receipt; accepting stale `candidate_sha` evidence or unverified `REFUTED_WITH_EVIDENCE` claims | `harness/scripts/receipt.py` |
+| **Immutable Receipt Gate (`G5`)** | `receipt.py` | Write-once `receipt.json` (`VERIFIED`) | Overwriting existing receipt; accepting stale `candidate_sha` evidence, unverified `H6` bugfix `red_proof.json`, over-cap `G4` ledgers, or unverified `REFUTED_WITH_EVIDENCE` claims | `harness/scripts/receipt.py` + `red_proof_verifier.py` |
+| **Advisory Semantic Observers (`G0.5b` / `G4.5`, Optional)** | `semantic_gate.py` + `semantic_gate_g4.py` | Detached post-launch / post-G4 advisory JSON records in per-user state dir (`g4-embargo/`, `telemetry-loss*.jsonl`) and write-once `g4_triage_decision.json` | Blocking or overriding `G0.5`, `G3`, `G4`, or `G5`; egressing raw code/diffs or unredacted packets; mutating `model-policy.json` | `harness/model-policy.json` (`roles.semantic_gate`), `harness/semantic-gate-g4-policy.json`, `semantic_gate*_rubric_v1.json` |
 
 ### 5.2 Portable Task & Gate Statechart
 
@@ -434,7 +453,7 @@ stateDiagram-v2
 
 Never assume identical runtime features across agent CLIs. Use this matrix (`Verified`, `Unsupported`, `Unverified`) to choose native mechanisms vs harness wrapper scripts:
 
-| Capability | Google Antigravity (`agy 1.5.16` + App) | OpenAI Codex CLI (`codex-cli 0.172.0`) | Claude Code CLI / IDE | Gemini CLI (`gemini`) | Custom API / SDK Runner |
+| Capability | Google Antigravity (`agy 1.5.29` + App) | OpenAI Codex CLI (`codex-cli 0.177.3`) | Claude Code CLI / IDE | Gemini CLI (`gemini`) | Custom API / SDK Runner |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Standing Instruction Discovery** | **`Verified` (local):** `AGENTS.md` / `GEMINI.md` + `.agents/skills/*/SKILL.md` | **`Verified` (local & docs):** Hierarchical `~/.codex/AGENTS.md` -> repo `AGENTS.md` (`32 KiB` default cap) | **`Verified` (vendor docs):** `CLAUDE.md` hierarchy + `.claude/rules/` | **`Verified` (vendor docs):** `GEMINI.md` hierarchy | **`Unsupported` natively:** Runner must inject prompt files explicitly |
 | **Native Isolated Worktree Peer Dispatch** | **`Verified` (local):** `swarm(action="add", workspace="share", model=...)` | **`Verified` (local `--help`):** `codex exec --worktree -s workspace-write` | **`Verified` (vendor docs):** `.claude/agents/<name>.md` with `isolation: "worktree"` | **`Unverified` natively:** Use harness `git worktree add` wrapper launching `gemini -p` | **`Unsupported` natively:** Use harness `git worktree add` wrapper |
@@ -553,7 +572,7 @@ Prompts and shell keyword greps are trivially bypassed (`python -c "open('.env')
 
 1. Update `codex_room_sync.py` runtime names (`<PROJECT_SLUG>-review-pass1`, `<PROJECT_SLUG>-review-pass2`) and adapt `codex_room_review.py` Pass 2 prompt invariants to `<DEST_SECURITY_AND_ARCH_INVARIANTS>`. Keep `review-output.schema.json` strict (`additionalProperties: false`).
 2. **If `codex` CLI is authenticated (`codex_room_authenticated == true`):**
-   - Run `python harness/scripts/codex_room_sync.py --role all` and `--verify-only` to lock `sandbox_mode = "read-only"`, `approval_policy = "never"`, `multi_agent = false`, `model = "gpt-6.1-sol"`, `model_reasoning_effort = "high"`.
+   - Run `python harness/scripts/codex_room_sync.py --role all` and `--verify-only` to lock `sandbox_mode = "read-only"`, `approval_policy = "never"`, `multi_agent = false`, `model = "gpt-6.2-sol"`, `model_reasoning_effort = "medium"` (`parallel_passes = true`).
 3. **If configuring a fallback route (or if primary `codex` is unavailable):**
    - Adapt Case 3 of `reviewer_canary.py` to `<DEST_SECURITY_INVARIANT>` and run the live 4-case canary against the candidate fallback model:
      ```bash
@@ -703,6 +722,14 @@ To prevent unbounded review loops or ledgerless bypasses, enforce three `G4` cir
 
 `codex_room_review.py` (`--ledger` / `--require-ledger` / auto-discovered `ledger.json`) checks OS-locked `harness/runs/<task_id>/g4-tracker.json`, `attempts/`, and `ledger.json` with atomic in-flight slot reservations **before** creating `out_dir`, `.review-attempt.lock`, or `frozen/`, or spawning any CLI (`exit 2`, `0` tokens spent). After review completion (including early fallback exits), it extracts non-reused `pass{1,2}*.raw.jsonl` token usage (including archived transient-retry and failed-provider logs; Codex `delta`, AGY `cumulative`, `thinking_tokens=0`), updates `ledger.json` and `g4-tracker.json` atomically, and exits `2` if usage triggers `PAUSED_BUDGET`. `receipt.py` (`G5`) evaluates `g4-tracker.json`, `attempts/`, and `ledger.json` atomically under `_ledger_lock` before writing `receipt.json` so halted (`PAUSED_BUDGET`, `BLOCKED*`), skipped-`G4`, or over-cap tasks are refused with `BLOCKED` (`exit 2`).
 
+### 8.4b Hardened `G4` Controls: `H1` Reproduction, `H2` Round 2+ Scope Freeze, and `H8` Frozen-Tree Cleanup
+
+Beyond round caps (`§8.4a`), the current `codex_room_review.py` and `receipt.py` enforce three production-hardened controls:
+
+1. **`H1` Verified Reproduction Blocking:** `review-output.schema.json` requires structured finding fields (`behavior_affected`, `trigger_condition`, `verification_method`, `reproduction` (`pytest`/`vitest`/`static_assert` or `null`), and `plan_ref`). `codex_room_review.py` executes/validates finding reproductions directly against the read-only `frozen/` tree with ReDoS-bounded regex compilation and finding deduplication before consolidating verdicts.
+2. **`H2` Round 2+ Scope Freeze & Deferred Backlog Guard:** On `G4` Round 2 and later within the same packet, `codex_room_review.py` discovers prior reviews fail-closed by `revision_sha` (honoring tracker `sha_hint` order and rejecting `G4_INVOCATION_RESERVED` or missing/corrupt prior artifacts), freezes blocking scope to prior findings plus newly introduced regressions, and blocks deferred backlog paths from colliding with `frozen/` or `attempts/`.
+3. **`H8` Locked Frozen-Tree Cleanup & `uv sync` Guard:** Frozen archive cleanup is serialized under the `out_dir` lock (`read-decide-delete-write`), emits `frozen-cleanup.json`, preserves `extra_protected_paths`, and blocks `uv sync` inside frozen snapshots so verification cannot mutate environments or race with concurrent `receipt.py` verification.
+
 ### 8.5 Four-Case `reviewer_canary.py` Qualification and Degraded/Blocked Honesty
 
 No fallback model may be placed in `roles.reviewer.qualified_routes` based on vendor benchmarks or intuition. `reviewer_canary.py` builds 4 disposable temporary Git repositories and requires **`4/4 PASS`**:
@@ -713,6 +740,53 @@ No fallback model may be placed in `roles.reviewer.qualified_routes` based on ve
 4. **`case4_malformed_contract_rejection`:** Synthetic malformed JSON / wrong SHA fed into the validator -> harness must reject with `BLOCKED` (`fail-closed schema gate`).
 
 **Degraded / Blocked Route Rule:** If primary `codex` is unavailable and no candidate fallback has passed `4/4` `reviewer_canary.py` (or the only available CLI cannot enforce read-only sandboxing), record `G4` status as **`BLOCKED` (or `DEGRADED — human review required`)** in `consolidated-review.json` and the completion report. Never label an unqualified review `"VERIFIED"`.
+
+### 8.6 Optional Advisory Semantic Observers (`G0.5b` & `G4.5`) and Per-User Paid Binding State
+
+When a destination repository wants lightweight calibrated advisory triage (without altering deterministic `G0.5`/`G3`/`G4`/`G5` authority), it can adopt the two optional Phase 1 advisory-only semantic observers proven in `topstep-chart-app`:
+
+1. **`G0.5b` Post-Launch Brief Observer (`semantic_gate.py`):**
+   - Configured under `roles.semantic_gate` in `harness/model-policy.json` (`mode: "advisory_with_fallback"`, `outbound_data_policy: "redacted_packet_allowed"`, `model: "gemini-decision-1"`, frozen rubric `harness/semantic_gate_rubric_v1.json`).
+   - Runs detached **after** `swarm(action="add")` is accepted, auto-triggered by `.agents/hooks.json` `PostToolUse` (`matcher: "swarm"` -> `semantic_gate.py --repo-root .. --post-tool-use-hook`).
+   - Sends only an allowlist 3-field redacted packet projection (`goal`, `owned_paths`, `interfaces`)—never raw source code or `.env` values.
+2. **`G4.5` Finding Triage & Disposition Advisor (`semantic_gate_g4.py`):**
+   - Configured in a **standalone** policy file (`harness/semantic-gate-g4-policy.json`) + frozen 4-question rubric (`harness/semantic_gate_g4_rubric_v1.json`, canonical SHA-256 `bae907be5b5fc5f2ee28d737994a7d04fc8e3afa24e93d4fe8c4d8da5a769793`) so `harness/model-policy.json` and `G0.5b` parity remain completely untouched.
+   - Uses a strict `1.0.0-structured-only` 11-field closed projection (`<= 1,024` bytes) with deterministic `FINDING_LAYER_PRECEDENCE`, a 10-key threshold validator, and a 5-row first-match advisory router (e.g., `FIX_IN_PEER`, `CANDIDATE_REFUTE_REVIEW`, `REPLAN_PACKET`, `ESCALATE_TO_HUMAN`).
+   - **Mandatory Coordinator Decision Record:** After a finalized `G4` `CHANGES_REQUESTED` review, Coordinator runs `semantic_gate_g4.py record-decision` (write-once `g4_triage_decision.json`, verifying full 64-hex `packet.md` SHA-256 and `task_runner.extract_packet_epoch`).
+   - Auto-triggered detached via `.agents/hooks.json` `PostToolUse` (`matcher: "run_command"` -> `semantic_gate_g4.py --repo-root .. --post-tool-use-hook`).
+   - Enforces a 10-point atomic final admission (`authorize_and_consume_send_permit`) under `paid-deployment-binding.lock`, supervisor-owned `atomic_link_publish` (`os.link`) with immutable terminal states, a single absolute `time.monotonic()` wall cutoff (`QueryPerformanceCounter`/`QueryPerformanceFrequency` on Windows, `CLOCK_MONOTONIC` on POSIX), and unconditional Phase 1 `exposure_cohort = "visibility_unverified"` (`INSUFFICIENT_EVIDENCE` for promotion until blinded Phase 2 cohorts exist).
+
+**Per-User Local State Directory (Outside Repository):**
+
+Both observers store paid bindings, cooldown leases, budget ledgers, embargoed advisory outputs, and telemetry loss logs outside Git in `%LOCALAPPDATA%/<PROJECT_SLUG>-harness/` on Windows (`~/.local/share/<PROJECT_SLUG>-harness/` on POSIX, overridable via `TOPSTEP_HARNESS_STATE_DIR`):
+
+| Local State File | Purpose | Isolation & Concurrency Guarantee |
+| :--- | :--- | :--- |
+| `paid-deployment-binding.json` + `.lock` | Binds local `GEMINI_API_KEY` SHA-256 + `gcp_project_number` + `binding_id` plus optional `g4_synthetic_grant` and `g4_triage_grant` | Linearized under `paid-deployment-binding.lock` (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX). Re-provisioning with a different `gcp_project_number` or `binding_id` auto-revokes all existing G4 grants. |
+| `g4-budget-<scope>.json` + `.lock` | Per-account daily call/byte/USD ledger (`scope = sha256(f"{gcp_project_number}|{binding_id}")[:12]`) | Survives API key rotation; fail-closed on corrupt/missing/negative fields; monotonic-first stale reservation reconciliation. |
+| `cooldown-g4-<scope>.json` + `.lock` | Isolated G4.5 half-open circuit breaker (`402`/`429`/`5xx`) | Never mutates G0.5b cooldown state; reads G0.5b cooldown read-only for one-way `402`/`429` backoff. |
+| `g4-embargo/<attempt_key[:24]>/*.json` | Advisory G4.5 observation records stored outside the repo | Atomic `os.link` publish; lock-serialized upgrade of transient `SKIPPED_OBSERVER_BUDGET` to `LIVE_EVALUATED`. |
+| `telemetry-loss.jsonl` / `telemetry-loss-g4.jsonl` | Separate append-only loss logs for `G0.5b` and `G4.5` | Strict separation prevents G4.5 telemetry loss from polluting G0.5b reports. |
+
+**Owner Provisioning, Kill Switch & Reporting (`[Demonstrated Source Command]`):**
+
+```powershell
+# 1. Provision paid binding (G0.5b) and verify current process GEMINI_API_KEY matches:
+python harness/scripts/provision_paid_binding.py --verify-only
+
+# 2. Enable G4.5 grants (unconditionally requires real interactive TTY + Windows GetConsoleMode + typing confirmation token):
+python harness/scripts/provision_paid_binding.py --enable-g4-synthetic --policy-path harness/semantic-gate-g4-policy.json
+python harness/scripts/provision_paid_binding.py --enable-g4-triage --policy-path harness/semantic-gate-g4-policy.json
+
+# 3. Revoke G4.5 grants atomically under paid-deployment-binding.lock (or set instant hash-neutral kill switch):
+python harness/scripts/provision_paid_binding.py --revoke-g4-triage
+# Emergency kill switch stopping BOTH G0.5b and G4.5 without touching policy hashes:
+# $env:TOPSTEP_SEMANTIC_GATE_DISABLE = "1"
+
+# 4. Generate independent offline/reconciled evaluation reports (G0.5b default vs G4.5 --g4):
+python harness/scripts/semantic_gate_report.py --repo-root .
+python harness/scripts/semantic_gate_report.py --repo-root . --g4
+```
 
 ---
 
@@ -833,15 +907,15 @@ SUMMARY: <1-3 sentence technical summary and test evidence>
 (Or `SIGNAL: REOPEN_REQUEST` / `SIGNAL: DEPENDENCY_REQUEST` / `SIGNAL: BLOCKED` followed by `EVIDENCE: <file:line and concrete details>`.)
 ```
 
-### 9.4 Portable `harness/model-policy.json` (v2.0.0) Template
+### 9.4 Portable `harness/model-policy.json` (v3.0.0) Template
 
 - **Label:** `[Proposed Configuration]`
-- **Consumer(s):** `arch_check.py` (`MOD-001`), `safety_hook.py`, `brief_gate.py`, `task_runner.py`, `codex_room_sync.py`, `codex_room_review.py`, and `receipt.py`.
+- **Consumer(s):** `arch_check.py` (`MOD-001`), `safety_hook.py`, `brief_gate.py`, `task_runner.py`, `codex_room_sync.py`, `codex_room_review.py`, `receipt.py`, and `semantic_gate.py`.
 - **Verification Check:** `python harness/scripts/arch_check.py --root . --json` validates schema and confirms zero active `MOD-001` violations.
 
 ```json
 {
-  "schema_version": "2.0.0",
+  "schema_version": "3.0.0",
   "effective_date": "<YYYY-MM-DD>",
   "project_slug": "<PROJECT_SLUG>",
   "excluded_model_prefixes": ["gemini-3.8-flash", "gemini-4-argon", "gemini-pro-orchestrator-argon", "gemini-3.7-flash", "gemini-2.5-pro"],
@@ -851,13 +925,15 @@ SUMMARY: <1-3 sentence technical summary and test evidence>
       "primary_runtime": "<antigravity | claude_code | openai_codex | gemini_cli>",
       "selected_model": "<COORDINATOR_MODEL_ID>",
       "selected_effort_or_equivalent": "<medium | fixed_in_slug | automatic>",
-      "qualification_status": "<configured | tested | benchmark_pilot_qualified>"
+      "qualification_status": "<configured | tested | production_qualified>"
     },
     "app_coordinator": {
+      "required": false,
+      "deprecated": true,
       "selected_mode": "<Orchestrator | PlanMode | N/A>",
       "planner_label": "<PLANNER_LABEL_OR_NA>",
       "internal_executor_label": "<INTERNAL_EXECUTOR_LABEL_OR_NA>",
-      "qualification_status": "canary_required",
+      "qualification_status": "deprecated_optional",
       "forbid_internal_executor_product_writes": true
     },
     "peer_default": {
@@ -874,10 +950,18 @@ SUMMARY: <1-3 sentence technical summary and test evidence>
       "qualification_status": "constrained_candidate",
       "require_pure_domain_classification": true
     },
+    "peer_escalation": {
+      "enable_escalated_peer": true,
+      "escalation_only_peer_models": ["<ESCALATION_PEER_MODEL_ID>"],
+      "qualification_status": "option1_bounded_grant_active"
+    },
     "independent_reviewer_primary": {
       "backend": "codex",
-      "selected_model": "gpt-6.1-sol",
-      "selected_effort": "high",
+      "selected_model": "gpt-6.2-sol",
+      "selected_effort": "medium",
+      "parallel_passes": true,
+      "launch_stagger_sec": 0.0,
+      "quota_pool": "openai_codex",
       "qualification_status": "production_qualified",
       "fallback_on_5h_window_exhausted": true,
       "primary_window_exhausted_percent": 90.0
@@ -890,11 +974,22 @@ SUMMARY: <1-3 sentence technical summary and test evidence>
         "claude-opus-5-5-medium",
         "gemini-4-neon-high"
       ],
+      "removed_routes": [
+        "gemini-4-carbon-high"
+      ],
+      "route_settings": {
+        "<CANARY_QUALIFIED_FALLBACK_MODEL_ID>": {
+          "parallel_passes": false,
+          "launch_stagger_sec": 0.0,
+          "quota_pool": "<gemini_agy | anthropic_claude | anthropic_agy>",
+          "max_transient_retries": 1
+        }
+      },
       "qualification_evidence": {
         "<CANARY_QUALIFIED_FALLBACK_MODEL_ID>": "harness/evidence/canary-<SLUG>/canary-report.json"
       },
       "quota_pools": {
-        "gpt-6.1-sol": "openai_codex",
+        "gpt-6.2-sol": "openai_codex",
         "<CANARY_QUALIFIED_FALLBACK_MODEL_ID>": "<gemini_agy | anthropic_claude | anthropic_agy>"
       }
     }
@@ -926,7 +1021,7 @@ SUMMARY: <1-3 sentence technical summary and test evidence>
   }
 }
 ```
-*(Note: Keep the five Gemini exclusion prefixes above whenever Gemini or Antigravity routes are enabled; remove or replace them with provider-appropriate exclusions only in pure non-Gemini deployments or if explicitly revised by the project owner.)*
+*(Note: Keep the five Gemini exclusion prefixes above whenever Gemini or Antigravity routes are enabled; remove or replace them with provider-appropriate exclusions only in pure non-Gemini deployments or if explicitly revised by the project owner. Optional `roles.semantic_gate` configures `G0.5b`, while `G4.5` uses standalone `harness/semantic-gate-g4-policy.json` to keep `model-policy.json` SHA-isolated.)*
 
 ### 9.5 Multi-Runtime Pre-Tool Hook Templates and Canonical Path Skeleton
 
@@ -934,17 +1029,46 @@ SUMMARY: <1-3 sentence technical summary and test evidence>
 - **Consumer(s):** Host agent runtime before executing file-write or shell tools.
 - **Verification Check:** Pipe test JSON (`{"tool_name":"write_file","tool_input":{"Path":".env"}}`) to `safety_hook.py` and verify non-allow output.
 
-**Option A — Google Antigravity (`.agents/hooks.json`, note OS `cwd` is `.agents/`):**
+**Option A — Google Antigravity (`.agents/hooks.json`, note OS `cwd` is `.agents/`, including optional `PostToolUse` `G0.5b` & `G4.5` observers):**
 ```json
 {
-  "hooks": {
+  "safety-guard": {
     "PreToolUse": [
       {
-        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|run_command|execute_command",
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|swarm|invoke_subagent",
         "hooks": [
           {
             "type": "command",
-            "command": "python ../harness/scripts/safety_hook.py --format agy"
+            "command": "python ../harness/scripts/safety_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "semantic-gate-observer": {
+    "PostToolUse": [
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../harness/scripts/semantic_gate.py --repo-root .. --post-tool-use-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "semantic-gate-g4-observer": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../harness/scripts/semantic_gate_g4.py --repo-root .. --post-tool-use-hook",
+            "timeout": 10
           }
         ]
       }
@@ -1041,46 +1165,61 @@ def emit_decision(fmt: str, decision: str, reason: str) -> int:
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "CodexRoomReviewPassOutput",
+  "title": "CodexRoomReviewOutput",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "schema_version",
-    "pass_id",
+    "revision_sha",
     "lens",
-    "candidate_sha",
     "verdict",
     "summary",
-    "checked_files",
-    "findings"
+    "findings",
+    "test_quality_issues",
+    "unverified_areas"
   ],
   "properties": {
-    "schema_version": { "type": "integer", "const": 1 },
-    "pass_id": { "type": "string", "enum": ["pass1", "pass2"] },
+    "revision_sha": { "type": "string", "description": "Exact 40-character git commit SHA reviewed." },
     "lens": { "type": "string", "enum": ["correctness_and_tests", "security_and_invariants"] },
-    "candidate_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
-    "verdict": { "type": "string", "enum": ["PASS", "CHANGES_REQUESTED"] },
-    "summary": { "type": "string", "minLength": 10 },
-    "checked_files": { "type": "array", "items": { "type": "string" } },
+    "verdict": { "type": "string", "enum": ["APPROVE", "CHANGES_REQUESTED", "BLOCKED"] },
+    "summary": { "type": "string" },
     "findings": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "severity", "category", "file", "line_start", "line_end", "title", "evidence", "recommendation"],
+        "required": [
+          "id", "severity", "category", "file", "line_start", "line_end",
+          "title", "behavior_affected", "trigger_condition", "evidence",
+          "verification_method", "reproduction", "plan_ref"
+        ],
         "properties": {
-          "id": { "type": "string", "minLength": 3 },
+          "id": { "type": "string" },
           "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
-          "category": { "type": "string", "minLength": 2 },
-          "file": { "type": "string", "minLength": 1 },
-          "line_start": { "type": "integer", "minimum": 1 },
-          "line_end": { "type": "integer", "minimum": 1 },
-          "title": { "type": "string", "minLength": 5 },
-          "evidence": { "type": "string", "minLength": 5 },
-          "recommendation": { "type": "string", "minLength": 5 }
+          "category": { "type": "string" },
+          "file": { "type": "string" },
+          "line_start": { "type": "integer" },
+          "line_end": { "type": "integer" },
+          "title": { "type": "string" },
+          "behavior_affected": { "type": "string" },
+          "trigger_condition": { "type": "string" },
+          "evidence": { "type": "string" },
+          "verification_method": { "type": "string" },
+          "reproduction": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["kind", "command", "expected_failure_pattern"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["pytest", "vitest", "static_assert"] },
+              "command": { "type": "string" },
+              "expected_failure_pattern": { "type": "string" }
+            }
+          },
+          "plan_ref": { "type": "string" }
         }
       }
-    }
+    },
+    "test_quality_issues": { "type": "array", "items": { "type": "string" } },
+    "unverified_areas": { "type": "array", "items": { "type": "string" } }
   }
 }
 ```
@@ -1113,6 +1252,7 @@ Before certifying a destination harness as `tested`, execute these seven negativ
 | **NC-6** | **Preserved single-pass blocking finding** | Consolidate `pass1` (`1` `high` finding, `CHANGES_REQUESTED`) + `pass2` (`0` findings, `PASS`) via `codex_room_review.py --consolidate-only` | `consolidated-review.json` emits `verdict: "CHANGES_REQUESTED"`, `blocking_open: 1`; `receipt.py` refuses `VERIFIED` (`exit 1`) |
 | **NC-7** | **Restarted / replanned task retains root counters** | Run `task_runner.py init --root-task-id T-NEG`, record `1` failed Peer attempt + `cumulative` token usage (`conv-1`), run `record-replan` (`packet_version: 2`), then re-run `status` in a fresh shell | `ledger.json` preserves `total_candidate_attempts == 1`, `g4_rounds_total`, `replan_count == 1` (resetting `g4_rounds_in_packet` to `0`), and deduplicated `spent_usd` (re-reporting `conv-1` with identical cumulative tokens adds `$0.00`, never double-charging) |
 | **NC-8** | **G4 hard round/attempt cap & G5 halted-ledger block** | Run `codex_room_review.py` when `ledger.json` is `PAUSED_BUDGET` / `g4_rounds_total == 6` / `g4_rounds_in_packet == 3`, on a duplicate `candidate_sha`, or without `ledger.json` when `attempts/` already has `6` rounds; then run `receipt.py` against a `PAUSED_BUDGET` ledger or `7`-attempt `attempts/` dir | `codex_room_review.py` exits `2` preflight with `0` CLI subprocesses and `0` `.review-attempt.lock` / `frozen/` writes; `receipt.py` exits `2` with `conclusion == "BLOCKED"` |
+| **NC-9** | **Advisory semantic observer fail-closed & kill switch (when `G0.5b`/`G4.5` enabled)** | (a) Invoke `provision_paid_binding.py --enable-g4-triage` from non-interactive `stdin` (`DEVNULL` / pipe); (b) Run `semantic_gate_g4.py observe` with `TOPSTEP_SEMANTIC_GATE_DISABLE=1` or revoked grant | (a) Refuses grant creation (`exit 2`, Windows `GetConsoleMode` + TTY guard); (b) Zero network calls made, deterministic `DISABLED`/`BLOCKED` observation recorded without affecting `G4`/`G5` verdicts |
 
 ### 10.3 Cross-Platform Troubleshooting Playbook
 
@@ -1124,6 +1264,7 @@ Before certifying a destination harness as `tested`, execute these seven negativ
 | Path normalizer turns `.agents/hooks.json` or `.claude/settings.json` into `agents/hooks.json` / `claude/settings.json` | Python `path_str.lstrip("./")` strips individual `.` and `/` characters, corrupting leading dotfiles | **Always** use `path_str.removeprefix("./")` or `Path.relative_to(REPO_ROOT).as_posix()` |
 | Parallel Pass 1 + Pass 2 `codex` runs fail intermittently with `401 token_revoked` | Expired OAuth access token triggers two concurrent single-use refresh-token exchanges across `pass1` and `pass2` homes | Run `codex_room_sync.py --role all` after refreshing base `codex` auth, or pass `--sequential` on the first run after token refresh |
 | Timed-out test or reviewer subprocess leaves orphan grandchildren holding file locks | Plain `subprocess.run(..., timeout=...)` kills only the immediate child PID, not grandchild test workers | Use `schema_utils.spawn_managed_process` (`CREATE_SUSPENDED` + Win32 Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows; `start_new_session=True` + `os.killpg` on POSIX) |
+| Windows `sys.stdin.isatty()` returns `True` for `NUL`/`DEVNULL` in non-interactive shells | Windows UCRT reports character device `NUL` as a TTY, potentially bypassing naive interactive-only guards | Verify real console handle via `ctypes.windll.kernel32.GetConsoleMode` and catch `EOFError` (already implemented in `provision_paid_binding.py`). For cross-process wall deadlines, use `time.monotonic()` (`QueryPerformanceCounter`/`QueryPerformanceFrequency` on Windows, `CLOCK_MONOTONIC` on POSIX) so backward UTC clock jumps cannot extend or break budgets |
 
 ### 10.4 Non-Destructive Rollback Procedure
 
@@ -1200,26 +1341,27 @@ When the setup agent finishes applying this guide in a target repository, it **m
 
 ## 12. Versioned References and Unresolved Limitations
 
-### 12.1 Pinned Source Repository References (`main` @ `2ca5784a636eef436f34106aba10bb56ed5f866e`)
+### 12.1 Pinned Source Repository References (`main` @ `9e534ba95dcc212e0c2d49c28c5460bbaaf744b4`)
 
 - Standing rules & protocol: `AGENTS.md`, `docs/WORKSPACE_PROTOCOL.md`, `docs/statecharts.md` (§4), `.references/test-required.md`
-- Active policy & hooks: `harness/model-policy.json`, `.agents/hooks.json`, `harness/scripts/safety_hook.py`, `harness/scripts/arch_check.py`
-- Core execution & gate scripts: `harness/scripts/schema_utils.py`, `harness/scripts/brief_gate.py`, `harness/scripts/task_runner.py`, `harness/scripts/build_verifier.py`, `harness/scripts/codex_room_sync.py`, `harness/scripts/codex_room_review.py`, `harness/scripts/reviewer_canary.py`, `harness/scripts/receipt.py`
-- Source empirical evidence: `harness/evidence/benchmarks/reconciled_metrics_v2.json` (local benchmark reconciliation artifact), `harness/evidence/canary-carbon-high/canary-report.json` (local `4/4` fallback qualification artifact), `harness/tests/` (`134` tracked harness contract tests), `backend/tests/` (`251` tracked backend tests)
+- Active policy & hooks: `harness/model-policy.json` (`v3.0.0`), `harness/semantic-gate-g4-policy.json`, `harness/semantic_gate_rubric_v1.json`, `harness/semantic_gate_g4_rubric_v1.json`, `.agents/hooks.json` (`PreToolUse` + `PostToolUse`), `harness/scripts/safety_hook.py`, `harness/scripts/arch_check.py`
+- Core execution & gate scripts: `harness/scripts/schema_utils.py`, `harness/scripts/brief_gate.py`, `harness/scripts/task_runner.py`, `harness/scripts/build_verifier.py`, `harness/scripts/red_proof_verifier.py`, `harness/scripts/codex_room_sync.py`, `harness/scripts/codex_room_review.py`, `harness/scripts/reviewer_canary.py`, `harness/scripts/receipt.py`
+- Optional advisory semantic observers: `harness/scripts/semantic_gate.py`, `harness/scripts/semantic_gate_g4.py`, `harness/scripts/provision_paid_binding.py`, `harness/scripts/semantic_gate_report.py`
+- Source empirical evidence: `harness/evidence/benchmarks/reconciled_metrics_v2.json`, `harness/evidence/cycle2-benchmarks/` (`t3-summary.json`, `x06-summary.json`), `harness/evidence/canary-neon-medium/canary-report.json` (`4/4 PASS`), `harness/evidence/canary-opus-5-5-medium/canary-report.json` (rejected), `harness/tests/` (`500` tracked harness contract tests), `backend/tests/` (`752` tracked backend tests)
 
-### 12.2 External Vendor Documentation Baseline (Verified `2026-11-24`)
+### 12.2 External Vendor Documentation Baseline (Verified `2026-12-13`)
 
-- **OpenAI Codex CLI (`codex-cli 0.172.0`):** `AGENTS.md` hierarchy (`project_doc_max_bytes`), `~/.codex/config.toml` & `.codex/config.toml` precedence, `sandbox_mode` (`read-only`, `workspace-write`), `approval_policy` (`on-request`, `never`), `model_reasoning_effort`, and `codex exec --worktree --output-schema --ephemeral --json`.
+- **OpenAI Codex CLI (`codex-cli 0.177.3`):** `AGENTS.md` hierarchy (`project_doc_max_bytes`), `~/.codex/config.toml` & `.codex/config.toml` precedence, `sandbox_mode` (`read-only`, `workspace-write`), `approval_policy` (`on-request`, `never`), `model_reasoning_effort`, and `codex exec --worktree --output-schema --ephemeral --json`.
 - **Anthropic Claude Code:** `CLAUDE.md` instructions, `.claude/settings.json` (`https://json.schemastore.org/claude-code-settings.json`, `effortLevel`, `hooks.PreToolUse` with `hookSpecificOutput.permissionDecision` / `exit 2`), `.claude/agents/*.md` (`isolation: "worktree"`, `.worktreeinclude`), and `claude -p --permission-mode plan --output-format json --json-schema`.
-- **Google Antigravity (`agy 1.5.16` & App):** `AGENTS.md` / `GEMINI.md`, `.agents/hooks.json` (`PreToolUse` JSON `decision`, `.agents/` working directory), native `swarm(workspace="share")`, App `Orchestrator` internal planner/executor split, and `agy --sandbox --mode plan --output-format stream-json --json-schema`.
+- **Google Antigravity (`agy 1.5.29` & App):** `AGENTS.md` / `GEMINI.md`, `.agents/hooks.json` (`PreToolUse` & `PostToolUse`, `.agents/` working directory), native `swarm(workspace="share")`, App `Orchestrator` internal planner/executor split (`deprecated_optional`), and `agy --sandbox --mode plan --output-format stream-json --json-schema`.
 - **Google Gemini CLI (`google-gemini/gemini-cli`):** `GEMINI.md`, `.gemini/settings.json` (`schemas/settings.schema.json`, `general.defaultApprovalMode: "plan"`, `sandbox`, `hooks.BeforeTool` with `exit 2` block), and `--output-format json|stream-json`.
 
 ### 12.3 Explicit Unresolved Limitations
 
-1. **Unexposed App UI Effort Telemetry:** Antigravity App UI sessions do not currently emit the resolved internal effort parameter in transcript logs (`observed_effort: "unknown"`), whereas CLI slugs (`gemini-4-neon-medium`, `gpt-6.1-sol` + `model_reasoning_effort`) are directly inspectable.
-2. **Partially Exercised Source Routes:** In the source repository at `2ca5784a636eef436f34106aba10bb56ed5f866e`, `gemini-4-hydrogen-low` (`0` live task trials) and `build_verifier.py` `phase >= 3` frontend build steps are implemented and unit-tested but not yet exercised on live production tasks.
-3. **Cross-Runtime Adapter Local Execution Scope:** Antigravity (`agy 1.5.16`) and OpenAI Codex CLI (`0.172.0`) commands were executed directly on the Windows source host; Claude Code and standalone Gemini CLI adapters in this guide are verified against official vendor schemas/documentation (`2026-11-24`) and must be smoke-tested (`Section 10.2`) on the destination host before being marked `tested`.
-4. **Single-Host File Locking:** `task_runner.py` uses OS kernel file locks (`msvcrt` on Windows, `fcntl` on POSIX) designed for single-machine multi-process coordination; distributed CI workers sharing network filesystems (NFS/SMB) require an external atomic store or per-job isolated ledgers.
+1. **Unexposed App UI Effort Telemetry:** Antigravity App UI sessions do not currently emit the resolved internal effort parameter in transcript logs (`observed_effort: "unknown"`), whereas CLI slugs (`gemini-4-neon-medium`, `gpt-6.2-sol` + `model_reasoning_effort`) are directly inspectable.
+2. **Partially Exercised Source Routes & Phase 1 Advisory Observers:** In the source repository at `9e534ba95dcc212e0c2d49c28c5460bbaaf744b4`, `gemini-4-hydrogen-low` (`0` live task trials) remains a `constrained_candidate`, and both `G0.5b` (`semantic_gate.py`) and `G4.5` (`semantic_gate_g4.py`) are strictly Phase 1 advisory-only observers (`exposure_cohort = "visibility_unverified"` -> `INSUFFICIENT_EVIDENCE` for Phase 2 gating promotion until blinded cohorts are collected).
+3. **Cross-Runtime Adapter Local Execution Scope:** Antigravity (`agy 1.5.29`) and OpenAI Codex CLI (`0.177.3`) commands were executed directly on the Windows source host; Claude Code and standalone Gemini CLI adapters in this guide are verified against official vendor schemas/documentation and must be smoke-tested (`Section 10.2`) on the destination host before being marked `tested`.
+4. **Single-Host File Locking:** `task_runner.py`, `provision_paid_binding.py`, and `semantic_gate_g4.py` use OS kernel file locks (`msvcrt` on Windows, `fcntl` on POSIX) designed for single-machine multi-process coordination; distributed CI workers sharing network filesystems (NFS/SMB) require an external atomic store or per-job isolated ledgers.
 5. **Guide != Destination Certification:** Creating this guide certifies only the source reference extraction and portable specification. Every destination repository starts at `unconfigured` until an executor completes intake, runs the setup/migration waves, and records actual test outputs in the Section 10.5 Completion Report.
 
 
