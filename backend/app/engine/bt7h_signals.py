@@ -586,9 +586,9 @@ def _build_zone_table(zone: BT7HZone) -> str:
     top_border = f"┌{'─' * 6}┬{'─' * (zone_val_w + 2)}┐"
     bot_border = f"└{'─' * 6}┴{'─' * (zone_val_w + 2)}┘"
     rows = [
-        f"│ Bot  │ {bot_s.ljust(zone_val_w)} │",
-        f"│ Mid  │ {mid_s.ljust(zone_val_w)} │",
         f"│ Top  │ {top_s.ljust(zone_val_w)} │",
+        f"│ Mid  │ {mid_s.ljust(zone_val_w)} │",
+        f"│ Bot  │ {bot_s.ljust(zone_val_w)} │",
     ]
     return "\n".join([top_border, *rows, bot_border])
 

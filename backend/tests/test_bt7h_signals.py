@@ -873,9 +873,9 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
         "",
         "🎯 <b>ZONE (135m Close: 7392.75)</b>",
         "<pre>┌──────┬──────────┐",
-        "│ Bot  │ 7359     │",
-        "│ Mid  │ 7382.125 │",
         "│ Top  │ 7405.25  │",
+        "│ Mid  │ 7382.125 │",
+        "│ Bot  │ 7359     │",
         "└──────┴──────────┘</pre>",
         "",
         "📊 <b>TREND MAGIC (20,5,1)</b>",
@@ -1042,7 +1042,13 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
     tm_box_lines = pre_blocks[1].split("</pre>")[0].splitlines()
     assert len({len(line) for line in zone_box_lines}) == 1
     assert len(zone_box_lines[0]) == 1 + 6 + 1 + (9 + 2) + 1
-    assert "│ Mid  │ 51192.125 │" in zone_box_lines
+    assert zone_box_lines == [
+        "┌──────┬───────────┐",
+        "│ Top  │ 51384.25  │",
+        "│ Mid  │ 51192.125 │",
+        "│ Bot  │ 51000     │",
+        "└──────┴───────────┘",
+    ]
     assert len(tm_box_lines) == 6
     tm_divider_2 = 6 + 1 + (9 + 2)
     assert all(
