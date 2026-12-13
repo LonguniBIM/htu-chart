@@ -12,6 +12,7 @@ import pytest
 from app.engine.alert_engine import format_vn_timestamp
 from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone, compute_bt7h_zone_id
 from app.engine.bt7h_signals import (
+    BT7H_MTF_TIMEFRAMES,
     BT7H_SESSION_BUCKET_VERSION,
     BT7HCaseType,
     BT7HMtfSnapshot,
@@ -609,13 +610,22 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
     assert stale_dir in ("BULL", "BEAR")
     stale_dir_icon = "🟢" if stale_dir == "BULL" else "🔴"
     stale_lines = stale_msg.splitlines()
-    for stale_tf in ("  15m ", "  45m ", " 135m "):
+    for stale_tf in (" 135m ", "  45m ", "  15m "):
         tf_row = next(line for line in stale_lines if line.startswith(f"{stale_tf}│"))
         assert "│ N/A" in tf_row
-        assert tf_row.endswith("│  N/A")
+        expected_suffix = "│  N/A</pre>" if stale_tf == "  15m " else "│  N/A"
+        assert tf_row.endswith(expected_suffix)
     row_405m = next(line for line in stale_lines if line.startswith(" 405m │"))
     assert stale_dir_icon in row_405m
+    assert not row_405m.endswith("</pre>")
     assert "N/A" not in row_405m
+    stale_tm_start = stale_lines.index("<pre>  TF  │ Level    │  Dir")
+    assert [line[:7] for line in stale_lines[stale_tm_start + 2 : stale_tm_start + 6]] == [
+        " 405m │",
+        " 135m │",
+        "  45m │",
+        "  15m │",
+    ]
     assert "· Case 1" not in stale_msg
     assert "· NY_RTH" not in stale_msg
 
@@ -650,10 +660,10 @@ def test_build_mtf_feature_snapshot_zero_lookahead_and_missing_tf_graceful() -> 
         "⏳ <b>TIMEZONE</b>",
         "<pre>",
         "</pre>",
-        "  15m │",
-        "  45m │",
-        " 135m │",
         " 405m │",
+        " 135m │",
+        "  45m │",
+        "  15m │",
         f"NY: {format_ny_timestamp(trigger_close_utc)}",
         f"VN: {format_vn_timestamp(trigger_close_utc)}",
         f"⚠️ <code>{event_id}</code>",
@@ -789,6 +799,7 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
 
     Defect caught: Broken ASCII grid borders, wrong case icons, unescaped HTML, or N/A fallback.
     """
+    assert BT7H_MTF_TIMEFRAMES == ("15m", "45m", "135m", "405m")
     trigger_close_utc = _et_ts(2026, 11, 10, 11, 15)
     zone = BT7HZone(
         zone_id="zone-emoji-test",
@@ -870,10 +881,10 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
         "📊 <b>TREND MAGIC (20,5,1)</b>",
         "<pre>  TF  │ Level    │  Dir",
         "──────┼──────────┼──────",
-        "  15m │ 7388.5   │  🟢",
-        "  45m │ 7385.25  │  🟢",
+        " 405m │ 7412.5   │  🔴",
         " 135m │ 7379     │  🟢",
-        " 405m │ 7412.5   │  🔴</pre>",
+        "  45m │ 7385.25  │  🟢",
+        "  15m │ 7388.5   │  🟢</pre>",
         "",
         "⏳ <b>TIMEZONE</b>",
         f"NY: {format_ny_timestamp(trigger_close_utc)}",
@@ -931,10 +942,13 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
     )
     missing_lines = msg_missing.splitlines()
     assert "🟠 CASE_2_STRONG_REVERSE · <code>CON.F.US.MES.Z26</code>" in missing_lines
-    assert "  15m │ N/A      │  N/A" in missing_lines
-    assert "  45m │ N/A      │  N/A" in missing_lines
-    assert " 135m │ N/A      │  N/A" in missing_lines
-    assert " 405m │ 7412.5   │  🔴</pre>" in missing_lines
+    missing_tm_idx = missing_lines.index("<pre>  TF  │ Level    │  Dir")
+    assert missing_lines[missing_tm_idx + 2 : missing_tm_idx + 6] == [
+        " 405m │ 7412.5   │  🔴",
+        " 135m │ N/A      │  N/A",
+        "  45m │ N/A      │  N/A",
+        "  15m │ N/A      │  N/A</pre>",
+    ]
 
     unexpected_dir_snap = BT7HMtfSnapshot(
         by_timeframe={
@@ -965,10 +979,13 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
     )
     fallback_lines = msg_fallback.splitlines()
     assert "🟢 CASE_3_MEDIUM_REVERSE · <code>CON.F.US.MES.Z26</code>" in fallback_lines
-    assert "  15m │ 7380     │  FLAT" in fallback_lines
-    assert "  45m │ N/A      │  N/A" in fallback_lines
-    assert " 135m │ N/A      │  N/A" in fallback_lines
-    assert " 405m │ 7412.5   │  🟢</pre>" in fallback_lines
+    fallback_tm_idx = fallback_lines.index("<pre>  TF  │ Level    │  Dir")
+    assert fallback_lines[fallback_tm_idx + 2 : fallback_tm_idx + 6] == [
+        " 405m │ 7412.5   │  🟢",
+        " 135m │ N/A      │  N/A",
+        "  45m │ N/A      │  N/A",
+        "  15m │ 7380     │  FLAT</pre>",
+    ]
     assert "⚠️ <code>evt-&lt;tag&gt;&amp;x</code>" in msg_fallback
     assert "<tag>&x" not in msg_fallback
 
@@ -1042,6 +1059,7 @@ def test_telegram_tm_table_open_right_no_jagged_border_red_repro() -> None:
 
     Defect caught: Closing right border after wide emoji misaligns right edge in Telegram Desktop.
     """
+    assert BT7H_MTF_TIMEFRAMES == ("15m", "45m", "135m", "405m")
     trigger_close_utc = _et_ts(2026, 11, 10, 11, 15)
 
     def _tf_snap(
@@ -1084,7 +1102,13 @@ def test_telegram_tm_table_open_right_no_jagged_border_red_repro() -> None:
             expected_sep = "┼" if idx == 1 else "│"
             assert line[divider_1] == expected_sep
             assert line[divider_2] == expected_sep
-        for data_row, suffix in zip(tm_lines[2:], expected_suffixes, strict=True):
+        for data_row, expected_prefix, suffix in zip(
+            tm_lines[2:],
+            (" 405m │", " 135m │", "  45m │", "  15m │"),
+            expected_suffixes,
+            strict=True,
+        ):
+            assert data_row.startswith(expected_prefix)
             assert data_row.endswith(suffix)
             assert data_row == data_row.rstrip()
 
@@ -1120,7 +1144,7 @@ def test_telegram_tm_table_open_right_no_jagged_border_red_repro() -> None:
     _assert_open_right_tm_block(
         mes_msg,
         expected_val_w=8,
-        expected_suffixes=("│  🟢", "│  🔴", "│  N/A", "│  &lt;tag&gt;&amp;x"),
+        expected_suffixes=("│  &lt;tag&gt;&amp;x", "│  N/A", "│  🔴", "│  🟢"),
     )
 
     mym_zone = _sample_zone("HIGH", mid=51192.125)
@@ -1155,7 +1179,7 @@ def test_telegram_tm_table_open_right_no_jagged_border_red_repro() -> None:
     _assert_open_right_tm_block(
         mym_msg,
         expected_val_w=9,
-        expected_suffixes=("│  🔴", "│  🔴", "│  🟢", "│  🟢"),
+        expected_suffixes=("│  🟢", "│  🟢", "│  🔴", "│  🔴"),
     )
 
 

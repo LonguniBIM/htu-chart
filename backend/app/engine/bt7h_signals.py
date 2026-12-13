@@ -595,7 +595,7 @@ def _build_zone_table(zone: BT7HZone) -> str:
 
 def _build_tm_table(snapshot: BT7HMtfSnapshot) -> str:
     tm_rows: list[tuple[str, str, str]] = []
-    for tf in BT7H_MTF_TIMEFRAMES:
+    for tf in reversed(BT7H_MTF_TIMEFRAMES):
         tf_snap = snapshot.by_timeframe.get(tf)
         if tf_snap is None or tf_snap.tm_dir is None or tf_snap.tm_value is None:
             tm_rows.append((tf, "N/A", "  N/A"))
