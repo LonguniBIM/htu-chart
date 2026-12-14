@@ -651,8 +651,74 @@ class SqliteStore:
     def initialize(self) -> None:
         """Open SQLite connection with WAL mode and create required schema tables."""
         with self._lock:
-            self._ensure_conn_locked()
+            conn = self._ensure_conn_locked()
+            self._backfill_legacy_complete_fence_seq_locked(conn)
             self.prune_coverage_fence_log_sync(cold_startup=False)
+
+    @staticmethod
+    def _delete_fence_log_ids_locked(conn: sqlite3.Connection, row_ids: Sequence[int]) -> int:
+        if not row_ids:
+            return 0
+        cur = conn.executemany(
+            "DELETE FROM coverage_fence_log WHERE id = ?",
+            [(int(rid),) for rid in row_ids],
+        )
+        return max(0, int(cur.rowcount))
+
+    @staticmethod
+    def _backfill_legacy_complete_fence_seq_locked(conn: sqlite3.Connection) -> None:
+        """Backfill fence_seq on legacy COMPLETE coverage_intervals rows from coverage_fence_log."""
+        has_legacy = conn.execute(
+            """
+            SELECT 1
+            FROM coverage_intervals
+            WHERE status = 'COMPLETE' AND fence_seq = 0
+            LIMIT 1
+            """
+        ).fetchone()
+        if has_legacy is None:
+            return
+        started_tx = False
+        try:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            conn.execute(
+                """
+                UPDATE coverage_intervals
+                SET fence_seq = COALESCE(
+                    (
+                        SELECT MAX(fl.fence_seq)
+                        FROM coverage_fence_log AS fl
+                        WHERE fl.provider = coverage_intervals.provider
+                          AND fl.live_mode = coverage_intervals.live_mode
+                          AND fl.contract_id = coverage_intervals.contract_id
+                          AND fl.timeframe = coverage_intervals.timeframe
+                          AND fl.start_ts < coverage_intervals.end_ts
+                          AND fl.end_ts > coverage_intervals.start_ts
+                    ),
+                    0
+                )
+                WHERE status = 'COMPLETE'
+                  AND fence_seq = 0
+                  AND EXISTS (
+                      SELECT 1
+                      FROM coverage_fence_log AS fl
+                      WHERE fl.provider = coverage_intervals.provider
+                        AND fl.live_mode = coverage_intervals.live_mode
+                        AND fl.contract_id = coverage_intervals.contract_id
+                        AND fl.timeframe = coverage_intervals.timeframe
+                        AND fl.start_ts < coverage_intervals.end_ts
+                        AND fl.end_ts > coverage_intervals.start_ts
+                  )
+                """
+            )
+            if started_tx:
+                conn.commit()
+        except BaseException:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            raise
 
     def prune_coverage_fence_log_sync(
         self,
@@ -667,14 +733,13 @@ class SqliteStore:
         Strictly preserves active (un-terminated, un-superseded by a full-span
         newer fence) REPAIR_IN_PROGRESS rows, the highest (fence_seq, id) row
         per stream (and thus global MAX(fence_seq)), and when cold_startup=False
-        any row whose span is not covered by a coverage_intervals row with
-        fence_seq >= row.fence_seq.
+        any row not covered by either a full-span newer log entry on the stream
+        or the coalesced union of coverage_intervals rows with fence_seq >= row.fence_seq.
         """
         eff_now = self._now_utc() if now_utc is None else int(now_utc)
         eff_retention = max(0, int(retention_sec))
         eff_max_rows = max(1, int(max_rows))
         cutoff_ts = eff_now - eff_retention
-        cold_flag = 1 if cold_startup else 0
         with self._lock:
             conn = self._ensure_conn_locked()
             started_tx = False
@@ -686,149 +751,114 @@ class SqliteStore:
                 else:
                     conn.execute("SAVEPOINT prune_coverage_fence_log")
                     use_savepoint = True
-                max_row = conn.execute(
+                all_log_rows = conn.execute(
                     """
-                    SELECT id
+                    SELECT id, provider, live_mode, contract_id, timeframe,
+                           start_ts, end_ts, fence_seq, status, created_at_utc
                     FROM coverage_fence_log
                     ORDER BY fence_seq DESC, id DESC
-                    LIMIT 1
                     """
-                ).fetchone()
-                if max_row is None:
+                ).fetchall()
+                if not all_log_rows:
                     if started_tx and conn.in_transaction:
                         conn.rollback()
                     elif use_savepoint and conn.in_transaction:
                         conn.execute("RELEASE SAVEPOINT prune_coverage_fence_log")
                     return 0
-                max_row_id = int(max_row["id"])
+
+                by_stream: dict[tuple[str, int, str, str], list[sqlite3.Row]] = {}
+                stream_top_ids: set[int] = set()
+                max_row_id = int(all_log_rows[0]["id"])
+                for row in all_log_rows:
+                    skey = (
+                        str(row["provider"]),
+                        int(row["live_mode"]),
+                        str(row["contract_id"]),
+                        str(row["timeframe"]),
+                    )
+                    if skey not in by_stream:
+                        by_stream[skey] = []
+                        stream_top_ids.add(int(row["id"]))
+                    by_stream[skey].append(row)
+
+                ci_by_stream: dict[tuple[str, int, str, str], list[tuple[int, int, int]]] = {}
+                if not cold_startup:
+                    ci_rows = conn.execute(
+                        """
+                        SELECT provider, live_mode, contract_id, timeframe,
+                               start_ts, end_ts, fence_seq
+                        FROM coverage_intervals
+                        WHERE fence_seq > 0 AND start_ts < end_ts
+                        """
+                    ).fetchall()
+                    for ci in ci_rows:
+                        c_skey = (
+                            str(ci["provider"]),
+                            int(ci["live_mode"]),
+                            str(ci["contract_id"]),
+                            str(ci["timeframe"]),
+                        )
+                        ci_by_stream.setdefault(c_skey, []).append(
+                            (int(ci["start_ts"]), int(ci["end_ts"]), int(ci["fence_seq"]))
+                        )
+
+                protected_ids: set[int] = {max_row_id, *stream_top_ids}
+                for skey, s_rows in by_stream.items():
+                    s_ci = ci_by_stream.get(skey, ())
+                    for r in s_rows:
+                        r_id = int(r["id"])
+                        if r_id in protected_ids:
+                            continue
+                        r_start = int(r["start_ts"])
+                        r_end = int(r["end_ts"])
+                        r_seq = int(r["fence_seq"])
+                        r_status = str(r["status"])
+                        has_covering_newer = any(
+                            int(n["fence_seq"]) > r_seq
+                            and int(n["start_ts"]) <= r_start
+                            and int(n["end_ts"]) >= r_end
+                            for n in s_rows
+                        )
+                        if r_status == "REPAIR_IN_PROGRESS":
+                            has_covering_terminal = any(
+                                int(t["fence_seq"]) == r_seq
+                                and str(t["status"]) != "REPAIR_IN_PROGRESS"
+                                and int(t["start_ts"]) <= r_start
+                                and int(t["end_ts"]) >= r_end
+                                for t in s_rows
+                            )
+                            if not has_covering_terminal and not has_covering_newer:
+                                protected_ids.add(r_id)
+                                continue
+                        if not cold_startup and not has_covering_newer and r_start < r_end:
+                            eligible_ci = [
+                                (c_s, c_e) for c_s, c_e, c_seq in s_ci if c_seq >= r_seq
+                            ]
+                            if not eligible_ci or _subtract_intervals_many(
+                                [(r_start, r_end)], _coalesce_intervals(eligible_ci)
+                            ):
+                                protected_ids.add(r_id)
+
+                age_delete_ids: list[int] = []
+                age_delete_set: set[int] = set()
+                for r in all_log_rows:
+                    r_id = int(r["id"])
+                    if r_id not in protected_ids and int(r["created_at_utc"]) < cutoff_ts:
+                        age_delete_ids.append(r_id)
+                        age_delete_set.add(r_id)
+
+                cap_delete_ids: list[int] = []
+                surviving_after_age = [
+                    r for r in all_log_rows if int(r["id"]) not in age_delete_set
+                ]
+                for r in surviving_after_age[eff_max_rows:]:
+                    r_id = int(r["id"])
+                    if r_id not in protected_ids:
+                        cap_delete_ids.append(r_id)
+
                 total_deleted = 0
-                cur_time = conn.execute(
-                    """
-                    DELETE FROM coverage_fence_log
-                    WHERE id != ?
-                      AND id NOT IN (
-                          SELECT id
-                          FROM (
-                              SELECT id,
-                                     ROW_NUMBER() OVER (
-                                         PARTITION BY provider, live_mode, contract_id, timeframe
-                                         ORDER BY fence_seq DESC, id DESC
-                                     ) AS rn
-                              FROM coverage_fence_log
-                          )
-                          WHERE rn = 1
-                      )
-                      AND (
-                          ? = 1
-                          OR EXISTS (
-                              SELECT 1
-                              FROM coverage_intervals AS ci
-                              WHERE ci.provider = coverage_fence_log.provider
-                                AND ci.live_mode = coverage_fence_log.live_mode
-                                AND ci.contract_id = coverage_fence_log.contract_id
-                                AND ci.timeframe = coverage_fence_log.timeframe
-                                AND ci.start_ts <= coverage_fence_log.start_ts
-                                AND ci.end_ts >= coverage_fence_log.end_ts
-                                AND ci.fence_seq >= coverage_fence_log.fence_seq
-                          )
-                      )
-                      AND NOT (
-                          status = 'REPAIR_IN_PROGRESS'
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM coverage_fence_log AS term
-                              WHERE term.provider = coverage_fence_log.provider
-                                AND term.live_mode = coverage_fence_log.live_mode
-                                AND term.contract_id = coverage_fence_log.contract_id
-                                AND term.timeframe = coverage_fence_log.timeframe
-                                AND term.fence_seq = coverage_fence_log.fence_seq
-                                AND term.status != 'REPAIR_IN_PROGRESS'
-                                AND term.start_ts <= coverage_fence_log.start_ts
-                                AND term.end_ts >= coverage_fence_log.end_ts
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM coverage_fence_log AS newer
-                              WHERE newer.provider = coverage_fence_log.provider
-                                AND newer.live_mode = coverage_fence_log.live_mode
-                                AND newer.contract_id = coverage_fence_log.contract_id
-                                AND newer.timeframe = coverage_fence_log.timeframe
-                                AND newer.fence_seq > coverage_fence_log.fence_seq
-                                AND newer.start_ts <= coverage_fence_log.start_ts
-                                AND newer.end_ts >= coverage_fence_log.end_ts
-                          )
-                      )
-                      AND created_at_utc < ?
-                    """,
-                    (max_row_id, cold_flag, cutoff_ts),
-                )
-                total_deleted += max(0, int(cur_time.rowcount))
-                cur_cap = conn.execute(
-                    """
-                    DELETE FROM coverage_fence_log
-                    WHERE id != ?
-                      AND id NOT IN (
-                          SELECT id
-                          FROM (
-                              SELECT id,
-                                     ROW_NUMBER() OVER (
-                                         PARTITION BY provider, live_mode, contract_id, timeframe
-                                         ORDER BY fence_seq DESC, id DESC
-                                     ) AS rn
-                              FROM coverage_fence_log
-                          )
-                          WHERE rn = 1
-                      )
-                      AND (
-                          ? = 1
-                          OR EXISTS (
-                              SELECT 1
-                              FROM coverage_intervals AS ci
-                              WHERE ci.provider = coverage_fence_log.provider
-                                AND ci.live_mode = coverage_fence_log.live_mode
-                                AND ci.contract_id = coverage_fence_log.contract_id
-                                AND ci.timeframe = coverage_fence_log.timeframe
-                                AND ci.start_ts <= coverage_fence_log.start_ts
-                                AND ci.end_ts >= coverage_fence_log.end_ts
-                                AND ci.fence_seq >= coverage_fence_log.fence_seq
-                          )
-                      )
-                      AND NOT (
-                          status = 'REPAIR_IN_PROGRESS'
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM coverage_fence_log AS term
-                              WHERE term.provider = coverage_fence_log.provider
-                                AND term.live_mode = coverage_fence_log.live_mode
-                                AND term.contract_id = coverage_fence_log.contract_id
-                                AND term.timeframe = coverage_fence_log.timeframe
-                                AND term.fence_seq = coverage_fence_log.fence_seq
-                                AND term.status != 'REPAIR_IN_PROGRESS'
-                                AND term.start_ts <= coverage_fence_log.start_ts
-                                AND term.end_ts >= coverage_fence_log.end_ts
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM coverage_fence_log AS newer
-                              WHERE newer.provider = coverage_fence_log.provider
-                                AND newer.live_mode = coverage_fence_log.live_mode
-                                AND newer.contract_id = coverage_fence_log.contract_id
-                                AND newer.timeframe = coverage_fence_log.timeframe
-                                AND newer.fence_seq > coverage_fence_log.fence_seq
-                                AND newer.start_ts <= coverage_fence_log.start_ts
-                                AND newer.end_ts >= coverage_fence_log.end_ts
-                          )
-                      )
-                      AND id NOT IN (
-                          SELECT id
-                          FROM coverage_fence_log
-                          ORDER BY fence_seq DESC, id DESC
-                          LIMIT ?
-                      )
-                    """,
-                    (max_row_id, cold_flag, eff_max_rows),
-                )
-                total_deleted += max(0, int(cur_cap.rowcount))
+                total_deleted += self._delete_fence_log_ids_locked(conn, age_delete_ids)
+                total_deleted += self._delete_fence_log_ids_locked(conn, cap_delete_ids)
                 if started_tx:
                     conn.commit()
                 elif use_savepoint:
@@ -1321,6 +1351,7 @@ class SqliteStore:
                 "ALTER TABLE coverage_intervals ADD COLUMN repair_reason TEXT NOT NULL DEFAULT ''"
             )
         conn.commit()
+        SqliteStore._backfill_legacy_complete_fence_seq_locked(conn)
 
     def _seed_fence_seq_locked(self, conn: sqlite3.Connection) -> None:
         row_ci = conn.execute(

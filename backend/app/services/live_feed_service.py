@@ -6053,6 +6053,8 @@ class LiveFeedService:
                                         )
                                     )
                                     _ensure_htf_gen()
+                                    if not commit_guard():
+                                        raise _StaleGenerationAbort
                                     if committed:
                                         c_state.coverage_heal_seq += 1
                                         self._clear_healed_gap_buckets(
@@ -6108,6 +6110,8 @@ class LiveFeedService:
                                     )
                                 )
                                 _ensure_htf_gen()
+                                if not commit_guard():
+                                    raise _StaleGenerationAbort
                                 if committed:
                                     c_state.coverage_heal_seq += 1
                                     self._clear_healed_gap_buckets(
@@ -6192,7 +6196,13 @@ class LiveFeedService:
                                 c_state.coverage_heal_seq += 1
                                 self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
                     else:
-                        await _write_htf_closed()
+                        non_overlapping_htf = [
+                            b
+                            for b in closed_htf
+                            if not any(s <= b.time < e for s, e in overlapping_htf_spans)
+                        ]
+                        if non_overlapping_htf:
+                            await _write_htf_closed(_closed_htf=non_overlapping_htf)
                     _ensure_htf_gen()
                     wm_eligible_spans = _coalesce_spans(
                         [*clean_htf_spans, *healed_case_a_spans]
