@@ -833,15 +833,19 @@ class LiveFeedService:
             or self._hub.has_pending_subscription(c_state.contract_id)
         ):
             return False
+        managed_tfs = tuple(
+            self._live_managed_timeframes() | set(c_state.affected_intervals.keys())
+        )
         if self._sqlite.has_startup_pending_fences_sync(
             live_mode=c_state.live_mode,
             contract_id=c_state.contract_id,
+            timeframes=managed_tfs,
         ):
             return False
         if self._sqlite.has_corrupted_coverage_sync(
             live_mode=c_state.live_mode,
             contract_id=c_state.contract_id,
-            timeframes=None,
+            timeframes=managed_tfs,
         ):
             return False
         if self._has_journal_entries_for_contract(c_state.contract_id, c_state.live_mode):
@@ -1525,6 +1529,7 @@ class LiveFeedService:
         self._dirty_startup_active = True
         startup_now = int(now_utc) if now_utc is not None else self._clock()
 
+        managed_tfs = self._live_managed_timeframes()
         meta_map: dict[StorageDatasetKey, dict[str, Any]] = {}
         streams: dict[StorageDatasetKey, str | None] = {}
         for row in meta_rows:
@@ -1536,9 +1541,11 @@ class LiveFeedService:
                     str(row["timeframe"]),
                 )
                 meta_map[mkey] = row
-                streams[mkey] = row.get("root_symbol")
+                if mkey.timeframe in managed_tfs:
+                    streams[mkey] = row.get("root_symbol")
         for ckey in cov_keys:
-            streams.setdefault(ckey, infer_root_symbol(ckey.contract_id))
+            if ckey.timeframe in managed_tfs:
+                streams.setdefault(ckey, infer_root_symbol(ckey.contract_id))
         wm_map: dict[StorageDatasetKey, int] = {}
         for wm in watermarks:
             with contextlib.suppress(ValueError):
@@ -1549,10 +1556,12 @@ class LiveFeedService:
                     wm.timeframe,
                 )
                 wm_map[wkey] = int(wm.last_closed_bar_time)
-                streams.setdefault(wkey, infer_root_symbol(wkey.contract_id))
+                if wkey.timeframe in managed_tfs:
+                    streams.setdefault(wkey, infer_root_symbol(wkey.contract_id))
         parquet_set = set(parquet_keys)
         for pkey in parquet_keys:
-            streams.setdefault(pkey, infer_root_symbol(pkey.contract_id))
+            if pkey.timeframe in managed_tfs:
+                streams.setdefault(pkey, infer_root_symbol(pkey.contract_id))
         journal_keys: set[StorageDatasetKey] = set()
         for entry in entries.values():
             with contextlib.suppress(ValueError):
@@ -1811,6 +1820,12 @@ class LiveFeedService:
         self._dirty_startup_active = False
         return True
 
+    def _live_managed_timeframes(self) -> frozenset[str]:
+        """Authoritative timeframes managed by live feed, recovery, or scanner."""
+        return frozenset(
+            set(self._aggregator.timeframes) | set(self._recovery_timeframes) | {"15m"}
+        )
+
     async def _has_dirty_startup_fence_for_contract(
         self,
         c_state: ContractFeedRuntime,
@@ -1819,10 +1834,15 @@ class LiveFeedService:
             return True
         if self._has_journal_entries_for_contract(c_state.contract_id, c_state.live_mode):
             return True
-        fences = await self._sqlite.get_startup_pending_fences(
-            contract_id=c_state.contract_id,
-            live_mode=c_state.live_mode,
-        )
+        managed_tfs = self._live_managed_timeframes() | set(c_state.affected_intervals.keys())
+        fences = [
+            f
+            for f in await self._sqlite.get_startup_pending_fences(
+                contract_id=c_state.contract_id,
+                live_mode=c_state.live_mode,
+            )
+            if f.timeframe in managed_tfs
+        ]
         return bool(fences)
 
     async def _can_release_contract_to_live(
@@ -1837,16 +1857,21 @@ class LiveFeedService:
             return False
         if self._has_journal_entries_for_contract(c_state.contract_id, c_state.live_mode):
             return False
-        fences = await self._sqlite.get_startup_pending_fences(
-            contract_id=c_state.contract_id,
-            live_mode=c_state.live_mode,
-        )
+        managed_tfs = self._live_managed_timeframes() | set(c_state.affected_intervals.keys())
+        fences = [
+            f
+            for f in await self._sqlite.get_startup_pending_fences(
+                contract_id=c_state.contract_id,
+                live_mode=c_state.live_mode,
+            )
+            if f.timeframe in managed_tfs
+        ]
         if fences:
             return False
         if self._sqlite.has_corrupted_coverage_sync(
             live_mode=c_state.live_mode,
             contract_id=c_state.contract_id,
-            timeframes=None,
+            timeframes=tuple(managed_tfs),
         ):
             return False
         now_ts = self._clock() if eff_now is None else int(eff_now)
@@ -5577,6 +5602,29 @@ class LiveFeedService:
             [*non_blocking_1m_gap_spans, *persisted_non_blocking_1m_spans]
         )
 
+        recent_cutoff_1m = closed_1m_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
+        defective_1m = [
+            (iv.start_ts, iv.end_ts)
+            for iv in cov_1m
+            if iv.status in ("CORRUPTED", "TRUNCATED") and iv.start_ts < iv.end_ts
+        ]
+        blocking_pgap_1m = [
+            (iv.start_ts, iv.end_ts)
+            for iv in cov_1m
+            if iv.status == "PROVIDER_GAP"
+            and iv.start_ts < iv.end_ts
+            and (iv.truncated or iv.end_ts > recent_cutoff_1m)
+        ]
+        verified_ancient_pgap_1m = [
+            (iv.start_ts, iv.end_ts)
+            for iv in cov_1m
+            if iv.status == "PROVIDER_GAP"
+            and iv.start_ts < iv.end_ts
+            and not iv.truncated
+            and iv.end_ts <= recent_cutoff_1m
+        ]
+
+        unexcused_missing: list[tuple[int, int]] = []
         if had_1m_gap:
             covered_start_utc = eff_now + 1
         else:
@@ -5733,10 +5781,19 @@ class LiveFeedService:
                         c_state=c_state,
                         expected_contract_gen=expected_contract_gen,
                     )
+                    outer_guard = (
+                        self._coordinator.get_active_fence_guard()
+                        if self._coordinator is not None
+                        else None
+                    )
                     htf_fenced = False
+                    outer_fenced = False
 
                     def _htf_fence_guard() -> bool:
-                        nonlocal htf_fenced
+                        nonlocal htf_fenced, outer_fenced
+                        if outer_guard is not None and not outer_guard():
+                            outer_fenced = True
+                            return False
                         if not fence_guard():
                             htf_fenced = True
                             return False
@@ -5757,11 +5814,63 @@ class LiveFeedService:
                         )
                     if htf_fenced or not fence_guard():
                         raise _StaleGenerationAbort
+                    if outer_fenced or (outer_guard is not None and not outer_guard()):
+                        return
                     _ensure_htf_gen()
+
+            async def _delete_htf_ranges(
+                ranges_to_del: Sequence[tuple[int, int]],
+                *,
+                _key_htf: StorageDatasetKey = key_htf,
+            ) -> None:
+                if not ranges_to_del:
+                    return
+                _ensure_htf_gen()
+                htf_del_guard = self._make_write_fence_guard(
+                    expected_gen=expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=expected_contract_gen,
+                )
+                outer_guard = (
+                    self._coordinator.get_active_fence_guard()
+                    if self._coordinator is not None
+                    else None
+                )
+                htf_del_fenced = False
+                outer_fenced = False
+
+                def _htf_del_fence_guard() -> bool:
+                    nonlocal htf_del_fenced, outer_fenced
+                    if outer_guard is not None and not outer_guard():
+                        outer_fenced = True
+                        return False
+                    if not htf_del_guard():
+                        htf_del_fenced = True
+                        return False
+                    return True
+
+                del_ctx = (
+                    self._coordinator.active_fence_guard(_htf_del_fence_guard)
+                    if self._coordinator is not None
+                    else contextlib.nullcontext()
+                )
+                with del_ctx:
+                    await self._parquet.delete_bars_in_ranges(
+                        _key_htf,
+                        ranges_to_del,
+                        root_symbol=c_state.root_symbol,
+                        fence_guard=_htf_del_fence_guard,
+                    )
+                if htf_del_fenced or not htf_del_guard():
+                    raise _StaleGenerationAbort
+                if outer_fenced or (outer_guard is not None and not outer_guard()):
+                    return
+                _ensure_htf_gen()
 
             if closed_htf:
                 recovered_any_closed = True
 
+            healed_case_b_spans: list[tuple[int, int]] = []
             htf_gap_start = c_state.unhealed_gap_starts.get(htf)
             htf_clean = (
                 not had_1m_gap
@@ -5780,6 +5889,16 @@ class LiveFeedService:
                     cov_batch = await self._sqlite.get_coverage_intervals_batch(keys_to_read)
                     _ensure_htf_gen()
                     cov_htf = cov_batch[key_htf]
+                    corrupted_htf = [
+                        (iv.start_ts, iv.end_ts)
+                        for iv in cov_htf
+                        if iv.status == "CORRUPTED" and iv.start_ts < iv.end_ts
+                    ]
+                    truncated_htf = [
+                        (iv.start_ts, iv.end_ts)
+                        for iv in cov_htf
+                        if iv.status == "TRUNCATED" and iv.start_ts < iv.end_ts
+                    ]
                     defective_htf = [
                         (iv.start_ts, iv.end_ts)
                         for iv in cov_htf
@@ -5792,6 +5911,15 @@ class LiveFeedService:
                             if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
                         ]
                     )
+                    defective_15m = (
+                        [
+                            (iv.start_ts, iv.end_ts)
+                            for iv in cov_batch[key_15m]
+                            if iv.status in DEFECTIVE_COVERAGE_STATUSES
+                        ]
+                        if is_15m_aligned
+                        else []
+                    )
                     complete_15m_spans_fresh = (
                         _coalesce_spans(
                             [
@@ -5803,10 +5931,132 @@ class LiveFeedService:
                         if is_15m_aligned
                         else []
                     )
+                    healed_case_a_spans: list[tuple[int, int]] = []
+                    healed_case_a_bars: list[OHLCVBar] = []
                     for b_ts in sorted(overlapping_htf_buckets):
                         b_s, b_e = bucket_bounds(
                             b_ts, htf, root_symbol=c_state.root_symbol
                         )
+                        overlaps_corrupted = any(
+                            cs < b_e and ce > b_s for cs, ce in corrupted_htf
+                        )
+                        overlaps_truncated = any(
+                            ts < b_e and te > b_s for ts, te in truncated_htf
+                        )
+                        if overlaps_corrupted and not overlaps_truncated:
+                            has_pre_missing_1m = False
+                            if b_s < min_htf_start and closed_1m_end > b_s:
+                                pre_missing = await self._sqlite.compute_missing_ranges(
+                                    key_1m,
+                                    b_s,
+                                    min(b_e, min_htf_start, closed_1m_end),
+                                )
+                                _ensure_htf_gen()
+                                has_pre_missing_1m = bool(
+                                    _subtract_spans(
+                                        pre_missing, effective_non_blocking_1m_spans
+                                    )
+                                )
+                            bucket_1m_safe = (
+                                not any(s < b_e and e > b_s for s, e in defective_1m)
+                                and not any(
+                                    s < b_e and e > b_s for s, e in blocking_pgap_1m
+                                )
+                                and not any(
+                                    s < b_e and e > b_s for s, e in unexcused_missing
+                                )
+                                and not has_pre_missing_1m
+                                and any(
+                                    s < b_e and e > b_s for s, e in verified_ancient_pgap_1m
+                                )
+                            )
+                            if not bucket_1m_safe:
+                                continue
+                            if (
+                                is_15m_aligned
+                                and complete_15m_spans_fresh
+                                and _spans_cover(complete_15m_spans_fresh, b_s, b_e)
+                            ):
+                                raw_15m_bucket = await self._parquet.read_bars(
+                                    key_15m,
+                                    start_ts=b_s,
+                                    end_ts=b_e,
+                                    include_provisional=False,
+                                )
+                                _ensure_htf_gen()
+                                clean_15m_bucket = filter_clean_closed_bars(
+                                    raw_15m_bucket,
+                                    timeframe="15m",
+                                    root_symbol=c_state.root_symbol,
+                                    horizon_close_utc=b_e,
+                                    defective_ranges=defective_15m,
+                                )
+                                resampled_bucket = resample_complete_buckets(
+                                    clean_15m_bucket,
+                                    source_tf="15m",
+                                    target_tf=htf,
+                                    root_symbol=c_state.root_symbol,
+                                    horizon_close_utc=b_e,
+                                    defective_target_ranges=truncated_htf,
+                                )
+                                healed_bars = [
+                                    bar for bar in resampled_bucket if bar.time == b_s
+                                ]
+                                if healed_bars:
+                                    _ensure_htf_gen()
+                                    htf_fence = await self._await_shielded(
+                                        self._sqlite.begin_paired_repair(
+                                            key_htf, b_s, b_e
+                                        )
+                                    )
+                                    _ensure_htf_gen()
+                                    committed = await self._await_shielded(
+                                        self._sqlite.commit_paired_repair(
+                                            key_htf,
+                                            b_s,
+                                            b_e,
+                                            fence_seq=htf_fence,
+                                            parquet_write=lambda hb=healed_bars: _write_htf_closed(
+                                                _closed_htf=hb
+                                            ),
+                                        )
+                                    )
+                                    _ensure_htf_gen()
+                                    if committed:
+                                        c_state.coverage_heal_seq += 1
+                                        self._clear_healed_gap_buckets(
+                                            c_state, htf, b_s, b_e
+                                        )
+                                        healed_case_a_spans.append((b_s, b_e))
+                                        healed_case_a_bars.extend(healed_bars)
+                                        recovered_any_closed = True
+                            else:
+                                _ensure_htf_gen()
+                                htf_fence = await self._await_shielded(
+                                    self._sqlite.begin_paired_repair(key_htf, b_s, b_e)
+                                )
+                                _ensure_htf_gen()
+                                committed = await self._await_shielded(
+                                    self._sqlite.commit_paired_repair(
+                                        key_htf,
+                                        b_s,
+                                        b_e,
+                                        fence_seq=htf_fence,
+                                        parquet_write=lambda bs=b_s, be=b_e: _delete_htf_ranges(
+                                            [(bs, be)]
+                                        ),
+                                        terminal_status="PROVIDER_GAP",
+                                        provider_gap=True,
+                                    )
+                                )
+                                _ensure_htf_gen()
+                                if committed:
+                                    c_state.coverage_heal_seq += 1
+                                    self._clear_healed_gap_buckets(
+                                        c_state, htf, b_s, b_e
+                                    )
+                                    healed_case_b_spans.append((b_s, b_e))
+                            continue
                         if (
                             is_15m_aligned
                             and complete_15m_spans_fresh
@@ -5830,7 +6080,14 @@ class LiveFeedService:
                                     key_15m if is_15m_aligned else None
                                 ),
                             )
-                    for g_s, g_e in _subtract_spans(overlapping_htf_spans, defective_htf):
+                    healed_or_nondefective_gaps = _subtract_spans(
+                        overlapping_htf_spans,
+                        _subtract_spans(
+                            defective_htf,
+                            _coalesce_spans([*healed_case_a_spans, *healed_case_b_spans]),
+                        ),
+                    )
+                    for g_s, g_e in healed_or_nondefective_gaps:
                         self._clear_healed_gap_buckets(c_state, htf, g_s, g_e)
                     clean_htf_spans = _subtract_spans(
                         [(covered_start_utc, htf_closed_end)]
@@ -5866,6 +6123,9 @@ class LiveFeedService:
                     else:
                         await _write_htf_closed()
                     _ensure_htf_gen()
+                    wm_eligible_spans = _coalesce_spans(
+                        [*clean_htf_spans, *healed_case_a_spans]
+                    )
                     clean_closed_htf = [
                         b.time
                         for b in closed_htf
@@ -5878,6 +6138,7 @@ class LiveFeedService:
                             for c_s, c_e in clean_htf_spans
                         )
                     ]
+                    clean_closed_htf.extend(b.time for b in healed_case_a_bars)
                     target_wm_time = (
                         max(clean_closed_htf)
                         if clean_closed_htf
@@ -5891,7 +6152,7 @@ class LiveFeedService:
                         )
                         if any(
                             c_s <= target_wm_time and wm_htf_end <= c_e
-                            for c_s, c_e in clean_htf_spans
+                            for c_s, c_e in wm_eligible_spans
                         ):
                             updated_wm = await self._sqlite.upsert_watermark(
                                 key_htf, target_wm_time
@@ -5955,12 +6216,19 @@ class LiveFeedService:
                     if r.status == "COMPLETE" and r.start_ts < r.end_ts
                 ]
             )
+            healed_b_coalesced = _coalesce_spans(healed_case_b_spans)
             blocking_pgap_htf = [
                 (r.start_ts, r.end_ts)
                 for r in post_cov_rows_htf
                 if r.status == "PROVIDER_GAP"
                 and r.start_ts < r.end_ts
-                and (r.truncated or r.end_ts > recent_cutoff_htf)
+                and (
+                    r.truncated
+                    or (
+                        r.end_ts > recent_cutoff_htf
+                        and not _spans_cover(healed_b_coalesced, r.start_ts, r.end_ts)
+                    )
+                )
                 and r.end_ts > covered_start_utc
                 and r.start_ts < htf_closed_end
             ]
@@ -5971,44 +6239,17 @@ class LiveFeedService:
                     if r.status == "PROVIDER_GAP"
                     and r.start_ts < r.end_ts
                     and not r.truncated
-                    and r.end_ts <= recent_cutoff_htf
+                    and (
+                        r.end_ts <= recent_cutoff_htf
+                        or _spans_cover(healed_b_coalesced, r.start_ts, r.end_ts)
+                    )
                     and r.end_ts > covered_start_utc
                     and r.start_ts < htf_closed_end
                 ],
                 [*defective_htf, *complete_htf_post],
             )
             if qualified_pgap_htf:
-                htf_del_guard = self._make_write_fence_guard(
-                    expected_gen=expected_gen,
-                    c_state=c_state,
-                    expected_contract_gen=expected_contract_gen,
-                )
-                htf_del_fenced = False
-
-                def _htf_del_fence_guard(
-                    _guard: Callable[[], bool] = htf_del_guard,
-                ) -> bool:
-                    nonlocal htf_del_fenced
-                    if not _guard():
-                        htf_del_fenced = True
-                        return False
-                    return True
-
-                del_ctx = (
-                    self._coordinator.active_fence_guard(_htf_del_fence_guard)
-                    if self._coordinator is not None
-                    else contextlib.nullcontext()
-                )
-                with del_ctx:
-                    await self._parquet.delete_bars_in_ranges(
-                        key_htf,
-                        qualified_pgap_htf,
-                        root_symbol=c_state.root_symbol,
-                        fence_guard=_htf_del_fence_guard,
-                    )
-                if htf_del_fenced or not htf_del_guard():
-                    raise _StaleGenerationAbort
-                _ensure_htf_gen()
+                await _delete_htf_ranges(qualified_pgap_htf)
             in_window_complete_htf = (
                 [
                     (max(covered_start_utc, s), min(htf_closed_end, e))

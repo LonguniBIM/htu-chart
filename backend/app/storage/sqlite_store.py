@@ -652,6 +652,94 @@ class SqliteStore:
         """Open SQLite connection with WAL mode and create required schema tables."""
         with self._lock:
             self._ensure_conn_locked()
+            self.prune_coverage_fence_log_sync()
+
+    def prune_coverage_fence_log_sync(
+        self,
+        *,
+        retention_sec: int = 86_400,
+        max_rows: int = 5_000,
+        now_utc: int | None = None,
+    ) -> int:
+        """Prune old superseded coverage_fence_log rows in one transaction.
+
+        Strictly preserves active REPAIR_IN_PROGRESS rows and the global MAX(fence_seq)
+        row so fence sequence numbers remain monotonic across restarts.
+        """
+        eff_now = self._now_utc() if now_utc is None else int(now_utc)
+        eff_retention = max(0, int(retention_sec))
+        eff_max_rows = max(1, int(max_rows))
+        cutoff_ts = eff_now - eff_retention
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            started_tx = False
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                    started_tx = True
+                max_row = conn.execute(
+                    """
+                    SELECT id
+                    FROM coverage_fence_log
+                    ORDER BY fence_seq DESC, id DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if max_row is None:
+                    if started_tx and conn.in_transaction:
+                        conn.rollback()
+                    return 0
+                max_row_id = int(max_row["id"])
+                total_deleted = 0
+                cur_time = conn.execute(
+                    """
+                    DELETE FROM coverage_fence_log
+                    WHERE id != ?
+                      AND status != 'REPAIR_IN_PROGRESS'
+                      AND created_at_utc < ?
+                    """,
+                    (max_row_id, cutoff_ts),
+                )
+                total_deleted += max(0, int(cur_time.rowcount))
+                cur_cap = conn.execute(
+                    """
+                    DELETE FROM coverage_fence_log
+                    WHERE id != ?
+                      AND status != 'REPAIR_IN_PROGRESS'
+                      AND id NOT IN (
+                          SELECT id
+                          FROM coverage_fence_log
+                          ORDER BY fence_seq DESC, id DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (max_row_id, eff_max_rows),
+                )
+                total_deleted += max(0, int(cur_cap.rowcount))
+                if started_tx:
+                    conn.commit()
+                return total_deleted
+            except BaseException:
+                if started_tx and conn.in_transaction:
+                    conn.rollback()
+                raise
+
+    async def prune_coverage_fence_log(
+        self,
+        *,
+        retention_sec: int = 86_400,
+        max_rows: int = 5_000,
+        now_utc: int | None = None,
+    ) -> int:
+        """Async wrapper around prune_coverage_fence_log_sync via P2 arbiter."""
+        return await run_in_arbiter(
+            self.prune_coverage_fence_log_sync,
+            retention_sec=retention_sec,
+            max_rows=max_rows,
+            now_utc=now_utc,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P2,
+        )
 
     def close(self) -> None:
         """Close the SQLite connection cleanly."""
@@ -3436,6 +3524,7 @@ class SqliteStore:
         live_mode: bool,
         contract_id: str,
         timeframe: str | None = None,
+        timeframes: Sequence[str] | None = None,
     ) -> bool:
         """Synchronously return True iff any startup_pending_fences row exists for stream."""
         with self._lock:
@@ -3455,15 +3544,27 @@ class SqliteStore:
                         timeframe.strip().lower(),
                     ),
                 ).fetchone()
-            else:
-                row = conn.execute(
+                return row is not None
+            if timeframes is not None:
+                tf_filter = {tf.strip().lower() for tf in timeframes if tf and tf.strip()}
+                if not tf_filter:
+                    return False
+                rows = conn.execute(
                     """
-                    SELECT 1 FROM startup_pending_fences
+                    SELECT timeframe FROM startup_pending_fences
                     WHERE provider = ? AND live_mode = ? AND contract_id = ?
-                    LIMIT 1
                     """,
                     (provider, int(bool(live_mode)), cid),
-                ).fetchone()
+                ).fetchall()
+                return any(str(r[0]).strip().lower() in tf_filter for r in rows)
+            row = conn.execute(
+                """
+                SELECT 1 FROM startup_pending_fences
+                WHERE provider = ? AND live_mode = ? AND contract_id = ?
+                LIMIT 1
+                """,
+                (provider, int(bool(live_mode)), cid),
+            ).fetchone()
             return row is not None
 
     def has_corrupted_coverage_sync(
@@ -3508,6 +3609,7 @@ class SqliteStore:
         live_mode: bool,
         contract_id: str,
         timeframe: str | None = None,
+        timeframes: Sequence[str] | None = None,
     ) -> bool:
         """Return True iff any startup_pending_fences row is active for stream."""
         return await run_in_arbiter(
@@ -3516,6 +3618,7 @@ class SqliteStore:
             live_mode=live_mode,
             contract_id=contract_id,
             timeframe=timeframe,
+            timeframes=timeframes,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
