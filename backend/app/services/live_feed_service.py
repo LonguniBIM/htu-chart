@@ -6078,6 +6078,9 @@ class LiveFeedService:
                                             key_1m,
                                             recent_cutoff_1m,
                                         ),
+                                        forbid_source_complete_key=(
+                                            key_15m if is_15m_aligned else None
+                                        ),
                                     )
                                 )
                                 _ensure_htf_gen()
@@ -6098,6 +6101,9 @@ class LiveFeedService:
                                         require_1m_verified_ancient=(
                                             key_1m,
                                             recent_cutoff_1m,
+                                        ),
+                                        forbid_source_complete_key=(
+                                            key_15m if is_15m_aligned else None
                                         ),
                                     )
                                 )

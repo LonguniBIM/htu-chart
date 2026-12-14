@@ -652,7 +652,7 @@ class SqliteStore:
         """Open SQLite connection with WAL mode and create required schema tables."""
         with self._lock:
             self._ensure_conn_locked()
-            self.prune_coverage_fence_log_sync(cold_startup=True)
+            self.prune_coverage_fence_log_sync(cold_startup=False)
 
     def prune_coverage_fence_log_sync(
         self,
@@ -1895,6 +1895,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -1921,6 +1922,7 @@ class SqliteStore:
                 require_source_complete_key=require_source_complete_key,
                 require_source_snapshot=require_source_snapshot,
                 require_1m_verified_ancient=require_1m_verified_ancient,
+                forbid_source_complete_key=forbid_source_complete_key,
             )
 
     def _capture_coverage_snapshot_locked(
@@ -1982,7 +1984,7 @@ class SqliteStore:
     ) -> bool:
         rows = conn.execute(
             """
-            SELECT status, truncated, end_ts
+            SELECT start_ts, end_ts, status, truncated
             FROM coverage_intervals
             WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
               AND start_ts < ? AND end_ts > ?
@@ -1990,15 +1992,28 @@ class SqliteStore:
             (*self._key_params(key_1m), end_ts, start_ts),
         ).fetchall()
         has_verified_ancient_pgap = False
+        covered_spans: list[tuple[int, int]] = []
         for row in rows:
             st = str(row["status"])
+            r_s = int(row["start_ts"])
+            r_e = int(row["end_ts"])
             if st in ("CORRUPTED", "TRUNCATED"):
                 return False
             if st == "PROVIDER_GAP":
-                if int(row["truncated"]) != 0 or int(row["end_ts"]) > recent_cutoff:
+                if int(row["truncated"]) != 0 or r_e > recent_cutoff:
                     return False
                 has_verified_ancient_pgap = True
-        return has_verified_ancient_pgap if require_pgap else True
+                if r_s < r_e:
+                    covered_spans.append((r_s, r_e))
+            elif st == "COMPLETE" and r_s < r_e:
+                covered_spans.append((r_s, r_e))
+        if require_pgap and not has_verified_ancient_pgap:
+            return False
+        if start_ts < end_ts and _subtract_intervals_many(
+            [(start_ts, end_ts)], _coalesce_intervals(covered_spans)
+        ):
+            return False
+        return True
 
     def _verify_repair_guards_locked(
         self,
@@ -2013,6 +2028,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         if repair_fence_seq is not None:
             max_seq = self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
@@ -2032,6 +2048,15 @@ class SqliteStore:
                 raise PairedRepairAbortedError(
                     f"Source coverage {require_source_complete_key} is not "
                     f"verified COMPLETE over [{start_ts}, {end_ts})"
+                )
+        if forbid_source_complete_key is not None and start_ts < end_ts:
+            forbid_verified = self._get_verified_complete_spans_locked(
+                conn, forbid_source_complete_key
+            )
+            if not _subtract_intervals_many([(start_ts, end_ts)], forbid_verified):
+                raise PairedRepairAbortedError(
+                    f"Forbidden source {forbid_source_complete_key} became verified "
+                    f"COMPLETE over [{start_ts}, {end_ts})"
                 )
         if require_source_snapshot is not None and start_ts < end_ts:
             src_key, exp_seq, exp_upd = require_source_snapshot
@@ -2084,6 +2109,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
@@ -2105,6 +2131,7 @@ class SqliteStore:
             or require_source_complete_key is not None
             or require_source_snapshot is not None
             or require_1m_verified_ancient is not None
+            or forbid_source_complete_key is not None
             or (
                 status != "COMPLETE"
                 and start_ts < end_ts
@@ -2135,6 +2162,7 @@ class SqliteStore:
                         require_source_complete_key=require_source_complete_key,
                         require_source_snapshot=require_source_snapshot,
                         require_1m_verified_ancient=require_1m_verified_ancient,
+                        forbid_source_complete_key=forbid_source_complete_key,
                     )
 
                     rows = conn.execute(
@@ -2438,6 +2466,7 @@ class SqliteStore:
                         require_source_complete_key=require_source_complete_key,
                         require_source_snapshot=require_source_snapshot,
                         require_1m_verified_ancient=require_1m_verified_ancient,
+                        forbid_source_complete_key=forbid_source_complete_key,
                     )
 
                     conn.commit()
@@ -2483,6 +2512,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
         _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
@@ -2513,6 +2543,7 @@ class SqliteStore:
             require_source_complete_key=require_source_complete_key,
             require_source_snapshot=require_source_snapshot,
             require_1m_verified_ancient=require_1m_verified_ancient,
+            forbid_source_complete_key=forbid_source_complete_key,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -3005,6 +3036,7 @@ class SqliteStore:
         *,
         require_existing_corrupted: bool = False,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> int | None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -3012,7 +3044,11 @@ class SqliteStore:
             else contextlib.nullcontext()
         )
         with quality_thread_lock, self._lock:
-            if require_existing_corrupted or require_1m_verified_ancient is not None:
+            if (
+                require_existing_corrupted
+                or require_1m_verified_ancient is not None
+                or forbid_source_complete_key is not None
+            ):
                 conn = self._ensure_conn_locked()
                 started_tx = False
                 try:
@@ -3047,6 +3083,16 @@ class SqliteStore:
                             [(start_ts, end_ts)], verified_complete
                         )
                         if not has_corrupted or has_truncated or already_complete:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return None
+                    if forbid_source_complete_key is not None and start_ts < end_ts:
+                        forbid_verified = self._get_verified_complete_spans_locked(
+                            conn, forbid_source_complete_key
+                        )
+                        if not _subtract_intervals_many(
+                            [(start_ts, end_ts)], forbid_verified
+                        ):
                             if started_tx and conn.in_transaction:
                                 conn.rollback()
                             return None
@@ -3107,6 +3153,7 @@ class SqliteStore:
         *,
         require_existing_corrupted: bool = ...,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = ...,
+        forbid_source_complete_key: StorageDatasetKey | None = ...,
     ) -> int | None: ...
 
     async def begin_paired_repair(
@@ -3117,6 +3164,7 @@ class SqliteStore:
         *,
         require_existing_corrupted: bool = False,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> int | None:
         """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality thread lock."""
         return await run_in_arbiter(
@@ -3126,6 +3174,7 @@ class SqliteStore:
             end_ts,
             require_existing_corrupted=require_existing_corrupted,
             require_1m_verified_ancient=require_1m_verified_ancient,
+            forbid_source_complete_key=forbid_source_complete_key,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -3150,6 +3199,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
         quality_lock = (
@@ -3279,6 +3329,7 @@ class SqliteStore:
                         require_source_snapshot if terminal_status == "COMPLETE" else None
                     ),
                     require_1m_verified_ancient=require_1m_verified_ancient,
+                    forbid_source_complete_key=forbid_source_complete_key,
                     _quality_lock_held=True,
                 )
             except PairedRepairAbortedError:

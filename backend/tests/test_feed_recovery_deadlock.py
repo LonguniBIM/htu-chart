@@ -1128,8 +1128,132 @@ async def test_mid_transaction_commit_fence_guard_and_superseded_repair_pruning(
                 ).fetchall()
             }
             max_pgap_seq = sqlite._max_overlapping_fence_seq_locked(conn, key_5m, 2_000, 2_300)
+            # Also backdate seq_pgap > 48h old so initialize() (which passes cold_startup=False)
+            # evaluates it by age and still preserves it because PROVIDER_GAP was deleted!
+            old_created = int(datetime.now(UTC).timestamp()) - (3 * 86_400)
+            conn.execute(
+                "UPDATE coverage_fence_log SET created_at_utc = ? WHERE fence_seq = ?",
+                (old_created, seq_pgap),
+            )
+            conn.commit()
         assert seq_partial in in_prog_5m
         assert seq_multi in in_prog_5m
         assert max_pgap_seq >= seq_pgap
+    finally:
+        sqlite.close()
+
+    sqlite_reopened = SqliteStore(db_path, coordinator=_StoragePublicationCoordinator())
+    sqlite_reopened.initialize()
+    try:
+        with sqlite_reopened._lock:
+            conn_reopened = sqlite_reopened._ensure_conn_locked()
+            max_pgap_after_init = sqlite_reopened._max_overlapping_fence_seq_locked(
+                conn_reopened, key_5m, 2_000, 2_300
+            )
+        assert max_pgap_after_init >= seq_pgap
+    finally:
+        sqlite_reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_case_b_aborts_on_uncovered_1m_hole_and_concurrent_15m_complete(
+    tmp_path: Path,
+) -> None:
+    """Contract:
+    1. Case B paired repair MUST verify full [start_ts, end_ts) 1m coverage (no uncovered hole
+       if one of two ancient 1m PROVIDER_GAP rows is deleted mid-repair).
+    2. Case B paired repair for 15m-aligned HTFs MUST abort if 15m concurrently becomes COMPLETE
+       mid-repair, leaving HTF CORRUPTED rather than writing PROVIDER_GAP.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_1810 = _et_ts(2026, 11, 10, 18, 10, 0)
+    t_1815 = _et_ts(2026, 11, 10, 18, 15, 0)
+    t_1820 = _et_ts(2026, 11, 10, 18, 20, 0)
+    t_1825 = _et_ts(2026, 11, 10, 18, 25, 0)
+    t_1845 = _et_ts(2026, 11, 10, 18, 45, 0)
+    recent_cutoff = t_1845
+
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "case_b_guards.db", coordinator=coord)
+    sqlite.initialize()
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
+
+    try:
+        # 1) Two ancient 1m PROVIDER_GAP rows + COMPLETE elsewhere covering [18:00, 18:45).
+        await sqlite.record_coverage(key_1m, t_1800, t_1810, status="COMPLETE")
+        await sqlite.record_coverage(
+            key_1m, t_1810, t_1815, status="PROVIDER_GAP", provider_gap=True
+        )
+        await sqlite.record_coverage(key_1m, t_1815, t_1820, status="COMPLETE")
+        await sqlite.record_coverage(
+            key_1m, t_1820, t_1825, status="PROVIDER_GAP", provider_gap=True
+        )
+        await sqlite.record_coverage(key_1m, t_1825, t_1845, status="COMPLETE")
+        await sqlite.commit_quarantine_rule_a(key_45m, t_1800, t_1845, quarantined_count=1)
+
+        seq1 = await sqlite.begin_paired_repair(
+            key_45m,
+            t_1800,
+            t_1845,
+            require_existing_corrupted=True,
+            require_1m_verified_ancient=(key_1m, recent_cutoff),
+            forbid_source_complete_key=key_15m,
+        )
+        assert seq1 is not None
+
+        async def _delete_one_1m_pgap() -> None:
+            assert await sqlite.clear_provider_gap_intervals(key_1m, [(t_1810, t_1815)]) >= 1
+
+        committed1 = await sqlite.commit_paired_repair(
+            key_45m,
+            t_1800,
+            t_1845,
+            fence_seq=seq1,
+            parquet_write=_delete_one_1m_pgap,
+            terminal_status="PROVIDER_GAP",
+            provider_gap=True,
+            require_1m_verified_ancient=(key_1m, recent_cutoff),
+            forbid_source_complete_key=key_15m,
+        )
+        assert committed1 is False
+        assert any(
+            r.status == "CORRUPTED" for r in await sqlite.get_coverage_intervals(key_45m)
+        )
+
+        # 2) Restore 1m PROVIDER_GAP [18:10, 18:15); now 15m becomes COMPLETE mid-repair ->
+        #    forbid_source_complete_key rejects Case B commit and keeps CORRUPTED intact!
+        await sqlite.record_coverage(
+            key_1m, t_1810, t_1815, status="PROVIDER_GAP", provider_gap=True
+        )
+        seq2 = await sqlite.begin_paired_repair(
+            key_45m,
+            t_1800,
+            t_1845,
+            require_existing_corrupted=True,
+            require_1m_verified_ancient=(key_1m, recent_cutoff),
+            forbid_source_complete_key=key_15m,
+        )
+        assert seq2 is not None
+
+        async def _mark_15m_complete() -> None:
+            await sqlite.record_coverage(key_15m, t_1800, t_1845, status="COMPLETE")
+
+        committed2 = await sqlite.commit_paired_repair(
+            key_45m,
+            t_1800,
+            t_1845,
+            fence_seq=seq2,
+            parquet_write=_mark_15m_complete,
+            terminal_status="PROVIDER_GAP",
+            provider_gap=True,
+            require_1m_verified_ancient=(key_1m, recent_cutoff),
+            forbid_source_complete_key=key_15m,
+        )
+        assert committed2 is False
+        cov_45m = await sqlite.get_coverage_intervals(key_45m)
+        assert any(r.status == "CORRUPTED" for r in cov_45m)
+        assert not any(r.status == "PROVIDER_GAP" for r in cov_45m)
     finally:
         sqlite.close()
