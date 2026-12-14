@@ -3407,6 +3407,125 @@ class SqliteStore:
             op_default_class=PriorityClass.P0,
         )
 
+    def _highest_overlapping_fence_for_spans_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        fence_seq: int,
+    ) -> int | None:
+        """Return highest overlapping fence_seq > fence_seq across spans, or None."""
+        coalesced = _coalesce_intervals([(int(s), int(e)) for s, e in spans if s < e])
+        if not coalesced:
+            return None
+        key_params = self._key_params(key)
+        span_ends = [e for _, e in coalesced]
+        n_spans = len(coalesced)
+        max_superseded: int | None = None
+        fl_rows = conn.execute(
+            """
+            SELECT start_ts, end_ts, fence_seq
+            FROM coverage_fence_log
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND fence_seq > ?
+            """,
+            (*key_params, int(fence_seq)),
+        ).fetchall()
+        ci_rows = conn.execute(
+            """
+            SELECT start_ts, end_ts, fence_seq
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND fence_seq > ?
+            """,
+            (*key_params, int(fence_seq)),
+        ).fetchall()
+        for row in (*fl_rows, *ci_rows):
+            r_s = int(row["start_ts"])
+            r_e = int(row["end_ts"])
+            if r_s >= r_e:
+                continue
+            idx = bisect.bisect_right(span_ends, r_s)
+            if idx < n_spans and coalesced[idx][0] < r_e:
+                r_seq = int(row["fence_seq"])
+                if max_superseded is None or r_seq > max_superseded:
+                    max_superseded = r_seq
+        return max_superseded
+
+    def _highest_overlapping_fence_for_spans_sync(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        fence_seq: int,
+    ) -> int | None:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            return self._highest_overlapping_fence_for_spans_locked(
+                conn, key, spans, fence_seq
+            )
+
+    def _verify_batch_repair_guards_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        all_input_spans: Sequence[tuple[int, int]],
+        valid_complete_spans: Sequence[tuple[int, int]],
+        fence_seq: int,
+        eff_status: CoverageStatus,
+        commit_fence_guard: Callable[[], bool] | None,
+        require_source_complete_key: StorageDatasetKey | None,
+        require_source_snapshot: tuple[StorageDatasetKey, int, int] | None,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None,
+        require_1m_full_cover: bool,
+        forbid_source_complete_key: StorageDatasetKey | None,
+    ) -> None:
+        superseded = self._highest_overlapping_fence_for_spans_locked(
+            conn, key, all_input_spans, fence_seq
+        )
+        if superseded is not None:
+            raise PairedRepairAbortedError(
+                f"Repair fence {fence_seq} superseded by {superseded} for {key}"
+            )
+        if commit_fence_guard is not None and not commit_fence_guard():
+            raise PairedRepairAbortedError(
+                f"Commit fence guard rejected coverage write for {key}"
+            )
+        if require_source_complete_key is not None and valid_complete_spans:
+            src_verified = self._get_verified_complete_spans_locked(
+                conn, require_source_complete_key
+            )
+            uncovered = _subtract_intervals_fast(valid_complete_spans, src_verified)
+            if uncovered:
+                u_s, u_e = uncovered[0]
+                raise PairedRepairAbortedError(
+                    f"Source coverage {require_source_complete_key} is not "
+                    f"verified COMPLETE over [{u_s}, {u_e})"
+                )
+        extra_guard_spans = _subtract_intervals_fast(
+            all_input_spans, [(start_ts, end_ts)] if start_ts < end_ts else []
+        )
+        guard_windows = (
+            [(start_ts, end_ts)] if start_ts < end_ts else []
+        ) + extra_guard_spans
+        for g_s, g_e in guard_windows:
+            self._verify_repair_guards_locked(
+                conn,
+                key,
+                g_s,
+                g_e,
+                status=eff_status,
+                repair_fence_seq=None,
+                commit_fence_guard=None,
+                require_source_complete_key=None,
+                require_source_snapshot=require_source_snapshot if valid_complete_spans else None,
+                require_1m_verified_ancient=require_1m_verified_ancient,
+                require_1m_full_cover=require_1m_full_cover,
+                forbid_source_complete_key=forbid_source_complete_key,
+            )
+
     def _commit_paired_repair_spans_sync(
         self,
         key: StorageDatasetKey,
@@ -3471,22 +3590,23 @@ class SqliteStore:
                         eff_status: CoverageStatus = (
                             "COMPLETE" if valid_complete_spans else "PROVIDER_GAP"
                         )
-                        eff_req_src = (
-                            require_source_complete_key if valid_complete_spans else None
+                        all_input_spans = _coalesce_intervals(
+                            ([(start_ts, end_ts)] if start_ts < end_ts else [])
+                            + valid_gap_spans
+                            + valid_complete_spans
                         )
-                        eff_req_snap = (
-                            require_source_snapshot if valid_complete_spans else None
-                        )
-                        self._verify_repair_guards_locked(
+                        self._verify_batch_repair_guards_locked(
                             conn,
                             key,
                             start_ts,
                             end_ts,
-                            status=eff_status,
-                            repair_fence_seq=fence_seq,
+                            all_input_spans=all_input_spans,
+                            valid_complete_spans=valid_complete_spans,
+                            fence_seq=fence_seq,
+                            eff_status=eff_status,
                             commit_fence_guard=commit_fence_guard,
-                            require_source_complete_key=eff_req_src,
-                            require_source_snapshot=eff_req_snap,
+                            require_source_complete_key=require_source_complete_key,
+                            require_source_snapshot=require_source_snapshot,
                             require_1m_verified_ancient=require_1m_verified_ancient,
                             require_1m_full_cover=require_1m_full_cover,
                             forbid_source_complete_key=forbid_source_complete_key,
@@ -3698,16 +3818,18 @@ class SqliteStore:
                                     fence_log_rows,
                                 )
 
-                        self._verify_repair_guards_locked(
+                        self._verify_batch_repair_guards_locked(
                             conn,
                             key,
                             start_ts,
                             end_ts,
-                            status=eff_status,
-                            repair_fence_seq=None,
+                            all_input_spans=all_input_spans,
+                            valid_complete_spans=valid_complete_spans,
+                            fence_seq=fence_seq,
+                            eff_status=eff_status,
                             commit_fence_guard=commit_fence_guard,
-                            require_source_complete_key=eff_req_src,
-                            require_source_snapshot=eff_req_snap,
+                            require_source_complete_key=require_source_complete_key,
+                            require_source_snapshot=require_source_snapshot,
                             require_1m_verified_ancient=require_1m_verified_ancient,
                             require_1m_full_cover=require_1m_full_cover,
                             forbid_source_complete_key=forbid_source_complete_key,
@@ -3759,28 +3881,59 @@ class SqliteStore:
         forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
+        has_extra_spans = extra_complete_spans is not None or extra_gap_spans is not None
+        guard_spans: list[tuple[int, int]] = (
+            [(start_ts, end_ts)] if start_ts < end_ts else []
+        )
+        if has_extra_spans:
+            guard_spans.extend(
+                (int(s), int(e)) for s, e in (extra_gap_spans or ()) if s < e
+            )
+            guard_spans.extend(
+                (int(s), int(e)) for s, e in (extra_complete_spans or ()) if s < e
+            )
+
         quality_lock = (
             self._coordinator.dataset_quality_lock(key)
             if self._coordinator is not None
             else contextlib.nullcontext()
         )
         async with quality_lock:
-            max_seq = await run_in_arbiter(
-                self._max_overlapping_fence_seq_sync,
-                key,
-                start_ts,
-                end_ts,
-                arbiter=self._arbiter,
-                op_default_class=PriorityClass.P0,
-            )
-            if max_seq > fence_seq:
-                return False
+            if has_extra_spans:
+                superseded = await run_in_arbiter(
+                    self._highest_overlapping_fence_for_spans_sync,
+                    key,
+                    guard_spans,
+                    fence_seq,
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P0,
+                )
+                if superseded is not None:
+                    return False
+            else:
+                max_seq = await run_in_arbiter(
+                    self._max_overlapping_fence_seq_sync,
+                    key,
+                    start_ts,
+                    end_ts,
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P0,
+                )
+                if max_seq > fence_seq:
+                    return False
             if commit_fence_guard is not None and not commit_fence_guard():
                 return False
             if parquet_write is not None:
                 def _repair_fence_guard() -> bool:
                     with self._lock:
                         conn = self._ensure_conn_locked()
+                        if has_extra_spans:
+                            return (
+                                self._highest_overlapping_fence_for_spans_locked(
+                                    conn, key, guard_spans, fence_seq
+                                )
+                                is None
+                            )
                         return (
                             self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
                             <= fence_seq
@@ -3880,6 +4033,15 @@ class SqliteStore:
                     _quality_lock_held=True,
                 )
             except PairedRepairAbortedError:
+                return False
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "commit_paired_repair rolled back after SQLite error for %s [%s, %s): %s",
+                    key,
+                    start_ts,
+                    end_ts,
+                    exc,
+                )
                 return False
             return True
 

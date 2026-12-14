@@ -102,6 +102,11 @@ async def test_commit_paired_repair_extra_spans_aborts_atomically_on_stale_fence
 
         # Case 1: Mid-transaction commit_fence_guard flip right before conn.commit()
         fence_1 = await sqlite.begin_paired_repair(key, window_start, window_end)
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            fence_log_before_1 = conn.execute(
+                "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+            ).fetchall()
         guard_ok = True
         orig_trim = sqlite._trim_non_complete_rows_locked
 
@@ -130,11 +135,22 @@ async def test_commit_paired_repair_extra_spans_aborts_atomically_on_stale_fence
         assert got_guard_rows == [
             (window_start, window_end, "CORRUPTED", "repair_in_progress")
         ]
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            fence_log_after_1 = conn.execute(
+                "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+            ).fetchall()
+        assert [tuple(r) for r in fence_log_after_1] == [tuple(r) for r in fence_log_before_1]
         monkeypatch.setattr(sqlite, "_trim_non_complete_rows_locked", orig_trim)
 
         # Case 2: Superseded by higher overlapping fence_seq -> returns False, newer intact
         fence_newer = await sqlite.begin_paired_repair(key, window_start, window_end)
         assert fence_newer > fence_1
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            fence_log_before_2 = conn.execute(
+                "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+            ).fetchall()
         committed_stale = await sqlite.commit_paired_repair(
             key,
             window_start,
@@ -149,6 +165,154 @@ async def test_commit_paired_repair_extra_spans_aborts_atomically_on_stale_fence
         assert [(r.start_ts, r.end_ts, r.status, r.repair_reason) for r in rows_after_stale] == [
             (window_start, window_end, "CORRUPTED", "repair_in_progress")
         ]
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            fence_log_after_2 = conn.execute(
+                "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+            ).fetchall()
+        assert [tuple(r) for r in fence_log_after_2] == [tuple(r) for r in fence_log_before_2]
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_commit_paired_repair_extra_spans_aborts_on_out_of_window_higher_fence(
+    tmp_path: Path,
+) -> None:
+    """Contract: Extra gap/complete spans extending outside [start_ts, end_ts) must still
+    respect fence ownership and abort atomically if any span overlaps a higher fence_seq.
+
+    Defect caught: Guarding only [start_ts, end_ts) allowed a stale fence_seq on [0, 60)
+    with extra_gap_spans=[(60, 120)] to overwrite COMPLETE [60, 120) owned by fence_seq=2.
+    """
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata_oob_fence.db", coordinator=coord)
+    try:
+        key = StorageDatasetKey("topstepx", False, "CON.F.US.MYM.H27", "1m")
+        t0 = 1_770_000_000
+        fence_1 = await sqlite.begin_paired_repair(key, t0, t0 + 60)
+        fence_2 = await sqlite.begin_paired_repair(key, t0 + 60, t0 + 120)
+        assert fence_2 > fence_1
+        assert (
+            await sqlite.commit_paired_repair(
+                key,
+                t0 + 60,
+                t0 + 120,
+                fence_seq=fence_2,
+                parquet_write=None,
+                extra_complete_spans=[(t0 + 60, t0 + 120)],
+            )
+            is True
+        )
+
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            fence_log_before = [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+                ).fetchall()
+            ]
+        cov_before = [
+            (r.start_ts, r.end_ts, r.status, r.repair_reason)
+            for r in await sqlite.get_coverage_intervals(key)
+        ]
+
+        committed = await sqlite.commit_paired_repair(
+            key,
+            t0,
+            t0 + 60,
+            fence_seq=fence_1,
+            parquet_write=None,
+            extra_gap_spans=[(t0 + 60, t0 + 120)],
+        )
+        assert committed is False
+
+        cov_after = [
+            (r.start_ts, r.end_ts, r.status, r.repair_reason)
+            for r in await sqlite.get_coverage_intervals(key)
+        ]
+        assert cov_after == cov_before
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            fence_log_after = [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+                ).fetchall()
+            ]
+        assert fence_log_after == fence_log_before
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_commit_paired_repair_extra_spans_rolls_back_and_returns_false_on_sqlite_error(
+    tmp_path: Path,
+) -> None:
+    """Contract: Any sqlite3.Error inside _commit_paired_repair_spans_sync rolls back both
+    coverage_intervals and coverage_fence_log and returns False instead of raising.
+
+    Defect caught: Uncaught sqlite3.Error escaping commit_paired_repair instead of
+    rolling back and returning False cleanly.
+    """
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata_sqlite_err.db", coordinator=coord)
+    try:
+        key = StorageDatasetKey("topstepx", False, "CON.F.US.MYM.H27", "1m")
+        t0 = 1_770_000_000
+        window_start = t0
+        window_end = t0 + 240
+        fence_seq = await sqlite.begin_paired_repair(key, window_start, window_end)
+
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            conn.execute(
+                """
+                CREATE TRIGGER abort_fence_log_insert
+                BEFORE INSERT ON coverage_fence_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'injected fence log abort');
+                END;
+                """
+            )
+            conn.commit()
+            fence_log_before = [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+                ).fetchall()
+            ]
+        cov_before = [
+            (r.start_ts, r.end_ts, r.status, r.repair_reason)
+            for r in await sqlite.get_coverage_intervals(key)
+        ]
+
+        committed = await sqlite.commit_paired_repair(
+            key,
+            window_start,
+            window_end,
+            fence_seq=fence_seq,
+            parquet_write=None,
+            extra_gap_spans=[(t0, t0 + 120)],
+            extra_complete_spans=[(t0 + 120, t0 + 240)],
+        )
+        assert committed is False
+
+        cov_after = [
+            (r.start_ts, r.end_ts, r.status, r.repair_reason)
+            for r in await sqlite.get_coverage_intervals(key)
+        ]
+        assert cov_after == cov_before
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            fence_log_after = [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT start_ts, end_ts, fence_seq, status FROM coverage_fence_log ORDER BY id"
+                ).fetchall()
+            ]
+        assert fence_log_after == fence_log_before
     finally:
         sqlite.close()
 
@@ -177,9 +341,12 @@ async def test_commit_paired_repair_600_spans_fast_and_reader_atomic(
         complete_spans = [(t0 + i * 60, t0 + (i + 1) * 60) for i in range(1, span_count, 2)]
 
         stop_reader = threading.Event()
+        reader_sampled = threading.Event()
+        reader_samples = 0
         observed_partial_states: list[tuple[int, int, int]] = []
 
         def _reader_loop() -> None:
+            nonlocal reader_samples
             rconn = sqlite3.connect(str(db_path), timeout=5.0)
             try:
                 while not stop_reader.is_set():
@@ -191,6 +358,8 @@ async def test_commit_paired_repair_600_spans_fast_and_reader_atomic(
                         """,
                         ("topstepx", 0, "CON.F.US.MYM.H27", "1m"),
                     ).fetchall()
+                    reader_samples += 1
+                    reader_sampled.set()
                     corrupted = sum(1 for (s,) in rows if s == "CORRUPTED")
                     pgap = sum(1 for (s,) in rows if s == "PROVIDER_GAP")
                     comp = sum(1 for (s,) in rows if s == "COMPLETE")
@@ -203,6 +372,7 @@ async def test_commit_paired_repair_600_spans_fast_and_reader_atomic(
         reader = threading.Thread(target=_reader_loop, daemon=True)
         reader.start()
         try:
+            assert reader_sampled.wait(timeout=1.0)
             t_start = time.monotonic()
             committed = await sqlite.commit_paired_repair(
                 key,
@@ -218,6 +388,7 @@ async def test_commit_paired_repair_600_spans_fast_and_reader_atomic(
             stop_reader.set()
             reader.join(timeout=2.0)
 
+        assert reader_samples >= 1
         assert committed is True
         assert elapsed < 1.0, f"Batch commit of 600 spans took {elapsed:.3f}s (expected < 1.0s)"
         assert observed_partial_states == [], (

@@ -8011,6 +8011,14 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         confirmation_timing: "intrabar",
         repaint_allowed: true,
       };
+      fetchAgentIndicatorsMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 1,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        indicators: [intrabarTmInd],
+      });
       useAgentStore.setState({
         indicatorsByPane: { "pane-1": [intrabarTmInd] },
       });
@@ -8039,7 +8047,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
       });
-      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(fetchAgentIndicatorsMock.mock.calls.length).toBeLessThanOrEqual(3);
       expect(fetchAgentMtfTableMock).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
