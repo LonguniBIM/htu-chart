@@ -956,6 +956,74 @@ def run_verifier(
     return report
 
 
+def _sync_g3_ledger_if_applicable(
+    *,
+    report: dict[str, Any],
+    out_path: Path | None,
+    repo_root: Path,
+) -> Path | None:
+    """Auto-sync harness/runs/<root_task_id>/ledger.json to REVIEW_FROZEN_G4 on VERIFIED G3."""
+    if report.get("status") != "VERIFIED" or out_path is None:
+        return None
+    git_sha = str(report.get("git_sha") or "").strip()
+    if len(git_sha) != 40:
+        return None
+    resolved_root = repo_root.resolve()
+    runs_root = (resolved_root / "harness" / "runs").resolve()
+    resolved_out = out_path.resolve()
+    try:
+        resolved_out.relative_to(runs_root)
+    except ValueError:
+        return None
+
+    run_dir = resolved_out.parent
+    if not (run_dir / "packet.md").is_file():
+        return None
+
+    # Find the newest VALID readiness*.json in run_dir.
+    readiness_candidates = sorted(
+        (p for p in run_dir.glob("readiness*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    readiness_data: dict[str, Any] | None = None
+    for cand in readiness_candidates:
+        try:
+            parsed = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("status") == "VALID":
+            readiness_data = parsed
+            break
+    if readiness_data is None:
+        return None
+
+    root_task_id = str(readiness_data.get("root_task_id") or readiness_data.get("task_id") or "").strip()
+    task_id = str(readiness_data.get("task_id") or root_task_id).strip()
+    packet_version = int(readiness_data.get("packet_version") or 1)
+    base_sha = str(readiness_data.get("base_sha") or "").strip()
+    budget_usd = float(readiness_data.get("budget_usd") or 6.0)
+    if not root_task_id:
+        return None
+
+    import importlib
+
+    try:
+        _task_runner = importlib.import_module("harness.scripts.task_runner")
+    except ImportError:
+        _task_runner = importlib.import_module("task_runner")
+
+    return _task_runner.sync_ledger_for_verified_g3(
+        root_task_id=root_task_id,
+        task_id=task_id,
+        packet_version=packet_version,
+        base_sha=base_sha,
+        candidate_sha=git_sha,
+        budget_usd=budget_usd,
+        repo_root=resolved_root,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Execute build-verifier checks for topstep-chart-app.")
     parser.add_argument("--root", type=Path, default=REPO_ROOT)
@@ -986,6 +1054,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if report["status"] == "VERIFIED":
+            try:
+                _sync_g3_ledger_if_applicable(
+                    report=report,
+                    out_path=args.out,
+                    repo_root=args.root,
+                )
+            except Exception as exc:
+                print(
+                    f"[build_verifier] WARNING: failed to sync G3 ledger.json: {exc}",
+                    file=sys.stderr,
+                )
 
     if args.json:
         print(json.dumps(report, indent=2))

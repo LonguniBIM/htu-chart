@@ -570,3 +570,182 @@ def test_select_harness_pytest_targets_scope_aware(tmp_path: Path) -> None:
         force_full=True,
     ) == ["harness/tests"]
 
+
+def test_g3_verified_auto_syncs_ledger_for_g4_and_g4_5_record_decision(
+    tmp_path: Path,
+) -> None:
+    """VERIFIED G3 under harness/runs/ auto-syncs ledger.json -> REVIEW_FROZEN_G4 for G4 and G4.5."""
+    import json
+
+    from harness.scripts import brief_gate, semantic_gate_g4, task_runner
+    from harness.tests.test_brief_gate import _init_git_repo, _render_packet
+
+    base_sha = _init_git_repo(tmp_path)
+    run_dir = tmp_path / "harness" / "runs" / "T-G3-G45-SYNC"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    packet_path = run_dir / "packet.md"
+    packet_path.write_text(
+        _render_packet(
+            base_sha,
+            root_task_id="T-G3-G45-SYNC",
+            task_id="T-G3-G45-SYNC",
+            packet_version="1",
+            budget_usd="5.50",
+        ),
+        encoding="utf-8",
+    )
+    readiness_path = run_dir / "readiness.json"
+    assert (
+        brief_gate.main(
+            [
+                "--packet",
+                str(packet_path),
+                "--repo-root",
+                str(tmp_path),
+                "--out",
+                str(readiness_path),
+            ]
+        )
+        == 0
+    )
+
+    cand_sha_1 = "a" * 40
+    cand_sha_2 = "b" * 40
+    ledger_path = run_dir / "ledger.json"
+
+    # 1) External --out or FAILED report must NOT create ledger.json.
+    assert (
+        build_verifier._sync_g3_ledger_if_applicable(
+            report={"status": "VERIFIED", "git_sha": cand_sha_1},
+            out_path=tmp_path / "external_verifier.json",
+            repo_root=tmp_path,
+        )
+        is None
+    )
+    assert (
+        build_verifier._sync_g3_ledger_if_applicable(
+            report={"status": "FAILED", "git_sha": cand_sha_1},
+            out_path=run_dir / "verifier.json",
+            repo_root=tmp_path,
+        )
+        is None
+    )
+    assert not ledger_path.exists()
+
+    # 2) VERIFIED report under harness/runs/ auto-creates ledger.json in REVIEW_FROZEN_G4.
+    synced = build_verifier._sync_g3_ledger_if_applicable(
+        report={"status": "VERIFIED", "git_sha": cand_sha_1},
+        out_path=run_dir / "verifier.json",
+        repo_root=tmp_path,
+    )
+    assert synced == ledger_path.resolve()
+    assert ledger_path.is_file()
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["root_task_id"] == "T-G3-G45-SYNC"
+    assert ledger["state"] == "REVIEW_FROZEN_G4"
+    assert ledger["candidate_sha"] == cand_sha_1
+    assert ledger["budget_limit_usd"] == 5.50
+
+    # 3) After G4 transitions ledger to ACTIVE_PEER_G1 (CHANGES_REQUESTED), G4.5 record-decision works.
+    ledger["state"] = "ACTIVE_PEER_G1"
+    ledger["g4_rounds_total"] = 1
+    ledger["g4_rounds_in_packet"] = 1
+    ledger["last_g4_candidate_sha"] = cand_sha_1
+    ledger["last_g4_status"] = "CHANGES_REQUESTED"
+    ledger_path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+
+    attempt_dir = run_dir / "attempts" / f"20261214T000000Z-1-{cand_sha_1[:12]}"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    review_path = attempt_dir / "consolidated-review.json"
+    review_path.write_text(
+        json.dumps(
+            {
+                "revision_sha": cand_sha_1,
+                "passes_completed": 2,
+                "independent_contexts": True,
+                "pass1_verdict": "CHANGES_REQUESTED",
+                "pass2_verdict": "APPROVED",
+                "review_gate_status": "CHANGES_REQUESTED",
+                "blocking_open_count": 1,
+                "consolidated_findings": [
+                    {
+                        "id": "P1-01",
+                        "severity": "high",
+                        "blocking": True,
+                        "status": "OPEN",
+                        "detected_by": ["pass1"],
+                        "category": "correctness",
+                        "file": "backend/app/domain.py",
+                        "line_start": 1,
+                        "line_end": 2,
+                        "title": "Sample blocking finding",
+                        "behavior_affected": "calc() returns wrong value",
+                        "trigger_condition": "calling calc()",
+                        "evidence": "domain.py:2",
+                    }
+                ],
+                "errors": [],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tracker_path = run_dir / "g4-tracker.json"
+    tracker_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "root_task_id": "T-G3-G45-SYNC",
+                "task_id": "T-G3-G45-SYNC",
+                "packet_version": 1,
+                "completed_attempts": {
+                    attempt_dir.resolve().as_posix(): {
+                        "candidate_sha": cand_sha_1,
+                        "status": "CHANGES_REQUESTED",
+                        "packet_version": 1,
+                        "packet_epoch": task_runner.extract_packet_epoch(packet_path),
+                    }
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_decision_path, rec = semantic_gate_g4.record_decision(
+        review_path=review_path,
+        ledger_path=ledger_path,
+        tracker_path=tracker_path,
+        readiness_path=readiness_path,
+        coordinator_decisions={"P1-01": "FIX_IN_PEER"},
+    )
+    assert out_decision_path.is_file()
+    assert rec["coordinator_decisions"]["P1-01"] == "FIX_IN_PEER"
+
+    # 4) Round 2 VERIFIED G3 advances ACTIVE_PEER_G1 -> REVIEW_FROZEN_G4 for cand_sha_2.
+    synced_r2 = build_verifier._sync_g3_ledger_if_applicable(
+        report={"status": "VERIFIED", "git_sha": cand_sha_2},
+        out_path=run_dir / "verifier_r2.json",
+        repo_root=tmp_path,
+    )
+    assert synced_r2 == ledger_path.resolve()
+    ledger_r2 = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger_r2["state"] == "REVIEW_FROZEN_G4"
+    assert ledger_r2["candidate_sha"] == cand_sha_2
+    assert ledger_r2["g4_rounds_total"] == 1
+
+    # 5) Halted states (e.g., PAUSED_BUDGET) must NEVER be overridden by G3 sync.
+    ledger_r2["state"] = "PAUSED_BUDGET"
+    ledger_path.write_text(json.dumps(ledger_r2, indent=2) + "\n", encoding="utf-8")
+    assert (
+        build_verifier._sync_g3_ledger_if_applicable(
+            report={"status": "VERIFIED", "git_sha": "c" * 40},
+            out_path=run_dir / "verifier_r3.json",
+            repo_root=tmp_path,
+        )
+        is None
+    )
+    assert json.loads(ledger_path.read_text(encoding="utf-8"))["state"] == "PAUSED_BUDGET"
+
+

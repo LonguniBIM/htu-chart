@@ -41,6 +41,7 @@ Use this skill when executing tasks from `topstep-chart-app/task.md` or fixing b
 7. **G3 — Hard Gate (`build-verifier`, `frozen-src`)**:
    - On `<candidate_sha>`, run:
      `python topstep-chart-app/harness/scripts/build_verifier.py --root topstep-chart-app --phase <N> --strict-clean --commit <candidate_sha> --out topstep-chart-app/harness/runs/<task-id>/verifier.json`
+   - On `VERIFIED` under `harness/runs/<task-id>/` (with `packet.md` and `VALID` `readiness*.json` present), `build_verifier.py` automatically creates/advances `harness/runs/<root_task_id>/ledger.json` to `REVIEW_FROZEN_G4` for `<candidate_sha>` so `G4` (`codex_room_review.py`) and `G4.5` (`semantic_gate_g4.py`) work automatically without manual `task_runner.py` setup.
    - If `FAILED`, send failures back to Peer (`REJECT_WITH_RATIONALE`) to fix and commit a new SHA.
 8. **G4 — 2-Pass Independent Review (`codex_room_review.py`) & G4.5 Shadow Observer (`OP-G4-REAL`)**:
    - Follow the `codex-room-review` skill on the exact same `<candidate_sha>` (token usage billed with dual-axis `usage_schema_version = 2` semantics into `ledger.json`).

@@ -1339,6 +1339,71 @@ def init_or_load_ledger(
         return ledger
 
 
+def sync_ledger_for_verified_g3(
+    *,
+    root_task_id: str,
+    task_id: str,
+    packet_version: int,
+    base_sha: str,
+    candidate_sha: str,
+    budget_usd: float = 6.0,
+    repo_root: Path | None = None,
+    policy_path: Path | None = None,
+) -> Path | None:
+    """Idempotently create or advance ledger.json to REVIEW_FROZEN_G4 after G3 VERIFIED.
+
+    Never overrides halted, paused, replan-blocked, or terminal ledger states, and
+    never silently bumps packet_version.
+    """
+    safe_root_id = _validate_safe_task_id(root_task_id, "root_task_id")
+    safe_task_id = _validate_safe_task_id(task_id or safe_root_id, "task_id")
+    resolved_root = (repo_root or REPO_ROOT).resolve()
+    ledger_path = default_ledger_path(safe_root_id, repo_root=resolved_root)
+
+    init_or_load_ledger(
+        ledger_path,
+        root_task_id=safe_root_id,
+        task_id=safe_task_id,
+        packet_version=int(packet_version),
+        base_sha=base_sha,
+        budget_usd=float(budget_usd),
+        repo_root=resolved_root,
+        policy_path=policy_path,
+    )
+
+    advanceable_states = {"INTAKE_G0", "ACTIVE_PEER_G1", "VERIFY_FROZEN_G3", "REVIEW_FROZEN_G4"}
+    with _ledger_lock(ledger_path):
+        ledger = load_ledger(
+            ledger_path,
+            expected_root_task_id=safe_root_id,
+            repo_root=resolved_root,
+            policy_path=policy_path,
+        )
+        if str(ledger.get("state") or "") not in advanceable_states:
+            return None
+        if int(ledger.get("packet_version") or 1) != int(packet_version):
+            return None
+        prev_state = str(ledger.get("state") or "")
+        prev_sha = ledger.get("candidate_sha")
+        if prev_state == "REVIEW_FROZEN_G4" and prev_sha == candidate_sha:
+            return ledger_path
+        ledger["task_id"] = safe_task_id
+        ledger["candidate_sha"] = candidate_sha
+        ledger["state"] = "REVIEW_FROZEN_G4"
+        _append_event(
+            ledger,
+            "G3_VERIFIED_LEDGER_SYNC",
+            {
+                "from_state": prev_state,
+                "to_state": "REVIEW_FROZEN_G4",
+                "candidate_sha": candidate_sha,
+                "packet_version": int(packet_version),
+            },
+        )
+        save_ledger(ledger_path, ledger)
+    return ledger_path
+
+
 def _append_event(
     ledger: dict[str, Any],
     kind: str,
