@@ -401,3 +401,52 @@ async def test_commit_paired_repair_600_spans_fast_and_reader_atomic(
     finally:
         sqlite.close()
 
+
+@pytest.mark.asyncio
+async def test_commit_paired_repair_extra_complete_coalesces_with_adjacent_higher_fence(
+    tmp_path: Path,
+) -> None:
+    """Contract: Committing extra_complete_spans adjacent to an existing COMPLETE interval
+    owned by a higher fence_seq succeeds and coalesces both spans into one COMPLETE row.
+
+    Defect caught: Post-mutation fence re-check saw coalesced COMPLETE [60, 180) carrying
+    max(1, 2)=2 > fence_seq=1 and erroneously rolled back a valid adjacent repair.
+    """
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata_adjacent_coalesce.db", coordinator=coord)
+    try:
+        key = StorageDatasetKey("topstepx", False, "CON.F.US.MYM.H27", "1m")
+        t0 = 1_770_000_000
+        fence_1 = await sqlite.begin_paired_repair(key, t0 + 60, t0 + 120)
+        fence_2 = await sqlite.begin_paired_repair(key, t0 + 120, t0 + 180)
+        assert fence_2 > fence_1
+
+        assert (
+            await sqlite.commit_paired_repair(
+                key,
+                t0 + 120,
+                t0 + 180,
+                fence_seq=fence_2,
+                parquet_write=None,
+                extra_complete_spans=[(t0 + 120, t0 + 180)],
+            )
+            is True
+        )
+
+        committed_1 = await sqlite.commit_paired_repair(
+            key,
+            t0 + 60,
+            t0 + 120,
+            fence_seq=fence_1,
+            parquet_write=None,
+            extra_complete_spans=[(t0 + 60, t0 + 120)],
+        )
+        assert committed_1 is True
+
+        rows = await sqlite.get_coverage_intervals(key)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows] == [
+            (t0 + 60, t0 + 180, "COMPLETE")
+        ]
+    finally:
+        sqlite.close()
+

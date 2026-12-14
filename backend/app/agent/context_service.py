@@ -5701,7 +5701,11 @@ class ChartContextService:
                         await asyncio.sleep(0.005)
                     continue
                 has_intrabar_mtf = any(
-                    rec.confirmation_timing == "intrabar" for rec in mtf_records
+                    rec.confirmation_timing == "intrabar"
+                    and rec.rule_spec is not None
+                    and isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule)
+                    and rec.rule_spec.detection_rule.show_mtf_table
+                    for rec in mtf_records
                 )
                 if eff_cursor is not None or not has_intrabar_mtf:
                     # F08: Replay and on_bar_close MTF never depend on live forming ticks.

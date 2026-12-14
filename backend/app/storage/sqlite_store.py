@@ -3475,6 +3475,7 @@ class SqliteStore:
         valid_complete_spans: Sequence[tuple[int, int]],
         fence_seq: int,
         eff_status: CoverageStatus,
+        check_fence: bool = True,
         commit_fence_guard: Callable[[], bool] | None,
         require_source_complete_key: StorageDatasetKey | None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None,
@@ -3482,13 +3483,14 @@ class SqliteStore:
         require_1m_full_cover: bool,
         forbid_source_complete_key: StorageDatasetKey | None,
     ) -> None:
-        superseded = self._highest_overlapping_fence_for_spans_locked(
-            conn, key, all_input_spans, fence_seq
-        )
-        if superseded is not None:
-            raise PairedRepairAbortedError(
-                f"Repair fence {fence_seq} superseded by {superseded} for {key}"
+        if check_fence:
+            superseded = self._highest_overlapping_fence_for_spans_locked(
+                conn, key, all_input_spans, fence_seq
             )
+            if superseded is not None:
+                raise PairedRepairAbortedError(
+                    f"Repair fence {fence_seq} superseded by {superseded} for {key}"
+                )
         if commit_fence_guard is not None and not commit_fence_guard():
             raise PairedRepairAbortedError(
                 f"Commit fence guard rejected coverage write for {key}"
@@ -3504,6 +3506,12 @@ class SqliteStore:
                     f"Source coverage {require_source_complete_key} is not "
                     f"verified COMPLETE over [{u_s}, {u_e})"
                 )
+        eff_req_src = (
+            require_source_complete_key if valid_complete_spans else None
+        )
+        eff_req_snap = (
+            require_source_snapshot if valid_complete_spans else None
+        )
         extra_guard_spans = _subtract_intervals_fast(
             all_input_spans, [(start_ts, end_ts)] if start_ts < end_ts else []
         )
@@ -3519,8 +3527,8 @@ class SqliteStore:
                 status=eff_status,
                 repair_fence_seq=None,
                 commit_fence_guard=None,
-                require_source_complete_key=None,
-                require_source_snapshot=require_source_snapshot if valid_complete_spans else None,
+                require_source_complete_key=eff_req_src,
+                require_source_snapshot=eff_req_snap,
                 require_1m_verified_ancient=require_1m_verified_ancient,
                 require_1m_full_cover=require_1m_full_cover,
                 forbid_source_complete_key=forbid_source_complete_key,
@@ -3604,6 +3612,7 @@ class SqliteStore:
                             valid_complete_spans=valid_complete_spans,
                             fence_seq=fence_seq,
                             eff_status=eff_status,
+                            check_fence=False,
                             commit_fence_guard=commit_fence_guard,
                             require_source_complete_key=require_source_complete_key,
                             require_source_snapshot=require_source_snapshot,
@@ -3827,6 +3836,7 @@ class SqliteStore:
                             valid_complete_spans=valid_complete_spans,
                             fence_seq=fence_seq,
                             eff_status=eff_status,
+                            check_fence=False,
                             commit_fence_guard=commit_fence_guard,
                             require_source_complete_key=require_source_complete_key,
                             require_source_snapshot=require_source_snapshot,

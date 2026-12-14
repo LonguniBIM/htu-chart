@@ -4880,7 +4880,12 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     c_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
     c_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
     await entered.wait()
-    await asyncio.sleep(0)
+    for _ in range(50):
+        if len(ctx._bt7h_eval_inflight) == 1 and (
+            next(iter(ctx._bt7h_eval_inflight.values())).waiters == 2
+        ):
+            break
+        await asyncio.sleep(0)
     c_1.cancel()
     with pytest.raises(asyncio.CancelledError):
         await c_1
@@ -4899,7 +4904,12 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     all_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
     all_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
     await entered.wait()
-    await asyncio.sleep(0)
+    for _ in range(50):
+        if len(ctx._bt7h_eval_inflight) == 1 and (
+            next(iter(ctx._bt7h_eval_inflight.values())).waiters == 2
+        ):
+            break
+        await asyncio.sleep(0)
     assert len(ctx._bt7h_eval_inflight) == 1
     shared_entry = next(iter(ctx._bt7h_eval_inflight.values()))
     all_1.cancel()
@@ -5525,6 +5535,98 @@ async def test_trend_magic_mtf_on_bar_close_skips_forming_snapshot_and_live_sour
             await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
             await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
             assert capture_calls == 0
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def test_trend_magic_mtf_ignores_intrabar_show_mtf_table_false_for_forming_rev(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: An intrabar TrendMagic indicator with show_mtf_table=False does not
+    activate forming_snapshot / forming_rev checks during get_mtf_table().
+
+    Defect caught: _compute_mtf_table_snapshot checking confirmation_timing=='intrabar'
+    without checking show_mtf_table, causing spurious forming_rev retries/503s for an
+    on_bar_close MTF table coexisting with a table-less intrabar TrendMagic indicator.
+    """
+    reopen_1801 = _ny_ts(2026, 12, 8, 18, 1)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: reopen_1801)
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            start_15m = _ny_ts(2026, 12, 7, 18, 0)
+            bars_15m = _build_session_bars_until(
+                start_15m, close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m[0].time,
+                close_1700,
+                status="COMPLETE",
+            )
+            ctx = app.state.chart_context_service
+            await _setup_live_tm_pane(
+                ctx,
+                cid=cid,
+                pane_tf="15m",
+                mtf_timeframes=["15m"],
+                indicator_id="tm-closed-table",
+                confirmation_timing="on_bar_close",
+            )
+            no_table_intrabar_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-intrabar-no-table",
+                "name": "TM Intrabar No Table",
+                "mode": "live_indicator",
+                "confirmation_timing": "intrabar",
+                "repaint_allowed": True,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 3,
+                    "atr_period": 3,
+                    "show_mtf_table": False,
+                },
+            }
+            v2 = await ctx.validate_indicator(tier="rule_spec", rule_spec=no_table_intrabar_spec)
+            p2 = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=no_table_intrabar_spec,
+                spec_digest=v2["spec_digest"],
+            )
+            await ctx.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=no_table_intrabar_spec,
+                spec_digest=v2["spec_digest"],
+                preview_token=p2["preview_token"],
+            )
+
+            rev_box = [1]
+            monkeypatch.setattr(ctx, "_forming_snapshot_provider", lambda *_a: ({}, rev_box[0]))
+            monkeypatch.setattr(ctx, "_forming_rev_provider", lambda *_a: rev_box[0])
+            orig_eval = ctx._evaluate_mtf_tables_only
+
+            async def _bump_during_eval(*args: Any, **kwargs: Any) -> Any:
+                rev_box[0] += 1
+                return await orig_eval(*args, **kwargs)
+
+            monkeypatch.setattr(ctx, "_evaluate_mtf_tables_only", _bump_during_eval)
+
+            mtf_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            row = mtf_resp["tables_by_indicator_id"]["tm-closed-table"][0]["rows"][0]
+            assert row["status"] == "ok"
+            assert row["is_forming"] is False
     finally:
         await tg_client.aclose()
         await upstream.aclose()
