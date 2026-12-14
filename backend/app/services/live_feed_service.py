@@ -6004,6 +6004,11 @@ class LiveFeedService:
                                 ]
                                 if healed_bars:
                                     _ensure_htf_gen()
+                                    commit_guard = self._make_write_fence_guard(
+                                        expected_gen=expected_gen,
+                                        c_state=c_state,
+                                        expected_contract_gen=expected_contract_gen,
+                                    )
                                     htf_fence = await self._await_shielded(
                                         self._sqlite.begin_paired_repair(
                                             key_htf, b_s, b_e
@@ -6019,6 +6024,7 @@ class LiveFeedService:
                                             parquet_write=lambda hb=healed_bars: _write_htf_closed(
                                                 _closed_htf=hb
                                             ),
+                                            commit_fence_guard=commit_guard,
                                         )
                                     )
                                     _ensure_htf_gen()
@@ -6032,6 +6038,11 @@ class LiveFeedService:
                                         recovered_any_closed = True
                             else:
                                 _ensure_htf_gen()
+                                commit_guard = self._make_write_fence_guard(
+                                    expected_gen=expected_gen,
+                                    c_state=c_state,
+                                    expected_contract_gen=expected_contract_gen,
+                                )
                                 htf_fence = await self._await_shielded(
                                     self._sqlite.begin_paired_repair(key_htf, b_s, b_e)
                                 )
@@ -6047,6 +6058,7 @@ class LiveFeedService:
                                         ),
                                         terminal_status="PROVIDER_GAP",
                                         provider_gap=True,
+                                        commit_fence_guard=commit_guard,
                                     )
                                 )
                                 _ensure_htf_gen()
@@ -6055,6 +6067,19 @@ class LiveFeedService:
                                     self._clear_healed_gap_buckets(
                                         c_state, htf, b_s, b_e
                                     )
+                                    existing_affected = c_state.affected_intervals.get(htf)
+                                    if existing_affected:
+                                        remaining_affected = set(
+                                            _subtract_spans(
+                                                sorted(existing_affected), [(b_s, b_e)]
+                                            )
+                                        )
+                                        if remaining_affected:
+                                            c_state.affected_intervals[htf] = (
+                                                remaining_affected
+                                            )
+                                        else:
+                                            c_state.affected_intervals.pop(htf, None)
                                     healed_case_b_spans.append((b_s, b_e))
                             continue
                         if (

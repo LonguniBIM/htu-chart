@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -131,9 +131,9 @@ async def test_non_managed_chart_tf_parquet_does_not_block_live_release(
     t_now = t_1905 + 10
 
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
-    sqlite = SqliteStore(tmp_path / "meta.db")
-    sqlite.initialize()
     coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
     parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
 
     key_mes_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
@@ -248,9 +248,9 @@ async def test_corrupted_htf_healed_from_complete_15m_despite_ancient_1m_pgap(
     key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
 
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
-    sqlite = SqliteStore(tmp_path / "meta.db")
-    sqlite.initialize()
     coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
     parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
 
     try:
@@ -329,25 +329,30 @@ async def test_corrupted_htf_healed_from_complete_15m_despite_ancient_1m_pgap(
             assert await sqlite.get_startup_pending_fences(key=key_45m) == []
             assert svc.get_status_snapshot()["feed_state"] == "LIVE"
 
-            # 2) Failure boundary: stale generation abort during 45m paired repair leaves CORRUPTED.
+            # 2) Failure boundary: generation bump AFTER Parquet upsert completes but BEFORE SQLite
+            #    commit in commit_paired_repair must still leave CORRUPTED intact (P1-01/P2-01).
             await sqlite.commit_quarantine_rule_a(key_45m, t_1800, t_1845, quarantined_count=1)
             await sqlite.add_startup_pending_fences(key_45m, [(0, t_1845, "unknown_floor")])
             orig_upsert = parquet.upsert_bars
-            aborted_once = False
+            bumped_post_parquet = False
 
-            async def _abort_on_45m(k: StorageDatasetKey, *args: Any, **kwargs: Any) -> Any:
-                nonlocal aborted_once
-                if k == key_45m and not aborted_once:
-                    aborted_once = True
+            async def _bump_after_45m_upsert(
+                k: StorageDatasetKey, *args: Any, **kwargs: Any
+            ) -> Any:
+                nonlocal bumped_post_parquet
+                res = await orig_upsert(k, *args, **kwargs)
+                if k == key_45m and not bumped_post_parquet:
+                    bumped_post_parquet = True
                     svc._generation += 1
                     svc._contracts[CID_MES].generation += 1
-                return await orig_upsert(k, *args, **kwargs)
+                return res
 
-            monkeypatch.setattr(parquet, "upsert_bars", _abort_on_45m)
+            monkeypatch.setattr(parquet, "upsert_bars", _bump_after_45m_upsert)
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
-            assert aborted_once is True
+            assert bumped_post_parquet is True
             cov_aborted = await sqlite.get_coverage_intervals(key_45m)
             assert any(r.status == "CORRUPTED" for r in cov_aborted)
+            assert svc.get_status_snapshot()["feed_state"] != "LIVE"
     finally:
         sqlite.close()
 
@@ -375,9 +380,9 @@ async def test_corrupted_htf_transitions_to_pgap_on_verified_ancient_1m_pgap(
     key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
 
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
-    sqlite = SqliteStore(tmp_path / "meta.db")
-    sqlite.initialize()
     coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
     parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
 
     try:
@@ -422,7 +427,12 @@ async def test_corrupted_htf_transitions_to_pgap_on_verified_ancient_1m_pgap(
             await svc.set_active_contracts([CID_MES], live_mode=False)
             await svc.run_startup_integrity_barrier(now_utc=t_now)
 
-            # 1) Primary Case B contract: stale bar deleted, CORRUPTED -> PROVIDER_GAP, LIVE!
+            # 1) Primary Case B contract: also include the 45m bucket in c_state.affected_intervals
+            #    (ending 5m before closed_1m_horizon while 1m gap is >15m old) -> stale bar deleted,
+            #    CORRUPTED -> PROVIDER_GAP, affected_intervals retired, and LIVE in the same cycle!
+            svc._contracts[CID_MES].affected_intervals.setdefault("45m", set()).add(
+                (t_1800, t_1845)
+            )
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
 
             cov_45m = await sqlite.get_coverage_intervals(key_45m)
@@ -434,9 +444,10 @@ async def test_corrupted_htf_transitions_to_pgap_on_verified_ancient_1m_pgap(
             assert await parquet.read_bars(key_45m, start_ts=t_1800, end_ts=t_1845 - 1) == []
             remaining_fences = await sqlite.get_startup_pending_fences(key=key_45m)
             assert not remaining_fences
+            assert not svc._contracts[CID_MES].affected_intervals.get("45m")
             assert svc.get_status_snapshot()["feed_state"] == "LIVE"
 
-            # 2) Failure boundary: if Parquet delete fails, CORRUPTED must stay intact & DEGRADED!
+            # 2) Failure boundary A: if Parquet delete fails, CORRUPTED stays intact & DEGRADED!
             await parquet.upsert_bars(
                 key_45m,
                 [OHLCVBar(t_1800, 8888.0, 8889.0, 8887.0, 8888.5, 3.0, is_closed=True)],
@@ -461,6 +472,26 @@ async def test_corrupted_htf_transitions_to_pgap_on_verified_ancient_1m_pgap(
             cov_after_fail = await sqlite.get_coverage_intervals(key_45m)
             assert any(r.status == "CORRUPTED" for r in cov_after_fail)
             assert svc.get_status_snapshot()["feed_state"] == "DEGRADED"
+
+            # 3) Failure boundary B: generation bump AFTER Parquet delete completes but BEFORE
+            #    SQLite commit_paired_repair commits must leave CORRUPTED intact (P1-01/P2-01).
+            bumped_post_del = False
+
+            async def _bump_after_45m_del(k: StorageDatasetKey, *args: Any, **kwargs: Any) -> Any:
+                nonlocal bumped_post_del
+                res = await orig_del(k, *args, **kwargs)
+                if k == key_45m and not bumped_post_del:
+                    bumped_post_del = True
+                    svc._generation += 1
+                    svc._contracts[CID_MES].generation += 1
+                return res
+
+            monkeypatch.setattr(parquet, "delete_bars_in_ranges", _bump_after_45m_del)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert bumped_post_del is True
+            cov_after_bump = await sqlite.get_coverage_intervals(key_45m)
+            assert any(r.status == "CORRUPTED" for r in cov_after_bump)
+            assert svc.get_status_snapshot()["feed_state"] != "LIVE"
     finally:
         sqlite.close()
 
@@ -487,9 +518,9 @@ async def test_corrupted_htf_preserved_when_1m_pgap_is_recent_or_truncated(
 
     # Case 1: Recent 1m PROVIDER_GAP [18:40, 18:42) at eff_now = 18:50:10 (end_ts > 18:35).
     s1 = Settings(data_dir=tmp_path / "d1", signalr_enabled=True)
-    db1 = SqliteStore(tmp_path / "m1.db")
-    db1.initialize()
     c1 = _StoragePublicationCoordinator()
+    db1 = SqliteStore(tmp_path / "m1.db", coordinator=c1)
+    db1.initialize()
     pq1 = ParquetStore(s1.data_dir, sqlite_store=db1, coordinator=c1)
     try:
         t_now1 = t_1850 + 10
@@ -526,9 +557,9 @@ async def test_corrupted_htf_preserved_when_1m_pgap_is_recent_or_truncated(
 
     # Case 2: Ancient 1m gap [18:05, 18:07) at eff_now = 19:00:10, but truncated=True.
     s2 = Settings(data_dir=tmp_path / "d2", signalr_enabled=True)
-    db2 = SqliteStore(tmp_path / "m2.db")
-    db2.initialize()
     c2 = _StoragePublicationCoordinator()
+    db2 = SqliteStore(tmp_path / "m2.db", coordinator=c2)
+    db2.initialize()
     pq2 = ParquetStore(s2.data_dir, sqlite_store=db2, coordinator=c2)
     try:
         t_now2 = t_1900 + 10
@@ -595,74 +626,59 @@ async def parquet_seed_recent_or_truncated(
 async def test_coverage_fence_log_pruning_preserves_monotonic_max_seq_and_active_repairs(
     tmp_path: Path,
 ) -> None:
-    """Contract: SqliteStore.prune_coverage_fence_log deletes old superseded COMPLETE rows under
-    self._lock in a single transaction while strictly preserving active REPAIR_IN_PROGRESS rows
-    and the global MAX(fence_seq) row so fence_seq remains monotonic across restarts.
+    """Contract: SqliteStore.initialize() and prune_coverage_fence_log delete old superseded
+    rows (including completed REPAIR_IN_PROGRESS rows) under self._lock in a single transaction
+    (using SAVEPOINT inside open outer transactions) while strictly preserving active
+    un-terminated REPAIR_IN_PROGRESS rows and the global MAX(fence_seq) row across restarts.
 
-    Defect caught: Unbounded coverage_fence_log bloat and missing retention pruning method.
+    Defect caught: Unbounded coverage_fence_log bloat, orphaned completed REPAIR_IN_PROGRESS
+    rows, missing retention pruning on initialize(), and partial delete in outer transactions.
     """
     db_path = tmp_path / "fence_prune.db"
-    sqlite = SqliteStore(db_path)
+    coord1 = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(db_path, coordinator=coord1)
     sqlite.initialize()
     key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
-    now_ts = _et_ts(2026, 11, 10, 20, 0, 0)
+    now_ts = int(datetime.now(UTC).timestamp())
     old_ts = now_ts - (3 * 86_400)
     recent_ts = now_ts - 60
 
     try:
-        # 1) Seed 1,000 old COMPLETE rows (fence_seq 1..1000), 10 recent COMPLETE rows
-        #    (1001..1010), an active REPAIR_IN_PROGRESS row via begin_paired_repair (1011),
-        #    and an old COMPLETE row holding the global MAX(fence_seq)=5000.
+        # 1) Execute real completed begin_paired_repair + commit_paired_repair pairs (each creates
+        #    a REPAIR_IN_PROGRESS row AND a terminal COMPLETE row with the same fence_seq), plus
+        #    one active un-terminated begin_paired_repair, and backdate old completed pairs > 24h.
+        completed_old_seqs: list[int] = []
+        for idx in range(5):
+            span_s = 10_000 + idx * 900
+            seq = await sqlite.begin_paired_repair(key_15m, span_s, span_s + 900)
+            ok = await sqlite.commit_paired_repair(
+                key_15m, span_s, span_s + 900, fence_seq=seq, parquet_write=None
+            )
+            assert ok is True
+            completed_old_seqs.append(seq)
+
+        active_seq = await sqlite.begin_paired_repair(key_15m, 20_000, 20_900)
+
+        recent_seq = await sqlite.begin_paired_repair(key_15m, 30_000, 30_900)
+        assert (
+            await sqlite.commit_paired_repair(
+                key_15m, 30_000, 30_900, fence_seq=recent_seq, parquet_write=None
+            )
+            is True
+        )
+
+        # Backdate the 5 old completed pairs and also backdate the active un-terminated repair,
+        # plus add an old COMPLETE row holding global MAX(fence_seq)=9999.
         with sqlite._lock:
             conn = sqlite._ensure_conn_locked()
             conn.executemany(
-                """
-                INSERT INTO coverage_fence_log (
-                    provider, live_mode, contract_id, timeframe,
-                    start_ts, end_ts, fence_seq, status, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    ("topstepx", 0, CID_MES, "15m", 1000 + i, 1900 + i, i, "COMPLETE", old_ts)
-                    for i in range(1, 1001)
-                ]
-                + [
-                    (
-                        "topstepx",
-                        0,
-                        CID_MES,
-                        "15m",
-                        5000 + i,
-                        5900 + i,
-                        1000 + i,
-                        "COMPLETE",
-                        recent_ts,
-                    )
-                    for i in range(1, 11)
-                ]
-                + [("topstepx", 0, CID_MES, "15m", 9000, 9900, 5000, "COMPLETE", old_ts)],
+                "UPDATE coverage_fence_log SET created_at_utc = ? WHERE fence_seq = ?",
+                [(old_ts, seq) for seq in completed_old_seqs],
             )
-            conn.commit()
-            sqlite._seed_fence_seq_locked(conn)
-
-        active_seq = await sqlite.begin_paired_repair(key_15m, 12000, 12900)
-        assert active_seq > 5000
-
-        # Also add a second REPAIR_IN_PROGRESS row with a smaller fence_seq & old timestamp to prove
-        # active REPAIR_IN_PROGRESS rows are never deleted regardless of age or fence_seq.
-        with sqlite._lock:
-            conn = sqlite._ensure_conn_locked()
             conn.execute(
-                """
-                INSERT INTO coverage_fence_log (
-                    provider, live_mode, contract_id, timeframe,
-                    start_ts, end_ts, fence_seq, status, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'REPAIR_IN_PROGRESS', ?)
-                """,
-                ("topstepx", 0, CID_MES, "15m", 13000, 13900, 42, old_ts),
+                "UPDATE coverage_fence_log SET created_at_utc = ? WHERE fence_seq = ?",
+                (old_ts, active_seq),
             )
-            # And force global MAX(fence_seq) to be an old COMPLETE row (9999) to test retention
-            # of the global MAX row even when it is older than retention_sec.
             conn.execute(
                 """
                 INSERT INTO coverage_fence_log (
@@ -670,66 +686,104 @@ async def test_coverage_fence_log_pruning_preserves_monotonic_max_seq_and_active
                     start_ts, end_ts, fence_seq, status, created_at_utc
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPLETE', ?)
                 """,
-                ("topstepx", 0, CID_MES, "15m", 14000, 14900, 9999, old_ts),
+                ("topstepx", 0, CID_MES, "15m", 40_000, 40_900, 9999, old_ts),
             )
             conn.commit()
+    finally:
+        sqlite.close()
 
-        deleted = await sqlite.prune_coverage_fence_log(
-            retention_sec=86_400,
-            max_rows=500,
-            now_utc=now_ts,
-        )
-        assert deleted >= 1000
-
-        with sqlite._lock:
-            conn = sqlite._ensure_conn_locked()
-            total_rows = int(conn.execute("SELECT COUNT(*) FROM coverage_fence_log").fetchone()[0])
-            max_seq_row = conn.execute(
-                "SELECT COALESCE(MAX(fence_seq), 0) FROM coverage_fence_log"
-            ).fetchone()
-            max_seq = int(max_seq_row[0])
-            in_prog_seqs = {
+    # 2) Reopen & initialize(): automatic pruning removes old completed COMPLETE AND old completed
+    #    REPAIR_IN_PROGRESS rows, while preserving the active un-terminated REPAIR_IN_PROGRESS
+    #    row, recent rows, and the global MAX(fence_seq)=9999 row!
+    coord2 = _StoragePublicationCoordinator()
+    sqlite2 = SqliteStore(db_path, coordinator=coord2)
+    sqlite2.initialize()
+    try:
+        with sqlite2._lock:
+            conn = sqlite2._ensure_conn_locked()
+            total_after_init = int(
+                conn.execute("SELECT COUNT(*) FROM coverage_fence_log").fetchone()[0]
+            )
+            in_prog_seqs = [
                 int(r[0])
                 for r in conn.execute(
                     "SELECT fence_seq FROM coverage_fence_log WHERE status = 'REPAIR_IN_PROGRESS'"
                 ).fetchall()
-            }
-        assert total_rows < 50
-        assert max_seq == 9999
-        assert {42, active_seq}.issubset(in_prog_seqs)
+            ]
+            max_seq_row = conn.execute(
+                "SELECT COALESCE(MAX(fence_seq), 0) FROM coverage_fence_log"
+            ).fetchone()
+            max_seq = int(max_seq_row[0])
 
-        # Verify rollback on SQLite error inside the single pruning transaction: zero rows lost.
-        with sqlite._lock:
-            conn = sqlite._ensure_conn_locked()
+        # Only: active_seq (REPAIR_IN_PROGRESS), recent_seq (REPAIR_IN_PROGRESS + COMPLETE),
+        # and global MAX row (9999) should remain -> 4 rows total (the 10 old rows pruned!).
+        assert total_after_init == 4
+        assert active_seq in in_prog_seqs
+        assert not any(s in in_prog_seqs for s in completed_old_seqs)
+        assert max_seq == 9999
+
+        next_seq = await sqlite2.begin_paired_repair(key_15m, 50_000, 50_900)
+        assert next_seq > 9999
+
+        # 3) Test SAVEPOINT atomicity inside an ALREADY-OPEN outer transaction when a trigger
+        #    fails ONLY the 2nd DELETE (cap delete), rolling back the 1st DELETE (age delete)
+        #    without losing the outer transaction's earlier insert or any existing row!
+        with sqlite2._lock:
+            conn = sqlite2._ensure_conn_locked()
+            conn.executemany(
+                """
+                INSERT INTO coverage_fence_log (
+                    provider, live_mode, contract_id, timeframe,
+                    start_ts, end_ts, fence_seq, status, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPLETE', ?)
+                """,
+                [
+                    ("topstepx", 0, CID_MES, "15m", 60_000 + i, 60_900 + i, 100 + i, old_ts)
+                    for i in range(10)
+                ]
+                + [
+                    ("topstepx", 0, CID_MES, "15m", 70_000 + i, 70_900 + i, 200 + i, recent_ts)
+                    for i in range(5)
+                ],
+            )
+            conn.commit()
             before_count = int(
                 conn.execute("SELECT COUNT(*) FROM coverage_fence_log").fetchone()[0]
             )
             conn.execute(
                 """
-                CREATE TEMP TRIGGER abort_fence_delete
+                CREATE TEMP TRIGGER abort_only_second_delete
                 BEFORE DELETE ON coverage_fence_log
+                WHEN OLD.fence_seq >= 200
                 BEGIN
-                    SELECT RAISE(ABORT, 'forced sqlite failure');
+                    SELECT RAISE(ABORT, 'forced cap delete failure');
                 END;
                 """
             )
             conn.commit()
-        with pytest.raises(sqlite3.DatabaseError, match="forced sqlite failure"):
-            sqlite.prune_coverage_fence_log_sync(retention_sec=0, max_rows=1, now_utc=now_ts + 100)
-        with sqlite._lock:
-            conn = sqlite._ensure_conn_locked()
-            conn.execute("DROP TRIGGER IF EXISTS abort_fence_delete")
-            conn.commit()
-            after_count = int(conn.execute("SELECT COUNT(*) FROM coverage_fence_log").fetchone()[0])
-        assert after_count == before_count
-    finally:
-        sqlite.close()
 
-    # Reopen and initialize() -> monotonic MAX(fence_seq) preserved, next fence_seq > 9999.
-    sqlite2 = SqliteStore(db_path)
-    sqlite2.initialize()
-    try:
-        next_seq = await sqlite2.begin_paired_repair(key_15m, 15000, 15900)
-        assert next_seq > 9999
+            # Start an explicit outer transaction with a sentinel row BEFORE calling prune!
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO coverage_fence_log (
+                    provider, live_mode, contract_id, timeframe,
+                    start_ts, end_ts, fence_seq, status, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPLETE', ?)
+                """,
+                ("topstepx", 0, CID_MES, "15m", 80_000, 80_900, 12345, recent_ts),
+            )
+            with pytest.raises(sqlite3.DatabaseError, match="forced cap delete failure"):
+                sqlite2.prune_coverage_fence_log_sync(
+                    retention_sec=86_400, max_rows=1, now_utc=now_ts
+                )
+            # Outer transaction must still be intact and commit the sentinel row + ALL old rows!
+            conn.commit()
+            conn.execute("DROP TRIGGER IF EXISTS abort_only_second_delete")
+            conn.commit()
+            after_count = int(
+                conn.execute("SELECT COUNT(*) FROM coverage_fence_log").fetchone()[0]
+            )
+        assert after_count == before_count + 1
     finally:
         sqlite2.close()

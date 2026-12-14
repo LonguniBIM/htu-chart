@@ -663,8 +663,9 @@ class SqliteStore:
     ) -> int:
         """Prune old superseded coverage_fence_log rows in one transaction.
 
-        Strictly preserves active REPAIR_IN_PROGRESS rows and the global MAX(fence_seq)
-        row so fence sequence numbers remain monotonic across restarts.
+        Strictly preserves truly active (un-terminated) REPAIR_IN_PROGRESS rows
+        and the global MAX(fence_seq) row so fence sequence numbers remain
+        monotonic across restarts.
         """
         eff_now = self._now_utc() if now_utc is None else int(now_utc)
         eff_retention = max(0, int(retention_sec))
@@ -673,10 +674,14 @@ class SqliteStore:
         with self._lock:
             conn = self._ensure_conn_locked()
             started_tx = False
+            use_savepoint = False
             try:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
                     started_tx = True
+                else:
+                    conn.execute("SAVEPOINT prune_coverage_fence_log")
+                    use_savepoint = True
                 max_row = conn.execute(
                     """
                     SELECT id
@@ -688,6 +693,8 @@ class SqliteStore:
                 if max_row is None:
                     if started_tx and conn.in_transaction:
                         conn.rollback()
+                    elif use_savepoint and conn.in_transaction:
+                        conn.execute("RELEASE SAVEPOINT prune_coverage_fence_log")
                     return 0
                 max_row_id = int(max_row["id"])
                 total_deleted = 0
@@ -695,7 +702,19 @@ class SqliteStore:
                     """
                     DELETE FROM coverage_fence_log
                     WHERE id != ?
-                      AND status != 'REPAIR_IN_PROGRESS'
+                      AND NOT (
+                          status = 'REPAIR_IN_PROGRESS'
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM coverage_fence_log AS term
+                              WHERE term.provider = coverage_fence_log.provider
+                                AND term.live_mode = coverage_fence_log.live_mode
+                                AND term.contract_id = coverage_fence_log.contract_id
+                                AND term.timeframe = coverage_fence_log.timeframe
+                                AND term.fence_seq = coverage_fence_log.fence_seq
+                                AND term.status != 'REPAIR_IN_PROGRESS'
+                          )
+                      )
                       AND created_at_utc < ?
                     """,
                     (max_row_id, cutoff_ts),
@@ -705,7 +724,19 @@ class SqliteStore:
                     """
                     DELETE FROM coverage_fence_log
                     WHERE id != ?
-                      AND status != 'REPAIR_IN_PROGRESS'
+                      AND NOT (
+                          status = 'REPAIR_IN_PROGRESS'
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM coverage_fence_log AS term
+                              WHERE term.provider = coverage_fence_log.provider
+                                AND term.live_mode = coverage_fence_log.live_mode
+                                AND term.contract_id = coverage_fence_log.contract_id
+                                AND term.timeframe = coverage_fence_log.timeframe
+                                AND term.fence_seq = coverage_fence_log.fence_seq
+                                AND term.status != 'REPAIR_IN_PROGRESS'
+                          )
+                      )
                       AND id NOT IN (
                           SELECT id
                           FROM coverage_fence_log
@@ -718,10 +749,17 @@ class SqliteStore:
                 total_deleted += max(0, int(cur_cap.rowcount))
                 if started_tx:
                     conn.commit()
+                elif use_savepoint:
+                    conn.execute("RELEASE SAVEPOINT prune_coverage_fence_log")
                 return total_deleted
             except BaseException:
                 if started_tx and conn.in_transaction:
                     conn.rollback()
+                elif use_savepoint and conn.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK TO SAVEPOINT prune_coverage_fence_log")
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("RELEASE SAVEPOINT prune_coverage_fence_log")
                 raise
 
     async def prune_coverage_fence_log(
@@ -1769,6 +1807,7 @@ class SqliteStore:
         repair_reason: str = "",
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -1791,6 +1830,7 @@ class SqliteStore:
                 repair_reason=repair_reason,
                 repair_fence_seq=repair_fence_seq,
                 clear_provider_gaps=clear_provider_gaps,
+                commit_fence_guard=commit_fence_guard,
             )
 
     def _record_coverage_sync_body(
@@ -1810,6 +1850,7 @@ class SqliteStore:
         repair_reason: str = "",
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
@@ -1827,6 +1868,7 @@ class SqliteStore:
         key_params = self._key_params(key)
         use_immediate = (
             repair_fence_seq is not None
+            or commit_fence_guard is not None
             or (
                 status != "COMPLETE"
                 and start_ts < end_ts
@@ -1856,6 +1898,13 @@ class SqliteStore:
                             raise PairedRepairAbortedError(
                                 f"Repair fence {repair_fence_seq} superseded by {max_seq} for {key}"
                             )
+
+                    if commit_fence_guard is not None and not commit_fence_guard():
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        raise PairedRepairAbortedError(
+                            f"Commit fence guard rejected coverage write for {key}"
+                        )
 
                     rows = conn.execute(
                         """
@@ -2131,6 +2180,7 @@ class SqliteStore:
         repair_reason: str = "",
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
+        commit_fence_guard: Callable[[], bool] | None = None,
         _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
@@ -2157,6 +2207,7 @@ class SqliteStore:
             repair_reason=repair_reason,
             repair_fence_seq=repair_fence_seq,
             clear_provider_gaps=clear_provider_gaps,
+            commit_fence_guard=commit_fence_guard,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -2698,6 +2749,7 @@ class SqliteStore:
         partial_complete_start: int | None = None,
         extra_complete_spans: Sequence[tuple[int, int]] | None = None,
         extra_gap_spans: Sequence[tuple[int, int]] | None = None,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
         quality_lock = (
@@ -2715,6 +2767,8 @@ class SqliteStore:
                 op_default_class=PriorityClass.P0,
             )
             if max_seq > fence_seq:
+                return False
+            if commit_fence_guard is not None and not commit_fence_guard():
                 return False
             if parquet_write is not None:
                 def _repair_fence_guard() -> bool:
@@ -2738,6 +2792,8 @@ class SqliteStore:
                 hook_res = post_parquet_hook()
                 if asyncio.iscoroutine(hook_res) or isinstance(hook_res, asyncio.Future):
                     await hook_res
+            if commit_fence_guard is not None and not commit_fence_guard():
+                return False
             try:
                 if extra_complete_spans is not None or extra_gap_spans is not None:
                     for g_s, g_e in extra_gap_spans or ():
@@ -2751,6 +2807,7 @@ class SqliteStore:
                             repair_reason="paired_repair_gap",
                             repair_fence_seq=fence_seq,
                             clear_provider_gaps=clear_provider_gaps,
+                            commit_fence_guard=commit_fence_guard,
                             _quality_lock_held=True,
                         )
                     for c_s, c_e in extra_complete_spans or ():
@@ -2764,6 +2821,7 @@ class SqliteStore:
                             repair_reason="paired_repair_complete",
                             repair_fence_seq=fence_seq,
                             clear_provider_gaps=clear_provider_gaps,
+                            commit_fence_guard=commit_fence_guard,
                             _quality_lock_held=True,
                         )
                     return True
@@ -2778,6 +2836,7 @@ class SqliteStore:
                         repair_reason="paired_repair_truncated",
                         repair_fence_seq=fence_seq,
                         clear_provider_gaps=clear_provider_gaps,
+                        commit_fence_guard=commit_fence_guard,
                         _quality_lock_held=True,
                     )
                     await self.record_coverage(
@@ -2790,6 +2849,7 @@ class SqliteStore:
                         repair_reason="paired_repair_complete",
                         repair_fence_seq=fence_seq,
                         clear_provider_gaps=clear_provider_gaps,
+                        commit_fence_guard=commit_fence_guard,
                         _quality_lock_held=True,
                     )
                     return True
@@ -2809,6 +2869,7 @@ class SqliteStore:
                     ),
                     repair_fence_seq=fence_seq,
                     clear_provider_gaps=clear_provider_gaps,
+                    commit_fence_guard=commit_fence_guard,
                     _quality_lock_held=True,
                 )
             except PairedRepairAbortedError:
