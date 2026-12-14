@@ -5822,9 +5822,10 @@ class LiveFeedService:
                 ranges_to_del: Sequence[tuple[int, int]],
                 *,
                 _key_htf: StorageDatasetKey = key_htf,
-            ) -> None:
+                extra_guard: Callable[[], bool] | None = None,
+            ) -> bool:
                 if not ranges_to_del:
-                    return
+                    return True
                 _ensure_htf_gen()
                 htf_del_guard = self._make_write_fence_guard(
                     expected_gen=expected_gen,
@@ -5838,14 +5839,18 @@ class LiveFeedService:
                 )
                 htf_del_fenced = False
                 outer_fenced = False
+                extra_fenced = False
 
                 def _htf_del_fence_guard() -> bool:
-                    nonlocal htf_del_fenced, outer_fenced
+                    nonlocal htf_del_fenced, outer_fenced, extra_fenced
                     if outer_guard is not None and not outer_guard():
                         outer_fenced = True
                         return False
                     if not htf_del_guard():
                         htf_del_fenced = True
+                        return False
+                    if extra_guard is not None and not extra_guard():
+                        extra_fenced = True
                         return False
                     return True
 
@@ -5864,8 +5869,11 @@ class LiveFeedService:
                 if htf_del_fenced or not htf_del_guard():
                     raise _StaleGenerationAbort
                 if outer_fenced or (outer_guard is not None and not outer_guard()):
-                    return
+                    return False
+                if extra_fenced or (extra_guard is not None and not extra_guard()):
+                    return False
                 _ensure_htf_gen()
+                return True
 
             if closed_htf:
                 recovered_any_closed = True
@@ -5944,33 +5952,13 @@ class LiveFeedService:
                             ts < b_e and te > b_s for ts, te in truncated_htf
                         )
                         if overlaps_corrupted and not overlaps_truncated:
-                            has_pre_missing_1m = False
-                            if b_s < min_htf_start and closed_1m_end > b_s:
-                                pre_missing = await self._sqlite.compute_missing_ranges(
-                                    key_1m,
-                                    b_s,
-                                    min(b_e, min_htf_start, closed_1m_end),
-                                )
-                                _ensure_htf_gen()
-                                has_pre_missing_1m = bool(
-                                    _subtract_spans(
-                                        pre_missing, effective_non_blocking_1m_spans
-                                    )
-                                )
-                            bucket_1m_safe = (
-                                not any(s < b_e and e > b_s for s, e in defective_1m)
-                                and not any(
-                                    s < b_e and e > b_s for s, e in blocking_pgap_1m
-                                )
-                                and not any(
-                                    s < b_e and e > b_s for s, e in unexcused_missing
-                                )
-                                and not has_pre_missing_1m
-                                and any(
+                            if (
+                                any(s < b_e and e > b_s for s, e in defective_1m)
+                                or any(s < b_e and e > b_s for s, e in blocking_pgap_1m)
+                                or not any(
                                     s < b_e and e > b_s for s, e in verified_ancient_pgap_1m
                                 )
-                            )
-                            if not bucket_1m_safe:
+                            ):
                                 continue
                             if (
                                 is_15m_aligned
@@ -5997,6 +5985,33 @@ class LiveFeedService:
                                     horizon_close_utc=b_e,
                                     defective_ranges=defective_15m,
                                 )
+                                source_15m_valid = True
+                                for src_bar in clean_15m_bucket:
+                                    _, src_end = bucket_bounds(
+                                        src_bar.time,
+                                        "15m",
+                                        root_symbol=c_state.root_symbol,
+                                    )
+                                    if src_end <= b_s or src_bar.time >= b_e:
+                                        continue
+                                    val_15m = validate_ohlcv_bar(
+                                        {
+                                            "time": src_bar.time,
+                                            "open": src_bar.open,
+                                            "high": src_bar.high,
+                                            "low": src_bar.low,
+                                            "close": src_bar.close,
+                                            "volume": src_bar.volume,
+                                            "is_closed": src_bar.is_closed,
+                                        },
+                                        is_closed=True,
+                                        now_utc=eff_now,
+                                    )
+                                    if not val_15m.is_valid or val_15m.bar is None:
+                                        source_15m_valid = False
+                                        break
+                                if not source_15m_valid:
+                                    continue
                                 resampled_bucket = resample_complete_buckets(
                                     clean_15m_bucket,
                                     source_tf="15m",
@@ -6025,6 +6040,7 @@ class LiveFeedService:
                                                 key_1m,
                                                 recent_cutoff_1m,
                                             ),
+                                            require_1m_full_cover=False,
                                         )
                                     )
                                     _ensure_htf_gen()
@@ -6050,6 +6066,7 @@ class LiveFeedService:
                                                 key_1m,
                                                 recent_cutoff_1m,
                                             ),
+                                            require_1m_full_cover=False,
                                         )
                                     )
                                     _ensure_htf_gen()
@@ -6064,6 +6081,24 @@ class LiveFeedService:
                                         healed_case_a_bars.extend(healed_bars)
                                         recovered_any_closed = True
                             else:
+                                has_pre_missing_1m = False
+                                if b_s < min_htf_start and closed_1m_end > b_s:
+                                    pre_missing = await self._sqlite.compute_missing_ranges(
+                                        key_1m,
+                                        b_s,
+                                        min(b_e, min_htf_start, closed_1m_end),
+                                    )
+                                    _ensure_htf_gen()
+                                    has_pre_missing_1m = bool(
+                                        _subtract_spans(
+                                            pre_missing, effective_non_blocking_1m_spans
+                                        )
+                                    )
+                                if (
+                                    has_pre_missing_1m
+                                    or any(s < b_e and e > b_s for s, e in unexcused_missing)
+                                ):
+                                    continue
                                 _ensure_htf_gen()
                                 commit_guard = self._make_write_fence_guard(
                                     expected_gen=expected_gen,
@@ -6352,8 +6387,22 @@ class LiveFeedService:
                 raw_qualified_pgap_htf,
                 [*defective_htf, *complete_htf_post],
             )
-            if qualified_pgap_htf:
-                await _delete_htf_ranges(qualified_pgap_htf)
+            remaining_pgap_htf = _subtract_spans(
+                qualified_pgap_htf,
+                healed_case_b_spans,
+            )
+            deleted_remaining_pgap_htf: list[tuple[int, int]] = []
+            for g_s, g_e in remaining_pgap_htf:
+                if await _delete_htf_ranges(
+                    [(g_s, g_e)],
+                    extra_guard=lambda gs=g_s, ge=g_e, k=key_htf: (
+                        self._sqlite.is_span_provider_gap_only_sync(k, gs, ge)
+                    ),
+                ):
+                    deleted_remaining_pgap_htf.append((g_s, g_e))
+            verified_pgap_for_journal = _coalesce_spans(
+                [*healed_case_b_spans, *deleted_remaining_pgap_htf]
+            )
             in_window_complete_htf = (
                 [
                     (max(covered_start_utc, s), min(htf_closed_end, e))
@@ -6364,7 +6413,7 @@ class LiveFeedService:
                 else []
             )
             resolved_htf_spans = _subtract_spans(
-                _coalesce_spans([*in_window_complete_htf, *qualified_pgap_htf]),
+                _coalesce_spans([*in_window_complete_htf, *verified_pgap_for_journal]),
                 [*defective_htf, *blocking_pgap_htf],
             )
             if resolved_htf_spans:

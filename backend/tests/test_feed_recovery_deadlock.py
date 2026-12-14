@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -1608,3 +1609,398 @@ async def test_legacy_fence_seq_zero_backfill_and_split_interval_retention(
         assert remaining == [(0, 400, 250), (0, 300, 400)]
     finally:
         sqlite_split.close()
+
+
+@pytest.mark.asyncio
+async def test_fence_log_pruning_scales_n_log_n_and_handles_multipiece_terminal_coalescing(
+    tmp_path: Path,
+) -> None:
+    """Contract (P2-R03-01, P1-01, P2-R03-02):
+    1. Runtime pruning of 4,000 disjoint fence_log rows + 100 two-piece (TRUNCATED + COMPLETE)
+       completed repairs runs in O(N log N) without O(N^2) scans (< 0.5s).
+    2. A REPAIR_IN_PROGRESS [base, base+300) row terminated by two adjacent pieces
+       (TRUNCATED [base, base+150) + COMPLETE [base+150, base+300)) at the same fence_seq
+       is recognized as terminated and pruned, while an active unterminated REPAIR_IN_PROGRESS
+       row and stream/global MAX(fence_seq) are preserved.
+    """
+    db_path = tmp_path / "nlogn_prune.db"
+    sqlite = SqliteStore(db_path, coordinator=_StoragePublicationCoordinator())
+    sqlite.initialize()
+    try:
+        old_ts = 1_000
+        now_ts = 1_000_000
+        ci_rows: list[tuple[str, int, str, str, int, int, str, int, int]] = []
+        log_rows: list[tuple[str, int, str, str, int, int, int, str, int]] = []
+
+        # 4,000 disjoint superseded COMPLETE rows covered by matching coverage_intervals.
+        for i in range(4_000):
+            s_ts = i * 100
+            e_ts = s_ts + 60
+            seq = i + 1
+            ci_rows.append(("topstepx", 0, CID_MES, "45m", s_ts, e_ts, "COMPLETE", seq, old_ts))
+            log_rows.append(("topstepx", 0, CID_MES, "45m", s_ts, e_ts, seq, "COMPLETE", old_ts))
+
+        # 1 active unterminated REPAIR_IN_PROGRESS at fence_seq=4500.
+        log_rows.append(
+            (
+                "topstepx",
+                0,
+                CID_MES,
+                "45m",
+                9_000_000,
+                9_000_300,
+                4_500,
+                "REPAIR_IN_PROGRESS",
+                old_ts,
+            )
+        )
+
+        # 100 two-piece completed repairs (fence_seq 5000..5099).
+        for i in range(100):
+            base = 5_000_000 + i * 1_000
+            seq = 5_000 + i
+            ci_rows.append(
+                ("topstepx", 0, CID_MES, "45m", base, base + 150, "TRUNCATED", seq, old_ts)
+            )
+            ci_rows.append(
+                ("topstepx", 0, CID_MES, "45m", base + 150, base + 300, "COMPLETE", seq, old_ts)
+            )
+            log_rows.append(
+                ("topstepx", 0, CID_MES, "45m", base, base + 300, seq, "REPAIR_IN_PROGRESS", old_ts)
+            )
+            log_rows.append(
+                ("topstepx", 0, CID_MES, "45m", base, base + 150, seq, "TRUNCATED", old_ts)
+            )
+            log_rows.append(
+                ("topstepx", 0, CID_MES, "45m", base + 150, base + 300, seq, "COMPLETE", old_ts)
+            )
+
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            conn.executemany(
+                """
+                INSERT INTO coverage_intervals (
+                    provider, live_mode, contract_id, timeframe,
+                    start_ts, end_ts, status, quarantined_count,
+                    truncated, provider_gap, fence_seq, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)
+                """,
+                ci_rows,
+            )
+            conn.executemany(
+                """
+                INSERT INTO coverage_fence_log (
+                    provider, live_mode, contract_id, timeframe,
+                    start_ts, end_ts, fence_seq, status, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                log_rows,
+            )
+            conn.commit()
+
+        t0 = time.perf_counter()
+        deleted = sqlite.prune_coverage_fence_log_sync(
+            retention_sec=86_400, max_rows=5, now_utc=now_ts, cold_startup=False
+        )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5
+        assert deleted == 4_299
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            rem = [
+                (int(r["fence_seq"]), str(r["status"]))
+                for r in conn.execute(
+                    "SELECT fence_seq, status FROM coverage_fence_log ORDER BY fence_seq, id"
+                ).fetchall()
+            ]
+        assert rem == [(4_500, "REPAIR_IN_PROGRESS"), (5_099, "COMPLETE")]
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_case_a_heals_when_15m_complete_covers_bucket_despite_partial_unrecorded_1m(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-03): Case A must heal a CORRUPTED HTF bucket when 15m is verified
+    COMPLETE over [b_s, b_e) and 1m has an ancient non-truncated PROVIDER_GAP overlap, even
+    when 1m outside the backfill window has unrecorded (missing) coverage intervals.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    t_1800 = _et_ts(2026, 3, 2, 18, 0)
+    t_1810 = t_1800 + 10 * 60
+    t_1813 = t_1800 + 13 * 60
+    t_1815 = t_1800 + 15 * 60
+    t_1830 = t_1800 + 30 * 60
+    t_1835 = t_1800 + 35 * 60
+    t_1845 = t_1800 + 45 * 60
+    t_now = t_1845 + 60
+
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
+
+    try:
+        await parquet.upsert_bars(
+            key_15m,
+            [
+                OHLCVBar(t_1800, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+                OHLCVBar(t_1815, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+                OHLCVBar(t_1830, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+            ],
+        )
+        await sqlite.record_coverage(key_15m, t_1800, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_15m, t_1830)
+
+        # Leave [t_1800, t_1810) and [t_1813, t_1835) UNRECORDED on 1m!
+        # Only ancient [t_1810, t_1813) PGAP + [t_1835, t_1845) COMPLETE exist.
+        await sqlite.record_coverage(
+            key_1m, t_1810, t_1813, status="PROVIDER_GAP", truncated=False, provider_gap=True
+        )
+        await sqlite.record_coverage(key_1m, t_1835, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1m, t_1845 - 60, force=True)
+
+        await parquet.upsert_bars(
+            key_45m,
+            [OHLCVBar(t_1800, 9999.0, 9999.0, 9999.0, 9999.0, 1.0, is_closed=True)],
+        )
+        await sqlite.commit_quarantine_rule_a(key_45m, t_1800, t_1845, quarantined_count=1)
+        await sqlite.add_startup_pending_fences(key_45m, [(0, t_1845, "unknown_floor")])
+
+        hub = _ConnectedStubHub([CID_MES])
+        rest_stub = _RangeRestStub(omit_minutes={t_1810, t_1810 + 60, t_1810 + 120})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p1-03")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest_stub,
+                parquet,
+                sqlite,
+                aggregator=BarAggregator(timeframes=("1m", "15m", "45m")),
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "45m"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+
+        bars_45m = await parquet.read_bars(key_45m, start_ts=t_1800, end_ts=t_1845)
+        assert len(bars_45m) == 1
+        assert bars_45m[0].open == 6100.0
+        assert bars_45m[0].volume == 300.0
+        cov_45m = await sqlite.get_coverage_intervals(key_45m)
+        assert any(r.status == "COMPLETE" for r in cov_45m)
+        assert not any(r.status == "CORRUPTED" for r in cov_45m)
+        assert svc.get_status_snapshot()["feed_state"] == "LIVE"
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_case_a_rejects_invalid_15m_source_bar_and_preserves_corrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P2-R04-01): If any 15m source bar overlapping [b_s, b_e) fails
+    validate_ohlcv_bar (e.g. negative volume -5.0), Case A must skip that bucket and
+    preserve CORRUPTED rather than healing from invalid data or downgrading to Case B.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    t_1800 = _et_ts(2026, 3, 2, 18, 0)
+    t_1805 = t_1800 + 5 * 60
+    t_1808 = t_1800 + 8 * 60
+    t_1815 = t_1800 + 15 * 60
+    t_1830 = t_1800 + 30 * 60
+    t_1845 = t_1800 + 45 * 60
+    t_now = t_1845 + 60
+
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
+
+    try:
+        await parquet.upsert_bars(
+            key_15m,
+            [
+                OHLCVBar(t_1800, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+                OHLCVBar(t_1815, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+                OHLCVBar(t_1830, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+            ],
+        )
+        await sqlite.record_coverage(key_15m, t_1800, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_15m, t_1830)
+
+        await sqlite.record_coverage(key_1m, t_1800, t_1805, status="COMPLETE")
+        await sqlite.record_coverage(
+            key_1m, t_1805, t_1808, status="PROVIDER_GAP", truncated=False, provider_gap=True
+        )
+        await sqlite.record_coverage(key_1m, t_1808, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1m, t_1845 - 60, force=True)
+
+        await parquet.upsert_bars(
+            key_45m,
+            [OHLCVBar(t_1800, 9999.0, 9999.0, 9999.0, 9999.0, 1.0, is_closed=True)],
+        )
+        await sqlite.commit_quarantine_rule_a(key_45m, t_1800, t_1845, quarantined_count=1)
+        await sqlite.add_startup_pending_fences(key_45m, [(0, t_1845, "unknown_floor")])
+
+        orig_read_bars = parquet.read_bars
+
+        async def _inject_invalid_15m_vol(
+            k: StorageDatasetKey, *args: Any, **kwargs: Any
+        ) -> list[OHLCVBar]:
+            bars = await orig_read_bars(k, *args, **kwargs)
+            if k == key_15m:
+                return [
+                    OHLCVBar(b.time, b.open, b.high, b.low, b.close, -5.0, is_closed=b.is_closed)
+                    if b.time == t_1815
+                    else b
+                    for b in bars
+                ]
+            return bars
+
+        monkeypatch.setattr(parquet, "read_bars", _inject_invalid_15m_vol)
+
+        hub = _ConnectedStubHub([CID_MES])
+        rest_stub = _RangeRestStub(omit_minutes={t_1805, t_1805 + 60, t_1805 + 120})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p2-r04-01")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest_stub,
+                parquet,
+                sqlite,
+                aggregator=BarAggregator(timeframes=("1m", "15m", "45m")),
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "45m"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+
+        cov_45m = await sqlite.get_coverage_intervals(key_45m)
+        assert any(r.status == "CORRUPTED" for r in cov_45m)
+        assert not any(r.status == "COMPLETE" for r in cov_45m)
+        assert svc.get_status_snapshot()["feed_state"] != "LIVE"
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_trailing_pgap_delete_guard_preserves_concurrently_repaired_complete_bar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P1-02): If a concurrent writer repairs an HTF PROVIDER_GAP interval to
+    COMPLETE before trailing qualified_pgap_htf Parquet deletion runs, _htf_del_fence_guard
+    (via is_span_provider_gap_only_sync under Parquet's write lock) must abort deletion and
+    preserve the newly repaired COMPLETE bar.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    t_1800 = _et_ts(2026, 3, 2, 18, 0)
+    t_1805 = t_1800 + 5 * 60
+    t_1808 = t_1800 + 8 * 60
+    t_1845 = t_1800 + 45 * 60
+    t_now = t_1845 + 60
+
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
+
+    try:
+        await sqlite.record_coverage(key_1m, t_1800, t_1805, status="COMPLETE")
+        await sqlite.record_coverage(
+            key_1m, t_1805, t_1808, status="PROVIDER_GAP", truncated=False, provider_gap=True
+        )
+        await sqlite.record_coverage(key_1m, t_1808, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1m, t_1845 - 60, force=True)
+
+        # Pre-existing 45m PROVIDER_GAP with a stale bar so trailing qualified_pgap_htf triggers.
+        stale_bar = OHLCVBar(t_1800, 9999.0, 9999.0, 9999.0, 9999.0, 1.0, is_closed=True)
+        await parquet.upsert_bars(key_45m, [stale_bar])
+        await sqlite.record_coverage(
+            key_45m, t_1800, t_1845, status="PROVIDER_GAP", truncated=False, provider_gap=True
+        )
+        await sqlite.upsert_watermark(key_45m, t_1800, force=True)
+
+        repaired_bar = OHLCVBar(t_1800, 6200.0, 6210.0, 6190.0, 6205.0, 50.0, is_closed=True)
+        orig_delete = parquet.delete_bars_in_ranges
+        concurrent_repair_fired = False
+
+        async def _concurrent_complete_before_pgap_delete(
+            k: StorageDatasetKey,
+            ranges: Any,
+            *args: Any,
+            **kwargs: Any,
+        ) -> int:
+            nonlocal concurrent_repair_fired
+            if k == key_45m and not concurrent_repair_fired:
+                concurrent_repair_fired = True
+                # Simulate a concurrent writer committing valid COMPLETE coverage + bar.
+                # Temporarily clear active fence guard to write the concurrent repair, then
+                # delegate back to orig_delete under the caller's _htf_del_fence_guard!
+                with coord.active_fence_guard(lambda: True):
+                    await parquet.upsert_bars(key_45m, [repaired_bar])
+                await sqlite.record_coverage(
+                    key_45m, t_1800, t_1845, status="COMPLETE", heal_existing=True
+                )
+            return await orig_delete(k, ranges, *args, **kwargs)
+
+        monkeypatch.setattr(
+            parquet, "delete_bars_in_ranges", _concurrent_complete_before_pgap_delete
+        )
+
+        hub = _ConnectedStubHub([CID_MES])
+        rest_stub = _RangeRestStub(omit_minutes={t_1805, t_1805 + 60, t_1805 + 120})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p1-02")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest_stub,
+                parquet,
+                sqlite,
+                aggregator=BarAggregator(timeframes=("1m", "45m")),
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "45m"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+
+        assert concurrent_repair_fired is True
+        bars_45m = await parquet.read_bars(key_45m, start_ts=t_1800, end_ts=t_1845)
+        assert len(bars_45m) == 1
+        assert bars_45m[0].open == 6200.0
+        cov_45m = await sqlite.get_coverage_intervals(key_45m)
+        assert any(r.status == "COMPLETE" for r in cov_45m)
+    finally:
+        sqlite.close()

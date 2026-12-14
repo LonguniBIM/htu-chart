@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import contextlib
 import json
 import logging
@@ -631,6 +632,40 @@ def _subtract_intervals_many(
     return _coalesce_intervals(remaining)
 
 
+def _merge_disjoint_interval(
+    spans: list[tuple[int, int]],
+    starts: list[int],
+    start_ts: int,
+    end_ts: int,
+) -> None:
+    if start_ts >= end_ts:
+        return
+    lo = bisect.bisect_left(starts, start_ts)
+    if lo > 0 and spans[lo - 1][1] >= start_ts:
+        lo -= 1
+        start_ts = min(start_ts, spans[lo][0])
+        end_ts = max(end_ts, spans[lo][1])
+    hi = lo
+    n = len(spans)
+    while hi < n and spans[hi][0] <= end_ts:
+        end_ts = max(end_ts, spans[hi][1])
+        hi += 1
+    spans[lo:hi] = [(start_ts, end_ts)]
+    starts[lo:hi] = [start_ts]
+
+
+def _spans_cover_bisect(
+    spans: list[tuple[int, int]],
+    starts: list[int],
+    start_ts: int,
+    end_ts: int,
+) -> bool:
+    if start_ts >= end_ts or not spans:
+        return False
+    idx = bisect.bisect_right(starts, start_ts) - 1
+    return idx >= 0 and spans[idx][1] >= end_ts
+
+
 class SqliteStore:
     """Thread-safe SQLite metadata, coverage, and quarantine store using WAL mode."""
 
@@ -804,40 +839,86 @@ class SqliteStore:
 
                 protected_ids: set[int] = {max_row_id, *stream_top_ids}
                 for skey, s_rows in by_stream.items():
-                    s_ci = ci_by_stream.get(skey, ())
+                    term_raw_by_seq: dict[int, list[tuple[int, int]]] = {}
                     for r in s_rows:
-                        r_id = int(r["id"])
-                        if r_id in protected_ids:
-                            continue
-                        r_start = int(r["start_ts"])
-                        r_end = int(r["end_ts"])
-                        r_seq = int(r["fence_seq"])
-                        r_status = str(r["status"])
-                        has_covering_newer = any(
-                            int(n["fence_seq"]) > r_seq
-                            and int(n["start_ts"]) <= r_start
-                            and int(n["end_ts"]) >= r_end
-                            for n in s_rows
-                        )
-                        if r_status == "REPAIR_IN_PROGRESS":
-                            has_covering_terminal = any(
-                                int(t["fence_seq"]) == r_seq
-                                and str(t["status"]) != "REPAIR_IN_PROGRESS"
-                                and int(t["start_ts"]) <= r_start
-                                and int(t["end_ts"]) >= r_end
-                                for t in s_rows
+                        if str(r["status"]) != "REPAIR_IN_PROGRESS":
+                            rs = int(r["start_ts"])
+                            re_ts = int(r["end_ts"])
+                            if rs < re_ts:
+                                term_raw_by_seq.setdefault(int(r["fence_seq"]), []).append(
+                                    (rs, re_ts)
+                                )
+                    term_by_seq: dict[int, tuple[list[tuple[int, int]], list[int]]] = {}
+                    for seq, raw_spans in term_raw_by_seq.items():
+                        coalesced = _coalesce_intervals(raw_spans)
+                        term_by_seq[seq] = (coalesced, [s for s, _ in coalesced])
+
+                    s_ci = sorted(
+                        ci_by_stream.get(skey, ()), key=lambda item: item[2], reverse=True
+                    )
+                    ci_ptr = 0
+                    higher_ci_spans: list[tuple[int, int]] = []
+                    higher_ci_starts: list[int] = []
+                    higher_log_spans: list[tuple[int, int]] = []
+                    higher_log_starts: list[int] = []
+
+                    # s_rows is already ordered by fence_seq DESC from SQL ORDER BY.
+                    idx = 0
+                    n_rows = len(s_rows)
+                    while idx < n_rows:
+                        current_seq = int(s_rows[idx]["fence_seq"])
+                        while ci_ptr < len(s_ci) and s_ci[ci_ptr][2] >= current_seq:
+                            _merge_disjoint_interval(
+                                higher_ci_spans,
+                                higher_ci_starts,
+                                s_ci[ci_ptr][0],
+                                s_ci[ci_ptr][1],
                             )
-                            if not has_covering_terminal and not has_covering_newer:
-                                protected_ids.add(r_id)
+                            ci_ptr += 1
+
+                        group_end = idx + 1
+                        while (
+                            group_end < n_rows
+                            and int(s_rows[group_end]["fence_seq"]) == current_seq
+                        ):
+                            group_end += 1
+
+                        for g_idx in range(idx, group_end):
+                            r = s_rows[g_idx]
+                            r_id = int(r["id"])
+                            if r_id in protected_ids:
                                 continue
-                        if not cold_startup and not has_covering_newer and r_start < r_end:
-                            eligible_ci = [
-                                (c_s, c_e) for c_s, c_e, c_seq in s_ci if c_seq >= r_seq
-                            ]
-                            if not eligible_ci or _subtract_intervals_many(
-                                [(r_start, r_end)], _coalesce_intervals(eligible_ci)
-                            ):
-                                protected_ids.add(r_id)
+                            r_start = int(r["start_ts"])
+                            r_end = int(r["end_ts"])
+                            has_covering_newer = _spans_cover_bisect(
+                                higher_log_spans, higher_log_starts, r_start, r_end
+                            )
+                            if str(r["status"]) == "REPAIR_IN_PROGRESS":
+                                term_pair = term_by_seq.get(current_seq)
+                                has_covering_terminal = (
+                                    term_pair is not None
+                                    and _spans_cover_bisect(
+                                        term_pair[0], term_pair[1], r_start, r_end
+                                    )
+                                )
+                                if not has_covering_terminal and not has_covering_newer:
+                                    protected_ids.add(r_id)
+                                    continue
+                            if not cold_startup and not has_covering_newer and r_start < r_end:
+                                if not _spans_cover_bisect(
+                                    higher_ci_spans, higher_ci_starts, r_start, r_end
+                                ):
+                                    protected_ids.add(r_id)
+
+                        for g_idx in range(idx, group_end):
+                            r = s_rows[g_idx]
+                            _merge_disjoint_interval(
+                                higher_log_spans,
+                                higher_log_starts,
+                                int(r["start_ts"]),
+                                int(r["end_ts"]),
+                            )
+                        idx = group_end
 
                 age_delete_ids: list[int] = []
                 age_delete_set: set[int] = set()
@@ -1926,6 +2007,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         quality_thread_lock = (
@@ -1953,6 +2035,7 @@ class SqliteStore:
                 require_source_complete_key=require_source_complete_key,
                 require_source_snapshot=require_source_snapshot,
                 require_1m_verified_ancient=require_1m_verified_ancient,
+                require_1m_full_cover=require_1m_full_cover,
                 forbid_source_complete_key=forbid_source_complete_key,
             )
 
@@ -2012,6 +2095,7 @@ class SqliteStore:
         *,
         recent_cutoff: int,
         require_pgap: bool,
+        require_full_cover: bool = True,
     ) -> bool:
         rows = conn.execute(
             """
@@ -2040,11 +2124,47 @@ class SqliteStore:
                 covered_spans.append((r_s, r_e))
         if require_pgap and not has_verified_ancient_pgap:
             return False
-        if start_ts < end_ts and _subtract_intervals_many(
-            [(start_ts, end_ts)], _coalesce_intervals(covered_spans)
+        if (
+            require_full_cover
+            and start_ts < end_ts
+            and _subtract_intervals_many(
+                [(start_ts, end_ts)], _coalesce_intervals(covered_spans)
+            )
         ):
             return False
         return True
+
+    def is_span_provider_gap_only_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> bool:
+        """Return True iff key has PROVIDER_GAP covering [start_ts, end_ts) and no other status."""
+        if start_ts >= end_ts:
+            return False
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT start_ts, end_ts, status
+                FROM coverage_intervals
+                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                  AND start_ts < ? AND end_ts > ?
+                """,
+                (*self._key_params(key), end_ts, start_ts),
+            ).fetchall()
+            pgap_spans: list[tuple[int, int]] = []
+            for row in rows:
+                if str(row["status"]) != "PROVIDER_GAP":
+                    return False
+                r_s = int(row["start_ts"])
+                r_e = int(row["end_ts"])
+                if r_s < r_e:
+                    pgap_spans.append((r_s, r_e))
+            return bool(pgap_spans) and not _subtract_intervals_many(
+                [(start_ts, end_ts)], _coalesce_intervals(pgap_spans)
+            )
 
     def _verify_repair_guards_locked(
         self,
@@ -2059,6 +2179,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None,
+        require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         if repair_fence_seq is not None:
@@ -2113,6 +2234,7 @@ class SqliteStore:
                 end_ts,
                 recent_cutoff=recent_cutoff,
                 require_pgap=(status == "PROVIDER_GAP"),
+                require_full_cover=require_1m_full_cover,
             ):
                 raise PairedRepairAbortedError(
                     f"1m coverage {key_1m} failed ancient gap verification "
@@ -2140,6 +2262,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         if start_ts > end_ts:
@@ -2193,6 +2316,7 @@ class SqliteStore:
                         require_source_complete_key=require_source_complete_key,
                         require_source_snapshot=require_source_snapshot,
                         require_1m_verified_ancient=require_1m_verified_ancient,
+                        require_1m_full_cover=require_1m_full_cover,
                         forbid_source_complete_key=forbid_source_complete_key,
                     )
 
@@ -2497,6 +2621,7 @@ class SqliteStore:
                         require_source_complete_key=require_source_complete_key,
                         require_source_snapshot=require_source_snapshot,
                         require_1m_verified_ancient=require_1m_verified_ancient,
+                        require_1m_full_cover=require_1m_full_cover,
                         forbid_source_complete_key=forbid_source_complete_key,
                     )
 
@@ -2543,6 +2668,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
         _quality_lock_held: bool = False,
     ) -> None:
@@ -2574,6 +2700,7 @@ class SqliteStore:
             require_source_complete_key=require_source_complete_key,
             require_source_snapshot=require_source_snapshot,
             require_1m_verified_ancient=require_1m_verified_ancient,
+            require_1m_full_cover=require_1m_full_cover,
             forbid_source_complete_key=forbid_source_complete_key,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
@@ -3067,6 +3194,7 @@ class SqliteStore:
         *,
         require_existing_corrupted: bool = False,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> int | None:
         quality_thread_lock = (
@@ -3136,6 +3264,7 @@ class SqliteStore:
                             end_ts,
                             recent_cutoff=recent_cutoff,
                             require_pgap=True,
+                            require_full_cover=require_1m_full_cover,
                         ):
                             if started_tx and conn.in_transaction:
                                 conn.rollback()
@@ -3184,6 +3313,7 @@ class SqliteStore:
         *,
         require_existing_corrupted: bool = ...,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = ...,
+        require_1m_full_cover: bool = ...,
         forbid_source_complete_key: StorageDatasetKey | None = ...,
     ) -> int | None: ...
 
@@ -3195,6 +3325,7 @@ class SqliteStore:
         *,
         require_existing_corrupted: bool = False,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> int | None:
         """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality thread lock."""
@@ -3205,6 +3336,7 @@ class SqliteStore:
             end_ts,
             require_existing_corrupted=require_existing_corrupted,
             require_1m_verified_ancient=require_1m_verified_ancient,
+            require_1m_full_cover=require_1m_full_cover,
             forbid_source_complete_key=forbid_source_complete_key,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
@@ -3230,6 +3362,7 @@ class SqliteStore:
         require_source_complete_key: StorageDatasetKey | None = None,
         require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
@@ -3360,6 +3493,7 @@ class SqliteStore:
                         require_source_snapshot if terminal_status == "COMPLETE" else None
                     ),
                     require_1m_verified_ancient=require_1m_verified_ancient,
+                    require_1m_full_cover=require_1m_full_cover,
                     forbid_source_complete_key=forbid_source_complete_key,
                     _quality_lock_held=True,
                 )
