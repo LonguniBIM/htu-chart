@@ -20,7 +20,7 @@ from app.engine.ohlcv import OHLCVBar
 from app.services.live_feed_service import LiveFeedService, _StaleGenerationAbort
 from app.storage.parquet_store import ParquetStore
 from app.storage.publication import _StoragePublicationCoordinator
-from app.storage.sqlite_store import SqliteStore, _IntervalCoverDSU
+from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -230,6 +230,13 @@ async def test_non_managed_chart_tf_parquet_does_not_block_live_release(
             assert svc._contracts[CID_MES].state == "LIVE"
             assert svc.is_contract_live_alerts_enabled(CID_MES) is True
             assert svc.get_status_snapshot()["feed_state"] == "LIVE"
+            # Managed 5m fence on MNQ still blocks clean shutdown; after retiring it,
+            # legacy unmanaged 30m fence must NOT block writing clean_shutdown.marker (P2-F03-01).
+            assert await svc.finalize_clean_shutdown_marker() is False
+            await sqlite.remove_startup_pending_fence_intervals(
+                key_mnq_5m, [(0, t_now)], clear_unknown_floor=True
+            )
+            assert await svc.finalize_clean_shutdown_marker() is True
     finally:
         sqlite.close()
 
@@ -1901,6 +1908,20 @@ async def test_case_a_rejects_invalid_15m_source_bar_and_preserves_corrupted(
         cov_45m = await sqlite.get_coverage_intervals(key_45m)
         assert any(r.status == "CORRUPTED" for r in cov_45m)
         assert not any(r.status == "COMPLETE" for r in cov_45m)
+        cov_15m = await sqlite.get_coverage_intervals(key_15m)
+        assert any(
+            r.status == "CORRUPTED" and r.start_ts == t_1815 and r.end_ts == t_1830
+            for r in cov_15m
+        )
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            qi_codes = [
+                str(r["issue_code"])
+                for r in conn.execute(
+                    "SELECT issue_code FROM data_quality_issues WHERE timeframe = '15m'"
+                ).fetchall()
+            ]
+        assert qi_codes
         assert svc.get_status_snapshot()["feed_state"] != "LIVE"
     finally:
         sqlite.close()
@@ -2015,6 +2036,8 @@ async def test_interval_cover_dsu_and_descending_disjoint_pruning(
     2. Pruning 20,000 disjoint rows whose timestamps strictly decrease as fence_seq descends
        (worst case for list-slice shifting) completes well under 0.5s via _IntervalCoverDSU.
     """
+    from app.storage.sqlite_store import _IntervalCoverDSU
+
     dsu = _IntervalCoverDSU([0, 10, 20, 30, 40])
     dsu.mark_covered(20, 30)
     dsu.mark_covered(0, 20)
@@ -2174,6 +2197,20 @@ async def test_case_a_rejects_off_boundary_15m_source_bar_and_preserves_corrupte
         cov_45m = await sqlite.get_coverage_intervals(key_45m)
         assert any(r.status == "CORRUPTED" for r in cov_45m)
         assert not any(r.status == "COMPLETE" for r in cov_45m)
+        cov_15m = await sqlite.get_coverage_intervals(key_15m)
+        assert any(
+            r.status == "CORRUPTED" and r.start_ts == t_1815 and r.end_ts == t_1830
+            for r in cov_15m
+        )
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            qi_codes = [
+                str(r["issue_code"])
+                for r in conn.execute(
+                    "SELECT issue_code FROM data_quality_issues WHERE timeframe = '15m'"
+                ).fetchall()
+            ]
+        assert "unaligned_bar_timestamp" in qi_codes
         assert svc.get_status_snapshot()["feed_state"] != "LIVE"
     finally:
         sqlite.close()

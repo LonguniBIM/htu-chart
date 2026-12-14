@@ -1787,7 +1787,11 @@ class LiveFeedService:
             for c in self._contracts.values()
         ):
             return False
-        if self._sqlite._get_startup_pending_fences_sync():
+        managed_tfs = self._live_managed_timeframes()
+        if any(
+            f.timeframe in managed_tfs
+            for f in self._sqlite._get_startup_pending_fences_sync()
+        ):
             return False
         self._clean_marker_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -5987,30 +5991,82 @@ class LiveFeedService:
                                 )
                                 source_15m_valid = True
                                 for src_bar in clean_15m_bucket:
-                                    _, src_end = bucket_bounds(
+                                    src_open, src_end = bucket_bounds(
                                         src_bar.time,
                                         "15m",
                                         root_symbol=c_state.root_symbol,
                                     )
                                     if src_end <= b_s or src_bar.time >= b_e:
                                         continue
+                                    issue_code: str | None = None
+                                    issue_detail: str | None = None
                                     if bucket_open_utc(src_bar.time, "15m") != src_bar.time:
-                                        source_15m_valid = False
-                                        break
-                                    val_15m = validate_ohlcv_bar(
-                                        {
-                                            "time": src_bar.time,
-                                            "open": src_bar.open,
-                                            "high": src_bar.high,
-                                            "low": src_bar.low,
-                                            "close": src_bar.close,
-                                            "volume": src_bar.volume,
-                                            "is_closed": src_bar.is_closed,
-                                        },
-                                        is_closed=True,
-                                        now_utc=eff_now,
-                                    )
-                                    if not val_15m.is_valid or val_15m.bar is None:
+                                        issue_code = "unaligned_bar_timestamp"
+                                        issue_detail = (
+                                            f"Off-boundary 15m source bar {src_bar.time} "
+                                            f"in [{src_open}, {src_end})"
+                                        )
+                                    else:
+                                        val_15m = validate_ohlcv_bar(
+                                            {
+                                                "time": src_bar.time,
+                                                "open": src_bar.open,
+                                                "high": src_bar.high,
+                                                "low": src_bar.low,
+                                                "close": src_bar.close,
+                                                "volume": src_bar.volume,
+                                                "is_closed": src_bar.is_closed,
+                                            },
+                                            is_closed=True,
+                                            now_utc=eff_now,
+                                        )
+                                        if not val_15m.is_valid or val_15m.bar is None:
+                                            issue_code = val_15m.issue_code or "invalid_record"
+                                            issue_detail = (
+                                                val_15m.issue_detail
+                                                or f"Invalid 15m source bar at {src_bar.time}"
+                                            )
+                                    if issue_code is not None and issue_detail is not None:
+                                        src_s, src_e = (
+                                            (src_open, src_end)
+                                            if src_end > src_open
+                                            else (src_bar.time, src_bar.time + 900)
+                                        )
+                                        safe_detail = self._redact(issue_detail)
+                                        safe_bar_time = (
+                                            src_bar.time
+                                            if -(2**63) <= src_bar.time <= (2**63 - 1)
+                                            else None
+                                        )
+                                        await self._sqlite.record_quality_issues(
+                                            key_15m,
+                                            [
+                                                QualityIssueInput(
+                                                    bar_time=safe_bar_time,
+                                                    interval_start=src_s,
+                                                    interval_end=src_e,
+                                                    issue_code=issue_code,
+                                                    detail=safe_detail,
+                                                    raw_payload=safe_detail[:2048],
+                                                )
+                                            ],
+                                        )
+                                        _ensure_htf_gen()
+                                        await self._record_coverage_locked(
+                                            key_15m,
+                                            src_s,
+                                            src_e,
+                                            status="CORRUPTED",
+                                            quarantined_count=1,
+                                            expected_gen=expected_gen,
+                                            c_state=c_state,
+                                            expected_contract_gen=expected_contract_gen,
+                                        )
+                                        _ensure_htf_gen()
+                                        defective_15m.append((src_s, src_e))
+                                        complete_15m_spans_fresh = _subtract_spans(
+                                            complete_15m_spans_fresh, [(src_s, src_e)]
+                                        )
                                         source_15m_valid = False
                                         break
                                 if not source_15m_valid:
