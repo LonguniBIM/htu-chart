@@ -16,7 +16,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, overload
 
 from app.engine.bt7h import BT7HZone
 from app.engine.bt7h_signals import (
@@ -652,7 +652,7 @@ class SqliteStore:
         """Open SQLite connection with WAL mode and create required schema tables."""
         with self._lock:
             self._ensure_conn_locked()
-            self.prune_coverage_fence_log_sync()
+            self.prune_coverage_fence_log_sync(cold_startup=True)
 
     def prune_coverage_fence_log_sync(
         self,
@@ -660,17 +660,21 @@ class SqliteStore:
         retention_sec: int = 86_400,
         max_rows: int = 5_000,
         now_utc: int | None = None,
+        cold_startup: bool = False,
     ) -> int:
         """Prune old superseded coverage_fence_log rows in one transaction.
 
-        Strictly preserves truly active (un-terminated) REPAIR_IN_PROGRESS rows
-        and the global MAX(fence_seq) row so fence sequence numbers remain
-        monotonic across restarts.
+        Strictly preserves active (un-terminated, un-superseded by a full-span
+        newer fence) REPAIR_IN_PROGRESS rows, the highest (fence_seq, id) row
+        per stream (and thus global MAX(fence_seq)), and when cold_startup=False
+        any row whose span is not covered by a coverage_intervals row with
+        fence_seq >= row.fence_seq.
         """
         eff_now = self._now_utc() if now_utc is None else int(now_utc)
         eff_retention = max(0, int(retention_sec))
         eff_max_rows = max(1, int(max_rows))
         cutoff_ts = eff_now - eff_retention
+        cold_flag = 1 if cold_startup else 0
         with self._lock:
             conn = self._ensure_conn_locked()
             started_tx = False
@@ -702,6 +706,32 @@ class SqliteStore:
                     """
                     DELETE FROM coverage_fence_log
                     WHERE id != ?
+                      AND id NOT IN (
+                          SELECT id
+                          FROM (
+                              SELECT id,
+                                     ROW_NUMBER() OVER (
+                                         PARTITION BY provider, live_mode, contract_id, timeframe
+                                         ORDER BY fence_seq DESC, id DESC
+                                     ) AS rn
+                              FROM coverage_fence_log
+                          )
+                          WHERE rn = 1
+                      )
+                      AND (
+                          ? = 1
+                          OR EXISTS (
+                              SELECT 1
+                              FROM coverage_intervals AS ci
+                              WHERE ci.provider = coverage_fence_log.provider
+                                AND ci.live_mode = coverage_fence_log.live_mode
+                                AND ci.contract_id = coverage_fence_log.contract_id
+                                AND ci.timeframe = coverage_fence_log.timeframe
+                                AND ci.start_ts <= coverage_fence_log.start_ts
+                                AND ci.end_ts >= coverage_fence_log.end_ts
+                                AND ci.fence_seq >= coverage_fence_log.fence_seq
+                          )
+                      )
                       AND NOT (
                           status = 'REPAIR_IN_PROGRESS'
                           AND NOT EXISTS (
@@ -713,6 +743,8 @@ class SqliteStore:
                                 AND term.timeframe = coverage_fence_log.timeframe
                                 AND term.fence_seq = coverage_fence_log.fence_seq
                                 AND term.status != 'REPAIR_IN_PROGRESS'
+                                AND term.start_ts <= coverage_fence_log.start_ts
+                                AND term.end_ts >= coverage_fence_log.end_ts
                           )
                           AND NOT EXISTS (
                               SELECT 1
@@ -722,19 +754,45 @@ class SqliteStore:
                                 AND newer.contract_id = coverage_fence_log.contract_id
                                 AND newer.timeframe = coverage_fence_log.timeframe
                                 AND newer.fence_seq > coverage_fence_log.fence_seq
-                                AND newer.start_ts < coverage_fence_log.end_ts
-                                AND newer.end_ts > coverage_fence_log.start_ts
+                                AND newer.start_ts <= coverage_fence_log.start_ts
+                                AND newer.end_ts >= coverage_fence_log.end_ts
                           )
                       )
                       AND created_at_utc < ?
                     """,
-                    (max_row_id, cutoff_ts),
+                    (max_row_id, cold_flag, cutoff_ts),
                 )
                 total_deleted += max(0, int(cur_time.rowcount))
                 cur_cap = conn.execute(
                     """
                     DELETE FROM coverage_fence_log
                     WHERE id != ?
+                      AND id NOT IN (
+                          SELECT id
+                          FROM (
+                              SELECT id,
+                                     ROW_NUMBER() OVER (
+                                         PARTITION BY provider, live_mode, contract_id, timeframe
+                                         ORDER BY fence_seq DESC, id DESC
+                                     ) AS rn
+                              FROM coverage_fence_log
+                          )
+                          WHERE rn = 1
+                      )
+                      AND (
+                          ? = 1
+                          OR EXISTS (
+                              SELECT 1
+                              FROM coverage_intervals AS ci
+                              WHERE ci.provider = coverage_fence_log.provider
+                                AND ci.live_mode = coverage_fence_log.live_mode
+                                AND ci.contract_id = coverage_fence_log.contract_id
+                                AND ci.timeframe = coverage_fence_log.timeframe
+                                AND ci.start_ts <= coverage_fence_log.start_ts
+                                AND ci.end_ts >= coverage_fence_log.end_ts
+                                AND ci.fence_seq >= coverage_fence_log.fence_seq
+                          )
+                      )
                       AND NOT (
                           status = 'REPAIR_IN_PROGRESS'
                           AND NOT EXISTS (
@@ -746,6 +804,8 @@ class SqliteStore:
                                 AND term.timeframe = coverage_fence_log.timeframe
                                 AND term.fence_seq = coverage_fence_log.fence_seq
                                 AND term.status != 'REPAIR_IN_PROGRESS'
+                                AND term.start_ts <= coverage_fence_log.start_ts
+                                AND term.end_ts >= coverage_fence_log.end_ts
                           )
                           AND NOT EXISTS (
                               SELECT 1
@@ -755,8 +815,8 @@ class SqliteStore:
                                 AND newer.contract_id = coverage_fence_log.contract_id
                                 AND newer.timeframe = coverage_fence_log.timeframe
                                 AND newer.fence_seq > coverage_fence_log.fence_seq
-                                AND newer.start_ts < coverage_fence_log.end_ts
-                                AND newer.end_ts > coverage_fence_log.start_ts
+                                AND newer.start_ts <= coverage_fence_log.start_ts
+                                AND newer.end_ts >= coverage_fence_log.end_ts
                           )
                       )
                       AND id NOT IN (
@@ -766,7 +826,7 @@ class SqliteStore:
                           LIMIT ?
                       )
                     """,
-                    (max_row_id, eff_max_rows),
+                    (max_row_id, cold_flag, eff_max_rows),
                 )
                 total_deleted += max(0, int(cur_cap.rowcount))
                 if started_tx:
@@ -790,6 +850,7 @@ class SqliteStore:
         retention_sec: int = 86_400,
         max_rows: int = 5_000,
         now_utc: int | None = None,
+        cold_startup: bool = False,
     ) -> int:
         """Async wrapper around prune_coverage_fence_log_sync via P2 arbiter."""
         return await run_in_arbiter(
@@ -797,6 +858,7 @@ class SqliteStore:
             retention_sec=retention_sec,
             max_rows=max_rows,
             now_utc=now_utc,
+            cold_startup=cold_startup,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P2,
         )
@@ -1831,6 +1893,8 @@ class SqliteStore:
         clear_provider_gaps: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
         require_source_complete_key: StorageDatasetKey | None = None,
+        require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
     ) -> None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -1855,7 +1919,149 @@ class SqliteStore:
                 clear_provider_gaps=clear_provider_gaps,
                 commit_fence_guard=commit_fence_guard,
                 require_source_complete_key=require_source_complete_key,
+                require_source_snapshot=require_source_snapshot,
+                require_1m_verified_ancient=require_1m_verified_ancient,
             )
+
+    def _capture_coverage_snapshot_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> tuple[int, int]:
+        max_seq = self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+        row_upd = conn.execute(
+            """
+            SELECT COALESCE(MAX(updated_at_utc), 0) AS max_upd
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND start_ts < ? AND end_ts > ?
+            """,
+            (*self._key_params(key), end_ts, start_ts),
+        ).fetchone()
+        max_upd = int(row_upd["max_upd"]) if row_upd is not None else 0
+        return (max_seq, max_upd)
+
+    def capture_coverage_snapshot_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> tuple[int, int]:
+        """Return (max_fence_seq, max_updated_at_utc) overlapping [start_ts, end_ts)."""
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            return self._capture_coverage_snapshot_locked(conn, key, start_ts, end_ts)
+
+    async def capture_coverage_snapshot(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+    ) -> tuple[int, int]:
+        """Async wrapper for capture_coverage_snapshot_sync."""
+        return await run_in_arbiter(
+            self.capture_coverage_snapshot_sync,
+            key,
+            start_ts,
+            end_ts,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def _verify_1m_ancient_for_span_locked(
+        self,
+        conn: sqlite3.Connection,
+        key_1m: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        recent_cutoff: int,
+        require_pgap: bool,
+    ) -> bool:
+        rows = conn.execute(
+            """
+            SELECT status, truncated, end_ts
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND start_ts < ? AND end_ts > ?
+            """,
+            (*self._key_params(key_1m), end_ts, start_ts),
+        ).fetchall()
+        has_verified_ancient_pgap = False
+        for row in rows:
+            st = str(row["status"])
+            if st in ("CORRUPTED", "TRUNCATED"):
+                return False
+            if st == "PROVIDER_GAP":
+                if int(row["truncated"]) != 0 or int(row["end_ts"]) > recent_cutoff:
+                    return False
+                has_verified_ancient_pgap = True
+        return has_verified_ancient_pgap if require_pgap else True
+
+    def _verify_repair_guards_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        status: CoverageStatus,
+        repair_fence_seq: int | None,
+        commit_fence_guard: Callable[[], bool] | None,
+        require_source_complete_key: StorageDatasetKey | None,
+        require_source_snapshot: tuple[StorageDatasetKey, int, int] | None,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None,
+    ) -> None:
+        if repair_fence_seq is not None:
+            max_seq = self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
+            if max_seq > repair_fence_seq:
+                raise PairedRepairAbortedError(
+                    f"Repair fence {repair_fence_seq} superseded by {max_seq} for {key}"
+                )
+        if commit_fence_guard is not None and not commit_fence_guard():
+            raise PairedRepairAbortedError(
+                f"Commit fence guard rejected coverage write for {key}"
+            )
+        if require_source_complete_key is not None and start_ts < end_ts:
+            src_verified = self._get_verified_complete_spans_locked(
+                conn, require_source_complete_key
+            )
+            if _subtract_intervals_many([(start_ts, end_ts)], src_verified):
+                raise PairedRepairAbortedError(
+                    f"Source coverage {require_source_complete_key} is not "
+                    f"verified COMPLETE over [{start_ts}, {end_ts})"
+                )
+        if require_source_snapshot is not None and start_ts < end_ts:
+            src_key, exp_seq, exp_upd = require_source_snapshot
+            src_verified = self._get_verified_complete_spans_locked(conn, src_key)
+            if _subtract_intervals_many([(start_ts, end_ts)], src_verified):
+                raise PairedRepairAbortedError(
+                    f"Source snapshot {src_key} lost verified COMPLETE over [{start_ts}, {end_ts})"
+                )
+            cur_seq, cur_upd = self._capture_coverage_snapshot_locked(
+                conn, src_key, start_ts, end_ts
+            )
+            if (cur_seq, cur_upd) != (exp_seq, exp_upd):
+                raise PairedRepairAbortedError(
+                    f"Source snapshot {src_key} changed from {(exp_seq, exp_upd)} "
+                    f"to {(cur_seq, cur_upd)}"
+                )
+        if require_1m_verified_ancient is not None and start_ts < end_ts:
+            key_1m, recent_cutoff = require_1m_verified_ancient
+            if not self._verify_1m_ancient_for_span_locked(
+                conn,
+                key_1m,
+                start_ts,
+                end_ts,
+                recent_cutoff=recent_cutoff,
+                require_pgap=(status == "PROVIDER_GAP"),
+            ):
+                raise PairedRepairAbortedError(
+                    f"1m coverage {key_1m} failed ancient gap verification "
+                    f"over [{start_ts}, {end_ts})"
+                )
 
     def _record_coverage_sync_body(
         self,
@@ -1876,6 +2082,8 @@ class SqliteStore:
         clear_provider_gaps: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
         require_source_complete_key: StorageDatasetKey | None = None,
+        require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
     ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
@@ -1895,6 +2103,8 @@ class SqliteStore:
             repair_fence_seq is not None
             or commit_fence_guard is not None
             or require_source_complete_key is not None
+            or require_source_snapshot is not None
+            or require_1m_verified_ancient is not None
             or (
                 status != "COMPLETE"
                 and start_ts < end_ts
@@ -1914,37 +2124,18 @@ class SqliteStore:
                         conn.execute("BEGIN IMMEDIATE")
                         started_tx = True
 
-                    if repair_fence_seq is not None:
-                        max_seq = self._max_overlapping_fence_seq_locked(
-                            conn, key, start_ts, end_ts
-                        )
-                        if max_seq > repair_fence_seq:
-                            if started_tx and conn.in_transaction:
-                                conn.rollback()
-                            raise PairedRepairAbortedError(
-                                f"Repair fence {repair_fence_seq} superseded by {max_seq} for {key}"
-                            )
-
-                    if commit_fence_guard is not None and not commit_fence_guard():
-                        if started_tx and conn.in_transaction:
-                            conn.rollback()
-                        raise PairedRepairAbortedError(
-                            f"Commit fence guard rejected coverage write for {key}"
-                        )
-
-                    if require_source_complete_key is not None and start_ts < end_ts:
-                        src_verified_complete = self._get_verified_complete_spans_locked(
-                            conn, require_source_complete_key
-                        )
-                        if _subtract_intervals_many(
-                            [(start_ts, end_ts)], src_verified_complete
-                        ):
-                            if started_tx and conn.in_transaction:
-                                conn.rollback()
-                            raise PairedRepairAbortedError(
-                                f"Source coverage {require_source_complete_key} is not "
-                                f"verified COMPLETE over [{start_ts}, {end_ts})"
-                            )
+                    self._verify_repair_guards_locked(
+                        conn,
+                        key,
+                        start_ts,
+                        end_ts,
+                        status=status,
+                        repair_fence_seq=repair_fence_seq,
+                        commit_fence_guard=commit_fence_guard,
+                        require_source_complete_key=require_source_complete_key,
+                        require_source_snapshot=require_source_snapshot,
+                        require_1m_verified_ancient=require_1m_verified_ancient,
+                    )
 
                     rows = conn.execute(
                         """
@@ -2236,12 +2427,18 @@ class SqliteStore:
                                 ),
                             )
 
-                    if commit_fence_guard is not None and not commit_fence_guard():
-                        if started_tx and conn.in_transaction:
-                            conn.rollback()
-                        raise PairedRepairAbortedError(
-                            f"Commit fence guard rejected coverage write before commit for {key}"
-                        )
+                    self._verify_repair_guards_locked(
+                        conn,
+                        key,
+                        start_ts,
+                        end_ts,
+                        status=status,
+                        repair_fence_seq=None,
+                        commit_fence_guard=commit_fence_guard,
+                        require_source_complete_key=require_source_complete_key,
+                        require_source_snapshot=require_source_snapshot,
+                        require_1m_verified_ancient=require_1m_verified_ancient,
+                    )
 
                     conn.commit()
                     commit_ok = True
@@ -2284,6 +2481,8 @@ class SqliteStore:
         clear_provider_gaps: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
         require_source_complete_key: StorageDatasetKey | None = None,
+        require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
@@ -2312,6 +2511,8 @@ class SqliteStore:
             clear_provider_gaps=clear_provider_gaps,
             commit_fence_guard=commit_fence_guard,
             require_source_complete_key=require_source_complete_key,
+            require_source_snapshot=require_source_snapshot,
+            require_1m_verified_ancient=require_1m_verified_ancient,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -2801,13 +3002,82 @@ class SqliteStore:
         key: StorageDatasetKey,
         start_ts: int,
         end_ts: int,
-    ) -> int:
+        *,
+        require_existing_corrupted: bool = False,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+    ) -> int | None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
             if self._coordinator is not None
             else contextlib.nullcontext()
         )
         with quality_thread_lock, self._lock:
+            if require_existing_corrupted or require_1m_verified_ancient is not None:
+                conn = self._ensure_conn_locked()
+                started_tx = False
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    if require_existing_corrupted:
+                        if start_ts >= end_ts:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return None
+                        overlap_rows = conn.execute(
+                            """
+                            SELECT status
+                            FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND start_ts < ? AND end_ts > ?
+                            """,
+                            (*self._key_params(key), end_ts, start_ts),
+                        ).fetchall()
+                        has_corrupted = any(
+                            str(r["status"]) == "CORRUPTED" for r in overlap_rows
+                        )
+                        has_truncated = any(
+                            str(r["status"]) == "TRUNCATED" for r in overlap_rows
+                        )
+                        verified_complete = self._get_verified_complete_spans_locked(
+                            conn, key
+                        )
+                        already_complete = not _subtract_intervals_many(
+                            [(start_ts, end_ts)], verified_complete
+                        )
+                        if not has_corrupted or has_truncated or already_complete:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return None
+                    if require_1m_verified_ancient is not None and start_ts < end_ts:
+                        key_1m, recent_cutoff = require_1m_verified_ancient
+                        if not self._verify_1m_ancient_for_span_locked(
+                            conn,
+                            key_1m,
+                            start_ts,
+                            end_ts,
+                            recent_cutoff=recent_cutoff,
+                            require_pgap=True,
+                        ):
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return None
+                    fence_seq = self._allocate_fence_seq()
+                    self._record_coverage_sync(
+                        key,
+                        start_ts,
+                        end_ts,
+                        status="CORRUPTED",
+                        quarantined_count=0,
+                        fence_seq=fence_seq,
+                        repair_reason="repair_in_progress",
+                    )
+                    return fence_seq
+                except BaseException:
+                    if started_tx and conn.in_transaction:
+                        conn.rollback()
+                    raise
             fence_seq = self._allocate_fence_seq()
             self._record_coverage_sync(
                 key,
@@ -2820,18 +3090,42 @@ class SqliteStore:
             )
             return fence_seq
 
+    @overload
     async def begin_paired_repair(
         self,
         key: StorageDatasetKey,
         start_ts: int,
         end_ts: int,
-    ) -> int:
+    ) -> int: ...
+
+    @overload
+    async def begin_paired_repair(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        require_existing_corrupted: bool = ...,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = ...,
+    ) -> int | None: ...
+
+    async def begin_paired_repair(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        require_existing_corrupted: bool = False,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+    ) -> int | None:
         """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality thread lock."""
         return await run_in_arbiter(
             self._begin_paired_repair_sync,
             key,
             start_ts,
             end_ts,
+            require_existing_corrupted=require_existing_corrupted,
+            require_1m_verified_ancient=require_1m_verified_ancient,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -2854,6 +3148,8 @@ class SqliteStore:
         extra_gap_spans: Sequence[tuple[int, int]] | None = None,
         commit_fence_guard: Callable[[], bool] | None = None,
         require_source_complete_key: StorageDatasetKey | None = None,
+        require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
         quality_lock = (
@@ -2979,6 +3275,10 @@ class SqliteStore:
                     require_source_complete_key=(
                         require_source_complete_key if terminal_status == "COMPLETE" else None
                     ),
+                    require_source_snapshot=(
+                        require_source_snapshot if terminal_status == "COMPLETE" else None
+                    ),
+                    require_1m_verified_ancient=require_1m_verified_ancient,
                     _quality_lock_held=True,
                 )
             except PairedRepairAbortedError:

@@ -5977,6 +5977,12 @@ class LiveFeedService:
                                 and complete_15m_spans_fresh
                                 and _spans_cover(complete_15m_spans_fresh, b_s, b_e)
                             ):
+                                source_15m_seq, source_15m_upd = (
+                                    await self._sqlite.capture_coverage_snapshot(
+                                        key_15m, b_s, b_e
+                                    )
+                                )
+                                _ensure_htf_gen()
                                 raw_15m_bucket = await self._parquet.read_bars(
                                     key_15m,
                                     start_ts=b_s,
@@ -6011,10 +6017,19 @@ class LiveFeedService:
                                     )
                                     htf_fence = await self._await_shielded(
                                         self._sqlite.begin_paired_repair(
-                                            key_htf, b_s, b_e
+                                            key_htf,
+                                            b_s,
+                                            b_e,
+                                            require_existing_corrupted=True,
+                                            require_1m_verified_ancient=(
+                                                key_1m,
+                                                recent_cutoff_1m,
+                                            ),
                                         )
                                     )
                                     _ensure_htf_gen()
+                                    if htf_fence is None:
+                                        continue
                                     committed = await self._await_shielded(
                                         self._sqlite.commit_paired_repair(
                                             key_htf,
@@ -6026,6 +6041,15 @@ class LiveFeedService:
                                             ),
                                             commit_fence_guard=commit_guard,
                                             require_source_complete_key=key_15m,
+                                            require_source_snapshot=(
+                                                key_15m,
+                                                source_15m_seq,
+                                                source_15m_upd,
+                                            ),
+                                            require_1m_verified_ancient=(
+                                                key_1m,
+                                                recent_cutoff_1m,
+                                            ),
                                         )
                                     )
                                     _ensure_htf_gen()
@@ -6045,9 +6069,20 @@ class LiveFeedService:
                                     expected_contract_gen=expected_contract_gen,
                                 )
                                 htf_fence = await self._await_shielded(
-                                    self._sqlite.begin_paired_repair(key_htf, b_s, b_e)
+                                    self._sqlite.begin_paired_repair(
+                                        key_htf,
+                                        b_s,
+                                        b_e,
+                                        require_existing_corrupted=True,
+                                        require_1m_verified_ancient=(
+                                            key_1m,
+                                            recent_cutoff_1m,
+                                        ),
+                                    )
                                 )
                                 _ensure_htf_gen()
+                                if htf_fence is None:
+                                    continue
                                 committed = await self._await_shielded(
                                     self._sqlite.commit_paired_repair(
                                         key_htf,
@@ -6060,6 +6095,10 @@ class LiveFeedService:
                                         terminal_status="PROVIDER_GAP",
                                         provider_gap=True,
                                         commit_fence_guard=commit_guard,
+                                        require_1m_verified_ancient=(
+                                            key_1m,
+                                            recent_cutoff_1m,
+                                        ),
                                     )
                                 )
                                 _ensure_htf_gen()
