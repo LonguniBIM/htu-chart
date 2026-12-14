@@ -7969,7 +7969,7 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
       expect(candleSetData).not.toHaveBeenCalled();
 
-      // Advance past 2500ms cooldown, then fire 20 15m forming ticks over 3000ms -> routed to /mtf-table
+      // Advance past 2500ms cooldown, then fire 20 15m forming ticks with on_bar_close -> zero refreshes
       await act(async () => {
         await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
       });
@@ -8001,9 +8001,47 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
       });
-      expect(fetchAgentMtfTableMock.mock.calls.length).toBeGreaterThanOrEqual(1);
-      expect(fetchAgentMtfTableMock.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(fetchAgentMtfTableMock).not.toHaveBeenCalled();
       expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Opt-in intrabar Trend Magic throttles 20 forming bursts to <=3 refreshes/3s with zero idle timers
+      const intrabarTmInd: AgentActiveIndicator = {
+        ...tmInd,
+        confirmation_timing: "intrabar",
+        repaint_allowed: true,
+      };
+      useAgentStore.setState({
+        indicatorsByPane: { "pane-1": [intrabarTmInd] },
+      });
+      for (let i = 0; i < 20; i += 1) {
+        await act(async () => {
+          fakeWs.emitBarUpdate({
+            type: "bar_update",
+            contract_id: "CON.F.US.MES.H26",
+            timeframe: "15m",
+            live_mode: false,
+            is_recovered_historical: false,
+            recovery_tag: null,
+            bar: {
+              time: t0 + 1800,
+              open: 5008,
+              high: 5020 + i,
+              low: 5007,
+              close: 5015 + i * 0.25,
+              volume: 20 + i,
+              is_closed: false,
+            },
+          });
+          await vi.advanceTimersByTimeAsync(150);
+        });
+      }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(MTF_FORMING_TICK_MIN_INTERVAL_MS);
+      });
+      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(fetchAgentIndicatorsMock.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(fetchAgentMtfTableMock).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
 
       // Hide table -> immediately releases off-pane subs while keeping 405m ordinary sub
@@ -10653,23 +10691,25 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       const setLiveFeedState = store.setLiveFeedState as (state: string | null) => void;
       setLiveFeedState("LIVE");
 
-      // Trigger 1st forming tick -> dispatches fetchAgentMtfTableMock #1 (0 full GETs)
+      // With default confirmation_timing="on_bar_close", forming_tick issues ZERO /mtf-table or /indicators calls
       await act(async () => {
-        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+        await useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+      });
+      expect(fetchAgentMtfTableMock).not.toHaveBeenCalled();
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      // Direct loadPaneMtfTable preserves series identity, fences late 503, and enforces token ordering
+      await act(async () => {
+        void useAgentStore.getState().loadPaneMtfTable("pane-1");
         await Promise.resolve();
       });
       expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(1);
       expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
 
-      // Trigger 2nd forming tick immediately -> coalesced onto 2500ms trailing timer
       await act(async () => {
-        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
-        await vi.advanceTimersByTimeAsync(2400);
-      });
-      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(1);
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(150);
+        void useAgentStore.getState().loadPaneMtfTable("pane-1");
+        await Promise.resolve();
+        await Promise.resolve();
       });
       // Request #2 dispatched and applied token (5, 20) with level=5020
       expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(2);
@@ -10693,19 +10733,13 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
 
       // Request #3 returns lower same-revision snapshot_order_id=19 < 20 -> discarded!
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(2500);
-        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
-        await Promise.resolve();
-        await Promise.resolve();
+        await useAgentStore.getState().loadPaneMtfTable("pane-1");
       });
       expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5020);
 
       // Request #4 returns new boot_id="boot-2" with snapshot_order_id=1 -> adopted and applied!
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(2500);
-        void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
-        await Promise.resolve();
-        await Promise.resolve();
+        await useAgentStore.getState().loadPaneMtfTable("pane-1");
       });
       expect(useAgentStore.getState().indicatorsByPane["pane-1"]![0]!.outputs.tables![0]!.rows[0]!.level).toBe(5030);
 
@@ -10733,8 +10767,16 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(1);
       fetchAgentIndicatorsMock.mockClear();
 
-      // Arm a pending forming_tick trailing timer under LIVE, then switch to DEGRADED before timer fires -> must suppress timer fire too
-      fetchAgentMtfTableMock.mockResolvedValue({
+      // Opt-in intrabar indicator enforces 2500ms forming_tick cadence AND suppresses armed timer on LIVE -> DEGRADED
+      const intrabarInd: AgentActiveIndicator = {
+        ...initialInd,
+        confirmation_timing: "intrabar",
+        repaint_allowed: true,
+      };
+      useAgentStore.setState({
+        indicatorsByPane: { "pane-1": [intrabarInd] },
+      });
+      fetchAgentIndicatorsMock.mockResolvedValue({
         workspace_id: "default",
         pane_id: "pane-1",
         context_revision: 5,
@@ -10742,21 +10784,24 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         replay_cutoff_utc: null,
         table_snapshot_token: { boot_id: "boot-2", context_revision: 5, snapshot_order_id: 3 },
         status_by_indicator_id: { "tm-arb-1": "ok" },
-        tables_by_indicator_id: { "tm-arb-1": [baseTable] },
+        indicators: [intrabarInd],
       });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2500);
         void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
         await Promise.resolve();
+        // Second call within 2500ms arms trailing flush timer
         void useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
       });
-      const mtfCallsBeforeArmedDegraded = fetchAgentMtfTableMock.mock.calls.length;
+      const indCallsBeforeArmedDegraded = fetchAgentIndicatorsMock.mock.calls.length;
+      expect(indCallsBeforeArmedDegraded).toBe(1);
       setLiveFeedState("DEGRADED");
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3000);
         await useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
       });
-      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(mtfCallsBeforeArmedDegraded);
+      expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(indCallsBeforeArmedDegraded);
+      expect(fetchAgentMtfTableMock).toHaveBeenCalledTimes(6);
 
       // Full/interactive loadPaneIndicators still works in DEGRADED Live mode AND Replay mode (F08) stays completely isolated from live DEGRADED
       const replayTable: AgentIndicatorTable = {
@@ -11565,5 +11610,85 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(useAgentStore.getState().getEffectiveContractHealth("CON.F.US.MNQ.Z26", false)).toBe(
       "LIVE",
     );
+  });
+
+  it("skips forming_tick polling for on_bar_close Trend Magic while still refreshing on bar_close and table_shown", async () => {
+    /**
+     * Contract:
+     * When a pane only has confirmation_timing="on_bar_close" Trend Magic indicators,
+     * requestPaneIndicatorsRefresh(..., { reason: "forming_tick" }) issues zero /mtf-table
+     * and zero /indicators calls, while bar_close and table_shown still refresh immediately.
+     * Defect caught: Unconditional /mtf-table polling every 2500ms on forming ticks even
+     * when the active Trend Magic indicator is closed-bar only.
+     */
+    const onBarCloseInd: AgentActiveIndicator = {
+      indicator_id: "tm-closed-only",
+      name: "Trend Magic",
+      tier: "rule_spec",
+      detection_kind: "trend_magic",
+      spec_digest: "dig-closed-only",
+      confirmation_timing: "on_bar_close",
+      repaint_allowed: false,
+      applied_at_utc: 1700000000,
+      mtf_table_spec: {
+        eligible: true,
+        default_position: "top_right",
+        timeframes: ["405m", "135m", "45m", "15m"],
+      },
+      outputs: { lines: [], markers: [], boxes: [], tables: [] },
+    };
+    const paneCtx = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.H26",
+      timeframe: "135m",
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [],
+    };
+    try {
+      useChartSettingsStore.getState().setTrendMagicTableVisible(true);
+      useAgentStore.setState({
+        workspaceContext: {
+          workspace_id: "default",
+          active_pane_id: "pane-1",
+          context_revision: 1,
+          updated_at_utc: 1700000000,
+          active_pane: paneCtx,
+          panes: [paneCtx],
+        },
+        contextRevision: 1,
+        indicatorScopeByPane: { "pane-1": "MES|CON.F.US.MES.H26|135m|0" },
+        indicatorsByPane: { "pane-1": [onBarCloseInd] },
+      });
+      (useAgentStore.getState() as unknown as { setLiveFeedState: (s: string | null) => void }).setLiveFeedState("LIVE");
+      fetchAgentMtfTableMock.mockReset();
+      fetchAgentIndicatorsMock.mockReset();
+      fetchAgentIndicatorsMock.mockResolvedValue({
+        workspace_id: "default",
+        pane_id: "pane-1",
+        context_revision: 1,
+        replay_cursor_time: null,
+        replay_cutoff_utc: null,
+        indicators: [onBarCloseInd],
+      });
+
+      await act(async () => {
+        await useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "forming_tick" });
+      });
+      expect(fetchAgentMtfTableMock).not.toHaveBeenCalled();
+      expect(fetchAgentIndicatorsMock).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "bar_close" });
+        await useAgentStore.getState().requestPaneIndicatorsRefresh("pane-1", { reason: "table_shown" });
+      });
+      expect(fetchAgentIndicatorsMock).toHaveBeenCalledTimes(2);
+      expect(fetchAgentMtfTableMock).not.toHaveBeenCalled();
+    } finally {
+      useChartSettingsStore.getState().reset();
+    }
   });
 });

@@ -378,8 +378,8 @@ def test_forming_rev_race_rejects_mixed_snapshot_and_fails_closed_after_max_atte
             "indicator_id": "tm-race",
             "name": "Trend Magic",
             "mode": "live_indicator",
-            "confirmation_timing": "on_bar_close",
-            "repaint_allowed": False,
+            "confirmation_timing": "intrabar",
+            "repaint_allowed": True,
             "detection_rule": {
                 "kind": "trend_magic",
                 "mtf_timeframes": ["15m"],

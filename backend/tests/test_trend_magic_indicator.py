@@ -1760,14 +1760,15 @@ async def _setup_live_tm_pane(
     mtf_timeframes: list[str],
     live_mode: bool = False,
     indicator_id: str = "tm-live-mtf",
+    confirmation_timing: str = "on_bar_close",
 ) -> dict[str, Any]:
     spec = {
         "spec_version": "1.0",
         "indicator_id": indicator_id,
         "name": f"TM {indicator_id}",
         "mode": "live_indicator",
-        "confirmation_timing": "on_bar_close",
-        "repaint_allowed": False,
+        "confirmation_timing": confirmation_timing,
+        "repaint_allowed": confirmation_timing == "intrabar",
         "detection_rule": {
             "kind": "trend_magic",
             "cci_period": 3,
@@ -1847,7 +1848,11 @@ async def test_trend_magic_mtf_live_reopen_1801_and_missing_close_stale_recovery
             )
             ctx = app.state.chart_context_service
             await _setup_live_tm_pane(
-                ctx, cid=cid, pane_tf="15m", mtf_timeframes=["405m", "15m"]
+                ctx,
+                cid=cid,
+                pane_tf="15m",
+                mtf_timeframes=["405m", "15m"],
+                confirmation_timing="intrabar",
             )
             listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
             rows = {
@@ -1961,7 +1966,13 @@ async def test_trend_magic_mtf_positive_tick_skew_guard(tmp_path: Path) -> None:
                 root_symbol="MES",
             )
             ctx = app.state.chart_context_service
-            await _setup_live_tm_pane(ctx, cid=cid, pane_tf="15m", mtf_timeframes=["15m"])
+            await _setup_live_tm_pane(
+                ctx,
+                cid=cid,
+                pane_tf="15m",
+                mtf_timeframes=["15m"],
+                confirmation_timing="intrabar",
+            )
             skew_listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
             skew_row = skew_listed["indicators"][0]["outputs"]["tables"][0]["rows"][0]
             assert skew_row["is_forming"] is False
@@ -2106,7 +2117,12 @@ async def test_trend_magic_mtf_custom_30m_and_9m_forming_and_supersession(
 
             ctx = app.state.chart_context_service
             await _setup_live_tm_pane(
-                ctx, cid=cid, pane_tf="30m", mtf_timeframes=["30m"], indicator_id="tm-30m"
+                ctx,
+                cid=cid,
+                pane_tf="30m",
+                mtf_timeframes=["30m"],
+                indicator_id="tm-30m",
+                confirmation_timing="intrabar",
             )
             listed_30m = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
             row_30m = listed_30m["indicators"][0]["outputs"]["tables"][0]["rows"][0]
@@ -2172,7 +2188,12 @@ async def test_trend_magic_mtf_custom_30m_and_9m_forming_and_supersession(
                 root_symbol="MES",
             )
             await _setup_live_tm_pane(
-                ctx, cid=cid, pane_tf="3m", mtf_timeframes=["9m"], indicator_id="tm-9m"
+                ctx,
+                cid=cid,
+                pane_tf="3m",
+                mtf_timeframes=["9m"],
+                indicator_id="tm-9m",
+                confirmation_timing="intrabar",
             )
             listed_9m = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
             by_id_9m = {ind["indicator_id"]: ind for ind in listed_9m["indicators"]}
@@ -2244,7 +2265,12 @@ async def test_trend_magic_mtf_provisional_updates_mode_isolation_and_absent_pro
 
             ctx = app.state.chart_context_service
             spec = await _setup_live_tm_pane(
-                ctx, cid=cid, pane_tf="15m", mtf_timeframes=["15m"], live_mode=False
+                ctx,
+                cid=cid,
+                pane_tf="15m",
+                mtf_timeframes=["15m"],
+                live_mode=False,
+                confirmation_timing="intrabar",
             )
 
             # Tick 1 (sim live_mode=False)
@@ -2282,7 +2308,7 @@ async def test_trend_magic_mtf_provisional_updates_mode_isolation_and_absent_pro
             row_2 = ind_2["outputs"]["tables"][0]["rows"][0]
             assert row_2["is_forming"] is True
             assert row_2["level"] != pytest.approx(row_1["level"], abs=1e-4)
-            assert ind_2["outputs"]["lines"][0]["points"] == pane_pts_1
+            assert ind_2["outputs"]["lines"][0]["points"][:-1] == pane_pts_1[:-1]
 
             # Feed radical tick on live_mode=True -> sim pane stays isolated at row_2
             app.state.bar_aggregator.process_tick(
@@ -3544,8 +3570,8 @@ async def test_trend_magic_mtf_quarantines_corrupted_live_source_for_native_cust
                 "indicator_id": "tm-30m-corrupt-15m",
                 "name": "TM 30m Corrupt 15m",
                 "mode": "live_indicator",
-                "confirmation_timing": "on_bar_close",
-                "repaint_allowed": False,
+                "confirmation_timing": "intrabar",
+                "repaint_allowed": True,
                 "detection_rule": {
                     "kind": "trend_magic",
                     "cci_period": 20,
@@ -3859,6 +3885,7 @@ async def test_trend_magic_mtf_live_closed_bar_cache_avoids_redundant_resample(
                 pane_tf="5m",
                 mtf_timeframes=["45m"],
                 indicator_id="tm-45m-cache",
+                confirmation_timing="intrabar",
             )
 
             ctx._mtf_closed_bar_cache.clear()
@@ -5346,6 +5373,161 @@ async def test_bt7h_live_eval_inputs_cancelled_to_thread_worker_drains_before_ne
     assert state_2 is not None
     assert trunc_2 is True
     assert len(ctx._bt7h_eval_inflight) == 0
+
+
+async def test_trend_magic_mtf_table_on_bar_close_excludes_forming_bar(
+    tmp_path: Path,
+) -> None:
+    """Contract: With default confirmation_timing='on_bar_close', live MTF table excludes
+    the open forming bar and matches the Trend Magic line's last closed point.
+
+    Defect caught: _load_trend_magic_mtf_inputs hardcoded include_forming=True in live mode,
+    causing the MTF table dot/level to flip on forming ticks while the line stayed on closed bars.
+    """
+    reopen_1800 = _ny_ts(2026, 12, 8, 18, 0)
+    reopen_1801 = _ny_ts(2026, 12, 8, 18, 1)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: reopen_1801)
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            start_15m = _ny_ts(2026, 12, 7, 18, 0)
+            raw_15m = _build_session_bars_until(
+                start_15m, close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            bull_15m = [
+                _make_bar(
+                    b.time,
+                    5000.0 + i * 2.0,
+                    5003.0 + i * 2.0,
+                    4999.0 + i * 2.0,
+                    5002.0 + i * 2.0,
+                    volume=100.0 + i,
+                )
+                for i, b in enumerate(raw_15m)
+            ]
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bull_15m,
+                root_symbol="MES",
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bull_15m[0].time,
+                close_1700,
+                status="COMPLETE",
+            )
+            crash_tick = NormalizedTick(
+                contract_id=cid,
+                live_mode=False,
+                timestamp_utc_sec=reopen_1800 + 30,
+                price=4500.0,
+                volume=25.0,
+            )
+            app.state.bar_aggregator.process_tick(
+                crash_tick, now_utc=reopen_1801, root_symbol="MES"
+            )
+            ctx = app.state.chart_context_service
+            await _setup_live_tm_pane(
+                ctx, cid=cid, pane_tf="15m", mtf_timeframes=["15m"]
+            )
+
+            listed = await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            ind = listed["indicators"][0]
+            assert ind["confirmation_timing"] == "on_bar_close"
+            line_pts = ind["outputs"]["lines"][0]["points"]
+            last_line_pt = line_pts[-1]
+            expected_dir = "bull" if last_line_pt["color"] == "#2962ff" else "bear"
+            assert expected_dir == "bull"
+
+            row = ind["outputs"]["tables"][0]["rows"][0]
+            assert row["timeframe"] == "15m"
+            assert row["is_forming"] is False
+            assert row["direction"] == expected_dir
+            assert row["level"] == pytest.approx(last_line_pt["value"], rel=1e-12)
+
+            mtf_only = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            mtf_row = mtf_only["tables_by_indicator_id"]["tm-live-mtf"][0]["rows"][0]
+            assert mtf_row["is_forming"] is False
+            assert mtf_row["direction"] == expected_dir
+            assert mtf_row["level"] == pytest.approx(last_line_pt["value"], rel=1e-12)
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+async def test_trend_magic_mtf_on_bar_close_skips_forming_snapshot_and_live_source_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: on_bar_close MTF table snapshots skip _capture_forming_state and omit
+    live forming source keys (cutoff=None) from _collect_relevant_keys_with_cutoffs.
+
+    Defect caught: Unnecessary forming-state coupling causing spurious coherence retries or
+    dependence on live forming 15m/1m keys when confirmation_timing='on_bar_close'.
+    """
+    reopen_1801 = _ny_ts(2026, 12, 8, 18, 1)
+    close_1700 = _ny_ts(2026, 12, 8, 17, 0)
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: reopen_1801)
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.H26"
+            start_15m = _ny_ts(2026, 12, 7, 18, 0)
+            bars_15m = _build_session_bars_until(
+                start_15m, close_1700, "15m", tf_sec=900, root_symbol="MES"
+            )
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m,
+                root_symbol="MES",
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15m[0].time,
+                close_1700,
+                status="COMPLETE",
+            )
+            ctx = app.state.chart_context_service
+            await _setup_live_tm_pane(
+                ctx,
+                cid=cid,
+                pane_tf="15m",
+                mtf_timeframes=["30m"],
+                indicator_id="tm-30m-closed",
+                confirmation_timing="on_bar_close",
+            )
+
+            ws = await ctx._ensure_workspace("default")
+            pane = ws.panes["pane-1"]
+            records = list(ws.active_indicators["pane-1"].values())
+            rel_keys = ctx._collect_relevant_keys_with_cutoffs(
+                records,
+                pane.to_dict(),
+                effective_cursor=None,
+                replay_cutoff_utc=None,
+                include_mtf_table=True,
+                now_utc=reopen_1801,
+                tables_only=True,
+            )
+            assert not any(cutoff is None for _, cutoff in rel_keys), (
+                f"Expected no cutoff=None forming keys for on_bar_close MTF: {rel_keys}"
+            )
+
+            capture_calls = 0
+            orig_capture = ctx._capture_forming_state
+
+            def _spy_capture(*args: Any, **kwargs: Any) -> Any:
+                nonlocal capture_calls
+                capture_calls += 1
+                return orig_capture(*args, **kwargs)
+
+            monkeypatch.setattr(ctx, "_capture_forming_state", _spy_capture)
+            await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            await ctx.list_indicators(workspace_id="default", pane_id="pane-1")
+            assert capture_calls == 0
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
 
 
 

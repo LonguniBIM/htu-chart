@@ -632,6 +632,41 @@ def _subtract_intervals_many(
     return _coalesce_intervals(remaining)
 
 
+def _subtract_intervals_fast(
+    base: Sequence[tuple[int, int]],
+    cutouts: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtract cutouts from base in O((N + M) log(N + M)) via coalesced sweep-line."""
+    norm_base = _coalesce_intervals([(s, e) for s, e in base if s < e])
+    if not norm_base:
+        return []
+    norm_cuts = _coalesce_intervals([(s, e) for s, e in cutouts if s < e])
+    if not norm_cuts:
+        return norm_base
+    result: list[tuple[int, int]] = []
+    j = 0
+    n_cuts = len(norm_cuts)
+    for b_s, b_e in norm_base:
+        cur_s = b_s
+        while j < n_cuts and norm_cuts[j][1] <= cur_s:
+            j += 1
+        k = j
+        while k < n_cuts and norm_cuts[k][0] < b_e:
+            c_s, c_e = norm_cuts[k]
+            if cur_s < c_s:
+                result.append((cur_s, c_s))
+            if c_e > cur_s:
+                cur_s = c_e
+            if c_e <= b_e:
+                j = k + 1
+            if cur_s >= b_e:
+                break
+            k += 1
+        if cur_s < b_e:
+            result.append((cur_s, b_e))
+    return result
+
+
 class _IntervalCoverDSU:
     """Coordinate-compressed next-uncovered Union-Find for interval coverage queries."""
 
@@ -1951,15 +1986,30 @@ class SqliteStore:
         cutouts: Sequence[tuple[int, int]],
         now_ts: int,
     ) -> None:
-        valid_cutouts = [(c_s, c_e) for c_s, c_e in cutouts if c_s < c_e]
+        valid_cutouts = _coalesce_intervals([(c_s, c_e) for c_s, c_e in cutouts if c_s < c_e])
         if not valid_cutouts or not non_complete_rows:
             return
+        cutout_ends = [c_e for _, c_e in valid_cutouts]
+        n_cuts = len(valid_cutouts)
         for row in non_complete_rows:
             orig_s = int(row["start_ts"])
             orig_e = int(row["end_ts"])
-            if not any(c_s < orig_e and c_e > orig_s for c_s, c_e in valid_cutouts):
+            idx = bisect.bisect_right(cutout_ends, orig_s)
+            if idx >= n_cuts or valid_cutouts[idx][0] >= orig_e:
                 continue
-            rem = _subtract_intervals_many([(orig_s, orig_e)], valid_cutouts)
+            rem: list[tuple[int, int]] = []
+            cur_s = orig_s
+            while idx < n_cuts and valid_cutouts[idx][0] < orig_e:
+                c_s, c_e = valid_cutouts[idx]
+                if cur_s < c_s:
+                    rem.append((cur_s, c_s))
+                if c_e > cur_s:
+                    cur_s = c_e
+                if cur_s >= orig_e:
+                    break
+                idx += 1
+            if cur_s < orig_e:
+                rem.append((cur_s, orig_e))
             if not rem:
                 conn.execute("DELETE FROM coverage_intervals WHERE id = ?", (row["id"],))
             elif len(rem) == 1:
@@ -3357,6 +3407,334 @@ class SqliteStore:
             op_default_class=PriorityClass.P0,
         )
 
+    def _commit_paired_repair_spans_sync(
+        self,
+        key: StorageDatasetKey,
+        start_ts: int,
+        end_ts: int,
+        *,
+        fence_seq: int,
+        extra_gap_spans: Sequence[tuple[int, int]] = (),
+        extra_complete_spans: Sequence[tuple[int, int]] = (),
+        clear_provider_gaps: bool = True,
+        commit_fence_guard: Callable[[], bool] | None = None,
+        require_source_complete_key: StorageDatasetKey | None = None,
+        require_source_snapshot: tuple[StorageDatasetKey, int, int] | None = None,
+        require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
+        require_1m_full_cover: bool = True,
+        forbid_source_complete_key: StorageDatasetKey | None = None,
+    ) -> None:
+        """Atomically commit extra_gap_spans and extra_complete_spans in one transaction."""
+        if start_ts > end_ts:
+            raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
+        valid_gap_spans: list[tuple[int, int]] = []
+        for g_s, g_e in extra_gap_spans:
+            if g_s > g_e:
+                raise ValueError(f"gap span start_ts ({g_s}) must be <= end_ts ({g_e})")
+            if g_s < g_e:
+                valid_gap_spans.append((int(g_s), int(g_e)))
+        valid_complete_spans: list[tuple[int, int]] = []
+        for c_s, c_e in extra_complete_spans:
+            if c_s > c_e:
+                raise ValueError(f"complete span start_ts ({c_s}) must be <= end_ts ({c_e})")
+            if c_s < c_e:
+                valid_complete_spans.append((int(c_s), int(c_e)))
+
+        now_ts = self._now_utc()
+        key_params = self._key_params(key)
+        eff_min_ts = min(
+            [
+                start_ts,
+                *(s for s, _ in valid_gap_spans),
+                *(s for s, _ in valid_complete_spans),
+            ]
+        )
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock:
+            coord = self._coordinator
+            commit_ok = False
+            if coord is not None:
+                coord.begin_write(key, min_ts=eff_min_ts)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    started_tx = False
+                    try:
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                            started_tx = True
+
+                        eff_status: CoverageStatus = (
+                            "COMPLETE" if valid_complete_spans else "PROVIDER_GAP"
+                        )
+                        eff_req_src = (
+                            require_source_complete_key if valid_complete_spans else None
+                        )
+                        eff_req_snap = (
+                            require_source_snapshot if valid_complete_spans else None
+                        )
+                        self._verify_repair_guards_locked(
+                            conn,
+                            key,
+                            start_ts,
+                            end_ts,
+                            status=eff_status,
+                            repair_fence_seq=fence_seq,
+                            commit_fence_guard=commit_fence_guard,
+                            require_source_complete_key=eff_req_src,
+                            require_source_snapshot=eff_req_snap,
+                            require_1m_verified_ancient=require_1m_verified_ancient,
+                            require_1m_full_cover=require_1m_full_cover,
+                            forbid_source_complete_key=forbid_source_complete_key,
+                        )
+
+                        if not valid_gap_spans and not valid_complete_spans:
+                            if started_tx and conn.in_transaction:
+                                conn.commit()
+                            commit_ok = True
+                            return
+
+                        rows = conn.execute(
+                            """
+                            SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
+                                   provider_gap, fence_seq, repair_reason
+                            FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                            ORDER BY start_ts ASC, id ASC
+                            """,
+                            key_params,
+                        ).fetchall()
+
+                        complete_ranges: list[tuple[int, int]] = []
+                        complete_rows_with_seq: list[tuple[int, int, int, str]] = []
+                        non_complete_rows: list[sqlite3.Row] = []
+                        for row in rows:
+                            if row["status"] == "COMPLETE":
+                                c_s = int(row["start_ts"])
+                                c_e = int(row["end_ts"])
+                                complete_ranges.append((c_s, c_e))
+                                complete_rows_with_seq.append(
+                                    (
+                                        c_s,
+                                        c_e,
+                                        int(row["fence_seq"]),
+                                        str(row["repair_reason"] or ""),
+                                    )
+                                )
+                            else:
+                                non_complete_rows.append(row)
+
+                        clearable_rows = [
+                            row
+                            for row in non_complete_rows
+                            if int(row["fence_seq"]) == fence_seq
+                            or (clear_provider_gaps and row["status"] == "PROVIDER_GAP")
+                        ]
+                        clearable_ids = {int(row["id"]) for row in clearable_rows}
+                        blocking_other_rows = [
+                            row
+                            for row in non_complete_rows
+                            if int(row["id"]) not in clearable_ids
+                        ]
+                        protected_other = [
+                            (int(row["start_ts"]), int(row["end_ts"]))
+                            for row in blocking_other_rows
+                        ]
+
+                        pending_gap_pieces = _subtract_intervals_fast(
+                            valid_gap_spans, protected_other
+                        )
+                        pending_complete_pieces = _subtract_intervals_fast(
+                            valid_complete_spans, protected_other
+                        )
+                        final_gap_pieces = _subtract_intervals_fast(
+                            pending_gap_pieces, pending_complete_pieces
+                        )
+
+                        if not final_gap_pieces and not pending_complete_pieces:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return
+
+                        all_written_pieces = _coalesce_intervals(
+                            final_gap_pieces + pending_complete_pieces
+                        )
+                        self._trim_non_complete_rows_locked(
+                            conn,
+                            key_params,
+                            clearable_rows,
+                            all_written_pieces,
+                            now_ts,
+                        )
+
+                        if complete_ranges or pending_complete_pieces:
+                            surviving_complete = _subtract_intervals_fast(
+                                complete_ranges, pending_gap_pieces
+                            )
+                            coalesced_complete = _coalesce_intervals(
+                                surviving_complete + pending_complete_pieces
+                            )
+                            conn.execute(
+                                """
+                                DELETE FROM coverage_intervals
+                                WHERE provider = ? AND live_mode = ?
+                                  AND contract_id = ? AND timeframe = ?
+                                  AND status = 'COMPLETE'
+                                """,
+                                key_params,
+                            )
+                            eff_written_seq = int(fence_seq)
+                            n_crows = len(complete_rows_with_seq)
+                            n_pcomp = len(pending_complete_pieces)
+                            ci = 0
+                            pi = 0
+                            complete_insert_rows: list[tuple[Any, ...]] = []
+                            for c_s, c_e in coalesced_complete:
+                                while ci < n_crows and complete_rows_with_seq[ci][1] <= c_s:
+                                    ci += 1
+                                c_fence_seq = 0
+                                ck = ci
+                                while ck < n_crows and complete_rows_with_seq[ck][0] < c_e:
+                                    if complete_rows_with_seq[ck][1] > c_s:
+                                        r_seq = complete_rows_with_seq[ck][2]
+                                        if r_seq > c_fence_seq:
+                                            c_fence_seq = r_seq
+                                    ck += 1
+                                while pi < n_pcomp and pending_complete_pieces[pi][1] <= c_s:
+                                    pi += 1
+                                overlaps_new_complete = (
+                                    pi < n_pcomp and pending_complete_pieces[pi][0] < c_e
+                                )
+                                if overlaps_new_complete and eff_written_seq > c_fence_seq:
+                                    c_fence_seq = eff_written_seq
+                                c_reason = (
+                                    "paired_repair_complete"
+                                    if (
+                                        overlaps_new_complete
+                                        and eff_written_seq > 0
+                                        and c_fence_seq == eff_written_seq
+                                    )
+                                    else ""
+                                )
+                                complete_insert_rows.append(
+                                    (
+                                        *key_params,
+                                        c_s,
+                                        c_e,
+                                        now_ts,
+                                        c_fence_seq,
+                                        c_reason,
+                                    )
+                                )
+                            if complete_insert_rows:
+                                conn.executemany(
+                                    """
+                                    INSERT INTO coverage_intervals (
+                                        provider, live_mode, contract_id, timeframe,
+                                        start_ts, end_ts, status, quarantined_count,
+                                        truncated, provider_gap, updated_at_utc,
+                                        fence_seq, repair_reason
+                                    ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, ?)
+                                    """,
+                                    complete_insert_rows,
+                                )
+
+                        if final_gap_pieces:
+                            eff_gap_seq = int(fence_seq)
+                            conn.executemany(
+                                """
+                                INSERT INTO coverage_intervals (
+                                    provider, live_mode, contract_id, timeframe,
+                                    start_ts, end_ts, status, quarantined_count,
+                                    truncated, provider_gap, updated_at_utc,
+                                    fence_seq, repair_reason
+                                ) VALUES (
+                                    ?, ?, ?, ?, ?, ?, 'PROVIDER_GAP', 0, 0, 1,
+                                    ?, ?, 'paired_repair_gap'
+                                )
+                                """,
+                                [
+                                    (*key_params, g_s, g_e, now_ts, eff_gap_seq)
+                                    for g_s, g_e in final_gap_pieces
+                                ],
+                            )
+
+                        if fence_seq > 0:
+                            fence_log_rows: list[tuple[Any, ...]] = [
+                                (
+                                    *key_params,
+                                    g_s,
+                                    g_e,
+                                    int(fence_seq),
+                                    "PROVIDER_GAP",
+                                    now_ts,
+                                )
+                                for g_s, g_e in final_gap_pieces
+                            ]
+                            fence_log_rows.extend(
+                                (
+                                    *key_params,
+                                    c_s,
+                                    c_e,
+                                    int(fence_seq),
+                                    "COMPLETE",
+                                    now_ts,
+                                )
+                                for c_s, c_e in pending_complete_pieces
+                            )
+                            if fence_log_rows:
+                                conn.executemany(
+                                    """
+                                    INSERT INTO coverage_fence_log (
+                                        provider, live_mode, contract_id, timeframe,
+                                        start_ts, end_ts, fence_seq, status, created_at_utc
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    fence_log_rows,
+                                )
+
+                        self._verify_repair_guards_locked(
+                            conn,
+                            key,
+                            start_ts,
+                            end_ts,
+                            status=eff_status,
+                            repair_fence_seq=None,
+                            commit_fence_guard=commit_fence_guard,
+                            require_source_complete_key=eff_req_src,
+                            require_source_snapshot=eff_req_snap,
+                            require_1m_verified_ancient=require_1m_verified_ancient,
+                            require_1m_full_cover=require_1m_full_cover,
+                            forbid_source_complete_key=forbid_source_complete_key,
+                        )
+
+                        conn.commit()
+                        commit_ok = True
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+            finally:
+                if coord is not None:
+                    if valid_complete_spans:
+                        coord.end_write(
+                            key,
+                            committed=commit_ok,
+                            min_ts=eff_min_ts,
+                            is_quality_mutation=True,
+                        )
+                    else:
+                        coord.end_write(
+                            key,
+                            committed=commit_ok,
+                            min_ts=eff_min_ts,
+                        )
+
     async def commit_paired_repair(
         self,
         key: StorageDatasetKey,
@@ -3425,35 +3803,24 @@ class SqliteStore:
                 return False
             try:
                 if extra_complete_spans is not None or extra_gap_spans is not None:
-                    for g_s, g_e in extra_gap_spans or ():
-                        await self.record_coverage(
-                            key,
-                            g_s,
-                            g_e,
-                            status="PROVIDER_GAP",
-                            provider_gap=True,
-                            fence_seq=fence_seq,
-                            repair_reason="paired_repair_gap",
-                            repair_fence_seq=fence_seq,
-                            clear_provider_gaps=clear_provider_gaps,
-                            commit_fence_guard=commit_fence_guard,
-                            _quality_lock_held=True,
-                        )
-                    for c_s, c_e in extra_complete_spans or ():
-                        await self.record_coverage(
-                            key,
-                            c_s,
-                            c_e,
-                            status="COMPLETE",
-                            heal_existing=True,
-                            fence_seq=fence_seq,
-                            repair_reason="paired_repair_complete",
-                            repair_fence_seq=fence_seq,
-                            clear_provider_gaps=clear_provider_gaps,
-                            commit_fence_guard=commit_fence_guard,
-                            require_source_complete_key=require_source_complete_key,
-                            _quality_lock_held=True,
-                        )
+                    await run_in_arbiter(
+                        self._commit_paired_repair_spans_sync,
+                        key,
+                        start_ts,
+                        end_ts,
+                        fence_seq=fence_seq,
+                        extra_gap_spans=extra_gap_spans or (),
+                        extra_complete_spans=extra_complete_spans or (),
+                        clear_provider_gaps=clear_provider_gaps,
+                        commit_fence_guard=commit_fence_guard,
+                        require_source_complete_key=require_source_complete_key,
+                        require_source_snapshot=require_source_snapshot,
+                        require_1m_verified_ancient=require_1m_verified_ancient,
+                        require_1m_full_cover=require_1m_full_cover,
+                        forbid_source_complete_key=forbid_source_complete_key,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
                     return True
                 if partial_complete_start is not None:
                     await self.record_coverage(

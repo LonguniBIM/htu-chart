@@ -1876,6 +1876,7 @@ class ChartContextService:
                             root_symbol=root_symbol,
                             live_mode=pane_live_mode,
                             replay_cutoff_utc=replay_cutoff_utc,
+                            confirmation_timing=rec.confirmation_timing,
                             cache=mtf_load_cache,
                             forming_snapshot=forming_snapshot,
                             now_utc=eval_now,
@@ -4491,6 +4492,7 @@ class ChartContextService:
         root_symbol: str,
         live_mode: bool,
         replay_cutoff_utc: int | None,
+        confirmation_timing: Literal["on_bar_close", "intrabar"] = "on_bar_close",
         cache: (
             dict[tuple[str, bool, str, int, int | None, bool, bool], TrendMagicMtfTimeframeInput]
             | None
@@ -4504,7 +4506,7 @@ class ChartContextService:
             max(_DEFAULT_BAR_LIMIT, max(rule.cci_period, rule.atr_period) + 200),
         )
         require_complete_buckets = True
-        include_forming = replay_cutoff_utc is None
+        include_forming = (replay_cutoff_utc is None) and (confirmation_timing == "intrabar")
         mtf_inputs: dict[str, TrendMagicMtfTimeframeInput] = {}
         pending_loads: list[tuple[str, tuple[str, bool, str, int, int | None, bool, bool]]] = []
         seen_keys: set[tuple[str, bool, str, int, int | None, bool, bool]] = set()
@@ -4673,6 +4675,7 @@ class ChartContextService:
                     root_symbol=root_symbol,
                     live_mode=live_mode,
                     replay_cutoff_utc=replay_cutoff_utc,
+                    confirmation_timing=confirmation_timing,
                     now_utc=eval_now,
                 )
                 if tm_rule.show_mtf_table and include_mtf_table
@@ -5319,6 +5322,7 @@ class ChartContextService:
                             live_source_tf = resolve_live_stream_timeframe(norm_tf)
                             if (
                                 replay_cutoff_utc is None
+                                and rec.confirmation_timing == "intrabar"
                                 and norm_tf not in LIVE_AGGREGATION_TIMEFRAMES
                             ):
                                 _add_key(
@@ -5436,8 +5440,17 @@ class ChartContextService:
                     if attempt + 1 < max_attempts:
                         await asyncio.sleep(0.005)
                     continue
-                if eff_cursor is not None:
-                    # F08: Replay snapshots never depend on live forming ticks.
+                has_intrabar_mtf = any(
+                    rec.confirmation_timing == "intrabar"
+                    and rec.tier == "rule_spec"
+                    and rec.rule_spec is not None
+                    and isinstance(rec.rule_spec.detection_rule, TrendMagicDetectionRule)
+                    and rec.rule_spec.detection_rule.show_mtf_table
+                    and include_mtf_table
+                    for rec in matching_records
+                )
+                if eff_cursor is not None or not has_intrabar_mtf:
+                    # F08: Replay and on_bar_close MTF never depend on live forming ticks.
                     forming_snapshot: dict[str, OHLCVBar] | None = None
                     pre_forming_rev: int | None = None
                 else:
@@ -5687,8 +5700,11 @@ class ChartContextService:
                     if attempt + 1 < max_attempts:
                         await asyncio.sleep(0.005)
                     continue
-                if eff_cursor is not None:
-                    # F08: Replay snapshots never depend on live forming ticks.
+                has_intrabar_mtf = any(
+                    rec.confirmation_timing == "intrabar" for rec in mtf_records
+                )
+                if eff_cursor is not None or not has_intrabar_mtf:
+                    # F08: Replay and on_bar_close MTF never depend on live forming ticks.
                     forming_snapshot = None
                     pre_forming_rev: int | None = None
                 else:
@@ -5879,6 +5895,7 @@ class ChartContextService:
                 root_symbol=root_symbol,
                 live_mode=pane_live_mode,
                 replay_cutoff_utc=replay_cutoff_utc,
+                confirmation_timing=rec.confirmation_timing,
                 cache=mtf_load_cache,
                 forming_snapshot=forming_snapshot,
                 now_utc=eval_now,

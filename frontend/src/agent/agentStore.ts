@@ -4678,11 +4678,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       const meta = resolvePaneMtfContext(paneId, state);
       const tableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
       const hasIntrabar = paneIndicators.some((ind) => ind.confirmation_timing === "intrabar");
+      const activeMtfIndicator = selectActiveTrendMagicTableIndicator(paneIndicators);
       const hasVisibleMtf =
         meta.playbackMode !== "replay" &&
         meta.replayCursorTime === null &&
         tableVisible &&
-        selectActiveTrendMagicTableIndicator(paneIndicators) !== null;
+        activeMtfIndicator !== null &&
+        activeMtfIndicator.confirmation_timing === "intrabar";
       if (!hasIntrabar && !hasVisibleMtf) {
         clearPaneFormingFlushTimer(paneId);
         return null;
@@ -4723,11 +4725,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           const curMeta = resolvePaneMtfContext(paneId, curState);
           const curTableVisible = useChartSettingsStore.getState().trendMagicTableVisible;
           const stillIntrabar = curInds.some((ind) => ind.confirmation_timing === "intrabar");
+          const curActiveMtfIndicator = selectActiveTrendMagicTableIndicator(curInds);
           const stillVisibleMtf =
             curMeta.playbackMode !== "replay" &&
             curMeta.replayCursorTime === null &&
             curTableVisible &&
-            selectActiveTrendMagicTableIndicator(curInds) !== null;
+            curActiveMtfIndicator !== null &&
+            curActiveMtfIndicator.confirmation_timing === "intrabar";
           if (!stillIntrabar && !stillVisibleMtf) {
             return;
           }
