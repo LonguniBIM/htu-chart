@@ -632,26 +632,43 @@ def _subtract_intervals_many(
     return _coalesce_intervals(remaining)
 
 
-def _merge_disjoint_interval(
-    spans: list[tuple[int, int]],
-    starts: list[int],
-    start_ts: int,
-    end_ts: int,
-) -> None:
-    if start_ts >= end_ts:
-        return
-    lo = bisect.bisect_left(starts, start_ts)
-    if lo > 0 and spans[lo - 1][1] >= start_ts:
-        lo -= 1
-        start_ts = min(start_ts, spans[lo][0])
-        end_ts = max(end_ts, spans[lo][1])
-    hi = lo
-    n = len(spans)
-    while hi < n and spans[hi][0] <= end_ts:
-        end_ts = max(end_ts, spans[hi][1])
-        hi += 1
-    spans[lo:hi] = [(start_ts, end_ts)]
-    starts[lo:hi] = [start_ts]
+class _IntervalCoverDSU:
+    """Coordinate-compressed next-uncovered Union-Find for interval coverage queries."""
+
+    def __init__(self, endpoints: Sequence[int]) -> None:
+        self._coords = sorted(set(endpoints))
+        self._idx_of = {ts: idx for idx, ts in enumerate(self._coords)}
+        m = max(0, len(self._coords) - 1)
+        self._parent = list(range(m + 1))
+
+    def _find(self, x: int) -> int:
+        parent = self._parent
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            nxt = parent[x]
+            parent[x] = root
+            x = nxt
+        return root
+
+    def mark_covered(self, start_ts: int, end_ts: int) -> None:
+        if start_ts >= end_ts or not self._coords:
+            return
+        left = self._idx_of[start_ts]
+        right = self._idx_of[end_ts]
+        i = self._find(left)
+        while i < right:
+            nxt = self._find(i + 1)
+            self._parent[i] = nxt
+            i = nxt
+
+    def is_covered(self, start_ts: int, end_ts: int) -> bool:
+        if start_ts >= end_ts or not self._coords:
+            return False
+        left = self._idx_of[start_ts]
+        right = self._idx_of[end_ts]
+        return left >= right or self._find(left) >= right
 
 
 def _spans_cover_bisect(
@@ -856,11 +873,20 @@ class SqliteStore:
                     s_ci = sorted(
                         ci_by_stream.get(skey, ()), key=lambda item: item[2], reverse=True
                     )
+                    endpoints: list[int] = []
+                    for r in s_rows:
+                        rs = int(r["start_ts"])
+                        re_ts = int(r["end_ts"])
+                        if rs < re_ts:
+                            endpoints.append(rs)
+                            endpoints.append(re_ts)
+                    for cs, ce, _ in s_ci:
+                        if cs < ce:
+                            endpoints.append(cs)
+                            endpoints.append(ce)
+                    higher_log_cover = _IntervalCoverDSU(endpoints)
+                    higher_ci_cover = _IntervalCoverDSU(endpoints)
                     ci_ptr = 0
-                    higher_ci_spans: list[tuple[int, int]] = []
-                    higher_ci_starts: list[int] = []
-                    higher_log_spans: list[tuple[int, int]] = []
-                    higher_log_starts: list[int] = []
 
                     # s_rows is already ordered by fence_seq DESC from SQL ORDER BY.
                     idx = 0
@@ -868,12 +894,7 @@ class SqliteStore:
                     while idx < n_rows:
                         current_seq = int(s_rows[idx]["fence_seq"])
                         while ci_ptr < len(s_ci) and s_ci[ci_ptr][2] >= current_seq:
-                            _merge_disjoint_interval(
-                                higher_ci_spans,
-                                higher_ci_starts,
-                                s_ci[ci_ptr][0],
-                                s_ci[ci_ptr][1],
-                            )
+                            higher_ci_cover.mark_covered(s_ci[ci_ptr][0], s_ci[ci_ptr][1])
                             ci_ptr += 1
 
                         group_end = idx + 1
@@ -890,9 +911,7 @@ class SqliteStore:
                                 continue
                             r_start = int(r["start_ts"])
                             r_end = int(r["end_ts"])
-                            has_covering_newer = _spans_cover_bisect(
-                                higher_log_spans, higher_log_starts, r_start, r_end
-                            )
+                            has_covering_newer = higher_log_cover.is_covered(r_start, r_end)
                             if str(r["status"]) == "REPAIR_IN_PROGRESS":
                                 term_pair = term_by_seq.get(current_seq)
                                 has_covering_terminal = (
@@ -905,16 +924,12 @@ class SqliteStore:
                                     protected_ids.add(r_id)
                                     continue
                             if not cold_startup and not has_covering_newer and r_start < r_end:
-                                if not _spans_cover_bisect(
-                                    higher_ci_spans, higher_ci_starts, r_start, r_end
-                                ):
+                                if not higher_ci_cover.is_covered(r_start, r_end):
                                     protected_ids.add(r_id)
 
                         for g_idx in range(idx, group_end):
                             r = s_rows[g_idx]
-                            _merge_disjoint_interval(
-                                higher_log_spans,
-                                higher_log_starts,
+                            higher_log_cover.mark_covered(
                                 int(r["start_ts"]),
                                 int(r["end_ts"]),
                             )

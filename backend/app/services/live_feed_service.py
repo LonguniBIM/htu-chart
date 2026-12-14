@@ -5994,6 +5994,9 @@ class LiveFeedService:
                                     )
                                     if src_end <= b_s or src_bar.time >= b_e:
                                         continue
+                                    if bucket_open_utc(src_bar.time, "15m") != src_bar.time:
+                                        source_15m_valid = False
+                                        break
                                     val_15m = validate_ohlcv_bar(
                                         {
                                             "time": src_bar.time,
@@ -6273,6 +6276,7 @@ class LiveFeedService:
                             updated_wm = await self._sqlite.upsert_watermark(
                                 key_htf, target_wm_time
                             )
+                            _ensure_htf_gen()
                             c_state.watermarks[htf] = updated_wm.last_closed_bar_time
                             self._aggregator.set_last_closed_time(
                                 cid,

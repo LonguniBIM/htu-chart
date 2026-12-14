@@ -20,7 +20,7 @@ from app.engine.ohlcv import OHLCVBar
 from app.services.live_feed_service import LiveFeedService, _StaleGenerationAbort
 from app.storage.parquet_store import ParquetStore
 from app.storage.publication import _StoragePublicationCoordinator
-from app.storage.sqlite_store import SqliteStore
+from app.storage.sqlite_store import SqliteStore, _IntervalCoverDSU
 from app.topstep.auth import TopstepAuthService
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -2002,5 +2002,276 @@ async def test_trailing_pgap_delete_guard_preserves_concurrently_repaired_comple
         assert bars_45m[0].open == 6200.0
         cov_45m = await sqlite.get_coverage_intervals(key_45m)
         assert any(r.status == "COMPLETE" for r in cov_45m)
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_interval_cover_dsu_and_descending_disjoint_pruning(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-01 & P2-R03-01):
+    1. _IntervalCoverDSU marks and queries coalesced adjacent intervals in amortized O(alpha(N)).
+    2. Pruning 20,000 disjoint rows whose timestamps strictly decrease as fence_seq descends
+       (worst case for list-slice shifting) completes well under 0.5s via _IntervalCoverDSU.
+    """
+    dsu = _IntervalCoverDSU([0, 10, 20, 30, 40])
+    dsu.mark_covered(20, 30)
+    dsu.mark_covered(0, 20)
+    assert dsu.is_covered(0, 30) is True
+    assert dsu.is_covered(0, 40) is False
+    assert dsu.is_covered(10, 10) is False
+
+    db_path = tmp_path / "dsu_20k.db"
+    sqlite = SqliteStore(db_path, coordinator=_StoragePublicationCoordinator())
+    sqlite.initialize()
+    try:
+        old_ts = 1_000
+        now_ts = 1_000_000
+        n_rows = 20_000
+        ci_rows = [
+            ("topstepx", 0, CID_MES, "45m", i * 100, i * 100 + 60, "COMPLETE", i + 1, old_ts)
+            for i in range(n_rows)
+        ]
+        log_rows = [
+            ("topstepx", 0, CID_MES, "45m", i * 100, i * 100 + 60, i + 1, "COMPLETE", old_ts)
+            for i in range(n_rows)
+        ]
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            conn.executemany(
+                """
+                INSERT INTO coverage_intervals (
+                    provider, live_mode, contract_id, timeframe,
+                    start_ts, end_ts, status, quarantined_count,
+                    truncated, provider_gap, fence_seq, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)
+                """,
+                ci_rows,
+            )
+            conn.executemany(
+                """
+                INSERT INTO coverage_fence_log (
+                    provider, live_mode, contract_id, timeframe,
+                    start_ts, end_ts, fence_seq, status, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                log_rows,
+            )
+            conn.commit()
+
+        t0 = time.perf_counter()
+        deleted = sqlite.prune_coverage_fence_log_sync(
+            retention_sec=86_400, max_rows=5, now_utc=now_ts, cold_startup=False
+        )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5
+        assert deleted == n_rows - 1
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            rem = [
+                int(r["fence_seq"])
+                for r in conn.execute("SELECT fence_seq FROM coverage_fence_log").fetchall()
+            ]
+        assert rem == [n_rows]
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_case_a_rejects_off_boundary_15m_source_bar_and_preserves_corrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P2-R05-01): An off-boundary 15m source bar (e.g. +1s timestamp offset)
+    inside [b_s, b_e) must reject Case A and preserve CORRUPTED on the HTF bucket.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    t_1800 = _et_ts(2026, 3, 2, 18, 0)
+    t_1805 = t_1800 + 5 * 60
+    t_1808 = t_1800 + 8 * 60
+    t_1815 = t_1800 + 15 * 60
+    t_1830 = t_1800 + 30 * 60
+    t_1845 = t_1800 + 45 * 60
+    t_now = t_1845 + 60
+
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
+
+    try:
+        await parquet.upsert_bars(
+            key_15m,
+            [
+                OHLCVBar(t_1800, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+                OHLCVBar(t_1815, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+                OHLCVBar(t_1830, 6100.0, 6110.0, 6090.0, 6105.0, 100.0, is_closed=True),
+            ],
+        )
+        await sqlite.record_coverage(key_15m, t_1800, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_15m, t_1830)
+
+        await sqlite.record_coverage(key_1m, t_1800, t_1805, status="COMPLETE")
+        await sqlite.record_coverage(
+            key_1m, t_1805, t_1808, status="PROVIDER_GAP", truncated=False, provider_gap=True
+        )
+        await sqlite.record_coverage(key_1m, t_1808, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1m, t_1845 - 60, force=True)
+
+        await parquet.upsert_bars(
+            key_45m,
+            [OHLCVBar(t_1800, 9999.0, 9999.0, 9999.0, 9999.0, 1.0, is_closed=True)],
+        )
+        await sqlite.commit_quarantine_rule_a(key_45m, t_1800, t_1845, quarantined_count=1)
+        await sqlite.add_startup_pending_fences(key_45m, [(0, t_1845, "unknown_floor")])
+
+        orig_read_bars = parquet.read_bars
+
+        async def _inject_off_boundary_15m(
+            k: StorageDatasetKey, *args: Any, **kwargs: Any
+        ) -> list[OHLCVBar]:
+            bars = await orig_read_bars(k, *args, **kwargs)
+            if k == key_15m:
+                return [
+                    OHLCVBar(
+                        b.time + 1, b.open, b.high, b.low, b.close, b.volume, is_closed=b.is_closed
+                    )
+                    if b.time == t_1815
+                    else b
+                    for b in bars
+                ]
+            return bars
+
+        monkeypatch.setattr(parquet, "read_bars", _inject_off_boundary_15m)
+
+        hub = _ConnectedStubHub([CID_MES])
+        rest_stub = _RangeRestStub(omit_minutes={t_1805, t_1805 + 60, t_1805 + 120})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p2-r05-01")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest_stub,
+                parquet,
+                sqlite,
+                aggregator=BarAggregator(timeframes=("1m", "15m", "45m")),
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "45m"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+
+        cov_45m = await sqlite.get_coverage_intervals(key_45m)
+        assert any(r.status == "CORRUPTED" for r in cov_45m)
+        assert not any(r.status == "COMPLETE" for r in cov_45m)
+        assert svc.get_status_snapshot()["feed_state"] != "LIVE"
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_htf_watermark_upsert_generation_bump_aborts_before_mutating_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P1-03): A generation bump during await self._sqlite.upsert_watermark(key_htf, ...)
+    must raise _StaleGenerationAbort before mutating c_state.watermarks[htf] or calling
+    aggregator.set_last_closed_time.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    t_1800 = _et_ts(2026, 3, 2, 18, 0)
+    t_1845 = t_1800 + 45 * 60
+    t_now = t_1845 + 60
+
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
+
+    try:
+        bars_1m = [
+            OHLCVBar(t_1800 + i * 60, 6000.0, 6005.0, 5995.0, 6002.0, 5.0, is_closed=True)
+            for i in range(45)
+        ]
+        await parquet.upsert_bars(key_1m, bars_1m)
+        await sqlite.record_coverage(key_1m, t_1800, t_1845, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1m, t_1845 - 60, force=True)
+
+        hub = _ConnectedStubHub([CID_MES])
+        rest_stub = _RangeRestStub()
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-p1-03-wm")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                rest_stub,
+                parquet,
+                sqlite,
+                aggregator=BarAggregator(timeframes=("1m", "45m")),
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "45m"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+
+            orig_upsert_wm = sqlite.upsert_watermark
+            orig_recover_htf = svc._recover_higher_timeframes_from_1m
+            orig_set_last_closed = svc._aggregator.set_last_closed_time
+            aborted = False
+            mutated_after_wm: list[str] = []
+
+            async def _bump_on_45m_wm(k: StorageDatasetKey, *args: Any, **kwargs: Any) -> Any:
+                res = await orig_upsert_wm(k, *args, **kwargs)
+                if k == key_45m:
+                    svc._generation += 1
+                return res
+
+            async def _spy_recover_htf(*args: Any, **kwargs: Any) -> Any:
+                nonlocal aborted
+                try:
+                    return await orig_recover_htf(*args, **kwargs)
+                except _StaleGenerationAbort:
+                    aborted = True
+                    raise
+
+            def _spy_set_last_closed(
+                cid_arg: str,
+                live_arg: bool,
+                tf_arg: str,
+                ts_arg: int,
+                *,
+                authoritative: bool = False,
+            ) -> None:
+                if tf_arg == "45m" and authoritative:
+                    mutated_after_wm.append(f"set_last_closed:{ts_arg}")
+                orig_set_last_closed(
+                    cid_arg, live_arg, tf_arg, ts_arg, authoritative=authoritative
+                )
+
+            monkeypatch.setattr(sqlite, "upsert_watermark", _bump_on_45m_wm)
+            monkeypatch.setattr(svc, "_recover_higher_timeframes_from_1m", _spy_recover_htf)
+            monkeypatch.setattr(svc._aggregator, "set_last_closed_time", _spy_set_last_closed)
+
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert aborted is True
+            assert mutated_after_wm == []
+            assert "45m" not in svc._contracts[CID_MES].watermarks
     finally:
         sqlite.close()
