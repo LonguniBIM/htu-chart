@@ -714,6 +714,17 @@ class SqliteStore:
                                 AND term.fence_seq = coverage_fence_log.fence_seq
                                 AND term.status != 'REPAIR_IN_PROGRESS'
                           )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM coverage_fence_log AS newer
+                              WHERE newer.provider = coverage_fence_log.provider
+                                AND newer.live_mode = coverage_fence_log.live_mode
+                                AND newer.contract_id = coverage_fence_log.contract_id
+                                AND newer.timeframe = coverage_fence_log.timeframe
+                                AND newer.fence_seq > coverage_fence_log.fence_seq
+                                AND newer.start_ts < coverage_fence_log.end_ts
+                                AND newer.end_ts > coverage_fence_log.start_ts
+                          )
                       )
                       AND created_at_utc < ?
                     """,
@@ -735,6 +746,17 @@ class SqliteStore:
                                 AND term.timeframe = coverage_fence_log.timeframe
                                 AND term.fence_seq = coverage_fence_log.fence_seq
                                 AND term.status != 'REPAIR_IN_PROGRESS'
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM coverage_fence_log AS newer
+                              WHERE newer.provider = coverage_fence_log.provider
+                                AND newer.live_mode = coverage_fence_log.live_mode
+                                AND newer.contract_id = coverage_fence_log.contract_id
+                                AND newer.timeframe = coverage_fence_log.timeframe
+                                AND newer.fence_seq > coverage_fence_log.fence_seq
+                                AND newer.start_ts < coverage_fence_log.end_ts
+                                AND newer.end_ts > coverage_fence_log.start_ts
                           )
                       )
                       AND id NOT IN (
@@ -1808,6 +1830,7 @@ class SqliteStore:
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
+        require_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -1831,6 +1854,7 @@ class SqliteStore:
                 repair_fence_seq=repair_fence_seq,
                 clear_provider_gaps=clear_provider_gaps,
                 commit_fence_guard=commit_fence_guard,
+                require_source_complete_key=require_source_complete_key,
             )
 
     def _record_coverage_sync_body(
@@ -1851,6 +1875,7 @@ class SqliteStore:
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
+        require_source_complete_key: StorageDatasetKey | None = None,
     ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
@@ -1869,6 +1894,7 @@ class SqliteStore:
         use_immediate = (
             repair_fence_seq is not None
             or commit_fence_guard is not None
+            or require_source_complete_key is not None
             or (
                 status != "COMPLETE"
                 and start_ts < end_ts
@@ -1906,6 +1932,20 @@ class SqliteStore:
                             f"Commit fence guard rejected coverage write for {key}"
                         )
 
+                    if require_source_complete_key is not None and start_ts < end_ts:
+                        src_verified_complete = self._get_verified_complete_spans_locked(
+                            conn, require_source_complete_key
+                        )
+                        if _subtract_intervals_many(
+                            [(start_ts, end_ts)], src_verified_complete
+                        ):
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            raise PairedRepairAbortedError(
+                                f"Source coverage {require_source_complete_key} is not "
+                                f"verified COMPLETE over [{start_ts}, {end_ts})"
+                            )
+
                     rows = conn.execute(
                         """
                         SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
@@ -1918,10 +1958,21 @@ class SqliteStore:
                     ).fetchall()
 
                     complete_ranges: list[tuple[int, int]] = []
+                    complete_rows_with_seq: list[tuple[int, int, int, str]] = []
                     non_complete_rows: list[sqlite3.Row] = []
                     for row in rows:
                         if row["status"] == "COMPLETE":
-                            complete_ranges.append((int(row["start_ts"]), int(row["end_ts"])))
+                            c_s = int(row["start_ts"])
+                            c_e = int(row["end_ts"])
+                            complete_ranges.append((c_s, c_e))
+                            complete_rows_with_seq.append(
+                                (
+                                    c_s,
+                                    c_e,
+                                    int(row["fence_seq"]),
+                                    str(row["repair_reason"] or ""),
+                                )
+                            )
                         else:
                             non_complete_rows.append(row)
 
@@ -1984,6 +2035,11 @@ class SqliteStore:
                                     int(row["end_ts"]),
                                 )
 
+                        eff_written_seq = (
+                            int(repair_fence_seq)
+                            if repair_fence_seq is not None
+                            else int(fence_seq)
+                        )
                         coalesced = _coalesce_intervals(complete_ranges + candidate_pieces)
                         conn.execute(
                             """
@@ -1995,6 +2051,32 @@ class SqliteStore:
                             key_params,
                         )
                         for c_s, c_e in coalesced:
+                            c_fence_seq = max(
+                                [
+                                    r_seq
+                                    for r_s, r_e, r_seq, _ in complete_rows_with_seq
+                                    if r_s < c_e and r_e > c_s
+                                ]
+                                + (
+                                    [eff_written_seq]
+                                    if eff_written_seq > 0
+                                    and any(
+                                        p_s < c_e and p_e > c_s
+                                        for p_s, p_e in candidate_pieces
+                                    )
+                                    else []
+                                ),
+                                default=0,
+                            )
+                            c_reason = (
+                                repair_reason
+                                if (
+                                    eff_written_seq > 0
+                                    and c_fence_seq == eff_written_seq
+                                    and repair_reason
+                                )
+                                else ""
+                            )
                             conn.execute(
                                 """
                                 INSERT INTO coverage_intervals (
@@ -2002,9 +2084,9 @@ class SqliteStore:
                                     start_ts, end_ts, status, quarantined_count,
                                     truncated, provider_gap, updated_at_utc,
                                     fence_seq, repair_reason
-                                ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, 0, '')
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, ?)
                                 """,
-                                (*key_params, c_s, c_e, now_ts),
+                                (*key_params, c_s, c_e, now_ts, c_fence_seq, c_reason),
                             )
                         if fence_seq > 0 and start_ts < end_ts:
                             conn.execute(
@@ -2082,6 +2164,14 @@ class SqliteStore:
                                 key_params,
                             )
                             for c_s, c_e in coalesced_complete:
+                                c_fence_seq = max(
+                                    (
+                                        r_seq
+                                        for r_s, r_e, r_seq, _ in complete_rows_with_seq
+                                        if r_s < c_e and r_e > c_s
+                                    ),
+                                    default=0,
+                                )
                                 conn.execute(
                                     """
                                     INSERT INTO coverage_intervals (
@@ -2089,10 +2179,15 @@ class SqliteStore:
                                         start_ts, end_ts, status, quarantined_count,
                                         truncated, provider_gap, updated_at_utc,
                                         fence_seq, repair_reason
-                                    ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, 0, '')
+                                    ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, '')
                                     """,
-                                    (*key_params, c_s, c_e, now_ts),
+                                    (*key_params, c_s, c_e, now_ts, c_fence_seq),
                                 )
+                        eff_piece_seq = (
+                            int(repair_fence_seq)
+                            if repair_fence_seq is not None
+                            else int(fence_seq)
+                        )
                         for p_s, p_e in pending_pieces:
                             conn.execute(
                                 """
@@ -2112,7 +2207,7 @@ class SqliteStore:
                                     int(truncated),
                                     int(provider_gap),
                                     now_ts,
-                                    int(fence_seq),
+                                    eff_piece_seq,
                                     repair_reason,
                                 ),
                             )
@@ -2140,6 +2235,13 @@ class SqliteStore:
                                     now_ts,
                                 ),
                             )
+
+                    if commit_fence_guard is not None and not commit_fence_guard():
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        raise PairedRepairAbortedError(
+                            f"Commit fence guard rejected coverage write before commit for {key}"
+                        )
 
                     conn.commit()
                     commit_ok = True
@@ -2181,6 +2283,7 @@ class SqliteStore:
         repair_fence_seq: int | None = None,
         clear_provider_gaps: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
+        require_source_complete_key: StorageDatasetKey | None = None,
         _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
@@ -2208,6 +2311,7 @@ class SqliteStore:
             repair_fence_seq=repair_fence_seq,
             clear_provider_gaps=clear_provider_gaps,
             commit_fence_guard=commit_fence_guard,
+            require_source_complete_key=require_source_complete_key,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -2467,7 +2571,6 @@ class SqliteStore:
             SELECT COALESCE(MAX(fence_seq), 0) AS max_seq
             FROM coverage_intervals
             WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-              AND status != 'COMPLETE'
               AND start_ts < ? AND end_ts > ?
             """,
             (*key_params, end_ts, start_ts),
@@ -2750,6 +2853,7 @@ class SqliteStore:
         extra_complete_spans: Sequence[tuple[int, int]] | None = None,
         extra_gap_spans: Sequence[tuple[int, int]] | None = None,
         commit_fence_guard: Callable[[], bool] | None = None,
+        require_source_complete_key: StorageDatasetKey | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
         quality_lock = (
@@ -2822,6 +2926,7 @@ class SqliteStore:
                             repair_fence_seq=fence_seq,
                             clear_provider_gaps=clear_provider_gaps,
                             commit_fence_guard=commit_fence_guard,
+                            require_source_complete_key=require_source_complete_key,
                             _quality_lock_held=True,
                         )
                     return True
@@ -2850,6 +2955,7 @@ class SqliteStore:
                         repair_fence_seq=fence_seq,
                         clear_provider_gaps=clear_provider_gaps,
                         commit_fence_guard=commit_fence_guard,
+                        require_source_complete_key=require_source_complete_key,
                         _quality_lock_held=True,
                     )
                     return True
@@ -2870,6 +2976,9 @@ class SqliteStore:
                     repair_fence_seq=fence_seq,
                     clear_provider_gaps=clear_provider_gaps,
                     commit_fence_guard=commit_fence_guard,
+                    require_source_complete_key=(
+                        require_source_complete_key if terminal_status == "COMPLETE" else None
+                    ),
                     _quality_lock_held=True,
                 )
             except PairedRepairAbortedError:

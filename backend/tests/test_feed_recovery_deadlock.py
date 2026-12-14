@@ -219,6 +219,16 @@ async def test_non_managed_chart_tf_parquet_does_not_block_live_release(
             await svc.set_active_contracts([CID_MES], live_mode=False)
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
             assert svc.get_status_snapshot()["feed_state"] == "LIVE"
+
+            # Upgrade scenario: pre-existing 30m row already in startup_pending_fences
+            # from an older version must NOT block MES release or live alerts.
+            await sqlite.add_startup_pending_fences(
+                key_mes_30m, [(t_1830, t_1900, "omitted_tail")]
+            )
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert svc._contracts[CID_MES].state == "LIVE"
+            assert svc.is_contract_live_alerts_enabled(CID_MES) is True
+            assert svc.get_status_snapshot()["feed_state"] == "LIVE"
     finally:
         sqlite.close()
 
@@ -352,6 +362,29 @@ async def test_corrupted_htf_healed_from_complete_15m_despite_ancient_1m_pgap(
             assert bumped_post_parquet is True
             cov_aborted = await sqlite.get_coverage_intervals(key_45m)
             assert any(r.status == "CORRUPTED" for r in cov_aborted)
+            assert svc.get_status_snapshot()["feed_state"] != "LIVE"
+
+            # 3) Concurrent 15m quarantine between 15m Parquet read and HTF SQLite commit
+            #    must be rejected by require_source_complete_key -> HTF stays CORRUPTED (P1-01).
+            quarantined_mid_repair = False
+
+            async def _quarantine_15m_during_upsert(
+                k: StorageDatasetKey, *args: Any, **kwargs: Any
+            ) -> Any:
+                nonlocal quarantined_mid_repair
+                res = await orig_upsert(k, *args, **kwargs)
+                if k == key_45m and not quarantined_mid_repair:
+                    quarantined_mid_repair = True
+                    await sqlite.commit_quarantine_rule_a(
+                        key_15m, t_1815, t_1830, quarantined_count=1
+                    )
+                return res
+
+            monkeypatch.setattr(parquet, "upsert_bars", _quarantine_15m_during_upsert)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert quarantined_mid_repair is True
+            cov_after_15m_q = await sqlite.get_coverage_intervals(key_45m)
+            assert any(r.status == "CORRUPTED" for r in cov_after_15m_q)
             assert svc.get_status_snapshot()["feed_state"] != "LIVE"
     finally:
         sqlite.close()
@@ -492,6 +525,38 @@ async def test_corrupted_htf_transitions_to_pgap_on_verified_ancient_1m_pgap(
             cov_after_bump = await sqlite.get_coverage_intervals(key_45m)
             assert any(r.status == "CORRUPTED" for r in cov_after_bump)
             assert svc.get_status_snapshot()["feed_state"] != "LIVE"
+
+            # 4) Case B interrupted AFTER PROVIDER_GAP commit and BEFORE fence retirement,
+            #    then retried at the SAME clock -> still qualifies ancient 1m PGAP, retires
+            #    unknown_floor, and reaches LIVE (P1-04).
+            monkeypatch.setattr(parquet, "delete_bars_in_ranges", orig_del)
+            orig_rm_fence = sqlite.remove_startup_pending_fence_intervals
+            interrupted_before_fence_rm = False
+
+            async def _interrupt_htf_fence_rm(
+                k: StorageDatasetKey, *args: Any, **kwargs: Any
+            ) -> int:
+                nonlocal interrupted_before_fence_rm
+                if k == key_45m and not interrupted_before_fence_rm:
+                    interrupted_before_fence_rm = True
+                    raise RuntimeError("simulated crash before fence retirement")
+                return await orig_rm_fence(k, *args, **kwargs)
+
+            monkeypatch.setattr(
+                sqlite, "remove_startup_pending_fence_intervals", _interrupt_htf_fence_rm
+            )
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert interrupted_before_fence_rm is True
+            assert not any(
+                r.status == "CORRUPTED" for r in await sqlite.get_coverage_intervals(key_45m)
+            )
+            assert await sqlite.get_startup_pending_fences(key=key_45m)
+            assert svc.get_status_snapshot()["feed_state"] == "DEGRADED"
+
+            monkeypatch.setattr(sqlite, "remove_startup_pending_fence_intervals", orig_rm_fence)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert await sqlite.get_startup_pending_fences(key=key_45m) == []
+            assert svc.get_status_snapshot()["feed_state"] == "LIVE"
     finally:
         sqlite.close()
 
@@ -787,3 +852,95 @@ async def test_coverage_fence_log_pruning_preserves_monotonic_max_seq_and_active
         assert after_count == before_count + 1
     finally:
         sqlite2.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_transaction_commit_fence_guard_and_superseded_repair_pruning(
+    tmp_path: Path,
+) -> None:
+    """Contract:
+    1. A mid-transaction commit_fence_guard flip right before conn.commit() rolls back SQLite
+       coverage mutation and preserves CORRUPTED.
+    2. 32 overlapping begin_paired_repair calls + 1 final commit_paired_repair prune superseded
+       REPAIR_IN_PROGRESS rows down to the bounded cap while retaining fence ownership in
+       coverage_intervals so stale fence_seq commits are still rejected after pruning.
+    """
+    db_path = tmp_path / "fence_ownership_and_guard.db"
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(db_path, coordinator=coord)
+    sqlite.initialize()
+    key_45m = StorageDatasetKey("topstepx", False, CID_MES, "45m")
+    t_s, t_e = 100_000, 102_700
+
+    try:
+        # 1) Mid-transaction commit_fence_guard flip right before conn.commit() (4th guard call).
+        seq_guard = await sqlite.begin_paired_repair(key_45m, t_s, t_e)
+        guard_calls = 0
+
+        def _flip_right_before_commit() -> bool:
+            nonlocal guard_calls
+            guard_calls += 1
+            return guard_calls <= 3
+
+        committed = await sqlite.commit_paired_repair(
+            key_45m,
+            t_s,
+            t_e,
+            fence_seq=seq_guard,
+            parquet_write=None,
+            commit_fence_guard=_flip_right_before_commit,
+        )
+        assert committed is False
+        assert guard_calls == 4
+        cov_after = await sqlite.get_coverage_intervals(key_45m)
+        assert any(r.status == "CORRUPTED" for r in cov_after)
+        assert not any(r.status == "COMPLETE" for r in cov_after)
+
+        # 2) 32 overlapping begin_paired_repair calls + 1 final commit_paired_repair ->
+        #    pruning to max_rows=5 removes superseded REPAIR_IN_PROGRESS rows, yet stale seq_0
+        #    is STILL rejected by commit_paired_repair via coverage_intervals.fence_seq (P2-01).
+        overlapping_seqs = [
+            await sqlite.begin_paired_repair(key_45m, t_s, t_e) for _ in range(32)
+        ]
+        stale_seq = overlapping_seqs[0]
+        winning_seq = overlapping_seqs[-1]
+        assert await sqlite.commit_paired_repair(
+            key_45m, t_s, t_e, fence_seq=winning_seq, parquet_write=None
+        )
+
+        deleted = await sqlite.prune_coverage_fence_log(
+            retention_sec=86_400,
+            max_rows=5,
+        )
+        assert deleted >= 25
+        with sqlite._lock:
+            conn = sqlite._ensure_conn_locked()
+            remaining_rows = int(
+                conn.execute("SELECT COUNT(*) FROM coverage_fence_log").fetchone()[0]
+            )
+            max_seq_row = conn.execute(
+                "SELECT COALESCE(MAX(fence_seq), 0) FROM coverage_fence_log"
+            ).fetchone()
+            max_seq_val = int(max_seq_row[0])
+        assert remaining_rows <= 5
+        assert max_seq_val == winning_seq
+
+        # Even after coverage_fence_log pruned stale_seq and superseded entries, committing with
+        # stale_seq MUST still be rejected because COMPLETE row in coverage_intervals retains
+        # winning_seq and _max_overlapping_fence_seq_locked enforces it!
+        assert (
+            await sqlite.commit_paired_repair(
+                key_45m,
+                t_s,
+                t_e,
+                fence_seq=stale_seq,
+                parquet_write=None,
+                terminal_status="PROVIDER_GAP",
+                provider_gap=True,
+            )
+            is False
+        )
+        cov_final = await sqlite.get_coverage_intervals(key_45m)
+        assert len(cov_final) == 1 and cov_final[0].status == "COMPLETE"
+    finally:
+        sqlite.close()

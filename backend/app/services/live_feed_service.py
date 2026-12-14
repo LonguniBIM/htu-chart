@@ -6025,6 +6025,7 @@ class LiveFeedService:
                                                 _closed_htf=hb
                                             ),
                                             commit_fence_guard=commit_guard,
+                                            require_source_complete_key=key_15m,
                                         )
                                     )
                                     _ensure_htf_gen()
@@ -6241,36 +6242,59 @@ class LiveFeedService:
                     if r.status == "COMPLETE" and r.start_ts < r.end_ts
                 ]
             )
-            healed_b_coalesced = _coalesce_spans(healed_case_b_spans)
-            blocking_pgap_htf = [
-                (r.start_ts, r.end_ts)
-                for r in post_cov_rows_htf
-                if r.status == "PROVIDER_GAP"
-                and r.start_ts < r.end_ts
-                and (
-                    r.truncated
-                    or (
-                        r.end_ts > recent_cutoff_htf
-                        and not _spans_cover(healed_b_coalesced, r.start_ts, r.end_ts)
-                    )
-                )
-                and r.end_ts > covered_start_utc
-                and r.start_ts < htf_closed_end
-            ]
+            pending_fences_htf = await self._sqlite.get_startup_pending_fences(key=key_htf)
+            _ensure_htf_gen()
+
+            async def _is_htf_pgap_verified_ancient(
+                r_start: int,
+                r_end: int,
+                _recent_cutoff: int = recent_cutoff_htf,
+                _htf_clean: bool = htf_clean,
+                _htf_closed_end: int = htf_closed_end,
+            ) -> bool:
+                if r_end <= _recent_cutoff:
+                    return True
+                if not _htf_clean or r_start >= _htf_closed_end:
+                    return False
+                if (
+                    any(s < r_end and e > r_start for s, e in defective_1m)
+                    or any(s < r_end and e > r_start for s, e in blocking_pgap_1m)
+                    or any(s < r_end and e > r_start for s, e in unexcused_missing)
+                    or not any(s < r_end and e > r_start for s, e in verified_ancient_pgap_1m)
+                ):
+                    return False
+                if r_start < min_htf_start:
+                    pre_end = min(r_end, min_htf_start, closed_1m_end)
+                    if pre_end > r_start:
+                        pre_missing = await self._sqlite.compute_missing_ranges(
+                            key_1m, r_start, pre_end
+                        )
+                        _ensure_htf_gen()
+                        if _subtract_spans(pre_missing, verified_ancient_pgap_1m):
+                            return False
+                return True
+
+            blocking_pgap_htf: list[tuple[int, int]] = []
+            raw_qualified_pgap_htf: list[tuple[int, int]] = []
+            for r in post_cov_rows_htf:
+                if (
+                    r.status != "PROVIDER_GAP"
+                    or r.start_ts >= r.end_ts
+                    or r.start_ts >= htf_closed_end
+                ):
+                    continue
+                if (
+                    r.end_ts <= covered_start_utc
+                    and r.end_ts <= recent_cutoff_htf
+                    and not pending_fences_htf
+                ):
+                    continue
+                if r.truncated or not await _is_htf_pgap_verified_ancient(r.start_ts, r.end_ts):
+                    blocking_pgap_htf.append((r.start_ts, r.end_ts))
+                else:
+                    raw_qualified_pgap_htf.append((r.start_ts, r.end_ts))
             qualified_pgap_htf = _subtract_spans(
-                [
-                    (r.start_ts, r.end_ts)
-                    for r in post_cov_rows_htf
-                    if r.status == "PROVIDER_GAP"
-                    and r.start_ts < r.end_ts
-                    and not r.truncated
-                    and (
-                        r.end_ts <= recent_cutoff_htf
-                        or _spans_cover(healed_b_coalesced, r.start_ts, r.end_ts)
-                    )
-                    and r.end_ts > covered_start_utc
-                    and r.start_ts < htf_closed_end
-                ],
+                raw_qualified_pgap_htf,
                 [*defective_htf, *complete_htf_post],
             )
             if qualified_pgap_htf:
