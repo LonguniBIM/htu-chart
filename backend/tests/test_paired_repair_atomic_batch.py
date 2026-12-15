@@ -450,3 +450,54 @@ async def test_commit_paired_repair_extra_complete_coalesces_with_adjacent_highe
     finally:
         sqlite.close()
 
+
+@pytest.mark.asyncio
+async def test_commit_paired_repair_post_parquet_hook_superseding_fence_aborts(
+    tmp_path: Path,
+) -> None:
+    """Contract: A higher-fence commit occurring during post_parquet_hook (after preflight
+    and before BEGIN IMMEDIATE) must abort _commit_paired_repair_spans_sync cleanly.
+
+    Defect caught: Passing check_fence=False on the pre-mutation guard inside BEGIN IMMEDIATE
+    allowed a repair superseded during post_parquet_hook to overwrite newer-fence coverage.
+    """
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "metadata_post_parquet_race.db", coordinator=coord)
+    try:
+        key = StorageDatasetKey("topstepx", False, "CON.F.US.MYM.H27", "1m")
+        t0 = 1_770_000_000
+        fence_1 = await sqlite.begin_paired_repair(key, t0, t0 + 120)
+
+        def _supersede_during_hook() -> None:
+            fence_2 = sqlite._begin_paired_repair_sync(key, t0 + 60, t0 + 120)
+            assert fence_2 is not None and fence_2 > fence_1
+            sqlite._record_coverage_sync(
+                key,
+                t0 + 60,
+                t0 + 120,
+                status="COMPLETE",
+                heal_existing=True,
+                fence_seq=fence_2,
+                repair_reason="paired_repair_complete",
+                repair_fence_seq=fence_2,
+            )
+
+        committed = await sqlite.commit_paired_repair(
+            key,
+            t0,
+            t0 + 120,
+            fence_seq=fence_1,
+            parquet_write=None,
+            post_parquet_hook=_supersede_during_hook,
+            extra_gap_spans=[(t0, t0 + 120)],
+        )
+        assert committed is False
+
+        rows = await sqlite.get_coverage_intervals(key)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows] == [
+            (t0, t0 + 60, "CORRUPTED"),
+            (t0 + 60, t0 + 120, "COMPLETE"),
+        ]
+    finally:
+        sqlite.close()
+

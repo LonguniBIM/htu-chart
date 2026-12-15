@@ -3612,7 +3612,7 @@ class SqliteStore:
                             valid_complete_spans=valid_complete_spans,
                             fence_seq=fence_seq,
                             eff_status=eff_status,
-                            check_fence=False,
+                            check_fence=True,
                             commit_fence_guard=commit_fence_guard,
                             require_source_complete_key=require_source_complete_key,
                             require_source_snapshot=require_source_snapshot,
