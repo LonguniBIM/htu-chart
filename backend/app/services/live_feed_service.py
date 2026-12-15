@@ -1327,6 +1327,91 @@ class LiveFeedService:
                 self._journal_delete_if_empty_or_write_locked(remaining)
                 return len(to_retire)
 
+    def _collect_unclosed_future_spans(
+        self,
+        key: StorageDatasetKey,
+        *,
+        cov_rows: Sequence[CoverageInterval],
+        pending_fences: Sequence[Any],
+        closed_end_ts: int,
+        now_utc: int,
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Return (unclosed_corrupted_spans, all_unclosed_spans) for still-open buckets."""
+        unclosed_corrupted = [
+            (r.start_ts, r.end_ts)
+            for r in cov_rows
+            if r.status == "CORRUPTED"
+            and r.start_ts < r.end_ts
+            and r.start_ts >= closed_end_ts
+            and r.end_ts > now_utc
+        ]
+        unclosed_fences = [
+            (f.start_ts, f.end_ts)
+            for f in pending_fences
+            if f.end_ts > f.start_ts and f.start_ts >= closed_end_ts and f.end_ts > now_utc
+        ]
+        unclosed_journal = [
+            (int(entry["interval_start"]), int(entry["interval_end"]))
+            for entry in self._journal_entries_for_stream(key)
+            if int(entry["interval_end"]) > int(entry["interval_start"])
+            and int(entry["interval_start"]) >= closed_end_ts
+            and int(entry["interval_end"]) > now_utc
+        ]
+        all_unclosed = _coalesce_spans([*unclosed_corrupted, *unclosed_fences, *unclosed_journal])
+        return unclosed_corrupted, all_unclosed
+
+    @staticmethod
+    def _prune_open_bucket_gaps(
+        c_state: ContractFeedRuntime,
+        tf: str,
+        *,
+        closed_end_ts: int,
+        now_utc: int,
+    ) -> None:
+        """Clear open-bucket gap/affected markers once the stream is cleanly reseeded."""
+        buckets = c_state.unhealed_gap_buckets.get(tf)
+        if buckets:
+            kept = {
+                b
+                for b in buckets
+                if not (
+                    b >= closed_end_ts
+                    and bucket_bounds(b, tf, root_symbol=c_state.root_symbol)[1] > now_utc
+                )
+            }
+            if kept:
+                c_state.unhealed_gap_buckets[tf] = kept
+                c_state.unhealed_gap_starts[tf] = min(kept)
+            else:
+                c_state.unhealed_gap_buckets.pop(tf, None)
+                c_state.unhealed_gap_starts.pop(tf, None)
+        elif (
+            (start_ts := c_state.unhealed_gap_starts.get(tf)) is not None
+            and start_ts >= closed_end_ts
+            and bucket_bounds(start_ts, tf, root_symbol=c_state.root_symbol)[1] > now_utc
+        ):
+            c_state.unhealed_gap_starts.pop(tf, None)
+
+        affected = c_state.affected_intervals.get(tf)
+        if affected:
+            kept_affected = {
+                (a_s, a_e)
+                for a_s, a_e in affected
+                if not (a_s >= closed_end_ts and a_e > now_utc)
+            }
+            if kept_affected:
+                c_state.affected_intervals[tf] = kept_affected
+            else:
+                c_state.affected_intervals.pop(tf, None)
+
+    async def _refresh_dirty_startup_active(self) -> bool:
+        self._dirty_startup_active = bool(
+            self._journal_unreadable
+            or self._journal_entries
+            or await self._sqlite.get_startup_pending_fences()
+        )
+        return self._dirty_startup_active
+
     def _ensure_contract_recovery_queue(
         self,
         c_state: ContractFeedRuntime,
@@ -1690,6 +1775,9 @@ class LiveFeedService:
                     omitted_spans = (
                         [(wm_end, expected_horizon)]
                         if wm_end < expected_horizon
+                        and has_open_session_in_range(
+                            wm_end, expected_horizon, root_symbol=eff_root
+                        )
                         else []
                     )
                     cov_rows = await self._sqlite.get_coverage_intervals(key)
@@ -3379,6 +3467,90 @@ class LiveFeedService:
                 self._storage_unhealthy = True
                 self._parquet_mutations_blocked = True
 
+    @staticmethod
+    def _resolve_overflow_timestamps(
+        tick: SignalRTickEvent | None,
+        eff_now: int | None,
+        clock: Callable[[], int],
+    ) -> tuple[int, int, float | int | None]:
+        ref_now = eff_now if eff_now is not None else clock()
+        eff_ts = ref_now
+        ts_hint = tick.timestamp_utc_sec if tick is not None else None
+        if ts_hint is not None:
+            raw_ts = float(ts_hint)
+            if math.isfinite(raw_ts):
+                floor_ts = math.floor(raw_ts)
+                if DEFAULT_MIN_BAR_TIMESTAMP <= floor_ts <= ref_now + DEFAULT_MAX_FUTURE_SKEW_SEC:
+                    eff_ts = floor_ts
+        return ref_now, eff_ts, ts_hint
+
+    def _record_overflow_affected_and_persist(
+        self,
+        c_state: ContractFeedRuntime,
+        *,
+        eff_ts: int,
+        ref_now: int,
+        task_name_prefix: str,
+        journal_log_label: str,
+    ) -> None:
+        overflow_intervals: list[tuple[str, int, int]] = []
+        for gap_tf in self._recovery_timeframes:
+            b_start, b_end = bucket_bounds(eff_ts, gap_tf, root_symbol=c_state.root_symbol)
+            self._record_interval_affected(c_state, gap_tf, b_start, b_end)
+            # Only closed buckets (b_end <= ref_now) or native 1m (sync crash-safety
+            # journal, closes within <=60s) need durable CORRUPTED + journal fences;
+            # still-open HTF buckets reseed cleanly from 1m bars on recovery.
+            if b_end <= ref_now or gap_tf == "1m":
+                overflow_intervals.append((gap_tf, b_start, b_end))
+        if not overflow_intervals:
+            return
+        try:
+            self._journal_merge_batch_entries_sync(
+                [
+                    (
+                        StorageDatasetKey("topstepx", c_state.live_mode, c_state.contract_id, tf),
+                        b_start,
+                        b_end,
+                        c_state.root_symbol,
+                        self._generation,
+                        c_state.generation,
+                    )
+                    for tf, b_start, b_end in overflow_intervals
+                ]
+            )
+        except Exception as j_exc:
+            self._storage_unhealthy = True
+            self._parquet_mutations_blocked = True
+            logger.warning(
+                "%s for %s: %s",
+                journal_log_label,
+                c_state.contract_id,
+                self._redact(str(j_exc) or type(j_exc).__name__),
+            )
+        ovf_key = (
+            c_state.contract_id,
+            c_state.live_mode,
+            tuple(overflow_intervals),
+        )
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
+            if ovf_key not in self._pending_overflow_corrupt_keys:
+                self._pending_overflow_corrupt_keys.add(ovf_key)
+                task = asyncio.create_task(
+                    self._persist_contract_overflow_corrupted_and_journal(
+                        c_state,
+                        tuple(overflow_intervals),
+                        global_gen=self._generation,
+                        contract_gen=c_state.generation,
+                    ),
+                    name=f"{task_name_prefix}_{c_state.contract_id}",
+                )
+                self._corrupt_commit_tasks.add(task)
+                task.add_done_callback(self._on_corrupt_commit_task_done)
+                task.add_done_callback(
+                    lambda _t, k=ovf_key: self._pending_overflow_corrupt_keys.discard(k)
+                )
+
     def _record_contract_recovery_overflow(
         self,
         c_state: ContractFeedRuntime,
@@ -3389,20 +3561,7 @@ class LiveFeedService:
         self._queue_overflow_count += 1
         c_state.local_overflowed = True
         c_state.unresolved_gaps += 1
-        ref_now = eff_now if eff_now is not None else self._clock()
-        eff_ts = ref_now
-        ts_hint = tick.timestamp_utc_sec if tick is not None else None
-        if ts_hint is not None:
-            raw_ts = float(ts_hint)
-            if math.isfinite(raw_ts):
-                floor_ts = math.floor(raw_ts)
-                if DEFAULT_MIN_BAR_TIMESTAMP <= floor_ts <= ref_now + DEFAULT_MAX_FUTURE_SKEW_SEC:
-                    eff_ts = floor_ts
-        overflow_intervals: list[tuple[str, int, int]] = []
-        for gap_tf in self._recovery_timeframes:
-            b_start, b_end = bucket_bounds(eff_ts, gap_tf, root_symbol=c_state.root_symbol)
-            self._record_interval_affected(c_state, gap_tf, b_start, b_end)
-            overflow_intervals.append((gap_tf, b_start, b_end))
+        ref_now, eff_ts, ts_hint = self._resolve_overflow_timestamps(tick, eff_now, self._clock)
         self._mark_overflow_bucket_gap(
             c_state,
             contract_id=tick.contract_id if tick is not None else None,
@@ -3410,54 +3569,13 @@ class LiveFeedService:
             ts_hint=ts_hint,
             eff_now=eff_now,
         )
-        if overflow_intervals:
-            try:
-                self._journal_merge_batch_entries_sync(
-                    [
-                        (
-                            StorageDatasetKey(
-                                "topstepx", c_state.live_mode, c_state.contract_id, tf
-                            ),
-                            b_start,
-                            b_end,
-                            c_state.root_symbol,
-                            self._generation,
-                            c_state.generation,
-                        )
-                        for tf, b_start, b_end in overflow_intervals
-                    ]
-                )
-            except Exception as j_exc:
-                self._storage_unhealthy = True
-                self._parquet_mutations_blocked = True
-                logger.warning(
-                    "Sync overflow journal merge failed for %s: %s",
-                    c_state.contract_id,
-                    self._redact(str(j_exc) or type(j_exc).__name__),
-                )
-            ovf_key = (
-                c_state.contract_id,
-                c_state.live_mode,
-                tuple(overflow_intervals),
-            )
-            with contextlib.suppress(RuntimeError):
-                asyncio.get_running_loop()
-                if ovf_key not in self._pending_overflow_corrupt_keys:
-                    self._pending_overflow_corrupt_keys.add(ovf_key)
-                    task = asyncio.create_task(
-                        self._persist_contract_overflow_corrupted_and_journal(
-                            c_state,
-                            tuple(overflow_intervals),
-                            global_gen=self._generation,
-                            contract_gen=c_state.generation,
-                        ),
-                        name=f"live_recovery_overflow_corrupt_{c_state.contract_id}",
-                    )
-                    self._corrupt_commit_tasks.add(task)
-                    task.add_done_callback(self._on_corrupt_commit_task_done)
-                    task.add_done_callback(
-                        lambda _t, k=ovf_key: self._pending_overflow_corrupt_keys.discard(k)
-                    )
+        self._record_overflow_affected_and_persist(
+            c_state,
+            eff_ts=eff_ts,
+            ref_now=ref_now,
+            task_name_prefix="live_recovery_overflow_corrupt",
+            journal_log_label="Sync overflow journal merge failed",
+        )
         self._broadcast_status()
 
     def _record_recovery_overflow(
@@ -3478,76 +3596,14 @@ class LiveFeedService:
             if not self._global_recovery_active and self._settings.per_contract_recovery_enabled:
                 c_state.local_overflowed = True
             c_state.unresolved_gaps += 1
-            ref_now = eff_now if eff_now is not None else self._clock()
-            eff_ts = ref_now
-            ts_hint = tick.timestamp_utc_sec if tick is not None else None
-            if ts_hint is not None:
-                raw_ts = float(ts_hint)
-                if math.isfinite(raw_ts):
-                    floor_ts = math.floor(raw_ts)
-                    if (
-                        DEFAULT_MIN_BAR_TIMESTAMP
-                        <= floor_ts
-                        <= ref_now + DEFAULT_MAX_FUTURE_SKEW_SEC
-                    ):
-                        eff_ts = floor_ts
-            overflow_intervals = [
-                (
-                    gap_tf,
-                    *bucket_bounds(eff_ts, gap_tf, root_symbol=c_state.root_symbol),
-                )
-                for gap_tf in self._recovery_timeframes
-            ]
-            for gap_tf, b_start, b_end in overflow_intervals:
-                self._record_interval_affected(c_state, gap_tf, b_start, b_end)
-            if overflow_intervals:
-                try:
-                    self._journal_merge_batch_entries_sync(
-                        [
-                            (
-                                StorageDatasetKey(
-                                    "topstepx", c_state.live_mode, c_state.contract_id, tf
-                                ),
-                                b_start,
-                                b_end,
-                                c_state.root_symbol,
-                                self._generation,
-                                c_state.generation,
-                            )
-                            for tf, b_start, b_end in overflow_intervals
-                        ]
-                    )
-                except Exception as j_exc:
-                    self._storage_unhealthy = True
-                    self._parquet_mutations_blocked = True
-                    logger.warning(
-                        "Sync recovery overflow journal merge failed for %s: %s",
-                        c_state.contract_id,
-                        self._redact(str(j_exc) or type(j_exc).__name__),
-                    )
-                ovf_key = (
-                    c_state.contract_id,
-                    c_state.live_mode,
-                    tuple(overflow_intervals),
-                )
-                with contextlib.suppress(RuntimeError):
-                    asyncio.get_running_loop()
-                    if ovf_key not in self._pending_overflow_corrupt_keys:
-                        self._pending_overflow_corrupt_keys.add(ovf_key)
-                        task = asyncio.create_task(
-                            self._persist_contract_overflow_corrupted_and_journal(
-                                c_state,
-                                tuple(overflow_intervals),
-                                global_gen=self._generation,
-                                contract_gen=c_state.generation,
-                            ),
-                            name=f"live_global_overflow_corrupt_{c_state.contract_id}",
-                        )
-                        self._corrupt_commit_tasks.add(task)
-                        task.add_done_callback(self._on_corrupt_commit_task_done)
-                        task.add_done_callback(
-                            lambda _t, k=ovf_key: self._pending_overflow_corrupt_keys.discard(k)
-                        )
+            ref_now, eff_ts, _ = self._resolve_overflow_timestamps(tick, eff_now, self._clock)
+            self._record_overflow_affected_and_persist(
+                c_state,
+                eff_ts=eff_ts,
+                ref_now=ref_now,
+                task_name_prefix="live_global_overflow_corrupt",
+                journal_log_label="Sync recovery overflow journal merge failed",
+            )
         else:
             self._global_unresolved_gaps += 1
         self._mark_overflow_bucket_gap(
@@ -4416,6 +4472,8 @@ class LiveFeedService:
         restored_buckets: list[int] = []
         for iv in intervals:
             if iv.status == "COMPLETE":
+                continue
+            if iv.status == "CORRUPTED" and iv.start_ts >= closed_end:
                 continue
             eff_end = min(iv.end_ts, closed_end) if iv.start_ts < closed_end else iv.end_ts
             if eff_end <= restore_cutoff:
@@ -5422,34 +5480,90 @@ class LiveFeedService:
                 c_state=c_state,
                 expected_contract_gen=expected_contract_gen,
             )
+            unclosed_spans_tf: list[tuple[int, int]] = []
+            if (
+                not had_gap
+                and not blocking_missing
+                and not in_window_discarded
+                and not post_window_discarded
+                and not failed_sub_spans
+                and not superseded_by_newer_fence
+            ):
+                pending_fences_post = await self._sqlite.get_startup_pending_fences(key=key)
+                self._ensure_generation(
+                    expected_gen,
+                    c_state=c_state,
+                    expected_contract_gen=expected_contract_gen,
+                )
+                unclosed_corrupted_tf, unclosed_spans_tf = self._collect_unclosed_future_spans(
+                    key,
+                    cov_rows=post_cov_rows,
+                    pending_fences=pending_fences_post,
+                    closed_end_ts=closed_end,
+                    now_utc=grace_flush_now,
+                )
+                if unclosed_corrupted_tf:
+                    await self._await_shielded(
+                        self._sqlite.clear_unclosed_corrupted_coverage(
+                            key,
+                            closed_end_ts=closed_end,
+                            now_utc=grace_flush_now,
+                        )
+                    )
+                    self._ensure_generation(
+                        expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
+                    )
+                    defective_after = [
+                        (r.start_ts, r.end_ts)
+                        for r in post_cov_rows
+                        if r.status in ("CORRUPTED", "TRUNCATED")
+                        and not (
+                            r.status == "CORRUPTED"
+                            and r.start_ts < r.end_ts
+                            and r.start_ts >= closed_end
+                            and r.end_ts > grace_flush_now
+                        )
+                    ]
+                if not c_state.local_overflowed and not defective_after:
+                    self._prune_open_bucket_gaps(
+                        c_state,
+                        tf,
+                        closed_end_ts=closed_end,
+                        now_utc=grace_flush_now,
+                    )
             resolved_spans = _subtract_spans(
                 _coalesce_spans([*clean_spans, *qualified_non_blocking]),
                 [*defective_after, *failed_sub_spans],
             )
-            if resolved_spans:
+            spans_to_retire = _coalesce_spans([*resolved_spans, *unclosed_spans_tf])
+            clear_floor_tf = (
+                not had_gap
+                and not defective_after
+                and not blocking_missing
+                and not in_window_discarded
+                and not failed_sub_spans
+            )
+            if spans_to_retire:
                 await self._journal_retire_resolved_for_stream(
                     key,
-                    resolved_spans,
+                    spans_to_retire,
                     allowed_entry_ids=verified_journal_ids,
                 )
                 await self._sqlite.remove_startup_pending_fence_intervals(
                     key,
-                    resolved_spans,
-                    clear_unknown_floor=(
-                        not had_gap
-                        and not defective_after
-                        and not blocking_missing
-                        and not in_window_discarded
-                        and not failed_sub_spans
-                    ),
+                    spans_to_retire,
+                    clear_unknown_floor=clear_floor_tf,
                 )
-            elif not had_gap and not defective_after and not blocking_missing:
-                if not self._journal_entries_for_stream(key):
-                    await self._sqlite.remove_startup_pending_fence_intervals(
-                        key,
-                        (),
-                        clear_unknown_floor=True,
-                    )
+                await self._refresh_dirty_startup_active()
+            elif clear_floor_tf and not self._journal_entries_for_stream(key):
+                await self._sqlite.remove_startup_pending_fence_intervals(
+                    key,
+                    (),
+                    clear_unknown_floor=True,
+                )
+                await self._refresh_dirty_startup_active()
         elif superseded_by_newer_fence:
             had_gap = True
         else:
@@ -6472,20 +6586,87 @@ class LiveFeedService:
                 if htf_clean and htf_closed_end > covered_start_utc
                 else []
             )
+            unclosed_htf_spans: list[tuple[int, int]] = []
+            htf_rem_gap_start = c_state.unhealed_gap_starts.get(htf)
+            htf_has_closed_unhealed_gap = (
+                htf_rem_gap_start is not None and htf_rem_gap_start < htf_closed_end
+            ) or any(
+                b < htf_closed_end for b in c_state.unhealed_gap_buckets.get(htf, ())
+            )
+            if htf_clean and not htf_has_closed_unhealed_gap:
+                _ensure_htf_gen()
+                unclosed_corrupted_htf, unclosed_htf_spans = (
+                    self._collect_unclosed_future_spans(
+                        key_htf,
+                        cov_rows=post_cov_rows_htf,
+                        pending_fences=pending_fences_htf,
+                        closed_end_ts=htf_closed_end,
+                        now_utc=htf_flush_now,
+                    )
+                )
+                if unclosed_corrupted_htf:
+                    _ensure_htf_gen()
+                    await self._await_shielded(
+                        self._sqlite.clear_unclosed_corrupted_coverage(
+                            key_htf,
+                            closed_end_ts=htf_closed_end,
+                            now_utc=htf_flush_now,
+                        )
+                    )
+                    _ensure_htf_gen()
+                    defective_htf = [
+                        (r.start_ts, r.end_ts)
+                        for r in post_cov_rows_htf
+                        if r.status in ("CORRUPTED", "TRUNCATED")
+                        and not (
+                            r.status == "CORRUPTED"
+                            and r.start_ts < r.end_ts
+                            and r.start_ts >= htf_closed_end
+                            and r.end_ts > htf_flush_now
+                        )
+                    ]
+                if (
+                    not c_state.local_overflowed
+                    and not defective_htf
+                    and not blocking_pgap_htf
+                ):
+                    self._prune_open_bucket_gaps(
+                        c_state,
+                        htf,
+                        closed_end_ts=htf_closed_end,
+                        now_utc=htf_flush_now,
+                    )
+            closed_break_omitted_htf = (
+                [
+                    (f.start_ts, f.end_ts)
+                    for f in pending_fences_htf
+                    if f.reason == "omitted_tail"
+                    and f.start_ts < f.end_ts
+                    and f.end_ts <= htf_closed_end
+                    and not has_open_session_in_range(
+                        f.start_ts, f.end_ts, root_symbol=c_state.root_symbol
+                    )
+                ]
+                if htf_clean and not defective_htf and not blocking_pgap_htf
+                else []
+            )
             resolved_htf_spans = _subtract_spans(
-                _coalesce_spans([*in_window_complete_htf, *verified_pgap_for_journal]),
+                _coalesce_spans(
+                    [*in_window_complete_htf, *verified_pgap_for_journal, *closed_break_omitted_htf]
+                ),
                 [*defective_htf, *blocking_pgap_htf],
             )
-            if resolved_htf_spans:
+            htf_spans_to_retire = _coalesce_spans([*resolved_htf_spans, *unclosed_htf_spans])
+            if htf_spans_to_retire:
                 _ensure_htf_gen()
                 await self._journal_retire_resolved_for_stream(
                     key_htf,
-                    resolved_htf_spans,
+                    htf_spans_to_retire,
                     allowed_entry_ids=verified_htf_journal_ids,
                 )
                 await self._sqlite.remove_startup_pending_fence_intervals(
                     key_htf,
-                    resolved_htf_spans,
+                    htf_spans_to_retire,
                     clear_unknown_floor=(
                         htf_clean
                         and not defective_htf
@@ -6493,6 +6674,7 @@ class LiveFeedService:
                         and not c_state.unhealed_gap_starts.get(htf)
                     ),
                 )
+                await self._refresh_dirty_startup_active()
 
             for closed_evt in recon_htf.closed_bars:
                 _ensure_htf_gen()
@@ -7274,11 +7456,7 @@ class LiveFeedService:
                 resolved_15m_spans,
                 clear_unknown_floor=clear_floor_15m,
             )
-            self._dirty_startup_active = bool(
-                self._journal_unreadable
-                or self._journal_entries
-                or await self._sqlite.get_startup_pending_fences()
-            )
+            await self._refresh_dirty_startup_active()
 
         ready = len(clean_complete_405m) >= 2
         c_state.scanner_bootstrapped = ready
@@ -7761,7 +7939,7 @@ class LiveFeedService:
                 c_state.affected_intervals.clear()
                 if not contract_had_gap and not self._is_rate_limit_cooldown_active():
                     self._rate_limit_cooldown_until_mono = None
-            self._dirty_startup_active = bool(await self._sqlite.get_startup_pending_fences())
+            await self._refresh_dirty_startup_active()
             self._recompute_aggregate_state()
             self._broadcast_status()
         except _StaleGenerationAbort:
@@ -8172,9 +8350,7 @@ class LiveFeedService:
                         except asyncio.QueueFull:
                             self._record_contract_recovery_overflow(rem_c, tick=rem_evt)
                     self._global_recovery_active = False
-                    self._dirty_startup_active = bool(
-                        await self._sqlite.get_startup_pending_fences()
-                    )
+                    await self._refresh_dirty_startup_active()
                     if self._recovery_overflowed:
                         self._feed_state = "DEGRADED"
                         self._last_degraded_at_mono = self._mono_clock()

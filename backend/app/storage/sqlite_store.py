@@ -2997,6 +2997,88 @@ class SqliteStore:
             op_default_class=PriorityClass.P0,
         )
 
+    def _clear_unclosed_corrupted_coverage_sync(
+        self,
+        key: StorageDatasetKey,
+        *,
+        closed_end_ts: int,
+        now_utc: int,
+    ) -> int:
+        """Delete unclosed future-ending CORRUPTED rows atomically under coordinator locks."""
+        eff_closed_end = _validate_sqlite_int64(closed_end_ts, "closed_end_ts")
+        eff_now_utc = _validate_sqlite_int64(now_utc, "now_utc")
+        if eff_closed_end < 0:
+            raise ValueError(f"closed_end_ts must be >= 0, got {eff_closed_end}")
+        if eff_now_utc < 0:
+            raise ValueError(f"now_utc must be >= 0, got {eff_now_utc}")
+
+        coord = self._coordinator
+        quality_thread_lock = (
+            coord.get_quality_thread_lock(key)
+            if coord is not None
+            else contextlib.nullcontext()
+        )
+        key_params = self._key_params(key)
+        deleted = 0
+        commit_ok = False
+        with quality_thread_lock:
+            if coord is not None:
+                coord.begin_write(key, min_ts=eff_closed_end)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    started_tx = False
+                    try:
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                            started_tx = True
+                        cur = conn.execute(
+                            """
+                            DELETE FROM coverage_intervals
+                            WHERE provider = ?
+                              AND live_mode = ?
+                              AND contract_id = ?
+                              AND timeframe = ?
+                              AND status = 'CORRUPTED'
+                              AND start_ts >= ?
+                              AND end_ts > ?
+                            """,
+                            (*key_params, eff_closed_end, eff_now_utc),
+                        )
+                        deleted = max(0, int(cur.rowcount or 0))
+                        conn.commit()
+                        commit_ok = True
+                    except BaseException:
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        raise
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=commit_ok,
+                        min_ts=eff_closed_end,
+                        is_quality_mutation=True,
+                    )
+        return deleted
+
+    async def clear_unclosed_corrupted_coverage(
+        self,
+        key: StorageDatasetKey,
+        *,
+        closed_end_ts: int,
+        now_utc: int,
+    ) -> int:
+        """Delete unclosed future-ending CORRUPTED coverage intervals for key."""
+        return await run_in_arbiter(
+            self._clear_unclosed_corrupted_coverage_sync,
+            key,
+            closed_end_ts=closed_end_ts,
+            now_utc=now_utc,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
     def _allocate_fence_seq(self) -> int:
         if self._coordinator is not None:
             return self._coordinator.next_quality_fence_seq()
