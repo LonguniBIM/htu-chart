@@ -62,7 +62,7 @@ from app.storage.executor_arbiter import (
     with_offload_class,
 )
 from app.storage.parquet_store import ParquetStore
-from app.storage.publication import _StoragePublicationCoordinator
+from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
 from app.storage.sqlite_store import (
     CoverageInterval,
     CoverageStatus,
@@ -1411,6 +1411,51 @@ class LiveFeedService:
             or await self._sqlite.get_startup_pending_fences()
         )
         return self._dirty_startup_active
+
+    async def _clear_unclosed_corrupted_fenced(
+        self,
+        key: StorageDatasetKey,
+        *,
+        cov_rows: Sequence[CoverageInterval],
+        closed_end_ts: int,
+        now_utc: int,
+        expected_gen: int,
+        c_state: ContractFeedRuntime,
+        expected_contract_gen: int | None,
+    ) -> list[tuple[int, int]]:
+        """Clear unclosed CORRUPTED rows inside a generation-fenced SQLite tx."""
+        fence_guard = self._make_write_fence_guard(
+            expected_gen=expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
+        try:
+            await self._await_shielded(
+                self._sqlite.clear_unclosed_corrupted_coverage(
+                    key,
+                    closed_end_ts=closed_end_ts,
+                    now_utc=now_utc,
+                    commit_fence_guard=fence_guard,
+                )
+            )
+        except PairedRepairAbortedError as exc:
+            raise _StaleGenerationAbort from exc
+        self._ensure_generation(
+            expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
+        return [
+            (r.start_ts, r.end_ts)
+            for r in cov_rows
+            if r.status in ("CORRUPTED", "TRUNCATED")
+            and not (
+                r.status == "CORRUPTED"
+                and r.start_ts < r.end_ts
+                and r.start_ts >= closed_end_ts
+                and r.end_ts > now_utc
+            )
+        ]
 
     def _ensure_contract_recovery_queue(
         self,
@@ -5503,29 +5548,15 @@ class LiveFeedService:
                     now_utc=grace_flush_now,
                 )
                 if unclosed_corrupted_tf:
-                    await self._await_shielded(
-                        self._sqlite.clear_unclosed_corrupted_coverage(
-                            key,
-                            closed_end_ts=closed_end,
-                            now_utc=grace_flush_now,
-                        )
-                    )
-                    self._ensure_generation(
-                        expected_gen,
+                    defective_after = await self._clear_unclosed_corrupted_fenced(
+                        key,
+                        cov_rows=post_cov_rows,
+                        closed_end_ts=closed_end,
+                        now_utc=grace_flush_now,
+                        expected_gen=expected_gen,
                         c_state=c_state,
                         expected_contract_gen=expected_contract_gen,
                     )
-                    defective_after = [
-                        (r.start_ts, r.end_ts)
-                        for r in post_cov_rows
-                        if r.status in ("CORRUPTED", "TRUNCATED")
-                        and not (
-                            r.status == "CORRUPTED"
-                            and r.start_ts < r.end_ts
-                            and r.start_ts >= closed_end
-                            and r.end_ts > grace_flush_now
-                        )
-                    ]
                 if not c_state.local_overflowed and not defective_after:
                     self._prune_open_bucket_gaps(
                         c_state,
@@ -6606,25 +6637,15 @@ class LiveFeedService:
                 )
                 if unclosed_corrupted_htf:
                     _ensure_htf_gen()
-                    await self._await_shielded(
-                        self._sqlite.clear_unclosed_corrupted_coverage(
-                            key_htf,
-                            closed_end_ts=htf_closed_end,
-                            now_utc=htf_flush_now,
-                        )
+                    defective_htf = await self._clear_unclosed_corrupted_fenced(
+                        key_htf,
+                        cov_rows=post_cov_rows_htf,
+                        closed_end_ts=htf_closed_end,
+                        now_utc=htf_flush_now,
+                        expected_gen=expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
                     )
-                    _ensure_htf_gen()
-                    defective_htf = [
-                        (r.start_ts, r.end_ts)
-                        for r in post_cov_rows_htf
-                        if r.status in ("CORRUPTED", "TRUNCATED")
-                        and not (
-                            r.status == "CORRUPTED"
-                            and r.start_ts < r.end_ts
-                            and r.start_ts >= htf_closed_end
-                            and r.end_ts > htf_flush_now
-                        )
-                    ]
                 if (
                     not c_state.local_overflowed
                     and not defective_htf

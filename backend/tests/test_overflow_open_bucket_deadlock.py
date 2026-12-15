@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +25,7 @@ from app.engine.session_calendar import (
 )
 from app.services.live_feed_service import LiveFeedService
 from app.storage.parquet_store import ParquetStore
-from app.storage.publication import _StoragePublicationCoordinator
+from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
 from app.storage.sqlite_store import SqliteStore
 from app.topstep.auth import TopstepAuthService
 from app.topstep.signalr_hub import SignalRTickEvent
@@ -571,5 +572,136 @@ async def test_recovery_self_heals_unclosed_1m_and_preserves_on_unclean_or_stale
             assert await sqlite.get_startup_pending_fences(key=key_1m) == []
             assert await sqlite.get_startup_pending_fences(key=key_1d) == []
             assert svc_ok._dirty_startup_active is False
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_clear_unclosed_corrupted_aborts_on_stale_commit_fence_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Stale commit_fence_guard aborts clear_unclosed_corrupted_coverage before commit.
+
+    Defect caught: Stale generation committing unclosed CORRUPTED deletion inside
+    _await_shielded after generation/fence supersession.
+    """
+    closed_end = _et_ts(2026, 12, 14, 18, 0, 0)
+    now_utc = _et_ts(2026, 12, 15, 5, 45, 0)
+    day_close = _et_ts(2026, 12, 15, 17, 0, 0)
+
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    sqlite._coordinator = coord
+    key = StorageDatasetKey("topstepx", True, CID_MES, "1d")
+
+    try:
+        await sqlite.record_coverage(
+            key, closed_end, day_close, status="CORRUPTED", quarantined_count=1
+        )
+        end_write_committed: list[bool] = []
+        orig_end_write = coord.end_write
+
+        def _spy_end_write(
+            k: StorageDatasetKey,
+            *,
+            committed: bool,
+            min_ts: int | None = None,
+            is_quality_mutation: bool = False,
+        ) -> None:
+            end_write_committed.append(committed)
+            orig_end_write(
+                k,
+                committed=committed,
+                min_ts=min_ts,
+                is_quality_mutation=is_quality_mutation,
+            )
+
+        monkeypatch.setattr(coord, "end_write", _spy_end_write)
+
+        # 1) Pre-DELETE guard returning False aborts cleanly.
+        with pytest.raises(PairedRepairAbortedError):
+            await sqlite.clear_unclosed_corrupted_coverage(
+                key,
+                closed_end_ts=closed_end,
+                now_utc=now_utc,
+                commit_fence_guard=lambda: False,
+            )
+
+        # 2) Post-DELETE / pre-COMMIT guard returning False rolls back DELETE cleanly.
+        calls = 0
+
+        def _fail_before_commit() -> bool:
+            nonlocal calls
+            calls += 1
+            return calls == 1
+
+        with pytest.raises(PairedRepairAbortedError):
+            await sqlite.clear_unclosed_corrupted_coverage(
+                key,
+                closed_end_ts=closed_end,
+                now_utc=now_utc,
+                commit_fence_guard=_fail_before_commit,
+            )
+
+        assert calls == 2
+        assert end_write_committed == [False, False]
+        assert not sqlite._ensure_conn_locked().in_transaction
+        rows = await sqlite.get_coverage_intervals(key)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows] == [
+            (closed_end, day_close, "CORRUPTED")
+        ]
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_clear_unclosed_corrupted_rejects_active_transaction_without_committing(
+    tmp_path: Path,
+) -> None:
+    """Contract: Active transaction on shared SQLite conn rejects without committing it.
+
+    Defect caught: Skipping BEGIN IMMEDIATE when conn.in_transaction is True and
+    committing an unrelated caller's uncommitted transaction.
+    """
+    closed_end = _et_ts(2026, 12, 14, 18, 0, 0)
+    now_utc = _et_ts(2026, 12, 15, 5, 45, 0)
+    day_close = _et_ts(2026, 12, 15, 17, 0, 0)
+
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    key = StorageDatasetKey("topstepx", True, CID_MES, "1d")
+
+    try:
+        await sqlite.record_coverage(
+            key, closed_end, day_close, status="CORRUPTED", quarantined_count=1
+        )
+        conn = sqlite._ensure_conn_locked()
+        conn.execute("BEGIN")
+        conn.execute(
+            """
+            INSERT INTO startup_pending_fences (
+                provider, live_mode, contract_id, timeframe,
+                start_ts, end_ts, reason, created_at_utc
+            ) VALUES ('topstepx', 1, ?, '1d', ?, ?, 'unrelated_tx', ?)
+            """,
+            (CID_MES, closed_end, day_close, now_utc),
+        )
+        assert conn.in_transaction
+
+        with pytest.raises(sqlite3.OperationalError, match="no active transaction"):
+            await sqlite.clear_unclosed_corrupted_coverage(
+                key, closed_end_ts=closed_end, now_utc=now_utc
+            )
+
+        # Unrelated transaction stayed open and uncommitted, then rolls back cleanly.
+        assert conn.in_transaction
+        conn.rollback()
+        assert await sqlite.get_startup_pending_fences(key=key) == []
+        rows = await sqlite.get_coverage_intervals(key)
+        assert [(r.start_ts, r.end_ts, r.status) for r in rows] == [
+            (closed_end, day_close, "CORRUPTED")
+        ]
     finally:
         sqlite.close()

@@ -3003,6 +3003,7 @@ class SqliteStore:
         *,
         closed_end_ts: int,
         now_utc: int,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         """Delete unclosed future-ending CORRUPTED rows atomically under coordinator locks."""
         eff_closed_end = _validate_sqlite_int64(closed_end_ts, "closed_end_ts")
@@ -3027,11 +3028,20 @@ class SqliteStore:
             try:
                 with self._lock:
                     conn = self._ensure_conn_locked()
+                    if conn.in_transaction:
+                        raise sqlite3.OperationalError(
+                            "clear_unclosed_corrupted_coverage requires no active "
+                            "transaction on shared connection"
+                        )
                     started_tx = False
                     try:
-                        if not conn.in_transaction:
-                            conn.execute("BEGIN IMMEDIATE")
-                            started_tx = True
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                "clear_unclosed_corrupted_coverage aborted by stale "
+                                "generation/fence guard"
+                            )
                         cur = conn.execute(
                             """
                             DELETE FROM coverage_intervals
@@ -3046,6 +3056,11 @@ class SqliteStore:
                             (*key_params, eff_closed_end, eff_now_utc),
                         )
                         deleted = max(0, int(cur.rowcount or 0))
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                "clear_unclosed_corrupted_coverage aborted by stale "
+                                "generation/fence guard"
+                            )
                         conn.commit()
                         commit_ok = True
                     except BaseException:
@@ -3068,6 +3083,7 @@ class SqliteStore:
         *,
         closed_end_ts: int,
         now_utc: int,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         """Delete unclosed future-ending CORRUPTED coverage intervals for key."""
         return await run_in_arbiter(
@@ -3075,6 +3091,7 @@ class SqliteStore:
             key,
             closed_end_ts=closed_end_ts,
             now_utc=now_utc,
+            commit_fence_guard=commit_fence_guard,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
