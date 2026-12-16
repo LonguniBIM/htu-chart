@@ -1211,6 +1211,7 @@ class ChartContextService:
                 f"Indicator publication refused: dirty-startup pending verification fence "
                 f"active for {contract_id} (live_mode={bool(live_mode)}) (R04 fail-closed)"
             )
+        self._require_healthy_storage()
         epoch_pub2, has_intent_pub2 = self._get_journal_fence_state(contract_id, live_mode)
         if has_intent_pub2 or epoch_pub2 != producer_epoch:
             raise DataQualityError(

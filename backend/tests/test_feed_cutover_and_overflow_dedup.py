@@ -766,7 +766,7 @@ async def test_dr002_overflow_dedup_1000_ticks_backoff_and_heal_fence(
             # 1m OverflowBucketState (episode_id guard), and both 1d + new 1m must commit!
             svc._clear_healed_gap_buckets(c_mes, "1m", b_multi_1m_open, b_multi_1m_open + 60)
             reovf_before_sleep = c_mes.next_bucket_episode_seq
-            b_reovf_1m_open = b_multi_1m_open + 60
+            b_reovf_1m_open = b_multi_1m_open
             svc._record_contract_recovery_overflow(
                 c_mes,
                 tick=SignalRTickEvent(
@@ -1012,6 +1012,27 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
             assert prearm_floors[0]["interval_start"] == 0
             assert prearm_floors[0]["interval_end"] == 1
 
+            # 1,000 duplicate overflow ticks on an already-tracked bucket at 512 unresolved
+            # saturation MUST NOT issue extra journal fsync/writes!
+            journal_writes_dup = [0]
+            orig_jw_dup = svc._journal_write_atomic_locked
+
+            def _spy_jw_dup() -> None:
+                journal_writes_dup[0] += 1
+                orig_jw_dup()
+
+            monkeypatch.setattr(svc, "_journal_write_atomic_locked", _spy_jw_dup)
+            for d_idx in range(1000):
+                svc._record_contract_recovery_overflow(
+                    c_mes,
+                    tick=SignalRTickEvent(
+                        CID_MES, False, t_base + 5, 6000.0, 1.0, "GatewayTrade", float(d_idx)
+                    ),
+                    eff_now=t_now,
+                )
+            monkeypatch.setattr(svc, "_journal_write_atomic_locked", orig_jw_dup)
+            assert journal_writes_dup[0] == 0
+
             # 513th overflow past 512 capacity:
             b_513 = t_base + 512 * 60
             svc._record_contract_recovery_overflow(
@@ -1035,16 +1056,25 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
             assert uf_j[0]["interval_start"] == 0 and uf_j[0]["interval_end"] == 1
 
             # Same-process SQLite recovery heals unknown_floor WITHOUT _parquet_mutations_blocked
-            # deadlock and clears _overflow_latched_unhealthy (#3)!
+            # deadlock and clears _overflow_latched_unhealthy (#3) + global _recovery_overflowed!
             monkeypatch.setattr(sqlite, "_record_coverage_sync", orig_rec_cov_512)
             # Also heal the 512 unresolved overflow states via clean full-window recovery:
             svc._contracts[CID_MES].overflow_bucket_states.clear()
+            assert (
+                await sqlite.add_startup_pending_fences(
+                    key_1m, [(0, 1, "unknown_floor")], commit_fence_guard=lambda: False
+                )
+                == 0
+            )
             await sqlite.add_startup_pending_fences(key_1m, [(0, 1, "unknown_floor")])
             for t_old in list(svc._corrupt_commit_tasks):
                 t_old.cancel()
             await svc.flush_pending_tasks()
+            svc._recovery_overflowed = True
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
             assert c_mes.state == "LIVE"
+            assert c_mes.write_owner_mode == "LIVE"
+            assert svc._recovery_overflowed is False
             assert svc._overflow_latched_unhealthy is False
             assert svc._storage_unhealthy is False
             assert svc._parquet_mutations_blocked is False

@@ -367,6 +367,7 @@ class ContractFeedRuntime:
     )
     overflow_episode_seq: int = 1
     next_bucket_episode_seq: int = 0
+    abandoned_repair_cursor: int = 0
     abandoned_repair_cooldowns: dict[tuple[str, int, int], float] = field(
         default_factory=dict
     )
@@ -1192,6 +1193,21 @@ class LiveFeedService:
                 self._journal_mutation_epoch,
                 self._has_journal_entries_for_contract_locked(contract_id, live_mode),
             )
+
+    def _has_unknown_floor_in_journal_for_stream(self, key: StorageDatasetKey) -> bool:
+        with self._journal_io_lock:
+            if self._journal_unreadable:
+                return True
+            for entry in self._journal_entries.values():
+                if (
+                    str(entry.get("kind", "close_intent")) == "unknown_floor"
+                    and str(entry.get("provider", "topstepx")) == key.provider
+                    and bool(entry.get("live_mode")) is bool(key.live_mode)
+                    and str(entry.get("contract_id", "")).upper() == key.contract_id
+                    and str(entry.get("timeframe", "")) == key.timeframe
+                ):
+                    return True
+            return False
 
     def _journal_entries_for_stream(self, key: StorageDatasetKey) -> list[dict[str, Any]]:
         with self._journal_io_lock:
@@ -4265,11 +4281,15 @@ class LiveFeedService:
                     if not _is_current():
                         return
                     try:
-                        await self._await_shielded(
+                        written = await self._await_shielded(
                             self._sqlite.add_startup_pending_fences(
-                                key, [(0, 1, "unknown_floor")]
+                                key,
+                                [(0, 1, "unknown_floor")],
+                                commit_fence_guard=_is_current,
                             )
                         )
+                        if written == 0 and not _is_current():
+                            return
                         return
                     except asyncio.CancelledError:
                         raise
@@ -4507,7 +4527,23 @@ class LiveFeedService:
             for st in c_state.overflow_bucket_states.values()
             if not (st.journal_ok and st.sqlite_ok)
         )
-        if saturated or unresolved_count >= _MAX_OVERFLOW_BUCKET_STATES:
+        needs_initial_floor_arm = False
+        if not saturated and unresolved_count >= _MAX_OVERFLOW_BUCKET_STATES:
+            target_tfs = list(dict.fromkeys(tf for tf, _, _ in overflow_intervals))
+            if not target_tfs:
+                target_tfs = list(self._gap_target_timeframes())
+            for tf in target_tfs:
+                with contextlib.suppress(ValueError):
+                    s_key = StorageDatasetKey(
+                        "topstepx", c_state.live_mode, c_state.contract_id, tf
+                    )
+                    if not self._has_unknown_floor_in_journal_for_stream(s_key):
+                        needs_initial_floor_arm = True
+                        break
+        if new_state_keys or rearm_state_keys or saturated or needs_initial_floor_arm:
+            if not (new_state_keys or rearm_state_keys):
+                self._overflow_latch_epoch += 1
+        if saturated or needs_initial_floor_arm:
             self._trigger_overflow_saturation_unknown_floor_sync(
                 c_state,
                 intervals=overflow_intervals,
@@ -5451,6 +5487,27 @@ class LiveFeedService:
                     and not isinstance(bar_ts, bool)
                     and DEFAULT_MIN_BAR_TIMESTAMP <= bar_ts <= max_ts
                 ):
+                    if (
+                        tf == "1d"
+                        and bar_ts == bucket_open_utc(bar_ts, "1d")
+                        and get_session_schedule(
+                            session_trading_date(bar_ts), root_symbol=eff_root_norm
+                        ).close_utc
+                        is None
+                    ):
+                        issues.append(
+                            QualityIssueInput(
+                                bar_time=bar_ts,
+                                interval_start=interval_start,
+                                interval_end=interval_end,
+                                issue_code="unaligned_bar_timestamp",
+                                detail=self._redact(
+                                    f"Daily bar {bar_ts} falls on closed Globex holiday/weekend"
+                                ),
+                                raw_payload=self._redact(json.dumps(raw, default=str))[:2048],
+                            )
+                        )
+                        continue
                     bar_closed = is_bar_closed(bar_ts, tf, eff_now, root_symbol=eff_root_norm)
                 else:
                     bar_closed = False
@@ -9439,7 +9496,14 @@ class LiveFeedService:
                 candidates.append((tf, key, span_s, span_e))
 
         attempts = 0
-        for tf, key, span_s, span_e in candidates:
+        if candidates:
+            start_idx = c_state.abandoned_repair_cursor % len(candidates)
+            rotated_candidates = candidates[start_idx:] + candidates[:start_idx]
+        else:
+            start_idx = 0
+            rotated_candidates = []
+        cooldown_sec = max(120.0, 2.0 * float(self._degraded_retry_interval_sec))
+        for tf, key, span_s, span_e in rotated_candidates:
             if attempts >= _MAX_ABANDONED_REPAIRS_PER_PASS:
                 break
             attempts += 1
@@ -9485,9 +9549,11 @@ class LiveFeedService:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)
             else:
                 c_state.abandoned_repair_cooldowns[(tf, span_s, span_e)] = (
-                    self._mono_clock() + max(5.0, float(self._degraded_retry_interval_sec))
+                    self._mono_clock() + cooldown_sec
                 )
                 c_state.unresolved_gaps += 1
+        if rotated_candidates:
+            c_state.abandoned_repair_cursor = (start_idx + attempts) % len(rotated_candidates)
 
         if not any_corrupted:
             return False
@@ -9877,7 +9943,7 @@ class LiveFeedService:
                 c_state=c_state,
                 expected_contract_gen=expected_contract_gen,
             )
-            if c_state.local_overflowed or self._recovery_overflowed or c_state.unhealed_gap_starts:
+            if c_state.local_overflowed or c_state.unhealed_gap_starts:
                 contract_had_gap = True
 
             if (
@@ -10004,8 +10070,7 @@ class LiveFeedService:
 
             c_state.recovery_duration_ms = int((self._mono_clock() - started_mono) * 1000)
             global_ok = (
-                not self._recovery_overflowed
-                and not self._storage_unhealthy
+                not self._storage_unhealthy
                 and not self._parquet_mutations_blocked
                 and not self._global_corrupt_commit_pending
             )
@@ -10045,6 +10110,11 @@ class LiveFeedService:
                 c_state.affected_intervals.clear()
                 if not contract_had_gap and not self._is_rate_limit_cooldown_active():
                     self._rate_limit_cooldown_until_mono = None
+            if (
+                not self._global_recovery_active
+                and not any(cs.local_overflowed for cs in self._contracts.values())
+            ):
+                self._recovery_overflowed = False
             self._recompute_aggregate_state()
             self._broadcast_status()
         except _StaleGenerationAbort:
@@ -10544,8 +10614,7 @@ class LiveFeedService:
             # Collective zero-await cutover / handoff block (Steps A -> B -> C -> D).
             # Step A: Classify contracts before transferring pending/queued overflow ticks.
             global_ok = (
-                not self._recovery_overflowed
-                and not self._storage_unhealthy
+                not self._storage_unhealthy
                 and not self._parquet_mutations_blocked
                 and not self._global_corrupt_commit_pending
             )

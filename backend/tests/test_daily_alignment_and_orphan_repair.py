@@ -185,6 +185,22 @@ async def test_dr003_mode_and_root_bound_1d_normalization_and_calendar(
             assert res.quarantined_count == 0
             assert [b.time for b in res.bars] == expected_hardcoded_1d
             assert all(b.is_closed is True for b in res.bars)
+            raw_by_open = {bucket_open_utc(int(r["t"]), "1d"): r for r in sim_bars}
+            for bar_out in res.bars:
+                raw_in = raw_by_open[bar_out.time]
+                assert (
+                    bar_out.open,
+                    bar_out.high,
+                    bar_out.low,
+                    bar_out.close,
+                    bar_out.volume,
+                ) == (
+                    float(raw_in["o"]),
+                    float(raw_in["h"]),
+                    float(raw_in["l"]),
+                    float(raw_in["c"]),
+                    float(raw_in["v"]),
+                )
             # Thanksgiving Day-After (2026-11-27) early close = 13:15 EST = 18:15 UTC:
             assert bucket_bounds(expected_hardcoded_1d[3], "1d", root_symbol=root) == (
                 _utc_ts(2026, 11, 26, 23, 0),
@@ -288,6 +304,20 @@ async def test_dr003_mode_and_root_bound_1d_normalization_and_calendar(
                     interval_end=form_open_e,
                 )
                 assert lv == [] and len(lq) == 1
+            # Already-aligned 1d bar falling on closed holiday (2026-12-24 23:00Z = Xmas) must
+            # quarantine as unaligned_bar_timestamp rather than validating as COMPLETE (#11 #6):
+            hol_aligned = _utc_ts(2026, 12, 24, 23, 0)
+            hv_hol, hq_hol = svc_f1d._validate_rest_bars(
+                [_wire_bar(hol_aligned, 6000.0, 6010.0, 5995.0, 6005.0, 10.0)],
+                key=StorageDatasetKey("topstepx", False, CID_MES, "1d"),
+                tf="1d",
+                eff_now=eff_now,
+                eff_root="MES",
+                interval_start=hol_aligned - 86400,
+                interval_end=eff_now,
+            )
+            assert hv_hol == [] and len(hq_hol) == 1
+            assert hq_hol[0].issue_code == "unaligned_bar_timestamp"
 
         # Closed holiday, Saturday, and non-midnight must quarantine on sim MES.
         bad_bars = [
@@ -607,6 +637,15 @@ async def test_dr004_versioned_open_bucket_self_heal_and_inter_step_crash(
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_rec)
             assert svc._contracts[CID_MES].state == "DEGRADED"
             # Journal was deleted in Step 1, yet SQLite CORRUPTED & startup_pending_fence remain:
+            assert not svc._journal_entries_for_stream(key_1m)
+            j_after_step1 = Path(settings.data_dir) / "close_intent_journal.json"
+            if j_after_step1.exists():
+                j_data_step1 = json.loads(j_after_step1.read_text(encoding="utf-8"))
+                assert not [
+                    e
+                    for e in j_data_step1.get("entries", {}).values()
+                    if e.get("contract_id") == CID_MES and e.get("timeframe") == "1m"
+                ]
             assert any(
                 r.status == "CORRUPTED" and r.start_ts == open_1m_s
                 for r in await sqlite.get_coverage_intervals(key_1m)

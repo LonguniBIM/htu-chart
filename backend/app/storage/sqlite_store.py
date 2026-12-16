@@ -4976,6 +4976,8 @@ class SqliteStore:
         self,
         key: StorageDatasetKey,
         intervals: Sequence[tuple[int, int, str]],
+        *,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         clean_items: list[tuple[int, int, str]] = []
         for s_ts, e_ts, reason in intervals:
@@ -4999,6 +5001,14 @@ class SqliteStore:
             try:
                 with self._lock:
                     conn = self._ensure_conn_locked()
+                    started_tx = False
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    if commit_fence_guard is not None and not commit_fence_guard():
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        return 0
                     now_ts = self._now_utc()
                     provider, live_int, cid, tf = self._key_params(key)
                     existing_rows = conn.execute(
@@ -5068,7 +5078,8 @@ class SqliteStore:
                                 (int(cur_ins.lastrowid or 0), s_val, e_val)
                             )
                         inserted += 1
-                    conn.commit()
+                    if started_tx and conn.in_transaction:
+                        conn.commit()
                     committed = True
                     return inserted
             finally:
@@ -5084,12 +5095,15 @@ class SqliteStore:
         self,
         key: StorageDatasetKey,
         intervals: Sequence[tuple[int, int, str]],
+        *,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         """Persist dirty-startup pending verification intervals orthogonal to coverage."""
         return await run_in_arbiter(
             self._add_startup_pending_fences_sync,
             key,
             list(intervals),
+            commit_fence_guard=commit_fence_guard,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
