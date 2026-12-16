@@ -167,6 +167,8 @@ class CoverageInterval:
     provider_gap: bool
     updated_at_utc: int
     repair_reason: str = ""
+    id: int = 0
+    fence_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -734,6 +736,53 @@ class SqliteStore:
         self._coordinator = coordinator or _StoragePublicationCoordinator()
         self._arbiter = arbiter
         self._local_fence_seq = 0
+        self._active_repair_lock = threading.RLock()
+        self._active_repair_keys: dict[StorageDatasetKey, int] = {}
+        self._active_repair_fences: set[int] = set()
+
+    def claim_active_repair(self, key: StorageDatasetKey) -> None:
+        """Increment active-repair reference count for key under _active_repair_lock."""
+        with self._active_repair_lock:
+            self._active_repair_keys[key] = self._active_repair_keys.get(key, 0) + 1
+
+    def register_active_repair_fence(self, fence_seq: int | None) -> None:
+        """Register an active repair fence_seq under _active_repair_lock."""
+        if fence_seq is None or fence_seq <= 0:
+            return
+        with self._active_repair_lock:
+            self._active_repair_fences.add(int(fence_seq))
+
+    def release_active_repair(
+        self,
+        key: StorageDatasetKey,
+        fence_seq: int | None = None,
+    ) -> None:
+        """Release active-repair key count and optional fence_seq under _active_repair_lock."""
+        with self._active_repair_lock:
+            if fence_seq is not None:
+                self._active_repair_fences.discard(int(fence_seq))
+            cur = self._active_repair_keys.get(key, 0)
+            if cur <= 1:
+                self._active_repair_keys.pop(key, None)
+            else:
+                self._active_repair_keys[key] = cur - 1
+
+    def _probe_healthy_sync(self) -> bool:
+        try:
+            with self._lock:
+                conn = self._ensure_conn_locked()
+                row = conn.execute("SELECT 1").fetchone()
+                return row is not None
+        except sqlite3.Error:
+            return False
+
+    async def probe_healthy(self) -> bool:
+        """Return True iff SQLite responds cleanly to a lightweight SELECT 1 probe."""
+        return await run_in_arbiter(
+            self._probe_healthy_sync,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
 
     def initialize(self) -> None:
         """Open SQLite connection with WAL mode and create required schema tables."""
@@ -3003,8 +3052,12 @@ class SqliteStore:
         *,
         closed_end_ts: int,
         now_utc: int,
+        target_start_ts: int | None = None,
+        target_end_ts: int | None = None,
+        expected_max_id: int | None = None,
+        expected_max_fence_seq: int | None = None,
         commit_fence_guard: Callable[[], bool] | None = None,
-    ) -> int:
+    ) -> int | list[tuple[int, int]]:
         """Delete unclosed future-ending CORRUPTED rows atomically under coordinator locks."""
         eff_closed_end = _validate_sqlite_int64(closed_end_ts, "closed_end_ts")
         eff_now_utc = _validate_sqlite_int64(now_utc, "now_utc")
@@ -3012,6 +3065,31 @@ class SqliteStore:
             raise ValueError(f"closed_end_ts must be >= 0, got {eff_closed_end}")
         if eff_now_utc < 0:
             raise ValueError(f"now_utc must be >= 0, got {eff_now_utc}")
+
+        exact_args = (
+            target_start_ts,
+            target_end_ts,
+            expected_max_id,
+            expected_max_fence_seq,
+        )
+        exact_mode = any(arg is not None for arg in exact_args)
+        if exact_mode and any(arg is None for arg in exact_args):
+            raise ValueError(
+                "target_start_ts, target_end_ts, expected_max_id, and expected_max_fence_seq "
+                "must all be provided together"
+            )
+        eff_target_start = (
+            _validate_sqlite_int64(int(target_start_ts), "target_start_ts")
+            if target_start_ts is not None
+            else 0
+        )
+        eff_target_end = (
+            _validate_sqlite_int64(int(target_end_ts), "target_end_ts")
+            if target_end_ts is not None
+            else 0
+        )
+        eff_max_id = int(expected_max_id) if expected_max_id is not None else 0
+        eff_max_fence = int(expected_max_fence_seq) if expected_max_fence_seq is not None else 0
 
         coord = self._coordinator
         quality_thread_lock = (
@@ -3021,10 +3099,12 @@ class SqliteStore:
         )
         key_params = self._key_params(key)
         deleted = 0
+        retired_spans: list[tuple[int, int]] = []
         commit_ok = False
+        min_write_ts = min(eff_closed_end, eff_target_start) if exact_mode else eff_closed_end
         with quality_thread_lock:
             if coord is not None:
-                coord.begin_write(key, min_ts=eff_closed_end)
+                coord.begin_write(key, min_ts=min_write_ts)
             try:
                 with self._lock:
                     conn = self._ensure_conn_locked()
@@ -3042,20 +3122,78 @@ class SqliteStore:
                                 "clear_unclosed_corrupted_coverage aborted by stale "
                                 "generation/fence guard"
                             )
-                        cur = conn.execute(
-                            """
-                            DELETE FROM coverage_intervals
-                            WHERE provider = ?
-                              AND live_mode = ?
-                              AND contract_id = ?
-                              AND timeframe = ?
-                              AND status = 'CORRUPTED'
-                              AND start_ts >= ?
-                              AND end_ts > ?
-                            """,
-                            (*key_params, eff_closed_end, eff_now_utc),
-                        )
-                        deleted = max(0, int(cur.rowcount or 0))
+                        if exact_mode:
+                            newer_row = conn.execute(
+                                """
+                                SELECT id, fence_seq
+                                FROM coverage_intervals
+                                WHERE provider = ?
+                                  AND live_mode = ?
+                                  AND contract_id = ?
+                                  AND timeframe = ?
+                                  AND status = 'CORRUPTED'
+                                  AND start_ts = ?
+                                  AND end_ts = ?
+                                  AND (id > ? OR fence_seq > ?)
+                                LIMIT 1
+                                """,
+                                (
+                                    *key_params,
+                                    eff_target_start,
+                                    eff_target_end,
+                                    eff_max_id,
+                                    eff_max_fence,
+                                ),
+                            ).fetchone()
+                            if newer_row is not None:
+                                raise PairedRepairAbortedError(
+                                    "clear_unclosed_corrupted_coverage aborted by newer "
+                                    f"CORRUPTED row id={newer_row['id']} "
+                                    f"fence_seq={newer_row['fence_seq']}"
+                                )
+                            cur = conn.execute(
+                                """
+                                DELETE FROM coverage_intervals
+                                WHERE provider = ?
+                                  AND live_mode = ?
+                                  AND contract_id = ?
+                                  AND timeframe = ?
+                                  AND status = 'CORRUPTED'
+                                  AND start_ts = ?
+                                  AND end_ts = ?
+                                  AND start_ts >= ?
+                                  AND end_ts > ?
+                                  AND id <= ?
+                                  AND fence_seq <= ?
+                                """,
+                                (
+                                    *key_params,
+                                    eff_target_start,
+                                    eff_target_end,
+                                    eff_closed_end,
+                                    eff_now_utc,
+                                    eff_max_id,
+                                    eff_max_fence,
+                                ),
+                            )
+                            deleted = max(0, int(cur.rowcount or 0))
+                            if deleted > 0:
+                                retired_spans = [(eff_target_start, eff_target_end)]
+                        else:
+                            cur = conn.execute(
+                                """
+                                DELETE FROM coverage_intervals
+                                WHERE provider = ?
+                                  AND live_mode = ?
+                                  AND contract_id = ?
+                                  AND timeframe = ?
+                                  AND status = 'CORRUPTED'
+                                  AND start_ts >= ?
+                                  AND end_ts > ?
+                                """,
+                                (*key_params, eff_closed_end, eff_now_utc),
+                            )
+                            deleted = max(0, int(cur.rowcount or 0))
                         if commit_fence_guard is not None and not commit_fence_guard():
                             raise PairedRepairAbortedError(
                                 "clear_unclosed_corrupted_coverage aborted by stale "
@@ -3072,11 +3210,12 @@ class SqliteStore:
                     coord.end_write(
                         key,
                         committed=commit_ok,
-                        min_ts=eff_closed_end,
+                        min_ts=min_write_ts,
                         is_quality_mutation=True,
                     )
-        return deleted
+        return retired_spans if exact_mode else deleted
 
+    @overload
     async def clear_unclosed_corrupted_coverage(
         self,
         key: StorageDatasetKey,
@@ -3084,13 +3223,134 @@ class SqliteStore:
         closed_end_ts: int,
         now_utc: int,
         commit_fence_guard: Callable[[], bool] | None = None,
-    ) -> int:
+    ) -> int: ...
+
+    @overload
+    async def clear_unclosed_corrupted_coverage(
+        self,
+        key: StorageDatasetKey,
+        *,
+        closed_end_ts: int,
+        now_utc: int,
+        target_start_ts: int,
+        target_end_ts: int,
+        expected_max_id: int,
+        expected_max_fence_seq: int,
+        commit_fence_guard: Callable[[], bool] | None = None,
+    ) -> list[tuple[int, int]]: ...
+
+    async def clear_unclosed_corrupted_coverage(
+        self,
+        key: StorageDatasetKey,
+        *,
+        closed_end_ts: int,
+        now_utc: int,
+        target_start_ts: int | None = None,
+        target_end_ts: int | None = None,
+        expected_max_id: int | None = None,
+        expected_max_fence_seq: int | None = None,
+        commit_fence_guard: Callable[[], bool] | None = None,
+    ) -> int | list[tuple[int, int]]:
         """Delete unclosed future-ending CORRUPTED coverage intervals for key."""
         return await run_in_arbiter(
             self._clear_unclosed_corrupted_coverage_sync,
             key,
             closed_end_ts=closed_end_ts,
             now_utc=now_utc,
+            target_start_ts=target_start_ts,
+            target_end_ts=target_end_ts,
+            expected_max_id=expected_max_id,
+            expected_max_fence_seq=expected_max_fence_seq,
+            commit_fence_guard=commit_fence_guard,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    def _abort_abandoned_paired_repair_sync(
+        self,
+        key: StorageDatasetKey,
+        fence_seq: int,
+        *,
+        commit_fence_guard: Callable[[], bool] | None = None,
+    ) -> bool:
+        eff_seq = int(fence_seq)
+        coord = self._coordinator
+        quality_thread_lock = (
+            coord.get_quality_thread_lock(key)
+            if coord is not None
+            else contextlib.nullcontext()
+        )
+        key_params = self._key_params(key)
+        updated = False
+        commit_ok = False
+        with quality_thread_lock:
+            if coord is not None:
+                coord.begin_write(key, min_ts=0)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    if conn.in_transaction:
+                        raise sqlite3.OperationalError(
+                            "abort_abandoned_paired_repair requires no active transaction"
+                        )
+                    started_tx = False
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                        with self._active_repair_lock:
+                            is_active = (
+                                self._active_repair_keys.get(key, 0) > 0
+                                or eff_seq in self._active_repair_fences
+                            )
+                        if is_active:
+                            conn.rollback()
+                            return False
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            conn.rollback()
+                            return False
+                        cur = conn.execute(
+                            """
+                            UPDATE coverage_intervals
+                            SET repair_reason = 'abandoned_repair_reclaimed'
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND status = 'CORRUPTED' AND repair_reason = 'repair_in_progress'
+                              AND fence_seq = ?
+                            """,
+                            (*key_params, eff_seq),
+                        )
+                        updated = max(0, int(cur.rowcount or 0)) > 0
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            conn.rollback()
+                            return False
+                        conn.commit()
+                        commit_ok = True
+                    except BaseException:
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        raise
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=commit_ok,
+                        min_ts=0,
+                        is_quality_mutation=True,
+                    )
+        return updated
+
+    async def abort_abandoned_paired_repair(
+        self,
+        key: StorageDatasetKey,
+        fence_seq: int,
+        *,
+        commit_fence_guard: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Reclaim an inactive repair_in_progress row, keeping status='CORRUPTED' intact."""
+        return await run_in_arbiter(
+            self._abort_abandoned_paired_repair_sync,
+            key,
+            fence_seq,
             commit_fence_guard=commit_fence_guard,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
@@ -4159,9 +4419,9 @@ class SqliteStore:
     ) -> list[CoverageInterval]:
         rows = conn.execute(
             """
-            SELECT provider, live_mode, contract_id, timeframe,
+            SELECT id, provider, live_mode, contract_id, timeframe,
                    start_ts, end_ts, status, quarantined_count,
-                   truncated, provider_gap, updated_at_utc, repair_reason
+                   truncated, provider_gap, updated_at_utc, repair_reason, fence_seq
             FROM coverage_intervals
             WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
             ORDER BY start_ts ASC, end_ts ASC, id ASC
@@ -4182,6 +4442,8 @@ class SqliteStore:
                 provider_gap=bool(row["provider_gap"]),
                 updated_at_utc=int(row["updated_at_utc"]),
                 repair_reason=str(row["repair_reason"] or ""),
+                id=int(row["id"]),
+                fence_seq=int(row["fence_seq"]),
             )
             for row in rows
         ]
@@ -4724,9 +4986,10 @@ class SqliteStore:
                     provider, live_int, cid, tf = self._key_params(key)
                     existing_rows = conn.execute(
                         """
-                        SELECT start_ts, end_ts, reason
+                        SELECT id, start_ts, end_ts, reason
                         FROM startup_pending_fences
                         WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                        ORDER BY id ASC
                         """,
                         (provider, live_int, cid, tf),
                     ).fetchall()
@@ -4734,10 +4997,45 @@ class SqliteStore:
                         (int(r["start_ts"]), int(r["end_ts"]), str(r["reason"]))
                         for r in existing_rows
                     }
+                    floor_rows_by_reason: dict[str, list[tuple[int, int, int]]] = {}
+                    for r in existing_rows:
+                        r_reason = str(r["reason"])
+                        if r_reason in ("unknown_floor", "unreadable_journal"):
+                            floor_rows_by_reason.setdefault(r_reason, []).append(
+                                (int(r["id"]), int(r["start_ts"]), int(r["end_ts"]))
+                            )
                     for s_val, e_val, reason in clean_items:
+                        if reason in ("unknown_floor", "unreadable_journal"):
+                            cur_floors = floor_rows_by_reason.get(reason, [])
+                            if cur_floors:
+                                merged_s = min(s_val, *(fr[1] for fr in cur_floors))
+                                merged_e = max(e_val, *(fr[2] for fr in cur_floors))
+                                keep_id, keep_s, keep_e = cur_floors[0]
+                                if (
+                                    len(cur_floors) == 1
+                                    and keep_s == merged_s
+                                    and keep_e == merged_e
+                                ):
+                                    continue
+                                for extra_id, _, _ in cur_floors[1:]:
+                                    conn.execute(
+                                        "DELETE FROM startup_pending_fences WHERE id = ?",
+                                        (extra_id,),
+                                    )
+                                conn.execute(
+                                    """
+                                    UPDATE startup_pending_fences
+                                    SET start_ts = ?, end_ts = ?, created_at_utc = ?
+                                    WHERE id = ?
+                                    """,
+                                    (merged_s, merged_e, now_ts, keep_id),
+                                )
+                                floor_rows_by_reason[reason] = [(keep_id, merged_s, merged_e)]
+                                inserted += 1
+                                continue
                         if (s_val, e_val, reason) in existing_set:
                             continue
-                        conn.execute(
+                        cur_ins = conn.execute(
                             """
                             INSERT INTO startup_pending_fences (
                                 provider, live_mode, contract_id, timeframe,
@@ -4748,6 +5046,10 @@ class SqliteStore:
                             (provider, live_int, cid, tf, s_val, e_val, reason, now_ts),
                         )
                         existing_set.add((s_val, e_val, reason))
+                        if reason in ("unknown_floor", "unreadable_journal"):
+                            floor_rows_by_reason.setdefault(reason, []).append(
+                                (int(cur_ins.lastrowid or 0), s_val, e_val)
+                            )
                         inserted += 1
                     conn.commit()
                     committed = True
@@ -4968,12 +5270,24 @@ class SqliteStore:
         resolved_spans: Sequence[tuple[int, int]],
         *,
         clear_unknown_floor: bool = False,
+        allowed_fence_ids: Collection[int] | None = None,
+        allowed_unknown_floor_ids: Collection[int] | None = None,
+        forbid_corrupted_overlap: bool = False,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         valid_spans = _coalesce_intervals(
             [(int(s), int(e)) for s, e in resolved_spans if int(e) > int(s)]
         )
         if not valid_spans and not clear_unknown_floor:
             return 0
+        allowed_id_set = (
+            {int(fid) for fid in allowed_fence_ids} if allowed_fence_ids is not None else None
+        )
+        allowed_floor_set = (
+            {int(fid) for fid in allowed_unknown_floor_ids}
+            if allowed_unknown_floor_ids is not None
+            else None
+        )
         min_s = 0 if clear_unknown_floor else min(s for s, _ in valid_spans)
         coord = self._coordinator
         quality_thread_lock = (
@@ -4987,63 +5301,120 @@ class SqliteStore:
             try:
                 with self._lock:
                     conn = self._ensure_conn_locked()
-                    provider, live_int, cid, tf = self._key_params(key)
-                    rows = conn.execute(
-                        """
-                        SELECT id, start_ts, end_ts, reason, created_at_utc
-                        FROM startup_pending_fences
-                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                        ORDER BY id ASC
-                        """,
-                        (provider, live_int, cid, tf),
-                    ).fetchall()
-                    for row in rows:
-                        row_id = int(row["id"])
-                        r_s = int(row["start_ts"])
-                        r_e = int(row["end_ts"])
-                        reason = str(row["reason"])
-                        created_at = int(row["created_at_utc"])
-                        if reason in ("unknown_floor", "unreadable_journal"):
-                            if clear_unknown_floor:
-                                conn.execute(
-                                    "DELETE FROM startup_pending_fences WHERE id = ?",
-                                    (row_id,),
-                                )
-                                removed += 1
-                            continue
-                        if not valid_spans or not any(
-                            v_s < r_e and v_e > r_s for v_s, v_e in valid_spans
-                        ):
-                            continue
-                        remainders = _subtract_intervals_many([(r_s, r_e)], valid_spans)
-                        conn.execute(
-                            "DELETE FROM startup_pending_fences WHERE id = ?",
-                            (row_id,),
-                        )
-                        removed += 1
-                        for rem_s, rem_e in remainders:
-                            conn.execute(
-                                """
-                                INSERT INTO startup_pending_fences (
-                                    provider, live_mode, contract_id, timeframe,
-                                    start_ts, end_ts, reason, created_at_utc
-                                )
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    provider,
-                                    live_int,
-                                    cid,
-                                    tf,
-                                    rem_s,
-                                    rem_e,
-                                    reason,
-                                    created_at,
-                                ),
+                    use_immediate = (
+                        commit_fence_guard is not None
+                        or forbid_corrupted_overlap
+                        or allowed_id_set is not None
+                        or allowed_floor_set is not None
+                    )
+                    started_tx = False
+                    try:
+                        if use_immediate and not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                            started_tx = True
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                "remove_startup_pending_fence_intervals aborted by stale guard"
                             )
-                    conn.commit()
-                    committed = True
-                    return removed
+                        provider, live_int, cid, tf = self._key_params(key)
+                        rows = conn.execute(
+                            """
+                            SELECT id, start_ts, end_ts, reason, created_at_utc
+                            FROM startup_pending_fences
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                            ORDER BY id ASC
+                            """,
+                            (provider, live_int, cid, tf),
+                        ).fetchall()
+                        corrupted_spans: list[tuple[int, int]] = []
+                        if forbid_corrupted_overlap:
+                            cov_c = conn.execute(
+                                """
+                                SELECT start_ts, end_ts
+                                FROM coverage_intervals
+                                WHERE provider = ? AND live_mode = ?
+                                  AND contract_id = ? AND timeframe = ?
+                                  AND status = 'CORRUPTED' AND start_ts < end_ts
+                                """,
+                                (provider, live_int, cid, tf),
+                            ).fetchall()
+                            corrupted_spans = [
+                                (int(c["start_ts"]), int(c["end_ts"])) for c in cov_c
+                            ]
+                        for row in rows:
+                            row_id = int(row["id"])
+                            r_s = int(row["start_ts"])
+                            r_e = int(row["end_ts"])
+                            reason = str(row["reason"])
+                            created_at = int(row["created_at_utc"])
+                            if reason in ("unknown_floor", "unreadable_journal"):
+                                if clear_unknown_floor and (
+                                    allowed_floor_set is None or row_id in allowed_floor_set
+                                ):
+                                    if forbid_corrupted_overlap and any(
+                                        c_s < r_e and c_e > r_s for c_s, c_e in corrupted_spans
+                                    ):
+                                        raise PairedRepairAbortedError(
+                                            "Cannot clear unknown_floor while overlapping "
+                                            "CORRUPTED exists"
+                                        )
+                                    conn.execute(
+                                        "DELETE FROM startup_pending_fences WHERE id = ?",
+                                        (row_id,),
+                                    )
+                                    removed += 1
+                                continue
+                            if allowed_id_set is not None and row_id not in allowed_id_set:
+                                continue
+                            if not valid_spans or not any(
+                                v_s < r_e and v_e > r_s for v_s, v_e in valid_spans
+                            ):
+                                continue
+                            if forbid_corrupted_overlap and any(
+                                c_s < r_e and c_e > r_s for c_s, c_e in corrupted_spans
+                            ):
+                                raise PairedRepairAbortedError(
+                                    "Cannot clear startup_pending_fences while overlapping "
+                                    "CORRUPTED exists"
+                                )
+                            remainders = _subtract_intervals_many([(r_s, r_e)], valid_spans)
+                            conn.execute(
+                                "DELETE FROM startup_pending_fences WHERE id = ?",
+                                (row_id,),
+                            )
+                            removed += 1
+                            for rem_s, rem_e in remainders:
+                                conn.execute(
+                                    """
+                                    INSERT INTO startup_pending_fences (
+                                        provider, live_mode, contract_id, timeframe,
+                                        start_ts, end_ts, reason, created_at_utc
+                                    )
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        provider,
+                                        live_int,
+                                        cid,
+                                        tf,
+                                        rem_s,
+                                        rem_e,
+                                        reason,
+                                        created_at,
+                                    ),
+                                )
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                "remove_startup_pending_fence_intervals aborted by stale guard"
+                            )
+                        conn.commit()
+                        committed = True
+                        return removed
+                    except BaseException:
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        raise
             finally:
                 if coord is not None:
                     coord.end_write(
@@ -5059,6 +5430,10 @@ class SqliteStore:
         resolved_spans: Sequence[tuple[int, int]],
         *,
         clear_unknown_floor: bool = False,
+        allowed_fence_ids: Collection[int] | None = None,
+        allowed_unknown_floor_ids: Collection[int] | None = None,
+        forbid_corrupted_overlap: bool = False,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         """Retire resolved subranges from startup_pending_fences, keeping unresolved rows."""
         return await run_in_arbiter(
@@ -5066,6 +5441,10 @@ class SqliteStore:
             key,
             list(resolved_spans),
             clear_unknown_floor=clear_unknown_floor,
+            allowed_fence_ids=allowed_fence_ids,
+            allowed_unknown_floor_ids=allowed_unknown_floor_ids,
+            forbid_corrupted_overlap=forbid_corrupted_overlap,
+            commit_fence_guard=commit_fence_guard,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )

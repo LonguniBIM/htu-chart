@@ -1019,6 +1019,7 @@ class _InflightMtfTableEntry:
     """Ref-counted single-flight holder for Lane 2 MTF table evaluation."""
 
     task: asyncio.Task[dict[str, Any]]
+    producer_epoch: int = 0
     waiters: int = 0
     cancelled: bool = False
 
@@ -1074,6 +1075,7 @@ class ChartContextService:
         ) = None,
         forming_rev_provider: Callable[[str, bool], int] | None = None,
         storage_unhealthy_provider: Callable[[], bool] | None = None,
+        journal_fence_state_provider: Callable[[str, bool], tuple[int, bool]] | None = None,
     ) -> None:
         self._settings = settings
         self._parquet_store = parquet_store
@@ -1093,6 +1095,7 @@ class ChartContextService:
         self._forming_snapshot_provider = forming_snapshot_provider
         self._forming_rev_provider = forming_rev_provider
         self._storage_unhealthy_provider = storage_unhealthy_provider
+        self._journal_fence_state_provider = journal_fence_state_provider
         self._workspaces: dict[str, WorkspaceState] = {}
         self._workspace_locks: dict[str, asyncio.Lock] = {}
         self._validated_digests: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -1134,20 +1137,84 @@ class ChartContextService:
                 "durable quarantine write (R04 fail-closed)"
             )
 
+    def _get_journal_fence_state(self, contract_id: str, live_mode: bool) -> tuple[int, bool]:
+        if self._journal_fence_state_provider is None:
+            return (0, False)
+        return self._journal_fence_state_provider(contract_id, live_mode)
+
     async def _require_no_startup_pending_fences(
         self,
         contract_id: str | None,
         live_mode: bool,
+    ) -> int:
+        if not contract_id:
+            return (
+                self._get_journal_fence_state("", live_mode)[0]
+                if self._journal_fence_state_provider is not None
+                else 0
+            )
+        for _attempt in range(2):
+            epoch_0, has_intent_0 = self._get_journal_fence_state(contract_id, live_mode)
+            if has_intent_0:
+                raise DataQualityError(
+                    f"Indicator evaluation refused: close-intent journal active "
+                    f"for {contract_id} (live_mode={bool(live_mode)}) (R04 fail-closed)"
+                )
+            if (
+                self._sqlite_store is not None
+                and await self._sqlite_store.has_startup_pending_fences(
+                    live_mode=bool(live_mode),
+                    contract_id=contract_id,
+                )
+            ):
+                raise DataQualityError(
+                    f"Indicator evaluation refused: dirty-startup pending verification fence "
+                    f"active for {contract_id} (live_mode={bool(live_mode)}) (R04 fail-closed)"
+                )
+            epoch_1, has_intent_1 = self._get_journal_fence_state(contract_id, live_mode)
+            if has_intent_1:
+                raise DataQualityError(
+                    f"Indicator evaluation refused: close-intent journal active "
+                    f"for {contract_id} (live_mode={bool(live_mode)}) (R04 fail-closed)"
+                )
+            if epoch_1 == epoch_0:
+                return epoch_1
+        raise DataQualityError(
+            f"Indicator evaluation refused: journal fence epoch unstable "
+            f"for {contract_id} (live_mode={bool(live_mode)}) (R04 fail-closed)"
+        )
+
+    async def _verify_publication_fence(
+        self,
+        contract_id: str | None,
+        live_mode: bool,
+        producer_epoch: int,
     ) -> None:
-        if self._sqlite_store is None or not contract_id:
+        self._require_healthy_storage()
+        if not contract_id:
             return
-        if await self._sqlite_store.has_startup_pending_fences(
-            live_mode=bool(live_mode),
-            contract_id=contract_id,
+        epoch_pub, has_intent_pub = self._get_journal_fence_state(contract_id, live_mode)
+        if has_intent_pub or epoch_pub != producer_epoch:
+            raise DataQualityError(
+                f"Indicator publication refused: fence epoch drifted ({producer_epoch} -> "
+                f"{epoch_pub}, has_intent={has_intent_pub}) for {contract_id} (R04 fail-closed)"
+            )
+        if (
+            self._sqlite_store is not None
+            and await self._sqlite_store.has_startup_pending_fences(
+                live_mode=bool(live_mode),
+                contract_id=contract_id,
+            )
         ):
             raise DataQualityError(
-                f"Indicator evaluation refused: dirty-startup pending verification fence "
+                f"Indicator publication refused: dirty-startup pending verification fence "
                 f"active for {contract_id} (live_mode={bool(live_mode)}) (R04 fail-closed)"
+            )
+        epoch_pub2, has_intent_pub2 = self._get_journal_fence_state(contract_id, live_mode)
+        if has_intent_pub2 or epoch_pub2 != producer_epoch:
+            raise DataQualityError(
+                f"Indicator publication refused: fence epoch drifted ({producer_epoch} -> "
+                f"{epoch_pub2}, has_intent={has_intent_pub2}) for {contract_id} (R04 fail-closed)"
             )
 
     def _workspace_lock(self, workspace_id: str) -> asyncio.Lock:
@@ -4773,7 +4840,7 @@ class ChartContextService:
                 f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id "
                 "for indicator preview"
             )
-        await self._require_no_startup_pending_fences(
+        admission_epoch = await self._require_no_startup_pending_fences(
             eff_contract, bool(pane_snapshot["live_mode"])
         )
 
@@ -4824,6 +4891,9 @@ class ChartContextService:
             contract_id=eff_contract,
             expected_cutoff_utc=replay_cutoff_utc,
         )
+        await self._verify_publication_fence(
+            eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+        )
         preview_token = f"prev-{uuid.uuid4().hex[:16]}"
         async with self._workspace_lock(norm_ws):
             ws = await self._ensure_workspace(norm_ws)
@@ -4847,6 +4917,9 @@ class ChartContextService:
                     "created_at_utc": self._now_utc(),
                 },
             )
+        await self._verify_publication_fence(
+            eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+        )
         preview_resp: dict[str, Any] = {
             "preview_token": preview_token,
             "spec_digest": computed_digest,
@@ -4943,7 +5016,7 @@ class ChartContextService:
             raise ValueError(
                 f"Pane {pane_snapshot['pane_id']!r} has no resolved contract_id for apply_indicator"
             )
-        await self._require_no_startup_pending_fences(
+        admission_epoch = await self._require_no_startup_pending_fences(
             eff_contract, bool(pane_snapshot["live_mode"])
         )
 
@@ -5027,9 +5100,15 @@ class ChartContextService:
                     created_by="agent",
                     operations=ops,
                 )
+                await self._verify_publication_fence(
+                    eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+                )
                 cmd_res = await self._command_service.execute_command(
                     pane_snapshot["root_symbol"],
                     cmd,
+                )
+                await self._verify_publication_fence(
+                    eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
                 )
                 if eff_cursor is not None:
                     cmd_res["drawings"] = [
@@ -5075,6 +5154,9 @@ class ChartContextService:
             pane=pane_snapshot,
             contract_id=eff_contract,
             expected_cutoff_utc=replay_cutoff_utc,
+        )
+        await self._verify_publication_fence(
+            eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
         )
         eff_name = (
             name.strip()
@@ -5152,6 +5234,9 @@ class ChartContextService:
                 include_mtf_table=False,
             )
 
+        await self._verify_publication_fence(
+            eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+        )
         broadcast_payload = {
             "workspace_id": norm_ws,
             "pane_id": pane_snapshot["pane_id"],
@@ -5390,6 +5475,7 @@ class ChartContextService:
         show_closed_bt7h: bool | None = None,
         include_mtf_table: bool = True,
         trigger: Literal["interactive", "forming"] | None = None,
+        expected_producer_epoch: int | None = None,
     ) -> dict[str, Any]:
         self._require_healthy_storage()
         lane_class = PriorityClass.P3 if trigger == "forming" else PriorityClass.P1
@@ -5424,6 +5510,14 @@ class ChartContextService:
                     initial_indicator_sigs = [
                         (rec.indicator_id, rec.spec_digest) for rec in matching_records
                     ]
+
+                producer_epoch = (
+                    expected_producer_epoch
+                    if expected_producer_epoch is not None
+                    else await self._require_no_startup_pending_fences(
+                        eff_cid, bool(pane_snapshot["live_mode"])
+                    )
+                )
 
                 now_utc = self._now_utc()
                 relevant_keys = self._collect_relevant_keys_with_cutoffs(
@@ -5513,9 +5607,8 @@ class ChartContextService:
                             )
                         )
                     )
-                    self._require_healthy_storage()
-                    await self._require_no_startup_pending_fences(
-                        eff_cid, bool(pane_snapshot["live_mode"])
+                    await self._verify_publication_fence(
+                        eff_cid, bool(pane_snapshot["live_mode"]), producer_epoch
                     )
                     snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
                         relevant_keys,
@@ -5581,7 +5674,7 @@ class ChartContextService:
             ws = await self._ensure_workspace(norm_ws)
             pane, eff_cid_entry, _ = self._resolve_target_pane(ws, pane_id=pane_id)
             pane_live_entry = bool(pane.live_mode)
-            sf_key = (
+            base_sf_key = (
                 norm_ws,
                 pane.pane_id,
                 pane.scope_key(),
@@ -5591,7 +5684,10 @@ class ChartContextService:
                 show_closed_bt7h,
                 bool(include_mtf_table),
             )
-        await self._require_no_startup_pending_fences(eff_cid_entry, pane_live_entry)
+        admission_epoch = await self._require_no_startup_pending_fences(
+            eff_cid_entry, pane_live_entry
+        )
+        sf_key = (*base_sf_key, admission_epoch)
 
         entry = self._forming_indicators_inflight.get(sf_key)
         if entry is None or entry.cancelled or entry.task.done():
@@ -5602,9 +5698,10 @@ class ChartContextService:
                     show_closed_bt7h=show_closed_bt7h,
                     include_mtf_table=include_mtf_table,
                     trigger="forming",
+                    expected_producer_epoch=admission_epoch,
                 )
             )
-            entry = _InflightMtfTableEntry(task=task)
+            entry = _InflightMtfTableEntry(task=task, producer_epoch=admission_epoch)
             self._forming_indicators_inflight[sf_key] = entry
 
             def _cleanup_forming_ind(done_task: asyncio.Task[Any]) -> None:
@@ -5619,8 +5716,9 @@ class ChartContextService:
         entry.waiters += 1
         try:
             res = await asyncio.shield(entry.task)
-            self._require_healthy_storage()
-            await self._require_no_startup_pending_fences(eff_cid_entry, pane_live_entry)
+            await self._verify_publication_fence(
+                eff_cid_entry, pane_live_entry, entry.producer_epoch
+            )
             return res
         finally:
             entry.waiters -= 1
@@ -5637,6 +5735,7 @@ class ChartContextService:
         pane_id: str | None,
         expected_context_revision: int | None = None,
         indicator_ids: tuple[str, ...] | None = None,
+        expected_producer_epoch: int | None = None,
     ) -> dict[str, Any]:
         self._require_healthy_storage()
         requested_id_set = set(indicator_ids) if indicator_ids is not None else None
@@ -5683,6 +5782,14 @@ class ChartContextService:
                     initial_indicator_sigs = [
                         (rec.indicator_id, rec.spec_digest) for rec in mtf_records
                     ]
+
+                producer_epoch = (
+                    expected_producer_epoch
+                    if expected_producer_epoch is not None
+                    else await self._require_no_startup_pending_fences(
+                        eff_cid, bool(pane_snapshot["live_mode"])
+                    )
+                )
 
                 now_utc = self._now_utc()
                 relevant_keys = self._collect_relevant_keys_with_cutoffs(
@@ -5779,9 +5886,8 @@ class ChartContextService:
                             )
                         )
                     )
-                    self._require_healthy_storage()
-                    await self._require_no_startup_pending_fences(
-                        eff_cid, bool(pane_snapshot["live_mode"])
+                    await self._verify_publication_fence(
+                        eff_cid, bool(pane_snapshot["live_mode"]), producer_epoch
                     )
                     snapshot_order_id = self._coordinator.verify_and_assign_snapshot_order(
                         relevant_keys,
@@ -5970,7 +6076,7 @@ class ChartContextService:
                 )
             pane, eff_cid_mtf, _ = self._resolve_target_pane(ws, pane_id=pane_id)
             pane_live_mtf = bool(pane.live_mode)
-            sf_key = (
+            base_sf_key = (
                 norm_ws,
                 pane.pane_id,
                 pane.scope_key(),
@@ -5980,7 +6086,10 @@ class ChartContextService:
                 expected_context_revision,
                 clean_indicator_ids,
             )
-        await self._require_no_startup_pending_fences(eff_cid_mtf, pane_live_mtf)
+        admission_epoch = await self._require_no_startup_pending_fences(
+            eff_cid_mtf, pane_live_mtf
+        )
+        sf_key = (*base_sf_key, admission_epoch)
 
         entry = self._mtf_table_inflight.get(sf_key)
         if entry is None or entry.cancelled or entry.task.done():
@@ -5990,9 +6099,10 @@ class ChartContextService:
                     pane_id=pane_id,
                     expected_context_revision=expected_context_revision,
                     indicator_ids=clean_indicator_ids,
+                    expected_producer_epoch=admission_epoch,
                 )
             )
-            entry = _InflightMtfTableEntry(task=task)
+            entry = _InflightMtfTableEntry(task=task, producer_epoch=admission_epoch)
             self._mtf_table_inflight[sf_key] = entry
 
             def _cleanup_mtf(done_task: asyncio.Task[Any]) -> None:
@@ -6007,8 +6117,9 @@ class ChartContextService:
         entry.waiters += 1
         try:
             res = await asyncio.shield(entry.task)
-            self._require_healthy_storage()
-            await self._require_no_startup_pending_fences(eff_cid_mtf, pane_live_mtf)
+            await self._verify_publication_fence(
+                eff_cid_mtf, pane_live_mtf, entry.producer_epoch
+            )
             return res
         finally:
             entry.waiters -= 1

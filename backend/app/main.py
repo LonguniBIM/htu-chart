@@ -320,6 +320,7 @@ def create_app(
             forming_snapshot_provider=live_feed_service.capture_forming_snapshot,
             forming_rev_provider=live_feed_service.get_forming_rev,
             storage_unhealthy_provider=lambda: live_feed_service.is_storage_unhealthy,
+            journal_fence_state_provider=live_feed_service.get_journal_fence_state,
         )
         mcp_server = McpServer(resolved_settings, chart_context_service)
         mcp_bridge = McpLocalBridge(mcp_server, resolved_settings.data_dir)

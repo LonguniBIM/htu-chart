@@ -1,0 +1,821 @@
+"""Regression tests for DR-003 1d alignment/quarantine and DR-004 versioned heal/reclaim/epoch."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+
+from app.agent.context_service import ChartContextService, DataQualityError
+from app.config import Settings
+from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import (
+    bucket_bounds,
+    bucket_open_utc,
+    first_bucket_open_at_or_after,
+    has_open_session_in_range,
+    timeframe_seconds,
+)
+from app.services.command_service import CommandService
+from app.services.history_service import HistoryBackfillService
+from app.services.live_feed_service import LiveFeedService
+from app.storage.parquet_store import ParquetStore
+from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
+from app.storage.sqlite_store import SqliteStore
+from app.topstep.auth import TopstepAuthService
+from app.topstep.rest_client import PaginatedBarsResult
+
+_NY_TZ = ZoneInfo("America/New_York")
+CID_MES = "CON.F.US.MES.H27"
+CID_MNQ = "CON.F.US.MNQ.H27"
+CID_MYM = "CON.F.US.MYM.H27"
+CID_MGC = "CON.F.US.MGC.G27"
+
+
+def _et_ts(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=_NY_TZ).timestamp())
+
+
+def _utc_ts(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, 0, tzinfo=UTC).timestamp())
+
+
+def _wire_bar(ts: Any, o: float, h: float, low: float, c: float, v: float) -> dict[str, Any]:
+    return {"t": ts, "o": o, "h": h, "l": low, "c": c, "v": v}
+
+
+class _StubHub:
+    def __init__(self, contracts: list[str], *, live_mode: bool = False) -> None:
+        self._connected = True
+        self.live_mode = live_mode
+        self.contracts = list(contracts)
+        self.hub_paused = False
+        self.pause_reason: str | None = None
+        self.transport_unverified = False
+        self.last_disconnect_code: str | None = None
+        self.cooldown_remaining_sec = 0.0
+        self.last_event_monotonic: float | None = None
+        self.connected_token_digest: str | None = None
+        self.has_pending_subscriptions = False
+        self.pending: set[str] = set()
+        self._on_event: Any = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def start(self) -> None:
+        self._connected = True
+
+    async def stop(self) -> None:
+        self._connected = False
+
+    async def update_contracts(self, contracts: list[str], *, live_mode: bool) -> None:
+        self.contracts = list(contracts)
+        self.live_mode = live_mode
+
+    def has_pending_subscription(self, cid: str) -> bool:
+        return cid in self.pending
+
+    async def trigger_reconnect(self) -> None:
+        return None
+
+
+class _FakeRestClient:
+    def __init__(self, raw_bars_fn: Any) -> None:
+        self._raw_bars_fn = raw_bars_fn
+
+    def active_redaction_secrets(self) -> tuple[str, ...]:
+        return ()
+
+    def redaction_scope(self) -> Any:
+        class _Scope:
+            def __enter__(self) -> _Scope:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def secrets(self) -> tuple[str, ...]:
+                return ()
+
+        return _Scope()
+
+    async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+        bars = self._raw_bars_fn(**kw)
+        return PaginatedBarsResult(
+            raw_bars=bars,
+            pages_fetched=1,
+            truncated=False,
+            provider_gap=False,
+            earliest_bar_time=None,
+            latest_bar_time=None,
+        )
+
+
+def _make_auth_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"success": True, "token": "jwt-dr003-004"})
+    )
+
+
+@pytest.mark.asyncio
+async def test_dr003_mode_and_root_bound_1d_normalization_and_calendar(
+    tmp_path: Path,
+) -> None:
+    """Contract: UTC-midnight 1d normalization applies ONLY to topstepx sim MES/MNQ/MYM
+    across EST/EDT/DST/Sunday-Monday/Thanksgiving early-close; live_mode=True, MGC,
+    non-midnight timestamps, and closed holidays/weekends quarantine as unaligned_bar_timestamp.
+
+    Defect caught: Rejecting valid TopstepX sim UTC-midnight 1d bars on MES/MNQ/MYM, or
+    wrongly converting live/MGC/closed-holiday timestamps.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite)
+
+    try:
+        eff_now = _utc_ts(2026, 12, 30, 0, 0)
+        est_mid = _utc_ts(2026, 12, 15, 0, 0)
+        edt_mid = _utc_ts(2026, 6, 16, 0, 0)
+        dst_mon_mid = _utc_ts(2026, 3, 9, 0, 0)
+        tg_mid = _utc_ts(2026, 11, 26, 0, 0)
+        xmas_mid = _utc_ts(2026, 12, 25, 0, 0)
+        sat_mid = _utc_ts(2026, 12, 12, 0, 0)
+        non_mid = _utc_ts(2026, 12, 16, 12, 0)
+
+        sim_bars = [
+            _wire_bar(edt_mid, 5500.0, 5510.0, 5495.0, 5505.0, 100.0),
+            _wire_bar(dst_mon_mid, 5600.0, 5610.0, 5595.0, 5605.0, 110.0),
+            _wire_bar(tg_mid, 5900.0, 5910.0, 5895.0, 5905.0, 120.0),
+            _wire_bar(est_mid, 6000.0, 6010.0, 5995.0, 6005.0, 130.0),
+        ]
+        rest_sim = _FakeRestClient(lambda **kw: list(sim_bars))
+        hist = HistoryBackfillService(settings, cast(Any, rest_sim), parquet, sqlite)
+
+        win_start = _utc_ts(2026, 3, 1, 0, 0)
+        for cid, root in ((CID_MES, "MES"), (CID_MNQ, "MNQ"), (CID_MYM, "MYM")):
+            res = await hist.sync_and_read_bars(
+                contract_id=cid,
+                live=False,
+                timeframe="1d",
+                start_ts=win_start,
+                end_ts=eff_now,
+                root_symbol=root,
+                now_utc=eff_now,
+            )
+            assert res.quarantined_count == 0
+            assert [b.time for b in res.bars] == sorted(
+                [
+                    bucket_open_utc(edt_mid, "1d"),
+                    bucket_open_utc(dst_mon_mid, "1d"),
+                    bucket_open_utc(tg_mid, "1d"),
+                    bucket_open_utc(est_mid, "1d"),
+                ]
+            )
+            assert all(b.is_closed is True for b in res.bars)
+
+        # Closed holiday, Saturday, and non-midnight must quarantine on sim MES.
+        bad_bars = [
+            _wire_bar(xmas_mid, 6000.0, 6010.0, 5995.0, 6005.0, 10.0),
+            _wire_bar(sat_mid, 6000.0, 6010.0, 5995.0, 6005.0, 10.0),
+            _wire_bar(non_mid, 6000.0, 6010.0, 5995.0, 6005.0, 10.0),
+        ]
+        rest_bad = _FakeRestClient(lambda **kw: list(bad_bars))
+        hist_bad = HistoryBackfillService(settings, cast(Any, rest_bad), parquet, sqlite)
+        bad_res = await hist_bad.sync_and_read_bars(
+            contract_id="CON.F.US.MES.M27",
+            live=False,
+            timeframe="1d",
+            start_ts=_utc_ts(2026, 12, 1, 0, 0),
+            end_ts=eff_now,
+            root_symbol="MES",
+            now_utc=eff_now,
+        )
+        assert bad_res.bars == []
+        assert bad_res.quarantined_count == 3
+
+        # live_mode=True (MES) and MGC (sim & live) MUST NOT convert UTC-midnight bars.
+        rest_excl = _FakeRestClient(
+            lambda **kw: [_wire_bar(est_mid, 6000.0, 6010.0, 5995.0, 6005.0, 10.0)]
+        )
+        hist_excl = HistoryBackfillService(settings, cast(Any, rest_excl), parquet, sqlite)
+        for cid, root, live_flag in (
+            (CID_MES, "MES", True),
+            (CID_MGC, "MGC", False),
+            (CID_MGC, "MGC", True),
+        ):
+            excl_res = await hist_excl.sync_and_read_bars(
+                contract_id=cid,
+                live=live_flag,
+                timeframe="1d",
+                start_ts=_utc_ts(2026, 12, 1, 0, 0),
+                end_ts=eff_now,
+                root_symbol=root,
+                now_utc=eff_now,
+            )
+            assert excl_res.bars == []
+            assert excl_res.quarantined_count == 1
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_dr003_persistent_1d_conflict_quarantine_across_3_bars(
+    tmp_path: Path,
+) -> None:
+    """Contract: Identical duplicate 1d bars across page overlaps deduplicate safely;
+    conflicting OHLCV payloads mapping to the same norm_open evict the prior bar,
+    quarantine both, and permanently block a 3rd bar for that norm_open.
+
+    Defect caught: Admitting conflicting duplicate 1d bars or allowing a 3rd bar to
+    re-admit a conflicted norm_open.
+    """
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite)
+
+    try:
+        eff_now = _utc_ts(2026, 12, 20, 0, 0)
+        est_mid = _utc_ts(2026, 12, 15, 0, 0)
+        est_open = bucket_open_utc(est_mid, "1d")
+        est_mid_2 = _utc_ts(2026, 12, 16, 0, 0)
+        est_open_2 = bucket_open_utc(est_mid_2, "1d")
+
+        # Identical overlap deduplicates cleanly
+        rest_dedup = _FakeRestClient(
+            lambda **kw: [
+                _wire_bar(est_open_2, 6100.0, 6110.0, 6095.0, 6105.0, 50.0),
+                _wire_bar(est_mid_2, 6100.0, 6110.0, 6095.0, 6105.0, 50.0),
+            ]
+        )
+        hist_dedup = HistoryBackfillService(settings, cast(Any, rest_dedup), parquet, sqlite)
+        d_res = await hist_dedup.sync_and_read_bars(
+            contract_id=CID_MES,
+            live=False,
+            timeframe="1d",
+            start_ts=_utc_ts(2026, 12, 1, 0, 0),
+            end_ts=eff_now,
+            root_symbol="MES",
+            now_utc=eff_now,
+        )
+        assert d_res.quarantined_count == 0
+        assert len(d_res.bars) == 1 and d_res.bars[0].time == est_open_2
+
+        # 3-bar conflict for est_open: bar1 (accepted) -> bar2 (diff close) -> bar3 (dup of bar1)
+        rest_conflict = _FakeRestClient(
+            lambda **kw: [
+                _wire_bar(est_open, 6000.0, 6010.0, 5995.0, 6005.0, 100.0),
+                _wire_bar(est_mid, 6000.0, 6010.0, 5995.0, 6008.0, 100.0),
+                _wire_bar(est_open, 6000.0, 6010.0, 5995.0, 6005.0, 100.0),
+            ]
+        )
+        hist_conflict = HistoryBackfillService(
+            settings, cast(Any, rest_conflict), parquet, sqlite
+        )
+        c_res = await hist_conflict.sync_and_read_bars(
+            contract_id="CON.F.US.MES.M27",
+            live=False,
+            timeframe="1d",
+            start_ts=_utc_ts(2026, 12, 1, 0, 0),
+            end_ts=eff_now,
+            root_symbol="MES",
+            now_utc=eff_now,
+        )
+        assert c_res.bars == []
+        assert c_res.quarantined_count == 3
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_dr004_versioned_open_bucket_self_heal_and_inter_step_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Open-bucket retirement verifies immutable snapshot S (entry_seq,
+    CORRUPTED id/fence_seq, startup_fence_ids) and executes journal -> CORRUPTED ->
+    startup_pending_fences strictly in order; same-ID entry_seq bump or newer CORRUPTED
+    interval aborts; inter-step crashes preserve 422 barriers.
+
+    Defect caught: Unversioned deletion clearing a newly bumped same-ID journal intent or
+    deleting an unverified future CORRUPTED interval.
+    """
+    day_open = _et_ts(2026, 12, 14, 18, 0, 0)
+    day_close = _et_ts(2026, 12, 15, 17, 0, 0)
+    t_rec = _et_ts(2026, 12, 15, 9, 0, 0)
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+
+    try:
+        # 1) Exact target interval + id/fence_seq gating on clear_unclosed_corrupted_coverage:
+        iv1_end = day_open + 1800
+        iv2_start = day_open + 3600
+        t_rec_open = day_open + 600
+        await sqlite.record_coverage(key_1d, day_open, iv1_end, status="CORRUPTED", fence_seq=5)
+        await sqlite.record_coverage(key_1d, iv2_start, day_close, status="CORRUPTED", fence_seq=6)
+        sig = inspect.signature(sqlite.clear_unclosed_corrupted_coverage)
+        assert "target_start_ts" in sig.parameters
+        cov_rows = await sqlite.get_coverage_intervals(key_1d)
+        iv1_row = next(r for r in cov_rows if r.start_ts == day_open)
+        assert getattr(iv1_row, "id", 0) > 0
+        assert getattr(iv1_row, "fence_seq", 0) == 5
+
+        await sqlite.record_coverage(key_1d, day_open, iv1_end, status="CORRUPTED", fence_seq=9)
+        with pytest.raises(PairedRepairAbortedError):
+            await sqlite.clear_unclosed_corrupted_coverage(
+                key_1d,
+                closed_end_ts=day_open,
+                now_utc=t_rec_open,
+                target_start_ts=day_open,
+                target_end_ts=iv1_end,
+                expected_max_id=iv1_row.id,
+                expected_max_fence_seq=5,
+            )
+
+        cov_rows2 = await sqlite.get_coverage_intervals(key_1d)
+        iv1_new = next(r for r in cov_rows2 if r.start_ts == day_open)
+        retired = await sqlite.clear_unclosed_corrupted_coverage(
+            key_1d,
+            closed_end_ts=day_open,
+            now_utc=t_rec_open,
+            target_start_ts=day_open,
+            target_end_ts=iv1_end,
+            expected_max_id=iv1_new.id,
+            expected_max_fence_seq=iv1_new.fence_seq,
+        )
+        assert retired == [(day_open, iv1_end)]
+        rem_cov = await sqlite.get_coverage_intervals(key_1d)
+        assert [(r.start_ts, r.end_ts) for r in rem_cov if r.status == "CORRUPTED"] == [
+            (iv2_start, day_close)
+        ]
+
+        # 2) Same-ID entry_seq bump during recovery aborts Steps 1-3 -> 422 barrier stays intact.
+        await sqlite.record_coverage(key_1m, day_open, day_open + 60, status="COMPLETE")
+        await parquet.upsert_bars(
+            key_1m,
+            [OHLCVBar(day_open, 6000.0, 6002.0, 5999.0, 6001.0, 5.0, is_closed=True)],
+            root_symbol="MES",
+            now_utc=day_open + 60,
+        )
+        await sqlite.upsert_watermark(key_1m, day_open)
+        open_1m_s = t_rec - (t_rec % 60)
+        open_1m_e = open_1m_s + 60
+        await sqlite.record_coverage(
+            key_1m, open_1m_s, open_1m_e, status="CORRUPTED", fence_seq=10
+        )
+        await sqlite.add_startup_pending_fences(
+            key_1m, [(open_1m_s, open_1m_e, "journal_close_intent")]
+        )
+        j_path = Path(settings.data_dir) / "close_intent_journal.json"
+        j_path.parent.mkdir(parents=True, exist_ok=True)
+        eid_same = LiveFeedService._journal_entry_id(key_1m, open_1m_s, open_1m_e)
+        j_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": {
+                        eid_same: {
+                            "provider": "topstepx",
+                            "contract_id": CID_MES,
+                            "live_mode": False,
+                            "timeframe": "1m",
+                            "interval_start": open_1m_s,
+                            "interval_end": open_1m_e,
+                            "root_symbol": "MES",
+                            "created_at_utc": open_1m_s,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        class _Clean1mRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                tf = str(kw["timeframe"])
+                step = timeframe_seconds(tf)
+                cursor = first_bucket_open_at_or_after(s_ts, tf)
+                bars = []
+                while cursor + step <= e_ts:
+                    b_s, b_e = bucket_bounds(cursor, tf, root_symbol="MES")
+                    if b_e <= e_ts and has_open_session_in_range(b_s, b_e, root_symbol="MES"):
+                        bars.append(_wire_bar(b_s, 6000.0, 6002.0, 5999.0, 6001.0, 5.0))
+                    cursor = b_e if b_e > cursor else cursor + step
+                return type(
+                    "R", (), {"raw_bars": bars, "truncated": False, "provider_gap": False}
+                )()
+
+        hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-dr004-selfheal")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _Clean1mRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                scanner_enabled=False,
+                clock=lambda: t_rec,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            await svc.run_startup_integrity_barrier(now_utc=t_rec)
+
+            # Bump entry_seq on SAME eid during recovery before open-bucket retirement runs.
+            bumped = [False]
+            orig_get_fences = sqlite.get_startup_pending_fences
+
+            async def _bump_mid_recovery(*args: Any, **kwargs: Any) -> Any:
+                res = await orig_get_fences(*args, **kwargs)
+                if not bumped[0] and kwargs.get("key") == key_1m:
+                    bumped[0] = True
+                    with svc._journal_io_lock:
+                        if eid_same in svc._journal_entries:
+                            svc._journal_entries[eid_same]["entry_seq"] = 99
+                return res
+
+            monkeypatch.setattr(sqlite, "get_startup_pending_fences", _bump_mid_recovery)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_rec)
+
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts == open_1m_s
+                for r in await sqlite.get_coverage_intervals(key_1m)
+            )
+            assert any(
+                f.start_ts == open_1m_s
+                for f in await sqlite.get_startup_pending_fences(key=key_1m)
+            )
+            ctx_kwargs: dict[str, Any] = {
+                "parquet_store": parquet,
+                "sqlite_store": sqlite,
+                "command_service": CommandService(sqlite),
+                "coordinator": coord,
+                "journal_fence_state_provider": svc.get_journal_fence_state,
+            }
+            ctx_svc = ChartContextService(settings, **ctx_kwargs)
+            await ctx_svc.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "1m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            with pytest.raises(DataQualityError):
+                await ctx_svc.list_indicators(pane_id="pane-1")
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_dr004_active_repair_lock_and_bounded_abandoned_reclaim(
+    tmp_path: Path,
+) -> None:
+    """Contract: Active repair holding _active_repair_lock is never reclaimed; abandoned
+    repair_in_progress rows reclaim via exact SQLite predicate leaving status='CORRUPTED'
+    intact; bounded scheduler processes <= MAX_ABANDONED_REPAIRS_PER_PASS=2 spans per
+    pass without starving repairable spans and routes old 1d CORRUPTED spans to bounded
+    1d REST backfill.
+
+    Defect caught: Reclaiming active repairs, leaving orphan repair_in_progress rows
+    invisible/stuck forever, or failing to heal historical 1d CORRUPTED spans older than
+    1m's covered_start_utc.
+    """
+    t_now = _et_ts(2026, 12, 16, 10, 0, 0)
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+
+    try:
+        d_recent_open = bucket_open_utc(t_now - 86400, "1d")
+        d_recent_end, _ = bucket_bounds(t_now, "1d", root_symbol="MES")
+        m1_bars = [
+            OHLCVBar(ts, 6000.0, 6002.0, 5999.0, 6001.0, 5.0, is_closed=True)
+            for ts in range(d_recent_open, t_now - 60, 60)
+            if has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+        ]
+        await parquet.upsert_bars(key_1m, m1_bars, root_symbol="MES", now_utc=t_now)
+        await sqlite.record_coverage(key_1m, d_recent_open, t_now - 60, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1m, t_now - 120)
+
+        old_days = [
+            _et_ts(2026, 12, 1, 18, 0, 0),
+            _et_ts(2026, 12, 2, 18, 0, 0),
+            _et_ts(2026, 12, 3, 18, 0, 0),
+            _et_ts(2026, 12, 6, 18, 0, 0),
+        ]
+        unrepairable_set = {old_days[0], old_days[1]}
+        for d_s in old_days:
+            _, d_e = bucket_bounds(d_s, "1d", root_symbol="MES")
+            await sqlite.begin_paired_repair(key_1d, d_s, d_e)
+        await sqlite.upsert_watermark(key_1d, d_recent_end - 86400)
+
+        class _Selective1dRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                if tf == "1d" and any(u in range(s_ts, e_ts) for u in unrepairable_set):
+                    raise RuntimeError("upstream historical 1d outage")
+                step = timeframe_seconds(tf)
+                cursor = first_bucket_open_at_or_after(s_ts, tf)
+                bars = []
+                while cursor < e_ts:
+                    b_s, b_e = bucket_bounds(cursor, tf, root_symbol="MES")
+                    if b_e <= e_ts and has_open_session_in_range(b_s, b_e, root_symbol="MES"):
+                        bars.append(_wire_bar(b_s, 6000.0, 6005.0, 5995.0, 6002.0, 100.0))
+                    cursor = b_e if b_e > cursor else cursor + step
+                return type(
+                    "R", (), {"raw_bars": bars, "truncated": False, "provider_gap": False}
+                )()
+
+        hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-dr004-reclaim")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _Selective1dRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+
+            # Pass 1: reclaims abandoned repair_in_progress rows (leaving CORRUPTED intact),
+            # processes max 2 spans (unrepairable pair), puts them in cooldown.
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            cov_p1 = await sqlite.get_coverage_intervals(key_1d)
+            for u_s in unrepairable_set:
+                row = next(r for r in cov_p1 if r.start_ts == u_s)
+                assert row.status == "CORRUPTED"
+                assert row.repair_reason == "abandoned_repair_reclaimed"
+            assert any(
+                r.start_ts in {old_days[2], old_days[3]} and r.status == "CORRUPTED"
+                for r in cov_p1
+            )
+
+            # Pass 2: skips cooldown spans and heals the 2 repairable historical 1d spans!
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            cov_p2 = await sqlite.get_coverage_intervals(key_1d)
+            for rep_s in (old_days[2], old_days[3]):
+                assert any(
+                    r.status == "COMPLETE" and r.start_ts <= rep_s < r.end_ts for r in cov_p2
+                )
+            assert svc._contracts[CID_MES].state == "DEGRADED"
+
+            # Active repair protection via _active_repair_lock + abort_abandoned_paired_repair:
+            active_s = _et_ts(2026, 12, 7, 18, 0, 0)
+            _, active_e = bucket_bounds(active_s, "1d", root_symbol="MES")
+            with sqlite._active_repair_lock:
+                sqlite._active_repair_keys[key_1d] = (
+                    sqlite._active_repair_keys.get(key_1d, 0) + 1
+                )
+            active_fence = await sqlite.begin_paired_repair(key_1d, active_s, active_e)
+            with sqlite._active_repair_lock:
+                sqlite._active_repair_fences.add(active_fence)
+            assert await sqlite.abort_abandoned_paired_repair(key_1d, active_fence) is False
+            with sqlite._active_repair_lock:
+                sqlite._active_repair_fences.discard(active_fence)
+                sqlite._active_repair_keys.pop(key_1d, None)
+            assert await sqlite.abort_abandoned_paired_repair(key_1d, active_fence) is True
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_dr004_epoch_bound_single_flight_and_4_exit_publication_fence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Single-flight keys for BOTH forming and dedicated MTF bind admission_epoch,
+    carry producer_epoch to every waiter, and enforce _verify_publication_fence at ALL 4
+    exits (forming, MTF, preview, apply), raising DataQualityError (422) on epoch drift.
+
+    Defect caught: Late waiter at epoch 7 joining epoch-5 single-flight task across an
+    intent creation+retirement transition, or stale-epoch computation returning 200.
+    """
+    t_base = _et_ts(2026, 12, 14, 18, 0, 0)
+    t_now = t_base + 120
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+
+    try:
+        bars = [
+            OHLCVBar(t_base, 6000.0, 6005.0, 5995.0, 6002.0, 10.0, is_closed=True),
+            OHLCVBar(t_base + 60, 6002.0, 6006.0, 6000.0, 6004.0, 10.0, is_closed=True),
+        ]
+        await parquet.upsert_bars(key_1m, bars, root_symbol="MES", now_utc=t_now)
+        await sqlite.record_coverage(key_1m, t_base, t_base + 120, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1m, t_base + 60)
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-dr004-epoch")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                object(),
+                parquet,
+                sqlite,
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            ctx_kwargs: dict[str, Any] = {
+                "parquet_store": parquet,
+                "sqlite_store": sqlite,
+                "command_service": CommandService(sqlite),
+                "coordinator": coord,
+                "storage_unhealthy_provider": lambda: svc.is_storage_unhealthy,
+                "journal_fence_state_provider": svc.get_journal_fence_state,
+            }
+            ctx_svc = ChartContextService(settings, **ctx_kwargs)
+            await ctx_svc.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES,
+                        "timeframe": "1m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            rule_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-epoch-probe",
+                "name": "Trend Magic Epoch Probe",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "mtf_timeframes": ["1m"],
+                    "show_mtf_table": True,
+                },
+            }
+            val_res = await ctx_svc.validate_indicator(tier="rule_spec", rule_spec=rule_spec)
+            prev_res = await ctx_svc.run_indicator_preview(
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=rule_spec,
+                spec_digest=val_res["spec_digest"],
+            )
+            await ctx_svc.apply_indicator(
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=rule_spec,
+                spec_digest=val_res["spec_digest"],
+                preview_token=prev_res["preview_token"],
+            )
+
+            async def _flip_journal_epoch() -> None:
+                jids = await svc._journal_merge_entries(
+                    key_1m, [(t_base + 120, t_base + 180)], root_symbol="MES"
+                )
+                await svc._journal_retire_entries(jids)
+
+            # 1) Forming single-flight isolation across epoch transition:
+            eval_calls_forming = 0
+            gate_forming = asyncio.Event()
+            started_forming = asyncio.Event()
+            orig_eval_records = ctx_svc._evaluate_indicator_records
+
+            async def _gated_eval_records(*args: Any, **kwargs: Any) -> Any:
+                nonlocal eval_calls_forming
+                eval_calls_forming += 1
+                if eval_calls_forming == 1:
+                    started_forming.set()
+                    await gate_forming.wait()
+                return await orig_eval_records(*args, **kwargs)
+
+            monkeypatch.setattr(ctx_svc, "_evaluate_indicator_records", _gated_eval_records)
+            task_a = asyncio.create_task(
+                ctx_svc.list_indicators(pane_id="pane-1", trigger="forming")
+            )
+            await asyncio.wait_for(started_forming.wait(), timeout=2.0)
+            await _flip_journal_epoch()
+            task_b = asyncio.create_task(
+                ctx_svc.list_indicators(pane_id="pane-1", trigger="forming")
+            )
+            res_b = await asyncio.wait_for(task_b, timeout=2.0)
+            assert res_b["pane_id"] == "pane-1"
+            assert eval_calls_forming == 2
+            gate_forming.set()
+            with pytest.raises(DataQualityError):
+                await task_a
+
+            # 2) Dedicated MTF single-flight isolation across epoch transition:
+            eval_calls_mtf = 0
+            gate_mtf = asyncio.Event()
+            started_mtf = asyncio.Event()
+            orig_eval_mtf = ctx_svc._evaluate_mtf_tables_only
+
+            async def _gated_eval_mtf(*args: Any, **kwargs: Any) -> Any:
+                nonlocal eval_calls_mtf
+                eval_calls_mtf += 1
+                if eval_calls_mtf == 1:
+                    started_mtf.set()
+                    await gate_mtf.wait()
+                return await orig_eval_mtf(*args, **kwargs)
+
+            monkeypatch.setattr(ctx_svc, "_evaluate_mtf_tables_only", _gated_eval_mtf)
+            mtf_a = asyncio.create_task(ctx_svc.get_mtf_table(pane_id="pane-1"))
+            await asyncio.wait_for(started_mtf.wait(), timeout=2.0)
+            await _flip_journal_epoch()
+            mtf_b = asyncio.create_task(ctx_svc.get_mtf_table(pane_id="pane-1"))
+            res_mtf_b = await asyncio.wait_for(mtf_b, timeout=2.0)
+            assert res_mtf_b["pane_id"] == "pane-1"
+            assert eval_calls_mtf == 2
+            gate_mtf.set()
+            with pytest.raises(DataQualityError):
+                await mtf_a
+
+            # 3) Preview & Apply exits enforce _verify_publication_fence on epoch drift:
+            gate_eval = asyncio.Event()
+            started_eval = asyncio.Event()
+            orig_eval_rule = ctx_svc._evaluate_rule_spec_for_pane
+
+            async def _gated_rule_eval(*args: Any, **kwargs: Any) -> Any:
+                started_eval.set()
+                await gate_eval.wait()
+                return await orig_eval_rule(*args, **kwargs)
+
+            monkeypatch.setattr(ctx_svc, "_evaluate_rule_spec_for_pane", _gated_rule_eval)
+            prev_task = asyncio.create_task(
+                ctx_svc.run_indicator_preview(
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=rule_spec,
+                    spec_digest=val_res["spec_digest"],
+                )
+            )
+            await asyncio.wait_for(started_eval.wait(), timeout=2.0)
+            await _flip_journal_epoch()
+            gate_eval.set()
+            with pytest.raises(DataQualityError):
+                await prev_task
+
+            gate_eval.clear()
+            started_eval.clear()
+            apply_task = asyncio.create_task(
+                ctx_svc.apply_indicator(
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=rule_spec,
+                    spec_digest=val_res["spec_digest"],
+                    preview_token=prev_res["preview_token"],
+                )
+            )
+            await asyncio.wait_for(started_eval.wait(), timeout=2.0)
+            await _flip_journal_epoch()
+            gate_eval.set()
+            with pytest.raises(DataQualityError):
+                await apply_task
+    finally:
+        sqlite.close()

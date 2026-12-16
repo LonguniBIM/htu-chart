@@ -28,11 +28,13 @@ from app.engine.session_calendar import (
     bucket_bounds,
     bucket_open_utc,
     first_bucket_open_at_or_after,
+    get_session_schedule,
     has_open_session_in_range,
     is_bar_closed,
     latest_closed_bucket_end_utc,
     normalize_timeframe,
     resolve_resample_source,
+    session_trading_date,
 )
 from app.security import redact_secrets
 from app.storage.executor_arbiter import (
@@ -49,6 +51,23 @@ from app.topstep.rest_client import PaginatedBarsResult, TopstepRestClient
 _SQLITE_INT64_MIN = -(2**63)
 _SQLITE_INT64_MAX = 2**63 - 1
 _VALIDATE_STOP_CHECK_INTERVAL = 512
+
+
+_UTC_MIDNIGHT_ELIGIBLE_ROOTS: frozenset[str] = frozenset({"MES", "MNQ", "MYM"})
+
+
+def _is_utc_midnight_1d_normalization_eligible(
+    *,
+    provider: str,
+    live_mode: bool | None,
+    eff_root: str | None,
+) -> bool:
+    return (
+        provider == "topstepx"
+        and live_mode is False
+        and eff_root is not None
+        and eff_root.strip().upper() in _UTC_MIDNIGHT_ELIGIBLE_ROOTS
+    )
 
 
 class _BackfillAbortedError(RuntimeError):
@@ -138,6 +157,8 @@ class HistoryBackfillService:
         eff_root: str | None,
         interval_start: int,
         interval_end: int,
+        provider: str = "topstepx",
+        live_mode: bool | None = None,
         redaction_secrets: Iterable[str] = (),
         stop_event: threading.Event | None = None,
     ) -> tuple[list[OHLCVBar], list[QualityIssueInput]]:
@@ -152,6 +173,41 @@ class HistoryBackfillService:
             if not is_bar_closed(cand_start, "1d", eff_now, root_symbol=eff_root):
                 open_1d_start = cand_start
                 open_1d_end = cand_end
+
+        seen_1d_by_open: dict[int, tuple[OHLCVBar, Any]] = {}
+        conflicted_1d_opens: set[int] = set()
+        midnight_1d_eligible = (
+            source_tf == "1d"
+            and _is_utc_midnight_1d_normalization_eligible(
+                provider=provider,
+                live_mode=live_mode,
+                eff_root=eff_root,
+            )
+        )
+
+        def _append_unaligned_issue(
+            raw_bar: Any,
+            bar_ts_val: int | None,
+            detail_msg: str,
+        ) -> None:
+            safe_ts = (
+                bar_ts_val
+                if bar_ts_val is not None and _SQLITE_INT64_MIN <= bar_ts_val <= _SQLITE_INT64_MAX
+                else None
+            )
+            issues.append(
+                QualityIssueInput(
+                    bar_time=safe_ts,
+                    interval_start=interval_start,
+                    interval_end=interval_end,
+                    issue_code="unaligned_bar_timestamp",
+                    detail=self._redact(detail_msg, redaction_secrets),
+                    raw_payload=self._redact(
+                        json.dumps(raw_bar, default=str),
+                        redaction_secrets,
+                    )[:2048],
+                )
+            )
 
         for idx, raw in enumerate(page_result.raw_bars):
             if (
@@ -182,45 +238,57 @@ class HistoryBackfillService:
 
             parsed = parse_topstep_bar(raw)
             bar_ts = extract_raw_bar_timestamp(parsed)
+            in_bounds_ts = (
+                isinstance(bar_ts, int)
+                and not isinstance(bar_ts, bool)
+                and DEFAULT_MIN_BAR_TIMESTAMP <= bar_ts <= max_valid_ts
+            )
             if (
                 open_1d_start is not None
                 and open_1d_end is not None
-                and bar_ts is not None
+                and isinstance(bar_ts, int)
+                and not isinstance(bar_ts, bool)
                 and open_1d_start <= bar_ts < open_1d_end
             ):
                 parsed_for_val = dict(parsed)
                 parsed_for_val["time"] = open_1d_start
                 bar_closed = False
+            elif source_tf == "1d" and in_bounds_ts and bar_ts is not None:
+                is_already_aligned = bar_ts == bucket_open_utc(bar_ts, "1d")
+                is_eligible_midnight = midnight_1d_eligible and (bar_ts % 86400 == 0)
+                if is_already_aligned or is_eligible_midnight:
+                    norm_open = bucket_open_utc(bar_ts, "1d")
+                    td = session_trading_date(norm_open)
+                    sched = get_session_schedule(td, root_symbol=eff_root)
+                    if sched.close_utc is None:
+                        _append_unaligned_issue(
+                            raw,
+                            bar_ts,
+                            f"1d bar timestamp {bar_ts} falls on closed Globex date {td}",
+                        )
+                        continue
+                    parsed_for_val = dict(parsed)
+                    parsed_for_val["time"] = norm_open
+                    bar_closed = is_bar_closed(
+                        norm_open, "1d", eff_now, root_symbol=eff_root
+                    )
+                else:
+                    parsed_for_val = parsed
+                    bar_closed = is_bar_closed(bar_ts, source_tf, eff_now, root_symbol=eff_root)
             else:
                 parsed_for_val = parsed
-                if bar_ts is not None and DEFAULT_MIN_BAR_TIMESTAMP <= bar_ts <= max_valid_ts:
+                if in_bounds_ts and bar_ts is not None:
                     bar_closed = is_bar_closed(bar_ts, source_tf, eff_now, root_symbol=eff_root)
                 else:
                     bar_closed = False
+
             val = validate_ohlcv_bar(parsed_for_val, is_closed=bar_closed, now_utc=eff_now)
             if val.is_valid and val.bar is not None:
                 if val.bar.time != bucket_open_utc(val.bar.time, source_tf):
-                    safe_bar_time = (
-                        val.bar.time
-                        if _SQLITE_INT64_MIN <= val.bar.time <= _SQLITE_INT64_MAX
-                        else None
-                    )
-                    detail = self._redact(
+                    _append_unaligned_issue(
+                        raw,
+                        val.bar.time,
                         f"History bar timestamp {val.bar.time} not aligned to {source_tf}",
-                        redaction_secrets,
-                    )
-                    issues.append(
-                        QualityIssueInput(
-                            bar_time=safe_bar_time,
-                            interval_start=interval_start,
-                            interval_end=interval_end,
-                            issue_code="unaligned_bar_timestamp",
-                            detail=detail,
-                            raw_payload=self._redact(
-                                json.dumps(raw, default=str),
-                                redaction_secrets,
-                            )[:2048],
-                        )
                     )
                 elif val.bar.time < valid_window_start or val.bar.time > interval_end:
                     safe_bar_time = (
@@ -250,6 +318,35 @@ class HistoryBackfillService:
                     # TopstepX retrieveBars endTime is inclusive; drop exact right-edge bar
                     # from valid_bars so [a, b) never overwrites bar b owned by [b, c).
                     continue
+                elif source_tf == "1d":
+                    norm_open = val.bar.time
+                    if norm_open in conflicted_1d_opens:
+                        _append_unaligned_issue(
+                            raw,
+                            norm_open,
+                            f"Conflicted 1d bar timestamp {norm_open} persistently quarantined",
+                        )
+                        continue
+                    prior_entry = seen_1d_by_open.get(norm_open)
+                    if prior_entry is not None:
+                        prev_bar, prev_raw = prior_entry
+                        if prev_bar == val.bar:
+                            continue
+                        conflicted_1d_opens.add(norm_open)
+                        valid_bars = [b for b in valid_bars if b.time != norm_open]
+                        _append_unaligned_issue(
+                            prev_raw,
+                            norm_open,
+                            f"Conflicting 1d payload at {norm_open} (prior bar quarantined)",
+                        )
+                        _append_unaligned_issue(
+                            raw,
+                            norm_open,
+                            f"Conflicting 1d payload at {norm_open} (incoming bar quarantined)",
+                        )
+                        continue
+                    seen_1d_by_open[norm_open] = (val.bar, raw)
+                    valid_bars.append(val.bar)
                 else:
                     valid_bars.append(val.bar)
             else:
@@ -286,6 +383,8 @@ class HistoryBackfillService:
         eff_root: str | None,
         interval_start: int,
         interval_end: int,
+        provider: str = "topstepx",
+        live_mode: bool | None = None,
         redaction_secrets: Iterable[str] = (),
         stop_event: threading.Event | None = None,
     ) -> tuple[list[OHLCVBar], list[QualityIssueInput]]:
@@ -299,6 +398,8 @@ class HistoryBackfillService:
                     eff_root=eff_root,
                     interval_start=interval_start,
                     interval_end=interval_end,
+                    provider=provider,
+                    live_mode=live_mode,
                     redaction_secrets=redaction_secrets,
                     stop_event=stop_event,
                     arbiter=self._arbiter,
@@ -422,197 +523,208 @@ class HistoryBackfillService:
                 # Step 0 (Rule B): claim durable repair fence BEFORE REST fetch,
                 # aligned to valid_window_start so no bar before fence_start is written.
                 fence_start = min(r_start, bucket_open_utc(r_start, source_tf))
-                fence_seq = await _await_thread_joined(
-                    lambda f_s=fence_start, r_e=r_end: self._sqlite.begin_paired_repair(
-                        source_key, f_s, r_e
+                self._sqlite.claim_active_repair(source_key)
+                fence_seq: int | None = None
+                try:
+                    fence_seq = await _await_thread_joined(
+                        lambda f_s=fence_start, r_e=r_end: self._sqlite.begin_paired_repair(
+                            source_key, f_s, r_e
+                        )
                     )
-                )
-                page_res = await self._rest.retrieve_bars_paginated(
-                    contract_id=contract_id,
-                    live=bool(live),
-                    timeframe=source_tf,
-                    start_ts=r_start,
-                    end_ts=r_end,
-                    include_partial_bar=bool(include_partial and r_end == fetch_end),
-                    root_symbol=eff_root,
-                )
-                upstream_requests += page_res.pages_fetched
-                _check_backfill_stop(stop_event)
-                valid_bars, issues = await self._validate_and_quarantine_offloop(
-                    page_res,
-                    source_tf=source_tf,
-                    eff_now=eff_now,
-                    eff_root=eff_root,
-                    interval_start=r_start,
-                    interval_end=r_end,
-                    redaction_secrets=redaction_scope.secrets(),
-                    stop_event=stop_event,
-                )
+                    self._sqlite.register_active_repair_fence(fence_seq)
+                    page_res = await self._rest.retrieve_bars_paginated(
+                        contract_id=contract_id,
+                        live=bool(live),
+                        timeframe=source_tf,
+                        start_ts=r_start,
+                        end_ts=r_end,
+                        include_partial_bar=bool(include_partial and r_end == fetch_end),
+                        root_symbol=eff_root,
+                    )
+                    upstream_requests += page_res.pages_fetched
+                    _check_backfill_stop(stop_event)
+                    valid_bars, issues = await self._validate_and_quarantine_offloop(
+                        page_res,
+                        source_tf=source_tf,
+                        eff_now=eff_now,
+                        eff_root=eff_root,
+                        interval_start=r_start,
+                        interval_end=r_end,
+                        provider=source_key.provider,
+                        live_mode=source_key.live_mode,
+                        redaction_secrets=redaction_scope.secrets(),
+                        stop_event=stop_event,
+                    )
 
-                _check_backfill_stop(stop_event)
-                q_count = len(issues)
-                total_quarantined += q_count
-                if page_res.truncated:
-                    any_truncated = True
-                if page_res.provider_gap:
-                    any_provider_gap = True
-
-                if q_count > 0:
-                    async def _quarantine_write(
-                        vb: list[OHLCVBar] = valid_bars,
-                    ) -> Any:
-                        return await self._parquet.upsert_bars(
-                            source_key,
-                            vb,
-                            root_symbol=eff_root,
-                            now_utc=eff_now,
-                        )
-
-                    def _run_quarantine(
-                        f_s: int = fence_start,
-                        r_e: int = r_end,
-                        qc: int = q_count,
-                        pr: Any = page_res,
-                        seq: int = fence_seq,
-                        pw: Any = _quarantine_write,
-                    ) -> Any:
-                        return self._sqlite.commit_quarantine_rule_a(
-                            source_key,
-                            f_s,
-                            r_e,
-                            quarantined_count=qc,
-                            truncated=pr.truncated,
-                            provider_gap=pr.provider_gap,
-                            if_not_superseded_since=seq,
-                            parquet_write=pw,
-                        )
-
-                    q_fence_seq = await _await_thread_joined(_run_quarantine)
-                    if q_fence_seq > 0:
-                        await _await_thread_joined(
-                            lambda issues=issues: self._sqlite.record_quality_issues(
-                                source_key, issues
-                            )
-                        )
-                else:
-                    async def _repair_write(
-                        vb: list[OHLCVBar] = valid_bars,
-                    ) -> Any:
-                        return await self._parquet.upsert_bars(
-                            source_key,
-                            vb,
-                            root_symbol=eff_root,
-                            now_utc=eff_now,
-                        )
-
+                    _check_backfill_stop(stop_event)
+                    q_count = len(issues)
+                    total_quarantined += q_count
                     if page_res.truncated:
-                        earliest_valid_ts = (
-                            min(b.time for b in valid_bars) if valid_bars else None
-                        )
-                        if (
-                            earliest_valid_ts is not None
-                            and fence_start < earliest_valid_ts < r_end
-                            and not page_res.provider_gap
-                        ):
-                            def _commit_partial(
-                                f_s: int = fence_start,
-                                r_e: int = r_end,
-                                seq: int = fence_seq,
-                                pw: Any = _repair_write,
-                                pcs: int = earliest_valid_ts,
-                            ) -> Any:
-                                return self._sqlite.commit_paired_repair(
-                                    source_key,
-                                    f_s,
-                                    r_e,
-                                    fence_seq=seq,
-                                    parquet_write=pw,
-                                    partial_complete_start=pcs,
-                                )
+                        any_truncated = True
+                    if page_res.provider_gap:
+                        any_provider_gap = True
 
-                            await _await_thread_joined(_commit_partial)
-                        else:
-                            def _commit_truncated(
-                                f_s: int = fence_start,
-                                r_e: int = r_end,
-                                seq: int = fence_seq,
-                                pw: Any = _repair_write,
-                                pr: Any = page_res,
-                            ) -> Any:
-                                return self._sqlite.commit_paired_repair(
-                                    source_key,
-                                    f_s,
-                                    r_e,
-                                    fence_seq=seq,
-                                    parquet_write=pw,
-                                    terminal_status="TRUNCATED",
-                                    truncated=True,
-                                    provider_gap=pr.provider_gap,
-                                )
+                    if q_count > 0:
+                        async def _quarantine_write(
+                            vb: list[OHLCVBar] = valid_bars,
+                        ) -> Any:
+                            return await self._parquet.upsert_bars(
+                                source_key,
+                                vb,
+                                root_symbol=eff_root,
+                                now_utc=eff_now,
+                            )
 
-                            await _await_thread_joined(_commit_truncated)
-                    elif page_res.provider_gap:
-                        await _await_thread_joined(
-                            lambda f_s=fence_start, r_e=r_end, seq=fence_seq, pw=_repair_write: (
-                                self._sqlite.commit_paired_repair(
-                                    source_key,
-                                    f_s,
-                                    r_e,
-                                    fence_seq=seq,
-                                    parquet_write=pw,
-                                    terminal_status="PROVIDER_GAP",
-                                    provider_gap=True,
+                        def _run_quarantine(
+                            f_s: int = fence_start,
+                            r_e: int = r_end,
+                            qc: int = q_count,
+                            pr: Any = page_res,
+                            seq: int = fence_seq,
+                            pw: Any = _quarantine_write,
+                        ) -> Any:
+                            return self._sqlite.commit_quarantine_rule_a(
+                                source_key,
+                                f_s,
+                                r_e,
+                                quarantined_count=qc,
+                                truncated=pr.truncated,
+                                provider_gap=pr.provider_gap,
+                                if_not_superseded_since=seq,
+                                parquet_write=pw,
+                            )
+
+                        q_fence_seq = await _await_thread_joined(_run_quarantine)
+                        if q_fence_seq > 0:
+                            await _await_thread_joined(
+                                lambda issues=issues: self._sqlite.record_quality_issues(
+                                    source_key, issues
                                 )
                             )
-                        )
                     else:
-                        first_open = first_bucket_open_at_or_after(r_start, source_tf)
-                        window_start = bucket_open_utc(r_start, source_tf)
-                        has_in_range_bar = any(
-                            window_start <= b.time < r_end for b in valid_bars
-                        )
-                        expects_in_range_bar = (
-                            first_open < r_end
-                            and has_open_session_in_range(
-                                first_open, r_end, root_symbol=eff_root
+                        async def _repair_write(
+                            vb: list[OHLCVBar] = valid_bars,
+                        ) -> Any:
+                            return await self._parquet.upsert_bars(
+                                source_key,
+                                vb,
+                                root_symbol=eff_root,
+                                now_utc=eff_now,
                             )
-                        )
-                        if not has_in_range_bar and expects_in_range_bar:
-                            any_provider_gap = True
 
-                            def _commit_gap(
-                                f_s: int = fence_start,
-                                r_e: int = r_end,
-                                seq: int = fence_seq,
-                                pw: Any = _repair_write,
-                            ) -> Any:
-                                return self._sqlite.commit_paired_repair(
-                                    source_key,
-                                    f_s,
-                                    r_e,
-                                    fence_seq=seq,
-                                    parquet_write=pw,
-                                    terminal_status="PROVIDER_GAP",
-                                    provider_gap=True,
+                        if page_res.truncated:
+                            earliest_valid_ts = (
+                                min(b.time for b in valid_bars) if valid_bars else None
+                            )
+                            if (
+                                earliest_valid_ts is not None
+                                and fence_start < earliest_valid_ts < r_end
+                                and not page_res.provider_gap
+                            ):
+                                def _commit_partial(
+                                    f_s: int = fence_start,
+                                    r_e: int = r_end,
+                                    seq: int = fence_seq,
+                                    pw: Any = _repair_write,
+                                    pcs: int = earliest_valid_ts,
+                                ) -> Any:
+                                    return self._sqlite.commit_paired_repair(
+                                        source_key,
+                                        f_s,
+                                        r_e,
+                                        fence_seq=seq,
+                                        parquet_write=pw,
+                                        partial_complete_start=pcs,
+                                    )
+
+                                await _await_thread_joined(_commit_partial)
+                            else:
+                                def _commit_truncated(
+                                    f_s: int = fence_start,
+                                    r_e: int = r_end,
+                                    seq: int = fence_seq,
+                                    pw: Any = _repair_write,
+                                    pr: Any = page_res,
+                                ) -> Any:
+                                    return self._sqlite.commit_paired_repair(
+                                        source_key,
+                                        f_s,
+                                        r_e,
+                                        fence_seq=seq,
+                                        parquet_write=pw,
+                                        terminal_status="TRUNCATED",
+                                        truncated=True,
+                                        provider_gap=pr.provider_gap,
+                                    )
+
+                                await _await_thread_joined(_commit_truncated)
+                        elif page_res.provider_gap:
+                            await _await_thread_joined(
+                                lambda f_s=fence_start,
+                                r_e=r_end,
+                                seq=fence_seq,
+                                pw=_repair_write: (
+                                    self._sqlite.commit_paired_repair(
+                                        source_key,
+                                        f_s,
+                                        r_e,
+                                        fence_seq=seq,
+                                        parquet_write=pw,
+                                        terminal_status="PROVIDER_GAP",
+                                        provider_gap=True,
+                                    )
                                 )
-
-                            await _await_thread_joined(_commit_gap)
+                            )
                         else:
-                            def _commit_complete(
-                                f_s: int = fence_start,
-                                r_e: int = r_end,
-                                seq: int = fence_seq,
-                                pw: Any = _repair_write,
-                            ) -> Any:
-                                return self._sqlite.commit_paired_repair(
-                                    source_key,
-                                    f_s,
-                                    r_e,
-                                    fence_seq=seq,
-                                    parquet_write=pw,
+                            first_open = first_bucket_open_at_or_after(r_start, source_tf)
+                            window_start = bucket_open_utc(r_start, source_tf)
+                            has_in_range_bar = any(
+                                window_start <= b.time < r_end for b in valid_bars
+                            )
+                            expects_in_range_bar = (
+                                first_open < r_end
+                                and has_open_session_in_range(
+                                    first_open, r_end, root_symbol=eff_root
                                 )
+                            )
+                            if not has_in_range_bar and expects_in_range_bar:
+                                any_provider_gap = True
 
-                            await _await_thread_joined(_commit_complete)
+                                def _commit_gap(
+                                    f_s: int = fence_start,
+                                    r_e: int = r_end,
+                                    seq: int = fence_seq,
+                                    pw: Any = _repair_write,
+                                ) -> Any:
+                                    return self._sqlite.commit_paired_repair(
+                                        source_key,
+                                        f_s,
+                                        r_e,
+                                        fence_seq=seq,
+                                        parquet_write=pw,
+                                        terminal_status="PROVIDER_GAP",
+                                        provider_gap=True,
+                                    )
+
+                                await _await_thread_joined(_commit_gap)
+                            else:
+                                def _commit_complete(
+                                    f_s: int = fence_start,
+                                    r_e: int = r_end,
+                                    seq: int = fence_seq,
+                                    pw: Any = _repair_write,
+                                ) -> Any:
+                                    return self._sqlite.commit_paired_repair(
+                                        source_key,
+                                        f_s,
+                                        r_e,
+                                        fence_seq=seq,
+                                        parquet_write=pw,
+                                    )
+
+                                await _await_thread_joined(_commit_complete)
+                finally:
+                    self._sqlite.release_active_repair(source_key, fence_seq)
 
             tail_truncated = False
             tail_provider_gap = False
@@ -638,6 +750,8 @@ class HistoryBackfillService:
                     eff_root=eff_root,
                     interval_start=tail_start,
                     interval_end=fetch_end,
+                    provider=source_key.provider,
+                    live_mode=source_key.live_mode,
                     redaction_secrets=redaction_scope.secrets(),
                     stop_event=stop_event,
                 )
