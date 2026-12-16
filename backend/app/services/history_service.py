@@ -248,8 +248,18 @@ class HistoryBackfillService:
                 and open_1d_end is not None
                 and isinstance(bar_ts, int)
                 and not isinstance(bar_ts, bool)
+                and DEFAULT_MIN_BAR_TIMESTAMP <= bar_ts
                 and open_1d_start <= bar_ts < open_1d_end
+                and (bar_ts <= max_valid_ts or bar_ts % 86400 == 0)
             ):
+                td_open = session_trading_date(open_1d_start)
+                if get_session_schedule(td_open, root_symbol=eff_root).close_utc is None:
+                    _append_unaligned_issue(
+                        raw,
+                        bar_ts,
+                        f"Forming 1d bar {bar_ts} falls on closed Globex date {td_open}",
+                    )
+                    continue
                 parsed_for_val = dict(parsed)
                 parsed_for_val["time"] = open_1d_start
                 bar_closed = False

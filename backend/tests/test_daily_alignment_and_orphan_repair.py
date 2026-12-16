@@ -149,6 +149,7 @@ async def test_dr003_mode_and_root_bound_1d_normalization_and_calendar(
         edt_mid = _utc_ts(2026, 6, 16, 0, 0)
         dst_mon_mid = _utc_ts(2026, 3, 9, 0, 0)
         tg_mid = _utc_ts(2026, 11, 26, 0, 0)
+        tg_after_mid = _utc_ts(2026, 11, 27, 0, 0)
         xmas_mid = _utc_ts(2026, 12, 25, 0, 0)
         sat_mid = _utc_ts(2026, 12, 12, 0, 0)
         non_mid = _utc_ts(2026, 12, 16, 12, 0)
@@ -157,12 +158,20 @@ async def test_dr003_mode_and_root_bound_1d_normalization_and_calendar(
             _wire_bar(edt_mid, 5500.0, 5510.0, 5495.0, 5505.0, 100.0),
             _wire_bar(dst_mon_mid, 5600.0, 5610.0, 5595.0, 5605.0, 110.0),
             _wire_bar(tg_mid, 5900.0, 5910.0, 5895.0, 5905.0, 120.0),
+            _wire_bar(tg_after_mid, 5920.0, 5930.0, 5915.0, 5925.0, 125.0),
             _wire_bar(est_mid, 6000.0, 6010.0, 5995.0, 6005.0, 130.0),
         ]
         rest_sim = _FakeRestClient(lambda **kw: list(sim_bars))
         hist = HistoryBackfillService(settings, cast(Any, rest_sim), parquet, sqlite)
 
         win_start = _utc_ts(2026, 3, 1, 0, 0)
+        expected_hardcoded_1d = [
+            _utc_ts(2026, 3, 8, 22, 0),    # DST Mon 2026-03-09 -> 2026-03-08 18:00 EDT
+            _utc_ts(2026, 6, 15, 22, 0),   # EDT Tue 2026-06-16 -> 2026-06-15 18:00 EDT
+            _utc_ts(2026, 11, 25, 23, 0),  # Thanksgiving 2026-11-26 -> 2026-11-25 18:00 EST
+            _utc_ts(2026, 11, 26, 23, 0),  # Day-After 2026-11-27 -> 2026-11-26 18:00 EST
+            _utc_ts(2026, 12, 14, 23, 0),  # EST Tue 2026-12-15 -> 2026-12-14 18:00 EST
+        ]
         for cid, root in ((CID_MES, "MES"), (CID_MNQ, "MNQ"), (CID_MYM, "MYM")):
             res = await hist.sync_and_read_bars(
                 contract_id=cid,
@@ -174,15 +183,61 @@ async def test_dr003_mode_and_root_bound_1d_normalization_and_calendar(
                 now_utc=eff_now,
             )
             assert res.quarantined_count == 0
-            assert [b.time for b in res.bars] == sorted(
-                [
-                    bucket_open_utc(edt_mid, "1d"),
-                    bucket_open_utc(dst_mon_mid, "1d"),
-                    bucket_open_utc(tg_mid, "1d"),
-                    bucket_open_utc(est_mid, "1d"),
-                ]
-            )
+            assert [b.time for b in res.bars] == expected_hardcoded_1d
             assert all(b.is_closed is True for b in res.bars)
+            # Thanksgiving Day-After (2026-11-27) early close = 13:15 EST = 18:15 UTC:
+            assert bucket_bounds(expected_hardcoded_1d[3], "1d", root_symbol=root) == (
+                _utc_ts(2026, 11, 26, 23, 0),
+                _utc_ts(2026, 11, 27, 18, 15),
+            )
+
+        # Forming 1d branch: valid 00:00 UTC normalizes at 23:10 UTC, while future non-midnight
+        # inside [open_1d_start, open_1d_end) MUST quarantine as future_bar_timestamp.
+        form_now = _utc_ts(2026, 12, 14, 23, 10)
+        form_open_s = _utc_ts(2026, 12, 14, 23, 0)
+        form_open_e = _utc_ts(2026, 12, 15, 22, 0)
+        valid_f, valid_q = hist._validate_and_quarantine(
+            PaginatedBarsResult(
+                raw_bars=[
+                    _wire_bar(_utc_ts(2026, 12, 15, 0, 0), 6000.0, 6005.0, 5999.0, 6002.0, 5.0)
+                ],
+                pages_fetched=1,
+                truncated=False,
+                provider_gap=False,
+                earliest_bar_time=None,
+                latest_bar_time=None,
+            ),
+            source_tf="1d",
+            eff_now=form_now,
+            eff_root="MES",
+            interval_start=form_open_s,
+            interval_end=form_open_e,
+            live_mode=False,
+        )
+        assert valid_q == []
+        assert len(valid_f) == 1 and valid_f[0].time == _utc_ts(2026, 12, 14, 23, 0)
+        assert valid_f[0].is_closed is False
+
+        bad_f, bad_q = hist._validate_and_quarantine(
+            PaginatedBarsResult(
+                raw_bars=[
+                    _wire_bar(_utc_ts(2026, 12, 15, 0, 20), 6000.0, 6005.0, 5999.0, 6002.0, 5.0)
+                ],
+                pages_fetched=1,
+                truncated=False,
+                provider_gap=False,
+                earliest_bar_time=None,
+                latest_bar_time=None,
+            ),
+            source_tf="1d",
+            eff_now=form_now,
+            eff_root="MES",
+            interval_start=form_open_s,
+            interval_end=form_open_e,
+            live_mode=False,
+        )
+        assert bad_f == []
+        assert len(bad_q) == 1 and bad_q[0].issue_code == "timestamp_out_of_bounds"
 
         # Closed holiday, Saturday, and non-midnight must quarantine on sim MES.
         bad_bars = [
@@ -490,6 +545,51 @@ async def test_dr004_versioned_open_bucket_self_heal_and_inter_step_crash(
             )
             with pytest.raises(DataQualityError):
                 await ctx_svc.list_indicators(pane_id="pane-1")
+
+            # 3) Inter-step crash boundary (Step 1 retires journal, Step 2 fails) -> 422 persists.
+            monkeypatch.setattr(sqlite, "get_startup_pending_fences", orig_get_fences)
+            orig_clear_unclosed = sqlite.clear_unclosed_corrupted_coverage
+
+            async def _crash_step2(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("crash between Step 1 and Step 2")
+
+            monkeypatch.setattr(sqlite, "clear_unclosed_corrupted_coverage", _crash_step2)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_rec)
+            assert svc._contracts[CID_MES].state == "DEGRADED"
+            # Journal was deleted in Step 1, yet SQLite CORRUPTED & startup_pending_fence remain:
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts == open_1m_s
+                for r in await sqlite.get_coverage_intervals(key_1m)
+            )
+            assert any(
+                f.start_ts == open_1m_s
+                for f in await sqlite.get_startup_pending_fences(key=key_1m)
+            )
+            with pytest.raises(DataQualityError):
+                await ctx_svc.list_indicators(pane_id="pane-1")
+
+            # 4) Full clean LiveFeedService open-bucket self-heal with TWO future-ending
+            # CORRUPTED rows: [open_1m_s, open_1m_e) and [future_1m_s, future_1m_e) (> t_rec).
+            # ONLY the current open bucket clears; future-starting row MUST stay untouched!
+            monkeypatch.setattr(sqlite, "clear_unclosed_corrupted_coverage", orig_clear_unclosed)
+            future_1m_s = open_1m_e + 60
+            future_1m_e = future_1m_s + 60
+            await sqlite.record_coverage(
+                key_1m, future_1m_s, future_1m_e, status="CORRUPTED", fence_seq=11
+            )
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_rec)
+            cov_after_open_heal = await sqlite.get_coverage_intervals(key_1m)
+            corrupted_spans_after = [
+                (r.start_ts, r.end_ts)
+                for r in cov_after_open_heal
+                if r.status == "CORRUPTED"
+            ]
+            assert (open_1m_s, open_1m_e) not in corrupted_spans_after
+            assert (future_1m_s, future_1m_e) in corrupted_spans_after
+            assert not any(
+                f.start_ts == open_1m_s
+                for f in await sqlite.get_startup_pending_fences(key=key_1m)
+            )
     finally:
         sqlite.close()
 
@@ -518,15 +618,19 @@ async def test_dr004_active_repair_lock_and_bounded_abandoned_reclaim(
     key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
 
     try:
-        d_recent_open = bucket_open_utc(t_now - 86400, "1d")
         d_recent_end, _ = bucket_bounds(t_now, "1d", root_symbol="MES")
+        # Seed a recent 1d abandoned_repair_reclaimed span INSIDE 1m COMPLETE coverage
+        # (heals from 1m bars via _repair_abandoned_span_from_source, NOT 1d REST)
+        # alongside old 1d spans outside 1m coverage (which fall back to bounded 1d REST).
+        d_prev_s = _et_ts(2026, 12, 14, 18, 0, 0)
+        _, d_prev_e = bucket_bounds(d_prev_s, "1d", root_symbol="MES")
         m1_bars = [
             OHLCVBar(ts, 6000.0, 6002.0, 5999.0, 6001.0, 5.0, is_closed=True)
-            for ts in range(d_recent_open, t_now - 60, 60)
+            for ts in range(d_prev_s, t_now - 60, 60)
             if has_open_session_in_range(ts, ts + 60, root_symbol="MES")
         ]
         await parquet.upsert_bars(key_1m, m1_bars, root_symbol="MES", now_utc=t_now)
-        await sqlite.record_coverage(key_1m, d_recent_open, t_now - 60, status="COMPLETE")
+        await sqlite.record_coverage(key_1m, d_prev_s, t_now - 60, status="COMPLETE")
         await sqlite.upsert_watermark(key_1m, t_now - 120)
 
         old_days = [
@@ -541,11 +645,15 @@ async def test_dr004_active_repair_lock_and_bounded_abandoned_reclaim(
             await sqlite.begin_paired_repair(key_1d, d_s, d_e)
         await sqlite.upsert_watermark(key_1d, d_recent_end - 86400)
 
+        rest_1d_calls: list[tuple[int, int]] = []
+
         class _Selective1dRest:
             async def retrieve_bars_paginated(self, **kw: Any) -> Any:
                 tf = str(kw["timeframe"])
                 s_ts = int(kw["start_ts"])
                 e_ts = int(kw["end_ts"])
+                if tf == "1d":
+                    rest_1d_calls.append((s_ts, e_ts))
                 if tf == "1d" and any(u in range(s_ts, e_ts) for u in unrepairable_set):
                     raise RuntimeError("upstream historical 1d outage")
                 step = timeframe_seconds(tf)
@@ -600,21 +708,40 @@ async def test_dr004_active_repair_lock_and_bounded_abandoned_reclaim(
                 )
             assert svc._contracts[CID_MES].state == "DEGRADED"
 
-            # Active repair protection via _active_repair_lock + abort_abandoned_paired_repair:
+            # Active repair protection via real claim_active_repair + begin_paired_repair + release:
             active_s = _et_ts(2026, 12, 7, 18, 0, 0)
             _, active_e = bucket_bounds(active_s, "1d", root_symbol="MES")
-            with sqlite._active_repair_lock:
-                sqlite._active_repair_keys[key_1d] = (
-                    sqlite._active_repair_keys.get(key_1d, 0) + 1
-                )
+            sqlite.claim_active_repair(key_1d)
             active_fence = await sqlite.begin_paired_repair(key_1d, active_s, active_e)
-            with sqlite._active_repair_lock:
-                sqlite._active_repair_fences.add(active_fence)
+            sqlite.register_active_repair_fence(active_fence)
             assert await sqlite.abort_abandoned_paired_repair(key_1d, active_fence) is False
-            with sqlite._active_repair_lock:
-                sqlite._active_repair_fences.discard(active_fence)
-                sqlite._active_repair_keys.pop(key_1d, None)
+            sqlite.release_active_repair(key_1d, active_fence)
             assert await sqlite.abort_abandoned_paired_repair(key_1d, active_fence) is True
+
+            # Recent 1d abandoned span inside 1m COMPLETE coverage rebuilds cleanly from 1m bars
+            # via _repair_abandoned_span_from_source (not 1d REST):
+            rest_1d_calls.clear()
+            await sqlite.record_coverage(
+                key_1d,
+                d_prev_s,
+                d_prev_e,
+                status="CORRUPTED",
+                repair_reason="abandoned_repair_reclaimed",
+            )
+            await svc._run_bounded_abandoned_repairs_for_contract(
+                c_state=svc._contracts[CID_MES],
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=svc._contracts[CID_MES].generation,
+            )
+            cov_after_1m_rebuild = await sqlite.get_coverage_intervals(key_1d)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= d_prev_s and r.end_ts >= d_prev_e
+                for r in cov_after_1m_rebuild
+            )
+            assert not any(
+                s <= d_prev_s and e >= d_prev_e for s, e in rest_1d_calls
+            )
     finally:
         sqlite.close()
 
@@ -817,5 +944,51 @@ async def test_dr004_epoch_bound_single_flight_and_4_exit_publication_fence(
             gate_eval.set()
             with pytest.raises(DataQualityError):
                 await apply_task
+
+            # 4) apply_indicator post-persist rollback when epoch drifts after DB upsert:
+            monkeypatch.setattr(ctx_svc, "_evaluate_rule_spec_for_pane", orig_eval_rule)
+            rb_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-epoch-rollback",
+                "name": "Trend Magic Rollback Probe",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "mtf_timeframes": ["1m"],
+                    "show_mtf_table": True,
+                },
+            }
+            val_rb = await ctx_svc.validate_indicator(tier="rule_spec", rule_spec=rb_spec)
+            prev_rb = await ctx_svc.run_indicator_preview(
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=rb_spec,
+                spec_digest=val_rb["spec_digest"],
+            )
+            orig_upsert_ind = sqlite.upsert_agent_indicator
+
+            async def _flip_after_persist(*args: Any, **kwargs: Any) -> Any:
+                res = await orig_upsert_ind(*args, **kwargs)
+                await _flip_journal_epoch()
+                return res
+
+            monkeypatch.setattr(sqlite, "upsert_agent_indicator", _flip_after_persist)
+            ws_before_rb = ctx_svc._workspaces["default"]
+            rev_before_rb = ws_before_rb.context_revision
+            mem_inds_before = set(ws_before_rb.active_indicators.get("pane-1", {}).keys())
+            with pytest.raises(DataQualityError):
+                await ctx_svc.apply_indicator(
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=rb_spec,
+                    spec_digest=val_rb["spec_digest"],
+                    preview_token=prev_rb["preview_token"],
+                )
+            assert ws_before_rb.context_revision == rev_before_rb
+            assert set(ws_before_rb.active_indicators.get("pane-1", {}).keys()) == mem_inds_before
+            persisted_inds = await sqlite.list_agent_indicators("default")
+            assert all(ind.get("indicator_id") != "tm-epoch-rollback" for ind in persisted_inds)
     finally:
         sqlite.close()

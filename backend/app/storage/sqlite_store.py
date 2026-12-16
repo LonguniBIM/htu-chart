@@ -3162,6 +3162,7 @@ class SqliteStore:
                                   AND start_ts = ?
                                   AND end_ts = ?
                                   AND start_ts >= ?
+                                  AND start_ts <= ?
                                   AND end_ts > ?
                                   AND id <= ?
                                   AND fence_seq <= ?
@@ -3171,6 +3172,7 @@ class SqliteStore:
                                     eff_target_start,
                                     eff_target_end,
                                     eff_closed_end,
+                                    eff_now_utc,
                                     eff_now_utc,
                                     eff_max_id,
                                     eff_max_fence,
@@ -3189,9 +3191,10 @@ class SqliteStore:
                                   AND timeframe = ?
                                   AND status = 'CORRUPTED'
                                   AND start_ts >= ?
+                                  AND start_ts <= ?
                                   AND end_ts > ?
                                 """,
-                                (*key_params, eff_closed_end, eff_now_utc),
+                                (*key_params, eff_closed_end, eff_now_utc, eff_now_utc),
                             )
                             deleted = max(0, int(cur.rowcount or 0))
                         if commit_fence_guard is not None and not commit_fence_guard():

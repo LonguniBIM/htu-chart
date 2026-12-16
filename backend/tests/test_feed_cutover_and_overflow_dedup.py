@@ -26,7 +26,7 @@ from app.services.command_service import CommandService
 from app.services.live_feed_service import LiveFeedService
 from app.storage.parquet_store import ParquetStore
 from app.storage.publication import _StoragePublicationCoordinator
-from app.storage.sqlite_store import SqliteStore
+from app.storage.sqlite_store import PairedRepairAbortedError, SqliteStore
 from app.topstep.auth import TopstepAuthService
 from app.topstep.signalr_hub import SignalRTickEvent
 
@@ -206,7 +206,12 @@ async def test_dr001_collective_cutover_bounded_budget_and_readiness_timeout(
 
             async def _readiness_check(c_state: Any, *, eff_now: int | None = None) -> bool:
                 if c_state.contract_id == CID_MNQ:
-                    # Enqueue a tick for MES while MNQ hangs, then wait past timeout.
+                    # Assert A (CID_MES) stays RECOVERY_OWNED during B's awaited readiness check!
+                    c_mes_live = svc._contracts[CID_MES]
+                    assert c_mes_live.state == "RECOVERING"
+                    assert c_mes_live.write_owner_mode == "RECOVERY_OWNED"
+                    assert svc._global_recovery_active is True
+                    # Enqueue a late tick for MES while MNQ hangs, then wait past timeout.
                     svc.handle_hub_event(late_tick)
                     await asyncio.sleep(6.0)
                     b_hanging.set()
@@ -226,6 +231,96 @@ async def test_dr001_collective_cutover_bounded_budget_and_readiness_timeout(
             while not c_mes.recovery_queue.empty():
                 rem_ticks.append(c_mes.recovery_queue.get_nowait())
             assert [t.timestamp_utc_sec for t in rem_ticks] == [t_now + 10]
+
+            # Part C: Late tick arriving during A's readiness check on normal cutover drains
+            # cleanly without split cutover, and isolated per-contract recovery also bounds
+            # drain budget (2.0s / 3 passes) & readiness timeout cleanly.
+            monkeypatch.setattr(
+                svc,
+                "_can_release_contract_to_live",
+                LiveFeedService._can_release_contract_to_live.__get__(svc, LiveFeedService),
+            )
+            c_mes.local_overflowed = False
+            c_mnq.local_overflowed = False
+            late_c = SignalRTickEvent(
+                CID_MES, False, t_now + 11, 6011.0, 1.0, "GatewayTrade", 205.0
+            )
+            injected_late = [False]
+            orig_ready = svc._can_release_contract_to_live
+
+            async def _ready_with_late_tick(
+                c_state: Any, *, eff_now: int | None = None
+            ) -> bool:
+                if c_state.contract_id == CID_MES and not injected_late[0]:
+                    injected_late[0] = True
+                    svc.handle_hub_event(late_c)
+                if c_state.contract_id == CID_MNQ:
+                    assert svc._contracts[CID_MES].write_owner_mode == "RECOVERY_OWNED"
+                return await orig_ready(c_state, eff_now=eff_now)
+
+            monkeypatch.setattr(svc, "_can_release_contract_to_live", _ready_with_late_tick)
+            await svc.trigger_recovery(now_utc=t_now)
+            assert injected_late[0] is True
+            assert c_mes.state == "LIVE"
+            assert c_mnq.state == "LIVE"
+            assert svc._global_recovery_active is False
+
+            # Isolated per-contract recovery bounded drain + readiness timeout (#8):
+            mono_val[0] = 300.0
+            c_mes.recovery_queue = asyncio.Queue(maxsize=settings.signalr_recovery_queue_maxsize)
+            orig_iso_rest = svc._recover_single_timeframe_rest
+            iso_seeded = [False]
+
+            async def _spy_iso_rest(**kw: Any) -> Any:
+                res = await orig_iso_rest(**kw)
+                if not iso_seeded[0] and kw.get("cid") == CID_MES:
+                    iso_seeded[0] = True
+                    q = svc._ensure_contract_recovery_queue(c_mes)
+                    for i in range(4):
+                        q.put_nowait(
+                            SignalRTickEvent(
+                                CID_MES,
+                                False,
+                                t_now + 20 + i,
+                                6020.0 + i,
+                                1.0,
+                                "GatewayTrade",
+                                300.0,
+                            )
+                        )
+                return res
+
+            processed_iso: list[int] = []
+
+            async def _spy_iso_proc(evt: SignalRTickEvent, **kw: Any) -> None:
+                processed_iso.append(int(evt.timestamp_utc_sec))
+                mono_val[0] += 2.5
+
+            monkeypatch.setattr(svc, "_recover_single_timeframe_rest", _spy_iso_rest)
+            monkeypatch.setattr(svc, "_process_live_tick", _spy_iso_proc)
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert iso_seeded[0] is True
+            assert len(processed_iso) == 1
+            assert c_mes.state == "DEGRADED"
+            assert c_mes.write_owner_mode == "RECOVERY_OWNED"
+            iso_rem: list[int] = [int(t.timestamp_utc_sec) for t in c_mes.pending_recovery_ticks]
+            while not c_mes.recovery_queue.empty():
+                iso_rem.append(int(c_mes.recovery_queue.get_nowait().timestamp_utc_sec))
+            assert iso_rem == [t_now + 21, t_now + 22, t_now + 23]
+
+            monkeypatch.setattr(svc, "_process_live_tick", orig_process)
+            c_mes.recovery_queue = asyncio.Queue(maxsize=settings.signalr_recovery_queue_maxsize)
+
+            async def _iso_hang(c_state: Any, *, eff_now: int | None = None) -> bool:
+                await asyncio.sleep(6.0)
+                return True
+
+            monkeypatch.setattr(svc, "_can_release_contract_to_live", _iso_hang)
+            await asyncio.wait_for(
+                svc.trigger_contract_recovery(CID_MES, now_utc=t_now), timeout=7.0
+            )
+            assert c_mes.state == "DEGRADED"
+            assert c_mes.write_owner_mode == "RECOVERY_OWNED"
     finally:
         sqlite.close()
 
@@ -412,22 +507,40 @@ async def test_dr001_deadline_expiry_step_b_before_step_c_and_overflow_attributi
                 CID_MES, False, t_now + 3, 6003.0, 1.0, "GatewayTrade", 102.0
             )
 
-            orig_recover_single = svc._recover_single_timeframe_rest
+            # Backfill advances clock to 200.0 (slow backfill > 2s), which MUST NOT prematurely
+            # expire the post-backfill drain deadline; then advance past deadline inside drain loop!
+            orig_abandoned = svc._run_bounded_abandoned_repairs_for_contract
+            backfill_done = [False]
+            mono_reads_after_backfill = [0]
 
-            async def _spy_recover_single(**kw: Any) -> Any:
-                res = await orig_recover_single(**kw)
-                if kw.get("cid") == CID_MNQ:
-                    # Seed detached A1 + mask, queued A2, and push clock past deadline.
+            async def _spy_abandoned(*args: Any, **kwargs: Any) -> Any:
+                res = await orig_abandoned(*args, **kwargs)
+                c_arg = kwargs.get("c_state") if "c_state" in kwargs else args[0]
+                if c_arg.contract_id == CID_MNQ:
+                    # Long backfill (>2s before drain starts) + detached A1 + queued A2
+                    mono_val[0] = 200.0
                     svc._pending_by_contract[CID_MES] = [a1]
                     svc._replayed_tick_tfs[id(a1)] = {"1m"}
                     svc._recalc_pending_recovery_count()
                     svc._recovery_queue.put_nowait(a2)
-                    mono_val[0] = 105.0
+                    backfill_done[0] = True
                 return res
 
-            monkeypatch.setattr(svc, "_recover_single_timeframe_rest", _spy_recover_single)
+            def _drain_mono_clock() -> float:
+                if backfill_done[0]:
+                    mono_reads_after_backfill[0] += 1
+                    # Call 1 = recovery_duration_ms (200.0); Call 2 = drain_deadline_mono (202.0);
+                    # Call 3+ = drain loop check (>= 205.0) -> expires BEFORE Pass 0 touches A1/A2.
+                    if mono_reads_after_backfill[0] >= 3:
+                        mono_val[0] = 205.0
+                return mono_val[0]
+
+            monkeypatch.setattr(svc, "_run_bounded_abandoned_repairs_for_contract", _spy_abandoned)
+            monkeypatch.setattr(svc, "_mono_clock", _drain_mono_clock)
             await svc.trigger_recovery(now_utc=t_now)
 
+            assert backfill_done[0] is True
+            assert mono_reads_after_backfill[0] >= 3
             assert svc._global_recovery_active is False
             assert c_mes.state == "DEGRADED"
             assert c_mes.write_owner_mode == "RECOVERY_OWNED"
@@ -567,32 +680,72 @@ async def test_dr002_overflow_dedup_1000_ticks_backoff_and_heal_fence(
                 for iv in cov
             )
 
-            # Stale late worker aborted when episode/generation bumps (bucket healed).
+            # Same-generation SQLite episode fence directly inside SQLite tx (no cancellation):
             b3_start = _et_ts(2026, 12, 14, 18, 7, 0)
-            gate = asyncio.Event()
-            reached = asyncio.Event()
-
-            async def _blocked_rec(*args: Any, **kwargs: Any) -> None:
-                reached.set()
-                await gate.wait()
-                await sqlite.record_coverage(*args, **kwargs)
-
-            monkeypatch.setattr(svc, "_record_coverage_locked", _blocked_rec)
-            svc._record_contract_recovery_overflow(
-                c_mes,
-                tick=SignalRTickEvent(
-                    CID_MES, False, b3_start + 5, 6006.0, 1.0, "GatewayTrade", 1002.0
-                ),
-                eff_now=t_now,
-            )
-            await asyncio.wait_for(reached.wait(), timeout=2.0)
-            # Heal / bump generation before SQLite commit runs
-            svc._bump_contract_generation_and_cancel_live_tasks(c_mes)
-            gate.set()
-            await svc.flush_pending_tasks()
+            same_gen_ep = c_mes.overflow_episode_seq
+            g_gen_fixed = svc._generation
+            c_gen_fixed = c_mes.generation
+            c_mes.overflow_episode_seq = same_gen_ep + 1
+            with pytest.raises(PairedRepairAbortedError):
+                await sqlite.record_coverage(
+                    key_1m,
+                    b3_start,
+                    b3_start + 60,
+                    status="CORRUPTED",
+                    commit_fence_guard=lambda: (
+                        svc._generation == g_gen_fixed
+                        and c_mes.generation == c_gen_fixed
+                        and c_mes.overflow_episode_seq == same_gen_ep
+                    ),
+                )
             cov_after = await sqlite.get_coverage_intervals(key_1m)
             assert not any(
                 iv.status == "CORRUPTED" and iv.start_ts == b3_start for iv in cov_after
+            )
+
+            # Multi-timeframe overflow (1m + 1d from one tick): healing 1m MUST NOT cancel 1d
+            # retry task while 1d is still retrying SQLite failure (#4)!
+            monkeypatch.setattr(svc, "_recovery_timeframes", ("1m", "1d"))
+            b_multi_1d_open, b_multi_1d_end = bucket_bounds(
+                _et_ts(2026, 12, 13, 18, 5, 0), "1d", root_symbol="MES"
+            )
+            b_multi_1m_open = b_multi_1d_open + 60
+            fail_1d_once = [True]
+            started_1d_retry = asyncio.Event()
+            release_1d_retry = asyncio.Event()
+
+            async def _selective_1d_sleep(delay: float) -> None:
+                sleep_delays.append(delay)
+                started_1d_retry.set()
+                await release_1d_retry.wait()
+
+            def _flaky_1d_rec(key_arg: Any, *args: Any, **kwargs: Any) -> None:
+                if key_arg.timeframe == "1d" and fail_1d_once[0]:
+                    fail_1d_once[0] = False
+                    raise RuntimeError("transient 1d sqlite failure")
+                orig_rec_cov(key_arg, *args, **kwargs)
+
+            monkeypatch.setattr(sqlite, "_record_coverage_sync", _flaky_1d_rec)
+            monkeypatch.setattr(asyncio, "sleep", _selective_1d_sleep)
+            svc._record_contract_recovery_overflow(
+                c_mes,
+                tick=SignalRTickEvent(
+                    CID_MES, False, b_multi_1m_open + 5, 6008.0, 1.0, "GatewayTrade", 1003.0
+                ),
+                eff_now=t_now,
+            )
+            await asyncio.wait_for(started_1d_retry.wait(), timeout=2.0)
+            # Heal 1m bucket while 1d from the same overflow tick is sleeping before retry!
+            svc._clear_healed_gap_buckets(c_mes, "1m", b_multi_1m_open, b_multi_1m_open + 60)
+            release_1d_retry.set()
+            await svc.flush_pending_tasks()
+            key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+            cov_1d_after = await sqlite.get_coverage_intervals(key_1d)
+            assert any(
+                iv.status == "CORRUPTED"
+                and iv.start_ts == b_multi_1d_open
+                and iv.end_ts == b_multi_1d_end
+                for iv in cov_1d_after
             )
     finally:
         sqlite.close()
@@ -684,18 +837,41 @@ async def test_dr002_journal_v2_codec_and_legacy_v1_upgrade_normalization(
             assert svc2._journal_unreadable is False
             assert svc2._has_journal_entries_for_contract(CID_MES, False) is True
 
-            # Unsupported version 3 fails closed as journal_unreadable.
-            j_path.write_text(json.dumps({"version": 3, "entries": {}}), encoding="utf-8")
-            svc3 = LiveFeedService(
-                settings,
-                auth,
-                _CleanRestStub(),
-                parquet,
-                sqlite,
-                recovery_timeframes=("1m",),
-            )
-            await svc3.run_startup_integrity_barrier(now_utc=t_1802 + 20)
-            assert svc3._journal_unreadable is True
+            # Unsupported version 3 and non-int version 2.0 fail closed as journal_unreadable.
+            for bad_payload in (
+                {"version": 3, "entries": {}},
+                {"version": 2.0, "entries": {}},
+                {
+                    "version": 2,
+                    "entries": {
+                        "unknown_floor|topstepx|0|CON.F.US.MES.H27|1m": {
+                            "provider": "topstepx",
+                            "contract_id": CID_MES,
+                            "live_mode": False,
+                            "timeframe": "1m",
+                            "interval_start": 0,
+                            "interval_end": 999999,
+                            "root_symbol": "MES",
+                            "global_gen": 0,
+                            "contract_gen": 0,
+                            "created_at_utc": t_1800,
+                            "kind": "unknown_floor",
+                            "entry_seq": 5,
+                        }
+                    },
+                },
+            ):
+                j_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+                svc3 = LiveFeedService(
+                    settings,
+                    auth,
+                    _CleanRestStub(),
+                    parquet,
+                    sqlite,
+                    recovery_timeframes=("1m",),
+                )
+                await svc3.run_startup_integrity_barrier(now_utc=t_1802 + 20)
+                assert svc3._journal_unreadable is True
     finally:
         sqlite.close()
 
@@ -757,13 +933,15 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
             c_mes = svc._contracts[CID_MES]
             c_mes.state = "RECOVERING"
 
-            # Block SQLite coverage writes so 512 buckets stay unresolved -> 512 saturation
-            # triggers pre-arm, and 513th loss preserves sync unknown_floor even if SQLite fails.
+            # Block SQLite coverage writes so 512 buckets stay unresolved -> 512th pre-arms
+            # unknown_floor synchronously, and 513th overflow keeps unknown_floor [0, 1).
+            orig_rec_cov_512 = sqlite._record_coverage_sync
+
             def _fail_sqlite(*args: Any, **kwargs: Any) -> None:
                 raise RuntimeError("sqlite down")
 
             monkeypatch.setattr(sqlite, "_record_coverage_sync", _fail_sqlite)
-            for i in range(513):
+            for i in range(512):
                 b_ts = t_base + i * 60
                 svc._record_contract_recovery_overflow(
                     c_mes,
@@ -773,15 +951,62 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
                     eff_now=t_now,
                 )
 
+            j_path = Path(settings.data_dir) / "close_intent_journal.json"
+            raw_512 = json.loads(j_path.read_text(encoding="utf-8"))
+            prearm_floors = [
+                e for e in raw_512["entries"].values() if e.get("kind") == "unknown_floor"
+            ]
+            assert len(prearm_floors) == 1
+            assert prearm_floors[0]["interval_start"] == 0
+            assert prearm_floors[0]["interval_end"] == 1
+
+            # 513th overflow past 512 capacity:
+            b_513 = t_base + 512 * 60
+            svc._record_contract_recovery_overflow(
+                c_mes,
+                tick=SignalRTickEvent(
+                    CID_MES, False, b_513 + 5, 6000.0, 1.0, "GatewayTrade", 512.0
+                ),
+                eff_now=t_now,
+            )
+
             assert svc._storage_unhealthy is True
             assert svc._parquet_mutations_blocked is True
+            assert svc._overflow_latched_unhealthy is True
             assert c_mes.local_overflowed is True
             assert await svc.finalize_clean_shutdown_marker() is False
 
-            # Journal must contain unknown_floor v2 entry even before SQLite mirror runs.
-            j_path = Path(settings.data_dir) / "close_intent_journal.json"
+            # Journal must contain unknown_floor v2 entry with exact [0, 1) bounds.
             raw_j = json.loads(j_path.read_text(encoding="utf-8"))
-            assert any(e.get("kind") == "unknown_floor" for e in raw_j["entries"].values())
+            uf_j = [e for e in raw_j["entries"].values() if e.get("kind") == "unknown_floor"]
+            assert len(uf_j) == 1
+            assert uf_j[0]["interval_start"] == 0 and uf_j[0]["interval_end"] == 1
+
+            # Same-process SQLite recovery heals unknown_floor WITHOUT _parquet_mutations_blocked
+            # deadlock and clears _overflow_latched_unhealthy (#3)!
+            monkeypatch.setattr(sqlite, "_record_coverage_sync", orig_rec_cov_512)
+            # Also heal the 512 unresolved overflow states via clean full-window recovery:
+            svc._contracts[CID_MES].overflow_bucket_states.clear()
+            await sqlite.add_startup_pending_fences(key_1m, [(0, 1, "unknown_floor")])
+            for t_old in list(svc._corrupt_commit_tasks):
+                t_old.cancel()
+            await svc.flush_pending_tasks()
+            await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)
+            assert c_mes.state == "LIVE"
+            assert svc._overflow_latched_unhealthy is False
+            assert svc._storage_unhealthy is False
+            assert svc._parquet_mutations_blocked is False
+            assert not any(
+                f.reason == "unknown_floor"
+                for f in await sqlite.get_startup_pending_fences(key=key_1m)
+            )
+            assert await svc.finalize_clean_shutdown_marker() is True
+
+            # Re-seed unknown_floor journal (without SQLite row) to verify restart replay:
+            await svc._journal_merge_batch_entries(
+                [(key_1m, 0, 1, "MES", svc._generation, c_mes.generation)],
+                kind="unknown_floor",
+            )
 
             # Restart with journal intact (SQLite fence absent) -> startup replay must emit
             # unknown_floor (not journal_close_intent), and ContextService returns 422.

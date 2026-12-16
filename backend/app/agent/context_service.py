@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import copy
 import hashlib
 import json
@@ -5107,9 +5108,21 @@ class ChartContextService:
                     pane_snapshot["root_symbol"],
                     cmd,
                 )
-                await self._verify_publication_fence(
-                    eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
-                )
+                try:
+                    await self._verify_publication_fence(
+                        eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+                    )
+                except DataQualityError:
+                    if not cmd_res.get("deduplicated"):
+                        with contextlib.suppress(Exception):
+                            await self._command_service.undo(
+                                pane_snapshot["root_symbol"],
+                                contract_id=eff_contract,
+                                pane_id=pane_snapshot["pane_id"],
+                                expected_revision=int(cmd_res["scope_revision"]),
+                                actor="agent",
+                            )
+                    raise
                 if eff_cursor is not None:
                     cmd_res["drawings"] = [
                         d
@@ -5177,6 +5190,23 @@ class ChartContextService:
                     "Pane context or replay cursor changed while computing indicator; "
                     "re-run preview"
                 )
+            await self._verify_publication_fence(
+                eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+            )
+            pane_ind_map = ws.active_indicators.setdefault(pane.pane_id, {})
+            had_prev_ind = eff_ind_id in pane_ind_map
+            prev_ind_record = pane_ind_map.get(eff_ind_id)
+            prev_ctx_rev = ws.context_revision
+            prev_updated_at = ws.updated_at_utc
+
+            def _restore_in_memory_ind() -> None:
+                if had_prev_ind and prev_ind_record is not None:
+                    pane_ind_map[eff_ind_id] = prev_ind_record
+                else:
+                    pane_ind_map.pop(eff_ind_id, None)
+                ws.context_revision = prev_ctx_rev
+                ws.updated_at_utc = prev_updated_at
+
             record = ActiveIndicatorRecord(
                 indicator_id=eff_ind_id,
                 name=eff_name,
@@ -5194,7 +5224,7 @@ class ChartContextService:
                 evaluated_timeframe=pane.timeframe,
                 evaluated_replay_cursor_time=eff_cursor,
             )
-            ws.active_indicators.setdefault(pane.pane_id, {})[eff_ind_id] = record
+            pane_ind_map[eff_ind_id] = record
             persisted_outputs: dict[str, Any] = {"lines": [], "markers": [], "boxes": []}
             if tier == "custom_code":
                 try:
@@ -5205,38 +5235,71 @@ class ChartContextService:
                         persisted_outputs = filtered
                 except (TypeError, ValueError):
                     persisted_outputs = {"lines": [], "markers": [], "boxes": []}
+
+            def _sqlite_payload_for(rec: ActiveIndicatorRecord) -> dict[str, Any]:
+                rec_outputs: dict[str, Any] = (
+                    persisted_outputs if rec is record else (rec.cached_outputs or {})
+                )
+                return {
+                    "indicator_id": rec.indicator_id,
+                    "name": rec.name,
+                    "tier": rec.tier,
+                    "spec_digest": rec.spec_digest,
+                    "confirmation_timing": rec.confirmation_timing,
+                    "repaint_allowed": rec.repaint_allowed,
+                    "rule_spec": (
+                        rec.rule_spec.model_dump(mode="json")
+                        if rec.rule_spec is not None
+                        else None
+                    ),
+                    "code": rec.code,
+                    "params": dict(rec.params),
+                    "cached_outputs": rec_outputs,
+                    "scope": list(rec.scope_key),
+                    "resolved_contract_id": rec.resolved_contract_id,
+                    "applied_at_utc": rec.applied_at_utc,
+                }
+
+            try:
+                active_list = await self._evaluate_active_indicators_for_pane(
+                    ws,
+                    pane,
+                    effective_cursor=eff_cursor,
+                    include_mtf_table=False,
+                )
+                await self._verify_publication_fence(
+                    eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+                )
+            except Exception:
+                _restore_in_memory_ind()
+                raise
+
             await self._sqlite_store.upsert_agent_indicator(
                 norm_ws,
                 pane.pane_id,
-                {
-                    "indicator_id": eff_ind_id,
-                    "name": eff_name,
-                    "tier": tier,
-                    "spec_digest": computed_digest,
-                    "confirmation_timing": eff_timing,
-                    "repaint_allowed": eff_repaint,
-                    "rule_spec": parsed.model_dump(mode="json") if parsed is not None else None,
-                    "code": norm_code,
-                    "params": clean_params,
-                    "cached_outputs": persisted_outputs,
-                    "scope": list(record.scope_key),
-                    "resolved_contract_id": eff_contract,
-                    "applied_at_utc": applied_ts,
-                },
+                _sqlite_payload_for(record),
             )
             ws.context_revision += 1
             ws.updated_at_utc = applied_ts
             context_rev = ws.context_revision
-            active_list = await self._evaluate_active_indicators_for_pane(
-                ws,
-                pane,
-                effective_cursor=eff_cursor,
-                include_mtf_table=False,
-            )
-
-        await self._verify_publication_fence(
-            eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
-        )
+            try:
+                await self._verify_publication_fence(
+                    eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+                )
+            except Exception:
+                _restore_in_memory_ind()
+                with contextlib.suppress(Exception):
+                    if had_prev_ind and prev_ind_record is not None:
+                        await self._sqlite_store.upsert_agent_indicator(
+                            norm_ws,
+                            pane.pane_id,
+                            _sqlite_payload_for(prev_ind_record),
+                        )
+                    else:
+                        await self._sqlite_store.delete_agent_indicator(
+                            norm_ws, pane.pane_id, eff_ind_id
+                        )
+                raise
         broadcast_payload = {
             "workspace_id": norm_ws,
             "pane_id": pane_snapshot["pane_id"],
