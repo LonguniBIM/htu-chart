@@ -1441,7 +1441,9 @@ class LiveFeedService:
             merged = {k: dict(v) for k, v in self._journal_entries.items()}
             now_ts = self._clock()
             added_ids: list[str] = []
-            changed = not self._journal_path.exists()
+            journal_exists = self._journal_path.exists()
+            disk_needed = not journal_exists
+            in_memory_bumped = False
             for key, s_ts, e_ts, root_symbol, eff_global_gen, eff_contract_gen in valid_items:
                 if eff_kind == "unknown_floor":
                     if s_ts != 0 or e_ts != 1:
@@ -1452,6 +1454,21 @@ class LiveFeedService:
                         f"unknown_floor|{key.provider}|{int(bool(key.live_mode))}"
                         f"|{key.contract_id}|{key.timeframe}"
                     )
+                    existing = self._journal_entries.get(eid)
+                    if (
+                        journal_exists
+                        and existing is not None
+                        and str(existing.get("kind", "close_intent")) == "unknown_floor"
+                        and int(existing.get("interval_start", -1)) == 0
+                        and int(existing.get("interval_end", -1)) == 1
+                    ):
+                        entry_seq = max(1, int(self._journal_next_seq))
+                        self._journal_next_seq = entry_seq + 1
+                        existing["entry_seq"] = entry_seq
+                        merged[eid] = dict(existing)
+                        in_memory_bumped = True
+                        added_ids.append(eid)
+                        continue
                     eff_end = 1
                 else:
                     eid = self._journal_entry_id(
@@ -1462,7 +1479,7 @@ class LiveFeedService:
                         contract_gen=eff_contract_gen,
                     )
                     eff_end = e_ts
-                changed = True
+                disk_needed = True
                 entry_seq = max(1, int(self._journal_next_seq))
                 self._journal_next_seq = entry_seq + 1
                 merged[eid] = {
@@ -1480,7 +1497,9 @@ class LiveFeedService:
                     "entry_seq": entry_seq,
                 }
                 added_ids.append(eid)
-            if not changed:
+            if not disk_needed:
+                if in_memory_bumped:
+                    self._journal_mutation_epoch += 1
                 return added_ids
             try:
                 self._journal_write_atomic_locked(merged)
@@ -4203,6 +4222,26 @@ class LiveFeedService:
         c_state.unhealed_gap_starts.pop(tf, None)
         return False
 
+    def _overflow_saturation_target_tfs(
+        self, intervals: Sequence[tuple[str, int, int]]
+    ) -> list[str]:
+        seen: set[str] = set()
+        tfs: list[str] = []
+        for tf, _, _ in intervals:
+            if tf not in seen:
+                seen.add(tf)
+                tfs.append(tf)
+        for tf in sorted(self._live_managed_timeframes()):
+            if tf not in seen:
+                seen.add(tf)
+                tfs.append(tf)
+        if not tfs:
+            for tf in self._gap_target_timeframes():
+                if tf not in seen:
+                    seen.add(tf)
+                    tfs.append(tf)
+        return tfs
+
     def _trigger_overflow_saturation_unknown_floor_sync(
         self,
         c_state: ContractFeedRuntime,
@@ -4216,9 +4255,7 @@ class LiveFeedService:
     ) -> None:
         self._latch_overflow_storage_unhealthy()
         c_state.local_overflowed = True
-        target_tfs = list(dict.fromkeys(tf for tf, _, _ in intervals))
-        if not target_tfs:
-            target_tfs = list(self._gap_target_timeframes())
+        target_tfs = self._overflow_saturation_target_tfs(intervals)
         batch_items: list[tuple[StorageDatasetKey, int, int, str | None, int, int]] = []
         target_keys: list[StorageDatasetKey] = []
         for tf in target_tfs:
@@ -4529,9 +4566,7 @@ class LiveFeedService:
         )
         needs_initial_floor_arm = False
         if not saturated and unresolved_count >= _MAX_OVERFLOW_BUCKET_STATES:
-            target_tfs = list(dict.fromkeys(tf for tf, _, _ in overflow_intervals))
-            if not target_tfs:
-                target_tfs = list(self._gap_target_timeframes())
+            target_tfs = self._overflow_saturation_target_tfs(overflow_intervals)
             for tf in target_tfs:
                 with contextlib.suppress(ValueError):
                     s_key = StorageDatasetKey(

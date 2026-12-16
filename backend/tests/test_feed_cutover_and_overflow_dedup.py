@@ -14,6 +14,7 @@ import pytest
 
 from app.agent.context_service import ChartContextService, DataQualityError
 from app.config import Settings
+from app.engine.bar_aggregator import BarAggregator
 from app.engine.instruments import StorageDatasetKey
 from app.engine.session_calendar import (
     bucket_bounds,
@@ -975,9 +976,10 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
                 _CleanRestStub(),
                 parquet,
                 sqlite,
+                aggregator=BarAggregator(timeframes=("1m", "5m", "15m")),
                 signalr_hub=cast(Any, hub),
                 coordinator=coord,
-                recovery_timeframes=("1m",),
+                recovery_timeframes=("1m", "5m", "15m"),
                 scanner_enabled=False,
                 clock=lambda: t_now,
             )
@@ -1008,9 +1010,12 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
             prearm_floors = [
                 e for e in raw_512["entries"].values() if e.get("kind") == "unknown_floor"
             ]
-            assert len(prearm_floors) == 1
-            assert prearm_floors[0]["interval_start"] == 0
-            assert prearm_floors[0]["interval_end"] == 1
+            expected_tfs = set(svc._live_managed_timeframes())
+            assert expected_tfs == {"1m", "5m", "15m"}
+            assert {e["timeframe"] for e in prearm_floors} == expected_tfs
+            assert all(
+                e["interval_start"] == 0 and e["interval_end"] == 1 for e in prearm_floors
+            )
 
             # 1,000 duplicate overflow ticks on an already-tracked bucket at 512 unresolved
             # saturation MUST NOT issue extra journal fsync/writes!
@@ -1030,18 +1035,27 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
                     ),
                     eff_now=t_now,
                 )
-            monkeypatch.setattr(svc, "_journal_write_atomic_locked", orig_jw_dup)
             assert journal_writes_dup[0] == 0
 
-            # 513th overflow past 512 capacity:
+            # 513th overflow + 5 duplicate ticks past 512 capacity: unknown_floor is already
+            # durable on disk, so 0 disk fsyncs occur while entry_seq & mutation_epoch still bump!
             b_513 = t_base + 512 * 60
-            svc._record_contract_recovery_overflow(
-                c_mes,
-                tick=SignalRTickEvent(
-                    CID_MES, False, b_513 + 5, 6000.0, 1.0, "GatewayTrade", 512.0
-                ),
-                eff_now=t_now,
-            )
+            seqs_before_513 = svc._snapshot_unknown_floor_journal_seqs_for_stream(key_1m)
+            epoch_before_513 = svc._journal_mutation_epoch
+            for s_idx in range(5):
+                svc._record_contract_recovery_overflow(
+                    c_mes,
+                    tick=SignalRTickEvent(
+                        CID_MES, False, b_513 + 5, 6000.0, 1.0, "GatewayTrade", 512.0 + s_idx
+                    ),
+                    eff_now=t_now,
+                )
+            monkeypatch.setattr(svc, "_journal_write_atomic_locked", orig_jw_dup)
+            assert journal_writes_dup[0] == 0
+            seqs_after_513 = svc._snapshot_unknown_floor_journal_seqs_for_stream(key_1m)
+            assert seqs_after_513
+            assert next(iter(seqs_after_513.values())) > next(iter(seqs_before_513.values()))
+            assert svc._journal_mutation_epoch > epoch_before_513
 
             assert svc._storage_unhealthy is True
             assert svc._parquet_mutations_blocked is True
@@ -1049,11 +1063,11 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
             assert c_mes.local_overflowed is True
             assert await svc.finalize_clean_shutdown_marker() is False
 
-            # Journal must contain unknown_floor v2 entry with exact [0, 1) bounds.
+            # Journal must contain unknown_floor v2 entries across all managed timeframes [0, 1).
             raw_j = json.loads(j_path.read_text(encoding="utf-8"))
             uf_j = [e for e in raw_j["entries"].values() if e.get("kind") == "unknown_floor"]
-            assert len(uf_j) == 1
-            assert uf_j[0]["interval_start"] == 0 and uf_j[0]["interval_end"] == 1
+            assert {e["timeframe"] for e in uf_j} == expected_tfs
+            assert all(e["interval_start"] == 0 and e["interval_end"] == 1 for e in uf_j)
 
             # Same-process SQLite recovery heals unknown_floor WITHOUT _parquet_mutations_blocked
             # deadlock and clears _overflow_latched_unhealthy (#3) + global _recovery_overflowed!
