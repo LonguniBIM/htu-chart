@@ -250,7 +250,15 @@ class HistoryBackfillService:
                 and not isinstance(bar_ts, bool)
                 and DEFAULT_MIN_BAR_TIMESTAMP <= bar_ts
                 and open_1d_start <= bar_ts < open_1d_end
-                and (bar_ts <= max_valid_ts or bar_ts % 86400 == 0)
+                and (
+                    (bar_ts == open_1d_start and bar_ts <= max_valid_ts)
+                    or (
+                        midnight_1d_eligible
+                        and bar_ts % 86400 == 0
+                        and bucket_open_utc(bar_ts, "1d") == open_1d_start
+                        and open_1d_start <= max_valid_ts
+                    )
+                )
             ):
                 td_open = session_trading_date(open_1d_start)
                 if get_session_schedule(td_open, root_symbol=eff_root).close_utc is None:

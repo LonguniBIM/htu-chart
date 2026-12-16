@@ -239,6 +239,56 @@ async def test_dr003_mode_and_root_bound_1d_normalization_and_calendar(
         assert bad_f == []
         assert len(bad_q) == 1 and bad_q[0].issue_code == "timestamp_out_of_bounds"
 
+        # Forming 1d UTC-midnight MUST be rejected on live_mode=True and MGC (sim) in BOTH
+        # HistoryBackfillService._validate_and_quarantine and LiveFeedService._validate_rest_bars!
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client_f1d:
+            auth_f1d = TopstepAuthService(settings, client_f1d)
+            await auth_f1d.login("alice", "key-dr003-forming-scope")
+            svc_f1d = LiveFeedService(
+                settings,
+                auth_f1d,
+                object(),
+                parquet,
+                sqlite,
+                recovery_timeframes=("1d",),
+                scanner_enabled=False,
+                clock=lambda: form_now,
+            )
+            mid_forming_bar = _wire_bar(
+                _utc_ts(2026, 12, 15, 0, 0), 6000.0, 6005.0, 5999.0, 6002.0, 5.0
+            )
+            for excl_cid, excl_root, excl_live in (
+                (CID_MES, "MES", True),
+                (CID_MGC, "MGC", False),
+            ):
+                hv, hq = hist._validate_and_quarantine(
+                    PaginatedBarsResult(
+                        raw_bars=[mid_forming_bar],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    ),
+                    source_tf="1d",
+                    eff_now=form_now,
+                    eff_root=excl_root,
+                    interval_start=form_open_s,
+                    interval_end=form_open_e,
+                    live_mode=excl_live,
+                )
+                assert hv == [] and len(hq) == 1
+                lv, lq = svc_f1d._validate_rest_bars(
+                    [mid_forming_bar],
+                    key=StorageDatasetKey("topstepx", excl_live, excl_cid, "1d"),
+                    tf="1d",
+                    eff_now=form_now,
+                    eff_root=excl_root,
+                    interval_start=form_open_s,
+                    interval_end=form_open_e,
+                )
+                assert lv == [] and len(lq) == 1
+
         # Closed holiday, Saturday, and non-midnight must quarantine on sim MES.
         bad_bars = [
             _wire_bar(xmas_mid, 6000.0, 6010.0, 5995.0, 6005.0, 10.0),
@@ -741,6 +791,83 @@ async def test_dr004_active_repair_lock_and_bounded_abandoned_reclaim(
             )
             assert not any(
                 s <= d_prev_s and e >= d_prev_e for s, e in rest_1d_calls
+            )
+
+            # Empty REST response on abandoned CORRUPTED span keeps status=CORRUPTED (NOT
+            # PROVIDER_GAP), and partial 1m source-resample marks ONLY recovered Day 1 COMPLETE
+            # while leaving missing Day 2 CORRUPTED!
+            empty_s = _et_ts(2026, 12, 8, 18, 0, 0)
+            _, empty_e = bucket_bounds(empty_s, "1d", root_symbol="MES")
+            await sqlite.record_coverage(
+                key_1d,
+                empty_s,
+                empty_e,
+                status="CORRUPTED",
+                repair_reason="abandoned_repair_reclaimed",
+            )
+            orig_rest_ref = svc._rest
+            svc._rest = _FakeRestClient(lambda **kw: [])
+            try:
+                ok_empty = await svc._repair_abandoned_span_via_rest(
+                    c_state=svc._contracts[CID_MES],
+                    key=key_1d,
+                    tf="1d",
+                    span_s=empty_s,
+                    span_e=empty_e,
+                    eff_now=t_now,
+                    expected_gen=svc._generation,
+                    expected_contract_gen=svc._contracts[CID_MES].generation,
+                )
+                assert ok_empty is False
+                cov_empty = await sqlite.get_coverage_intervals(key_1d)
+                empty_row = next(r for r in cov_empty if r.start_ts == empty_s)
+                assert empty_row.status == "CORRUPTED"
+                assert empty_row.repair_reason == "abandoned_repair_reclaimed"
+            finally:
+                svc._rest = orig_rest_ref
+
+            # Partial 2-day abandoned source resample: delete Day 1 1m Parquet bars (via
+            # begin_paired_repair -> delete_bars_in_ranges -> commit_paired_repair so 1m coverage
+            # stays COMPLETE while Day 1 1m bars are missing) and leave Day 2 1m bars intact ->
+            # Day 2 commits COMPLETE and Day 1 stays CORRUPTED!
+            d_miss_s = _et_ts(2026, 12, 13, 18, 0, 0)
+            _, d_miss_e = bucket_bounds(d_miss_s, "1d", root_symbol="MES")
+            f_1m = await sqlite.begin_paired_repair(key_1m, d_miss_s, d_miss_e)
+            await parquet.delete_bars_in_ranges(key_1m, [(d_miss_s, d_miss_e)], root_symbol="MES")
+            assert await sqlite.commit_paired_repair(
+                key_1m,
+                d_miss_s,
+                d_miss_e,
+                fence_seq=f_1m,
+                parquet_write=None,
+            ) is True
+            await sqlite.record_coverage(
+                key_1d,
+                d_miss_s,
+                d_prev_e,
+                status="CORRUPTED",
+                repair_reason="abandoned_repair_reclaimed",
+            )
+            ok_partial_src = await svc._repair_abandoned_span_from_source(
+                c_state=svc._contracts[CID_MES],
+                key=key_1d,
+                tf="1d",
+                src_tf="1m",
+                span_s=d_miss_s,
+                span_e=d_prev_e,
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=svc._contracts[CID_MES].generation,
+            )
+            assert ok_partial_src is False
+            cov_partial_src = await sqlite.get_coverage_intervals(key_1d)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= d_prev_s and r.end_ts >= d_prev_e
+                for r in cov_partial_src
+            )
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts <= d_miss_s < d_miss_e <= r.end_ts
+                for r in cov_partial_src
             )
     finally:
         sqlite.close()

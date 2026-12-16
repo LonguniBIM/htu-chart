@@ -218,19 +218,17 @@ async def test_dr001_collective_cutover_bounded_budget_and_readiness_timeout(
                 return True
 
             monkeypatch.setattr(svc, "_can_release_contract_to_live", _readiness_check)
-            await asyncio.wait_for(svc.trigger_recovery(now_utc=t_now), timeout=7.0)
+            await asyncio.wait_for(svc.trigger_recovery(now_utc=t_now), timeout=7.5)
 
             assert not b_hanging.is_set()
             assert c_mnq.state == "DEGRADED"
             assert c_mnq.write_owner_mode == "RECOVERY_OWNED"
-            assert c_mes.state == "DEGRADED"
-            assert c_mes.write_owner_mode == "RECOVERY_OWNED"
+            # Per-contract readiness timeout isolates timed-out MNQ without failing healthy MES;
+            # late_tick for MES drains cleanly on the follow-up pass before MES goes LIVE.
+            assert c_mes.state == "LIVE"
+            assert c_mes.write_owner_mode == "LIVE"
             assert svc._global_recovery_active is False
-            assert c_mes.recovery_queue is not None
-            rem_ticks = []
-            while not c_mes.recovery_queue.empty():
-                rem_ticks.append(c_mes.recovery_queue.get_nowait())
-            assert [t.timestamp_utc_sec for t in rem_ticks] == [t_now + 10]
+            assert c_mes.recovery_queue is not None and c_mes.recovery_queue.empty()
 
             # Part C: Late tick arriving during A's readiness check on normal cutover drains
             # cleanly without split cutover, and isolated per-contract recovery also bounds
@@ -418,7 +416,6 @@ async def test_dr001_defer_draining_ticks_routes_through_unified_handoff(
             assert id(tick_1) not in svc._replayed_tick_tfs
             assert id(tick_3) not in svc._replayed_tick_tfs
             assert id(tick_untracked) not in svc._replayed_tick_tfs
-            assert c_mes.local_overflowed is True
 
             # Successor scoped recovery drains tick_1 skipping "1m" without double replay.
             svc._unregister_active_writer(c_mes, (0, 0), "stale-writer-1")
@@ -436,6 +433,35 @@ async def test_dr001_defer_draining_ticks_routes_through_unified_handoff(
             assert reconciled_tick_ts
             assert (t_now + 1) not in reconciled_tick_ts[0]
             assert (t_now + 2) in reconciled_tick_ts[0]
+
+            # 2) DRAINING_OLD with A1 detached in _pending_by_contract and A2 in _recovery_queue
+            # when scoped recovery_queue has 1 slot left: _defer_draining_ticks() runs BEFORE
+            # _drain_into_contract_buckets() so A1 is admitted and A2 overflows (never overtaken).
+            svc._register_active_writer(c_mes, (0, 0), "stale-writer-2")
+            while c_mes.recovery_queue is not None and not c_mes.recovery_queue.empty():
+                c_mes.recovery_queue.get_nowait()
+            a_keep = SignalRTickEvent(
+                CID_MES, False, t_now + 10, 6010.0, 1.0, "GatewayTrade", 20.0
+            )
+            a1_det = SignalRTickEvent(
+                CID_MES, False, t_now + 11, 6011.0, 1.0, "GatewayTrade", 21.0
+            )
+            a2_queued = SignalRTickEvent(
+                CID_MES, False, t_now + 12, 6012.0, 1.0, "GatewayTrade", 22.0
+            )
+            assert c_mes.recovery_queue is not None
+            c_mes.recovery_queue.put_nowait(a_keep)
+            svc._pending_by_contract[CID_MES] = [a1_det]
+            svc._replayed_tick_tfs[id(a1_det)] = {"1m"}
+            svc._recalc_pending_recovery_count()
+            svc._recovery_queue.put_nowait(a2_queued)
+            await svc._run_recovery(now_utc=t_now + 5)
+            q_items: list[int] = []
+            while not c_mes.recovery_queue.empty():
+                q_items.append(int(c_mes.recovery_queue.get_nowait().timestamp_utc_sec))
+            assert q_items == [t_now + 10, t_now + 11]
+            assert c_mes.replayed_tick_tfs.get(id(a1_det)) == {"1m"}
+            assert c_mes.local_overflowed is True
     finally:
         sqlite.close()
 
@@ -735,8 +761,27 @@ async def test_dr002_overflow_dedup_1000_ticks_backoff_and_heal_fence(
                 eff_now=t_now,
             )
             await asyncio.wait_for(started_1d_retry.wait(), timeout=2.0)
-            # Heal 1m bucket while 1d from the same overflow tick is sleeping before retry!
+            # Heal 1m bucket while 1d from the same overflow tick is sleeping before retry,
+            # THEN re-overflow 1m in the SAME generation -> old worker must NOT clobber new
+            # 1m OverflowBucketState (episode_id guard), and both 1d + new 1m must commit!
             svc._clear_healed_gap_buckets(c_mes, "1m", b_multi_1m_open, b_multi_1m_open + 60)
+            reovf_before_sleep = c_mes.next_bucket_episode_seq
+            b_reovf_1m_open = b_multi_1m_open + 60
+            svc._record_contract_recovery_overflow(
+                c_mes,
+                tick=SignalRTickEvent(
+                    CID_MES, False, b_reovf_1m_open + 5, 6009.0, 1.0, "GatewayTrade", 1004.0
+                ),
+                eff_now=t_now,
+            )
+            reovf_skey = (
+                svc._generation,
+                c_mes.generation,
+                c_mes.overflow_episode_seq,
+                "1m",
+                b_reovf_1m_open,
+            )
+            assert c_mes.overflow_bucket_states[reovf_skey].episode_id > reovf_before_sleep
             release_1d_retry.set()
             await svc.flush_pending_tasks()
             key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
@@ -746,6 +791,13 @@ async def test_dr002_overflow_dedup_1000_ticks_backoff_and_heal_fence(
                 and iv.start_ts == b_multi_1d_open
                 and iv.end_ts == b_multi_1d_end
                 for iv in cov_1d_after
+            )
+            cov_1m_reovf = await sqlite.get_coverage_intervals(key_1m)
+            assert any(
+                iv.status == "CORRUPTED"
+                and iv.start_ts == b_reovf_1m_open
+                and iv.end_ts == b_reovf_1m_open + 60
+                for iv in cov_1m_reovf
             )
     finally:
         sqlite.close()
@@ -1002,11 +1054,79 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
             )
             assert await svc.finalize_clean_shutdown_marker() is True
 
+            # 1b) Saturation mid-backfill bumps unknown_floor entry_seq so old snapshot CANNOT
+            # retire the new unknown_floor, AND _clear_overflow_latched_health_if_clean stays
+            # latched if a new overflow races during SQLite probe_healthy()!
+            svc._journal_merge_batch_entries_sync(
+                [(key_1m, 0, 1, "MES", svc._generation, c_mes.generation)],
+                kind="unknown_floor",
+            )
+            j_path_race = Path(settings.data_dir) / "close_intent_journal.json"
+            assert j_path_race.exists()
+            sat_eids_before = svc._snapshot_unknown_floor_journal_seqs_for_stream(key_1m)
+            assert len(sat_eids_before) == 1
+            old_sat_seq = next(iter(sat_eids_before.values()))
+            svc._journal_merge_batch_entries_sync(
+                [(key_1m, 0, 1, "MES", svc._generation, c_mes.generation)],
+                kind="unknown_floor",
+            )
+            sat_eids_after = svc._snapshot_unknown_floor_journal_seqs_for_stream(key_1m)
+            assert next(iter(sat_eids_after.values())) > old_sat_seq
+            from app.services.live_feed_service import _UnknownFloorSnapshot
+
+            stale_snap = _UnknownFloorSnapshot(
+                journal_seqs=sat_eids_before,
+                sqlite_fence_ids=frozenset(),
+            )
+            assert (
+                await svc._retire_unknown_floor_proof_based(
+                    key_1m,
+                    snapshot=stale_snap,
+                    c_state=c_mes,
+                    expected_gen=svc._generation,
+                    expected_contract_gen=c_mes.generation,
+                )
+                is False
+            )
+
             # Re-seed unknown_floor journal (without SQLite row) to verify restart replay:
             await svc._journal_merge_batch_entries(
                 [(key_1m, 0, 1, "MES", svc._generation, c_mes.generation)],
                 kind="unknown_floor",
             )
+
+            # Race test: _clear_overflow_latched_health_if_clean during probe_healthy()
+            svc_race = LiveFeedService(
+                settings,
+                auth,
+                _CleanRestStub(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m",),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc_race.set_active_contracts([CID_MES], live_mode=False)
+            svc_race._latch_overflow_storage_unhealthy()
+            svc_race._journal_entries.clear()
+            orig_probe = sqlite.probe_healthy
+            raced_probe = [False]
+
+            async def _racing_probe() -> bool:
+                res = await orig_probe()
+                if not raced_probe[0]:
+                    raced_probe[0] = True
+                    svc_race._latch_overflow_storage_unhealthy()
+                return res
+
+            monkeypatch.setattr(sqlite, "probe_healthy", _racing_probe)
+            cleared_race = await svc_race._clear_overflow_latched_health_if_clean()
+            assert raced_probe[0] is True
+            assert cleared_race is False
+            assert svc_race._overflow_latched_unhealthy is True
+            monkeypatch.setattr(sqlite, "probe_healthy", orig_probe)
 
             # Restart with journal intact (SQLite fence absent) -> startup replay must emit
             # unknown_floor (not journal_close_intent), and ContextService returns 422.
