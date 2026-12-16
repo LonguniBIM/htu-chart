@@ -5531,11 +5531,12 @@ class LiveFeedService:
         )
 
         def _guard() -> bool:
-            if (
-                self._non_overflow_storage_unhealthy
-                if allow_overflow_recovery
-                else self._parquet_mutations_blocked
-            ):
+            if allow_overflow_recovery:
+                if self._non_overflow_storage_unhealthy:
+                    return False
+                if self._parquet_mutations_blocked and not self._overflow_latched_unhealthy:
+                    return False
+            elif self._parquet_mutations_blocked:
                 return False
             if expected_gen is not None and self._generation != expected_gen:
                 return False

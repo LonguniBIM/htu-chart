@@ -28,8 +28,9 @@ from app.engine.bt7h_signals import (
     BT7HSessionBucket,
     bt7h_claim_group_for_case,
 )
-from app.engine.instruments import StorageDatasetKey
+from app.engine.instruments import StorageDatasetKey, infer_root_symbol
 from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import bucket_bounds
 from app.storage.executor_arbiter import PriorityClass, _SharedExecutorArbiter, run_in_arbiter
 from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
 
@@ -3090,6 +3091,10 @@ class SqliteStore:
         )
         eff_max_id = int(expected_max_id) if expected_max_id is not None else 0
         eff_max_fence = int(expected_max_fence_seq) if expected_max_fence_seq is not None else 0
+        eff_root = infer_root_symbol(key.contract_id)
+        cur_open, cur_end = bucket_bounds(eff_now_utc, key.timeframe, root_symbol=eff_root)
+        if cur_end <= eff_now_utc or cur_open < eff_closed_end or cur_open > eff_now_utc:
+            return [] if exact_mode else 0
 
         coord = self._coordinator
         quality_thread_lock = (
@@ -3162,8 +3167,9 @@ class SqliteStore:
                                   AND start_ts = ?
                                   AND end_ts = ?
                                   AND start_ts >= ?
-                                  AND start_ts <= ?
+                                  AND start_ts >= ?
                                   AND end_ts > ?
+                                  AND end_ts <= ?
                                   AND id <= ?
                                   AND fence_seq <= ?
                                 """,
@@ -3172,8 +3178,9 @@ class SqliteStore:
                                     eff_target_start,
                                     eff_target_end,
                                     eff_closed_end,
+                                    cur_open,
                                     eff_now_utc,
-                                    eff_now_utc,
+                                    cur_end,
                                     eff_max_id,
                                     eff_max_fence,
                                 ),
@@ -3191,10 +3198,17 @@ class SqliteStore:
                                   AND timeframe = ?
                                   AND status = 'CORRUPTED'
                                   AND start_ts >= ?
-                                  AND start_ts <= ?
+                                  AND start_ts >= ?
                                   AND end_ts > ?
+                                  AND end_ts <= ?
                                 """,
-                                (*key_params, eff_closed_end, eff_now_utc, eff_now_utc),
+                                (
+                                    *key_params,
+                                    eff_closed_end,
+                                    cur_open,
+                                    eff_now_utc,
+                                    cur_end,
+                                ),
                             )
                             deleted = max(0, int(cur.rowcount or 0))
                         if commit_fence_guard is not None and not commit_fence_guard():
