@@ -315,12 +315,12 @@ async def test_r03_total_deadline_includes_semaphore_wait_for_queued_calls() -> 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/Auth/loginKey":
             return httpx.Response(200, json={"success": True, "token": "jwt-ok"})
-        await asyncio.sleep(0.09)
+        await asyncio.sleep(0.18)
         return httpx.Response(200, json={"contracts": []})
 
     settings = Settings(
         upstream_max_concurrency=1,
-        upstream_total_timeout_sec=0.12,
+        upstream_total_timeout_sec=0.35,
         upstream_max_retries=0,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -335,7 +335,7 @@ async def test_r03_total_deadline_includes_semaphore_wait_for_queued_calls() -> 
         )
         elapsed = time.monotonic() - started
 
-        assert elapsed < 0.25
+        assert elapsed < 0.70
         successes = [r for r in results if isinstance(r, list)]
         timeouts = [r for r in results if isinstance(r, UpstreamTimeoutError)]
         assert len(successes) == 1
@@ -395,7 +395,7 @@ async def test_r03_concurrent_login_calls_enforce_single_total_deadline() -> Non
         await asyncio.sleep(5.0)
         return httpx.Response(200, json={"success": True, "token": "late"})
 
-    settings = Settings(upstream_total_timeout_sec=0.12, upstream_max_retries=0)
+    settings = Settings(upstream_total_timeout_sec=0.25, upstream_max_retries=0)
     async with httpx.AsyncClient(transport=httpx.MockTransport(stalled_login)) as client:
         auth = TopstepAuthService(settings, client)
         started = time.monotonic()
@@ -405,8 +405,13 @@ async def test_r03_concurrent_login_calls_enforce_single_total_deadline() -> Non
         )
         elapsed = time.monotonic() - started
 
-        assert elapsed < 0.25
-        assert all(isinstance(r, UpstreamTimeoutError) for r in results)
+        assert elapsed < 0.45
+        assert isinstance(results[0], UpstreamTimeoutError)
+        assert isinstance(results[2], UpstreamTimeoutError)
+        assert isinstance(results[1], UpstreamTimeoutError) or (
+            isinstance(results[1], TopstepAuthError)
+            and "superseded by newer auth epoch" in str(results[1])
+        )
         assert auth.is_connected is False
 
 

@@ -228,6 +228,8 @@ def _sleep_child_target() -> None:
 
 def worker_spawns_child_and_sleeps(payload: dict[str, Any]) -> dict[str, Any]:
     """Spawn a real child Python process, record both PIDs, and sleep for tree-kill tests."""
+    if payload.get("contract_id") == "CON.F.US.MES.WARM":
+        return worker_hang_or_fast(payload)
     mp_ctx = multiprocessing.get_context("spawn")
     child = mp_ctx.Process(target=_sleep_child_target)
     child.start()
@@ -458,6 +460,72 @@ async def _login(client: httpx.AsyncClient) -> str:
     resp = await client.post("/api/auth/login", json={"password": TEST_PASSWORD})
     assert resp.status_code == 200
     return str(resp.json()["csrf_token"])
+
+
+async def _poll_job_until(
+    client: httpx.AsyncClient,
+    job_id: str,
+    *,
+    statuses: set[str],
+    timeout_sec: float = 15.0,
+    interval_sec: float = 0.05,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_sec
+    last_payload: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last_payload = (await client.get(f"/api/backtest/{job_id}")).json()
+        if last_payload.get("status") in statuses:
+            return last_payload
+        await asyncio.sleep(interval_sec)
+    raise AssertionError(
+        f"Timed out after {timeout_sec:.1f}s waiting for job {job_id} in {sorted(statuses)}; "
+        f"last={last_payload}"
+    )
+
+
+async def _wait_for_condition(
+    predicate: Any,
+    *,
+    timeout_sec: float = 15.0,
+    interval_sec: float = 0.02,
+    desc: str = "condition",
+) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(interval_sec)
+    raise AssertionError(f"Timed out after {timeout_sec:.1f}s waiting for {desc}")
+
+
+async def _prewarm_worker(
+    client: httpx.AsyncClient,
+    csrf: str,
+    *,
+    contract_id: str = "CON.F.US.MES.WARM",
+    t0: int = 1_760_000_000,
+    params: dict[str, Any] | None = None,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any]:
+    resp = await client.post(
+        "/api/backtest",
+        headers={"X-CSRF-Token": csrf},
+        json={
+            "contract_id": contract_id,
+            "root_symbol": "MES",
+            "timeframe": "5m",
+            "start_time": t0,
+            "end_time": t0 + 3600,
+            "params": params or {},
+        },
+    )
+    assert resp.status_code == 202
+    return await _poll_job_until(
+        client,
+        resp.json()["job_id"],
+        statuses={"COMPLETED"},
+        timeout_sec=timeout_sec,
+    )
 
 
 def test_causal_bar_view_blocks_future_access_and_clamps_slices() -> None:
@@ -1615,14 +1683,14 @@ async def test_load_closed_bars_timeout_and_idle_worker_crash_recovery(tmp_path:
             },
         )
         slow_id = r_slow.json()["job_id"]
-        for _ in range(80):
-            st_slow = (await client.get(f"/api/backtest/{slow_id}")).json()
-            if st_slow["status"] == "TIMED_OUT":
-                break
-            await asyncio.sleep(0.05)
+        st_slow = await _poll_job_until(
+            client, slow_id, statuses={"TIMED_OUT"}, timeout_sec=15.0
+        )
         assert st_slow["status"] == "TIMED_OUT"
 
         slow_flag["slow"] = False
+        # Give cold Windows ProcessPoolExecutor spawn sufficient startup budget for next job.
+        app.state.settings.backtest_timeout_sec = 15.0
         r_next = await client.post(
             "/api/backtest",
             headers={"X-CSRF-Token": csrf},
@@ -1634,11 +1702,9 @@ async def test_load_closed_bars_timeout_and_idle_worker_crash_recovery(tmp_path:
             },
         )
         next_id = r_next.json()["job_id"]
-        for _ in range(100):
-            st_next = (await client.get(f"/api/backtest/{next_id}")).json()
-            if st_next["status"] == "COMPLETED":
-                break
-            await asyncio.sleep(0.05)
+        st_next = await _poll_job_until(
+            client, next_id, statuses={"COMPLETED"}, timeout_sec=15.0
+        )
         assert st_next["status"] == "COMPLETED"
 
     # 2) Idle worker killed between jobs -> B recovers or fails cleanly, C always COMPLETED.
@@ -1659,11 +1725,7 @@ async def test_load_closed_bars_timeout_and_idle_worker_crash_recovery(tmp_path:
             },
         )
         ja = ra.json()["job_id"]
-        for _ in range(100):
-            sta = (await client.get(f"/api/backtest/{ja}")).json()
-            if sta["status"] == "COMPLETED":
-                break
-            await asyncio.sleep(0.05)
+        sta = await _poll_job_until(client, ja, statuses={"COMPLETED"}, timeout_sec=15.0)
         assert sta["status"] == "COMPLETED"
         idle_pid = int(sta["result"]["worker_pid"])
 
@@ -1671,10 +1733,12 @@ async def test_load_closed_bars_timeout_and_idle_worker_crash_recovery(tmp_path:
         from app.services.backtest_service import _terminate_pid_tree
 
         _terminate_pid_tree(idle_pid)
-        for _ in range(40):
-            if not _is_pid_alive(idle_pid):
-                break
-            await asyncio.sleep(0.05)
+        await _wait_for_condition(
+            lambda: not _is_pid_alive(idle_pid),
+            timeout_sec=5.0,
+            interval_sec=0.05,
+            desc=f"idle worker pid {idle_pid} death",
+        )
         assert not _is_pid_alive(idle_pid)
 
         rb = await client.post(
@@ -1699,12 +1763,10 @@ async def test_load_closed_bars_timeout_and_idle_worker_crash_recovery(tmp_path:
         )
         jb = rb.json()["job_id"]
         jc = rc.json()["job_id"]
-        for _ in range(100):
-            stb = (await client.get(f"/api/backtest/{jb}")).json()
-            stc = (await client.get(f"/api/backtest/{jc}")).json()
-            if stb["status"] in {"COMPLETED", "FAILED"} and stc["status"] == "COMPLETED":
-                break
-            await asyncio.sleep(0.05)
+        stb = await _poll_job_until(
+            client, jb, statuses={"COMPLETED", "FAILED"}, timeout_sec=15.0
+        )
+        stc = await _poll_job_until(client, jc, statuses={"COMPLETED"}, timeout_sec=15.0)
         assert stb["status"] in {"COMPLETED", "FAILED"}
         assert stc["status"] == "COMPLETED"
         assert stc["result"]["worker_pid"] != idle_pid
@@ -1741,11 +1803,7 @@ async def test_metadata_mismatch_max_bars_pruning_and_worker_pid_death(tmp_path:
         )
         assert r_mismatch.status_code == 202
         mismatch_id = r_mismatch.json()["job_id"]
-        for _ in range(100):
-            st_m = (await client.get(f"/api/backtest/{mismatch_id}")).json()
-            if st_m["status"] == "FAILED":
-                break
-            await asyncio.sleep(0.05)
+        st_m = await _poll_job_until(client, mismatch_id, statuses={"FAILED"}, timeout_sec=15.0)
         assert st_m["status"] == "FAILED"
         assert "conflicts with stored root_symbol" in st_m["error"]
 
@@ -1763,11 +1821,7 @@ async def test_metadata_mismatch_max_bars_pruning_and_worker_pid_death(tmp_path:
             },
         )
         cap_id = r_cap.json()["job_id"]
-        for _ in range(100):
-            st_cap = (await client.get(f"/api/backtest/{cap_id}")).json()
-            if st_cap["status"] == "FAILED":
-                break
-            await asyncio.sleep(0.05)
+        st_cap = await _poll_job_until(client, cap_id, statuses={"FAILED"}, timeout_sec=15.0)
         assert st_cap["status"] == "FAILED"
         assert "exceeds max_bars cap" in st_cap["error"]
 
@@ -1785,11 +1839,7 @@ async def test_metadata_mismatch_max_bars_pruning_and_worker_pid_death(tmp_path:
             },
         )
         ok_id = r_ok.json()["job_id"]
-        for _ in range(100):
-            st_ok = (await client.get(f"/api/backtest/{ok_id}")).json()
-            if st_ok["status"] == "COMPLETED":
-                break
-            await asyncio.sleep(0.05)
+        st_ok = await _poll_job_until(client, ok_id, statuses={"COMPLETED"}, timeout_sec=15.0)
         assert st_ok["status"] == "COMPLETED"
         listed = (await client.get("/api/backtest")).json()
         assert listed["count"] == 2
@@ -1815,22 +1865,22 @@ async def test_metadata_mismatch_max_bars_pruning_and_worker_pid_death(tmp_path:
             },
         )
         big_id = r_big.json()["job_id"]
-        for _ in range(100):
-            st_big = (await client.get(f"/api/backtest/{big_id}")).json()
-            if st_big["status"] == "FAILED":
-                break
-            await asyncio.sleep(0.05)
+        st_big = await _poll_job_until(client, big_id, statuses={"FAILED"}, timeout_sec=15.0)
         assert st_big["status"] == "FAILED"
         assert "exceeds cap" in st_big["error"]
 
     # 3) Explicit old worker PID death check after timeout and after cancel
     async with _async_client(
         tmp_path / "pid_death",
-        backtest_timeout_sec=1.5,
+        backtest_timeout_sec=15.0,
         worker_fn=worker_hang_or_fast,
-    ) as (client, _app):
+    ) as (client, app):
         csrf = await _login(client)
         t0 = 1_760_000_000
+        # Pre-warm worker so cold Windows spawn does not consume the short timeout window.
+        await _prewarm_worker(client, csrf, t0=t0, timeout_sec=15.0)
+        app.state.settings.backtest_timeout_sec = 1.5
+
         cid_to = "CON.F.US.MES.PIDTO"
         marker_to = Path(tempfile.gettempdir()) / f"topstep_hang_{cid_to}.pid"
         marker_to.unlink(missing_ok=True)
@@ -1848,25 +1898,27 @@ async def test_metadata_mismatch_max_bars_pruning_and_worker_pid_death(tmp_path:
                 },
             )
             to_id = r_to.json()["job_id"]
-            for _ in range(100):
-                if marker_to.is_file():
-                    break
-                await asyncio.sleep(0.02)
-            assert marker_to.is_file()
+            await _wait_for_condition(
+                marker_to.is_file,
+                timeout_sec=15.0,
+                interval_sec=0.02,
+                desc=f"PID marker {marker_to}",
+            )
             to_pid = int(marker_to.read_text(encoding="utf-8").strip())
 
-            for _ in range(100):
-                if (await client.get(f"/api/backtest/{to_id}")).json()["status"] == "TIMED_OUT":
-                    break
-                await asyncio.sleep(0.05)
-            for _ in range(40):
-                if not _is_pid_alive(to_pid):
-                    break
-                await asyncio.sleep(0.05)
+            await _poll_job_until(client, to_id, statuses={"TIMED_OUT"}, timeout_sec=15.0)
+            await _wait_for_condition(
+                lambda: not _is_pid_alive(to_pid),
+                timeout_sec=5.0,
+                interval_sec=0.05,
+                desc=f"timed-out worker pid {to_pid} death",
+            )
             assert not _is_pid_alive(to_pid)
         finally:
             marker_to.unlink(missing_ok=True)
 
+        # Timeout reset the executor; give the replacement worker ample spawn budget before DELETE.
+        app.state.settings.backtest_timeout_sec = 20.0
         cid_del = "CON.F.US.MES.PIDDEL"
         marker_del = Path(tempfile.gettempdir()) / f"topstep_hang_{cid_del}.pid"
         marker_del.unlink(missing_ok=True)
@@ -1884,11 +1936,12 @@ async def test_metadata_mismatch_max_bars_pruning_and_worker_pid_death(tmp_path:
                 },
             )
             del_id = r_del.json()["job_id"]
-            for _ in range(100):
-                if marker_del.is_file():
-                    break
-                await asyncio.sleep(0.02)
-            assert marker_del.is_file()
+            await _wait_for_condition(
+                marker_del.is_file,
+                timeout_sec=15.0,
+                interval_sec=0.02,
+                desc=f"PID marker {marker_del}",
+            )
             del_pid = int(marker_del.read_text(encoding="utf-8").strip())
 
             resp_del = await client.delete(
@@ -1897,10 +1950,12 @@ async def test_metadata_mismatch_max_bars_pruning_and_worker_pid_death(tmp_path:
             )
             assert resp_del.status_code == 200
             assert resp_del.json()["status"] == "CANCELLED"
-            for _ in range(40):
-                if not _is_pid_alive(del_pid):
-                    break
-                await asyncio.sleep(0.05)
+            await _wait_for_condition(
+                lambda: not _is_pid_alive(del_pid),
+                timeout_sec=5.0,
+                interval_sec=0.05,
+                desc=f"cancelled worker pid {del_pid} death",
+            )
             assert not _is_pid_alive(del_pid)
         finally:
             marker_del.unlink(missing_ok=True)
@@ -1918,7 +1973,7 @@ async def test_real_read_bars_sync_barrier_timeout_unblocks_queue_and_stop(tmp_p
     try:
         async with _async_client(
             tmp_path,
-            backtest_timeout_sec=2.0,
+            backtest_timeout_sec=15.0,
             worker_fn=worker_hang_or_fast,
         ) as (client, app):
             csrf = await _login(client)
@@ -1932,6 +1987,11 @@ async def test_real_read_bars_sync_barrier_timeout_unblocks_queue_and_stop(tmp_p
                 key_fast, _ict_long_setup_bars(t0, 300), root_symbol="MES"
             )
 
+            # Pre-warm worker process before setting the 2.0s job timeout so Job B does not
+            # pay cold Windows spawn overhead inside backtest_timeout_sec.
+            await _prewarm_worker(client, csrf, t0=t0, timeout_sec=15.0)
+            app.state.settings.backtest_timeout_sec = 2.0
+
             orig_sync = store._read_bars_sync
 
             def _guarded_read_bars_sync(
@@ -1941,7 +2001,7 @@ async def test_real_read_bars_sync_barrier_timeout_unblocks_queue_and_stop(tmp_p
             ) -> list[OHLCVBar]:
                 if key.contract_id == "CON.F.US.MES.SLOWDS":
                     slow_entered.set()
-                    barrier.wait(timeout=15.0)
+                    barrier.wait(timeout=25.0)
                 return orig_sync(target, key, **kwargs)
 
             store._read_bars_sync = _guarded_read_bars_sync
@@ -1960,11 +2020,12 @@ async def test_real_read_bars_sync_barrier_timeout_unblocks_queue_and_stop(tmp_p
             assert ra.status_code == 202
             job_a = ra.json()["job_id"]
 
-            for _ in range(100):
-                if slow_entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert slow_entered.is_set()
+            await _wait_for_condition(
+                slow_entered.is_set,
+                timeout_sec=15.0,
+                interval_sec=0.01,
+                desc="Job A entering _read_bars_sync",
+            )
 
             rb = await client.post(
                 "/api/backtest",
@@ -1981,22 +2042,16 @@ async def test_real_read_bars_sync_barrier_timeout_unblocks_queue_and_stop(tmp_p
             job_b = rb.json()["job_id"]
 
             # Job A must time out BEFORE barrier is released.
-            st_a: dict[str, Any] = {}
-            for _ in range(100):
-                st_a = (await client.get(f"/api/backtest/{job_a}")).json()
-                if st_a["status"] == "TIMED_OUT":
-                    break
-                await asyncio.sleep(0.05)
+            st_a = await _poll_job_until(
+                client, job_a, statuses={"TIMED_OUT"}, timeout_sec=15.0
+            )
             assert st_a["status"] == "TIMED_OUT"
             assert not barrier.is_set()
 
             # Job B on dataset 2 must reach COMPLETED while dataset 1's thread is still blocked.
-            st_b: dict[str, Any] = {}
-            for _ in range(100):
-                st_b = (await client.get(f"/api/backtest/{job_b}")).json()
-                if st_b["status"] == "COMPLETED":
-                    break
-                await asyncio.sleep(0.05)
+            st_b = await _poll_job_until(
+                client, job_b, statuses={"COMPLETED"}, timeout_sec=15.0
+            )
             assert st_b["status"] == "COMPLETED"
             assert not barrier.is_set()
 
@@ -2018,11 +2073,15 @@ async def test_child_process_tree_killed_on_timeout_and_cancel(tmp_path: Path) -
 
     async with _async_client(
         tmp_path,
-        backtest_timeout_sec=2.0,
+        backtest_timeout_sec=15.0,
         worker_fn=worker_spawns_child_and_sleeps,
-    ) as (client, _app):
+    ) as (client, app):
         csrf = await _login(client)
         t0 = 1_760_000_000
+        # Pre-warm worker process before setting timeout so worker spawn never eats timeout.
+        await _prewarm_worker(client, csrf, t0=t0, timeout_sec=15.0)
+        # Allow enough time for the worker's inner child spawn (~0.5-2s on Windows) before timeout.
+        app.state.settings.backtest_timeout_sec = 4.0
 
         # 1) Timeout kills both worker_pid and child_pid
         cid_to = "CON.F.US.MES.TREE_TO"
@@ -2042,24 +2101,22 @@ async def test_child_process_tree_killed_on_timeout_and_cancel(tmp_path: Path) -
                 },
             )
             to_id = r_to.json()["job_id"]
-            for _ in range(120):
-                if marker_to.is_file():
-                    break
-                await asyncio.sleep(0.05)
-            assert marker_to.is_file()
+            await _wait_for_condition(
+                marker_to.is_file,
+                timeout_sec=15.0,
+                interval_sec=0.02,
+                desc=f"tree marker {marker_to}",
+            )
             pids_to = json.loads(marker_to.read_text(encoding="utf-8"))
 
-            for _ in range(120):
-                if (await client.get(f"/api/backtest/{to_id}")).json()["status"] == "TIMED_OUT":
-                    break
-                await asyncio.sleep(0.05)
-
-            for _ in range(40):
-                if not _is_pid_alive(pids_to["worker_pid"]) and not _is_pid_alive(
-                    pids_to["child_pid"]
-                ):
-                    break
-                await asyncio.sleep(0.05)
+            await _poll_job_until(client, to_id, statuses={"TIMED_OUT"}, timeout_sec=15.0)
+            await _wait_for_condition(
+                lambda: not _is_pid_alive(pids_to["worker_pid"])
+                and not _is_pid_alive(pids_to["child_pid"]),
+                timeout_sec=5.0,
+                interval_sec=0.05,
+                desc=f"process tree {pids_to} death after timeout",
+            )
             assert not _is_pid_alive(pids_to["worker_pid"])
             assert not _is_pid_alive(pids_to["child_pid"])
         finally:
@@ -2069,7 +2126,8 @@ async def test_child_process_tree_killed_on_timeout_and_cancel(tmp_path: Path) -
                 _terminate_pid_tree(pids_to["worker_pid"])
             marker_to.unlink(missing_ok=True)
 
-        # 2) DELETE cancel kills both worker_pid and child_pid
+        # 2) DELETE cancel kills both worker_pid and child_pid (generous timeout for spawn)
+        app.state.settings.backtest_timeout_sec = 20.0
         cid_del = "CON.F.US.MES.TREE_DEL"
         marker_del = Path(tempfile.gettempdir()) / f"topstep_tree_{cid_del}.json"
         marker_del.unlink(missing_ok=True)
@@ -2087,11 +2145,12 @@ async def test_child_process_tree_killed_on_timeout_and_cancel(tmp_path: Path) -
                 },
             )
             del_id = r_del.json()["job_id"]
-            for _ in range(120):
-                if marker_del.is_file():
-                    break
-                await asyncio.sleep(0.05)
-            assert marker_del.is_file()
+            await _wait_for_condition(
+                marker_del.is_file,
+                timeout_sec=15.0,
+                interval_sec=0.02,
+                desc=f"tree marker {marker_del}",
+            )
             pids_del = json.loads(marker_del.read_text(encoding="utf-8"))
 
             resp_del = await client.delete(
@@ -2101,12 +2160,13 @@ async def test_child_process_tree_killed_on_timeout_and_cancel(tmp_path: Path) -
             assert resp_del.status_code == 200
             assert resp_del.json()["status"] == "CANCELLED"
 
-            for _ in range(40):
-                if not _is_pid_alive(pids_del["worker_pid"]) and not _is_pid_alive(
-                    pids_del["child_pid"]
-                ):
-                    break
-                await asyncio.sleep(0.05)
+            await _wait_for_condition(
+                lambda: not _is_pid_alive(pids_del["worker_pid"])
+                and not _is_pid_alive(pids_del["child_pid"]),
+                timeout_sec=5.0,
+                interval_sec=0.05,
+                desc=f"process tree {pids_del} death after cancel",
+            )
             assert not _is_pid_alive(pids_del["worker_pid"])
             assert not _is_pid_alive(pids_del["child_pid"])
         finally:
@@ -2553,11 +2613,14 @@ async def test_fallback_json_sizing_timeout_unblocks_next_job(tmp_path: Path) ->
     try:
         async with _async_client(
             tmp_path,
-            backtest_timeout_sec=1.5,
+            backtest_timeout_sec=15.0,
             worker_fn=worker_hang_or_fast,
-        ) as (client, _app):
+        ) as (client, app):
             csrf = await _login(client)
             t0 = 1_760_000_000
+            # Pre-warm worker so cold Windows spawn never expires the 1.5s sizing timeout.
+            await _prewarm_worker(client, csrf, t0=t0, timeout_sec=15.0)
+            app.state.settings.backtest_timeout_sec = 1.5
 
             ra = await client.post(
                 "/api/backtest",
@@ -2573,11 +2636,12 @@ async def test_fallback_json_sizing_timeout_unblocks_next_job(tmp_path: Path) ->
             assert ra.status_code == 202
             ja = ra.json()["job_id"]
 
-            for _ in range(100):
-                if sizing_entered.is_set():
-                    break
-                await asyncio.sleep(0.02)
-            assert sizing_entered.is_set()
+            await _wait_for_condition(
+                sizing_entered.is_set,
+                timeout_sec=15.0,
+                interval_sec=0.02,
+                desc="Job A entering _measure_result_bytes",
+            )
 
             rb = await client.post(
                 "/api/backtest",
@@ -2593,14 +2657,8 @@ async def test_fallback_json_sizing_timeout_unblocks_next_job(tmp_path: Path) ->
             assert rb.status_code == 202
             jb = rb.json()["job_id"]
 
-            sta: dict[str, Any] = {}
-            stb: dict[str, Any] = {}
-            for _ in range(120):
-                sta = (await client.get(f"/api/backtest/{ja}")).json()
-                stb = (await client.get(f"/api/backtest/{jb}")).json()
-                if sta["status"] == "TIMED_OUT" and stb["status"] == "COMPLETED":
-                    break
-                await asyncio.sleep(0.05)
+            sta = await _poll_job_until(client, ja, statuses={"TIMED_OUT"}, timeout_sec=15.0)
+            stb = await _poll_job_until(client, jb, statuses={"COMPLETED"}, timeout_sec=15.0)
 
             assert sta["status"] == "TIMED_OUT"
             assert stb["status"] == "COMPLETED"

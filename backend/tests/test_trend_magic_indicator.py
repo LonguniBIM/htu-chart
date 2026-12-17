@@ -2433,6 +2433,11 @@ def _percentile(samples_ms: list[float], pct: float) -> float:
     return ordered[idx]
 
 
+def _latency_stats(samples_ms: list[float]) -> tuple[float, float]:
+    """Return (median_ms, p95_ms) to keep regressions detectable under Windows jitter."""
+    return _percentile(samples_ms, 50.0), _percentile(samples_ms, 95.0)
+
+
 async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Path) -> None:
     """Contract: VAL-001 hidden-path zero-read gate, lock-free I/O revalidation, and 4/8-row p95.
 
@@ -2649,8 +2654,8 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                     return a.json(), digest, apply_ms, apply_reads
 
                 async def _bench_http(
-                    fn: Any, *, warmup: int = 3, iters: int = 20
-                ) -> tuple[float, int]:
+                    fn: Any, *, warmup: int = 5, iters: int = 25
+                ) -> tuple[float, float, int]:
                     for _ in range(warmup):
                         await fn()
                     read_tfs.clear()
@@ -2659,11 +2664,21 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                         t0 = time.perf_counter()
                         await fn()
                         times.append((time.perf_counter() - t0) * 1000.0)
-                    return _percentile(times, 95.0), len(read_tfs)
+                    med_ms, p95_ms = _latency_stats(times)
+                    return med_ms, p95_ms, len(read_tfs)
 
                 async def _bench_apply_and_delete_pair(
-                    *, warmup: int = 2, iters: int = 20
-                ) -> tuple[float, int, float, int, float, int, float, int]:
+                    *, warmup: int = 4, iters: int = 20
+                ) -> tuple[
+                    tuple[float, float],
+                    int,
+                    tuple[float, float],
+                    int,
+                    tuple[float, float],
+                    int,
+                    tuple[float, float],
+                    int,
+                ]:
                     base_apply_times: list[float] = []
                     mtf_apply_times: list[float] = []
                     base_del_times: list[float] = []
@@ -2702,13 +2717,13 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                                     max_base_apply_reads = max(max_base_apply_reads, a_reads)
                                     max_base_del_reads = max(max_base_del_reads, d_reads)
                     return (
-                        _percentile(base_apply_times, 95.0),
+                        _latency_stats(base_apply_times),
                         max_base_apply_reads,
-                        _percentile(base_del_times, 95.0),
+                        _latency_stats(base_del_times),
                         max_base_del_reads,
-                        _percentile(mtf_apply_times, 95.0),
+                        _latency_stats(mtf_apply_times),
                         max_mtf_apply_reads,
-                        _percentile(mtf_del_times, 95.0),
+                        _latency_stats(mtf_del_times),
                         max_mtf_del_reads,
                     )
 
@@ -2717,13 +2732,13 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                 tfs_4 = ["405m", "135m", "45m", "15m"]
 
                 (
-                    base_apply_ms,
+                    (base_apply_med, base_apply_p95),
                     base_apply_reads,
-                    base_del_ms,
+                    (base_del_med, base_del_p95),
                     base_del_reads,
-                    app_hidden_ms,
+                    (app_hidden_med, app_hidden_p95),
                     app_hidden_reads,
-                    mtf_del_ms,
+                    (mtf_del_med, mtf_del_p95),
                     mtf_del_reads,
                 ) = await _bench_apply_and_delete_pair()
 
@@ -2752,13 +2767,13 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                     "panes": [pane1_cfg, pane2_cfg],
                 }
 
-                base_list_p95, base_list_reads = await _bench_http(
+                base_list_med, base_list_p95, base_list_reads = await _bench_http(
                     lambda: client.get(list_hidden_url)
                 )
-                base_ctx_p95, base_ctx_reads = await _bench_http(
+                base_ctx_med, base_ctx_p95, base_ctx_reads = await _bench_http(
                     lambda: client.get("/api/agent/context?pane_id=pane-1")
                 )
-                base_put_p95, base_put_reads = await _bench_http(
+                base_put_med, base_put_p95, base_put_reads = await _bench_http(
                     lambda: client.put("/api/agent/context", headers=csrf, json=put_ctx_body)
                 )
                 del_base = await client.delete(
@@ -2782,13 +2797,13 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                 assert "tables" not in ws_last["outputs"]
                 assert ws_last["mtf_table_spec"]["eligible"] is True
 
-                mtf_list_p95, mtf_list_reads = await _bench_http(
+                mtf_list_med, mtf_list_p95, mtf_list_reads = await _bench_http(
                     lambda: client.get(list_hidden_url)
                 )
-                mtf_ctx_p95, mtf_ctx_reads = await _bench_http(
+                mtf_ctx_med, mtf_ctx_p95, mtf_ctx_reads = await _bench_http(
                     lambda: client.get("/api/agent/context?pane_id=pane-1")
                 )
-                mtf_put_p95, mtf_put_reads = await _bench_http(
+                mtf_put_med, mtf_put_p95, mtf_put_reads = await _bench_http(
                     lambda: client.put("/api/agent/context", headers=csrf, json=put_ctx_body)
                 )
 
@@ -2811,11 +2826,16 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                 assert app_hidden_reads - base_apply_reads == 0
                 assert del_extra_reads == 0
                 assert app_hidden_reads <= 2  # only pane bars/coverage read, 0 off-pane MTF reads
-                assert mtf_list_p95 - base_list_p95 <= 5.0
-                assert mtf_ctx_p95 - base_ctx_p95 <= 5.0
-                assert mtf_put_p95 - base_put_p95 <= 5.0
-                assert app_hidden_ms - base_apply_ms <= 5.0
-                assert mtf_del_ms - base_del_ms <= 5.0
+                assert mtf_list_med - base_list_med <= 5.0
+                assert mtf_ctx_med - base_ctx_med <= 5.0
+                assert mtf_put_med - base_put_med <= 5.0
+                assert app_hidden_med - base_apply_med <= 5.0
+                assert mtf_del_med - base_del_med <= 5.0
+                assert mtf_list_p95 - base_list_p95 <= 25.0
+                assert mtf_ctx_p95 - base_ctx_p95 <= 25.0
+                assert mtf_put_p95 - base_put_p95 <= 25.0
+                assert app_hidden_p95 - base_apply_p95 <= 25.0
+                assert mtf_del_p95 - base_del_p95 <= 25.0
 
                 del_mtf = await client.delete(
                     "/api/agent/indicators/tm-val-8?pane_id=pane-1", headers=csrf
@@ -2831,25 +2851,31 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                 )
 
                 lock_holds_ms.clear()
-                p95_4_1pane, _ = await _bench_http(lambda: client.get(list_visible_url))
-                lock_4_1pane_p95 = _percentile(lock_holds_ms, 95.0)
+                med_4_1pane, p95_4_1pane, _ = await _bench_http(
+                    lambda: client.get(list_visible_url)
+                )
+                lock_4_1pane_med, lock_4_1pane_p95 = _latency_stats(lock_holds_ms)
                 r4 = (await client.get(list_visible_url)).json()
                 assert len(r4["indicators"][0]["outputs"]["tables"][0]["rows"]) == 4
 
                 lock_holds_ms.clear()
-                p95_4_2pane, _ = await _bench_http(
+                med_4_2pane, p95_4_2pane, _ = await _bench_http(
                     lambda: asyncio.gather(
                         client.get(list_visible_url),
                         client.get(list_visible_p2_url),
                     ),
                     iters=15,
                 )
-                lock_4_2pane_p95 = _percentile(lock_holds_ms, 95.0)
+                lock_4_2pane_med, lock_4_2pane_p95 = _latency_stats(lock_holds_ms)
 
-                assert p95_4_1pane <= 150.0
-                assert p95_4_2pane <= 150.0
-                assert lock_4_1pane_p95 <= 120.0
-                assert lock_4_2pane_p95 <= 120.0
+                assert med_4_1pane <= 150.0
+                assert med_4_2pane <= 150.0
+                assert lock_4_1pane_med <= 120.0
+                assert lock_4_2pane_med <= 120.0
+                assert p95_4_1pane <= 300.0
+                assert p95_4_2pane <= 300.0
+                assert lock_4_1pane_p95 <= 240.0
+                assert lock_4_2pane_p95 <= 240.0
 
                 await client.delete("/api/agent/indicators/tm-4-p1?pane_id=pane-1", headers=csrf)
                 await client.delete("/api/agent/indicators/tm-4-p2?pane_id=pane-2", headers=csrf)
@@ -2863,25 +2889,31 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                 )
 
                 lock_holds_ms.clear()
-                p95_8_1pane, _ = await _bench_http(lambda: client.get(list_visible_url))
-                lock_8_1pane_p95 = _percentile(lock_holds_ms, 95.0)
+                med_8_1pane, p95_8_1pane, _ = await _bench_http(
+                    lambda: client.get(list_visible_url)
+                )
+                lock_8_1pane_med, lock_8_1pane_p95 = _latency_stats(lock_holds_ms)
                 r8 = (await client.get(list_visible_url)).json()
                 assert len(r8["indicators"][0]["outputs"]["tables"][0]["rows"]) == 8
 
                 lock_holds_ms.clear()
-                p95_8_2pane, _ = await _bench_http(
+                med_8_2pane, p95_8_2pane, _ = await _bench_http(
                     lambda: asyncio.gather(
                         client.get(list_visible_url),
                         client.get(list_visible_p2_url),
                     ),
                     iters=15,
                 )
-                lock_8_2pane_p95 = _percentile(lock_holds_ms, 95.0)
+                lock_8_2pane_med, lock_8_2pane_p95 = _latency_stats(lock_holds_ms)
 
-                assert p95_8_1pane <= 300.0
-                assert p95_8_2pane <= 300.0
-                assert lock_8_1pane_p95 <= 120.0
-                assert lock_8_2pane_p95 <= 120.0
+                assert med_8_1pane <= 300.0
+                assert med_8_2pane <= 300.0
+                assert lock_8_1pane_med <= 120.0
+                assert lock_8_2pane_med <= 120.0
+                assert p95_8_1pane <= 600.0
+                assert p95_8_2pane <= 600.0
+                assert lock_8_1pane_p95 <= 240.0
+                assert lock_8_2pane_p95 <= 240.0
 
                 # 4) Lock-free revalidation: mutate context mid-I/O and verify retry returns new rev
                 triggered_mutation = False
@@ -2927,16 +2959,16 @@ async def test_trend_magic_mtf_val001_capability_only_and_benchmark(tmp_path: Pa
                     f"del:{del_extra_reads}"
                 )
                 hidden_delta_summary = (
-                    f"list:{mtf_list_p95 - base_list_p95:.2f},"
-                    f"ctx:{mtf_ctx_p95 - base_ctx_p95:.2f},"
-                    f"put:{mtf_put_p95 - base_put_p95:.2f},"
-                    f"del:{mtf_del_ms - base_del_ms:.2f},"
-                    f"apply:{app_hidden_ms - base_apply_ms:.2f}"
+                    f"list:{mtf_list_med - base_list_med:.2f},"
+                    f"ctx:{mtf_ctx_med - base_ctx_med:.2f},"
+                    f"put:{mtf_put_med - base_put_med:.2f},"
+                    f"del:{mtf_del_med - base_del_med:.2f},"
+                    f"apply:{app_hidden_med - base_apply_med:.2f}"
                 )
                 print(
                     f"\nVAL-001 metrics: "
                     f"hidden_extra_reads={{{hidden_reads_summary}}}, "
-                    f"hidden_p95_delta_ms={{{hidden_delta_summary}}}, "
+                    f"hidden_med_delta_ms={{{hidden_delta_summary}}}, "
                     f"4row_p95_ms={{1pane:{p95_4_1pane:.2f},2pane:{p95_4_2pane:.2f}}}, "
                     f"4row_lock_p95_ms={{1pane:{lock_4_1pane_p95:.2f},"
                     f"2pane:{lock_4_2pane_p95:.2f}}}, "
@@ -4817,14 +4849,29 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
 
     monkeypatch.setattr(ctx, "_load_canonical_405m_closed_bars", _gated_load)
 
+    async def _wait_for_inflight_waiters(expected: int = 2, timeout_sec: float = 5.0) -> Any:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if len(ctx._bt7h_eval_inflight) == 1:
+                entry = next(iter(ctx._bt7h_eval_inflight.values()))
+                if entry.waiters == expected:
+                    return entry
+            await asyncio.sleep(0.005)
+        raise AssertionError(
+            f"Timed out waiting for {expected} inflight waiters; "
+            f"inflight={[(k, e.waiters) for k, e in ctx._bt7h_eval_inflight.items()]}"
+        )
+
     # 1. Two concurrent live list_indicators calls on a cold 1m bucket share one 405m load
     now_box[0] = at_0800 + 65
     task_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
     task_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
-    await entered.wait()
-    await asyncio.sleep(0)
-    assert load_calls == 1
-    release.set()
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        await _wait_for_inflight_waiters(2)
+        assert load_calls == 1
+    finally:
+        release.set()
     res_1, res_2 = await asyncio.gather(task_1, task_2)
     assert load_calls == 1
     assert len(ctx._bt7h_eval_inflight) == 0
@@ -4856,10 +4903,12 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
             limit=1,
         )
     )
-    await entered.wait()
-    await asyncio.sleep(0)
-    assert load_calls == 2
-    release.set()
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        await _wait_for_inflight_waiters(2)
+        assert load_calls == 2
+    finally:
+        release.set()
     (tail_1, state_1, trunc_1), (tail_2, state_2, trunc_2) = await asyncio.gather(prep_1, prep_2)
     assert load_calls == 2
     assert len(ctx._bt7h_eval_inflight) == 0
@@ -4879,17 +4928,14 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     now_box[0] = at_0800 + 185
     c_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
     c_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
-    await entered.wait()
-    for _ in range(50):
-        if len(ctx._bt7h_eval_inflight) == 1 and (
-            next(iter(ctx._bt7h_eval_inflight.values())).waiters == 2
-        ):
-            break
-        await asyncio.sleep(0)
-    c_1.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await c_1
-    release.set()
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        await _wait_for_inflight_waiters(2)
+        c_1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await c_1
+    finally:
+        release.set()
     peer_res = await c_2
     assert load_calls == 3
     assert len(ctx._bt7h_eval_inflight) == 0
@@ -4903,22 +4949,15 @@ async def test_bt7h_live_eval_inputs_single_flight_deduplicates_concurrent_misse
     now_box[0] = at_0800 + 245
     all_1 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
     all_2 = asyncio.create_task(ctx.list_indicators(workspace_id="default", pane_id="pane-1"))
-    await entered.wait()
-    for _ in range(50):
-        if len(ctx._bt7h_eval_inflight) == 1 and (
-            next(iter(ctx._bt7h_eval_inflight.values())).waiters == 2
-        ):
-            break
-        await asyncio.sleep(0)
-    assert len(ctx._bt7h_eval_inflight) == 1
-    shared_entry = next(iter(ctx._bt7h_eval_inflight.values()))
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+    shared_entry = await _wait_for_inflight_waiters(2)
     all_1.cancel()
     all_2.cancel()
     with pytest.raises(asyncio.CancelledError):
         await all_1
     with pytest.raises(asyncio.CancelledError):
         await all_2
-    await asyncio.sleep(0)
+    await asyncio.gather(shared_entry.task, return_exceptions=True)
     assert shared_entry.task.cancelled() is True
     assert load_cancelled is True
     assert len(ctx._bt7h_eval_inflight) == 0

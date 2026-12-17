@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -487,6 +488,19 @@ def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
         assert mod.resolve_effective_class(PriorityClass.P0) == PriorityClass.P0
         assert mod.resolve_effective_class(PriorityClass.P2) == PriorityClass.P2
 
+    async def _wait_until(
+        predicate: Any,
+        *,
+        timeout_sec: float = 5.0,
+        desc: str = "condition",
+    ) -> None:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.005)
+        raise AssertionError(f"Timed out after {timeout_sec:.1f}s waiting for {desc}")
+
     async def _run() -> None:
         # 3. W=8: saturate P1(2), P2(3), P3(1) = 6 threads; P0 still gets 2 threads immediately
         arbiter = SharedExecutorArbiter(pool_size=8, interactive_wait_timeout_sec=0.15)
@@ -501,41 +515,48 @@ def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
                 active_lower += 1
                 if active_lower == 6:
                     started_lower.set()
-            gate.wait(timeout=3.0)
+            gate.wait(timeout=10.0)
             return "lower-ok"
 
-        lower_tasks = [
-            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P3)),
-            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P1)),
-            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P1)),
-            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
-            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
-            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
-        ]
-        await asyncio.to_thread(started_lower.wait, 2.0)
-        assert started_lower.is_set()
+        lower_tasks: list[asyncio.Task[str]] = []
+        q_p3_tasks: list[asyncio.Task[str]] = []
+        try:
+            lower_tasks = [
+                asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P3)),
+                asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P1)),
+                asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P1)),
+                asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
+                asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
+                asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P2)),
+            ]
+            assert await asyncio.to_thread(started_lower.wait, 5.0) is True
 
-        # P0 dispatches immediately onto the 2 reserved threads!
-        p0_res = await asyncio.wait_for(
-            asyncio.gather(
-                arbiter.run(lambda: "p0-a", priority_class=PriorityClass.P0),
-                arbiter.run(lambda: "p0-b", priority_class=PriorityClass.P0),
-            ),
-            timeout=1.0,
-        )
-        assert p0_res == ["p0-a", "p0-b"]
+            # P0 dispatches immediately onto the 2 reserved threads!
+            p0_res = await asyncio.wait_for(
+                asyncio.gather(
+                    arbiter.run(lambda: "p0-a", priority_class=PriorityClass.P0),
+                    arbiter.run(lambda: "p0-b", priority_class=PriorityClass.P0),
+                ),
+                timeout=5.0,
+            )
+            assert p0_res == ["p0-a", "p0-b"]
 
-        # P3 queue cap <= 4: enqueue 4 then 5th fails fast with ExecutorOverloadError
-        q_p3_tasks = [
-            asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P3))
-            for _ in range(4)
-        ]
-        await asyncio.sleep(0.02)
-        with pytest.raises(ExecutorOverloadError):
-            await arbiter.run(lambda: "overflow", priority_class=PriorityClass.P3)
-
-        gate.set()
-        await asyncio.gather(*lower_tasks, *q_p3_tasks, return_exceptions=True)
+            # P3 queue cap <= 4: enqueue 4 then 5th fails fast with ExecutorOverloadError
+            q_p3_tasks = [
+                asyncio.create_task(arbiter.run(_hold_lower, priority_class=PriorityClass.P3))
+                for _ in range(4)
+            ]
+            await _wait_until(
+                lambda: arbiter.queued_count(PriorityClass.P3) == 4,
+                timeout_sec=5.0,
+                desc="4 P3 tasks queued",
+            )
+            with pytest.raises(ExecutorOverloadError):
+                await arbiter.run(lambda: "overflow", priority_class=PriorityClass.P3)
+        finally:
+            gate.set()
+            if lower_tasks or q_p3_tasks:
+                await asyncio.gather(*lower_tasks, *q_p3_tasks, return_exceptions=True)
 
         # 4. Continuous P0 backlog + 3:1 anti-starvation yield + P1 timeout -> ExecutorOverloadError
         # Occupy ALL W=8 threads (7 P0 + 1 P2), queue 2 P1 + 5 P0, release slots one-by-one.
@@ -560,12 +581,12 @@ def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
 
         def _p0_hold(idx: int) -> str:
             init_entered.release()
-            slot_evs[idx].wait(timeout=4.0)
+            slot_evs[idx].wait(timeout=10.0)
             return f"p0-{idx}"
 
         def _p2_hold() -> str:
             init_entered.release()
-            p2_slot_ev.wait(timeout=4.0)
+            p2_slot_ev.wait(timeout=10.0)
             return "p2-hold"
 
         def _record_dispatch(name: str, hold_ev: threading.Event | None = None) -> str:
@@ -573,67 +594,94 @@ def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
                 dispatch_order.append(name)
             queued_events[name].set()
             if hold_ev is not None:
-                hold_ev.wait(timeout=4.0)
+                hold_ev.wait(timeout=10.0)
             return name
 
         arb_anti = SharedExecutorArbiter(pool_size=8, interactive_wait_timeout_sec=5.0)
-        initial_p0 = [
-            asyncio.create_task(arb_anti.run(_p0_hold, i, priority_class=PriorityClass.P0))
-            for i in range(7)
-        ]
-        initial_p2 = asyncio.create_task(arb_anti.run(_p2_hold, priority_class=PriorityClass.P2))
-        for _ in range(8):
-            await asyncio.to_thread(init_entered.acquire, timeout=2.0)
-
-        queued_p0 = [
-            asyncio.create_task(
-                arb_anti.run(
-                    _record_dispatch, f"p0-q-{i}", q_step_evs[i], priority_class=PriorityClass.P0
-                )
+        initial_p0: list[asyncio.Task[str]] = []
+        initial_p2: asyncio.Task[str] | None = None
+        queued_p0: list[asyncio.Task[str]] = []
+        try:
+            initial_p0 = [
+                asyncio.create_task(arb_anti.run(_p0_hold, i, priority_class=PriorityClass.P0))
+                for i in range(7)
+            ]
+            initial_p2 = asyncio.create_task(
+                arb_anti.run(_p2_hold, priority_class=PriorityClass.P2)
             )
-            for i in range(5)
-        ]
-        queued_p1_first = asyncio.create_task(
-            arb_anti.run(_record_dispatch, "p1-first", None, priority_class=PriorityClass.P1)
-        )
-        queued_p1_second = asyncio.create_task(
-            arb_anti.run(_record_dispatch, "p1-second", None, priority_class=PriorityClass.P1)
-        )
-        await asyncio.sleep(0.02)
+            for _ in range(8):
+                assert await asyncio.to_thread(init_entered.acquire, timeout=5.0) is True
 
-        # Release slot 0 -> p1-first drains (resets P0 streak=0), then p0-q-0 takes slot 0.
-        slot_evs[0].set()
-        await asyncio.to_thread(queued_events["p1-first"].wait, 2.0)
-        await queued_p1_first
-        await asyncio.to_thread(queued_events["p0-q-0"].wait, 2.0)
+            queued_p0 = [
+                asyncio.create_task(
+                    arb_anti.run(
+                        _record_dispatch,
+                        f"p0-q-{i}",
+                        q_step_evs[i],
+                        priority_class=PriorityClass.P0,
+                    )
+                )
+                for i in range(5)
+            ]
+            queued_p1_first = asyncio.create_task(
+                arb_anti.run(_record_dispatch, "p1-first", None, priority_class=PriorityClass.P1)
+            )
+            queued_p1_second = asyncio.create_task(
+                arb_anti.run(_record_dispatch, "p1-second", None, priority_class=PriorityClass.P1)
+            )
+            await _wait_until(
+                lambda: (
+                    arb_anti.queued_count(PriorityClass.P0) == 5
+                    and arb_anti.queued_count(PriorityClass.P1) == 2
+                ),
+                timeout_sec=5.0,
+                desc="5 P0 and 2 P1 tasks queued",
+            )
 
-        # Release slots 1 & 2 -> p0-q-1 and p0-q-2 dispatch (P0 streak reaches 3).
-        slot_evs[1].set()
-        await asyncio.to_thread(queued_events["p0-q-1"].wait, 2.0)
-        slot_evs[2].set()
-        await asyncio.to_thread(queued_events["p0-q-2"].wait, 2.0)
+            # Release slot 0 -> p1-first drains (resets P0 streak=0), then p0-q-0 takes slot 0.
+            slot_evs[0].set()
+            assert await asyncio.to_thread(queued_events["p1-first"].wait, 5.0) is True
+            await queued_p1_first
+            assert await asyncio.to_thread(queued_events["p0-q-0"].wait, 5.0) is True
 
-        # Release slot 3 -> 3:1 anti-starvation MUST dispatch p1-second BEFORE p0-q-3!
-        slot_evs[3].set()
-        await asyncio.to_thread(queued_events["p1-second"].wait, 2.0)
-        await queued_p1_second
+            # Release slots 1 & 2 -> p0-q-1 and p0-q-2 dispatch (P0 streak reaches 3).
+            slot_evs[1].set()
+            assert await asyncio.to_thread(queued_events["p0-q-1"].wait, 5.0) is True
+            slot_evs[2].set()
+            assert await asyncio.to_thread(queued_events["p0-q-2"].wait, 5.0) is True
 
-        # Release remaining P0 / queued P0 / P2 slots.
-        for ev in slot_evs[4:]:
-            ev.set()
-        for ev in q_step_evs:
-            ev.set()
-        p2_slot_ev.set()
-        await asyncio.gather(*initial_p0, initial_p2, *queued_p0)
-        assert dispatch_order == [
-            "p1-first",
-            "p0-q-0",
-            "p0-q-1",
-            "p0-q-2",
-            "p1-second",
-            "p0-q-3",
-            "p0-q-4",
-        ]
+            # Release slot 3 -> 3:1 anti-starvation MUST dispatch p1-second BEFORE p0-q-3!
+            slot_evs[3].set()
+            assert await asyncio.to_thread(queued_events["p1-second"].wait, 5.0) is True
+            await queued_p1_second
+
+            # Release remaining P0 / queued P0 / P2 slots.
+            for ev in slot_evs[4:]:
+                ev.set()
+            for ev in q_step_evs:
+                ev.set()
+            p2_slot_ev.set()
+            await asyncio.gather(*initial_p0, initial_p2, *queued_p0)
+            assert dispatch_order == [
+                "p1-first",
+                "p0-q-0",
+                "p0-q-1",
+                "p0-q-2",
+                "p1-second",
+                "p0-q-3",
+                "p0-q-4",
+            ]
+        finally:
+            for ev in slot_evs:
+                ev.set()
+            for ev in q_step_evs:
+                ev.set()
+            p2_slot_ev.set()
+            pending_anti = [*initial_p0, *queued_p0]
+            if initial_p2 is not None:
+                pending_anti.append(initial_p2)
+            if pending_anti:
+                await asyncio.gather(*pending_anti, return_exceptions=True)
 
         # P1 timeout under blocked P0 saturation
         block_all = threading.Event()
@@ -641,46 +689,56 @@ def test_executor_arbiter_slot_formula_inheritance_and_drain_timeout() -> None:
 
         def _stuck_p0() -> str:
             all_p0_started.release()
-            block_all.wait(timeout=3.0)
+            block_all.wait(timeout=10.0)
             return "done"
 
         arb_timeout = SharedExecutorArbiter(pool_size=8, interactive_wait_timeout_sec=0.1)
-        stuck_tasks = [
-            asyncio.create_task(arb_timeout.run(_stuck_p0, priority_class=PriorityClass.P0))
-            for _ in range(7)
-        ]
-        for _ in range(7):
-            await asyncio.to_thread(all_p0_started.acquire, timeout=2.0)
-        # Also occupy the 8th slot with P2 so pool is 8/8 full
-        p2_started = threading.Event()
-        p2_task = asyncio.create_task(
-            arb_timeout.run(
-                lambda: (p2_started.set(), block_all.wait(timeout=3.0)),
-                priority_class=PriorityClass.P2,
+        stuck_tasks: list[asyncio.Task[str]] = []
+        p2_task: asyncio.Task[Any] | None = None
+        try:
+            stuck_tasks = [
+                asyncio.create_task(arb_timeout.run(_stuck_p0, priority_class=PriorityClass.P0))
+                for _ in range(7)
+            ]
+            for _ in range(7):
+                assert await asyncio.to_thread(all_p0_started.acquire, timeout=5.0) is True
+            # Also occupy the 8th slot with P2 so pool is 8/8 full
+            p2_started = threading.Event()
+            p2_task = asyncio.create_task(
+                arb_timeout.run(
+                    lambda: (p2_started.set(), block_all.wait(timeout=10.0)),
+                    priority_class=PriorityClass.P2,
+                )
             )
-        )
-        await asyncio.to_thread(p2_started.wait, 2.0)
-        with pytest.raises(ExecutorOverloadError):
-            await arbiter.run(
-                lambda: "x", priority_class=PriorityClass.P1
-            ) if False else await arb_timeout.run(lambda: "x", priority_class=PriorityClass.P1)
+            assert await asyncio.to_thread(p2_started.wait, 5.0) is True
+            with pytest.raises(ExecutorOverloadError):
+                await arb_timeout.run(lambda: "x", priority_class=PriorityClass.P1)
 
-        # 5. Tracked worker shutdown returns DRAIN_TIMEOUT_ACTIVE_WORKERS while workers stay stuck
-        drain_timeout_res = await arb_timeout.shutdown(timeout_sec=0.05)
-        assert drain_timeout_res.status == "DRAIN_TIMEOUT_ACTIVE_WORKERS"
-        assert len(drain_timeout_res.remaining_workers) == 8
-        assert arb_timeout.active_worker_count == 8
-        # New admissions rejected while draining
-        with pytest.raises(ExecutorOverloadError):
-            await arb_timeout.run(lambda: "nope", priority_class=PriorityClass.P0)
+            # 5. Tracked worker shutdown returns DRAIN_TIMEOUT_ACTIVE_WORKERS
+            # while workers stay stuck.
+            drain_timeout_res = await arb_timeout.shutdown(timeout_sec=0.05)
+            assert drain_timeout_res.status == "DRAIN_TIMEOUT_ACTIVE_WORKERS"
+            assert len(drain_timeout_res.remaining_workers) == 8
+            assert arb_timeout.active_worker_count == 8
+            # New admissions rejected while draining
+            with pytest.raises(ExecutorOverloadError):
+                await arb_timeout.run(lambda: "nope", priority_class=PriorityClass.P0)
 
-        block_all.set()
-        await asyncio.gather(*stuck_tasks, p2_task)
-        clean_res = await arb_timeout.shutdown(timeout_sec=1.0)
-        assert clean_res.status == "QUIESCED_CLEAN"
-        assert clean_res.remaining_workers == ()
-        await arbiter.shutdown(timeout_sec=1.0)
-        await arb_anti.shutdown(timeout_sec=1.0)
+            block_all.set()
+            await asyncio.gather(*stuck_tasks, p2_task)
+            clean_res = await arb_timeout.shutdown(timeout_sec=5.0)
+            assert clean_res.status == "QUIESCED_CLEAN"
+            assert clean_res.remaining_workers == ()
+        finally:
+            block_all.set()
+            pending_to = [*stuck_tasks]
+            if p2_task is not None:
+                pending_to.append(p2_task)
+            if pending_to:
+                await asyncio.gather(*pending_to, return_exceptions=True)
+            await arb_timeout.shutdown(timeout_sec=5.0)
+            await arbiter.shutdown(timeout_sec=5.0)
+            await arb_anti.shutdown(timeout_sec=5.0)
 
     asyncio.run(_run())
 

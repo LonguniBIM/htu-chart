@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -227,10 +228,12 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
             await live_feed.start()
             await live_feed.on_auth_connected()
 
-            for _ in range(100):
+            deadline_live = time.monotonic() + 15.0
+            while time.monotonic() < deadline_live:
                 if live_feed.feed_state == "LIVE":
                     break
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+            assert live_feed.feed_state == "LIVE"
 
             assert set(live_feed.active_contracts) == {
                 "CON.F.US.MES.Z26",
@@ -265,13 +268,15 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
             contract_state["fail_mgc"] = False
             await auth.login("alice", "super-secret-api-key", live=True)
             await live_feed.on_auth_connected()
-            for _ in range(100):
+            deadline_rollover = time.monotonic() + 15.0
+            while time.monotonic() < deadline_rollover:
                 if (
                     live_feed.feed_state == "LIVE"
                     and "CON.F.US.MGC.H27" in live_feed.active_contracts
                 ):
                     break
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+            assert live_feed.feed_state == "LIVE"
 
             assert set(live_feed.active_contracts) == {
                 "CON.F.US.MES.H27",
@@ -961,10 +966,12 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
             )
             await live_feed.start()
             await live_feed.on_auth_connected()
-            for _ in range(100):
+            deadline_live = time.monotonic() + 15.0
+            while time.monotonic() < deadline_live:
                 if live_feed.feed_state == "LIVE":
                     break
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+            assert live_feed.feed_state == "LIVE"
 
             # While 15m bootstrap failed, scanner_ready MUST remain False.
             snap_fail = live_feed.get_status_snapshot()
@@ -1693,10 +1700,12 @@ async def test_wp3_on_auth_connected_mode_switch_races_stop_on_empty_and_jwt_rot
             )
             await auth.login("alice", "key-sim", live=False)
             await live_feed.on_auth_connected()
-            for _ in range(100):
+            deadline_live = time.monotonic() + 15.0
+            while time.monotonic() < deadline_live:
                 if live_feed.feed_state == "LIVE":
                     break
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+            assert live_feed.feed_state == "LIVE"
             assert live_feed.feed_state == "LIVE"
             assert hub.live_mode is False
 

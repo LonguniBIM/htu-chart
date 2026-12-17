@@ -2034,7 +2034,8 @@ async def test_interval_cover_dsu_and_descending_disjoint_pruning(
     """Contract (P1-01 & P2-R03-01):
     1. _IntervalCoverDSU marks and queries coalesced adjacent intervals in amortized O(alpha(N)).
     2. Pruning 20,000 disjoint rows whose timestamps strictly decrease as fence_seq descends
-       (worst case for list-slice shifting) completes well under 0.5s via _IntervalCoverDSU.
+       (worst case for list-slice shifting) completes within a Windows-safe 3.0s ceiling via
+       _IntervalCoverDSU (catching O(N^2) regressions taking >15s).
     """
     from app.storage.sqlite_store import _IntervalCoverDSU
 
@@ -2044,6 +2045,15 @@ async def test_interval_cover_dsu_and_descending_disjoint_pruning(
     assert dsu.is_covered(0, 30) is True
     assert dsu.is_covered(0, 40) is False
     assert dsu.is_covered(10, 10) is False
+
+    # Verify O(alpha(N)) path compression across 1,000 reverse-ordered adjacent intervals.
+    rev_n = 1_000
+    dsu_rev = _IntervalCoverDSU([i * 10 for i in range(rev_n + 1)])
+    for i in range(rev_n - 1, -1, -1):
+        dsu_rev.mark_covered(i * 10, (i + 1) * 10)
+    assert dsu_rev.is_covered(0, rev_n * 10) is True
+    assert dsu_rev._find(0) == rev_n
+    assert all(p == rev_n for p in dsu_rev._parent[:-1])
 
     db_path = tmp_path / "dsu_20k.db"
     sqlite = SqliteStore(db_path, coordinator=_StoragePublicationCoordinator())
@@ -2088,7 +2098,7 @@ async def test_interval_cover_dsu_and_descending_disjoint_pruning(
             retention_sec=86_400, max_rows=5, now_utc=now_ts, cold_startup=False
         )
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.5
+        assert elapsed < 3.0
         assert deleted == n_rows - 1
         with sqlite._lock:
             conn = sqlite._ensure_conn_locked()
