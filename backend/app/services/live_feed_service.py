@@ -9613,13 +9613,21 @@ class LiveFeedService:
             if repair_fence is None:
                 _release_once()
                 return False
+            fetch_end = (
+                max(span_e, min(eff_now, span_e + 4 * 3600))
+                if tf == "1d"
+                and has_open_session_in_range(
+                    span_s, span_e, root_symbol=c_state.root_symbol
+                )
+                else span_e
+            )
             page_res = await asyncio.wait_for(
                 self._rest.retrieve_bars_paginated(
                     contract_id=key.contract_id,
                     live=c_state.live_mode,
                     timeframe=tf,
                     start_ts=span_s,
-                    end_ts=span_e,
+                    end_ts=fetch_end,
                     include_partial_bar=False,
                     root_symbol=c_state.root_symbol,
                 ),
@@ -9635,7 +9643,7 @@ class LiveFeedService:
                 eff_now=eff_now,
                 eff_root=c_state.root_symbol,
                 interval_start=span_s,
-                interval_end=span_e,
+                interval_end=fetch_end,
                 normalize_historical_1d_midnight=(tf == "1d"),
             )
             closed_bars = [b for b in valid_bars if b.is_closed and span_s <= b.time < span_e]

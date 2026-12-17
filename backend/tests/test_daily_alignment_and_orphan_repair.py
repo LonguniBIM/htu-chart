@@ -1978,7 +1978,7 @@ def test_packet2c_historical_single_day_1d_empty_span_heals_via_neighbor_probe_a
             assert ok1 is True
             assert c_state.coverage_heal_seq == seq_before + 1
             assert rest_1d_calls == [
-                (gap1_s, gap1_e),
+                (gap1_s, gap1_e + 4 * 3600),
                 (gap1_s - 7 * 86400, min(t_now, gap1_e + 7 * 86400)),
             ]
             cov1 = await sqlite.get_coverage_intervals(key_1d)
@@ -2585,7 +2585,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert from_source_calls == [("1d", "1m", gap1_s, gap1_e)]
             assert rest_via_calls == [("1d", gap1_s, gap1_e)]
             assert all_rest_calls == [
-                ("1d", gap1_s, gap1_e),
+                ("1d", gap1_s, gap1_e + 4 * 3600),
                 ("1d", expected_probe_s, expected_probe_e),
             ]
             cov_1d = await sqlite.get_coverage_intervals(key_1d)
@@ -2880,7 +2880,10 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert still_corrupted_p1 is True
             # Maintenance break (day1_e, day2_s) heals COMPLETE; REST was queried for the
             # break and Day 2 (day2_s, day2_e), never Day 1 (day1_s, day1_e).
-            assert p_rest_calls == [("1d", day1_e, day2_s), ("1d", day2_s, day2_e)]
+            assert p_rest_calls == [
+                ("1d", day1_e, day2_s),
+                ("1d", day2_s, day2_e + 4 * 3600),
+            ]
             cov_p1 = await p_sqlite.get_coverage_intervals(p_key_1d)
             assert any(
                 r.status == "COMPLETE" and r.start_ts <= day1_s and r.end_ts >= day2_s
@@ -2925,7 +2928,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_contract_gen=p_c_state.generation,
             )
             assert still_corrupted_p2 is False
-            assert p_rest_calls == [("1d", day2_s, day2_e)]
+            assert p_rest_calls == [("1d", day2_s, day2_e + 4 * 3600)]
             cov_p2 = await p_sqlite.get_coverage_intervals(p_key_1d)
             assert not any(r.status == "CORRUPTED" for r in cov_p2)
             assert any(
@@ -3128,8 +3131,8 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_contract_gen=b_c_state.generation,
             )
             assert len(b_rest_calls) == 2
-            assert ("1d", mon_s, mon_e) not in b_rest_calls
-            assert ("1d", wed_s, wed_e) in b_rest_calls
+            assert ("1d", mon_s, mon_e + 4 * 3600) not in b_rest_calls
+            assert ("1d", wed_s, wed_e + 4 * 3600) in b_rest_calls
             assert ("1d", wed_s, wed_e) in b_c_state.abandoned_repair_cooldowns
 
             b_rest_calls.clear()
@@ -3140,9 +3143,9 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_contract_gen=b_c_state.generation,
             )
             assert len(b_rest_calls) == 2
-            assert ("1d", mon_s, mon_e) not in b_rest_calls
-            assert ("1d", wed_s, wed_e) not in b_rest_calls
-            assert ("1d", fri_s, fri_e) in b_rest_calls
+            assert ("1d", mon_s, mon_e + 4 * 3600) not in b_rest_calls
+            assert ("1d", wed_s, wed_e + 4 * 3600) not in b_rest_calls
+            assert ("1d", fri_s, fri_e + 4 * 3600) in b_rest_calls
             assert ("1d", fri_s, fri_e) in b_c_state.abandoned_repair_cooldowns
 
             b_rest_calls.clear()
@@ -3373,7 +3376,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_contract_gen=r05_c_state.generation,
             )
             assert ok_mid is False
-            assert r05_calls == [(mid_slice_s, mid_slice_e)]
+            assert r05_calls == [(mid_slice_s, mid_slice_e + 4 * 3600)]
             cov_r05_b = await r05_sqlite.get_coverage_intervals(r05_key_1d)
             assert any(
                 r.status == "CORRUPTED" and r.start_ts == mid_slice_s and r.end_ts == mid_slice_e
@@ -3498,7 +3501,10 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_contract_gen=f05_c_state.generation,
             )
             # Only closed break + Day 2 were queried via REST because Day 1 was COMPLETE!
-            assert f05_rest_calls == [(f_d1_e, f_d2_s), (f_d2_s, f_d2_e)]
+            assert f05_rest_calls == [
+                (f_d1_e, f_d2_s),
+                (f_d2_s, f_d2_e + 4 * 3600),
+            ]
             cov_f05 = await f05_sqlite.get_coverage_intervals(f05_key_1d)
             assert not any(r.status == "CORRUPTED" for r in cov_f05)
             assert any(
@@ -4056,7 +4062,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_gen=ab_svc._generation,
                 expected_contract_gen=ab_c_state.generation,
             )
-            assert ab_rest_calls == [(ab_b_s, ab_b_e)]
+            assert ab_rest_calls == [(ab_b_s, ab_b_e + 4 * 3600)]
             assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_a_s, ab_a_e)] == 1001.0
             assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_b_s, ab_b_e)] == 1120.0
             assert ("1d", ab_a_s, ab_b_e) not in ab_c_state.abandoned_repair_cooldowns
@@ -4070,7 +4076,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_gen=ab_svc._generation,
                 expected_contract_gen=ab_c_state.generation,
             )
-            assert ab_rest_calls == [(ab_a_s, ab_a_e)]
+            assert ab_rest_calls == [(ab_a_s, ab_a_e + 4 * 3600)]
             assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_a_s, ab_a_e)] == 1122.0
             assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_b_s, ab_b_e)] == 1120.0
     finally:
@@ -4211,3 +4217,238 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert c16_rest_tfs == ["1h"]
     finally:
         c16_sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_packet2e_1d_rest_end_pad_crosses_utc_midnight_for_single_day_span(
+    tmp_path: Path,
+) -> None:
+    """Contract: _repair_abandoned_span_via_rest pads 1d REST end_ts by +4h clamped to
+    max(span_e, min(eff_now, span_e + 4 * 3600)) so single-day CME Globex 1d spans ending
+    at 22:00Z EST / 21:00Z EDT cross UTC midnight (00:00Z) to retrieve TopstepX's 00:00Z
+    bar, while keeping closed_bars strictly within [span_s, span_e) and leaving non-1d
+    abandoned repairs unpadded at exact span_e.
+
+    Defect caught: Querying TopstepX 1d REST with unpadded end_ts=22:00Z returns 0 bars
+    (provider_gap=True) because TopstepX indexes 1d bars at 00:00Z UTC midnight.
+    """
+    settings = Settings(data_dir=tmp_path / "p2e" / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "p2e" / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+    key_1m = StorageDatasetKey("topstepx", False, CID_MYM, "1m")
+
+    try:
+        span_s = _utc_ts(2026, 12, 6, 23, 0)  # Dec 6 18:00 ET
+        span_e = _utc_ts(2026, 12, 7, 22, 0)  # Dec 7 17:00 ET
+        dec7_mid = _utc_ts(2026, 12, 7, 0, 0)
+        dec8_mid = _utc_ts(2026, 12, 8, 0, 0)
+        eff_now_hist = _utc_ts(2026, 12, 16, 15, 0)
+
+        await sqlite.commit_quarantine_rule_a(
+            key_1d, span_s, span_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        recent_s = _utc_ts(2026, 12, 7, 23, 0)
+        recent_e = _utc_ts(2026, 12, 8, 22, 0)
+        eff_now_recent = _utc_ts(2026, 12, 8, 23, 30)  # < recent_e + 4h
+        await sqlite.commit_quarantine_rule_a(
+            key_1d, recent_s, recent_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        m1_s = _utc_ts(2026, 12, 7, 14, 30)
+        m1_e = _utc_ts(2026, 12, 7, 14, 35)
+        f_1m = await sqlite.begin_paired_repair(key_1m, m1_s, m1_e)
+        assert f_1m is not None
+        assert await sqlite.abort_abandoned_paired_repair(key_1m, f_1m) is True
+
+        rest_calls: list[tuple[str, int, int]] = []
+        include_extra_next_day = False
+
+        class _UtcMidnightRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                rest_calls.append((tf, s_ts, e_ts))
+                if tf == "1d":
+                    if s_ts == span_s and e_ts >= dec8_mid:
+                        bars = [_wire_bar(dec7_mid, 51291.0, 51400.0, 50809.0, 50876.0, 1168.0)]
+                        if include_extra_next_day:
+                            bars.append(
+                                _wire_bar(dec8_mid, 51000.0, 51100.0, 50900.0, 51050.0, 500.0)
+                            )
+                        return PaginatedBarsResult(
+                            raw_bars=bars,
+                            pages_fetched=1,
+                            truncated=False,
+                            provider_gap=False,
+                            earliest_bar_time=None,
+                            latest_bar_time=None,
+                        )
+                    return PaginatedBarsResult(
+                        raw_bars=[],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=has_open_session_in_range(s_ts, e_ts, root_symbol="MYM"),
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                return PaginatedBarsResult(
+                    raw_bars=[
+                        _wire_bar(ts, 51000.0, 51010.0, 50990.0, 51005.0, 5.0)
+                        for ts in range(s_ts, e_ts, 60)
+                    ],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        hub = _StubHub([CID_MYM], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-packet2e")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _UtcMidnightRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: eff_now_hist,
+            )
+            await svc.set_active_contracts([CID_MYM], live_mode=False)
+            c_state = svc._contracts[CID_MYM]
+
+            # 1) Historical single-day 1d span heals COMPLETE using +4h padded end_ts.
+            healed = await svc._repair_abandoned_span_via_rest(
+                c_state=c_state,
+                key=key_1d,
+                tf="1d",
+                span_s=span_s,
+                span_e=span_e,
+                eff_now=eff_now_hist,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert healed is True
+            assert rest_calls == [("1d", span_s, span_e + 4 * 3600)]
+            cov_1d = await sqlite.get_coverage_intervals(key_1d)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts == span_s and r.end_ts == span_e
+                for r in cov_1d
+            )
+            assert not any(
+                r.status == "CORRUPTED" and r.start_ts == span_s and r.end_ts == span_e
+                for r in cov_1d
+            )
+            bars_1d = await parquet.read_bars(
+                key_1d, start_ts=span_s, end_ts=span_e - 1, include_provisional=False
+            )
+            assert len(bars_1d) == 1
+            assert bars_1d[0].time == span_s
+            assert bars_1d[0].is_closed is True
+            assert (
+                bars_1d[0].open,
+                bars_1d[0].high,
+                bars_1d[0].low,
+                bars_1d[0].close,
+                bars_1d[0].volume,
+            ) == (51291.0, 51400.0, 50809.0, 50876.0, 1168.0)
+
+            # 1b) If REST also returns the adjacent day's 00:00Z bar inside [span_s, fetch_end],
+            # _validate_rest_bars accepts it via interval_end=fetch_end while closed_bars keeps
+            # Parquet strictly scoped to [span_s, span_e).
+            await sqlite.commit_quarantine_rule_a(
+                key_1d, span_s, span_e, quarantined_count=1, repair_reason="quarantine"
+            )
+            rest_calls.clear()
+            include_extra_next_day = True
+            healed_extra = await svc._repair_abandoned_span_via_rest(
+                c_state=c_state,
+                key=key_1d,
+                tf="1d",
+                span_s=span_s,
+                span_e=span_e,
+                eff_now=eff_now_hist,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert healed_extra is True
+            all_bars_1d = await parquet.read_bars(
+                key_1d, start_ts=span_s, end_ts=span_e + 4 * 3600, include_provisional=False
+            )
+            assert [b.time for b in all_bars_1d] == [span_s]
+
+            # 2) Recent 1d span clamps end_ts to max(span_e, min(eff_now, span_e + 4 * 3600)).
+            rest_calls.clear()
+            await svc._repair_abandoned_span_via_rest(
+                c_state=c_state,
+                key=key_1d,
+                tf="1d",
+                span_s=recent_s,
+                span_e=recent_e,
+                eff_now=eff_now_recent,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert rest_calls[0] == ("1d", recent_s, eff_now_recent)
+
+            # Also verify floor at span_e if eff_now < span_e.
+            rest_calls.clear()
+            await svc._repair_abandoned_span_via_rest(
+                c_state=c_state,
+                key=key_1d,
+                tf="1d",
+                span_s=recent_s,
+                span_e=recent_e,
+                eff_now=recent_e - 600,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert rest_calls[0] == ("1d", recent_s, recent_e)
+
+            # 3) Pure closed maintenance break (22:00Z..23:00Z) on 1d stays unpadded (span_e).
+            brk_s = _utc_ts(2026, 12, 7, 22, 0)
+            brk_e = _utc_ts(2026, 12, 7, 23, 0)
+            await sqlite.commit_quarantine_rule_a(
+                key_1d, brk_s, brk_e, quarantined_count=1, repair_reason="quarantine"
+            )
+            rest_calls.clear()
+            healed_brk = await svc._repair_abandoned_span_via_rest(
+                c_state=c_state,
+                key=key_1d,
+                tf="1d",
+                span_s=brk_s,
+                span_e=brk_e,
+                eff_now=eff_now_hist,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert healed_brk is True
+            assert rest_calls == [("1d", brk_s, brk_e)]
+
+            # 4) Non-1d (1m) abandoned repair uses exact span_e (zero padding).
+            rest_calls.clear()
+            healed_1m = await svc._repair_abandoned_span_via_rest(
+                c_state=c_state,
+                key=key_1m,
+                tf="1m",
+                span_s=m1_s,
+                span_e=m1_e,
+                eff_now=eff_now_hist,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert healed_1m is True
+            assert rest_calls == [("1m", m1_s, m1_e)]
+    finally:
+        sqlite.close()
