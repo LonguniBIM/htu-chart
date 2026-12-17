@@ -87,11 +87,17 @@ LOCAL_CONSERVATIVE_PRECEDENCE: tuple[str, ...] = (
 )
 FINDING_LAYER_PRECEDENCE: tuple[str, ...] = (
     "layer:harness",
+    "layer:config",
     "layer:ws",
     "layer:storage",
+    "layer:services",
+    "layer:api",
     "layer:engine",
+    "layer:models",
     "layer:frontend",
     "layer:research",
+    "layer:backend",
+    "layer:tests",
     "layer:other",
 )
 
@@ -1490,6 +1496,153 @@ def validate_real_projected_payload_schema(payload_text: str) -> tuple[bool, str
     return (True, None)
 
 
+def _infer_repo_root_from_ledger_path(ledger_path: Path) -> Path:
+    resolved = ledger_path.resolve(strict=False)
+    for parent in resolved.parents:
+        if parent.name == "runs" and parent.parent.name == "harness":
+            return parent.parent.parent
+    return Path(__file__).resolve().parents[2]
+
+
+def _read_json_dict_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def bootstrap_missing_g4_ledger_if_applicable(
+    *,
+    review_path: Path,
+    ledger_path: Path,
+    tracker_path: Path,
+    readiness_path: Path,
+    repo_root: Path,
+) -> bool:
+    """Atomically bootstrap a missing G4 ledger for a finalized CHANGES_REQUESTED retry attempt."""
+    if ledger_path.exists() or ledger_path.is_symlink():
+        return False
+
+    resolved_root = repo_root.resolve()
+    runs_root = (resolved_root / "harness" / "runs").resolve(strict=False)
+    resolved_ledger = ledger_path.resolve(strict=False)
+    if (
+        resolved_ledger.name != "ledger.json"
+        or resolved_ledger == runs_root
+        or not resolved_ledger.is_relative_to(runs_root)
+    ):
+        return False
+
+    review_data = _read_json_dict_safe(review_path)
+    tracker_data = _read_json_dict_safe(tracker_path)
+    readiness_data = _read_json_dict_safe(readiness_path)
+    if review_data is None or tracker_data is None or readiness_data is None:
+        return False
+
+    if is_usage_mismatch_blocked_report(review_data):
+        return False
+    if str(review_data.get("review_gate_status", "")).strip() != "CHANGES_REQUESTED":
+        return False
+    blocking_count = review_data.get("blocking_open_count")
+    if type(blocking_count) is not int or blocking_count <= 0:
+        return False
+    revision_sha = str(review_data.get("revision_sha") or review_data.get("candidate_sha") or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", revision_sha):
+        return False
+
+    if str(readiness_data.get("status", "")).strip() != "VALID":
+        return False
+    root_task_id = str(readiness_data.get("root_task_id") or "").strip()
+    task_id = str(readiness_data.get("task_id") or "").strip()
+    pver = readiness_data.get("packet_version")
+    base_sha = str(readiness_data.get("base_sha") or "").strip()
+    budget_usd = readiness_data.get("budget_usd")
+    if (
+        not root_task_id
+        or not task_id
+        or type(pver) is not int
+        or pver < 1
+        or not re.fullmatch(r"[0-9a-fA-F]{7,40}", base_sha)
+        or not sg._is_finite_number(budget_usd)
+        or float(budget_usd) <= 0.0
+    ):
+        return False
+    try:
+        task_runner._validate_safe_task_id(root_task_id, "root_task_id")
+        task_runner._validate_safe_task_id(task_id, "task_id")
+    except ValueError:
+        return False
+
+    canonical_out_dir = review_path.parent.resolve()
+    tracker_entry = _lookup_tracker_attempt(tracker_data, canonical_out_dir)
+    tracked_match = False
+    if tracker_entry is not None:
+        tracked_match = str(tracker_entry.get("candidate_sha", "")).strip() == revision_sha
+    else:
+        for bucket_key in ("completed_attempts", "attempts"):
+            bucket = tracker_data.get(bucket_key)
+            if isinstance(bucket, dict):
+                for ent in bucket.values():
+                    if isinstance(ent, dict) and str(ent.get("candidate_sha", "")).strip() == revision_sha:
+                        tracked_match = True
+                        break
+            if tracked_match:
+                break
+    if not tracked_match:
+        return False
+
+    rounds_candidates: list[int] = []
+    for k in ("g4_rounds_total", "total_rounds"):
+        val = tracker_data.get(k)
+        if type(val) is int and val >= 0:
+            rounds_candidates.append(val)
+    comp_map = tracker_data.get("completed_attempts")
+    if isinstance(comp_map, dict):
+        rounds_candidates.append(len(comp_map))
+    att_map = tracker_data.get("attempts")
+    if isinstance(att_map, dict):
+        rounds_candidates.append(len(att_map))
+    rounds_from_tracker = max(rounds_candidates) if rounds_candidates else 0
+    seeded_rounds = max(1, rounds_from_tracker)
+
+    task_runner.init_or_load_ledger(
+        resolved_ledger,
+        root_task_id=root_task_id,
+        task_id=task_id,
+        packet_version=pver,
+        base_sha=base_sha,
+        budget_usd=float(budget_usd),
+        repo_root=resolved_root,
+    )
+    with task_runner._ledger_lock(resolved_ledger):
+        ledger = task_runner.load_ledger(
+            resolved_ledger,
+            expected_root_task_id=root_task_id,
+            repo_root=resolved_root,
+        )
+        ledger["state"] = "ACTIVE_PEER_G1"
+        ledger["candidate_sha"] = revision_sha
+        ledger["last_g4_candidate_sha"] = revision_sha
+        ledger["last_g4_status"] = "CHANGES_REQUESTED"
+        ledger["g4_rounds_in_packet"] = seeded_rounds
+        ledger["g4_rounds_total"] = seeded_rounds
+        task_runner._append_event(
+            ledger,
+            "G4_CHANGES_REQUESTED_BOOTSTRAP",
+            {
+                "revision_sha": revision_sha,
+                "task_id": task_id,
+                "packet_version": pver,
+                "review_path": review_path.resolve().as_posix(),
+            },
+        )
+        task_runner.save_ledger(resolved_ledger, ledger)
+    return True
+
+
 def record_decision(
     *,
     review_path: Path,
@@ -1498,8 +1651,23 @@ def record_decision(
     readiness_path: Path,
     coordinator_decisions: dict[str, Any],
     clock: Callable[[], float] | None = None,
+    auto_bootstrap_ledger: bool = False,
+    repo_root: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Atomically write-once publish `<canonical_out_dir>/g4_triage_decision.json` via `os.link`."""
+    if auto_bootstrap_ledger:
+        eff_repo_root = (
+            repo_root.resolve()
+            if repo_root is not None
+            else _infer_repo_root_from_ledger_path(ledger_path)
+        )
+        bootstrap_missing_g4_ledger_if_applicable(
+            review_path=review_path,
+            ledger_path=ledger_path,
+            tracker_path=tracker_path,
+            readiness_path=readiness_path,
+            repo_root=eff_repo_root,
+        )
     ctx = validate_real_attempt_provenance(
         review_path=review_path,
         ledger_path=ledger_path,
@@ -1549,6 +1717,9 @@ def record_decision(
     if not won:
         raise FileExistsError(f"g4_triage_decision.json already exists (write-once): {decision_path}")
     return decision_path, record
+
+
+record_g4_triage_decision = record_decision
 
 
 # ---------------------------------------------------------------------------
@@ -3762,11 +3933,17 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
 
     p_rec = sub.add_parser("record-decision", help="Write-once commit g4_triage_decision.json.")
+    p_rec.add_argument("--repo-root", dest="rec_repo_root", default=None)
     p_rec.add_argument("--review-json", required=True)
     p_rec.add_argument("--ledger-json", required=True)
     p_rec.add_argument("--tracker-json", required=True)
     p_rec.add_argument("--readiness-json", required=True)
     p_rec.add_argument("--decisions-json", required=True)
+    p_rec.add_argument(
+        "--no-auto-bootstrap-ledger",
+        action="store_true",
+        help="Disable automatic bootstrap of missing ledger.json on finalized CHANGES_REQUESTED attempts.",
+    )
 
     p_obs = sub.add_parser("observe", help="Run detached Phase 1 G4.5 shadow observer.")
     p_obs.add_argument("--repo-root", default=".")
@@ -3831,12 +4008,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "record-decision":
         decisions_raw = json.loads(Path(args.decisions_json).read_text(encoding="utf-8"))
+        rec_repo_root = Path(args.rec_repo_root or args.repo_root).resolve()
         out_path, rec = record_decision(
             review_path=Path(args.review_json),
             ledger_path=Path(args.ledger_json),
             tracker_path=Path(args.tracker_json),
             readiness_path=Path(args.readiness_json),
             coordinator_decisions=decisions_raw,
+            auto_bootstrap_ledger=not args.no_auto_bootstrap_ledger,
+            repo_root=rec_repo_root,
         )
         print(
             json.dumps(

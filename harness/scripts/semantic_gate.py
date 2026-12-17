@@ -205,18 +205,32 @@ def map_paths_to_layer_tags(paths: list[str]) -> list[str]:
         norm = str(raw).replace("\\", "/").strip().lower()
         if not norm:
             continue
+        path_tags: set[str] = set()
         if "engine/" in norm or norm.startswith("backend/app/engine") or norm.startswith("backend/engine"):
-            tags.add("layer:engine")
+            path_tags.add("layer:engine")
         if "storage/" in norm or "parquet" in norm or "duckdb" in norm or "sqlite" in norm:
-            tags.add("layer:storage")
+            path_tags.add("layer:storage")
         if "/ws/" in norm or "ws_" in norm or "websocket" in norm or "signalr" in norm or "topstep/" in norm:
-            tags.add("layer:ws")
+            path_tags.add("layer:ws")
         if norm.startswith("frontend/") or "/frontend/" in norm:
-            tags.add("layer:frontend")
+            path_tags.add("layer:frontend")
         if norm.startswith("research/") or "/research/" in norm:
-            tags.add("layer:research")
+            path_tags.add("layer:research")
         if norm.startswith("harness/") or norm.startswith(".agents/"):
-            tags.add("layer:harness")
+            path_tags.add("layer:harness")
+        if norm in {"backend/app/config.py", "backend/app/main.py"} or "/config.py" in norm:
+            path_tags.add("layer:config")
+        if norm.startswith("backend/app/api/") or norm == "backend/app/api" or "routes_" in norm:
+            path_tags.add("layer:api")
+        if norm.startswith("backend/app/services/") or norm == "backend/app/services":
+            path_tags.add("layer:services")
+        if norm.startswith("backend/app/models/") or norm == "backend/app/models":
+            path_tags.add("layer:models")
+        if norm.startswith("backend/tests/") or norm == "backend/tests" or "/tests/" in norm:
+            path_tags.add("layer:tests")
+        if not path_tags and (norm.startswith("backend/") or "/backend/" in norm):
+            path_tags.add("layer:backend")
+        tags.update(path_tags)
     return sorted(tags)
 
 
@@ -1082,12 +1096,14 @@ def append_telemetry_loss(
         "loss_reason": loss_reason,
     }
     loss_path = state_dir / "telemetry-loss.jsonl"
+    loss_lock = state_dir / "telemetry-loss.jsonl.lock"
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        with loss_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        with _file_lock(loss_lock):
+            with loss_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
         return (True, None)
     except OSError as exc:
         warning = json.dumps(
@@ -2194,6 +2210,14 @@ def run_semantic_gate(
                     disk_packet_bytes.decode("utf-8"), readiness_data
                 )
             except (UnicodeDecodeError, PacketProjectionError):
+                _record_loss(
+                    loss_reason="packet_projection_rejected",
+                    r_root=root_task_id,
+                    r_task=task_id,
+                    r_ver=packet_version,
+                    r_ready_sha=readiness_sha256,
+                    r_pol_sha=policy_sha256,
+                )
                 identity = build_identity(
                     root_task_id=root_task_id,
                     task_id=task_id,
@@ -2221,7 +2245,13 @@ def run_semantic_gate(
                     error_detail=None,
                     evaluated_at_utc=utc_now_iso(clock()),
                 )
-                return GateExecutionResult(artifact=art, artifact_path=None)
+                return GateExecutionResult(
+                    artifact=art,
+                    artifact_path=None,
+                    loss_sink_unverified=loss_sink_unverified,
+                    telemetry_loss_recorded=telemetry_loss_recorded,
+                    stderr_warnings=tuple(warnings),
+                )
 
             manifest_sha256 = None
             synthetic_case_id = None
@@ -2875,7 +2905,7 @@ def _extract_packet_and_readiness_from_brief(
         if not isinstance(data, dict):
             continue
         if data.get("packet_sha256") == packet_sha:
-            if data.get("status") == "READY" and best_ready_match is None:
+            if data.get("status") in {"VALID", "READY"} and best_ready_match is None:
                 best_ready_match = cand
                 break
             if best_sha_match is None:

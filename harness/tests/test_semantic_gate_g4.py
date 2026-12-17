@@ -2184,3 +2184,254 @@ def test_g4_post_tool_use_hook_cli_always_outputs_empty_json_and_zero_exit(
     assert rc == 0
     assert capsys.readouterr().out.strip() == "{}"
 
+
+def test_g4_backend_layer_tags_schema_parity() -> None:
+    """Contract: G4.5 projection and strict schema validator accept all new backend layer tags."""
+    samples = [
+        ("backend/app/config.py", "layer:config"),
+        ("backend/app/main.py", "layer:config"),
+        ("backend/app/api/routes_agent.py", "layer:api"),
+        ("backend/app/services/live_feed_service.py", "layer:services"),
+        ("backend/app/models/bars.py", "layer:models"),
+        ("backend/tests/test_security_f01.py", "layer:tests"),
+        ("backend/main.py", "layer:backend"),
+    ]
+    for path_str, expected_tag in samples:
+        projected, _sha, struct = sg4.project_g4_finding(
+            finding={
+                "id": "F-BACKEND",
+                "file": path_str,
+                "severity": "medium",
+                "category": "correctness",
+                "reproduction_result": {"verified": True},
+                "detected_by": ["pass1"],
+            },
+            readiness_data={
+                "owned_paths": [path_str],
+                "denied_paths": ["frontend/**"],
+            },
+            ledger_counters={"g4_rounds_in_packet": 1, "failed_candidates_in_packet": 0},
+        )
+        assert struct["finding_layer_tag"] == expected_tag
+        assert struct["packet_layer_tags"] == [expected_tag]
+        ok, reason = sg4.validate_real_projected_payload_schema(projected)
+        assert ok is True and reason is None
+
+    # Unknown non-allowlist layer tags MUST still fail closed
+    bad_payload = (
+        "<g4_finding_data>\n"
+        + json.dumps(
+            {
+                "category": "correctness",
+                "detected_by_passes": 1,
+                "failed_candidates_in_packet": 0,
+                "file_in_denied_paths": False,
+                "file_in_owned_paths": True,
+                "finding_layer_tag": "layer:bogus",
+                "g4_rounds_in_packet": 1,
+                "packet_layer_tags": ["layer:bogus"],
+                "reproduction_verified": True,
+                "scope_freeze_applied": False,
+                "severity": "medium",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n</g4_finding_data>"
+    )
+    ok_bad, reason_bad = sg4.validate_real_projected_payload_schema(bad_payload)
+    assert not ok_bad and reason_bad == "payload_invalid_finding_layer_tag"
+
+
+def _build_retry_bootstrap_fixture(
+    tmp_path: Path,
+    *,
+    root_task_id: str = "followup-f1",
+    task_id: str = "followup-f1-r2",
+    packet_version: int = 1,
+) -> dict[str, Any]:
+    run_v1 = tmp_path / "harness" / "runs" / task_id / f"v{packet_version}"
+    run_v1.mkdir(parents=True, exist_ok=True)
+    packet_path = run_v1 / "packet.md"
+    packet_path.write_text(
+        f"# Task Packet: `{task_id}`\n"
+        f"- **Root Task ID**: `{root_task_id}`\n"
+        f"- **Task ID**: `{task_id}`\n"
+        f"- **Packet Version**: `{packet_version}`\n\n"
+        "## Objective\nFix config validation.\n",
+        encoding="utf-8",
+    )
+    packet_sha = sg.sha256_file(packet_path)
+    exact_epoch = task_runner.extract_packet_epoch(packet_path)
+    assert exact_epoch is not None
+
+    revision_sha = "b" * 40
+    base_sha = "c" * 40
+    readiness_path = _write_json(
+        run_v1 / "readiness.json",
+        {
+            "schema_version": 1,
+            "status": "VALID",
+            "root_task_id": root_task_id,
+            "task_id": task_id,
+            "packet_version": packet_version,
+            "base_sha": base_sha,
+            "budget_usd": 6.0,
+            "packet_path": str(packet_path),
+            "packet_sha256": packet_sha,
+            "owned_paths": [{"path": "backend/app/config.py", "mode": "modify"}],
+            "denied_paths": ["frontend/**"],
+        },
+    )
+
+    out_dir = tmp_path / "harness" / "runs" / task_id / "attempts" / "att-001"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    review_path = _write_json(
+        out_dir / "consolidated-review.json",
+        {
+            "review_gate_status": "CHANGES_REQUESTED",
+            "blocking_open_count": 1,
+            "revision_sha": revision_sha,
+            "scope_freeze_applied": True,
+            "consolidated_findings": [
+                {
+                    "id": "F-01",
+                    "source_ids": ["P1-F1"],
+                    "file": "backend/app/config.py",
+                    "severity": "high",
+                    "category": "correctness",
+                    "reproduction_result": {"verified": True},
+                    "detected_by": ["pass1"],
+                    "blocking": True,
+                    "status": "OPEN",
+                }
+            ],
+        },
+    )
+    tracker_path = _write_json(
+        tmp_path / "harness" / "runs" / root_task_id / "g4-tracker.json",
+        {
+            "completed_attempts": {
+                out_dir.resolve().as_posix(): {
+                    "candidate_sha": revision_sha,
+                    "status": "CHANGES_REQUESTED",
+                    "packet_epoch": exact_epoch,
+                }
+            }
+        },
+    )
+    ledger_path = tmp_path / "harness" / "runs" / root_task_id / "ledger.json"
+    decisions_path = _write_json(out_dir / "decisions.json", {"F-01": "FIX_IN_PEER"})
+    return {
+        "repo_root": tmp_path,
+        "out_dir": out_dir,
+        "review_path": review_path,
+        "ledger_path": ledger_path,
+        "tracker_path": tracker_path,
+        "readiness_path": readiness_path,
+        "decisions_path": decisions_path,
+        "revision_sha": revision_sha,
+    }
+
+
+def test_g4_record_decision_auto_bootstrap_missing_ledger(tmp_path: Path) -> None:
+    """Contract: record-decision CLI bootstraps missing ledger.json when review/tracker/readiness are valid."""
+    fx = _build_retry_bootstrap_fixture(tmp_path)
+    ledger_path: Path = fx["ledger_path"]
+    assert not ledger_path.exists()
+
+    rc = sg4.main(
+        [
+            "--repo-root",
+            str(fx["repo_root"]),
+            "record-decision",
+            "--review-json",
+            str(fx["review_path"]),
+            "--ledger-json",
+            str(ledger_path),
+            "--tracker-json",
+            str(fx["tracker_path"]),
+            "--readiness-json",
+            str(fx["readiness_path"]),
+            "--decisions-json",
+            str(fx["decisions_path"]),
+        ]
+    )
+    assert rc == 0
+    assert ledger_path.is_file()
+    led = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert led["state"] == "ACTIVE_PEER_G1"
+    assert led["candidate_sha"] == fx["revision_sha"]
+    assert led["last_g4_candidate_sha"] == fx["revision_sha"]
+    assert led["last_g4_status"] == "CHANGES_REQUESTED"
+    assert led["g4_rounds_in_packet"] >= 1
+    assert led["g4_rounds_total"] >= 1
+    assert any(ev.get("kind") == "G4_CHANGES_REQUESTED_BOOTSTRAP" for ev in led.get("events", []))
+
+    dec_path = fx["out_dir"] / "g4_triage_decision.json"
+    assert dec_path.is_file()
+    dec = json.loads(dec_path.read_text(encoding="utf-8"))
+    assert dec["coordinator_decisions"] == {"F-01": "FIX_IN_PEER"}
+
+
+def test_g4_record_decision_no_bootstrap_fails_closed(tmp_path: Path) -> None:
+    """Contract: --no-auto-bootstrap-ledger and existing corrupt ledger fail closed with SKIPPED_INVALID_LEDGER."""
+    fx_disabled = _build_retry_bootstrap_fixture(tmp_path / "disabled")
+    with pytest.raises(sg4.G4ProvenanceError) as exc_info:
+        sg4.main(
+            [
+                "--repo-root",
+                str(fx_disabled["repo_root"]),
+                "record-decision",
+                "--no-auto-bootstrap-ledger",
+                "--review-json",
+                str(fx_disabled["review_path"]),
+                "--ledger-json",
+                str(fx_disabled["ledger_path"]),
+                "--tracker-json",
+                str(fx_disabled["tracker_path"]),
+                "--readiness-json",
+                str(fx_disabled["readiness_path"]),
+                "--decisions-json",
+                str(fx_disabled["decisions_path"]),
+            ]
+        )
+    assert exc_info.value.code == "SKIPPED_INVALID_LEDGER"
+    assert not fx_disabled["ledger_path"].exists()
+
+    # Corrupt existing ledger MUST NEVER be overwritten even with auto_bootstrap_ledger=True
+    fx_corrupt = _build_retry_bootstrap_fixture(tmp_path / "corrupt")
+    fx_corrupt["ledger_path"].parent.mkdir(parents=True, exist_ok=True)
+    fx_corrupt["ledger_path"].write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(sg4.G4ProvenanceError) as exc_corrupt:
+        sg4.record_g4_triage_decision(
+            review_path=fx_corrupt["review_path"],
+            ledger_path=fx_corrupt["ledger_path"],
+            tracker_path=fx_corrupt["tracker_path"],
+            readiness_path=fx_corrupt["readiness_path"],
+            coordinator_decisions={"F-01": "FIX_IN_PEER"},
+            auto_bootstrap_ledger=True,
+            repo_root=fx_corrupt["repo_root"],
+        )
+    assert exc_corrupt.value.code == "SKIPPED_INVALID_LEDGER"
+    assert fx_corrupt["ledger_path"].read_text(encoding="utf-8") == "{corrupt-json"
+
+    # Non-CHANGES_REQUESTED review must not bootstrap ledger
+    fx_passed = _build_retry_bootstrap_fixture(tmp_path / "passed")
+    rev_obj = json.loads(fx_passed["review_path"].read_text(encoding="utf-8"))
+    rev_obj["review_gate_status"] = "PASSED"
+    _write_json(fx_passed["review_path"], rev_obj)
+    assert (
+        sg4.bootstrap_missing_g4_ledger_if_applicable(
+            review_path=fx_passed["review_path"],
+            ledger_path=fx_passed["ledger_path"],
+            tracker_path=fx_passed["tracker_path"],
+            readiness_path=fx_passed["readiness_path"],
+            repo_root=fx_passed["repo_root"],
+        )
+        is False
+    )
+    assert not fx_passed["ledger_path"].exists()
+
+
+

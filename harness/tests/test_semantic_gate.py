@@ -1749,7 +1749,7 @@ def test_step3_project_packet_for_gate_allowlist_and_fail_closed_redaction() -> 
     projected, digest = sg.project_packet_for_gate(clean_packet, readiness)
     assert len(digest) == 64
     assert projected.startswith("<packet_data>\n")
-    assert "abstract_layer_tags: [layer:engine]" in projected
+    assert "abstract_layer_tags: [layer:engine, layer:tests]" in projected
     assert "SECRET_CODE_SNIPPET" not in projected
     assert "dump.log" not in projected
     assert "backend/app/engine/formatting.py" not in projected
@@ -2013,5 +2013,174 @@ def test_post_tool_use_hook_cli_always_outputs_empty_json_and_zero_exit(
     rc = sg.main(["--repo-root", str(tmp_path), "--post-tool-use-hook"])
     assert rc == 0
     assert capsys.readouterr().out.strip() == "{}"
+
+
+def test_backend_config_layer_tags_project_cleanly() -> None:
+    """Contract: backend layers project to allowlist tags; unknown non-layer paths stay empty."""
+    assert sg.map_paths_to_layer_tags(["backend/app/config.py"]) == ["layer:config"]
+    assert sg.map_paths_to_layer_tags(["backend/app/main.py"]) == ["layer:config"]
+    assert sg.map_paths_to_layer_tags(["sub/config.py"]) == ["layer:config"]
+    assert sg.map_paths_to_layer_tags(["backend/app/api/routes_agent.py"]) == ["layer:api"]
+    assert sg.map_paths_to_layer_tags(["sub/routes_health.py"]) == ["layer:api"]
+    assert sg.map_paths_to_layer_tags(["backend/app/services/live_feed_service.py"]) == ["layer:services"]
+    assert sg.map_paths_to_layer_tags(["backend/app/models/bars.py"]) == ["layer:models"]
+    assert sg.map_paths_to_layer_tags(["backend/tests/test_security_f01.py"]) == ["layer:tests"]
+    assert sg.map_paths_to_layer_tags(["pkg/tests/test_helper.py"]) == ["layer:tests"]
+    assert sg.map_paths_to_layer_tags(["backend/main.py"]) == ["layer:backend"]
+    assert sg.map_paths_to_layer_tags(["docs/notes.md", "README.md", ""]) == []
+
+    pkt = (
+        "## Objective\n"
+        "Harden loopback config binding defaults.\n\n"
+        "## Acceptance Criteria\n"
+        "F01 config test passes for loopback and tailscale hosts.\n"
+    )
+    readiness = {
+        "owned_paths": [
+            {"path": "backend/app/config.py", "mode": "modify"},
+            {"path": "backend/tests/test_security_f01.py", "mode": "modify"},
+        ]
+    }
+    projected, digest = sg.project_packet_for_gate(pkt, readiness)
+    assert len(digest) == 64
+    assert "abstract_layer_tags: [layer:config, layer:tests]" in projected
+
+    with pytest.raises(sg.PacketProjectionError, match="projection_empty_layer_tags"):
+        sg.project_packet_for_gate(pkt, {"owned_paths": ["docs/notes.md"]})
+
+
+def test_projection_rejected_records_telemetry_loss(tmp_path: Path) -> None:
+    """Contract: PacketProjectionError records packet_projection_rejected loss without leaking prose."""
+    policy_path = _write_temp_policy(
+        tmp_path,
+        _make_valid_policy_block(
+            REAL_MANIFEST_PATH,
+            outbound_data_policy="redacted_packet_allowed",
+        ),
+    )
+    state_dir = tmp_path / "state"
+    paid_key = "AIzaSyVerifiedPaidPrepayOfflineKey987654"
+    ppb.provision_binding(
+        api_key=paid_key,
+        gcp_project_number="123456789012",
+        owner_authorized_by="Long Dang",
+        state_dir=state_dir,
+    )
+
+    pkt_path = tmp_path / "harness" / "runs" / "T-LOSS-01" / "v1" / "packet.md"
+    pkt_path.parent.mkdir(parents=True, exist_ok=True)
+    pkt_path.write_text(
+        "## Objective\n"
+        "Update documentation notes with secret_marker_do_not_leak.\n\n"
+        "## Acceptance Criteria\n"
+        "Notes updated cleanly.\n",
+        encoding="utf-8",
+    )
+    pkt_sha = sg.sha256_file(pkt_path)
+    readiness_path = pkt_path.parent / "readiness.json"
+    readiness_path.write_text(
+        json.dumps(
+            {
+                "root_task_id": "T-LOSS-01",
+                "task_id": "T-LOSS-01",
+                "packet_version": 1,
+                "base_sha": "f4a09d8a99b985526488c016bbd6997acca362b2",
+                "packet_sha256": pkt_sha,
+                "policy_sha256": sg.sha256_file(policy_path),
+                "status": "VALID",
+                "eligible_peer_models": [sg.HIGH_MODEL],
+                "owned_paths": ["docs/notes.md"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    counter = {"calls": 0}
+    client = _mock_httpx_client(200, _make_provider_json(), counter)
+    res = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=state_dir,
+        packet_path=pkt_path,
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": paid_key},
+    )
+    assert counter["calls"] == 0
+    assert res.artifact_path is None
+    assert res.artifact["status"] == "SKIPPED_EGRESS_POLICY"
+    assert res.artifact["fallback_reason"] == "packet_projection_rejected"
+    assert res.artifact["error_detail"] is None
+    assert res.telemetry_loss_recorded is True
+    assert res.loss_sink_unverified is False
+
+    loss_path = state_dir / "telemetry-loss.jsonl"
+    assert loss_path.is_file()
+    lines = [json.loads(ln) for ln in loss_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert lines[0]["loss_reason"] == "packet_projection_rejected"
+    assert lines[0]["root_task_id"] == "T-LOSS-01"
+    assert lines[0]["task_id"] == "T-LOSS-01"
+    assert lines[0]["packet_version"] == 1
+    assert "secret_marker_do_not_leak" not in loss_path.read_text(encoding="utf-8")
+
+    # Also verify unwritable loss sink sets loss_sink_unverified=True and never raises
+    unwritable_state = tmp_path / "state_unwritable"
+    ppb.provision_binding(
+        api_key=paid_key,
+        gcp_project_number="123456789012",
+        owner_authorized_by="Long Dang",
+        state_dir=unwritable_state,
+    )
+    (unwritable_state / "telemetry-loss.jsonl").mkdir()
+    res_unwritable = sg.run_semantic_gate(
+        repo_root=tmp_path,
+        policy_path=policy_path,
+        rubric_path=REAL_RUBRIC_PATH,
+        state_dir=unwritable_state,
+        packet_path=pkt_path,
+        readiness_path=readiness_path,
+        httpx_client=client,
+        env={"GEMINI_API_KEY": paid_key},
+    )
+    assert res_unwritable.artifact["status"] == "SKIPPED_EGRESS_POLICY"
+    assert res_unwritable.artifact["fallback_reason"] == "packet_projection_rejected"
+    assert res_unwritable.artifact["error_detail"] is None
+    assert res_unwritable.telemetry_loss_recorded is False
+    assert res_unwritable.loss_sink_unverified is True
+
+
+def test_hook_prefers_valid_readiness_status(tmp_path: Path) -> None:
+    """Contract: _extract_packet_and_readiness_from_brief prefers VALID/READY SHA-matched readiness."""
+    import os
+
+    run_dir = tmp_path / "harness" / "runs" / "T-HOOK-VALID" / "v1"
+    run_dir.mkdir(parents=True)
+    pkt_path = run_dir / "packet.md"
+    pkt_path.write_text("# Task Packet\n", encoding="utf-8")
+    pkt_sha = sg.sha256_file(pkt_path)
+
+    valid_ready = run_dir / "readiness.json"
+    valid_ready.write_text(
+        json.dumps({"status": "VALID", "packet_sha256": pkt_sha}),
+        encoding="utf-8",
+    )
+    stale_same_sha = run_dir / "readiness_replan.json"
+    stale_same_sha.write_text(
+        json.dumps({"status": "NEEDS_REPLAN", "packet_sha256": pkt_sha}),
+        encoding="utf-8",
+    )
+    # Give the NEEDS_REPLAN sibling a strictly newer mtime than the VALID readiness.
+    os.utime(valid_ready, (1_700_000_000, 1_700_000_000))
+    os.utime(stale_same_sha, (1_700_000_100, 1_700_000_100))
+
+    found_pkt, found_ready = sg._extract_packet_and_readiness_from_brief(
+        "Read harness/runs/T-HOOK-VALID/v1/packet.md",
+        tmp_path,
+    )
+    assert found_pkt == pkt_path.resolve()
+    assert found_ready == valid_ready.resolve()
+
 
 
