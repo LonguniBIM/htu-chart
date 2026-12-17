@@ -3091,9 +3091,9 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     finally:
         b_sqlite.close()
 
-    # 9) P1-02: Generation change during abort_abandoned_paired_repair on a 1d
-    # truncated=True + issues response aborts via _StaleGenerationAbort and does NOT
-    # call record_quality_issues.
+    # 9) P1-F03-002 & P2-R04-003: On a 1d truncated=True + issues response,
+    # record_quality_issues is NEVER called (even when abort succeeds cleanly with no
+    # generation change), and a generation bump during abort still raises _StaleGenerationAbort.
     p102_settings = Settings(data_dir=tmp_path / "p102" / "data", signalr_enabled=True)
     p102_sqlite = SqliteStore(tmp_path / "p102" / "meta.db")
     p102_sqlite.initialize()
@@ -3144,9 +3144,11 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             orig_abort = p102_sqlite.abort_abandoned_paired_repair
             orig_record_issues = p102_sqlite.record_quality_issues
             record_issue_calls = 0
+            bump_in_abort = False
 
-            async def _bump_during_abort(*args: Any, **kwargs: Any) -> bool:
-                p102_c_state.generation += 1
+            async def _spy_abort(*args: Any, **kwargs: Any) -> bool:
+                if bump_in_abort:
+                    p102_c_state.generation += 1
                 return await orig_abort(*args, **kwargs)
 
             async def _spy_record_issues(*args: Any, **kwargs: Any) -> Any:
@@ -3154,9 +3156,25 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 record_issue_calls += 1
                 return await orig_record_issues(*args, **kwargs)
 
-            monkeypatch.setattr(p102_sqlite, "abort_abandoned_paired_repair", _bump_during_abort)
+            monkeypatch.setattr(p102_sqlite, "abort_abandoned_paired_repair", _spy_abort)
             monkeypatch.setattr(p102_sqlite, "record_quality_issues", _spy_record_issues)
 
+            # (a) Clean abort without generation change: returns False, never writes issues.
+            ok_p102_clean = await p102_svc._repair_abandoned_span_via_rest(
+                c_state=p102_c_state,
+                key=p102_key_1d,
+                tf="1d",
+                span_s=p102_s,
+                span_e=p102_e,
+                eff_now=t_now,
+                expected_gen=p102_svc._generation,
+                expected_contract_gen=p102_c_state.generation,
+            )
+            assert ok_p102_clean is False
+            assert record_issue_calls == 0
+
+            # (b) Generation change during abort: raises _StaleGenerationAbort, no issues.
+            bump_in_abort = True
             expected_p102_gen = p102_c_state.generation
             with pytest.raises(Exception) as exc_info:
                 await p102_svc._repair_abandoned_span_via_rest(
@@ -3174,11 +3192,12 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     finally:
         p102_sqlite.close()
 
-    # 10) P2-R05-001 & P1-01:
+    # 10) P1-R05-001 & P2-R05-001:
     # (a) Remaining 1d span starting at 17:00 ET maintenance break (day1_e..day2_e) with
     #     empty 1d REST (provider_gap=True) enters neighbor probe and heals to PROVIDER_GAP.
-    # (b) Mid-session 1d slice (2026-12-09T14:00Z..22:00Z) with empty 1d REST
-    #     (provider_gap=True) fails closed and preserves CORRUPTED (never COMPLETE).
+    # (b) Exact mid-session multi-day span 2026-12-09T14:00Z..2026-12-10T22:00Z with empty
+    #     1d REST (provider_gap=True) and probe returning Dec 9 bar FAILS CLOSED (CORRUPTED
+    #     preserved, never PROVIDER_GAP or COMPLETE).
     r05_settings = Settings(data_dir=tmp_path / "r05" / "data", signalr_enabled=True)
     r05_sqlite = SqliteStore(tmp_path / "r05" / "meta.db")
     r05_sqlite.initialize()
@@ -3191,8 +3210,9 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
         maint_s = _utc_ts(2026, 12, 9, 22, 0)  # Dec 9 17:00 ET maintenance break
         maint_e = _utc_ts(2026, 12, 10, 22, 0)  # Dec 10 17:00 ET
         mid_slice_s = _utc_ts(2026, 12, 9, 14, 0)  # Dec 9 09:00 ET (mid-session)
-        mid_slice_e = _utc_ts(2026, 12, 9, 22, 0)  # Dec 9 17:00 ET
-        neighbor_bar_ts = _utc_ts(2026, 12, 8, 0, 0)
+        mid_slice_e = _utc_ts(2026, 12, 10, 22, 0)  # Dec 10 17:00 ET (multi-day)
+        dec8_bar_ts = _utc_ts(2026, 12, 8, 0, 0)
+        dec9_bar_ts = _utc_ts(2026, 12, 9, 0, 0)
 
         await r05_sqlite.commit_quarantine_rule_a(
             r05_key_1d, maint_s, maint_e, quarantined_count=1, repair_reason="quarantine"
@@ -3202,17 +3222,18 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
         )
 
         r05_calls: list[tuple[int, int]] = []
+        probe_bars_override: list[dict[str, Any]] = [
+            _wire_bar(dec8_bar_ts, 44100.0, 44150.0, 44050.0, 44120.0, 120.0)
+        ]
 
         class _R05NeighborRest:
             async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
                 s_ts = int(kw["start_ts"])
                 e_ts = int(kw["end_ts"])
                 r05_calls.append((s_ts, e_ts))
-                if s_ts < maint_s and e_ts > maint_e:
+                if len(r05_calls) >= 2:
                     return PaginatedBarsResult(
-                        raw_bars=[
-                            _wire_bar(neighbor_bar_ts, 44100.0, 44150.0, 44050.0, 44120.0, 120.0)
-                        ],
+                        raw_bars=list(probe_bars_override),
                         pages_fetched=1,
                         truncated=False,
                         provider_gap=False,
@@ -3269,8 +3290,12 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 for r in cov_r05_a
             )
 
-            # (b) Mid-session 14:00Z..22:00Z empty REST -> fails closed, stays CORRUPTED.
+            # (b) Mid-session multi-day span 2026-12-09T14:00Z..2026-12-10T22:00Z with empty
+            # 1d REST (provider_gap=True) and probe returning Dec 9 bar -> fails closed!
             r05_calls.clear()
+            probe_bars_override[:] = [
+                _wire_bar(dec9_bar_ts, 44100.0, 44150.0, 44050.0, 44120.0, 120.0)
+            ]
             ok_mid = await r05_svc._repair_abandoned_span_via_rest(
                 c_state=r05_c_state,
                 key=r05_key_1d,
@@ -3289,8 +3314,129 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 for r in cov_r05_b
             )
             assert not any(
-                r.status == "COMPLETE" and r.start_ts < mid_slice_e and r.end_ts > mid_slice_s
+                r.status in {"PROVIDER_GAP", "COMPLETE"}
+                and r.start_ts < mid_slice_e
+                and r.end_ts > mid_slice_s
+                and r.start_ts >= mid_slice_s
                 for r in cov_r05_b
+            )
+            # Also verify _probe_empty_historical_1d_gap_liveness rejects Dec 9 overlapping bar.
+            assert (
+                await r05_svc._probe_empty_historical_1d_gap_liveness(
+                    c_state=r05_c_state,
+                    key=r05_key_1d,
+                    span_s=mid_slice_s,
+                    span_e=mid_slice_e,
+                    eff_now=t_now,
+                    expected_gen=r05_svc._generation,
+                    expected_contract_gen=r05_c_state.generation,
+                )
+                is False
             )
     finally:
         r05_sqlite.close()
+
+    # 11) P2-F05-002: Per-day atomic splitting on 2-day 1d fallback ensures each day runs
+    # its own single-day begin_paired_repair(require_existing_corrupted=True) so if Day 1
+    # becomes COMPLETE before Day 1 REST runs, Day 1 stays COMPLETE and Day 2 still heals.
+    f05_settings = Settings(data_dir=tmp_path / "f05" / "data", signalr_enabled=True)
+    f05_sqlite = SqliteStore(tmp_path / "f05" / "meta.db")
+    f05_sqlite.initialize()
+    f05_coord = _StoragePublicationCoordinator()
+    f05_parquet = ParquetStore(
+        f05_settings.data_dir, sqlite_store=f05_sqlite, coordinator=f05_coord
+    )
+    f05_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    f05_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        f_d1_s = _utc_ts(2026, 12, 8, 23, 0)
+        f_d1_e = _utc_ts(2026, 12, 9, 22, 0)
+        f_d2_e = _utc_ts(2026, 12, 10, 22, 0)
+        f_d2_mid = _utc_ts(2026, 12, 10, 0, 0)
+
+        await f05_sqlite.record_coverage(f05_key_1m, f_d1_s, f_d1_s + 60, status="COMPLETE")
+        await f05_sqlite.record_coverage(
+            f05_key_1m, f_d1_s + 60, f_d2_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await f05_sqlite.upsert_watermark(f05_key_1m, f_d2_e - 60)
+        await f05_sqlite.commit_quarantine_rule_a(
+            f05_key_1d, f_d1_s, f_d2_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        f05_rest_calls: list[tuple[int, int]] = []
+
+        class _F05Rest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                f05_rest_calls.append((s_ts, e_ts))
+                return PaginatedBarsResult(
+                    raw_bars=[_wire_bar(f_d2_mid, 6030.0, 6040.0, 6025.0, 6035.0, 150.0)],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        f05_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(f05_settings, client)
+            await auth.login("alice", "key-packet2d-f05")
+            f05_svc = LiveFeedService(
+                f05_settings,
+                auth,
+                _F05Rest(),
+                f05_parquet,
+                f05_sqlite,
+                signalr_hub=cast(Any, f05_hub),
+                coordinator=f05_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await f05_svc.set_active_contracts([CID_MES], live_mode=False)
+            f05_c_state = f05_svc._contracts[CID_MES]
+            orig_f05_from_source = f05_svc._repair_abandoned_span_from_source
+
+            async def _noop_pw() -> None:
+                return None
+
+            async def _simulate_concurrent_day1_backfill(**kw: Any) -> bool:
+                res = await orig_f05_from_source(**kw)
+                # Concurrent backfill completes Day 1 via paired repair before fallback.
+                f_conc = await f05_sqlite.begin_paired_repair(f05_key_1d, f_d1_s, f_d1_e)
+                assert f_conc is not None
+                assert (
+                    await f05_sqlite.commit_paired_repair(
+                        f05_key_1d,
+                        f_d1_s,
+                        f_d1_e,
+                        fence_seq=f_conc,
+                        parquet_write=_noop_pw,
+                        terminal_status="COMPLETE",
+                    )
+                    is True
+                )
+                return res
+
+            monkeypatch.setattr(
+                f05_svc, "_repair_abandoned_span_from_source", _simulate_concurrent_day1_backfill
+            )
+
+            await f05_svc._run_bounded_abandoned_repairs_for_contract(
+                f05_c_state,
+                eff_now=t_now,
+                expected_gen=f05_svc._generation,
+                expected_contract_gen=f05_c_state.generation,
+            )
+            # Only Day 2 was queried via REST because Day 1 was already COMPLETE!
+            assert f05_rest_calls == [(f_d1_e, f_d2_e)]
+            cov_f05 = await f05_sqlite.get_coverage_intervals(f05_key_1d)
+            assert not any(r.status == "CORRUPTED" for r in cov_f05)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= f_d1_s and r.end_ts >= f_d2_e
+                for r in cov_f05
+            )
+    finally:
+        f05_sqlite.close()

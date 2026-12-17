@@ -155,6 +155,44 @@ def _coalesce_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _split_1d_atomic_spans(
+    span_s: int, span_e: int, *, root_symbol: str | None
+) -> list[tuple[int, int]]:
+    """Split a 1d [span_s, span_e) interval into single-session atomic sub-spans."""
+    full_days: list[tuple[int, int]] = []
+    cursor = first_bucket_open_at_or_after(span_s, "1d")
+    while cursor < span_e:
+        b_s, b_e = bucket_bounds(cursor, "1d", root_symbol=root_symbol)
+        if (
+            b_s >= span_s
+            and b_e <= span_e
+            and has_open_session_in_range(b_s, b_e, root_symbol=root_symbol)
+        ):
+            full_days.append((b_s, b_e))
+        cursor = first_bucket_open_at_or_after(b_e, "1d") if b_e > cursor else cursor + 86400
+    if not full_days:
+        return [(span_s, span_e)]
+    atomic: list[tuple[int, int]] = []
+    prev_end = span_s
+    for b_s, b_e in full_days:
+        if prev_end < b_s:
+            if not has_open_session_in_range(prev_end, b_s, root_symbol=root_symbol):
+                atomic.append((prev_end, b_e))
+            else:
+                atomic.append((prev_end, b_s))
+                atomic.append((b_s, b_e))
+        else:
+            atomic.append((b_s, b_e))
+        prev_end = b_e
+    if prev_end < span_e:
+        if not has_open_session_in_range(prev_end, span_e, root_symbol=root_symbol):
+            last_s, _ = atomic[-1]
+            atomic[-1] = (last_s, span_e)
+        else:
+            atomic.append((prev_end, span_e))
+    return atomic
+
+
 def _spans_cover(spans: Sequence[tuple[int, int]], start_ts: int, end_ts: int) -> bool:
     """Return True iff coalesced [s, e) spans fully cover [start_ts, end_ts)."""
     if start_ts >= end_ts:
@@ -9530,8 +9568,14 @@ class LiveFeedService:
             normalize_historical_1d_midnight=True,
         )
         probe_closed = [b for b in probe_valid_bars if b.is_closed]
-        has_outside = any(not (span_s <= b.time < span_e) for b in probe_closed)
-        has_inside = any(span_s <= b.time < span_e for b in probe_closed)
+        has_outside = False
+        has_inside = False
+        for b in probe_closed:
+            b_s, b_e = bucket_bounds(b.time, "1d", root_symbol=c_state.root_symbol)
+            if b_s < span_e and b_e > span_s:
+                has_inside = True
+            else:
+                has_outside = True
         return (
             not probe_res.truncated
             and not probe_res.provider_gap
@@ -9649,9 +9693,8 @@ class LiveFeedService:
             if page_res.truncated and tf == "1d":
                 failed_fence = repair_fence
                 _release_once()
-                aborted = False
                 if failed_fence is not None:
-                    aborted = await self._await_shielded(
+                    await self._await_shielded(
                         self._sqlite.abort_abandoned_paired_repair(
                             key, failed_fence, commit_fence_guard=fence_guard
                         )
@@ -9659,8 +9702,6 @@ class LiveFeedService:
                 self._ensure_generation(
                     expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
                 )
-                if issues and aborted and fence_guard():
-                    await self._sqlite.record_quality_issues(key, issues)
                 return False
 
             if issues:
@@ -9729,6 +9770,10 @@ class LiveFeedService:
                     and not page_res.raw_bars
                     and not issues
                     and 1 <= len(missing_buckets) <= 7
+                    and all(
+                        not has_open_session_in_range(cs, ce, root_symbol=c_state.root_symbol)
+                        for cs, ce in clean_spans
+                    )
                     and all(
                         bucket_bounds(b, tf, root_symbol=c_state.root_symbol)[1] <= recent_cutoff
                         for b in missing_buckets
@@ -10213,9 +10258,16 @@ class LiveFeedService:
                             and min(r.end_ts, span_e) > max(r.start_ts, span_s)
                         ]
                     )
-                    if remaining_corrupted:
+                    atomic_sub_spans = [
+                        sub
+                        for rem_s, rem_e in remaining_corrupted
+                        for sub in _split_1d_atomic_spans(
+                            rem_s, rem_e, root_symbol=c_state.root_symbol
+                        )
+                    ]
+                    if atomic_sub_spans:
                         all_repaired = True
-                        for idx, (rem_s, rem_e) in enumerate(remaining_corrupted):
+                        for idx, (sub_s, sub_e) in enumerate(atomic_sub_spans):
                             if idx > 0:
                                 if attempts >= _MAX_ABANDONED_REPAIRS_PER_PASS:
                                     all_repaired = False
@@ -10230,19 +10282,24 @@ class LiveFeedService:
                                 c_state=c_state,
                                 key=key,
                                 tf=tf,
-                                span_s=rem_s,
-                                span_e=rem_e,
+                                span_s=sub_s,
+                                span_e=sub_e,
                                 eff_now=eff_now,
                                 expected_gen=expected_gen,
                                 expected_contract_gen=expected_contract_gen,
                             )
                             if part_ok:
-                                c_state.abandoned_repair_cooldowns.pop((tf, rem_s, rem_e), None)
+                                c_state.abandoned_repair_cooldowns.pop((tf, sub_s, sub_e), None)
                             else:
-                                c_state.abandoned_repair_cooldowns[(tf, rem_s, rem_e)] = (
+                                c_state.abandoned_repair_cooldowns[(tf, sub_s, sub_e)] = (
                                     self._mono_clock() + cooldown_sec
                                 )
                                 all_repaired = False
+                        if not all_repaired:
+                            for rem_s, rem_e in remaining_corrupted:
+                                c_state.abandoned_repair_cooldowns[(tf, rem_s, rem_e)] = (
+                                    self._mono_clock() + cooldown_sec
+                                )
                         repaired = all_repaired
             if repaired:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)
