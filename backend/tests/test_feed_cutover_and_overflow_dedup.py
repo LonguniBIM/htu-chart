@@ -1094,6 +1094,12 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
             monkeypatch.setattr(sqlite, "_record_coverage_sync", orig_rec_cov_512)
             # Also heal the 512 unresolved overflow states via clean full-window recovery:
             svc._contracts[CID_MES].overflow_bucket_states.clear()
+            pending_corrupt = list(svc._corrupt_commit_tasks)
+            for t_old in pending_corrupt:
+                t_old.cancel()
+            if pending_corrupt:
+                await asyncio.gather(*pending_corrupt, return_exceptions=True)
+            await svc.flush_pending_tasks()
             assert (
                 await sqlite.add_startup_pending_fences(
                     key_1m, [(0, 1, "unknown_floor")], commit_fence_guard=lambda: False
@@ -1116,22 +1122,28 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
                 )
                 == 0
             )
-            assert sqlite._conn is not None and sqlite._conn.in_transaction is False
+            with sqlite._lock:
+                assert sqlite._conn is not None and sqlite._conn.in_transaction is False
             assert not any(
                 f.reason == "precommit_guard_test"
                 for f in await sqlite.get_startup_pending_fences(key=key_1m)
             )
-            orig_sql_conn = sqlite._ensure_conn_locked()
+            with sqlite._lock:
+                orig_sql_conn = sqlite._ensure_conn_locked()
             with pytest.raises(ValueError):
                 await sqlite.add_startup_pending_fences(
                     key_1m,
                     [(t_base, t_base + 60, "boom_test")],
                     commit_fence_guard=lambda: (_ for _ in ()).throw(ValueError("tx boom")),
                 )
-            assert orig_sql_conn.in_transaction is False
+            with sqlite._lock:
+                assert orig_sql_conn.in_transaction is False
             await sqlite.add_startup_pending_fences(key_1m, [(0, 1, "unknown_floor")])
-            for t_old in list(svc._corrupt_commit_tasks):
+            remaining_corrupt = list(svc._corrupt_commit_tasks)
+            for t_old in remaining_corrupt:
                 t_old.cancel()
+            if remaining_corrupt:
+                await asyncio.gather(*remaining_corrupt, return_exceptions=True)
             await svc.flush_pending_tasks()
             svc._recovery_overflowed = True
             await svc.trigger_contract_recovery(CID_MES, now_utc=t_now)

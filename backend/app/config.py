@@ -16,6 +16,8 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DEFAULT_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]", "::1")
 _LOOPBACK_URL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_TAILSCALE_IPV4_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_ULA = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
 def validate_market_hub_url(value: str) -> str:
@@ -104,9 +106,33 @@ def _is_forbidden_bind_host(host: str) -> bool:
         return True
     unbracketed = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     try:
-        return ipaddress.ip_address(unbracketed).is_unspecified
+        ip = ipaddress.ip_address(unbracketed)
     except ValueError:
         return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return ip.is_unspecified or (mapped is not None and mapped.is_unspecified)
+
+
+def _is_allowed_loopback_or_tailscale_bind_host(host: str) -> bool:
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    if cleaned.lower() == "localhost":
+        return True
+    unbracketed = (
+        cleaned[1:-1]
+        if cleaned.startswith("[") and cleaned.endswith("]") and ":" in cleaned[1:-1]
+        else cleaned
+    )
+    try:
+        ip = ipaddress.ip_address(unbracketed)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in _TAILSCALE_IPV4_CGNAT
+    return ip in _TAILSCALE_IPV6_ULA
 
 
 def _parse_str_list(value: object) -> list[str] | None:
@@ -141,6 +167,11 @@ class Settings(BaseSettings):
 
     app_env: Literal["development", "production"] = "development"
     app_bind_host: str = "127.0.0.1"
+    # False by default (F01 / SEC-003): non-loopback/non-Tailscale binds require explicit opt-in.
+    app_allow_non_tailscale_bind: bool = Field(
+        default=False,
+        alias="APP_ALLOW_NON_TAILSCALE_BIND",
+    )
     app_port: int = Field(default=8000, ge=1, le=65535)
     app_allowed_hosts: list[str] | None = None
     app_allowed_origins: list[str] | None = None
@@ -336,6 +367,25 @@ class Settings(BaseSettings):
             return None
         date.fromisoformat(cleaned)
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_bind_host_allowlist(self) -> Settings:
+        if _is_forbidden_bind_host(self.app_bind_host):
+            raise ValueError(
+                f"Wildcard or empty APP_BIND_HOST '{self.app_bind_host}' is forbidden (SEC-003). "
+                "Bind explicitly to 127.0.0.1 or a configured Tailscale IP."
+            )
+        if (
+            not self.app_allow_non_tailscale_bind
+            and not _is_allowed_loopback_or_tailscale_bind_host(self.app_bind_host)
+        ):
+            raise ValueError(
+                f"Non-loopback, non-Tailscale APP_BIND_HOST '{self.app_bind_host}' is forbidden "
+                "(F01 / SEC-003). Bind to localhost, loopback, or a Tailscale IP "
+                "(100.64.0.0/10, fd7a:115c:a1e0::/48), or set "
+                "APP_ALLOW_NON_TAILSCALE_BIND=true explicitly."
+            )
+        return self
 
     @model_validator(mode="after")
     def _populate_allowlists(self) -> Settings:

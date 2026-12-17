@@ -2411,6 +2411,20 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
         sqlite.close()
 
 
+def _init_packet2d_stores(
+    tmp_path: Path,
+    subdir: str = "",
+) -> tuple[Settings, SqliteStore, _StoragePublicationCoordinator, ParquetStore]:
+    base_dir = tmp_path / subdir if subdir else tmp_path
+    base_dir.mkdir(parents=True, exist_ok=True)
+    settings = Settings(data_dir=base_dir / "data", signalr_enabled=True)
+    sqlite = SqliteStore(base_dir / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    return settings, sqlite, coord, parquet
+
+
 @pytest.mark.asyncio
 async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_gap(
     tmp_path: Path,
@@ -2432,11 +2446,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     overwriting CORRUPTED with TRUNCATED when fallback REST is truncated.
     """
     t_now = _utc_ts(2026, 12, 16, 15, 0)  # 2026-12-16 10:00 ET
-    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
-    sqlite = SqliteStore(tmp_path / "meta.db")
-    sqlite.initialize()
-    coord = _StoragePublicationCoordinator()
-    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    settings, sqlite, coord, parquet = _init_packet2d_stores(tmp_path)
     key_1m = StorageDatasetKey("topstepx", False, CID_MYM, "1m")
     key_15m = StorageDatasetKey("topstepx", False, CID_MYM, "15m")
     key_45m = StorageDatasetKey("topstepx", False, CID_MYM, "45m")
@@ -2673,12 +2683,8 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
 
     # 4) Isolated generation bump between _repair_abandoned_span_from_source and fallback
     # raises _StaleGenerationAbort before calling _repair_abandoned_span_via_rest.
-    iso_settings = Settings(data_dir=tmp_path / "gen_bump" / "data", signalr_enabled=True)
-    iso_sqlite = SqliteStore(tmp_path / "gen_bump" / "meta.db")
-    iso_sqlite.initialize()
-    iso_coord = _StoragePublicationCoordinator()
-    iso_parquet = ParquetStore(
-        iso_settings.data_dir, sqlite_store=iso_sqlite, coordinator=iso_coord
+    iso_settings, iso_sqlite, iso_coord, iso_parquet = _init_packet2d_stores(
+        tmp_path, "gen_bump"
     )
     iso_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     iso_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
@@ -2788,19 +2794,26 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     finally:
         iso_sqlite.close()
 
+@pytest.mark.asyncio
+async def test_packet2d_1d_partial_2day_recovery_and_truncated_issues_abort(
+    tmp_path: Path,
+) -> None:
+    """Contract: Multi-day 1d source recovery preserves healed Day 1 COMPLETE while Day 2
+    REST fallback respects truncated=True fail-closed (and recovers COMPLETE once REST is
+    non-truncated), and truncated=True with mixed valid + defective bars aborts paired
+    repair before any Parquet write.
+
+    Defect caught: Re-querying healed Day 1, overwriting CORRUPTED with TRUNCATED, or
+    writing partial/defective bars to Parquet on truncated mixed-issue responses.
+    """
+    t_now = _utc_ts(2026, 12, 16, 15, 0)  # 2026-12-16 10:00 ET
     # 5 & 6) Multi-day 1d CORRUPTED span where _repair_abandoned_span_from_source commits
     # Day 1 as COMPLETE and leaves Day 2 CORRUPTED before returning False:
     # - Sub-case 5: Day-2 REST fallback returns truncated=True -> REST is queried ONLY for
     #   Day 2 (not Day 1), Day 1 remains COMPLETE in SQLite + Parquet, Day 2 remains CORRUPTED.
     # - Sub-case 6: Subsequent pass where Day-2 REST returns a valid closed 1d bar -> writes
     #   the normalized 1d bar's OHLCV to Parquet and commits COMPLETE over both days.
-    p_settings = Settings(data_dir=tmp_path / "partial_2day" / "data", signalr_enabled=True)
-    p_sqlite = SqliteStore(tmp_path / "partial_2day" / "meta.db")
-    p_sqlite.initialize()
-    p_coord = _StoragePublicationCoordinator()
-    p_parquet = ParquetStore(
-        p_settings.data_dir, sqlite_store=p_sqlite, coordinator=p_coord
-    )
+    p_settings, p_sqlite, p_coord, p_parquet = _init_packet2d_stores(tmp_path, "partial_2day")
     p_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     p_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -2952,13 +2965,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
 
     # 7) 1d truncated=True with mixed valid + defective (issues) bars aborts paired repair
     # BEFORE any Parquet write: CORRUPTED is preserved and 0 bars are written to Parquet.
-    ti_settings = Settings(data_dir=tmp_path / "trunc_issues" / "data", signalr_enabled=True)
-    ti_sqlite = SqliteStore(tmp_path / "trunc_issues" / "meta.db")
-    ti_sqlite.initialize()
-    ti_coord = _StoragePublicationCoordinator()
-    ti_parquet = ParquetStore(
-        ti_settings.data_dir, sqlite_store=ti_sqlite, coordinator=ti_coord
-    )
+    ti_settings, ti_sqlite, ti_coord, ti_parquet = _init_packet2d_stores(tmp_path, "trunc_issues")
     ti_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     ti_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -3030,16 +3037,24 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     finally:
         ti_sqlite.close()
 
+@pytest.mark.asyncio
+async def test_packet2d_1d_multi_day_split_respects_pass_budget_and_p102_no_issues_on_trunc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Disjoint 1d sub-spans cap single-pass REST calls at
+    _MAX_ABANDONED_REPAIRS_PER_PASS (2) with per-sub-span cooldowns, and truncated=True +
+    defective bars never call record_quality_issues (while generation bump during abort still
+    raises _StaleGenerationAbort).
+
+    Defect caught: Unbounded REST repair fan-out across multi-day spans, parent cooldown
+    blocking subsequent days, or spurious quality_issues rows on truncated aborts.
+    """
+    t_now = _utc_ts(2026, 12, 16, 15, 0)  # 2026-12-16 10:00 ET
     # 8) When source repair splits a 5-day 1d span into 3 disjoint remaining CORRUPTED
     # sub-spans (Days 1, 3, 5 after healing Days 2 & 4), a single pass issues at most
     # _MAX_ABANDONED_REPAIRS_PER_PASS (2) REST repair calls.
-    b_settings = Settings(data_dir=tmp_path / "budget_3split" / "data", signalr_enabled=True)
-    b_sqlite = SqliteStore(tmp_path / "budget_3split" / "meta.db")
-    b_sqlite.initialize()
-    b_coord = _StoragePublicationCoordinator()
-    b_parquet = ParquetStore(
-        b_settings.data_dir, sqlite_store=b_sqlite, coordinator=b_coord
-    )
+    b_settings, b_sqlite, b_coord, b_parquet = _init_packet2d_stores(tmp_path, "budget_3split")
     b_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     b_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -3163,13 +3178,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     # 9) P1-F03-002 & P2-R04-003: On a 1d truncated=True + issues response,
     # record_quality_issues is NEVER called (even when abort succeeds cleanly with no
     # generation change), and a generation bump during abort still raises _StaleGenerationAbort.
-    p102_settings = Settings(data_dir=tmp_path / "p102" / "data", signalr_enabled=True)
-    p102_sqlite = SqliteStore(tmp_path / "p102" / "meta.db")
-    p102_sqlite.initialize()
-    p102_coord = _StoragePublicationCoordinator()
-    p102_parquet = ParquetStore(
-        p102_settings.data_dir, sqlite_store=p102_sqlite, coordinator=p102_coord
-    )
+    p102_settings, p102_sqlite, p102_coord, p102_parquet = _init_packet2d_stores(tmp_path, "p102")
     p102_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
         p102_s = _utc_ts(2026, 12, 8, 23, 0)
@@ -3261,19 +3270,25 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     finally:
         p102_sqlite.close()
 
+@pytest.mark.asyncio
+async def test_packet2d_1d_r05_maintenance_break_and_midsession_neighbor_probe_guard(
+    tmp_path: Path,
+) -> None:
+    """Contract: 1d spans starting at the 17:00 ET maintenance break enter neighbor probe and
+    heal empty responses to PROVIDER_GAP, while mid-session multi-day slices with an
+    overlapping neighbor bar fail closed (CORRUPTED preserved).
+
+    Defect caught: False PROVIDER_GAP healing over live mid-session slices or failing to heal
+    maintenance-break-anchored empty 1d spans.
+    """
+    t_now = _utc_ts(2026, 12, 16, 15, 0)  # 2026-12-16 10:00 ET
     # 10) P1-R05-001 & P2-R05-001:
     # (a) Remaining 1d span starting at 17:00 ET maintenance break (day1_e..day2_e) with
     #     empty 1d REST (provider_gap=True) enters neighbor probe and heals to PROVIDER_GAP.
     # (b) Exact mid-session multi-day span 2026-12-09T14:00Z..2026-12-10T22:00Z with empty
     #     1d REST (provider_gap=True) and probe returning Dec 9 bar FAILS CLOSED (CORRUPTED
     #     preserved, never PROVIDER_GAP or COMPLETE).
-    r05_settings = Settings(data_dir=tmp_path / "r05" / "data", signalr_enabled=True)
-    r05_sqlite = SqliteStore(tmp_path / "r05" / "meta.db")
-    r05_sqlite.initialize()
-    r05_coord = _StoragePublicationCoordinator()
-    r05_parquet = ParquetStore(
-        r05_settings.data_dir, sqlite_store=r05_sqlite, coordinator=r05_coord
-    )
+    r05_settings, r05_sqlite, r05_coord, r05_parquet = _init_packet2d_stores(tmp_path, "r05")
     r05_key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
     try:
         maint_s = _utc_ts(2026, 12, 9, 22, 0)  # Dec 9 17:00 ET maintenance break
@@ -3405,16 +3420,23 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     finally:
         r05_sqlite.close()
 
+@pytest.mark.asyncio
+async def test_packet2d_1d_atomic_per_day_split_protects_concurrent_complete_subspans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Per-day atomic splitting across multi-day, maintenance-break, and mid-session
+    1d CORRUPTED spans uses require_existing_corrupted=True so concurrently completed days
+    stay COMPLETE with zero redundant REST queries or overwrites.
+
+    Defect caught: Multi-day fallback REST repair overwriting concurrently completed COMPLETE
+    sub-spans or mis-splitting maintenance-break / mid-session boundaries.
+    """
+    t_now = _utc_ts(2026, 12, 16, 15, 0)  # 2026-12-16 10:00 ET
     # 11) P2-F05-002: Per-day atomic splitting on 2-day 1d fallback ensures each day runs
     # its own single-day begin_paired_repair(require_existing_corrupted=True) so if Day 1
     # becomes COMPLETE before Day 1 REST runs, Day 1 stays COMPLETE and Day 2 still heals.
-    f05_settings = Settings(data_dir=tmp_path / "f05" / "data", signalr_enabled=True)
-    f05_sqlite = SqliteStore(tmp_path / "f05" / "meta.db")
-    f05_sqlite.initialize()
-    f05_coord = _StoragePublicationCoordinator()
-    f05_parquet = ParquetStore(
-        f05_settings.data_dir, sqlite_store=f05_sqlite, coordinator=f05_coord
-    )
+    f05_settings, f05_sqlite, f05_coord, f05_parquet = _init_packet2d_stores(tmp_path, "f05")
     f05_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     f05_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -3518,13 +3540,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     # splits into (22:00Z, 23:00Z) + (23:00Z, next 22:00Z); if Day 2 [23:00Z, next 22:00Z)
     # is concurrently committed COMPLETE right before begin_paired_repair, Day 2 stays
     # COMPLETE and is NEVER overwritten (0 REST calls for Day 2).
-    f03_settings = Settings(data_dir=tmp_path / "f03" / "data", signalr_enabled=True)
-    f03_sqlite = SqliteStore(tmp_path / "f03" / "meta.db")
-    f03_sqlite.initialize()
-    f03_coord = _StoragePublicationCoordinator()
-    f03_parquet = ParquetStore(
-        f03_settings.data_dir, sqlite_store=f03_sqlite, coordinator=f03_coord
-    )
+    f03_settings, f03_sqlite, f03_coord, f03_parquet = _init_packet2d_stores(tmp_path, "f03")
     f03_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     f03_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -3639,13 +3655,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     # + (22:00Z, 23:00Z); if Day 1 [2026-12-08T23:00Z, 2026-12-09T22:00Z) is concurrently
     # committed COMPLETE right before begin_paired_repair, Day 1 remains 100% COMPLETE
     # (never cut at 14:00Z) and 0 REST calls occur for (14:00Z, 22:00Z).
-    ms_settings = Settings(data_dir=tmp_path / "ms_split" / "data", signalr_enabled=True)
-    ms_sqlite = SqliteStore(tmp_path / "ms_split" / "meta.db")
-    ms_sqlite.initialize()
-    ms_coord = _StoragePublicationCoordinator()
-    ms_parquet = ParquetStore(
-        ms_settings.data_dir, sqlite_store=ms_sqlite, coordinator=ms_coord
-    )
+    ms_settings, ms_sqlite, ms_coord, ms_parquet = _init_packet2d_stores(tmp_path, "ms_split")
     ms_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     ms_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -3793,13 +3803,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     # Sub-case 13b: [2026-12-09T14:00Z, 2026-12-10T14:00Z) with concurrent Day-2 COMPLETE
     # [2026-12-09T23:00Z, 2026-12-10T22:00Z) before begin_paired_repair preserves Day 2
     # 100% COMPLETE (never overwritten).
-    ms2_settings = Settings(data_dir=tmp_path / "ms2_split" / "data", signalr_enabled=True)
-    ms2_sqlite = SqliteStore(tmp_path / "ms2_split" / "meta.db")
-    ms2_sqlite.initialize()
-    ms2_coord = _StoragePublicationCoordinator()
-    ms2_parquet = ParquetStore(
-        ms2_settings.data_dir, sqlite_store=ms2_sqlite, coordinator=ms2_coord
-    )
+    ms2_settings, ms2_sqlite, ms2_coord, ms2_parquet = _init_packet2d_stores(tmp_path, "ms2_split")
     ms2_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     ms2_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -3916,17 +3920,24 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     finally:
         ms2_sqlite.close()
 
+@pytest.mark.asyncio
+async def test_packet2d_1d_cooldown_refund_and_concurrent_completion_cursor_advance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Cooled-down 1d parents refund attempt budget to subsequent timeframes without
+    stamping parent cooldowns, disjoint sub-span cooldowns never leak/extend across days, and
+    concurrently completed 1d spans advance abandoned_repair_cursor by candidates_processed.
+
+    Defect caught: Parent 1d cooldown starvation blocking 5m/15m repairs, extending cooled
+    sub-span expiries, or cursor drift skipping 1h repairs after concurrent completion.
+    """
+    t_now = _utc_ts(2026, 12, 16, 15, 0)  # 2026-12-16 10:00 ET
     # 14) P1-F03-002 & P2-F03-002: When a 1d parent has all its sub-spans in cooldown
     # and two eligible candidates (5m, 15m) follow in the same pass, the parent's attempts
     # slot is refunded so BOTH 5m and 15m execute in that pass, and the 1d parent does NOT
     # receive a new parent cooldown.
-    cd_settings = Settings(data_dir=tmp_path / "cd_refund" / "data", signalr_enabled=True)
-    cd_sqlite = SqliteStore(tmp_path / "cd_refund" / "meta.db")
-    cd_sqlite.initialize()
-    cd_coord = _StoragePublicationCoordinator()
-    cd_parquet = ParquetStore(
-        cd_settings.data_dir, sqlite_store=cd_sqlite, coordinator=cd_coord
-    )
+    cd_settings, cd_sqlite, cd_coord, cd_parquet = _init_packet2d_stores(tmp_path, "cd_refund")
     cd_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     cd_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     cd_key_5m = StorageDatasetKey("topstepx", False, CID_MES, "5m")
@@ -4005,13 +4016,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     # A has a short cooldown expiring at t=1001, and B fails REST at t=1000, A's cooldown
     # remains 1001 (NOT extended to 1120), B's cooldown is 1120, parent cooldown is NOT
     # stamped, and at t=1002 Pass 2 immediately attempts A while skipping B.
-    ab_settings = Settings(data_dir=tmp_path / "ab_cd" / "data", signalr_enabled=True)
-    ab_sqlite = SqliteStore(tmp_path / "ab_cd" / "meta.db")
-    ab_sqlite.initialize()
-    ab_coord = _StoragePublicationCoordinator()
-    ab_parquet = ParquetStore(
-        ab_settings.data_dir, sqlite_store=ab_sqlite, coordinator=ab_coord
-    )
+    ab_settings, ab_sqlite, ab_coord, ab_parquet = _init_packet2d_stores(tmp_path, "ab_cd")
     ab_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     ab_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     try:
@@ -4113,13 +4118,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     # between source repair and fallback, repaired=True, no cooldown is set on 1d,
     # unresolved_gaps is not incremented by 1d, both subsequent candidates (5m, 15m)
     # execute in the same pass, and abandoned_repair_cursor advances by candidates_processed.
-    c16_settings = Settings(data_dir=tmp_path / "c16" / "data", signalr_enabled=True)
-    c16_sqlite = SqliteStore(tmp_path / "c16" / "meta.db")
-    c16_sqlite.initialize()
-    c16_coord = _StoragePublicationCoordinator()
-    c16_parquet = ParquetStore(
-        c16_settings.data_dir, sqlite_store=c16_sqlite, coordinator=c16_coord
-    )
+    c16_settings, c16_sqlite, c16_coord, c16_parquet = _init_packet2d_stores(tmp_path, "c16")
     c16_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
     c16_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
     c16_key_5m = StorageDatasetKey("topstepx", False, CID_MES, "5m")

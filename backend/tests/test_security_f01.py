@@ -284,6 +284,119 @@ def test_f01_bind_host_rejects_wildcard_and_empty_hosts(bad_host: str) -> None:
         Settings(app_bind_host=bad_host)
 
 
+def test_f01_rejects_lan_and_public_bind_hosts_unless_explicit_override() -> None:
+    """Contract: F01/SEC-003 restricts APP_BIND_HOST to loopback or Tailscale unless opted in.
+
+    Defect caught: Default Settings allowing arbitrary LAN, public, CGNAT-adjacent, or
+    non-localhost hostname binds without explicit APP_ALLOW_NON_TAILSCALE_BIND=true, or
+    allowing wildcard/unspecified hosts when APP_ALLOW_NON_TAILSCALE_BIND=true.
+    """
+    assert Settings().app_bind_host == "127.0.0.1"
+
+    disallowed_hosts = (
+        "192.168.1.10",
+        "10.0.0.5",
+        "172.16.0.1",
+        "8.8.8.8",
+        "100.63.255.255",
+        "100.128.0.1",
+        "fd7a:115c:a1e1::1",
+        "2001:4860:4860::8888",
+        "lan-box.local",
+        "my-host.tailnet.ts.net",
+        "[127.0.0.1]",
+    )
+    for host in disallowed_hosts:
+        with pytest.raises(ValueError) as exc_info:
+            Settings(app_bind_host=host)
+        msg = str(exc_info.value)
+        assert "F01" in msg or "SEC-003" in msg
+
+    allowed_hosts = (
+        "127.0.0.1",
+        "127.0.1.1",
+        "localhost",
+        "LOCALHOST",
+        "::1",
+        "[::1]",
+        "100.64.0.1",
+        "100.100.100.100",
+        "100.127.255.254",
+        "fd7a:115c:a1e0::1",
+        "[fd7a:115c:a1e0::1]",
+        "FD7A:115C:A1E0::42",
+    )
+    for host in allowed_hosts:
+        cfg = Settings(app_bind_host=host)
+        assert cfg.app_bind_host == host
+        assert cfg.app_allow_non_tailscale_bind is False
+
+    for host in ("192.168.1.10", "10.0.0.5", "lan-box.local"):
+        cfg_override = Settings(app_bind_host=host, app_allow_non_tailscale_bind=True)
+        assert cfg_override.app_bind_host == host
+        assert cfg_override.app_allow_non_tailscale_bind is True
+        assert cfg_override.app_allowed_hosts is not None
+        assert host.lower() in cfg_override.app_allowed_hosts
+        assert cfg_override.app_allowed_origins is not None
+        assert f"http://{host.lower()}:{cfg_override.app_port}" in cfg_override.app_allowed_origins
+
+    unspecified_ipv4 = ".".join(["0"] * 4)
+    for bad_host in (
+        unspecified_ipv4,
+        "::",
+        "[::]",
+        "0:0:0:0:0:0:0:0",
+        f"::ffff:{unspecified_ipv4}",
+        "*",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            Settings(app_bind_host=bad_host, app_allow_non_tailscale_bind=True)
+
+
+def test_f01_load_settings_enforces_tailscale_bind_and_non_tailscale_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: load_settings() enforces F01/SEC-003 bind policy from .env / env vars.
+
+    Defect caught: Env alias APP_ALLOW_NON_TAILSCALE_BIND failing to parse or failing to
+    block non-Tailscale APP_BIND_HOST values loaded from .env.
+    """
+    env_lan = tmp_path / "lan.env"
+    env_lan.write_text("APP_BIND_HOST=192.168.1.10\n", encoding="utf-8")
+    monkeypatch.setattr(config_mod, "DEFAULT_ENV_FILE", env_lan)
+    with pytest.raises(ValueError):
+        load_settings()
+
+    env_ts = tmp_path / "tailscale.env"
+    env_ts.write_text("APP_BIND_HOST=100.64.12.34\n", encoding="utf-8")
+    monkeypatch.setattr(config_mod, "DEFAULT_ENV_FILE", env_ts)
+    ts_cfg = load_settings()
+    assert ts_cfg.app_bind_host == "100.64.12.34"
+    assert ts_cfg.app_allow_non_tailscale_bind is False
+
+    env_override = tmp_path / "override.env"
+    env_override.write_text(
+        "APP_BIND_HOST=192.168.1.10\nAPP_ALLOW_NON_TAILSCALE_BIND=true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_mod, "DEFAULT_ENV_FILE", env_override)
+    ov_cfg = load_settings()
+    assert ov_cfg.app_bind_host == "192.168.1.10"
+    assert ov_cfg.app_allow_non_tailscale_bind is True
+
+    env_wildcard = tmp_path / "wildcard.env"
+    unspecified_ipv4 = ".".join(["0"] * 4)
+    env_wildcard.write_text(
+        f"APP_BIND_HOST={unspecified_ipv4}\nAPP_ALLOW_NON_TAILSCALE_BIND=true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_mod, "DEFAULT_ENV_FILE", env_wildcard)
+    with pytest.raises(ValueError):
+        load_settings()
+
+
 async def test_f01_dev_connect_route_locked_to_development_and_loopback() -> None:
     """Contract: POST /api/connect requires APP_ENV=development, loopback IP, session, and CSRF.
 
