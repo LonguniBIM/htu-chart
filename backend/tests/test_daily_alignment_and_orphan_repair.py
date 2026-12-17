@@ -2409,3 +2409,257 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
             ] == [stale_s]
     finally:
         sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_gap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When _run_bounded_abandoned_repairs_for_contract encounters a 1d
+    CORRUPTED (repair_reason='quarantine') span with span_s >= covered_start_1m whose
+    1m coverage contains COMPLETE + PROVIDER_GAP, _repair_abandoned_span_from_source
+    returns False and tf == '1d' checks _ensure_generation before falling back to
+    _repair_abandoned_span_via_rest (healing via Packet 2c neighbor probe when 1d REST
+    is empty). Non-1d HTFs (45m, src_tf='15m') do NOT fall back to REST (0 REST calls),
+    and a generation bump between _repair_abandoned_span_from_source and fallback raises
+    _StaleGenerationAbort before calling _repair_abandoned_span_via_rest.
+
+    Defect caught: Leaving 1d quarantine spans stuck CORRUPTED whenever 1m coverage
+    started earlier and contains a PROVIDER_GAP inside the 1d session.
+    """
+    t_now = _et_ts(2026, 12, 16, 10, 0, 0)
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    key_1m = StorageDatasetKey("topstepx", False, CID_MYM, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_MYM, "15m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MYM, "45m")
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    try:
+        covered_s = _et_ts(2026, 12, 7, 18, 0, 0)
+        gap1_s = _et_ts(2026, 12, 8, 18, 0, 0)
+        _, gap1_e = bucket_bounds(gap1_s, "1d", root_symbol="MYM")
+        gap1_mid_s = _et_ts(2026, 12, 9, 9, 30, 0)
+        gap1_mid_e = gap1_mid_s + 300
+
+        gap2_s = _et_ts(2026, 12, 9, 18, 0, 0)
+        _, gap2_e = bucket_bounds(gap2_s, "1d", root_symbol="MYM")
+        gap2_mid_s = _et_ts(2026, 12, 10, 9, 30, 0)
+        gap2_mid_e = gap2_mid_s + 300
+
+        async def _seed_1m_complete(seg_s: int, seg_e: int) -> None:
+            bars = [
+                OHLCVBar(ts, 44000.0, 44010.0, 43990.0, 44005.0, 5.0, is_closed=True)
+                for ts in range(seg_s, seg_e, 60)
+                if has_open_session_in_range(ts, ts + 60, root_symbol="MYM")
+            ]
+            if bars:
+                await parquet.upsert_bars(key_1m, bars, root_symbol="MYM", now_utc=t_now)
+            await sqlite.record_coverage(key_1m, seg_s, seg_e, status="COMPLETE")
+
+        # 1m coverage starts at covered_s < gap1_s and has COMPLETE + PROVIDER_GAP across
+        # both gap1 (Dec 8-9) and gap2 (Dec 9-10).
+        await _seed_1m_complete(covered_s, gap1_mid_s)
+        await sqlite.record_coverage(
+            key_1m, gap1_mid_s, gap1_mid_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await _seed_1m_complete(gap1_mid_e, gap2_mid_s)
+        await sqlite.record_coverage(
+            key_1m, gap2_mid_s, gap2_mid_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await _seed_1m_complete(gap2_mid_e, gap2_e)
+        await sqlite.upsert_watermark(key_1m, gap2_e - 60)
+
+        # Seed gap1 1d CORRUPTED (quarantine) with a stale local Parquet bar.
+        await parquet.upsert_bars(
+            key_1d,
+            [OHLCVBar(gap1_s, 99999.0, 99999.0, 99999.0, 99999.0, 999.0, is_closed=True)],
+            root_symbol="MYM",
+            now_utc=t_now,
+        )
+        await sqlite.commit_quarantine_rule_a(
+            key_1d, gap1_s, gap1_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        all_rest_calls: list[tuple[str, int, int]] = []
+        neighbor_open = covered_s
+        neighbor_dt = datetime.fromtimestamp(neighbor_open + 86400, tz=UTC)
+        neighbor_mid = _utc_ts(neighbor_dt.year, neighbor_dt.month, neighbor_dt.day, 0, 0)
+
+        class _Packet2dRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                all_rest_calls.append((tf, s_ts, e_ts))
+                if tf == "1d" and s_ts < gap1_s and e_ts > gap1_e:
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            _wire_bar(neighbor_mid, 44100.0, 44150.0, 44050.0, 44120.0, 120.0)
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        hub = _StubHub([CID_MYM], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-packet2d-fallback")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _Packet2dRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1m", "15m", "45m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await svc.set_active_contracts([CID_MYM], live_mode=False)
+            c_state = svc._contracts[CID_MYM]
+
+            from_source_calls: list[tuple[str, str, int, int]] = []
+            rest_via_calls: list[tuple[str, int, int]] = []
+            bump_on_from_source = False
+
+            orig_from_source = svc._repair_abandoned_span_from_source
+            orig_via_rest = svc._repair_abandoned_span_via_rest
+
+            async def _spy_from_source(**kw: Any) -> bool:
+                from_source_calls.append(
+                    (str(kw["tf"]), str(kw["src_tf"]), int(kw["span_s"]), int(kw["span_e"]))
+                )
+                res = await orig_from_source(**kw)
+                if bump_on_from_source:
+                    c_state.generation += 1
+                return res
+
+            async def _spy_via_rest(**kw: Any) -> bool:
+                rest_via_calls.append((str(kw["tf"]), int(kw["span_s"]), int(kw["span_e"])))
+                return await orig_via_rest(**kw)
+
+            monkeypatch.setattr(svc, "_repair_abandoned_span_from_source", _spy_from_source)
+            monkeypatch.setattr(svc, "_repair_abandoned_span_via_rest", _spy_via_rest)
+
+            # 1) 1d CORRUPTED (quarantine) with span_s >= covered_start_1m and 1m PROVIDER_GAP:
+            # tries _repair_abandoned_span_from_source (returns False), falls back to
+            # _repair_abandoned_span_via_rest, and heals via Packet 2c neighbor probe.
+            still_corrupted_1d = await svc._run_bounded_abandoned_repairs_for_contract(
+                c_state,
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert still_corrupted_1d is False
+            assert from_source_calls == [("1d", "1m", gap1_s, gap1_e)]
+            assert rest_via_calls == [("1d", gap1_s, gap1_e)]
+            assert all_rest_calls == [
+                ("1d", gap1_s, gap1_e),
+                ("1d", gap1_s - 7 * 86400, min(t_now, gap1_e + 7 * 86400)),
+            ]
+            cov_1d = await sqlite.get_coverage_intervals(key_1d)
+            assert any(
+                r.status == "PROVIDER_GAP"
+                and r.provider_gap is True
+                and r.start_ts == gap1_s
+                and r.end_ts == gap1_e
+                for r in cov_1d
+            )
+            assert not any(r.status == "CORRUPTED" for r in cov_1d)
+            assert (
+                await parquet.read_bars(
+                    key_1d, start_ts=gap1_s, end_ts=gap1_e - 1, include_provisional=False
+                )
+                == []
+            )
+            assert ("1d", gap1_s, gap1_e) not in c_state.abandoned_repair_cooldowns
+            assert sqlite._active_repair_keys.get(key_1d, 0) == 0
+
+            # 2) Non-1d HTF (45m, resolve_resample_source='15m') with span_s >= covered_start_1m
+            # and 15m COMPLETE + PROVIDER_GAP: must NOT fall back to _repair_abandoned_span_via_rest
+            # (0 REST calls) and preserves 45m CORRUPTED with cooldown set.
+            s_45m, e_45m = bucket_bounds(gap1_mid_s, "45m", root_symbol="MYM")
+            assert s_45m >= covered_s
+            await sqlite.record_coverage(key_15m, s_45m, s_45m + 900, status="COMPLETE")
+            await sqlite.record_coverage(
+                key_15m, s_45m + 900, s_45m + 1800, status="PROVIDER_GAP", provider_gap=True
+            )
+            await sqlite.record_coverage(key_15m, s_45m + 1800, e_45m, status="COMPLETE")
+            f_45m = await sqlite.begin_paired_repair(key_45m, s_45m, e_45m)
+            assert await sqlite.abort_abandoned_paired_repair(key_45m, f_45m) is True
+            from_source_calls.clear()
+            rest_via_calls.clear()
+            all_rest_calls.clear()
+
+            still_corrupted_45m = await svc._run_bounded_abandoned_repairs_for_contract(
+                c_state,
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert still_corrupted_45m is True
+            assert from_source_calls == [("45m", "15m", s_45m, e_45m)]
+            assert rest_via_calls == []
+            assert all_rest_calls == []
+            cov_45m = await sqlite.get_coverage_intervals(key_45m)
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts == s_45m and r.end_ts == e_45m
+                for r in cov_45m
+            )
+            assert not any(r.status == "PROVIDER_GAP" for r in cov_45m)
+            assert ("45m", s_45m, e_45m) in c_state.abandoned_repair_cooldowns
+
+            # Retire 45m CORRUPTED row so sub-case 3 targets only gap2 on 1d.
+            await sqlite.record_coverage(
+                key_45m, s_45m, e_45m, status="PROVIDER_GAP", provider_gap=True
+            )
+
+            # 3) Generation bump between _repair_abandoned_span_from_source and fallback
+            # raises _StaleGenerationAbort before calling _repair_abandoned_span_via_rest.
+            await sqlite.commit_quarantine_rule_a(
+                key_1d, gap2_s, gap2_e, quarantined_count=1, repair_reason="quarantine"
+            )
+            from_source_calls.clear()
+            rest_via_calls.clear()
+            all_rest_calls.clear()
+            bump_on_from_source = True
+            expected_c_gen = c_state.generation
+            with pytest.raises(Exception) as exc_info:
+                await svc._run_bounded_abandoned_repairs_for_contract(
+                    c_state,
+                    eff_now=t_now,
+                    expected_gen=svc._generation,
+                    expected_contract_gen=expected_c_gen,
+                )
+            assert "_StaleGenerationAbort" in type(exc_info.value).__name__
+            assert from_source_calls == [("1d", "1m", gap2_s, gap2_e)]
+            assert rest_via_calls == []
+            assert all_rest_calls == []
+            assert sqlite._active_repair_keys.get(key_1d, 0) == 0
+            cov_1d_after = await sqlite.get_coverage_intervals(key_1d)
+            assert any(
+                r.status == "CORRUPTED"
+                and r.repair_reason == "quarantine"
+                and r.start_ts == gap2_s
+                and r.end_ts == gap2_e
+                for r in cov_1d_after
+            )
+    finally:
+        sqlite.close()

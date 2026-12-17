@@ -10169,6 +10169,22 @@ class LiveFeedService:
                     expected_gen=expected_gen,
                     expected_contract_gen=expected_contract_gen,
                 )
+                if not repaired and tf == "1d":
+                    self._ensure_generation(
+                        expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
+                    )
+                    repaired = await self._repair_abandoned_span_via_rest(
+                        c_state=c_state,
+                        key=key,
+                        tf=tf,
+                        span_s=span_s,
+                        span_e=span_e,
+                        eff_now=eff_now,
+                        expected_gen=expected_gen,
+                        expected_contract_gen=expected_contract_gen,
+                    )
             if repaired:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)
             else:
