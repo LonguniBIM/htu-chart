@@ -2834,6 +2834,15 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 s_ts = int(kw["start_ts"])
                 e_ts = int(kw["end_ts"])
                 p_rest_calls.append((tf, s_ts, e_ts))
+                if not has_open_session_in_range(s_ts, e_ts, root_symbol="MES"):
+                    return PaginatedBarsResult(
+                        raw_bars=[],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
                 return PaginatedBarsResult(
                     raw_bars=[_wire_bar(day2_mid, 6010.0, 6025.0, 6005.0, 6020.0, 250.0)],
                     pages_fetched=1,
@@ -2869,15 +2878,16 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_contract_gen=p_c_state.generation,
             )
             assert still_corrupted_p1 is True
-            # REST was ONLY queried for the unhealed Day-2 sub-span, never Day 1.
-            assert p_rest_calls == [("1d", day1_e, day2_e)]
+            # Maintenance break (day1_e, day2_s) heals COMPLETE; REST was queried for the
+            # break and Day 2 (day2_s, day2_e), never Day 1 (day1_s, day1_e).
+            assert p_rest_calls == [("1d", day1_e, day2_s), ("1d", day2_s, day2_e)]
             cov_p1 = await p_sqlite.get_coverage_intervals(p_key_1d)
             assert any(
-                r.status == "COMPLETE" and r.start_ts <= day1_s and r.end_ts >= day1_e
+                r.status == "COMPLETE" and r.start_ts <= day1_s and r.end_ts >= day2_s
                 for r in cov_p1
             )
             assert any(
-                r.status == "CORRUPTED" and r.start_ts == day1_e and r.end_ts == day2_e
+                r.status == "CORRUPTED" and r.start_ts == day2_s and r.end_ts == day2_e
                 for r in cov_p1
             )
             assert not any(r.status == "TRUNCATED" for r in cov_p1)
@@ -2890,7 +2900,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert day1_bars[0].low == 5995.0
             assert day1_bars[0].close == 6008.0
             assert day1_bars[0].volume == pytest.approx(5.0 * len(day1_1m_bars))
-            assert ("1d", day1_e, day2_e) in p_c_state.abandoned_repair_cooldowns
+            assert ("1d", day2_s, day2_e) in p_c_state.abandoned_repair_cooldowns
 
             # Immediate second pass WITHOUT clearing cooldowns makes ZERO REST calls.
             p_rest_calls.clear()
@@ -2915,7 +2925,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_contract_gen=p_c_state.generation,
             )
             assert still_corrupted_p2 is False
-            assert p_rest_calls == [("1d", day1_e, day2_e)]
+            assert p_rest_calls == [("1d", day2_s, day2_e)]
             cov_p2 = await p_sqlite.get_coverage_intervals(p_key_1d)
             assert not any(r.status == "CORRUPTED" for r in cov_p2)
             assert any(
@@ -3052,7 +3062,18 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
 
         class _BudgetSplitRest:
             async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
-                b_rest_calls.append((str(kw["timeframe"]), int(kw["start_ts"]), int(kw["end_ts"])))
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                b_rest_calls.append((str(kw["timeframe"]), s_ts, e_ts))
+                if not has_open_session_in_range(s_ts, e_ts, root_symbol="MES"):
+                    return PaginatedBarsResult(
+                        raw_bars=[],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
                 return PaginatedBarsResult(
                     raw_bars=[],
                     pages_fetched=1,
@@ -3078,8 +3099,13 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 scanner_enabled=False,
                 clock=lambda: t_now,
             )
+            monkeypatch.setattr(b_svc, "_mono_clock", lambda: 1000.0)
             await b_svc.set_active_contracts([CID_MES], live_mode=False)
             b_c_state = b_svc._contracts[CID_MES]
+            mon_s, mon_e = _utc_ts(2026, 11, 29, 23, 0), _utc_ts(2026, 11, 30, 22, 0)
+            wed_s, wed_e = _utc_ts(2026, 12, 1, 23, 0), _utc_ts(2026, 12, 2, 22, 0)
+            fri_s, fri_e = _utc_ts(2026, 12, 3, 23, 0), _utc_ts(2026, 12, 4, 22, 0)
+
             still_corrupted_b = await b_svc._run_bounded_abandoned_repairs_for_contract(
                 b_c_state,
                 eff_now=t_now,
@@ -3088,6 +3114,44 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             )
             assert still_corrupted_b is True
             assert len(b_rest_calls) == 2
+            assert ("1d", mon_s, mon_e) in b_c_state.abandoned_repair_cooldowns
+            assert ("1d", span5_s, span5_e) not in b_c_state.abandoned_repair_cooldowns
+
+            # Immediate Pass 2 (same mono_clock): skips failed Mon via sub-span cooldown,
+            # reaches Wed (attempts capped at 2), and skips parent cooldown while budget
+            # was exhausted so subsequent passes reach Fri.
+            b_rest_calls.clear()
+            await b_svc._run_bounded_abandoned_repairs_for_contract(
+                b_c_state,
+                eff_now=t_now,
+                expected_gen=b_svc._generation,
+                expected_contract_gen=b_c_state.generation,
+            )
+            assert len(b_rest_calls) == 2
+            assert ("1d", mon_s, mon_e) not in b_rest_calls
+            assert ("1d", wed_s, wed_e) in b_rest_calls
+            assert ("1d", wed_s, wed_e) in b_c_state.abandoned_repair_cooldowns
+
+            b_rest_calls.clear()
+            await b_svc._run_bounded_abandoned_repairs_for_contract(
+                b_c_state,
+                eff_now=t_now,
+                expected_gen=b_svc._generation,
+                expected_contract_gen=b_c_state.generation,
+            )
+            assert len(b_rest_calls) == 2
+            assert ("1d", mon_s, mon_e) not in b_rest_calls
+            assert ("1d", wed_s, wed_e) not in b_rest_calls
+
+            b_rest_calls.clear()
+            await b_svc._run_bounded_abandoned_repairs_for_contract(
+                b_c_state,
+                eff_now=t_now,
+                expected_gen=b_svc._generation,
+                expected_contract_gen=b_c_state.generation,
+            )
+            assert b_rest_calls == [("1d", fri_s, fri_e)]
+            assert ("1d", fri_s, fri_e) in b_c_state.abandoned_repair_cooldowns
     finally:
         b_sqlite.close()
 
@@ -3424,14 +3488,15 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 f05_svc, "_repair_abandoned_span_from_source", _simulate_concurrent_day1_backfill
             )
 
+            f_d2_s = _utc_ts(2026, 12, 9, 23, 0)
             await f05_svc._run_bounded_abandoned_repairs_for_contract(
                 f05_c_state,
                 eff_now=t_now,
                 expected_gen=f05_svc._generation,
                 expected_contract_gen=f05_c_state.generation,
             )
-            # Only Day 2 was queried via REST because Day 1 was already COMPLETE!
-            assert f05_rest_calls == [(f_d1_e, f_d2_e)]
+            # Only closed break + Day 2 were queried via REST because Day 1 was COMPLETE!
+            assert f05_rest_calls == [(f_d1_e, f_d2_s), (f_d2_s, f_d2_e)]
             cov_f05 = await f05_sqlite.get_coverage_intervals(f05_key_1d)
             assert not any(r.status == "CORRUPTED" for r in cov_f05)
             assert any(
@@ -3440,3 +3505,114 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             )
     finally:
         f05_sqlite.close()
+
+    # 12) P1-F03-001: Span starting at 17:00 ET maintenance break (22:00Z..next 22:00Z)
+    # splits into (22:00Z, 23:00Z) + (23:00Z, next 22:00Z); if Day 2 [23:00Z, next 22:00Z)
+    # is concurrently committed COMPLETE right before begin_paired_repair, Day 2 stays
+    # COMPLETE and is NEVER overwritten (0 REST calls for Day 2).
+    f03_settings = Settings(data_dir=tmp_path / "f03" / "data", signalr_enabled=True)
+    f03_sqlite = SqliteStore(tmp_path / "f03" / "meta.db")
+    f03_sqlite.initialize()
+    f03_coord = _StoragePublicationCoordinator()
+    f03_parquet = ParquetStore(
+        f03_settings.data_dir, sqlite_store=f03_sqlite, coordinator=f03_coord
+    )
+    f03_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    f03_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        m_brk_s = _utc_ts(2026, 12, 9, 22, 0)
+        d2_open = _utc_ts(2026, 12, 9, 23, 0)
+        d2_close = _utc_ts(2026, 12, 10, 22, 0)
+        await f03_sqlite.record_coverage(f03_key_1m, m_brk_s, d2_open, status="COMPLETE")
+        await f03_sqlite.record_coverage(
+            f03_key_1m, d2_open, d2_close, status="PROVIDER_GAP", provider_gap=True
+        )
+        await f03_sqlite.upsert_watermark(f03_key_1m, d2_close - 60)
+        await f03_sqlite.commit_quarantine_rule_a(
+            f03_key_1d, m_brk_s, d2_close, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        f03_rest_calls: list[tuple[int, int]] = []
+
+        class _F03EmptyRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                f03_rest_calls.append((int(kw["start_ts"]), int(kw["end_ts"])))
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=True,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        f03_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(f03_settings, client)
+            await auth.login("alice", "key-packet2d-f03")
+            f03_svc = LiveFeedService(
+                f03_settings,
+                auth,
+                _F03EmptyRest(),
+                f03_parquet,
+                f03_sqlite,
+                signalr_hub=cast(Any, f03_hub),
+                coordinator=f03_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await f03_svc.set_active_contracts([CID_MES], live_mode=False)
+            f03_c_state = f03_svc._contracts[CID_MES]
+            orig_begin_repair = f03_sqlite.begin_paired_repair
+            injected_concurrent_d2 = False
+
+            async def _noop_f03_pw() -> None:
+                return None
+
+            async def _concurrent_d2_on_begin(
+                b_key: StorageDatasetKey,
+                b_s: int,
+                b_e: int,
+                *,
+                require_existing_corrupted: bool = False,
+            ) -> int | None:
+                nonlocal injected_concurrent_d2
+                if b_s == d2_open and b_e == d2_close and not injected_concurrent_d2:
+                    injected_concurrent_d2 = True
+                    f_conc_d2 = await orig_begin_repair(
+                        b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                    )
+                    assert f_conc_d2 is not None
+                    assert (
+                        await f03_sqlite.commit_paired_repair(
+                            b_key,
+                            b_s,
+                            b_e,
+                            fence_seq=f_conc_d2,
+                            parquet_write=_noop_f03_pw,
+                            terminal_status="COMPLETE",
+                        )
+                        is True
+                    )
+                return await orig_begin_repair(
+                    b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                )
+
+            monkeypatch.setattr(f03_sqlite, "begin_paired_repair", _concurrent_d2_on_begin)
+            await f03_svc._run_bounded_abandoned_repairs_for_contract(
+                f03_c_state,
+                eff_now=t_now,
+                expected_gen=f03_svc._generation,
+                expected_contract_gen=f03_c_state.generation,
+            )
+            assert injected_concurrent_d2 is True
+            assert f03_rest_calls == [(m_brk_s, d2_open)]
+            cov_f03 = await f03_sqlite.get_coverage_intervals(f03_key_1d)
+            assert not any(r.status == "CORRUPTED" for r in cov_f03)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= m_brk_s and r.end_ts >= d2_close
+                for r in cov_f03
+            )
+    finally:
+        f03_sqlite.close()

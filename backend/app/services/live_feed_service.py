@@ -158,7 +158,7 @@ def _coalesce_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
 def _split_1d_atomic_spans(
     span_s: int, span_e: int, *, root_symbol: str | None
 ) -> list[tuple[int, int]]:
-    """Split a 1d [span_s, span_e) interval into single-session atomic sub-spans."""
+    """Split a 1d [span_s, span_e) interval into exact single-day and boundary sub-spans."""
     full_days: list[tuple[int, int]] = []
     cursor = first_bucket_open_at_or_after(span_s, "1d")
     while cursor < span_e:
@@ -176,20 +176,11 @@ def _split_1d_atomic_spans(
     prev_end = span_s
     for b_s, b_e in full_days:
         if prev_end < b_s:
-            if not has_open_session_in_range(prev_end, b_s, root_symbol=root_symbol):
-                atomic.append((prev_end, b_e))
-            else:
-                atomic.append((prev_end, b_s))
-                atomic.append((b_s, b_e))
-        else:
-            atomic.append((b_s, b_e))
+            atomic.append((prev_end, b_s))
+        atomic.append((b_s, b_e))
         prev_end = b_e
     if prev_end < span_e:
-        if not has_open_session_in_range(prev_end, span_e, root_symbol=root_symbol):
-            last_s, _ = atomic[-1]
-            atomic[-1] = (last_s, span_e)
-        else:
-            atomic.append((prev_end, span_e))
+        atomic.append((prev_end, span_e))
     return atomic
 
 
@@ -10199,6 +10190,7 @@ class LiveFeedService:
                 break
             attempts += 1
             repaired = False
+            budget_exhausted = False
             src_tf = "1m" if tf == "1d" else resolve_resample_source(tf)
             if tf == "1m" or src_tf is None or span_s < covered_start_1m:
                 if tf in {"1m", "5m", "15m", "1h", "4h", "1d"}:
@@ -10267,12 +10259,20 @@ class LiveFeedService:
                     ]
                     if atomic_sub_spans:
                         all_repaired = True
-                        for idx, (sub_s, sub_e) in enumerate(atomic_sub_spans):
-                            if idx > 0:
+                        attempted_sub_spans = 0
+                        any_attempt_failed = False
+                        for sub_s, sub_e in atomic_sub_spans:
+                            sub_cd = c_state.abandoned_repair_cooldowns.get((tf, sub_s, sub_e))
+                            if sub_cd is not None and now_mono < sub_cd:
+                                all_repaired = False
+                                continue
+                            if attempted_sub_spans > 0:
                                 if attempts >= _MAX_ABANDONED_REPAIRS_PER_PASS:
                                     all_repaired = False
+                                    budget_exhausted = True
                                     break
                                 attempts += 1
+                            attempted_sub_spans += 1
                             self._ensure_generation(
                                 expected_gen,
                                 c_state=c_state,
@@ -10295,7 +10295,8 @@ class LiveFeedService:
                                     self._mono_clock() + cooldown_sec
                                 )
                                 all_repaired = False
-                        if not all_repaired:
+                                any_attempt_failed = True
+                        if not all_repaired and not budget_exhausted and any_attempt_failed:
                             for rem_s, rem_e in remaining_corrupted:
                                 c_state.abandoned_repair_cooldowns[(tf, rem_s, rem_e)] = (
                                     self._mono_clock() + cooldown_sec
@@ -10304,9 +10305,10 @@ class LiveFeedService:
             if repaired:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)
             else:
-                c_state.abandoned_repair_cooldowns[(tf, span_s, span_e)] = (
-                    self._mono_clock() + cooldown_sec
-                )
+                if not (tf == "1d" and budget_exhausted):
+                    c_state.abandoned_repair_cooldowns[(tf, span_s, span_e)] = (
+                        self._mono_clock() + cooldown_sec
+                    )
                 c_state.unresolved_gaps += 1
         if rotated_candidates:
             c_state.abandoned_repair_cursor = (start_idx + attempts) % len(rotated_candidates)
