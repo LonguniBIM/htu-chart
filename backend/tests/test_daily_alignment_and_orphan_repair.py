@@ -3747,5 +3747,221 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 r.status == "CORRUPTED" and r.start_ts < ms_d1_e and r.end_ts > ms_d1_s
                 for r in cov_ms
             )
+
+            # Verify [2026-12-09T14:00Z, 2026-12-10T14:00Z) splits into the exact 3 spans
+            # [(14:00Z, 22:00Z), (22:00Z, 23:00Z), (23:00Z, 14:00Z)] and protects concurrent
+            # Day-2 COMPLETE [2026-12-09T23:00Z, 2026-12-10T22:00Z).
+            from app.services.live_feed_service import _split_1d_atomic_spans
+
+            ms_d2_mid_end = _utc_ts(2026, 12, 10, 14, 0)
+            assert _split_1d_atomic_spans(
+                ms_mid_s, ms_d2_mid_end, root_symbol="MES"
+            ) == [
+                (ms_mid_s, ms_d1_e),
+                (ms_d1_e, ms_d2_s),
+                (ms_d2_s, ms_d2_mid_end),
+            ]
     finally:
         ms_sqlite.close()
+
+    # Sub-case 13b: [2026-12-09T14:00Z, 2026-12-10T14:00Z) with concurrent Day-2 COMPLETE
+    # [2026-12-09T23:00Z, 2026-12-10T22:00Z) before begin_paired_repair preserves Day 2
+    # 100% COMPLETE (never overwritten).
+    ms2_settings = Settings(data_dir=tmp_path / "ms2_split" / "data", signalr_enabled=True)
+    ms2_sqlite = SqliteStore(tmp_path / "ms2_split" / "meta.db")
+    ms2_sqlite.initialize()
+    ms2_coord = _StoragePublicationCoordinator()
+    ms2_parquet = ParquetStore(
+        ms2_settings.data_dir, sqlite_store=ms2_sqlite, coordinator=ms2_coord
+    )
+    ms2_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    ms2_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        ms2_d1_s = _utc_ts(2026, 12, 8, 23, 0)
+        ms2_d1_e = _utc_ts(2026, 12, 9, 22, 0)
+        ms2_mid_s = _utc_ts(2026, 12, 9, 14, 0)
+        ms2_d2_s = _utc_ts(2026, 12, 9, 23, 0)
+        ms2_d2_mid_e = _utc_ts(2026, 12, 10, 14, 0)
+        ms2_d2_e = _utc_ts(2026, 12, 10, 22, 0)
+
+        await ms2_sqlite.record_coverage(ms2_key_1m, ms2_d1_s, ms2_mid_s, status="COMPLETE")
+        await ms2_sqlite.record_coverage(
+            ms2_key_1m, ms2_mid_s, ms2_d2_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await ms2_sqlite.upsert_watermark(ms2_key_1m, ms2_d2_e - 60)
+        await ms2_sqlite.commit_quarantine_rule_a(
+            ms2_key_1d, ms2_mid_s, ms2_d2_mid_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        ms2_rest_calls: list[tuple[int, int]] = []
+
+        class _Ms2Rest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                ms2_rest_calls.append((s_ts, e_ts))
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=has_open_session_in_range(s_ts, e_ts, root_symbol="MES"),
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        ms2_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(ms2_settings, client)
+            await auth.login("alice", "key-packet2d-ms2")
+            ms2_svc = LiveFeedService(
+                ms2_settings,
+                auth,
+                _Ms2Rest(),
+                ms2_parquet,
+                ms2_sqlite,
+                signalr_hub=cast(Any, ms2_hub),
+                coordinator=ms2_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await ms2_svc.set_active_contracts([CID_MES], live_mode=False)
+            ms2_c_state = ms2_svc._contracts[CID_MES]
+            # Cool down (14:00Z, 22:00Z) so Pass 1 reaches (22:00Z, 23:00Z) & (23:00Z, 14:00Z).
+            ms2_c_state.abandoned_repair_cooldowns[("1d", ms2_mid_s, ms2_d1_e)] = 10**12
+            orig_ms2_begin = ms2_sqlite.begin_paired_repair
+            injected_ms2_d2 = False
+
+            async def _noop_ms2_pw() -> None:
+                return None
+
+            async def _concurrent_ms2_d2_on_begin(
+                b_key: StorageDatasetKey,
+                b_s: int,
+                b_e: int,
+                *,
+                require_existing_corrupted: bool = False,
+            ) -> int | None:
+                nonlocal injected_ms2_d2
+                if b_s == ms2_d2_s and not injected_ms2_d2:
+                    injected_ms2_d2 = True
+                    f_conc_d2 = await orig_ms2_begin(
+                        b_key, ms2_d2_s, ms2_d2_mid_e, require_existing_corrupted=True
+                    )
+                    assert f_conc_d2 is not None
+                    assert (
+                        await ms2_sqlite.commit_paired_repair(
+                            b_key,
+                            ms2_d2_s,
+                            ms2_d2_mid_e,
+                            fence_seq=f_conc_d2,
+                            parquet_write=_noop_ms2_pw,
+                            terminal_status="COMPLETE",
+                        )
+                        is True
+                    )
+                return await orig_ms2_begin(
+                    b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                )
+
+            monkeypatch.setattr(ms2_sqlite, "begin_paired_repair", _concurrent_ms2_d2_on_begin)
+            await ms2_svc._run_bounded_abandoned_repairs_for_contract(
+                ms2_c_state,
+                eff_now=t_now,
+                expected_gen=ms2_svc._generation,
+                expected_contract_gen=ms2_c_state.generation,
+            )
+            assert injected_ms2_d2 is True
+            assert ms2_rest_calls == [(ms2_d1_e, ms2_d2_s)]
+            cov_ms2 = await ms2_sqlite.get_coverage_intervals(ms2_key_1d)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= ms2_d1_e and r.end_ts >= ms2_d2_mid_e
+                for r in cov_ms2
+            )
+    finally:
+        ms2_sqlite.close()
+
+    # 14) P1-F03-002 & P2-F03-002: When a 1d parent has all its sub-spans in cooldown
+    # and two eligible candidates (5m, 15m) follow in the same pass, the parent's attempts
+    # slot is refunded so BOTH 5m and 15m execute in that pass, and the 1d parent does NOT
+    # receive a new parent cooldown.
+    cd_settings = Settings(data_dir=tmp_path / "cd_refund" / "data", signalr_enabled=True)
+    cd_sqlite = SqliteStore(tmp_path / "cd_refund" / "meta.db")
+    cd_sqlite.initialize()
+    cd_coord = _StoragePublicationCoordinator()
+    cd_parquet = ParquetStore(
+        cd_settings.data_dir, sqlite_store=cd_sqlite, coordinator=cd_coord
+    )
+    cd_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    cd_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    cd_key_5m = StorageDatasetKey("topstepx", False, CID_MES, "5m")
+    cd_key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+    try:
+        cd_d1_s = _utc_ts(2026, 12, 8, 23, 0)
+        cd_d1_e = _utc_ts(2026, 12, 9, 22, 0)
+        cd_d2_s = _utc_ts(2026, 12, 9, 23, 0)
+        cd_d2_e = _utc_ts(2026, 12, 10, 22, 0)
+        cd_5m_s, cd_5m_e = _utc_ts(2026, 12, 9, 14, 30), _utc_ts(2026, 12, 9, 14, 35)
+        cd_15m_s, cd_15m_e = _utc_ts(2026, 12, 9, 14, 30), _utc_ts(2026, 12, 9, 14, 45)
+
+        await cd_sqlite.record_coverage(cd_key_1m, cd_d1_s, cd_d1_s + 60, status="COMPLETE")
+        await cd_sqlite.record_coverage(
+            cd_key_1m, cd_d1_s + 60, cd_d2_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await cd_sqlite.upsert_watermark(cd_key_1m, cd_d2_e - 60)
+        await cd_sqlite.commit_quarantine_rule_a(
+            cd_key_1d, cd_d1_s, cd_d2_e, quarantined_count=1, repair_reason="quarantine"
+        )
+        f_cd5 = await cd_sqlite.begin_paired_repair(cd_key_5m, cd_5m_s, cd_5m_e)
+        assert await cd_sqlite.abort_abandoned_paired_repair(cd_key_5m, f_cd5) is True
+        f_cd15 = await cd_sqlite.begin_paired_repair(cd_key_15m, cd_15m_s, cd_15m_e)
+        assert await cd_sqlite.abort_abandoned_paired_repair(cd_key_15m, f_cd15) is True
+
+        cd_rest_tfs: list[str] = []
+
+        class _CdRefundRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                cd_rest_tfs.append(str(kw["timeframe"]))
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=True,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        cd_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(cd_settings, client)
+            await auth.login("alice", "key-packet2d-cd-refund")
+            cd_svc = LiveFeedService(
+                cd_settings,
+                auth,
+                _CdRefundRest(),
+                cd_parquet,
+                cd_sqlite,
+                signalr_hub=cast(Any, cd_hub),
+                coordinator=cd_coord,
+                recovery_timeframes=("1m", "1d", "5m", "15m"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            monkeypatch.setattr(cd_svc, "_mono_clock", lambda: 1000.0)
+            await cd_svc.set_active_contracts([CID_MES], live_mode=False)
+            cd_c_state = cd_svc._contracts[CID_MES]
+            # Put ALL 1d sub-spans into active cooldown while keeping parent 1d span uncooled.
+            cd_c_state.abandoned_repair_cooldowns[("1d", cd_d1_s, cd_d1_e)] = 1500.0
+            cd_c_state.abandoned_repair_cooldowns[("1d", cd_d1_e, cd_d2_s)] = 1500.0
+            cd_c_state.abandoned_repair_cooldowns[("1d", cd_d2_s, cd_d2_e)] = 1500.0
+
+            await cd_svc._run_bounded_abandoned_repairs_for_contract(
+                cd_c_state,
+                eff_now=t_now,
+                expected_gen=cd_svc._generation,
+                expected_contract_gen=cd_c_state.generation,
+            )
+            assert cd_rest_tfs == ["5m", "15m"]
+            assert ("1d", cd_d1_s, cd_d2_e) not in cd_c_state.abandoned_repair_cooldowns
+    finally:
+        cd_sqlite.close()

@@ -156,41 +156,34 @@ def _coalesce_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def _split_1d_atomic_spans(
-    span_s: int, span_e: int, *, root_symbol: str | None
+    span_s: int,
+    span_e: int,
+    *,
+    root_symbol: str | None,
 ) -> list[tuple[int, int]]:
-    """Split a 1d [span_s, span_e) interval into exact single-day and boundary sub-spans."""
-    full_days: list[tuple[int, int]] = []
-    cursor = first_bucket_open_at_or_after(span_s, "1d")
+    """Split a 1d [span_s, span_e) interval at every 1d session open and close boundary."""
+    if span_s >= span_e:
+        return []
+    boundaries: set[int] = {span_s, span_e}
+    b_s, _ = bucket_bounds(span_s, "1d", root_symbol=root_symbol)
+    cursor = b_s
+    step_sec = timeframe_seconds("1d")
     while cursor < span_e:
-        b_s, b_e = bucket_bounds(cursor, "1d", root_symbol=root_symbol)
-        if (
-            b_s >= span_s
-            and b_e <= span_e
-            and has_open_session_in_range(b_s, b_e, root_symbol=root_symbol)
-        ):
-            full_days.append((b_s, b_e))
-        cursor = first_bucket_open_at_or_after(b_e, "1d") if b_e > cursor else cursor + 86400
-    atomic: list[tuple[int, int]] = []
-
-    def _append_split_boundary(seg_s: int, seg_e: int) -> None:
-        if seg_s >= seg_e:
-            return
-        _, cur_e = bucket_bounds(seg_s, "1d", root_symbol=root_symbol)
-        if seg_s < cur_e < seg_e:
-            atomic.append((seg_s, cur_e))
-            atomic.append((cur_e, seg_e))
-        else:
-            atomic.append((seg_s, seg_e))
-
-    prev_end = span_s
-    for b_s, b_e in full_days:
-        if prev_end < b_s:
-            _append_split_boundary(prev_end, b_s)
-        atomic.append((b_s, b_e))
-        prev_end = b_e
-    if prev_end < span_e:
-        _append_split_boundary(prev_end, span_e)
-    return atomic
+        s_open, s_close = bucket_bounds(cursor, "1d", root_symbol=root_symbol)
+        if span_s < s_open < span_e:
+            boundaries.add(s_open)
+        if span_s < s_close < span_e:
+            boundaries.add(s_close)
+        next_cursor = (
+            first_bucket_open_at_or_after(s_close, "1d")
+            if s_close > cursor
+            else cursor + step_sec
+        )
+        if next_cursor <= cursor:
+            next_cursor = cursor + step_sec
+        cursor = next_cursor
+    pts = sorted(boundaries)
+    return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1) if pts[i] < pts[i + 1]]
 
 
 def _spans_cover(spans: Sequence[tuple[int, int]], start_ts: int, end_ts: int) -> bool:
@@ -10200,6 +10193,7 @@ class LiveFeedService:
             attempts += 1
             repaired = False
             budget_exhausted = False
+            skip_parent_cooldown = False
             src_tf = "1m" if tf == "1d" else resolve_resample_source(tf)
             if tf == "1m" or src_tf is None or span_s < covered_start_1m:
                 if tf in {"1m", "5m", "15m", "1h", "4h", "1d"}:
@@ -10305,7 +10299,10 @@ class LiveFeedService:
                                 )
                                 all_repaired = False
                                 any_attempt_failed = True
-                        if not all_repaired and not budget_exhausted and any_attempt_failed:
+                        if attempted_sub_spans == 0:
+                            attempts = max(0, attempts - 1)
+                            skip_parent_cooldown = True
+                        elif not all_repaired and not budget_exhausted and any_attempt_failed:
                             for rem_s, rem_e in remaining_corrupted:
                                 c_state.abandoned_repair_cooldowns[(tf, rem_s, rem_e)] = (
                                     self._mono_clock() + cooldown_sec
@@ -10314,7 +10311,7 @@ class LiveFeedService:
             if repaired:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)
             else:
-                if not (tf == "1d" and budget_exhausted):
+                if not (tf == "1d" and (budget_exhausted or skip_parent_cooldown)):
                     c_state.abandoned_repair_cooldowns[(tf, span_s, span_e)] = (
                         self._mono_clock() + cooldown_sec
                     )
