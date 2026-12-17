@@ -1733,13 +1733,14 @@ async def test_packet2b_abandoned_1m_zero_trade_historical_gap_vs_fail_closed(
                 )
                 assert ok_case is False
                 cov_case = await sqlite.get_coverage_intervals(key_1m)
-                expected_status = "TRUNCATED" if cfg["truncated"] else "CORRUPTED"
                 assert any(
-                    r.status == expected_status and r.start_ts < e_case and r.end_ts > s_case
+                    r.status == "CORRUPTED" and r.start_ts < e_case and r.end_ts > s_case
                     for r in cov_case
                 )
                 assert not any(
-                    r.status == "PROVIDER_GAP" and r.start_ts < e_case and r.end_ts > s_case
+                    r.status in {"PROVIDER_GAP", "TRUNCATED"}
+                    and r.start_ts < e_case
+                    and r.end_ts > s_case
                     for r in cov_case
                 )
 
@@ -1938,7 +1939,7 @@ def test_packet2c_historical_single_day_1d_empty_span_heals_via_neighbor_probe_a
                     raw_bars=bars_1d,
                     pages_fetched=1,
                     truncated=False,
-                    provider_gap=False,
+                    provider_gap=not bars_1d,
                     earliest_bar_time=None,
                     latest_bar_time=None,
                 )
@@ -2078,7 +2079,7 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
                     raw_bars=list(probe_cfg["raw_bars"]) if is_probe else [],
                     pages_fetched=1,
                     truncated=bool(probe_cfg["truncated"]) if is_probe else False,
-                    provider_gap=bool(probe_cfg["provider_gap"]) if is_probe else False,
+                    provider_gap=bool(probe_cfg["provider_gap"]) if is_probe else True,
                     earliest_bar_time=None,
                     latest_bar_time=None,
                 )
@@ -2420,15 +2421,18 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     CORRUPTED (repair_reason='quarantine') span with span_s >= covered_start_1m whose
     1m coverage contains COMPLETE + PROVIDER_GAP, _repair_abandoned_span_from_source
     returns False and tf == '1d' checks _ensure_generation before falling back to
-    _repair_abandoned_span_via_rest (healing via Packet 2c neighbor probe when 1d REST
-    is empty). Non-1d HTFs (45m, src_tf='15m') do NOT fall back to REST (0 REST calls),
-    and a generation bump between _repair_abandoned_span_from_source and fallback raises
-    _StaleGenerationAbort before calling _repair_abandoned_span_via_rest.
+    _repair_abandoned_span_via_rest (healing via Packet 2c neighbor probe even when
+    retrieve_bars_paginated sets provider_gap=True on empty open-session 1d target).
+    Non-1d HTFs (45m, src_tf='15m') do NOT fall back to REST (0 REST calls),
+    truncated=True 1d REST fallback aborts paired repair to preserve CORRUPTED + set
+    cooldown, and an isolated generation bump between _repair_abandoned_span_from_source
+    and fallback raises _StaleGenerationAbort before calling _repair_abandoned_span_via_rest.
 
-    Defect caught: Leaving 1d quarantine spans stuck CORRUPTED whenever 1m coverage
-    started earlier and contains a PROVIDER_GAP inside the 1d session.
+    Defect caught: Leaving 1d quarantine spans stuck CORRUPTED when 1m has PROVIDER_GAP,
+    skipping the neighbor probe on realistic empty-REST provider_gap=True responses, or
+    overwriting CORRUPTED with TRUNCATED when fallback REST is truncated.
     """
-    t_now = _et_ts(2026, 12, 16, 10, 0, 0)
+    t_now = _utc_ts(2026, 12, 16, 15, 0)  # 2026-12-16 10:00 ET
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
     sqlite = SqliteStore(tmp_path / "meta.db")
     sqlite.initialize()
@@ -2440,16 +2444,22 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
     key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
 
     try:
-        covered_s = _et_ts(2026, 12, 7, 18, 0, 0)
-        gap1_s = _et_ts(2026, 12, 8, 18, 0, 0)
-        _, gap1_e = bucket_bounds(gap1_s, "1d", root_symbol="MYM")
-        gap1_mid_s = _et_ts(2026, 12, 9, 9, 30, 0)
-        gap1_mid_e = gap1_mid_s + 300
+        covered_s = _utc_ts(2026, 12, 7, 23, 0)  # Dec 7 18:00 ET
+        neighbor_mid = _utc_ts(2026, 12, 8, 0, 0)
+        gap1_s = _utc_ts(2026, 12, 8, 23, 0)  # Dec 8 18:00 ET
+        gap1_e = _utc_ts(2026, 12, 9, 22, 0)  # Dec 9 17:00 ET
+        expected_probe_s = _utc_ts(2026, 12, 1, 23, 0)  # gap1_s - 7d
+        expected_probe_e = _utc_ts(2026, 12, 16, 15, 0)  # min(t_now, gap1_e + 7d)
+        gap1_mid_s = _utc_ts(2026, 12, 9, 14, 30)  # Dec 9 09:30 ET
+        gap1_mid_e = _utc_ts(2026, 12, 9, 14, 35)
+        s_45m = _utc_ts(2026, 12, 9, 14, 0)  # Dec 9 09:00 ET
+        e_45m = _utc_ts(2026, 12, 9, 14, 45)  # Dec 9 09:45 ET
 
-        gap2_s = _et_ts(2026, 12, 9, 18, 0, 0)
-        _, gap2_e = bucket_bounds(gap2_s, "1d", root_symbol="MYM")
-        gap2_mid_s = _et_ts(2026, 12, 10, 9, 30, 0)
-        gap2_mid_e = gap2_mid_s + 300
+        gap2_s = _utc_ts(2026, 12, 9, 23, 0)  # Dec 9 18:00 ET
+        gap2_e = _utc_ts(2026, 12, 10, 22, 0)  # Dec 10 17:00 ET
+        gap2_mid = _utc_ts(2026, 12, 10, 0, 0)
+        gap2_1m_s = _utc_ts(2026, 12, 10, 14, 30)
+        gap2_1m_e = _utc_ts(2026, 12, 10, 14, 35)
 
         async def _seed_1m_complete(seg_s: int, seg_e: int) -> None:
             bars = [
@@ -2467,11 +2477,11 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
         await sqlite.record_coverage(
             key_1m, gap1_mid_s, gap1_mid_e, status="PROVIDER_GAP", provider_gap=True
         )
-        await _seed_1m_complete(gap1_mid_e, gap2_mid_s)
+        await _seed_1m_complete(gap1_mid_e, gap2_1m_s)
         await sqlite.record_coverage(
-            key_1m, gap2_mid_s, gap2_mid_e, status="PROVIDER_GAP", provider_gap=True
+            key_1m, gap2_1m_s, gap2_1m_e, status="PROVIDER_GAP", provider_gap=True
         )
-        await _seed_1m_complete(gap2_mid_e, gap2_e)
+        await _seed_1m_complete(gap2_1m_e, gap2_e)
         await sqlite.upsert_watermark(key_1m, gap2_e - 60)
 
         # Seed gap1 1d CORRUPTED (quarantine) with a stale local Parquet bar.
@@ -2486,9 +2496,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
         )
 
         all_rest_calls: list[tuple[str, int, int]] = []
-        neighbor_open = covered_s
-        neighbor_dt = datetime.fromtimestamp(neighbor_open + 86400, tz=UTC)
-        neighbor_mid = _utc_ts(neighbor_dt.year, neighbor_dt.month, neighbor_dt.day, 0, 0)
+        trunc_mode = False
 
         class _Packet2dRest:
             async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
@@ -2496,6 +2504,15 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 s_ts = int(kw["start_ts"])
                 e_ts = int(kw["end_ts"])
                 all_rest_calls.append((tf, s_ts, e_ts))
+                if trunc_mode and tf == "1d":
+                    return PaginatedBarsResult(
+                        raw_bars=[_wire_bar(gap2_mid, 44200.0, 44250.0, 44180.0, 44210.0, 90.0)],
+                        pages_fetched=1,
+                        truncated=True,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
                 if tf == "1d" and s_ts < gap1_s and e_ts > gap1_e:
                     return PaginatedBarsResult(
                         raw_bars=[
@@ -2507,11 +2524,12 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                         earliest_bar_time=None,
                         latest_bar_time=None,
                     )
+                # Realistic empty open-session response from retrieve_bars_paginated.
                 return PaginatedBarsResult(
                     raw_bars=[],
                     pages_fetched=1,
                     truncated=False,
-                    provider_gap=False,
+                    provider_gap=True,
                     earliest_bar_time=None,
                     latest_bar_time=None,
                 )
@@ -2537,7 +2555,6 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
 
             from_source_calls: list[tuple[str, str, int, int]] = []
             rest_via_calls: list[tuple[str, int, int]] = []
-            bump_on_from_source = False
 
             orig_from_source = svc._repair_abandoned_span_from_source
             orig_via_rest = svc._repair_abandoned_span_via_rest
@@ -2546,10 +2563,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 from_source_calls.append(
                     (str(kw["tf"]), str(kw["src_tf"]), int(kw["span_s"]), int(kw["span_e"]))
                 )
-                res = await orig_from_source(**kw)
-                if bump_on_from_source:
-                    c_state.generation += 1
-                return res
+                return await orig_from_source(**kw)
 
             async def _spy_via_rest(**kw: Any) -> bool:
                 rest_via_calls.append((str(kw["tf"]), int(kw["span_s"]), int(kw["span_e"])))
@@ -2560,7 +2574,8 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
 
             # 1) 1d CORRUPTED (quarantine) with span_s >= covered_start_1m and 1m PROVIDER_GAP:
             # tries _repair_abandoned_span_from_source (returns False), falls back to
-            # _repair_abandoned_span_via_rest, and heals via Packet 2c neighbor probe.
+            # _repair_abandoned_span_via_rest, and heals via Packet 2c neighbor probe even
+            # when the empty 1d target response has realistic provider_gap=True.
             still_corrupted_1d = await svc._run_bounded_abandoned_repairs_for_contract(
                 c_state,
                 eff_now=t_now,
@@ -2572,7 +2587,7 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert rest_via_calls == [("1d", gap1_s, gap1_e)]
             assert all_rest_calls == [
                 ("1d", gap1_s, gap1_e),
-                ("1d", gap1_s - 7 * 86400, min(t_now, gap1_e + 7 * 86400)),
+                ("1d", expected_probe_s, expected_probe_e),
             ]
             cov_1d = await sqlite.get_coverage_intervals(key_1d)
             assert any(
@@ -2595,8 +2610,6 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             # 2) Non-1d HTF (45m, resolve_resample_source='15m') with span_s >= covered_start_1m
             # and 15m COMPLETE + PROVIDER_GAP: must NOT fall back to _repair_abandoned_span_via_rest
             # (0 REST calls) and preserves 45m CORRUPTED with cooldown set.
-            s_45m, e_45m = bucket_bounds(gap1_mid_s, "45m", root_symbol="MYM")
-            assert s_45m >= covered_s
             await sqlite.record_coverage(key_15m, s_45m, s_45m + 900, status="COMPLETE")
             await sqlite.record_coverage(
                 key_15m, s_45m + 900, s_45m + 1800, status="PROVIDER_GAP", provider_gap=True
@@ -2626,40 +2639,152 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert not any(r.status == "PROVIDER_GAP" for r in cov_45m)
             assert ("45m", s_45m, e_45m) in c_state.abandoned_repair_cooldowns
 
-            # Retire 45m CORRUPTED row so sub-case 3 targets only gap2 on 1d.
-            await sqlite.record_coverage(
-                key_45m, s_45m, e_45m, status="PROVIDER_GAP", provider_gap=True
-            )
-
-            # 3) Generation bump between _repair_abandoned_span_from_source and fallback
-            # raises _StaleGenerationAbort before calling _repair_abandoned_span_via_rest.
+            # 3) Truncated 1d REST fallback (valid closed bar, issues=[], truncated=True) aborts
+            # paired repair so CORRUPTED is strictly preserved (never overwritten with TRUNCATED),
+            # cooldown is set, and _run_bounded_abandoned_repairs_for_contract returns True.
             await sqlite.commit_quarantine_rule_a(
                 key_1d, gap2_s, gap2_e, quarantined_count=1, repair_reason="quarantine"
             )
             from_source_calls.clear()
             rest_via_calls.clear()
             all_rest_calls.clear()
-            bump_on_from_source = True
-            expected_c_gen = c_state.generation
-            with pytest.raises(Exception) as exc_info:
-                await svc._run_bounded_abandoned_repairs_for_contract(
-                    c_state,
-                    eff_now=t_now,
-                    expected_gen=svc._generation,
-                    expected_contract_gen=expected_c_gen,
-                )
-            assert "_StaleGenerationAbort" in type(exc_info.value).__name__
+            trunc_mode = True
+            still_corrupted_trunc = await svc._run_bounded_abandoned_repairs_for_contract(
+                c_state,
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert still_corrupted_trunc is True
             assert from_source_calls == [("1d", "1m", gap2_s, gap2_e)]
-            assert rest_via_calls == []
-            assert all_rest_calls == []
+            assert rest_via_calls == [("1d", gap2_s, gap2_e)]
+            assert ("1d", gap2_s, gap2_e) in c_state.abandoned_repair_cooldowns
             assert sqlite._active_repair_keys.get(key_1d, 0) == 0
-            cov_1d_after = await sqlite.get_coverage_intervals(key_1d)
+            cov_trunc = await sqlite.get_coverage_intervals(key_1d)
             assert any(
-                r.status == "CORRUPTED"
-                and r.repair_reason == "quarantine"
-                and r.start_ts == gap2_s
-                and r.end_ts == gap2_e
-                for r in cov_1d_after
+                r.status == "CORRUPTED" and r.start_ts == gap2_s and r.end_ts == gap2_e
+                for r in cov_trunc
+            )
+            assert not any(
+                r.status == "TRUNCATED" and r.start_ts < gap2_e and r.end_ts > gap2_s
+                for r in cov_trunc
             )
     finally:
         sqlite.close()
+
+    # 4) Isolated generation bump between _repair_abandoned_span_from_source and fallback
+    # raises _StaleGenerationAbort before calling _repair_abandoned_span_via_rest.
+    iso_settings = Settings(data_dir=tmp_path / "gen_bump" / "data", signalr_enabled=True)
+    iso_sqlite = SqliteStore(tmp_path / "gen_bump" / "meta.db")
+    iso_sqlite.initialize()
+    iso_coord = _StoragePublicationCoordinator()
+    iso_parquet = ParquetStore(
+        iso_settings.data_dir, sqlite_store=iso_sqlite, coordinator=iso_coord
+    )
+    iso_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    iso_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        iso_s = _utc_ts(2026, 12, 8, 23, 0)
+        iso_e = _utc_ts(2026, 12, 9, 22, 0)
+        iso_gap_s = _utc_ts(2026, 12, 9, 14, 30)
+        iso_gap_e = _utc_ts(2026, 12, 9, 14, 35)
+        iso_bars_a = [
+            OHLCVBar(ts, 6000.0, 6002.0, 5999.0, 6001.0, 5.0, is_closed=True)
+            for ts in range(iso_s, iso_gap_s, 60)
+            if has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+        ]
+        iso_bars_b = [
+            OHLCVBar(ts, 6000.0, 6002.0, 5999.0, 6001.0, 5.0, is_closed=True)
+            for ts in range(iso_gap_e, iso_e, 60)
+            if has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+        ]
+        await iso_parquet.upsert_bars(iso_key_1m, iso_bars_a, root_symbol="MES", now_utc=t_now)
+        await iso_sqlite.record_coverage(iso_key_1m, iso_s, iso_gap_s, status="COMPLETE")
+        await iso_sqlite.record_coverage(
+            iso_key_1m, iso_gap_s, iso_gap_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await iso_parquet.upsert_bars(iso_key_1m, iso_bars_b, root_symbol="MES", now_utc=t_now)
+        await iso_sqlite.record_coverage(iso_key_1m, iso_gap_e, iso_e, status="COMPLETE")
+        await iso_sqlite.upsert_watermark(iso_key_1m, iso_e - 60)
+        await iso_sqlite.commit_quarantine_rule_a(
+            iso_key_1d, iso_s, iso_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        iso_rest_calls: list[tuple[str, int, int]] = []
+
+        class _IsoEmptyRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                iso_rest_calls.append(
+                    (str(kw["timeframe"]), int(kw["start_ts"]), int(kw["end_ts"]))
+                )
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=True,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        iso_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(iso_settings, client)
+            await auth.login("alice", "key-packet2d-iso-gen")
+            iso_svc = LiveFeedService(
+                iso_settings,
+                auth,
+                _IsoEmptyRest(),
+                iso_parquet,
+                iso_sqlite,
+                signalr_hub=cast(Any, iso_hub),
+                coordinator=iso_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await iso_svc.set_active_contracts([CID_MES], live_mode=False)
+            iso_c_state = iso_svc._contracts[CID_MES]
+
+            iso_from_source_calls: list[tuple[str, str, int, int]] = []
+            iso_via_rest_calls: list[tuple[str, int, int]] = []
+            orig_iso_from_source = iso_svc._repair_abandoned_span_from_source
+            orig_iso_via_rest = iso_svc._repair_abandoned_span_via_rest
+
+            async def _spy_iso_from_source(**kw: Any) -> bool:
+                iso_from_source_calls.append(
+                    (str(kw["tf"]), str(kw["src_tf"]), int(kw["span_s"]), int(kw["span_e"]))
+                )
+                res = await orig_iso_from_source(**kw)
+                iso_c_state.generation += 1
+                return res
+
+            async def _spy_iso_via_rest(**kw: Any) -> bool:
+                iso_via_rest_calls.append((str(kw["tf"]), int(kw["span_s"]), int(kw["span_e"])))
+                return await orig_iso_via_rest(**kw)
+
+            monkeypatch.setattr(iso_svc, "_repair_abandoned_span_from_source", _spy_iso_from_source)
+            monkeypatch.setattr(iso_svc, "_repair_abandoned_span_via_rest", _spy_iso_via_rest)
+
+            expected_iso_c_gen = iso_c_state.generation
+            with pytest.raises(Exception) as exc_info:
+                await iso_svc._run_bounded_abandoned_repairs_for_contract(
+                    iso_c_state,
+                    eff_now=t_now,
+                    expected_gen=iso_svc._generation,
+                    expected_contract_gen=expected_iso_c_gen,
+                )
+            assert "_StaleGenerationAbort" in type(exc_info.value).__name__
+            assert iso_from_source_calls == [("1d", "1m", iso_s, iso_e)]
+            assert iso_via_rest_calls == []
+            assert iso_rest_calls == []
+            assert iso_sqlite._active_repair_keys.get(iso_key_1d, 0) == 0
+            cov_iso_after = await iso_sqlite.get_coverage_intervals(iso_key_1d)
+            assert any(
+                r.status == "CORRUPTED"
+                and r.repair_reason == "quarantine"
+                and r.start_ts == iso_s
+                and r.end_ts == iso_e
+                for r in cov_iso_after
+            )
+    finally:
+        iso_sqlite.close()

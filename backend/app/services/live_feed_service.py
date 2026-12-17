@@ -9665,20 +9665,14 @@ class LiveFeedService:
                 return False
 
             if page_res.truncated:
-                await self._await_shielded(
-                    self._sqlite.commit_paired_repair(
-                        key,
-                        span_s,
-                        span_e,
-                        fence_seq=repair_fence,
-                        parquet_write=_write_span,
-                        terminal_status="TRUNCATED",
-                        truncated=True,
-                        provider_gap=page_res.provider_gap,
-                        commit_fence_guard=fence_guard,
-                    )
-                )
+                failed_fence = repair_fence
                 _release_once()
+                if failed_fence is not None:
+                    await self._await_shielded(
+                        self._sqlite.abort_abandoned_paired_repair(
+                            key, failed_fence, commit_fence_guard=fence_guard
+                        )
+                    )
                 return False
 
             missing_buckets = self._find_missing_open_buckets(
@@ -9701,7 +9695,7 @@ class LiveFeedService:
                 eligible_neighbor_probe = (
                     tf == "1d"
                     and not page_res.truncated
-                    and not page_res.provider_gap
+                    and not page_res.raw_bars
                     and not issues
                     and 1 <= len(missing_buckets) <= 7
                     and all(
