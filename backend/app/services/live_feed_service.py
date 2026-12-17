@@ -9665,14 +9665,30 @@ class LiveFeedService:
                 return False
 
             if page_res.truncated:
-                failed_fence = repair_fence
-                _release_once()
-                if failed_fence is not None:
-                    await self._await_shielded(
-                        self._sqlite.abort_abandoned_paired_repair(
-                            key, failed_fence, commit_fence_guard=fence_guard
+                if tf == "1d":
+                    failed_fence = repair_fence
+                    _release_once()
+                    if failed_fence is not None:
+                        await self._await_shielded(
+                            self._sqlite.abort_abandoned_paired_repair(
+                                key, failed_fence, commit_fence_guard=fence_guard
+                            )
                         )
+                    return False
+                await self._await_shielded(
+                    self._sqlite.commit_paired_repair(
+                        key,
+                        span_s,
+                        span_e,
+                        fence_seq=repair_fence,
+                        parquet_write=_write_span,
+                        terminal_status="TRUNCATED",
+                        truncated=True,
+                        provider_gap=page_res.provider_gap,
+                        commit_fence_guard=fence_guard,
                     )
+                )
+                _release_once()
                 return False
 
             missing_buckets = self._find_missing_open_buckets(
@@ -10169,16 +10185,43 @@ class LiveFeedService:
                         c_state=c_state,
                         expected_contract_gen=expected_contract_gen,
                     )
-                    repaired = await self._repair_abandoned_span_via_rest(
+                    remaining_cov = await self._sqlite.get_coverage_intervals(key)
+                    self._ensure_generation(
+                        expected_gen,
                         c_state=c_state,
-                        key=key,
-                        tf=tf,
-                        span_s=span_s,
-                        span_e=span_e,
-                        eff_now=eff_now,
-                        expected_gen=expected_gen,
                         expected_contract_gen=expected_contract_gen,
                     )
+                    remaining_corrupted = _coalesce_spans(
+                        [
+                            (max(r.start_ts, span_s), min(r.end_ts, span_e))
+                            for r in remaining_cov
+                            if r.status == "CORRUPTED"
+                            and getattr(r, "repair_reason", "")
+                            in {"abandoned_repair_reclaimed", "quarantine"}
+                            and min(r.end_ts, span_e) > max(r.start_ts, span_s)
+                        ]
+                    )
+                    if remaining_corrupted:
+                        all_repaired = True
+                        for rem_s, rem_e in remaining_corrupted:
+                            self._ensure_generation(
+                                expected_gen,
+                                c_state=c_state,
+                                expected_contract_gen=expected_contract_gen,
+                            )
+                            part_ok = await self._repair_abandoned_span_via_rest(
+                                c_state=c_state,
+                                key=key,
+                                tf=tf,
+                                span_s=rem_s,
+                                span_e=rem_e,
+                                eff_now=eff_now,
+                                expected_gen=expected_gen,
+                                expected_contract_gen=expected_contract_gen,
+                            )
+                            if not part_ok:
+                                all_repaired = False
+                        repaired = all_repaired
             if repaired:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)
             else:

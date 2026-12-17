@@ -1733,14 +1733,13 @@ async def test_packet2b_abandoned_1m_zero_trade_historical_gap_vs_fail_closed(
                 )
                 assert ok_case is False
                 cov_case = await sqlite.get_coverage_intervals(key_1m)
+                expected_status = "TRUNCATED" if cfg["truncated"] else "CORRUPTED"
                 assert any(
-                    r.status == "CORRUPTED" and r.start_ts < e_case and r.end_ts > s_case
+                    r.status == expected_status and r.start_ts < e_case and r.end_ts > s_case
                     for r in cov_case
                 )
                 assert not any(
-                    r.status in {"PROVIDER_GAP", "TRUNCATED"}
-                    and r.start_ts < e_case
-                    and r.end_ts > s_case
+                    r.status == "PROVIDER_GAP" and r.start_ts < e_case and r.end_ts > s_case
                     for r in cov_case
                 )
 
@@ -2788,3 +2787,135 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             )
     finally:
         iso_sqlite.close()
+
+    # 5 & 6) Multi-day 1d CORRUPTED span where _repair_abandoned_span_from_source commits
+    # Day 1 as COMPLETE and leaves Day 2 CORRUPTED before returning False:
+    # - Sub-case 5: Day-2 REST fallback returns truncated=True -> REST is queried ONLY for
+    #   Day 2 (not Day 1), Day 1 remains COMPLETE in SQLite + Parquet, Day 2 remains CORRUPTED.
+    # - Sub-case 6: Subsequent pass where Day-2 REST returns a valid closed 1d bar -> writes
+    #   the normalized 1d bar's OHLCV to Parquet and commits COMPLETE over both days.
+    p_settings = Settings(data_dir=tmp_path / "partial_2day" / "data", signalr_enabled=True)
+    p_sqlite = SqliteStore(tmp_path / "partial_2day" / "meta.db")
+    p_sqlite.initialize()
+    p_coord = _StoragePublicationCoordinator()
+    p_parquet = ParquetStore(
+        p_settings.data_dir, sqlite_store=p_sqlite, coordinator=p_coord
+    )
+    p_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    p_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        day1_s = _utc_ts(2026, 12, 8, 23, 0)  # Dec 8 18:00 ET
+        day1_e = _utc_ts(2026, 12, 9, 22, 0)  # Dec 9 17:00 ET
+        day2_s = _utc_ts(2026, 12, 9, 23, 0)  # Dec 9 18:00 ET
+        day2_e = _utc_ts(2026, 12, 10, 22, 0)  # Dec 10 17:00 ET
+        day2_mid = _utc_ts(2026, 12, 10, 0, 0)
+
+        day1_1m_bars = [
+            OHLCVBar(ts, 6000.0, 6012.0, 5995.0, 6008.0, 5.0, is_closed=True)
+            for ts in range(day1_s, day1_e, 60)
+            if has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+        ]
+        assert day1_1m_bars
+        await p_parquet.upsert_bars(p_key_1m, day1_1m_bars, root_symbol="MES", now_utc=t_now)
+        # 1m SQLite coverage is COMPLETE across [day1_s, day2_e), while Parquet has 1m bars
+        # only for Day 1 so _repair_abandoned_span_from_source partially heals Day 1 only.
+        await p_sqlite.record_coverage(p_key_1m, day1_s, day2_e, status="COMPLETE")
+        await p_sqlite.upsert_watermark(p_key_1m, day2_e - 60)
+        await p_sqlite.commit_quarantine_rule_a(
+            p_key_1d, day1_s, day2_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        p_rest_calls: list[tuple[str, int, int]] = []
+        p_rest_truncated = True
+
+        class _Partial2DayRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                p_rest_calls.append((tf, s_ts, e_ts))
+                return PaginatedBarsResult(
+                    raw_bars=[_wire_bar(day2_mid, 6010.0, 6025.0, 6005.0, 6020.0, 250.0)],
+                    pages_fetched=1,
+                    truncated=p_rest_truncated,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        p_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(p_settings, client)
+            await auth.login("alice", "key-packet2d-partial-2day")
+            p_svc = LiveFeedService(
+                p_settings,
+                auth,
+                _Partial2DayRest(),
+                p_parquet,
+                p_sqlite,
+                signalr_hub=cast(Any, p_hub),
+                coordinator=p_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await p_svc.set_active_contracts([CID_MES], live_mode=False)
+            p_c_state = p_svc._contracts[CID_MES]
+
+            still_corrupted_p1 = await p_svc._run_bounded_abandoned_repairs_for_contract(
+                p_c_state,
+                eff_now=t_now,
+                expected_gen=p_svc._generation,
+                expected_contract_gen=p_c_state.generation,
+            )
+            assert still_corrupted_p1 is True
+            # REST was ONLY queried for the unhealed Day-2 sub-span, never Day 1.
+            assert p_rest_calls == [("1d", day1_e, day2_e)]
+            cov_p1 = await p_sqlite.get_coverage_intervals(p_key_1d)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= day1_s and r.end_ts >= day1_e
+                for r in cov_p1
+            )
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts == day1_e and r.end_ts == day2_e
+                for r in cov_p1
+            )
+            assert not any(r.status == "TRUNCATED" for r in cov_p1)
+            day1_bars = await p_parquet.read_bars(
+                p_key_1d, start_ts=day1_s, end_ts=day1_e - 1, include_provisional=False
+            )
+            assert [b.time for b in day1_bars] == [day1_s]
+
+            # Sub-case 6: Clear cooldown and return a non-truncated valid 1d bar for Day 2 ->
+            # writes normalized OHLCV to Parquet and commits COMPLETE.
+            p_c_state.abandoned_repair_cooldowns.clear()
+            p_rest_calls.clear()
+            p_rest_truncated = False
+            still_corrupted_p2 = await p_svc._run_bounded_abandoned_repairs_for_contract(
+                p_c_state,
+                eff_now=t_now,
+                expected_gen=p_svc._generation,
+                expected_contract_gen=p_c_state.generation,
+            )
+            assert still_corrupted_p2 is False
+            assert p_rest_calls == [("1d", day1_e, day2_e)]
+            cov_p2 = await p_sqlite.get_coverage_intervals(p_key_1d)
+            assert not any(r.status == "CORRUPTED" for r in cov_p2)
+            assert any(
+                r.status == "COMPLETE"
+                and r.quarantined_count == 0
+                and r.start_ts <= day1_s
+                and r.end_ts >= day2_e
+                for r in cov_p2
+            )
+            both_bars = await p_parquet.read_bars(
+                p_key_1d, start_ts=day1_s, end_ts=day2_e - 1, include_provisional=False
+            )
+            assert [b.time for b in both_bars] == [day1_s, day2_s]
+            assert both_bars[1].open == 6010.0
+            assert both_bars[1].high == 6025.0
+            assert both_bars[1].low == 6005.0
+            assert both_bars[1].close == 6020.0
+            assert both_bars[1].volume == 250.0
+    finally:
+        p_sqlite.close()
