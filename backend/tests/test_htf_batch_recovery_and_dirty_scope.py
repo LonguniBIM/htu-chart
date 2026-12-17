@@ -775,13 +775,15 @@ async def test_v2_benchmark_1410_gaps_and_semantic_oracle(
     # --- 2) Run Production _recover_higher_timeframes_from_1m & Instrument Counts ---
     s_bat, db_bat, pq_bat, crd_bat = await _seed_fixture(tmp_path / "batch")
     try:
-        tx_counts = {"sqlite_tx": 0, "parquet_rewrites": 0}
+        tx_counts = {"sqlite_begins": 0, "sqlite_ends": 0, "parquet_rewrites": 0}
         bat_conn = db_bat._ensure_conn_locked()
 
         def _trace_sqlite_commit(sql_stmt: str) -> None:
             normalized = sql_stmt.strip().upper()
-            if normalized.startswith("COMMIT") or normalized == "END TRANSACTION":
-                tx_counts["sqlite_tx"] += 1
+            if normalized.startswith("BEGIN"):
+                tx_counts["sqlite_begins"] += 1
+            elif normalized.startswith(("COMMIT", "ROLLBACK")) or normalized == "END TRANSACTION":
+                tx_counts["sqlite_ends"] += 1
 
         import app.storage.parquet_store as pq_mod
 
@@ -827,7 +829,7 @@ async def test_v2_benchmark_1410_gaps_and_semantic_oracle(
             )
             batch_elapsed = time.perf_counter() - t_bat_0
             bat_conn.set_trace_callback(None)
-            observed_sqlite_tx = tx_counts["sqlite_tx"]
+            observed_sqlite_tx = max(tx_counts["sqlite_begins"], tx_counts["sqlite_ends"])
             observed_parquet_rewrites = tx_counts["parquet_rewrites"]
             monkeypatch.setattr(pq_mod, "_atomic_replace_with_retry", orig_replace)
 
@@ -1234,6 +1236,13 @@ async def test_dr005_skipped_single_gap_and_superseded_batch_abort_safely(
         ) -> None:
             if key == key_45m and kwargs.get("status") == "PROVIDER_GAP":
                 await orig_record_cov(key_15m, b45_s, b45_e, status="COMPLETE", heal_existing=True)
+                await orig_record_cov(key, start_ts, end_ts, **kwargs)
+                # Mutate key_15m away from COMPLETE after rollback to guard against TOCTOU.
+                await orig_record_cov(
+                    key_15m, b45_s, b45_e, status="CORRUPTED", quarantined_count=1
+                )
+                assert kwargs.get("out_mutated_spans") == []
+                return
             await orig_record_cov(key, start_ts, end_ts, **kwargs)
 
         monkeypatch.setattr(db_a, "record_coverage", _racing_record_cov)

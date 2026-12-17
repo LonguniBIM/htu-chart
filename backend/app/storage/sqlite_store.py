@@ -2124,6 +2124,7 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
+        out_mutated_spans: list[tuple[int, int]] | None = None,
     ) -> None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -2152,6 +2153,7 @@ class SqliteStore:
                 require_1m_verified_ancient=require_1m_verified_ancient,
                 require_1m_full_cover=require_1m_full_cover,
                 forbid_source_complete_key=forbid_source_complete_key,
+                out_mutated_spans=out_mutated_spans,
             )
 
     def _capture_coverage_snapshot_locked(
@@ -2445,6 +2447,7 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
+        out_mutated_spans: list[tuple[int, int]] | None = None,
     ) -> None:
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
@@ -2475,6 +2478,7 @@ class SqliteStore:
         )
         coord = self._coordinator
         commit_ok = False
+        written_spans: list[tuple[int, int]] = []
         if coord is not None:
             coord.begin_write(key, min_ts=start_ts)
         try:
@@ -2606,6 +2610,7 @@ class SqliteStore:
                                 new_fence_seq=eff_written_seq,
                                 new_reason=repair_reason,
                             )
+                        written_spans = list(candidate_pieces)
                         if fence_seq > 0 and start_ts < end_ts:
                             conn.execute(
                                 """
@@ -2704,6 +2709,7 @@ class SqliteStore:
                                     repair_reason,
                                 ),
                             )
+                        written_spans = list(pending_pieces)
                         if fence_seq > 0 and start_ts < end_ts and (
                             status == "CORRUPTED" or repair_fence_seq is not None
                         ):
@@ -2746,6 +2752,8 @@ class SqliteStore:
 
                     conn.commit()
                     commit_ok = True
+                    if out_mutated_spans is not None and written_spans:
+                        out_mutated_spans.extend(written_spans)
                 except BaseException:
                     if conn.in_transaction:
                         conn.rollback()
@@ -2789,6 +2797,7 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
+        out_mutated_spans: list[tuple[int, int]] | None = None,
         _quality_lock_held: bool = False,
     ) -> None:
         """Record a coverage interval while preserving non-COMPLETE integrity boundaries."""
@@ -2821,6 +2830,7 @@ class SqliteStore:
             require_1m_verified_ancient=require_1m_verified_ancient,
             require_1m_full_cover=require_1m_full_cover,
             forbid_source_complete_key=forbid_source_complete_key,
+            out_mutated_spans=out_mutated_spans,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -5019,6 +5029,9 @@ class SqliteStore:
         unique_keys = list(dict.fromkeys(keys))
         if not unique_keys:
             return {}
+        if len(unique_keys) == 1:
+            key = unique_keys[0]
+            return {key: self._get_coverage_intervals_sync(key)}
         result: dict[StorageDatasetKey, list[CoverageInterval]] = {k: [] for k in unique_keys}
         with self._lock:
             conn = self._ensure_conn_locked()

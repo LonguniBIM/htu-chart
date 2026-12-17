@@ -6021,6 +6021,7 @@ class LiveFeedService:
             try:
                 if len(spans) == 1:
                     g_s, g_e = spans[0]
+                    mutated_out: list[tuple[int, int]] = []
                     await self._await_shielded(
                         self._sqlite.record_coverage(
                             key,
@@ -6031,33 +6032,10 @@ class LiveFeedService:
                             skip_if_complete=skip_if_complete,
                             skip_if_source_complete_key=skip_if_source_complete_key,
                             commit_fence_guard=fence_guard,
+                            out_mutated_spans=mutated_out,
                         )
                     )
-                    if g_s >= g_e:
-                        return []
-                    if skip_if_source_complete_key is not None and (
-                        await self._sqlite.is_interval_complete(
-                            skip_if_source_complete_key, g_s, g_e
-                        )
-                    ):
-                        return []
-                    exact = await self._sqlite.filter_provider_gap_only_spans(key, [(g_s, g_e)])
-                    if exact:
-                        return exact
-                    cov_rows = await self._sqlite.get_coverage_intervals(key)
-                    pgap_pieces = [
-                        (max(g_s, r.start_ts), min(g_e, r.end_ts))
-                        for r in cov_rows
-                        if r.status == "PROVIDER_GAP" and r.start_ts < g_e and r.end_ts > g_s
-                    ]
-                    if not pgap_pieces:
-                        return []
-                    non_pgap_pieces = [
-                        (r.start_ts, r.end_ts)
-                        for r in cov_rows
-                        if r.status != "PROVIDER_GAP" and r.start_ts < g_e and r.end_ts > g_s
-                    ]
-                    return _subtract_spans_fast(pgap_pieces, non_pgap_pieces)
+                    return mutated_out
                 return await self._await_shielded(
                     self._sqlite.record_provider_gaps_batch(
                         key,
